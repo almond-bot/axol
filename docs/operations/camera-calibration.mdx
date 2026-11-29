@@ -45,7 +45,7 @@ Each recording has two parts. First you move the board in front of the head came
 1. Park Jelly and leave the lift where it is for the whole session.
 2. Run `axol calibration.cameras --board.id <your board's ID>` on the robot. The arms rise out of the head camera's way.
 3. Press Enter, then hold the board in front of the head camera, 40 to 80 cm away. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The tool prints how many poses, tilted views and image cells it has, and says when there are enough.
-4. When the tool asks, lay the board flat on the table in front of the robot and press Enter. The tool finds it with the head camera, then moves the left arm, then the right arm, through poses around it.
+4. When the tool asks, lay the board flat on the table in front of the robot and press Enter. The tool finds it with the head camera, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
 5. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press Enter.
 6. Recording B repeats steps 3 and 4 with one board spot.
 7. Rest the arms on something, then press Enter. The tool checks the recordings and prints the result.

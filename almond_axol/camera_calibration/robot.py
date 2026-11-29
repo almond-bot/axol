@@ -11,6 +11,9 @@ so the calibration sees exactly the images episodes get. Each recording:
 2. **Table phases.** The operator lays the board flat on the table. The tool
    finds it with the head camera, generates wrist camera poses around it and
    moves each arm through them, pausing at each (the other arm stays raised).
+   The tool finds the board in the wrist camera's image at each pose; when
+   a recording's last placement leaves a wrist camera short of 12 image
+   cells or 4 quadrants, it adds poses aimed at the cells still missing.
 
 Recording A uses two board placements, Recording B one. Then
 :mod:`.procedure` fits A, locks it, checks B and writes the package.
@@ -31,7 +34,7 @@ import numpy as np
 
 from .board import Board
 from .optics import Lens
-from .poses import Coverage, distinct, route, tilted_views, wrist_poses
+from .poses import GRID, Coverage, distinct, route, tilted_views, wrist_poses
 from .recording import Phase, phases_json
 
 _logger = logging.getLogger(__name__)
@@ -47,6 +50,8 @@ class RobotPlan:
     head_b: int = 14
     wrist_a: int = 11  # per arm per placement (two placements)
     wrist_b: int = 16  # per arm (one placement)
+    # Most poses added per arm when a recording's wrist coverage is short.
+    top_up: int = 6
     speed: float = 0.4  # rad/s, the fastest joint
     hold_s: float = 0.7
     rate_hz: float = 250.0
@@ -125,8 +130,8 @@ class _Arms:
                 await asyncio.sleep(dt - spent)
 
 
-class _HeadCamera:
-    """The head camera's left eye: frames from the relay, its factory lens."""
+class _Camera:
+    """One camera: frames from the relay, its factory lens."""
 
     def __init__(self, reader: Any, lens: Lens, board: Board) -> None:
         self.reader = reader
@@ -134,21 +139,29 @@ class _HeadCamera:
         self.board = board
         self.last_pixels = np.zeros((0, 2))
 
-    def board_pose(self) -> np.ndarray | None:
-        """The board in the camera, from the newest frame (``None``: not seen)."""
+    def _detect(self, max_age_ms: int) -> Any:
         import cv2
 
         try:
-            frame = self.reader.read_latest(max_age_ms=1000)
+            frame = self.reader.read_latest(max_age_ms=max_age_ms)
         except Exception:  # noqa: BLE001 - no frame yet
             return None
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         detection = self.board.detect(gray)
-        if not self.board.usable(detection):
+        return detection if self.board.usable(detection) else None
+
+    def board_pose(self) -> np.ndarray | None:
+        """The board in the camera, from the newest frame (``None``: not seen)."""
+        detection = self._detect(1000)
+        if detection is None:
             return None
-        assert detection is not None
         self.last_pixels = detection.pixels
         return self.lens.board_pose(self.board.points[detection.ids], detection.pixels)
+
+    def board_pixels(self) -> np.ndarray:
+        """The board corners in a fresh frame (none: not seen)."""
+        detection = self._detect(400)
+        return np.zeros((0, 2)) if detection is None else detection.pixels
 
 
 async def _ask(prompt: str) -> str:
@@ -168,13 +181,18 @@ class RobotSession:
         board: Board,
         relay: Any,
         recorder: Any,
-        head: _HeadCamera,
+        head: _Camera,
         wrist_lens: dict[str, Lens],
         plan: RobotPlan,
         work: Path,
         say: Callable[[str], None] = print,
+        wrist: dict[str, Any] | None = None,
     ) -> None:
         self.wrist_lens = wrist_lens
+        # The wrist cameras (``board_pixels()``); without them the coverage
+        # isn't followed and nothing is added.
+        self.wrist = wrist or {}
+        self.wrist_cov: dict[str, Coverage] = {}
         self.robot = robot
         self.kin = kin
         self.tree = tree
@@ -273,7 +291,9 @@ class RobotSession:
                 "the table, then press Enter. "
             )
 
-    async def _table_phase(self, number: int, count: int, phases: list[Phase]) -> None:
+    async def _table_phase(
+        self, number: int, count: int, phases: list[Phase], last: bool = True
+    ) -> None:
         await _ask(
             f"Lay the board flat on the table in front of the robot (spot {number}: "
             "a different place and angle from before), then press Enter. "
@@ -284,42 +304,96 @@ class RobotSession:
             if getattr(self.robot, side) is None:
                 continue
             q_now = self.arms.side_q(self.arms.current(), side)
-            names = self.kin.joints[side]
-            found = await asyncio.to_thread(
-                wrist_poses,
-                self.kin,
-                side,
-                board_in_root=board,
-                board_size=self.board.size_m,
-                points=self.board.points,
-                lens=self.wrist_lens[side],
-                camera_in_gripper=self.camera_in_gripper[side],
-                table_z=self.table_z,
-                seed=dict(zip(names, q_now, strict=True)),
-                count=count,
-                rng=self.rng,
-            )
+            found = await self._plan_wrist(side, board, q_now, count=count)
             self.say(f"  {side} arm: {len(found)} wrist camera poses")
             start = time.time_ns()
-            current = self.raised[side]
-            for pose in found:
-                target = np.array([pose.joints[n] for n in names])
-                steps = route(
-                    self.kin,
-                    side,
-                    current,
-                    target,
-                    table_z=self.table_z,
-                    via=self.raised[side],
-                )
-                for i, step in enumerate(steps):
-                    # Hold still only at the pose itself, where views are taken.
-                    await self.arms.go(
-                        {side: step}, hold=None if i == len(steps) - 1 else 0.0
-                    )
-                current = target
+            current = await self._visit(side, found, self.raised[side])
+            if last:
+                current = await self._top_up(side, board, current)
             await self.arms.go({side: self.raised[side]}, hold=0.2)
             phases.append(Phase("table", start, time.time_ns(), number, side))
+
+    async def _plan_wrist(
+        self, side: str, board: np.ndarray, q_now: np.ndarray, **kw: Any
+    ) -> list[Any]:
+        names = self.kin.joints[side]
+        return await asyncio.to_thread(
+            wrist_poses,
+            self.kin,
+            side,
+            board_in_root=board,
+            board_size=self.board.size_m,
+            points=self.board.points,
+            lens=self.wrist_lens[side],
+            camera_in_gripper=self.camera_in_gripper[side],
+            table_z=self.table_z,
+            seed=dict(zip(names, q_now, strict=True)),
+            rng=self.rng,
+            **kw,
+        )
+
+    async def _visit(
+        self, side: str, poses: list[Any], current: np.ndarray
+    ) -> np.ndarray:
+        """Move one arm through wrist camera poses, holding still at each;
+        returns where the arm ends."""
+        names = self.kin.joints[side]
+        camera = self.wrist.get(side)
+        for pose in poses:
+            target = np.array([pose.joints[n] for n in names])
+            steps = route(
+                self.kin,
+                side,
+                current,
+                target,
+                table_z=self.table_z,
+                via=self.raised[side],
+            )
+            for i, step in enumerate(steps):
+                # Hold still only at the pose itself, where views are taken.
+                await self.arms.go(
+                    {side: step}, hold=None if i == len(steps) - 1 else 0.0
+                )
+            current = target
+            if camera is not None and side in self.wrist_cov:
+                pixels = await asyncio.to_thread(camera.board_pixels)
+                self.wrist_cov[side].add(pixels)
+        return current
+
+    async def _top_up(
+        self, side: str, board: np.ndarray, current: np.ndarray
+    ) -> np.ndarray:
+        """When this recording's wrist views miss image cells, add poses
+        aimed at the cells still missing."""
+        cov = self.wrist_cov.get(side)
+        if cov is None or side not in self.wrist:
+            return current
+        if not cov.cells:
+            self.say(
+                f"  The {side} wrist camera didn't see the board. Check its "
+                "lens and cable; the checks will say what is missing."
+            )
+            return current
+        if len(cov.cells) < 12 or cov.quadrants < 4:
+            self.say(
+                f"  {side} wrist camera: {len(cov.cells)} of 12 image cells, "
+                f"{cov.quadrants} of 4 quadrants. Adding views for the rest."
+            )
+            found = await self._plan_wrist(
+                side,
+                board,
+                current,
+                count=0,
+                extra=self.plan.top_up,
+                min_cells=GRID * GRID,
+                covered=set(cov.cells),
+            )
+            current = await self._visit(side, found, current)
+        self.say(
+            f"  {side} wrist camera: {len(cov.cells)} of 12 image cells, "
+            f"{cov.quadrants} of 4 quadrants"
+        )
+        return current
 
     async def record(
         self, label: str, head_count: int, wrist_count: int, placements: int
@@ -334,12 +408,18 @@ class RobotSession:
         self.say(f"Recording {label}. Raising the arms.")
         await self.arms.go(dict(self.raised))
         phases: list[Phase] = []
+        self.wrist_cov = {
+            side: Coverage(lens.width, lens.height)
+            for side, lens in self.wrist_lens.items()
+        }
         self.recorder.start_episode(f"Camera calibration, recording {label}")
         self.relay.set_raw_enabled(True)
         try:
             await self._head_phase(head_count, phases)
             for number in range(1, placements + 1):
-                await self._table_phase(number, wrist_count, phases)
+                await self._table_phase(
+                    number, wrist_count, phases, last=number == placements
+                )
         finally:
             frames, error = self.recorder.stop_capture()
             self.relay.set_raw_enabled(False)
@@ -476,9 +556,17 @@ async def run_robot_session(
         250,
     )
     solver = KinematicsSolver(cfg.kinematics)
-    head = _HeadCamera(
+    head = _Camera(
         relay.raw_cameras[head_src], _lens(scene.cameras[head_src].intrinsics), board
     )
+    wrist_lens = {
+        side: _lens(scene.cameras[src].intrinsics) for side, src in wrist_src.items()
+    }
+    wrist = {
+        side: _Camera(relay.raw_cameras[src], wrist_lens[side], board)
+        for side, src in wrist_src.items()
+        if src in relay.raw_cameras
+    }
     try:
         async with robot:
             robot.reset_command_state()
@@ -491,13 +579,11 @@ async def run_robot_session(
                 relay=relay,
                 recorder=recorder,
                 head=head,
-                wrist_lens={
-                    side: _lens(scene.cameras[src].intrinsics)
-                    for side, src in wrist_src.items()
-                },
+                wrist_lens=wrist_lens,
                 plan=plan,
                 work=work,
                 say=say,
+                wrist=wrist,
             )
             await session.record("A", plan.head_a, plan.wrist_a, 2)
             await session.record("B", plan.head_b, plan.wrist_b, 1)

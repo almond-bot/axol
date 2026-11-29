@@ -177,6 +177,109 @@ def _project(
     return px[keep]
 
 
+# A planned corner counts toward coverage only when the detector can find it:
+# the four squares around it are inside the image by this margin (px) and
+# at least this big (px per square side), and its image cell holds at least
+# _CELL_CORNERS such corners in that view.
+_EDGE_MARGIN_PX = 12.0
+_MIN_SQUARE_PX = 14.0
+_CELL_CORNERS = 3
+
+
+def _detectable(
+    lens: object, camera_in_board: np.ndarray, points: np.ndarray, square: float
+) -> np.ndarray:
+    """The board corners the detector should find in this view: in front,
+    with the four squares around each fully inside the image and big enough
+    to read. Corners at the edge of the visible board are left out, since
+    their markers are cut off."""
+    board_in_camera = np.linalg.inv(camera_in_board)
+    rot, shift = board_in_camera[:3, :3], board_in_camera[:3, 3]
+    w, h = lens.width, lens.height  # type: ignore[attr-defined]
+    m = _EDGE_MARGIN_PX
+    offsets = [(0.0, 0.0)] + [(dx, dy) for dx in (-1, 1) for dy in (-1, 1)]
+    keep = np.ones(len(points), bool)
+    projected = []
+    for dx, dy in offsets:
+        pts = (points + np.array([dx * square, dy * square, 0.0])) @ rot.T + shift
+        px = lens.project(pts)  # type: ignore[attr-defined]
+        keep &= (
+            (pts[:, 2] > 0.05)
+            & (px[:, 0] >= m)
+            & (px[:, 0] < w - m)
+            & (px[:, 1] >= m)
+            & (px[:, 1] < h - m)
+        )
+        projected.append(px)
+    centre = projected[0]
+    # The smallest diagonal of the four squares, as a side length.
+    diagonals = [np.linalg.norm(px - centre, axis=1) for px in projected[1:]]
+    side = np.min(diagonals, axis=0) / math.sqrt(2.0)
+    keep &= side >= _MIN_SQUARE_PX
+    # Far off the axis a lens model can fold back into the image, which a
+    # real image never shows: keep corners whose pixel maps back to them.
+    front = np.nonzero(keep)[0]
+    if len(front):
+        pts = points[front] @ rot.T + shift
+        back = lens.normalized(centre[front])  # type: ignore[attr-defined]
+        folded = np.linalg.norm(back - pts[:, :2] / pts[:, 2:], axis=1) > 1e-3
+        keep[front[folded]] = False
+    return centre[keep]
+
+
+def _solid(pixels: np.ndarray, width: int, height: int) -> np.ndarray:
+    """``pixels`` in the image cells that hold at least ``_CELL_CORNERS`` of
+    them: a cell one stray corner touches doesn't count as covered."""
+    if len(pixels) == 0:
+        return pixels
+    u = np.clip(pixels[:, 0] / width, 0.0, 0.999999)
+    v = np.clip(pixels[:, 1] / height, 0.0, 0.999999)
+    cell = (u * GRID).astype(int) * GRID + (v * GRID).astype(int)
+    counts = np.bincount(cell, minlength=GRID * GRID)
+    return pixels[counts[cell] >= _CELL_CORNERS]
+
+
+# Farthest off the lens axis (deg) a wrist view aims the board.
+_MAX_AIM_DEG = 75.0
+
+
+def _ray(lens: object, pixel: tuple[float, float]) -> np.ndarray:
+    """The unit direction a pixel sees, in the camera frame, at most
+    ``_MAX_AIM_DEG`` off the axis."""
+    xy = lens.normalized(np.array([pixel], float))[0]  # type: ignore[attr-defined]
+    theta = min(math.atan(math.hypot(xy[0], xy[1])), math.radians(_MAX_AIM_DEG))
+    phi = math.atan2(xy[1], xy[0])
+    return np.array(
+        [
+            math.sin(theta) * math.cos(phi),
+            math.sin(theta) * math.sin(phi),
+            math.cos(theta),
+        ]
+    )
+
+
+def _turned_to(
+    lens: object, camera: np.ndarray, pixel: tuple[float, float]
+) -> np.ndarray:
+    """``camera`` turned about its own centre so the point it looked at
+    (along +z) lands at ``pixel`` in the image (or toward it, at most
+    ``_MAX_AIM_DEG`` off the axis)."""
+    ray = _ray(lens, pixel)
+    axis = np.cross([0.0, 0.0, 1.0], ray)
+    s = float(np.linalg.norm(axis))
+    if s < 1e-9:
+        return camera
+    axis /= s
+    k = np.array(
+        [[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]]
+    )
+    # Rodrigues: the rotation that takes +z onto the ray.
+    r = np.eye(3) + s * k + (1.0 - ray[2]) * (k @ k)
+    out = camera.copy()
+    out[:3, :3] = camera[:3, :3] @ r.T
+    return out
+
+
 def wrist_poses(
     kin: object,
     side: str,
@@ -190,23 +293,39 @@ def wrist_poses(
     seed: Mapping[str, float],
     count: int,
     rng: np.random.Generator,
-    tries: int = 260,
+    tries: int = 320,
     min_corners: int = 24,
+    min_cells: int = 14,
+    extra: int = 4,
+    covered: Iterable[tuple[int, int]] = (),
 ) -> list[WristPose]:
     """``count`` reachable, varied wrist camera poses around the board.
 
     ``kin`` is an :class:`~almond_axol.synthetic.motion.ArmKinematics`;
     ``table_z`` the table top in ``root`` (every arm link stays above it).
+    Two of every three tries turn the camera so the board lands in a chosen
+    cell of the image: a wide wrist lens sees the board near its centre
+    otherwise. When ``count`` poses cover fewer than ``min_cells`` cells
+    (counting only corners the detector should find), up to ``extra`` more
+    poses are added.
+
+    ``covered``: image cells already seen. The tries aim at the other cells,
+    and poses are chosen for the cells they add (``count=0``: only poses
+    that add a cell, up to ``extra``).
     """
+    covered = set(covered)
     width, height = board_size
     board_x = board_in_root[:3, 0]
+    square = float(np.min(np.linalg.norm(points[1:] - points[0], axis=1)))
     gripper_in_camera = np.linalg.inv(camera_in_gripper)
     tool = kin.tool  # type: ignore[attr-defined]
     names = kin.joints[side]  # type: ignore[attr-defined]
     lo, hi = kin.limits[side].T  # type: ignore[attr-defined]
+    every = [(i, j) for j in range(GRID) for i in range(GRID)]
+    cells = [c for c in every if c not in covered] or every
     candidates: list[WristPose] = []
     last = dict(seed)
-    for _ in range(tries):
+    for k in range(tries):
         distance = rng.uniform(0.18, 0.42)
         angle = rng.choice([0.0, 0.0, 12.0, 20.0, 28.0, 36.0])
         azimuth = rng.uniform(0.0, 360.0)
@@ -231,6 +350,13 @@ def wrist_poses(
         t = math.radians(angle)
         direction = math.cos(t) * up + math.sin(t) * side_dir
         camera = look_at(aim + distance * direction, aim, board_x, roll)
+        if k % 3:
+            i, j = cells[(k - k // 3 - 1) % len(cells)]
+            pixel = (
+                (i + rng.uniform(0.15, 0.85)) / GRID * lens.width,  # type: ignore[attr-defined]
+                (j + rng.uniform(0.15, 0.85)) / GRID * lens.height,  # type: ignore[attr-defined]
+            )
+            camera = _turned_to(lens, camera, pixel)
         gripper = camera @ gripper_in_camera
         q, err = kin.solve(side, gripper @ tool, last, iterations=60)  # type: ignore[attr-defined]
         if err > 1e-3:
@@ -246,12 +372,15 @@ def wrist_poses(
         if not _above_table(kin, side, q, table_z):
             continue
         camera_in_board = np.linalg.inv(board_in_root) @ camera
-        pixels = _project(lens, camera_in_board, points)
+        pixels = _detectable(lens, camera_in_board, points, square)
         if len(pixels) < min_corners:
             continue
         last = q
+        pixels = _solid(pixels, lens.width, lens.height)  # type: ignore[attr-defined]
         candidates.append(WristPose(q, camera, camera_in_board, pixels))
-    return _select(candidates, count, lens)
+    return _select(
+        candidates, count, lens, min_cells=min_cells, extra=extra, covered=covered
+    )
 
 
 def _above_table(
@@ -287,11 +416,22 @@ def route(
     return [np.asarray(q_to, float)]
 
 
-def _select(candidates: list[WristPose], count: int, lens: object) -> list[WristPose]:
+def _select(
+    candidates: list[WristPose],
+    count: int,
+    lens: object,
+    *,
+    min_cells: int = 0,
+    extra: int = 0,
+    covered: Iterable[tuple[int, int]] = (),
+) -> list[WristPose]:
     """Tilted views from many sides first, then views that cover new parts
-    of the image, then the most different of the rest; in a short path."""
+    of the image, then the most different of the rest; in a short path.
+    Past ``count``, up to ``extra`` more views while fewer than
+    ``min_cells`` cells are covered. With ``covered`` cells already seen,
+    coverage comes first."""
     chosen: list[WristPose] = []
-    cov = Coverage(lens.width, lens.height)  # type: ignore[attr-defined]
+    cov = Coverage(lens.width, lens.height, set(covered))  # type: ignore[attr-defined]
 
     def is_distinct(pose: WristPose) -> bool:
         return (
@@ -300,7 +440,11 @@ def _select(candidates: list[WristPose], count: int, lens: object) -> list[Wrist
         )
 
     tilted = sorted(
-        (c for c in candidates if tilt(c.camera_in_board)[1] >= TILT_DEG + 3),
+        (
+            c
+            for c in candidates
+            if not cov.cells and tilt(c.camera_in_board)[1] >= TILT_DEG + 3
+        ),
         key=lambda c: tilt(c.camera_in_board)[2],
     )
     directions: list[float] = []
@@ -314,7 +458,15 @@ def _select(candidates: list[WristPose], count: int, lens: object) -> list[Wrist
         if len(chosen) >= min(6, count):
             break
     rest = [c for c in candidates if c not in chosen]
-    while len(chosen) < count and rest:
+
+    def wanted() -> bool:
+        if len(chosen) < count:
+            return True
+        return len(chosen) < count + extra and (
+            len(cov.cells) < min_cells or cov.quadrants < 4
+        )
+
+    while wanted() and rest:
 
         def gain(c: WristPose) -> tuple[int, float]:
             probe = Coverage(cov.width, cov.height, set(cov.cells))
@@ -334,7 +486,7 @@ def _select(candidates: list[WristPose], count: int, lens: object) -> list[Wrist
 
         rest.sort(key=gain, reverse=True)
         pick = next((c for c in rest if is_distinct(c)), None)
-        if pick is None:
+        if pick is None or (len(chosen) >= count and gain(pick)[0] == 0):
             break
         chosen.append(pick)
         cov.add(pick.pixels)

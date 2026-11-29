@@ -84,6 +84,48 @@ class PoseMeasuresTest(unittest.TestCase):
         self.assertTrue(cov.centre and cov.edge)
         self.assertEqual(len(cov.cells), 3)
 
+    def test_a_wrist_view_can_put_the_board_anywhere_in_the_image(self) -> None:
+        from almond_axol.camera_calibration.poses import _turned_to
+
+        lens = _lens(True)
+        target = np.array([0.1, -0.05, 0.0])
+        camera = look_at(
+            np.array([0.15, 0.1, 0.3]), target, np.array([1.0, 0.0, 0.0]), 20
+        )
+        # Up to 75 degrees off the axis (this lens sees past 90 at its corners).
+        for pixel in ((450.0, 330.0), (1550.0, 600.0), (960.0, 1100.0)):
+            turned = _turned_to(lens, camera, pixel)
+            np.testing.assert_allclose(turned[:3, 3], camera[:3, 3])
+            in_camera = np.linalg.inv(turned) @ np.append(target, 1.0)
+            np.testing.assert_allclose(
+                lens.project(in_camera[None, :3])[0], pixel, atol=0.5
+            )
+
+    def test_planned_coverage_counts_only_corners_the_detector_finds(self) -> None:
+        from almond_axol.camera_calibration.poses import (
+            _detectable,
+            _project,
+            _turned_to,
+        )
+
+        board = Board()
+        lens = _lens(True)
+        w, h = board.size_m
+        # The camera 0.25 m above the board's centre, turned so the board's
+        # centre lands near the image's right edge: part of it is cut off.
+        centre = np.array([w / 2, h / 2, 0.0])
+        camera = look_at(
+            centre + np.array([0.0, 0.0, -0.25]), centre, np.array([1.0, 0, 0])
+        )
+        camera = _turned_to(lens, camera, (1550.0, 600.0))
+        visible = _project(lens, camera, board.points)
+        found = _detectable(lens, camera, board.points, board.square_m)
+        self.assertGreater(len(visible), len(found))
+        self.assertGreater(len(found), 12)
+        # None of the kept corners sits at the cut edge of the board.
+        self.assertLess(found[:, 0].max(), 1920 - 12)
+        self.assertTrue(all(any(np.allclose(f, v) for v in visible) for f in found))
+
 
 class PackageTest(unittest.TestCase):
     def test_ids_count_up_per_robot_and_day(self) -> None:
@@ -543,6 +585,23 @@ class RobotSessionTest(unittest.TestCase):
                 return held[min(Head.calls // 6, len(held) - 1)]
 
         head = Head()
+
+        class Wrist:
+            """Sees the board in the image's centre at the first pose, then
+            everywhere."""
+
+            def __init__(self) -> None:
+                self.views = 0
+
+            def board_pixels(self):
+                self.views += 1
+                if self.views == 1:
+                    return np.array(
+                        [[x, y] for x in (700.0, 1200.0) for y in (450.0, 750.0)]
+                    )
+                return Head.last_pixels
+
+        said: list[str] = []
         session = robot_mod.RobotSession(
             robot=Robot(),
             solver=solver,
@@ -557,13 +616,17 @@ class RobotSessionTest(unittest.TestCase):
                 head_a=4, rate_hz=50.0, hold_s=0.02, head_timeout_s=30.0
             ),
             work=Path("."),
-            say=lambda _m: None,
+            say=said.append,
+            wrist={"left": Wrist(), "right": Wrist()},
         )
 
         def linear(_solver, a, b, **_kw):
             return [a + s * (b - a) for s in np.linspace(0, 1, 5)]
 
+        planned: list[dict] = []
+
         def poses(_kin, side, **kw):
+            planned.append({"side": side, **kw})
             q = dict(zip(kin.joints[side], READY[side], strict=True))
             return [WristPose(q, np.eye(4), np.eye(4), np.zeros((0, 2)))]
 
@@ -607,3 +670,10 @@ class RobotSessionTest(unittest.TestCase):
         # The arms end raised, out of the head camera's way.
         last_left = sent[-1][0][:7]
         np.testing.assert_allclose(last_left, session.raised["left"], atol=1e-5)
+        # Each wrist camera saw 4 image cells at its planned pose, so views
+        # aimed at the other cells were added; they filled the image.
+        added = [c for c in planned if c.get("count") == 0]
+        self.assertEqual([c["side"] for c in added], ["left", "right"])
+        self.assertEqual(len(added[0]["covered"]), 4)
+        self.assertEqual({len(c.cells) for c in session.wrist_cov.values()}, {16})
+        self.assertEqual(sum("Adding views" in m for m in said), 2)

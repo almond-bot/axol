@@ -67,10 +67,28 @@ class Lens:
 
         pts = np.asarray(pixels, dtype=np.float64).reshape(-1, 1, 2)
         if self.fisheye:
-            out = cv2.fisheye.undistortPoints(pts, self.k, self.d)
-        else:
-            out = cv2.undistortPoints(pts, self.k, self.d)
-        return out.reshape(-1, 2)
+            return self._fisheye_normalized(pts.reshape(-1, 2))
+        return cv2.undistortPoints(pts, self.k, self.d).reshape(-1, 2)
+
+    def _fisheye_normalized(self, pts: np.ndarray) -> np.ndarray:
+        """The equidistant model inverted with Newton's method. OpenCV's
+        fisheye undistortion stops converging past about 75 degrees off the
+        axis, which a wide wrist lens reaches inside its image."""
+        k, d = self.k, self.d
+        y = (pts[:, 1] - k[1, 2]) / k[1, 1]
+        x = (pts[:, 0] - k[0, 2] - k[0, 1] * y) / k[0, 0]
+        theta_d = np.hypot(x, y)
+        theta = theta_d.copy()
+        k1, k2, k3, k4 = (float(v) for v in d[:4])
+        for _ in range(20):
+            t2 = theta * theta
+            f = theta * (1 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4)))) - theta_d
+            df = 1 + t2 * (3 * k1 + t2 * (5 * k2 + t2 * (7 * k3 + t2 * 9 * k4)))
+            theta = np.clip(theta - f / df, 0.0, np.pi / 2 - 1e-6)
+        scale = np.ones_like(theta_d)
+        moved = theta_d > 1e-12
+        scale[moved] = np.tan(theta[moved]) / theta_d[moved]
+        return np.stack([x * scale, y * scale], axis=1)
 
     def board_pose(
         self, object_points: np.ndarray, pixels: np.ndarray
@@ -97,9 +115,13 @@ class Lens:
             useExtrinsicGuess=True,
             flags=cv2.SOLVEPNP_ITERATIVE,
         )
-        if not ok or float(tvec.reshape(-1)[2]) <= 0:
+        if not ok:
             return None
         out = np.eye(4)
         out[:3, :3] = cv2.Rodrigues(rvec)[0]
         out[:3, 3] = tvec.reshape(3)
+        # Every corner seen is in front of the lens. (The board's origin can
+        # be behind it when the board is far off the axis of a wide lens.)
+        if np.any(obj @ out[:3, :3].T[:, 2] + out[2, 3] <= 0):
+            return None
         return out
