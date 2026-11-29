@@ -824,6 +824,31 @@ class SceneTest(unittest.TestCase):
         )
         self.assertEqual(camera_topic("side", None), "/side")
 
+    def test_classic_robots_record_with_camera_frames(self) -> None:
+        from almond_axol.constants import camera_urdf_path
+        from almond_axol.recording.mcap.urdf_tree import UrdfTree
+
+        # The classic model has no camera frames, so its episodes use the
+        # standalone model: the same arms, with the head and wrist cameras.
+        self.assertEqual(
+            camera_urdf_path(AxolModel.CLASSIC), urdf_path(AxolModel.STANDALONE)
+        )
+        self.assertEqual(
+            camera_urdf_path(AxolModel.MOBILE, gripper="parcel_v1"),
+            urdf_path(AxolModel.MOBILE, gripper="parcel_v1"),
+        )
+        self.assertEqual(
+            camera_urdf_path(AxolModel.OX_CART, gripper="parcel_v1"),
+            urdf_path(AxolModel.OX_CART),
+        )
+        tree = UrdfTree.load(camera_urdf_path(AxolModel.CLASSIC))
+        for link in (
+            "head_camera_left_optical",
+            "left_wrist_camera_optical",
+            "right_wrist_camera_optical",
+        ):
+            self.assertTrue(tree.has_link(link), link)
+
     def test_factory_stereo_replaces_the_cad_right_eye(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / f"SN{HEAD_SERIAL}.conf").write_text(HEAD_CONF)
@@ -2351,6 +2376,54 @@ class JointZeroEpisodeTest(unittest.TestCase):
         results = self._record_and_check(set(self.readers))
         self.assertEqual(self._meta()["joint_zero"]["status"], "no record")
         self.assertEqual(results["joint zero"].status, "WARN")
+
+
+class HardwareEpisodeTest(unittest.TestCase):
+    """Episodes name each part's hardware ID and firmware, and attach the
+    hardware record."""
+
+    tearDown = SessionTest.tearDown
+    _record = SessionTest._record
+    _record_and_check = SessionTest._record_and_check
+    _meta = JointZeroEpisodeTest._meta
+
+    def setUp(self) -> None:
+        from almond_axol.robot import hardware_ids
+        from almond_axol.synthetic.episode import synthetic_hardware
+
+        SessionTest.setUp(self)  # type: ignore[arg-type]
+        self.session.config["gripper"] = "parallel"
+        self.doc = synthetic_hardware("HUB123")
+        self.session.hardware = self.doc
+        self.session._hardware_raw = hardware_ids.to_json(self.doc)
+
+    def test_the_ids_are_recorded(self) -> None:
+        results = self._record_and_check(set(self.readers))
+        hw = self._meta()["hardware"]
+        self.assertEqual(hw["status"], "read")
+        self.assertEqual(hw["robot.serial"], "HUB123")
+        self.assertEqual(hw["left_gripper.id"], self.doc["left_gripper"]["id"])
+        self.assertTrue(hw["right_gripper.id"].startswith("DM-"))
+        self.assertTrue(hw["jelly_base.id"].startswith("JB-"))
+        self.assertTrue(hw["left_arm.id"].startswith("ARM-"))
+        self.assertIn("wrist_2=DM-", hw["left_arm.motors"])
+        self.assertEqual(hw["lift.firmware"], "0.9")
+        for name in (
+            "hardware: left arm",
+            "hardware: left gripper",
+            "hardware: right gripper",
+            "hardware: Jelly base",
+            "hardware: lift",
+            "hardware record",
+        ):
+            self.assertEqual(results[name].status, "PASS", name)
+
+    def test_not_read(self) -> None:
+        self.session.hardware = None
+        self.session._hardware_raw = b""
+        results = self._record_and_check(set(self.readers))
+        self.assertEqual(self._meta()["hardware"]["status"], "not read")
+        self.assertEqual(results["hardware IDs"].status, "WARN")
 
 
 class EpisodeMetadataTest(unittest.TestCase):

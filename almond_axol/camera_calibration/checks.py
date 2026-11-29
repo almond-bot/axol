@@ -19,6 +19,12 @@ The head pair's cross-camera error predicts each eye's corners from the
 other eye's view through the factory stereo transform. The repeatability
 check fits Recording B on its own and compares it with A; A's values are
 never replaced.
+
+The factory intrinsics check (:func:`intrinsics_validation`) tests each
+lens on its own: the board's pose is fitted to each of Recording B's views
+separately with the factory lens held fixed, so its errors include no joint
+angle or camera mount. With the head pair's cross-camera error it gives the
+factory values their own PASS or FAIL.
 """
 
 from __future__ import annotations
@@ -247,6 +253,63 @@ def camera_errors(
         )
         stats["table_views"] = kinds["table"]
         stats["head_views"] = kinds["head"]
+        out[key] = stats
+    return out
+
+
+def view_pose(lens: Lens, points: np.ndarray, pixels: np.ndarray) -> np.ndarray | None:
+    """The board's pose in one view with the lens held fixed: the pose whose
+    projection best fits the view's corners, in image pixels."""
+    from scipy.optimize import least_squares
+
+    from .solve import _exp
+
+    start = lens.board_pose(points, pixels)
+    if start is None or len(pixels) < 4:
+        return None
+
+    def pose_of(x: np.ndarray) -> np.ndarray:
+        pose = start.copy()
+        pose[:3, :3] = start[:3, :3] @ _exp(x[:3])
+        pose[:3, 3] = start[:3, 3] + x[3:]
+        return pose
+
+    def residuals(x: np.ndarray) -> np.ndarray:
+        pose = pose_of(x)
+        px = lens.project(points @ pose[:3, :3].T + pose[:3, 3])
+        return (px - pixels).reshape(-1)
+
+    fit = least_squares(residuals, np.zeros(6), method="lm")
+    return pose_of(fit.x)
+
+
+def lens_errors(recording: Recording, board: Board) -> dict[str, dict[str, Any]]:
+    """Per camera: corner errors with the factory lens held fixed and the
+    board's pose fitted to each view on its own."""
+    out: dict[str, dict[str, Any]] = {}
+    for key, frames in recording.frames.items():
+        lens = recording.lenses.get(key)
+        if lens is None:
+            continue
+        errors: list[np.ndarray] = []
+        edge: list[np.ndarray] = []
+        for frame in frames:
+            pts = board.points[frame.detection.ids]
+            pose = view_pose(lens, pts, frame.detection.pixels)
+            if pose is None:
+                continue
+            px = lens.project(pts @ pose[:3, :3].T + pose[:3, 3])
+            e = np.linalg.norm(px - frame.detection.pixels, axis=1)
+            errors.append(e)
+            edge.append(e[in_edge(frame.detection.pixels, lens.width, lens.height)])
+        all_e = np.concatenate(errors) if errors else np.zeros(0)
+        edge_e = np.concatenate(edge) if edge else np.zeros(0)
+        stats = _stats(all_e)
+        stats["views"] = len(errors)
+        stats["edge_corners"] = int(len(edge_e))
+        stats["edge_p95_px"] = (
+            float(np.percentile(edge_e, 95)) if len(edge_e) else math.nan
+        )
         out[key] = stats
     return out
 
@@ -514,3 +577,158 @@ def judge(
         True,
     )
     return out
+
+
+def _finite(value: Any, digits: int = 4) -> float | None:
+    """A JSON-safe number: rounded, or ``None`` for a missing one."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(out, digits) if math.isfinite(out) else None
+
+
+def intrinsics_validation(
+    limits: ProcedureLimits,
+    *,
+    lens_b: Mapping[str, Mapping[str, Any]],
+    counts_b: Mapping[str, Mapping[str, Any]],
+    cross_b: Mapping[str, Any],
+    cameras: Iterable[str],
+) -> tuple[list[Check], dict[str, Any]]:
+    """The factory intrinsics and head stereo check, on Recording B.
+
+    Per camera: the lens on its own (:func:`lens_errors`) against the
+    reprojection limits, and B's views (distinct poses, tilted views, image
+    coverage). The head pair: the cross-camera error through the factory
+    stereo transform. Returns the per-camera checks (the head pair's are
+    already among :func:`judge`'s) and the block saved with the calibration.
+    """
+    L = limits
+    checks: list[Check] = []
+    per_camera: dict[str, Any] = {}
+    for key in cameras:
+        e = lens_b.get(key, {})
+        b = counts_b.get(key, {})
+
+        def num(name: str, e: Mapping[str, Any] = e) -> float:
+            value = e.get(name)
+            return float(value) if value is not None else math.nan
+
+        med, p95, w3, edge = (
+            num(k) for k in ("median_px", "p95_px", "within_3px", "edge_p95_px")
+        )
+        edge_n = int(e.get("edge_corners", 0))
+        poses = int(b.get("distinct_poses", 0))
+        tilted = int(b.get("tilted_views", 0))
+        cells, quads = int(b.get("coverage_cells", 0)), int(b.get("quadrants", 0))
+        own = [
+            Check(
+                "factory intrinsics: reprojection median",
+                key,
+                f"{med:.3f} px",
+                f"<= {L.median_px} px",
+                med <= L.median_px,
+            ),
+            Check(
+                "factory intrinsics: reprojection p95",
+                key,
+                f"{p95:.3f} px",
+                f"<= {L.p95_px} px",
+                p95 <= L.p95_px,
+            ),
+            Check(
+                "factory intrinsics: corners within 3 px",
+                key,
+                f"{100 * w3:.1f}%",
+                f">= {100 * L.within_3px:g}%",
+                w3 >= L.within_3px,
+            ),
+            Check(
+                "factory intrinsics: edge-region p95",
+                key,
+                f"{edge:.3f} px ({edge_n} corners)",
+                f"<= {L.edge_p95_px} px",
+                bool(edge_n) and edge <= L.edge_p95_px,
+            ),
+            Check(
+                "factory intrinsics: distinct poses (B)",
+                key,
+                str(poses),
+                f">= {L.distinct_b}",
+                poses >= L.distinct_b,
+            ),
+            Check(
+                "factory intrinsics: tilted views (B)",
+                key,
+                str(tilted),
+                f">= {L.tilted}",
+                tilted >= L.tilted,
+            ),
+            Check(
+                "factory intrinsics: image coverage (B)",
+                key,
+                f"{cells} of 16 cells, {quads} quadrants",
+                f">= {L.coverage_cells} cells, all 4 quadrants",
+                cells >= L.coverage_cells and quads == 4,
+            ),
+        ]
+        checks += own
+        per_camera[key] = {
+            "views": int(e.get("views", 0)),
+            "distinct_poses": poses,
+            "tilted_views": tilted,
+            "coverage_cells": cells,
+            "quadrants": quads,
+            "corners": int(e.get("corners", 0)),
+            "median_px": _finite(med),
+            "p95_px": _finite(p95),
+            "rms_px": _finite(e.get("rms_px")),
+            "within_3px": _finite(w3),
+            "edge_corners": edge_n,
+            "edge_p95_px": _finite(edge),
+            "result": "PASS" if all(c.passed for c in own) else "FAIL",
+        }
+    results = [c["result"] for c in per_camera.values()]
+    head_pair: dict[str, Any] | None = None
+    if cross_b:
+        n = int(cross_b.get("simultaneous_views", 0))
+        cm = float(cross_b.get("cross_median_px", math.nan))
+        cp = float(cross_b.get("cross_p95_px", math.nan))
+        ok = n >= L.simultaneous_b and cm <= L.cross_median_px and cp <= L.cross_p95_px
+        head_pair = {
+            "simultaneous_views": n,
+            "cross_median_px": _finite(cm),
+            "cross_p95_px": _finite(cp),
+            "epipolar_median_px": _finite(cross_b.get("epipolar_median_px")),
+            "epipolar_p95_px": _finite(cross_b.get("epipolar_p95_px")),
+            "result": "PASS" if ok else "FAIL",
+        }
+        results.append(head_pair["result"])
+    block: dict[str, Any] = {
+        "result": "PASS" if results and all(r == "PASS" for r in results) else "FAIL",
+        "recording": "B",
+        "method": (
+            "The factory intrinsics and head stereo transform are held fixed. "
+            "The board's pose is fitted to each view of Recording B on its own, "
+            "so each camera's errors test its lens alone. The head pair's error "
+            "predicts each eye's corners from the other eye's view of the same "
+            "moment through the factory stereo transform."
+        ),
+        "limits": {
+            "median_px": L.median_px,
+            "p95_px": L.p95_px,
+            "within_3px": L.within_3px,
+            "edge_p95_px": L.edge_p95_px,
+            "edge_region": "outer 20% of the image",
+            "distinct_poses": L.distinct_b,
+            "tilted_views": L.tilted,
+            "coverage_cells": L.coverage_cells,
+            "simultaneous_views": L.simultaneous_b,
+            "cross_median_px": L.cross_median_px,
+            "cross_p95_px": L.cross_p95_px,
+        },
+        "cameras": per_camera,
+        **({"head_pair": head_pair} if head_pair is not None else {}),
+    }
+    return checks, block

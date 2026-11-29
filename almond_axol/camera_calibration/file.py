@@ -26,8 +26,10 @@ measured frames are listed; everything else comes from the URDF.
 
 ``camera_serial`` (optional) names the camera that was measured. A transform
 whose camera has since been swapped is not used. ``due_at`` (optional) is when
-the calibration expires: after it, the file is not used. Other keys (the
-board, the per-camera report) are informational.
+the calibration expires: after it, the file is not used.
+``intrinsics_validation`` (optional) is the factory intrinsics check's numbers
+and its ``result`` (``PASS`` or ``FAIL``); episodes record the result. Other
+keys (the board, the per-camera report) are informational.
 """
 
 from __future__ import annotations
@@ -93,6 +95,10 @@ class CameraCalibration:
     # ({side: zero ID}, see almond_axol.robot.joint_zero); empty when the
     # file doesn't say.
     joint_zero: Mapping[str, str] = field(default_factory=dict)
+    # The factory intrinsics check's result (``PASS`` or ``FAIL``), with the
+    # file's whole ``intrinsics_validation`` block; empty when it has none.
+    intrinsics_validation: str = ""
+    intrinsics_validation_block: Mapping[str, Any] = field(default_factory=dict)
 
     def problem_for(
         self, robot_serial: str | None, now: datetime | None = None
@@ -244,7 +250,19 @@ def parse(raw: bytes, path: Path) -> CameraCalibration:
         sha256=hashlib.sha256(raw).hexdigest(),
         due_at=due_at,
         joint_zero=_joint_zero(doc.get("joint_zero")),
+        **_intrinsics_validation(doc.get("intrinsics_validation")),
     )
+
+
+def _intrinsics_validation(value: Any) -> dict[str, Any]:
+    """The ``intrinsics_validation`` fields of a parsed file."""
+    if not isinstance(value, Mapping):
+        return {}
+    result = value.get("result")
+    return {
+        "intrinsics_validation": result if result in ("PASS", "FAIL") else "",
+        "intrinsics_validation_block": dict(value),
+    }
 
 
 def _joint_zero(value: Any) -> dict[str, str]:

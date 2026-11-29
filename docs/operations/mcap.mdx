@@ -161,7 +161,7 @@ Browser versions of Foxglove play H.265 only on computers with hardware H.265 de
 
 | What | Source |
 |---|---|
-| Intrinsics (`camera_info`) | Each camera's ZED factory calibration, scaled to the recorded size. The head camera uses `plumb_bob`. A fisheye calibration, as on the wrist cameras, uses `equidistant`. |
+| Intrinsics (`camera_info`) | Each camera's ZED factory calibration, scaled to the recorded size. The head camera uses `rational_polynomial` when its factory calibration has six radial terms, as the ZED X Mini's does, and `plumb_bob` otherwise. A fisheye calibration, as on the wrist cameras, uses `equidistant`. Each [camera calibration](/operations/camera-calibration#factory-intrinsics-check) checks them on a test recording. |
 | Head stereo baseline | The head camera's factory calibration. It places `head_camera_right_optical` relative to `head_camera_left_optical`. |
 | Camera mounts | The robot's [camera calibration](/operations/camera-calibration) when it has one. Otherwise the URDF's camera frames, from the CAD of the mounts and the cameras. |
 | Head camera IMU | The head camera's factory camera-to-IMU transform. |
@@ -187,6 +187,8 @@ The `calibration` metadata says what was used:
 | `calibration_skipped` | Transforms in the file that were not used, and why. |
 | `tf_sources` | The source of every `/tf_static` transform: `calibration`, `zed_factory`, `urdf`, `gripper_model`, or `urdf_at_zero` for a moving joint nothing measures. |
 | `<camera>.extrinsics` | The source of each camera's mount. |
+| `joint_offsets_rad` | Always `{}`. Joint positions are not corrected: they come from the arms' own [zeros](#joint-zero). |
+| `intrinsics_validation`, `intrinsics_validation_id` | `PASS` or `FAIL` from the calibration's check of the factory intrinsics and head stereo, and that calibration's ID. Empty when no calibration was used. |
 
 ### Frames
 
@@ -229,6 +231,7 @@ Each file has these metadata records.
 | `recording` | Frame counts, measured frame rate, gaps and missing frames for each camera with its serial and frame, joint sample counts, the IMU's frame and serial, the frames `/ee_pose` and `/ee_target` are for (`ee_frames`), and the clock offset |
 | `calibration` | The camera calibration used (see [Camera mounts](#camera-mounts)), and each camera's factory calibration file with its name, SHA-256 and date (`intrinsics_id`, `intrinsics_date`) |
 | `joint_zero` | The joint zeroing each arm was on (see [Joint zero](#joint-zero)) |
+| `hardware` | Each part's hardware ID and firmware (see [Hardware IDs](#hardware-ids)) |
 | `custom` | The **Episode metadata** pairs, when there are any |
 
 A camera that drops an exposure leaves a gap, counted in `recording` as `gaps` and `missing_frames`.
@@ -248,6 +251,27 @@ Joint angles, the TCP frames and the wrist camera mounts all depend on where eac
 | `camera_calibration` | `same` when both arms are on the zeroing the camera calibration was made with. `changed` names each arm re-zeroed since. `unknown` when that isn't recorded. Empty without a camera calibration. |
 
 When an arm is re-zeroed after the cameras were calibrated, episodes still use the calibration. Collect data logs a warning and `axol mcap.check` warns. Calibrate the cameras again.
+
+### Hardware IDs
+
+When Collect data brings up the robot, it reads an ID or firmware version from each part. Each episode attaches them as `hardware.json`, and the `hardware` metadata lists them:
+
+| Key | Contents |
+|---|---|
+| `robot.serial`, `robot.hub_firmware` | The Axol hub's serial, which names the robot, and its firmware. |
+| `left_arm.id`, `right_arm.id` | The arm's ID, made from its `wrist_2` and `wrist_3` motor IDs. |
+| `left_arm.motors`, `right_arm.motors` | Each joint's motor: its model and firmware, or its motor ID and firmware. |
+| `left_gripper.id`, `left_gripper.firmware`, `left_gripper.type` | The gripper's ID (its motor's ID), firmware and type. The same for `right_gripper`. |
+| `jelly_base.id`, `jelly_base.firmware`, `jelly_base.wheels` | Jelly's base ID, made from its four wheel motor IDs, its wheel motor firmware, and each wheel's motor ID. |
+| `lift.firmware`, `lift.build_id` | The lift board's firmware version and build. |
+| `devices` | The hardware ID of each device the commands name in `target_device_id`, such as `left_gripper=DM-3F9A21C4B7E0`. |
+| `id_method` | How the IDs are made. |
+| `file`, `file_sha256` | The attached record's name and SHA-256. |
+| `read_at` | When the parts were read. |
+
+The grippers, the wheels and the wrist joints use Damiao motors, which have no serial number. Each one gets an ID such as `DM-3F9A21C4B7E0` from the factory calibration stored in it: its encoder compensation and the resistance, inductance and flux linkage measured on that motor. The ID stays the same across power cycles and zeroing. It changes only if the motor is recalibrated with Damiao's tool or its driver board is replaced. Replacing a wheel changes the base ID, and replacing a wrist motor changes the arm ID. The per-motor IDs show which part changed.
+
+Run [`axol motor.info`](/cli/motor-info) to see a motor's ID.
 
 ## Base odometry
 

@@ -186,7 +186,7 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
         camera_specs,
         run_live,
     )
-    from ..constants import AxolModel, urdf_arm_joint_names, urdf_path
+    from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
     from ..settings import resolve_gripper, resolve_robot_model
@@ -208,9 +208,7 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
         )
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    tree = UrdfTree.load(
-        urdf_path(model, gripper=gripper if model is AxolModel.MOBILE else "parallel")
-    )
+    tree = UrdfTree.load(camera_urdf_path(model, gripper=gripper))
     stereo = stereo_serials()
     specs, problems = camera_specs(tree, dict(cfg.cameras), stereo, SETTINGS_DIR)
     for problem in problems:

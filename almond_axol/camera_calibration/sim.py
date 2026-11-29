@@ -79,7 +79,7 @@ class SimOptions:
     head_b: int = 14
     # Wrist poses per arm per placement.
     wrist_a: int = 11
-    wrist_b: int = 12
+    wrist_b: int = 16
 
 
 def _lens(spec: Any) -> Lens:
@@ -395,7 +395,7 @@ class CalibrationSim:
             tick_ring_keys,
         )
         from ..recording.mcap.scene import imu_topic
-        from ..synthetic.episode import _PlaybackReader
+        from ..synthetic.episode import _PlaybackReader, synthetic_hardware
         from ..video.shm_frames import SnapshotReader, SnapshotWriter
 
         timeline = self._timeline(plan, start_board)
@@ -425,6 +425,7 @@ class CalibrationSim:
                 # No calibration file: recordings place the cameras from CAD.
                 "camera_calibration_path": str(self.work / "no_calibration.json"),
                 "joint_zero_path": str(self.rig.joint_zero_path),
+                "hardware": synthetic_hardware(self.synthetic.robot_serial),
                 "teleop_hz": CONTROL_HZ,
                 "episode_metadata": {
                     "calibration_recording": label,

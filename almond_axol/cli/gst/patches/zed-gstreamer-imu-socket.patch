@@ -225,7 +225,7 @@ index 8c9e416..9dd6f44 100644
 +            batch.push_back(data);
 +        }
 +    }
-+    for (const sl::SensorsData &data : batch) {
++    for (sl::SensorsData &data : batch) {
 +        if (!data.imu.is_available) {
 +            continue;
 +        }

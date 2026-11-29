@@ -30,6 +30,7 @@ never leaves a file that looks complete.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import multiprocessing
 import os
@@ -45,7 +46,7 @@ from typing import Any
 import numpy as np
 
 from ...camera_calibration.file import DEFAULT_PATH as DEFAULT_CALIBRATION_PATH
-from ...robot import joint_zero
+from ...robot import hardware_ids, joint_zero
 from ...video.shm_frames import SnapshotReader, SnapshotWriter
 from .episode import FORMAT_VERSION, EpisodeRecording, iso_utc
 from .rings import (
@@ -165,6 +166,12 @@ class McapSession:
         self.joint_zero_path = Path(zero_path).expanduser() if zero_path else None
         self.zero: joint_zero.ZeroState | None = None
         self._zero_note: str | None = None
+        # Each part's hardware ID and firmware, read at the robot's bring-up
+        # (almond_axol.robot.hardware_ids.document); attached to every episode.
+        self.hardware: dict[str, Any] | None = config.get("hardware") or None
+        self._hardware_raw = (
+            hardware_ids.to_json(self.hardware) if self.hardware else b""
+        )
         # The frame each IMU topic is written in this episode.
         self.imu_frames: dict[str, str] = {}
         self._calibration_note: str | None = None
@@ -307,6 +314,13 @@ class McapSession:
                 joint_zero.FILE_NAME,
                 "application/json",
                 self.zero.raw,
+                self.episode.stamp(start_perf),
+            )
+        if self._hardware_raw:
+            self.episode.file.attachment(
+                hardware_ids.FILE_NAME,
+                "application/json",
+                self._hardware_raw,
                 self.episode.stamp(start_perf),
             )
         self._stop.clear()
@@ -636,6 +650,12 @@ class McapSession:
             "joint_zero": joint_zero.episode_metadata(
                 self.zero or self._joint_zero(), self._calibration_zero()
             ),
+            "hardware": hardware_ids.episode_metadata(
+                self.hardware,
+                hashlib.sha256(self._hardware_raw).hexdigest()
+                if self._hardware_raw
+                else "",
+            ),
             **({"custom": custom} if custom else {}),
         }
 
@@ -684,7 +704,21 @@ def calibration_metadata(
             f"{renamed.get(child, child)}={src}" for child, src in sources.items()
         ),
         "urdf_sha256": scene.urdf_sha256,
+        # No joint offsets are applied: joint positions come from the arms'
+        # own end-stop zeros (see the joint_zero record).
+        "joint_offsets_rad": "{}",
         "intrinsics": "ZED factory calibration",
+        # The calibration's check of the factory intrinsics and head stereo
+        # (PASS or FAIL; empty without a calibration or with a file that
+        # has no such check).
+        "intrinsics_validation": (
+            used.intrinsics_validation if used is not None else ""
+        ),
+        "intrinsics_validation_id": (
+            used.calibration_id
+            if used is not None and used.intrinsics_validation
+            else ""
+        ),
         "intrinsics_id": digest.hexdigest()[:16],
         "intrinsics_date": (iso_utc(int(newest * 1e9)) if newest is not None else ""),
         "head_stereo": scene.stereo_source or "CAD baseline from the URDF",

@@ -72,7 +72,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Self
+from typing import Any, Self
 
 import numpy as np
 
@@ -296,6 +296,10 @@ class Axol(RobotBase):
         # it nothing has been enabled, after it the joints *not* listed were
         # found holding and must survive a failed bring-up untouched.
         self._enable_cold: list[tuple[str, Motor]] | None = None
+        # ``{side: {"arm": ..., "gripper": ...}}``: each arm's motor models,
+        # firmware and Damiao IDs, read at the last bring-up (see
+        # almond_axol.robot.hardware_ids); empty until then.
+        self.hardware_ids: dict[str, Any] = {}
         self._loop_hz = loop_hz
         self._watchdog_ms = watchdog_ms
         self._max_vel = max_vel
@@ -624,6 +628,10 @@ class Axol(RobotBase):
             # next config, whose shoulder defaults depend on it.
             note_motor_models("left" if side == 0 else "right", arm.motors)
 
+        # Each part's hardware ID and firmware, read while the bus is still
+        # quiet; episodes record them. Never fails the bring-up.
+        self.hardware_ids = await self._read_hardware_ids()
+
         # Gripper bring-up runs from Python while the bus is still quiet —
         # the exact classic flow (enable/calibrate or attach/restore) the
         # core can't do. The core then streams its POSITION_FORCE commands.
@@ -807,6 +815,20 @@ class Axol(RobotBase):
                     f"rt: incomplete arm telemetry from the core after {timeout:.1f} s"
                 )
             await asyncio.sleep(0.02)
+
+    async def _read_hardware_ids(self) -> dict[str, Any]:
+        """Each arm's motor models, firmware and Damiao IDs (the gripper's
+        among them), from Python's drivers on the quiet bus."""
+        from ..robot import hardware_ids
+
+        out: dict[str, Any] = {}
+        for side, arm in self._arms():
+            label = "left" if side == 0 else "right"
+            try:
+                out[label] = await hardware_ids.read_arm(arm)
+            except Exception:  # noqa: BLE001 - IDs are informational
+                _logger.exception("rt: could not read the %s arm's hardware IDs", label)
+        return out
 
     async def _bring_up_gripper(self, arm: AxolArm) -> None:
         """The classic gripper bring-up (see ``AxolArm.enable``), standalone.

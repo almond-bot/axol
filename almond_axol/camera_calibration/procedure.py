@@ -6,7 +6,10 @@
    Recording B is examined.
 3. Check Recording B with A's values held fixed (:mod:`.checks`), and fit B
    on its own for the repeatability check.
-4. Write the evidence package; on PASS, the calibration file.
+4. Check the factory intrinsics and head stereo on Recording B, each view
+   fitted on its own with the factory values held fixed.
+5. Write the evidence package; on PASS, the calibration file. Both carry
+   the factory intrinsics check's numbers and its PASS or FAIL.
 
 The same code runs on recordings from a robot and from the sim.
 """
@@ -29,7 +32,9 @@ from .checks import (
     Rig,
     camera_errors,
     cross_camera,
+    intrinsics_validation,
     judge,
+    lens_errors,
     placements,
     view_counts,
 )
@@ -73,6 +78,8 @@ class SessionResult:
     mounts: dict[str, np.ndarray]
     file: Path | None
     notes: list[str] = field(default_factory=list)
+    # The factory intrinsics check's block (see checks.intrinsics_validation).
+    intrinsics: dict[str, Any] = field(default_factory=dict)
 
 
 def specs_for(recording: Recording, tree: Any) -> dict[str, CameraSpec]:
@@ -217,6 +224,12 @@ def run(
         cad=cad,
         cameras=cameras,
     )
+    progress("Checking the factory intrinsics on Recording B")
+    lens_b = lens_errors(rec_b, board)
+    intrinsics_checks, validation = intrinsics_validation(
+        limits, lens_b=lens_b, counts_b=counts_b, cross_b=cross_b, cameras=cameras
+    )
+    outcome.checks.extend(intrinsics_checks)
     same_mode = rec_a.intrinsics == rec_b.intrinsics
     outcome.add(
         "image mode",
@@ -259,6 +272,7 @@ def run(
         board=_board_identity(board),
         package=str(folder),
         joint_zero=zero,
+        intrinsics_validation=validation,
     )
     # A session that fitted nothing has no transforms, so no file to write.
     file_in_package = (
@@ -303,6 +317,8 @@ def run(
                     "file_sha256", ""
                 ),
             },
+            # Each part's hardware ID and firmware, as Recording A names them.
+            "hardware": rec_a.metadata.get("hardware", {}),
             **dict(identity or {}),
         },
         "intrinsics": {
@@ -316,6 +332,7 @@ def run(
             }
             for camera, data in rec_a.intrinsics.items()
         },
+        "intrinsics_validation": validation,
         "transforms": {
             "convention": (
                 "child pose in parent: translation in metres, unit quaternion "
@@ -340,13 +357,16 @@ def run(
                 "file": stored_b.name,
                 "recording_id": rec_b.recording_id,
                 "sha256": rec_b.sha256,
-                "used_for": "checking (and the repeatability fit)",
+                "used_for": (
+                    "checking, the factory intrinsics check and the repeatability fit"
+                ),
             },
         },
         "detected_corners": {"A": "corners_A.json", "B": "corners_B.json"},
         "imu_samples": "the /head/imu topic of each recording",
         "metrics": {
             "per_camera_B": errors_b,
+            "lens_only_B": lens_b,
             "views_A": counts_a,
             "views_B": counts_b,
             "head_pair_A": cross_a,
@@ -367,8 +387,10 @@ def run(
         "statement": (
             f"The calibrated values were fitted on Recording A only and locked at "
             f"{locked['locked_at']} (locked_A.json, SHA-256 {locked_sha}) before "
-            "Recording B was examined. Recording B was used only to check them and "
-            "for the separate repeatability fit; its values replace nothing."
+            "Recording B was examined. Recording B was used only to check them, "
+            "to check the factory intrinsics and head stereo with those values "
+            "held fixed, and for the separate repeatability fit; its values "
+            "replace nothing."
         ),
         "calibration_file": file_in_package.name if file_in_package else None,
         "notes": notes,
@@ -378,7 +400,7 @@ def run(
     if passed and entries and calibration_path is not None:
         written = write(doc, calibration_path)
     return SessionResult(
-        passed, calibration_id, folder, outcome, mounts_a, written, notes
+        passed, calibration_id, folder, outcome, mounts_a, written, notes, validation
     )
 
 
@@ -457,6 +479,11 @@ def report(result: SessionResult) -> list[str]:
             f"  {mark}  {check.camera}: {check.name}: {check.value} ({check.limit})"
         )
     lines += [f"  {note}" for note in result.notes]
+    if result.intrinsics:
+        lines.append(
+            f"Factory intrinsics and head stereo on Recording B: "
+            f"{result.intrinsics.get('result', 'FAIL')}."
+        )
     lines.append(f"Evidence package: {result.package}")
     if result.file is not None:
         lines.append(f"Saved the calibration to {result.file}.")

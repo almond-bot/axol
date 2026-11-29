@@ -298,6 +298,27 @@ class ProcedureTest(unittest.TestCase):
         self.assertGreater(errors["head_left"]["p95_px"], 5.0)
         self.assertLess(errors["left_wrist"]["p95_px"], 0.05)
 
+    def test_the_lens_check_ignores_mounts_and_joints(self) -> None:
+        from dataclasses import replace
+
+        from almond_axol.camera_calibration.checks import lens_errors
+
+        errors = lens_errors(self.recording, self.board)
+        for key, stats in errors.items():
+            self.assertEqual(stats["views"], len(self.recording.frames[key]), key)
+            self.assertLess(stats["p95_px"], 0.01, key)
+        # A wrist reading that is off (a joint or the mount) moves the whole
+        # view, which the per-view fit absorbs: only the lens is tested.
+        # A lens that is off shows.
+        wrong = dict(self.recording.lenses)
+        lens = wrong["left_wrist"]
+        k = lens.k.copy()
+        k[0, 0] *= 1.02
+        wrong["left_wrist"] = replace(lens, k=k)
+        errors = lens_errors(replace(self.recording, lenses=wrong), self.board)
+        self.assertGreater(errors["left_wrist"]["p95_px"], 0.5)
+        self.assertLess(errors["right_wrist"]["p95_px"], 0.01)
+
 
 class JudgeTest(unittest.TestCase):
     def test_every_limit_is_judged(self) -> None:
@@ -352,6 +373,98 @@ class JudgeTest(unittest.TestCase):
         self.assertIn(("distinct poses A / B", "left_wrist"), failed)
         self.assertIn(("repeatability: translation", "head pair"), failed)
         self.assertFalse(bad.passed)
+
+    def test_the_factory_intrinsics_check(self) -> None:
+        import json
+
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            intrinsics_validation,
+        )
+
+        lens = {
+            "median_px": 0.2,
+            "p95_px": 0.8,
+            "within_3px": 1.0,
+            "edge_p95_px": 1.0,
+            "edge_corners": 50,
+            "rms_px": 0.3,
+            "corners": 900,
+            "views": 14,
+        }
+        views = {
+            "distinct_poses": 12,
+            "tilted_views": 5,
+            "coverage_cells": 12,
+            "quadrants": 4,
+        }
+        pair = {"simultaneous_views": 12, "cross_median_px": 0.4, "cross_p95_px": 1.2}
+        cameras = ["head_left", "head_right", "left_wrist"]
+        checks, block = intrinsics_validation(
+            ProcedureLimits(),
+            lens_b={c: lens for c in cameras},
+            counts_b={c: views for c in cameras},
+            cross_b=pair,
+            cameras=cameras,
+        )
+        self.assertTrue(all(c.passed for c in checks))
+        self.assertEqual(block["result"], "PASS")
+        self.assertEqual(block["recording"], "B")
+        self.assertEqual(block["cameras"]["left_wrist"]["median_px"], 0.2)
+        self.assertEqual(block["head_pair"]["result"], "PASS")
+        self.assertEqual(block["limits"]["edge_p95_px"], 5.0)
+        json.dumps(block, allow_nan=False)  # saved as plain JSON
+
+        # Each limit fails on its own.
+        for change, name in (
+            ({"median_px": 0.6}, "factory intrinsics: reprojection median"),
+            ({"p95_px": 2.5}, "factory intrinsics: reprojection p95"),
+            ({"within_3px": 0.9}, "factory intrinsics: corners within 3 px"),
+            ({"edge_p95_px": 6.0}, "factory intrinsics: edge-region p95"),
+            ({"edge_corners": 0}, "factory intrinsics: edge-region p95"),
+        ):
+            checks, block = intrinsics_validation(
+                ProcedureLimits(),
+                lens_b={"left_wrist": {**lens, **change}},
+                counts_b={"left_wrist": views},
+                cross_b={},
+                cameras=["left_wrist"],
+            )
+            failed = [c.name for c in checks if c.passed is False]
+            self.assertEqual(failed, [name], change)
+            self.assertEqual(block["result"], "FAIL")
+            self.assertNotIn("head_pair", block)
+        for change, name in (
+            ({"distinct_poses": 9}, "factory intrinsics: distinct poses (B)"),
+            ({"tilted_views": 3}, "factory intrinsics: tilted views (B)"),
+            ({"coverage_cells": 11}, "factory intrinsics: image coverage (B)"),
+            ({"quadrants": 3}, "factory intrinsics: image coverage (B)"),
+        ):
+            checks, _block = intrinsics_validation(
+                ProcedureLimits(),
+                lens_b={"left_wrist": lens},
+                counts_b={"left_wrist": {**views, **change}},
+                cross_b={},
+                cameras=["left_wrist"],
+            )
+            self.assertEqual([c.name for c in checks if c.passed is False], [name])
+        _checks, block = intrinsics_validation(
+            ProcedureLimits(),
+            lens_b={"head_left": lens},
+            counts_b={"head_left": views},
+            cross_b={**pair, "cross_p95_px": 5.5},
+            cameras=["head_left"],
+        )
+        self.assertEqual(block["cameras"]["head_left"]["result"], "PASS")
+        self.assertEqual(block["head_pair"]["result"], "FAIL")
+        self.assertEqual(block["result"], "FAIL")
+        # A camera with no views fails, with no numbers rather than NaN.
+        _checks, block = intrinsics_validation(
+            ProcedureLimits(), lens_b={}, counts_b={}, cross_b={}, cameras=["head_left"]
+        )
+        self.assertIsNone(block["cameras"]["head_left"]["median_px"])
+        self.assertEqual(block["result"], "FAIL")
+        json.dumps(block, allow_nan=False)
 
 
 if __name__ == "__main__":

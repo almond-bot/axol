@@ -46,7 +46,7 @@ class RobotPlan:
     head_a: int = 24
     head_b: int = 14
     wrist_a: int = 11  # per arm per placement (two placements)
-    wrist_b: int = 12  # per arm (one placement)
+    wrist_b: int = 16  # per arm (one placement)
     speed: float = 0.4  # rad/s, the fastest joint
     hold_s: float = 0.7
     rate_hz: float = 250.0
@@ -371,7 +371,7 @@ async def run_robot_session(
         _start_video_relay,
     )
     from ..cli.config import parse
-    from ..constants import AxolModel, urdf_arm_joint_names, urdf_path
+    from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..kinematics.solver import KinematicsSolver
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
@@ -420,9 +420,7 @@ async def run_robot_session(
     expected = set(collect.robot_config.observation_cameras().keys())
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    urdf = urdf_path(
-        model, gripper=gripper if model is AxolModel.MOBILE else "parallel"
-    )
+    urdf = camera_urdf_path(model, gripper=gripper)
     tree = UrdfTree.load(urdf)
     kin = ArmKinematics(tree)
     sources = {

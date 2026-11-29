@@ -405,7 +405,62 @@ def check(path: Path) -> list[Result]:
         add(True if value else None, f"{record}.{key}", value or "empty")
     _check_calibration(s, add, calibration, static_poses)
     _check_joint_zero(s, add, meta.get("joint_zero", {}))
+    _check_hardware(s, add, meta.get("hardware", {}), robot)
     return results
+
+
+def _check_hardware(
+    s: EpisodeSummary, add: Any, hardware: dict[str, str], robot: dict[str, str]
+) -> None:
+    """Each part's hardware ID and firmware, read at bring-up."""
+    if not hardware or hardware.get("status") != "read":
+        add(None, "hardware IDs", "not recorded")
+        return
+    for side in ("left", "right"):
+        if f"{side}_arm.id" in hardware or f"{side}_arm.motors" in hardware:
+            arm_id = hardware.get(f"{side}_arm.id", "")
+            add(
+                True if arm_id else None,
+                f"hardware: {side} arm",
+                arm_id or "no ID (its wrist motors gave none)",
+            )
+        if robot.get("gripper"):
+            gripper_id = hardware.get(f"{side}_gripper.id", "")
+            add(
+                True if gripper_id else None,
+                f"hardware: {side} gripper",
+                f"{gripper_id}, firmware {hardware.get(f'{side}_gripper.firmware') or '?'}"
+                if gripper_id
+                else "no ID",
+            )
+    if robot.get("jelly") == "yes":
+        base_id = hardware.get("jelly_base.id", "")
+        add(
+            True if base_id else None,
+            "hardware: Jelly base",
+            base_id
+            or f"no ID ({hardware.get('jelly_base.wheels') or 'wheels not read'})",
+        )
+        lift = hardware.get("lift.firmware", "")
+        add(
+            True if lift else None,
+            "hardware: lift",
+            f"firmware {lift}" if lift else "no firmware version",
+        )
+    if hardware.get("duplicate_ids"):
+        add(None, "hardware: duplicate IDs", hardware["duplicate_ids"])
+    name = hardware.get("file", "")
+    if name:
+        raw = s.attachments.get(name)
+        if raw is None:
+            add(False, "hardware record", f"{name} is not attached")
+        else:
+            ok = hashlib.sha256(raw).hexdigest() == hardware.get("file_sha256", "")
+            add(
+                ok,
+                "hardware record",
+                "attached" if ok else f"{name} does not match its SHA-256",
+            )
 
 
 def _check_joint_zero(s: EpisodeSummary, add: Any, zero: dict[str, str]) -> None:
@@ -529,6 +584,22 @@ def _check_calibration(
         "calibration",
         detail,
     )
+    validation = calibration.get("intrinsics_validation", "")
+    if validation == "PASS":
+        add(
+            True,
+            "factory intrinsics",
+            f"validated by calibration {calibration.get('intrinsics_validation_id')}",
+        )
+    elif validation == "FAIL":
+        add(
+            None,
+            "factory intrinsics",
+            f"calibration {calibration.get('intrinsics_validation_id')} "
+            "failed its check",
+        )
+    elif calibration.get("calibration_id"):
+        add(None, "factory intrinsics", "the calibration has no intrinsics check")
     add(
         bool(calibration.get("tf_sources")),
         "calibration tf_sources",

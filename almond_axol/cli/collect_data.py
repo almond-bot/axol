@@ -791,6 +791,40 @@ def mcap_setup_problem(
     return None
 
 
+def _hardware_record(
+    robot_serial: str, axol: Any, jelly: Any, gripper: str
+) -> dict[str, Any]:
+    """Each part's hardware ID and firmware, as read at bring-up (see
+    :mod:`almond_axol.robot.hardware_ids`). Never raises."""
+    from ..constants import CAN_LEFT, CAN_RIGHT
+    from ..hub.firmware import format_version, hubs_for_channels
+    from ..robot import hardware_ids
+
+    try:
+        hubs = hubs_for_channels([CAN_LEFT, CAN_RIGHT])
+        hub_firmware = format_version(hubs[0].version) if hubs else ""
+    except Exception:  # noqa: BLE001 - informational
+        hub_firmware = ""
+    arms = getattr(axol, "hardware_ids", None)
+    jelly_ids = getattr(jelly, "hardware_ids", None) if jelly is not None else None
+    jelly_ids = jelly_ids if isinstance(jelly_ids, dict) else {}
+    doc = hardware_ids.document(
+        robot_serial=robot_serial,
+        hub_firmware=hub_firmware,
+        arms=arms if isinstance(arms, dict) else {},
+        jelly=jelly_ids.get("base"),
+        lift=jelly_ids.get("lift"),
+    )
+    for side in ("left", "right"):
+        if f"{side}_gripper" in doc:
+            doc[f"{side}_gripper"]["type"] = gripper
+    for problem in hardware_ids.duplicate_ids(doc):
+        _logger.warning(
+            "Two motors on this robot gave the same hardware ID: %s", problem
+        )
+    return doc
+
+
 def _start_mcap_recorder(
     cfg: "CollectDataConfig",
     robot: Any,
@@ -802,7 +836,7 @@ def _start_mcap_recorder(
 ) -> Any:
     """Spawn the MCAP recorder and feed it the Rust core's 240 Hz joint states."""
     from ..camera_calibration.file import DEFAULT_PATH as CALIBRATION_PATH
-    from ..constants import AxolModel, urdf_path
+    from ..constants import camera_urdf_path
     from ..recording.mcap.custom_metadata import parse_episode_metadata
     from ..recording.mcap.mounts import read_calibration
     from ..recording.mcap.recorder import McapRecorderProcess
@@ -834,6 +868,7 @@ def _start_mcap_recorder(
     except Exception:  # noqa: BLE001 - informational
         software_version = ""
     robot_serial = hub_serial() or ""
+    hardware = _hardware_record(robot_serial, axol, jelly, gripper)
     calibration, problem = read_calibration(CALIBRATION_PATH, robot_serial or None)
     if calibration is None:
         _logger.warning(
@@ -851,11 +886,7 @@ def _start_mcap_recorder(
         raw_meta={src: m for src, m in relay.raw_meta.items() if src in expected},
         config={
             "dataset_root": str(dataset_root),
-            "urdf_path": str(
-                urdf_path(
-                    model, gripper=gripper if model is AxolModel.MOBILE else "parallel"
-                )
-            ),
+            "urdf_path": str(camera_urdf_path(model, gripper=gripper)),
             "calibration_dir": str(SETTINGS_DIR),
             "has_gripper": bool(axol_cfg.has_gripper),
             "jelly_wheels": bool(jelly is not None and jelly.has_wheels),
@@ -869,6 +900,7 @@ def _start_mcap_recorder(
             "robot_serial": robot_serial,
             "robot_model": model.value,
             "gripper": gripper,
+            "hardware": hardware,
             "software_version": software_version,
             "teleop_hz": teleop_hz,
             "log_level": cfg.log_level,

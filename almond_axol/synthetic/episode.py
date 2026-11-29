@@ -20,6 +20,7 @@ the file is written by the production code path.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -183,6 +184,86 @@ def write_joint_zero(path: Path, robot_serial: str, when: datetime) -> dict[str,
         )
         ids[side] = event["zero_id"]
     return ids
+
+
+def synthetic_hardware(robot_serial: str, gripper: str = "parallel") -> dict[str, Any]:
+    """A hardware record for Axol on Jelly, made by the real ID code from
+    made-up motor registers (different for every motor, the same on every
+    run for one robot serial)."""
+    from ..constants import ARM_JOINTS
+    from ..robot import hardware_ids
+    from ..robot.jelly import WHEELS
+
+    rng = np.random.default_rng(
+        int.from_bytes(hashlib.sha256(robot_serial.encode()).digest()[:8], "little")
+    )
+
+    def damiao(can_id: int, rs: float) -> dict[str, Any]:
+        registers = {
+            "rs": float(np.float32(rs * rng.uniform(0.97, 1.03))),
+            "ls": float(np.float32(rng.uniform(0.9e-4, 1.1e-4))),
+            "flux": float(np.float32(rng.uniform(0.0045, 0.0055))),
+            "k1": float(np.float32(rng.uniform(-200.0, 200.0))),
+            "k2": float(np.float32(rng.uniform(-200.0, 200.0))),
+            "sw_ver": 5012,
+            "sub_ver": 3,
+            "hw_ver": 0,
+            "sn": 0,
+            "npp": 14,
+            "gr": 10.0,
+        }
+        return {
+            "type": "damiao",
+            "can_id": can_id,
+            "id": hardware_ids.damiao_id(registers),
+            "firmware": hardware_ids.damiao_firmware(registers),
+            "registers": registers,
+        }
+
+    arms = {}
+    for side in ("left", "right"):
+        motors = {}
+        for index, joint in enumerate(ARM_JOINTS):
+            can_id = index + 1
+            if joint.value in ("wrist_2", "wrist_3"):
+                motors[joint.value] = damiao(can_id, 1.9)
+            else:
+                motors[joint.value] = {
+                    "type": "myactuator",
+                    "can_id": can_id,
+                    "model": "RMD-X8-P20-150" if index < 2 else "RMD-X6-P20-60",
+                    "firmware": "2026052501",
+                }
+        gripper_motor = damiao(8, 1.9)
+        arms[side] = {
+            "arm": {
+                "id": hardware_ids.combined_id(
+                    "ARM", (motors[j]["id"] for j in ("wrist_2", "wrist_3"))
+                ),
+                "motors": motors,
+            },
+            "gripper": {
+                "id": gripper_motor["id"],
+                "firmware": gripper_motor["firmware"],
+                "motor": gripper_motor,
+            },
+        }
+    wheels = {w.name: damiao(w.motor_id, 0.45) for w in WHEELS}
+    doc = hardware_ids.document(
+        robot_serial=robot_serial,
+        hub_firmware="2.01",
+        arms=arms,
+        jelly={
+            "id": hardware_ids.combined_id("JB", (w["id"] for w in wheels.values())),
+            "firmware": "5012.3",
+            "wheels": wheels,
+        },
+        lift={"firmware": "0.9", "build_id": "0x5eed0009"},
+    )
+    for side in ("left", "right"):
+        doc[f"{side}_gripper"]["type"] = gripper
+    doc["synthetic"] = True
+    return doc
 
 
 class Rig:
@@ -1153,6 +1234,7 @@ def make_episodes(
             "frame_names": dict(options.frame_names),
             "camera_calibration_path": str(calibration_path),
             "joint_zero_path": str(rig.joint_zero_path),
+            "hardware": synthetic_hardware(options.robot_serial),
             "teleop_hz": CONTROL_HZ,
         },
         cameras=readers,

@@ -2,7 +2,8 @@
 axol motor.info
 
 Read and print status information from one or all motors on a bus.
-Useful for verifying that a motor is reachable at a given CAN ID.
+Useful for verifying that a motor is reachable at a given CAN ID. A Damiao
+motor also prints its hardware ID, made from its factory calibration.
 The motor type is inferred automatically from the CAN ID.
 If ``--id`` is omitted, every motor on the bus (IDs 1-8) is queried.
 
@@ -86,6 +87,22 @@ async def _print_motor(
         print(f"  model       {model}")
     if firmware is not None:
         print(f"  firmware    {firmware}")
+    if motor_type == "damiao":
+        from ...robot.hardware_ids import read_damiao
+
+        identity = await read_damiao(motor)
+        print(f"  hardware ID {identity.get('id') or 'none'}")
+        if identity.get("firmware"):
+            print(f"  firmware    {identity['firmware']}")
+        registers = identity.get("registers", {})
+        if registers:
+            print(
+                "  ID from     "
+                + ", ".join(
+                    f"{name}={registers.get(name)}"
+                    for name in ("rs", "ls", "flux", "k1", "k2")
+                )
+            )
     print(f"  status      {status.value}")
     if control_mode is not None:
         print(f"  mode        {control_mode.name}")
