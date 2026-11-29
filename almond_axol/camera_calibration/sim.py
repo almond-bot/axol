@@ -77,6 +77,8 @@ class SimOptions:
     seed: int = 0
     head_a: int = 24
     head_b: int = 14
+    # Most head poses added while an eye's image coverage is short.
+    head_top_up: int = 6
     # Wrist poses per arm per placement.
     wrist_a: int = 11
     wrist_b: int = 16
@@ -208,6 +210,10 @@ class CalibrationSim:
         self.props = [*table, self.prop]
         self.lenses = {src: _lens(spec) for src, spec in self.rig.lens.items()}
         self.head_in_root = self.tree.fk("root", "head_camera_left_optical", {})
+        # The head camera's right eye in its left eye (CAD), for planning.
+        self.right_eye = np.linalg.inv(self.head_in_root) @ self.tree.fk(
+            "root", "head_camera_right_optical", {}
+        )
         self.camera_in_gripper = {
             side: self.tree.fk(f"{side}_gripper", f"{side}_wrist_camera_optical", {})
             for side in _SIDES
@@ -337,6 +343,8 @@ class CalibrationSim:
             count=head_poses,
             rng=self.rng,
             min_z=self.table_z + 0.05,
+            eyes=[(self.lenses["overhead_right"], self.right_eye)],
+            extra=self.options.head_top_up,
         )
         start = head[0] if head else placements[0]
         plan = _Plan(self.tuck, start)

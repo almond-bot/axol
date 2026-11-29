@@ -295,6 +295,57 @@ class ProcedureTest(unittest.TestCase):
             stereo=cls.stereo,
         )
 
+    def test_head_views_cover_both_eyes(self) -> None:
+        from almond_axol.camera_calibration.poses import (
+            Coverage,
+            _detectable,
+            _solid,
+            head_board_poses,
+        )
+
+        square = self.board.square_m
+
+        def coverage(boards, eye, key):
+            lens = self.lenses[key]
+            cov = Coverage(lens.width, lens.height)
+            for board in boards:
+                camera_in_board = np.linalg.inv(board) @ self.truth["head"] @ eye
+                cov.add(
+                    _solid(
+                        _detectable(lens, camera_in_board, self.board.points, square),
+                        lens.width,
+                        lens.height,
+                    )
+                )
+            return cov
+
+        def plan(extra):
+            return head_board_poses(
+                self.lenses["head_left"],
+                self.truth["head"],
+                board_size=self.board.size_m,
+                points=self.board.points,
+                count=4,
+                rng=np.random.default_rng(5),
+                min_z=0.45,
+                eyes=[(self.lenses["head_right"], self.stereo)],
+                extra=extra,
+            )
+
+        few = plan(0)
+        self.assertEqual(len(few), 4)
+        short = coverage(few, np.eye(4), "head_left")
+        self.assertLess(len(short.cells), 12)
+        more = plan(12)
+        self.assertGreater(len(more), 4)
+        # The first poses don't change; the added ones fill both eyes.
+        for a, b in zip(few, more[:4], strict=True):
+            np.testing.assert_allclose(a, b)
+        for eye, key in ((np.eye(4), "head_left"), (self.stereo, "head_right")):
+            cov = coverage(more, eye, key)
+            self.assertGreaterEqual(len(cov.cells), 12, key)
+            self.assertEqual(cov.quadrants, 4, key)
+
     def test_the_fit_finds_the_true_mounts(self) -> None:
         from almond_axol.camera_calibration.checks import change
         from almond_axol.camera_calibration.procedure import fit
@@ -563,7 +614,8 @@ class RobotSessionTest(unittest.TestCase):
                 ).as_matrix(),
                 [0.02 * i, 0.01 * i, 0.5],
             )
-            for i, a in enumerate(range(0, 360, 45))
+            # The last two only matter while the right eye is short.
+            for i, a in enumerate([*range(0, 360, 45), 0, 90])
         ]
 
         class Head:
@@ -601,6 +653,19 @@ class RobotSessionTest(unittest.TestCase):
                     )
                 return Head.last_pixels
 
+        class HeadRight:
+            """The right eye: sees only the left half of its image for its
+            first 8 views, then all of it."""
+
+            lens = _lens(False)
+            views = 0
+
+            def board_pixels(self):
+                HeadRight.views += 1
+                if HeadRight.views <= 8:
+                    return Head.last_pixels[Head.last_pixels[:, 0] < 900]
+                return Head.last_pixels
+
         said: list[str] = []
         session = robot_mod.RobotSession(
             robot=Robot(),
@@ -618,6 +683,7 @@ class RobotSessionTest(unittest.TestCase):
             work=Path("."),
             say=said.append,
             wrist={"left": Wrist(), "right": Wrist()},
+            head_right=HeadRight(),
         )
 
         def linear(_solver, a, b, **_kw):
@@ -677,3 +743,8 @@ class RobotSessionTest(unittest.TestCase):
         self.assertEqual(len(added[0]["covered"]), 4)
         self.assertEqual({len(c.cells) for c in session.wrist_cov.values()}, {16})
         self.assertEqual(sum("Adding views" in m for m in said), 2)
+        # The head phase went on until the right eye's image was covered too,
+        # at its 9th view.
+        self.assertEqual(HeadRight.views, 9)
+        self.assertIn("Enough head camera views.", said)
+        self.assertTrue(any("in each eye" in m for m in said))

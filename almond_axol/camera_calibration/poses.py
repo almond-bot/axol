@@ -246,9 +246,9 @@ _MAX_AIM_DEG = 75.0
 def _ray(lens: object, pixel: tuple[float, float]) -> np.ndarray:
     """The unit direction a pixel sees, in the camera frame, at most
     ``_MAX_AIM_DEG`` off the axis."""
-    xy = lens.normalized(np.array([pixel], float))[0]  # type: ignore[attr-defined]
-    theta = min(math.atan(math.hypot(xy[0], xy[1])), math.radians(_MAX_AIM_DEG))
-    phi = math.atan2(xy[1], xy[0])
+    ray = lens.rays(np.array([pixel], float))[0]  # type: ignore[attr-defined]
+    theta = min(math.acos(min(1.0, ray[2])), math.radians(_MAX_AIM_DEG))
+    phi = math.atan2(ray[1], ray[0])
     return np.array(
         [
             math.sin(theta) * math.cos(phi),
@@ -522,9 +522,17 @@ def head_board_poses(
     rng: np.random.Generator,
     min_z: float,
     min_x: float = 0.12,
+    eyes: Sequence[tuple[object, np.ndarray]] = (),
+    extra: int = 0,
+    min_cells: int = 12,
 ) -> list[np.ndarray]:
     """Board poses (in root) in front of the head camera that put the board
-    in every part of the image, near and far, some tilted."""
+    in every part of the image, near and far, some tilted.
+
+    ``eyes`` lists the camera's other eyes, each as its lens and its pose in
+    this camera. While any eye has the board's readable corners in fewer
+    than ``min_cells`` image cells or 4 quadrants, up to ``extra`` more poses
+    are added, aimed at the cells still missing."""
     from .optics import Lens
 
     assert isinstance(lens, Lens)
@@ -532,13 +540,39 @@ def head_board_poses(
     out: list[np.ndarray] = []
     seen: list[np.ndarray] = []
     cells = [(i, j) for j in range(GRID) for i in range(GRID)]
+    square = float(np.min(np.linalg.norm(points[1:] - points[0], axis=1)))
+    views = [(lens, np.eye(4)), *eyes]
+    covs = [Coverage(cam.width, cam.height) for cam, _ in views]  # type: ignore[attr-defined]
+
+    def short(cov: Coverage) -> bool:
+        return len(cov.cells) < min_cells or cov.quadrants < 4
+
     tries = 0
-    while len(out) < count and tries < count * 80:
+    while tries < (count + extra) * 80:
+        topping_up = len(out) >= count
+        if topping_up and (
+            len(out) >= count + extra or not any(short(c) for c in covs)
+        ):
+            break
         tries += 1
-        # Every cell in turn: a cell the board cannot reach costs one try.
-        i, j = cells[tries % len(cells)]
+        if topping_up:
+            # The cells an eye is still missing. The eyes' images are nearly
+            # the same, so a cell of one is aimed at in this eye's image.
+            missing = sorted(
+                {c for cov in covs if short(cov) for c in cells if c not in cov.cells}
+            )
+            i, j = missing[tries % len(missing)]
+        else:
+            # Every cell in turn: a cell the board cannot reach costs one try.
+            i, j = cells[tries % len(cells)]
         u = (i + rng.uniform(0.2, 0.8)) / GRID * lens.width
         v = (j + rng.uniform(0.2, 0.8)) / GRID * lens.height
+        if topping_up:
+            # Part-way toward the image's centre: a cell next to the table
+            # is reached by the board's edge, not its centre.
+            pull = rng.uniform(0.0, 0.6)
+            u += pull * (lens.width / 2 - u)
+            v += pull * (lens.height / 2 - v)
         ray = np.append(lens.normalized(np.array([[u, v]]))[0], 1.0)
         ray /= np.linalg.norm(ray)
         distance = rng.uniform(0.3, 0.8)
@@ -579,9 +613,30 @@ def head_board_poses(
             continue
         if len(distinct([*seen, camera_in_board])) <= len(seen):
             continue
+        found = [
+            _solid(
+                _detectable(cam, camera_in_board @ eye, points, square),
+                cam.width,  # type: ignore[attr-defined]
+                cam.height,  # type: ignore[attr-defined]
+            )
+            for cam, eye in views
+        ]
+        if topping_up and not any(
+            short(c) and _new_cells(c, px) for c, px in zip(covs, found, strict=True)
+        ):
+            continue
+        for c, px in zip(covs, found, strict=True):
+            c.add(px)
         seen.append(camera_in_board)
         out.append(board)
     return out
+
+
+def _new_cells(cov: Coverage, pixels: np.ndarray) -> bool:
+    """Whether ``pixels`` reach a cell ``cov`` doesn't have."""
+    more = Coverage(cov.width, cov.height, set(cov.cells))
+    more.add(pixels)
+    return len(more.cells) > len(cov.cells)
 
 
 def views_summary(

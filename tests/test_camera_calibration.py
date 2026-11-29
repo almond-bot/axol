@@ -48,6 +48,23 @@ def _lens(fisheye: bool) -> Lens:
     return Lens.from_intrinsics(intrinsics)
 
 
+def _wrist_lens() -> Lens:
+    """A lens like a ZED X One S wrist camera's: wider than 180 degrees
+    across the image."""
+    return Lens.from_intrinsics(
+        SimpleNamespace(
+            fx=458.2,
+            fy=458.0,
+            cx=958.0,
+            cy=594.0,
+            width=1920,
+            height=1200,
+            distortion_model="equidistant",
+            d=(0.0666, 0.00476, -0.00225, -4.37e-5),
+        )
+    )
+
+
 def _nudge(pose: np.ndarray, mm, deg) -> np.ndarray:
     return pose @ _pose(
         Rotation.from_euler("xyz", deg, degrees=True).as_matrix(), np.asarray(mm) / 1000
@@ -291,6 +308,56 @@ class OpticsTest(unittest.TestCase):
             np.testing.assert_allclose(pose, true, atol=1e-6)
         # Behind the camera projects far off the image.
         self.assertGreater(lens.project(np.array([[0.0, 0.0, -1.0]]))[0, 0], 1e3)
+
+    def test_fisheye_matches_opencv_in_front_of_the_lens(self) -> None:
+        import cv2
+
+        lens = _wrist_lens()
+        pts = np.random.default_rng(0).uniform([-1, -1, 0.2], [1, 1, 1.5], (300, 3))
+        want, _ = cv2.fisheye.projectPoints(
+            pts.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), lens.k, lens.d
+        )
+        np.testing.assert_allclose(lens.project(pts), want.reshape(-1, 2), atol=1e-8)
+        px = np.array([[1000.0, 600.0], [700.0, 300.0], [1500.0, 900.0]])
+        want = cv2.fisheye.undistortPoints(px.reshape(-1, 1, 2), lens.k, lens.d)
+        np.testing.assert_allclose(lens.normalized(px), want.reshape(-1, 2), atol=1e-9)
+
+    def test_a_wrist_lens_sees_past_90_degrees(self) -> None:
+        lens = _wrist_lens()
+        phi = np.arctan2(0.53, 0.85)  # toward the image's corner
+        for deg in (0.0, 30.0, 89.0, 90.0, 100.0, 115.0):
+            t = np.radians(deg)
+            ray = np.array(
+                [[np.cos(phi) * np.sin(t), np.sin(phi) * np.sin(t), np.cos(t)]]
+            )
+            px = lens.project(0.5 * ray)
+            self.assertTrue(0 <= px[0, 0] < 1920 and 0 <= px[0, 1] < 1200, deg)
+            np.testing.assert_allclose(lens.rays(px), ray, atol=1e-9)
+        # Every pixel of the image maps to a ray and back.
+        px = np.random.default_rng(1).uniform([0, 0], [1920, 1200], (2000, 2))
+        np.testing.assert_allclose(lens.project(lens.rays(px)), px, atol=1e-6)
+
+    def test_board_pose_with_corners_past_90_degrees(self) -> None:
+        from almond_axol.camera_calibration.checks import view_pose
+
+        lens = _wrist_lens()
+        board = Board()
+        # The board stands beside the lens: its near edge is behind the
+        # image plane, more than 90 degrees off the axis.
+        true = _pose(
+            np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]),
+            [0.12, -0.12, -0.06],
+        )
+        pts = board.points @ true[:3, :3].T + true[:3, 3]
+        px = lens.project(pts)
+        inside = (
+            (px[:, 0] >= 0) & (px[:, 0] < 1920) & (px[:, 1] >= 0) & (px[:, 1] < 1200)
+        )
+        self.assertGreater(int(np.sum(inside & (pts[:, 2] < 0))), 5)
+        start = lens.board_pose(board.points[inside], px[inside])
+        np.testing.assert_allclose(start, true, atol=1e-6)
+        fitted = view_pose(lens, board.points[inside], px[inside])
+        np.testing.assert_allclose(fitted, true, atol=1e-6)
 
 
 class SolveTest(unittest.TestCase):

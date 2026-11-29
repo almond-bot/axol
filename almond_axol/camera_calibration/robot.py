@@ -6,8 +6,8 @@ so the calibration sees exactly the images episodes get. Each recording:
 
 1. **Head phase.** Both arms go to a raised pose. The operator moves the
    board slowly in front of the head camera, pausing at each spot; the tool
-   counts distinct poses, tilted views and image coverage as they come and
-   says when there are enough.
+   counts distinct poses, tilted views and image coverage (in each eye) as
+   they come and says when there are enough.
 2. **Table phases.** The operator lays the board flat on the table. The tool
    finds it with the head camera, generates wrist camera poses around it and
    moves each arm through them, pausing at each (the other arm stays raised).
@@ -187,8 +187,12 @@ class RobotSession:
         work: Path,
         say: Callable[[str], None] = print,
         wrist: dict[str, Any] | None = None,
+        head_right: _Camera | None = None,
     ) -> None:
         self.wrist_lens = wrist_lens
+        # The head camera's right eye (``board_pixels()``), when it's
+        # recorded: the head views then fill both eyes' images.
+        self.head_right = head_right
         # The wrist cameras (``board_pixels()``); without them the coverage
         # isn't followed and nothing is added.
         self.wrist = wrist or {}
@@ -223,9 +227,9 @@ class RobotSession:
         return np.array([q[n] for n in names]) if err < 2e-3 else q_now
 
     async def _head_phase(self, wanted: int, phases: list[Phase]) -> None:
-        lens = self.head.lens
+        eyes = [self.head] if self.head_right is None else [self.head, self.head_right]
         poses: list[np.ndarray] = []
-        cov = Coverage(lens.width, lens.height)
+        covs = [Coverage(e.lens.width, e.lens.height) for e in eyes]
         self.say(
             "Hold the board in front of the head camera, 40 to 80 cm away. Move it "
             "slowly to every part of the camera's view, near and far, and tilt it "
@@ -251,18 +255,26 @@ class RobotSession:
                 elif now - still_since > 0.4:
                     if len(distinct([*poses, camera_in_board])) > len(poses):
                         poses.append(camera_in_board)
-                        cov.add(self.head.last_pixels)
+                        covs[0].add(self.head.last_pixels)
+                        if self.head_right is not None:
+                            covs[1].add(
+                                await asyncio.to_thread(self.head_right.board_pixels)
+                            )
+            # The eye with the fewest cells and quadrants.
+            cells = min(len(c.cells) for c in covs)
+            quadrants = min(c.quadrants for c in covs)
             if now - last_report > 2.0:
                 last_report = now
                 self.say(
                     f"  head camera: {len(poses)} of {wanted} poses, "
-                    f"{tilted_views(poses)} of 4 tilted views, {len(cov.cells)} of 12 "
-                    f"image cells, {cov.quadrants} of 4 quadrants"
+                    f"{tilted_views(poses)} of 4 tilted views, {cells} of 12 image "
+                    f"cells and {quadrants} of 4 quadrants"
+                    + (" in each eye" if len(covs) > 1 else "")
                 )
             if (
                 len(poses) >= wanted
-                and len(cov.cells) >= 12
-                and cov.quadrants == 4
+                and cells >= 12
+                and quadrants == 4
                 and tilted_views(poses) >= 4
             ):
                 self.say("Enough head camera views.")
@@ -559,6 +571,23 @@ async def run_robot_session(
     head = _Camera(
         relay.raw_cameras[head_src], _lens(scene.cameras[head_src].intrinsics), board
     )
+    right_src = next(
+        (
+            s
+            for s, c in scene.cameras.items()
+            if c.camera == "overhead" and c.eye == "right" and c.intrinsics is not None
+        ),
+        None,
+    )
+    head_right = (
+        _Camera(
+            relay.raw_cameras[right_src],
+            _lens(scene.cameras[right_src].intrinsics),
+            board,
+        )
+        if right_src in relay.raw_cameras
+        else None
+    )
     wrist_lens = {
         side: _lens(scene.cameras[src].intrinsics) for side, src in wrist_src.items()
     }
@@ -584,6 +613,7 @@ async def run_robot_session(
                 work=work,
                 say=say,
                 wrist=wrist,
+                head_right=head_right,
             )
             await session.record("A", plan.head_a, plan.wrist_a, 2)
             await session.record("B", plan.head_b, plan.wrist_b, 1)
