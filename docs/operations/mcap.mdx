@@ -103,7 +103,7 @@ Each `/joint_command` message holds one control tick's targets for the arms and 
 | `issue_timestamp` | When the software sent the command to Jelly. |
 | `target_device_id` | `jelly`. |
 | `control_mode` | How Jelly's wheels are run when the command arrives. |
-| `vx`, `vy`, `wz` | Forward, left and counter-clockwise speed, each as a fraction of full speed from `-1` to `1`. |
+| `vx`, `vy`, `wz` | Forward, left and counter-clockwise speed, each as a fraction of full speed from `-1` to `1`. This is the speed the operator asked for, before Jelly ramps it. See [Jelly drive](#jelly-drive) to convert it to m/s and rad/s. |
 | `lift_direction` | `1` raises the lift, `-1` lowers it and `0` stops it. |
 
 `control_mode` is one of these:
@@ -232,6 +232,7 @@ Each file has these metadata records.
 | `calibration` | The camera calibration used (see [Camera mounts](#camera-mounts)), and each camera's factory calibration file with its name, SHA-256 and date (`intrinsics_id`, `intrinsics_date`) |
 | `joint_zero` | The joint zeroing each arm was on (see [Joint zero](#joint-zero)) |
 | `hardware` | Each part's hardware ID and firmware (see [Hardware IDs](#hardware-ids)) |
+| `jelly` | On Axol on Jelly, the stick and drive settings in use (see [Jelly drive](#jelly-drive)) |
 | `custom` | The **Episode metadata** pairs, when there are any |
 
 A camera that drops an exposure leaves a gap, counted in `recording` as `gaps` and `missing_frames`.
@@ -272,6 +273,44 @@ When Collect data brings up the robot, it reads an ID or firmware version from e
 The grippers, the wheels and the wrist joints use Damiao motors, which have no serial number. Each one gets an ID such as `DM-3F9A21C4B7E0` from the factory calibration stored in it: its encoder compensation and the resistance, inductance and flux linkage measured on that motor. The ID stays the same across power cycles and zeroing. It changes only if the motor is recalibrated with Damiao's tool or its driver board is replaced. Replacing a wheel changes the base ID, and replacing a wrist motor changes the arm ID. The per-motor IDs show which part changed.
 
 Run [`axol motor.info`](/cli/motor-info) to see a motor's ID.
+
+### Jelly drive
+
+On Axol on Jelly, the `jelly` record holds the stick and drive settings the episode was recorded with. Change them per robot in the control panel's **Jelly** settings. Change them per session with `--teleop_config.jelly.<name>` on `axol collect-data`.
+
+| Key | Contents |
+|---|---|
+| `deadzone` | How far a stick moves before Jelly responds, as a fraction of full travel. |
+| `stick_expo` | The stick curve. `0` is linear. Higher values keep more of the travel for slow moves. |
+| `max_wheel_speed_rad_s` | The wheel speed at full stick, in rad/s. |
+| `turn_scale` | Turning speed relative to driving speed, from `0` to `1`. |
+| `slew_per_s` | How fast the command ramps, as a fraction of full speed per second. |
+| `axis_snap_deg` | A drive direction this close to forward, back, left or right is snapped onto it, in degrees. |
+| `heading_hold` | `on` when the IMU keeps Jelly's heading while it drives straight. |
+| `yaw_hold_gain`, `yaw_hold_max` | The heading hold's gain and its largest correction. |
+| `control_rate_hz` | How often the wheel speeds are updated. |
+| `command_timeout_s` | How long Jelly waits for the headset before it stops. |
+| `lift_speed_counts_s` | The lift's speed, in encoder counts per second. The lift runs at this one speed. |
+| `lift_stick_threshold` | How far the right stick moves forward or back before the lift runs. |
+| `stick_decide_radius` | How far the right stick moves before a push picks its job: turn or lift. |
+| `lift_stick_max_angle_deg` | How close to straight forward or back a push must be to run the lift. |
+| `full_speed_m_s`, `full_turn_rad_s` | The driving and turning speed at full stick. |
+| `wheel_radius_m`, `wheel_half_spacing_m` | The wheel size and position the speeds are worked out from. |
+
+The sticks set `/base/command` like this:
+
+- Each stick axis reads `0` inside `deadzone`. Past it, the value is rescaled to run from `0` to `1`.
+- The curve `(1 - stick_expo) × x + stick_expo × x³` is applied to the length of the drive direction and to the turn.
+
+A `/base/command` with `vx`, `vy` and `wz` asks for these speeds, where `s = max(1, |vx| + |vy| + turn_scale × |wz|)`:
+
+| Motion | Speed |
+|---|---|
+| Forward | `full_speed_m_s × vx / s` m/s |
+| Left | `full_speed_m_s × vy / s` m/s |
+| Counter-clockwise | `full_turn_rad_s × wz / s` rad/s |
+
+`/base/cmd_vel` holds the speed after the ramp.
 
 ## Base odometry
 

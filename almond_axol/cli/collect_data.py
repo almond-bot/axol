@@ -842,7 +842,7 @@ def _start_mcap_recorder(
     from ..recording.mcap.recorder import McapRecorderProcess
     from ..recording.mcap.topics import parse_frame_names, parse_topic_names
     from ..robot.identity import hub_serial
-    from ..robot.jelly import WHEEL_SIGNS
+    from ..robot.jelly import WHEEL_SIGNS, drive_settings
     from ..settings import resolve_gripper, resolve_robot_model
     from ..zed.calibration import SETTINGS_DIR
 
@@ -892,6 +892,7 @@ def _start_mcap_recorder(
             "jelly_wheels": bool(jelly is not None and jelly.has_wheels),
             "jelly_lift": bool(jelly is not None and jelly.has_lift),
             "wheel_signs": dict(WHEEL_SIGNS),
+            "jelly_drive": drive_settings(jelly.config) if jelly is not None else {},
             "topic_names": parse_topic_names(cfg.mcap_topics),
             "frame_names": parse_frame_names(cfg.mcap_frames),
             "operator": cfg.operator,

@@ -186,6 +186,13 @@ def write_joint_zero(path: Path, robot_serial: str, when: datetime) -> dict[str,
     return ids
 
 
+def _jelly_drive() -> dict[str, Any]:
+    """Jelly's default stick and drive settings, as Collect data records them."""
+    from ..robot.jelly import JellyConfig, drive_settings
+
+    return drive_settings(JellyConfig())
+
+
 def synthetic_hardware(robot_serial: str, gripper: str = "parallel") -> dict[str, Any]:
     """A hardware record for Axol on Jelly, made by the real ID code from
     made-up motor registers (different for every motor, the same on every
@@ -1230,6 +1237,7 @@ def make_episodes(
             "software_version": options.software_version,
             "hostname": "synthetic",
             "wheel_signs": dict(WHEEL_SIGNS),
+            "jelly_drive": _jelly_drive(),
             "topic_names": dict(options.topic_names),
             "frame_names": dict(options.frame_names),
             "camera_calibration_path": str(calibration_path),

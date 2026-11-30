@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import math
 import multiprocessing
 import os
 import re
@@ -57,6 +58,7 @@ from .rings import (
 )
 from .imu import ImuReceiver
 from .mounts import EpisodeFrames, episode_frames
+from .odometry import WHEEL_HALF_SPACING_M, WHEEL_RADIUS_M
 from .scene import CameraSource, Scene
 from .topics import format_topic_names, frame_names_problem
 
@@ -656,8 +658,34 @@ class McapSession:
                 if self._hardware_raw
                 else "",
             ),
+            **(
+                {"jelly": jelly_metadata(config["jelly_drive"])}
+                if config.get("jelly_drive")
+                else {}
+            ),
             **({"custom": custom} if custom else {}),
         }
+
+
+def jelly_metadata(drive: dict[str, Any]) -> dict[str, Any]:
+    """The ``jelly`` record: the drive settings in use and full stick speeds.
+
+    ``drive`` is :func:`almond_axol.robot.jelly.drive_settings`. A command of
+    ``(vx, vy, wz)`` (fractions of full speed, as ``/base/command`` holds)
+    asks for ``full_speed_m_s * (vx, vy) / s`` and ``full_turn_rad_s * wz /
+    s``, with ``s = max(1, |vx| + |vy| + turn_scale * |wz|)``: the wheel mix
+    scales the command down so no wheel passes its top speed. The speeds use
+    the wheel geometry the odometry uses (:mod:`.odometry`).
+    """
+    rim = float(drive.get("max_wheel_speed_rad_s", 0.0)) * WHEEL_RADIUS_M
+    turn = min(max(float(drive.get("turn_scale", 1.0)), 0.0), 1.0)
+    return {
+        **drive,
+        "full_speed_m_s": f"{rim * math.sqrt(2.0):.4f}",
+        "full_turn_rad_s": f"{rim * turn / (math.sqrt(2.0) * WHEEL_HALF_SPACING_M):.4f}",
+        "wheel_radius_m": WHEEL_RADIUS_M,
+        "wheel_half_spacing_m": WHEEL_HALF_SPACING_M,
+    }
 
 
 def calibration_metadata(
@@ -815,7 +843,7 @@ class McapRecorderProcess:
     ``raw_meta`` is the video relay's per-source description (every source
     must use an encoded transport). ``config`` keys: ``dataset_root``,
     ``urdf_path``, ``calibration_dir``, ``has_gripper``, ``jelly_wheels``,
-    ``jelly_lift``, ``wheel_signs``, ``topic_names``, ``operator``,
+    ``jelly_lift``, ``wheel_signs``, ``jelly_drive``, ``topic_names``, ``operator``,
     ``robot_serial``, ``robot_model``, ``gripper``, ``software_version``,
     ``teleop_hz`` and ``log_level``.
     """

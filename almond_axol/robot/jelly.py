@@ -417,6 +417,33 @@ def _iface_exists(channel: str) -> bool:
     return (_SYS_NET / channel).exists()
 
 
+def drive_settings(cfg: JellyConfig) -> dict[str, Any]:
+    """The stick and drive settings in use, for each episode's ``jelly`` metadata.
+
+    What a reader needs to turn ``/teleop/joy`` into the command Jelly was
+    asked for, and that command into speeds: the configured values and the
+    fixed stick constants. The recorder adds the full stick speeds
+    (:func:`almond_axol.recording.mcap.recorder.jelly_metadata`).
+    """
+    return {
+        "deadzone": cfg.deadzone,
+        "stick_expo": cfg.stick_expo,
+        "max_wheel_speed_rad_s": cfg.max_speed,
+        "turn_scale": cfg.turn_scale,
+        "slew_per_s": cfg.slew,
+        "axis_snap_deg": cfg.axis_snap_deg,
+        "heading_hold": "on" if cfg.imu and cfg.yaw_hold_gain != 0.0 else "off",
+        "yaw_hold_gain": cfg.yaw_hold_gain,
+        "yaw_hold_max": cfg.yaw_hold_max,
+        "control_rate_hz": cfg.frequency,
+        "command_timeout_s": cfg.command_timeout,
+        "lift_speed_counts_s": cfg.lift_speed,
+        "lift_stick_threshold": LIFT_STICK_THRESHOLD,
+        "stick_decide_radius": STICK_DECIDE_RADIUS,
+        "lift_stick_max_angle_deg": LIFT_STICK_MAX_ANGLE_DEG,
+    }
+
+
 def _pack_config(cfg: JellyConfig) -> bytes:
     """The ``C`` message that configures the Rust core.
 

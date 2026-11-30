@@ -24,7 +24,11 @@ from almond_axol.recording.mcap.odometry import (
     body_twist,
     wheel_rims,
 )
-from almond_axol.recording.mcap.recorder import McapSession, episode_indices
+from almond_axol.recording.mcap.recorder import (
+    McapSession,
+    episode_indices,
+    jelly_metadata,
+)
 from almond_axol.recording.mcap.rings import (
     JOINT_RING_CAPACITY,
     TICK_RING_CAPACITY,
@@ -48,7 +52,7 @@ from almond_axol.recording.mcap.zed_conf import (
     parse_conf_text,
     stereo_transform,
 )
-from almond_axol.robot.jelly import WHEEL_SIGNS
+from almond_axol.robot.jelly import WHEEL_SIGNS, JellyConfig, drive_settings, mix
 from almond_axol.video.shm_frames import (
     SnapshotReader,
     SnapshotWriter,
@@ -586,6 +590,35 @@ class UrdfTreeTest(unittest.TestCase):
 
 
 class OdometryTest(unittest.TestCase):
+    def test_full_stick_speeds_match_the_wheel_mix(self) -> None:
+        # The jelly record's speeds turn any /base/command into the speed the
+        # wheel mix asks for, including the scaling when a command is too big.
+        cfg = JellyConfig(turn_scale=0.5)
+        meta = jelly_metadata(drive_settings(cfg))
+        full = float(meta["full_speed_m_s"])
+        turn = float(meta["full_turn_rad_s"])
+        self.assertAlmostEqual(
+            float(jelly_metadata(drive_settings(JellyConfig()))["full_speed_m_s"]),
+            1.796,
+            places=3,
+        )
+        for vx, vy, wz in [
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0.6, 0.6, 0),
+            (0.7, 0.2, -0.9),
+        ]:
+            wheels = mix(vx, vy, wz, cfg.max_speed, cfg.turn_scale)
+            rims = [
+                WHEEL_RADIUS_M * WHEEL_SIGNS[i] * w for i, w in enumerate(wheels, 1)
+            ]
+            got = body_twist(rims)
+            s = max(1.0, abs(vx) + abs(vy) + cfg.turn_scale * abs(wz))
+            self.assertAlmostEqual(got[0], full * vx / s, delta=1e-3)
+            self.assertAlmostEqual(got[1], full * vy / s, delta=1e-3)
+            self.assertAlmostEqual(got[2], turn * wz / s, delta=1e-3)
+
     def _drive(
         self,
         odom: XDriveOdometry,
@@ -1159,6 +1192,7 @@ class SessionTest(unittest.TestCase):
         self.assertNotEqual(metadata["episode"]["end_gesture_time"], "")
         self.assertEqual(metadata["robot"]["serial"], "HUB123")
         self.assertEqual(metadata["robot"]["software_version"], "9.9.9")
+        self.assertNotIn("jelly", metadata)  # no drive settings passed
         self.assertEqual(metadata["recording"]["video_codec"], "h265")
         self.assertEqual(metadata["recording"]["wrist_left.frames"], "29")
         self.assertEqual(metadata["recording"]["wrist_left.gaps"], "1")
@@ -1276,6 +1310,24 @@ class SessionTest(unittest.TestCase):
         results = {r.item: r for r in check(episode)}
         self.assertEqual(results["/head/imu"].status, "PASS")
         self.assertIn("200 Hz", results["/head/imu"].detail)
+
+    def test_jelly_drive_settings_are_recorded(self) -> None:
+        self.session.config["jelly_drive"] = drive_settings(
+            JellyConfig(max_speed=10.0, imu=True)
+        )
+        self._record_and_check(set(self.readers))
+        path = self.root / "episode_000000.mcap"
+        with path.open("rb") as f:
+            metadata = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+        jelly = metadata["jelly"]
+        self.assertEqual(jelly["max_wheel_speed_rad_s"], "10.0")
+        self.assertEqual(jelly["deadzone"], "0.15")
+        self.assertEqual(jelly["stick_expo"], "0.6")
+        self.assertEqual(jelly["slew_per_s"], "0.25")
+        self.assertEqual(jelly["heading_hold"], "on")
+        self.assertEqual(jelly["lift_stick_threshold"], "0.5")
+        self.assertEqual(jelly["full_speed_m_s"], "0.8980")
+        self.assertEqual(jelly["full_turn_rad_s"], "2.0807")
 
     def test_renamed_topics_are_written_and_checked(self) -> None:
         self.session.topic_names = {
