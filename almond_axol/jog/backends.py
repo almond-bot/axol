@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ..motor import MotorError
+from ..robot.axol import UnknownJointPositionError
 from ..robot.jelly import JellyConfig
 from ..robot.lift import JOG_SPEED
 from .sim import LIFT_FULL_TRAVEL_S, BaseSim, LiftSim, body_velocity
+
+if TYPE_CHECKING:
+    from .recovery import JointRecovery
 
 _logger = logging.getLogger(__name__)
 
@@ -32,6 +37,18 @@ def rest_q() -> np.ndarray:
     return np.concatenate([left[:7], right[:7]]).astype(np.float32)
 
 
+def _unknown_position(exc: BaseException) -> bool:
+    """Whether a refused arm startup was refused for an unknown joint position."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, UnknownJointPositionError):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _lift_dict(raised: float | None, velocity: float, moving: bool) -> dict[str, Any]:
     return {"raised": raised, "velocity": velocity, "moving": moving}
 
@@ -46,6 +63,7 @@ class SimBackend:
     mode = "sim"
     connects_arms = True
     has_arms = True
+    recovery: JointRecovery | None = None
 
     def __init__(self, robot_model: str, jelly: JellyConfig | None = None) -> None:
         mobile = robot_model in MOBILE_MODELS
@@ -120,6 +138,10 @@ class HardwareBackend:
         self._jelly = jelly
         self._axol_open = False
         self._jelly_open = False
+        #: Set when the arms could not start because a wrist joint's
+        #: position is unknown: the buses are open and only those joints
+        #: can be turned (see :mod:`.recovery`).
+        self.recovery: JointRecovery | None = None
         self._rest = _rest_pose()
         self._pose = [0.0, 0.0, 0.0]
 
@@ -146,8 +168,13 @@ class HardwareBackend:
 
     async def start(self) -> None:
         if self._axol is not None:
-            await self._axol.__aenter__()
-            self._axol_open = True
+            try:
+                await self._axol.__aenter__()
+                self._axol_open = True
+            except MotorError as exc:
+                if not _unknown_position(exc):
+                    raise
+                await self._start_recovery(exc)
         if self._jelly is not None:
             try:
                 await self._jelly.enable()
@@ -163,9 +190,42 @@ class HardwareBackend:
                 await self._jelly.disable()
             except Exception:  # noqa: BLE001 - still release the arms
                 _logger.warning("jog: Jelly shutdown failed", exc_info=True)
+        if self.recovery is not None:
+            recovery, self.recovery = self.recovery, None
+            try:
+                await recovery.close()
+            finally:
+                await self._axol.disconnect()
         if self._axol is not None and self._axol_open:
             self._axol_open = False
             await self._axol.__aexit__(None, None, None)
+
+    async def _start_recovery(self, refused: MotorError) -> None:
+        """Open the buses to turn the joints whose position is unknown.
+
+        The refused startup has already rolled back and closed the buses.
+        Reopening them actuates nothing. With no joint to offer after all,
+        the original refusal stands.
+        """
+        from .recovery import JointRecovery
+
+        axol = self._axol
+        await axol.connect()
+        try:
+            arms = {
+                side: arm
+                for side, arm in (("left", axol.left), ("right", axol.right))
+                if arm is not None
+            }
+            recovery = await JointRecovery.probe(arms)
+        except BaseException:
+            await axol.disconnect()
+            raise
+        if recovery is None:
+            await axol.disconnect()
+            raise refused
+        _logger.warning("jog: the arms could not start: %s", refused)
+        self.recovery = recovery
 
     async def arm_positions(self) -> tuple[np.ndarray, np.ndarray]:
         # The telemetry cache is the only safe read while the core owns the

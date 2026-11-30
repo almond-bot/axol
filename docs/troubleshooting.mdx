@@ -3,6 +3,24 @@ title: "Troubleshooting"
 description: "Find and fix common problems with Axol and its Compute Kit."
 ---
 
+## Arms refuse to start at a wrist end stop
+
+The arms refuse to start with *Cannot tell which end stop WRIST_3 was zeroed at* (or `WRIST_2`). This happens when the wrist sits against an end stop, for example after you turn it by hand. At an end stop, Axol can't tell the joint's angle from its motor reading. Turn the joint off the stop from the control panel. You don't need to be at the robot.
+
+<Steps>
+  <Step title="Start Jog">
+    Open **Jog** under **Drive** on the **Operations** page. Leave **sim** off and press **Start**. Jog starts without the arms and shows an **Unknown joint position** card for each joint it can't place.
+  </Step>
+  <Step title="Turn the joint off the stop">
+    Hold **Turn −** or **Turn +**. The joint turns slowly with a low torque limit and stops when you let go. If it shows *Stopped against the end stop*, hold the other button. Watch the camera feeds or the motor reading to see it move.
+  </Step>
+  <Step title="Start the arms">
+    When every joint shows **Found**, press **Stop**, then **Start**. The arms start as usual.
+  </Step>
+</Steps>
+
+A joint turns at most 45° in one run. If it reaches that limit before it shows **Found**, press **Stop** and **Start**, then turn it again.
+
 ## The compute does not turn on
 
 Use these steps when you can't reach the Host Computer. The control panel doesn't load, and SSH doesn't connect.

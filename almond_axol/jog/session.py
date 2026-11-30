@@ -19,6 +19,12 @@ from other threads, with three kinds of request:
   stream a plan's trajectory to the arms. It is refused when the arms have
   moved since planning.
 
+When the arms could not start because a wrist joint's position is unknown,
+the backend carries a :class:`~almond_axol.jog.recovery.JointRecovery`
+instead of arms: the only arm control is then a held turn of one of those
+joints (the ``joint`` of a hold command), and the state lists them under
+``recovery``.
+
 The arms are always streamed a command at the loop rate (the hold pose, or
 the jog, when nothing is executing), which keeps the realtime core's
 watchdog fed on hardware. Jogged arm targets go through the same stream as
@@ -39,6 +45,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .planner import Arm, JogPlan, JogPlanner, Pose, next_move_id
+from .recovery import JointRecovery
 from .servo import FRAMES, ArmJog, Frame, JogLimits
 
 _logger = logging.getLogger(__name__)
@@ -102,6 +109,9 @@ class JogBackend(Protocol):
     def lift_state(self) -> dict[str, Any] | None: ...
     def base_state(self) -> dict[str, Any] | None: ...
 
+    recovery: JointRecovery | None
+    """The joints to turn when the arms could not start, else None."""
+
 
 _NO_TWIST = (0.0,) * 6
 
@@ -112,6 +122,8 @@ class HoldCommand:
 
     ``left`` / ``right`` are each gripper's jog twist, ``(x, y, z, roll,
     pitch, yaw)`` in -1..1, in ``frame`` and scaled by ``speed`` (0..1).
+    ``joint`` is a held turn of a joint whose position is unknown:
+    ``(arm, joint, direction)`` with direction ±1.
     """
 
     vx: float = 0.0
@@ -122,6 +134,7 @@ class HoldCommand:
     right: tuple[float, ...] = _NO_TWIST
     frame: Frame = "torso"
     speed: float = 1.0
+    joint: tuple[str, str, int] | None = None
 
     @property
     def base(self) -> tuple[float, float, float, int]:
@@ -130,7 +143,9 @@ class HoldCommand:
 
     @property
     def engaged(self) -> bool:
-        return any(v != 0 for v in (*self.base, *self.left, *self.right))
+        return self.joint is not None or any(
+            v != 0 for v in (*self.base, *self.left, *self.right)
+        )
 
 
 _IDLE = HoldCommand()
@@ -185,6 +200,25 @@ def _twist(value: Any) -> tuple[float, ...]:
     if not all(_finite(v) for v in value):
         raise JogError("Arm jog commands must be finite numbers.")
     return tuple(max(-1.0, min(1.0, float(v))) for v in value)
+
+
+def _joint_turn(
+    value: Any, recovery: JointRecovery | None
+) -> tuple[str, str, int] | None:
+    """A held joint turn from a request, checked against the joints offered."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise JogError("A joint turn needs an arm, a joint and a direction.")
+    direction = value.get("direction")
+    if direction == 0 and not isinstance(direction, bool):
+        return None
+    if direction not in (-1, 1) or isinstance(direction, bool):
+        raise JogError("A joint turns in direction -1 or 1.")
+    key = (value.get("arm"), value.get("joint"))
+    if recovery is None or key not in recovery.keys():
+        raise JogError("Only a joint whose position is unknown can be turned here.")
+    return (str(key[0]), str(key[1]), int(direction))
 
 
 def _pose_from_request(position: list[float], quaternion: list[float]) -> Pose:
@@ -288,6 +322,7 @@ class JogSession:
         arms: dict[str, Any] | None = None,
         frame: str = "torso",
         speed: float = 1.0,
+        joint: dict[str, Any] | None = None,
     ) -> None:
         """Latch ``source``'s held controls.
 
@@ -295,6 +330,8 @@ class JogSession:
         the lift direction. ``arms`` maps ``"left"`` / ``"right"`` to that
         gripper's jog twist, ``(x, y, z, roll, pitch, yaw)`` in -1..1, in
         ``frame`` (``"torso"`` or ``"gripper"``), scaled by ``speed`` (0..1).
+        ``joint`` (``{"arm", "joint", "direction"}``) turns a joint whose
+        position is unknown, while the backend offers it.
 
         Each connected page is its own source. Everything follows the source
         that most recently started holding something, so a second page
@@ -314,6 +351,7 @@ class JogSession:
             if not _finite(speed):
                 raise JogError("The jog speed must be a finite number.")
             left, right = _twist(arms.get("left")), _twist(arms.get("right"))
+            turn = _joint_turn(joint, self._recovery())
         except JogError:
             self.release(source)
             raise
@@ -334,8 +372,12 @@ class JogSession:
                 right,
                 frame,  # type: ignore[arg-type]
                 max(0.0, min(1.0, float(speed))),
+                turn,
             ),
         )
+
+    def _recovery(self) -> JointRecovery | None:
+        return getattr(self._backend, "recovery", None)
 
     def release(self, source: str = "page") -> None:
         """``source`` let go of every control."""
@@ -564,6 +606,7 @@ class JogSession:
             tips = self._tips
             last = self._last_result
         jogs = self._jogs
+        recovery = self._recovery()
         arms = None
         if command is not None:
             arms = {
@@ -603,6 +646,7 @@ class JogSession:
                 "progress": execution.step / max(1, len(execution.trajectory)),
             },
             "lastExecution": last,
+            "recovery": None if recovery is None else recovery.state(),
         }
 
     # -- control loop (the operation's thread) -----------------------------
@@ -653,6 +697,10 @@ class JogSession:
                     hold = self._effective_hold(started)
                 # A late tick moves the arms at most two ticks' worth.
                 await self._step_arms(hold, min(elapsed, 2.0 * dt))
+                recovery = self._recovery()
+                if recovery is not None:
+                    turn = None if hold is None else hold.joint
+                    await recovery.step(turn, min(elapsed, 2.0 * dt))
                 backend.drive(None if hold is None else hold.base, elapsed)
                 if tick % max(1, round(self._rate / 15)) == 0:
                     self._refresh_tips()

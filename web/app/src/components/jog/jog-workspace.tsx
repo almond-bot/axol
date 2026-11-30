@@ -44,13 +44,17 @@ import {
   NO_TWIST,
   padCommand,
   planJogMove,
+  recoveryJointLabel,
   useJogLink,
   withArmJog,
+  withJointTurn,
   type JogArm,
   type JogFrame,
   type JogHold,
+  type JogJointTurn,
   type JogPlan,
   type JogPose,
+  type JogRecoveryJoint,
   type JogState,
   type GamepadMode,
   type JogTwist,
@@ -266,6 +270,102 @@ function JogButtons({
 
 const deg = (rad: number, digits = 1) => `${((rad * 180) / Math.PI).toFixed(digits)}°`
 
+/** What a joint whose position is unknown is doing, in one short line. */
+function recoveryStatus(joint: JogRecoveryJoint): { text: string; tone: "ok" | "warn" | "muted" } {
+  if (joint.error) return { text: joint.error, tone: "warn" }
+  if (joint.blockedBy === "stop")
+    return { text: "Stopped against the end stop. Turn the other way.", tone: "warn" }
+  if (joint.blockedBy === "limit")
+    return { text: `Turned ${deg(joint.travel, 0)}, the most allowed in one run.`, tone: "warn" }
+  if (joint.found && joint.angle != null)
+    return { text: `Found at ${deg(joint.angle, 0)}.`, tone: "ok" }
+  return { text: "Position unknown.", tone: "muted" }
+}
+
+/** Turn the wrist joints whose position is unknown off their end stops. */
+export function JointRecoveryCard({
+  joints,
+  onTurn,
+}: {
+  joints: JogRecoveryJoint[]
+  onTurn: (turn: JogJointTurn | null) => void
+}) {
+  const allFound = joints.every((j) => j.found)
+  return (
+    <Card data-testid="jog-recovery" className="border-amber-400/30">
+      <CardHeader>
+        <CardTitle>Unknown joint position</CardTitle>
+      </CardHeader>
+      <div className="flex flex-col gap-2 text-sm text-white/60">
+        <p>
+          The arms can&apos;t start because Axol can&apos;t tell where{" "}
+          {joints.length === 1 ? "this joint is" : "these joints are"}. Hold a button to turn the
+          joint slowly off its end stop. Watch the camera, or the motor reading, to see it move.
+        </p>
+        <p>
+          {allFound ? (
+            <>
+              Press <strong className="text-white/80">Stop</strong>, then{" "}
+              <strong className="text-white/80">Start</strong> to start the arms.
+            </>
+          ) : (
+            <>
+              When every joint shows <strong className="text-white/80">Found</strong>, press{" "}
+              <strong className="text-white/80">Stop</strong>, then{" "}
+              <strong className="text-white/80">Start</strong>.
+            </>
+          )}
+        </p>
+      </div>
+      {joints.map((joint) => {
+        const label = recoveryJointLabel(joint)
+        const status = recoveryStatus(joint)
+        const id = `${joint.arm}-${joint.joint}`
+        return (
+          <div
+            key={id}
+            data-testid={`recovery-${id}`}
+            className="flex flex-col gap-2 border-t border-white/10 pt-3"
+          >
+            <div className="flex items-baseline justify-between gap-3 text-sm">
+              <span className="font-medium text-white/85">{label}</span>
+              <span className="font-mono text-xs text-white/60 tabular-nums">
+                Motor {deg(joint.reading)}
+              </span>
+            </div>
+            <p
+              data-testid={`recovery-status-${id}`}
+              className={cn(
+                "text-xs",
+                status.tone === "ok" && "text-emerald-300",
+                status.tone === "warn" && "text-amber-300",
+                status.tone === "muted" && "text-white/50"
+              )}
+            >
+              {status.text}
+            </p>
+            <div className="flex gap-2">
+              {([-1, 1] as const).map((direction) => (
+                <HoldButton
+                  key={direction}
+                  label={direction < 0 ? "Turn −" : "Turn +"}
+                  aria-label={`Turn ${label.toLowerCase()} ${direction < 0 ? "minus" : "plus"}`}
+                  icon={direction < 0 ? <RotateCcw /> : <RotateCw />}
+                  active={joint.moving === direction}
+                  disabled={joint.blocked === direction}
+                  onHold={(held) =>
+                    onTurn(held ? { arm: joint.arm, joint: joint.joint, direction } : null)
+                  }
+                />
+              ))}
+            </div>
+          </div>
+        )
+      })}
+    </Card>
+  )
+}
+
 /** One condensed table of everything moving: both arms, the lift and the base. */
 function RobotStatus({
   state,
@@ -390,6 +490,8 @@ export default function JogWorkspace({
   const turn = useRef<-1 | 0 | 1>(0)
   const lift = useRef<-1 | 0 | 1>(0)
   const armJog = useRef<JogTwist>([...NO_TWIST])
+  // A held turn of a joint whose position is unknown.
+  const jointTurn = useRef<JogJointTurn | null>(null)
   // The drive keys held down, and what a game controller asks for (unscaled).
   const keys = useRef(new Set<string>())
   const stick = useRef<OtherDrive>(NO_DRIVE)
@@ -417,7 +519,10 @@ export default function JogWorkspace({
       driveSpeed
     )
     const twist = armJog.current.some((v) => v !== 0) ? armJog.current : stickTwist.current
-    holdRef.current = withArmJog(base, arm, twist, jogFrame, jogSpeed)
+    holdRef.current = withJointTurn(
+      withArmJog(base, arm, twist, jogFrame, jogSpeed),
+      jointTurn.current
+    )
     setOtherDrive((shown) =>
       shown.pad[0] === other.pad[0] &&
       shown.pad[1] === other.pad[1] &&
@@ -439,6 +544,7 @@ export default function JogWorkspace({
       turn.current = 0
       lift.current = 0
       armJog.current = [...NO_TWIST]
+      jointTurn.current = null
       keys.current.clear()
       stick.current = NO_DRIVE
       stickTwist.current = [...NO_TWIST]
@@ -576,6 +682,7 @@ export default function JogWorkspace({
   const liftState = state?.lift ?? null
   const baseState = state?.base ?? null
   const canMoveArm = ready && Boolean(state?.hasArms) && !executing
+  const recoveryJoints = (running && state?.recovery) || []
   const armLimited = Boolean(state?.armJog?.[arm]?.limited)
   const canDrive = running && Boolean(baseState)
   const canLift = running && Boolean(liftState)
@@ -808,6 +915,15 @@ export default function JogWorkspace({
         </div>
 
         <div className="flex flex-col gap-6">
+          {running && recoveryJoints.length > 0 && (
+            <JointRecoveryCard
+              joints={recoveryJoints}
+              onTurn={(turn) => {
+                jointTurn.current = turn
+                pushHold()
+              }}
+            />
+          )}
           <RobotStatus state={running ? (state ?? null) : null} activeArm={arm} plan={plan} />
 
           <Card>

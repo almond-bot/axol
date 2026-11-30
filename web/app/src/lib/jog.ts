@@ -46,6 +46,37 @@ export interface JogBaseState {
   fault?: boolean
 }
 
+/** A wrist joint whose position is unknown, so the arms can't start. It can
+ * only be turned slowly, relative to where its motor reads. */
+export interface JogRecoveryJoint {
+  arm: JogArm
+  /** `wrist_2` or `wrist_3`. */
+  joint: string
+  /** Motor reading, radians. */
+  reading: number
+  /** Turned since Jog started, radians. */
+  moved: number
+  /** Furthest it may turn from where it started, radians. */
+  travel: number
+  engaged: boolean
+  moving: -1 | 0 | 1
+  /** A direction it may not turn, 0 for none. */
+  blocked: -1 | 0 | 1
+  blockedBy: "stop" | "limit" | null
+  /** The reading resolves to a joint angle again. */
+  found: boolean
+  /** That joint angle, radians. */
+  angle: number | null
+  error: string | null
+}
+
+/** A held turn of one joint whose position is unknown. */
+export interface JogJointTurn {
+  arm: JogArm
+  joint: string
+  direction: -1 | 1
+}
+
 export interface JogState {
   running: boolean
   mode?: "sim" | "hardware"
@@ -62,6 +93,8 @@ export interface JogState {
   /** The move running: a plan of one arm, or both arms going to rest. */
   execution?: { id: number; arm: JogArm | "both"; progress: number } | null
   lastExecution?: { id: number; arm: JogArm | "both"; status: "done" | "stopped" } | null
+  /** The joints to turn when the arms could not start, else null. */
+  recovery?: JogRecoveryJoint[] | null
 }
 
 export interface JogPlan {
@@ -98,6 +131,7 @@ export interface JogHold {
   armFrame?: JogFrame
   /** Gripper jog speed, 0 to 1. */
   armSpeed?: number
+  joint?: JogJointTurn
 }
 
 export const IDLE_HOLD: JogHold = { drive: [0, 0, 0], lift: 0 }
@@ -294,6 +328,18 @@ export function withArmJog(
   }
 }
 
+/** Add a held joint turn to a held command; null turns nothing. */
+export function withJointTurn(hold: JogHold, turn: JogJointTurn | null): JogHold {
+  if (!turn) return hold
+  return { ...hold, joint: { ...turn } }
+}
+
+/** "Right wrist 3" for a joint whose position is unknown. */
+export function recoveryJointLabel(joint: Pick<JogRecoveryJoint, "arm" | "joint">): string {
+  const side = joint.arm === "left" ? "Left" : "Right"
+  return `${side} ${joint.joint.replace(/_/g, " ")}`
+}
+
 /** Gripper-tip error in millimetres and degrees, for the plan readout. */
 export function describePlanError(plan: Pick<JogPlan, "positionError" | "orientationError">) {
   return {
@@ -401,6 +447,7 @@ export function holdMessage(hold: JogHold) {
     ...(hold.arms ? { arms: hold.arms } : {}),
     ...(hold.armFrame ? { armFrame: hold.armFrame } : {}),
     ...(hold.armSpeed != null ? { armSpeed: hold.armSpeed } : {}),
+    ...(hold.joint ? { joint: hold.joint } : {}),
   }
 }
 
