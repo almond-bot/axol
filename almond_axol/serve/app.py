@@ -16,7 +16,7 @@ import secrets
 import socket
 import subprocess
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -39,13 +39,15 @@ from ..constants import (
     URDF_PATH,
 )
 from ..motor.errors import MotorError
-from ..robot import lift_firmware
+from ..robot import lift_firmware, mantis_firmware, safety_firmware
+from ..robot.safety import SafetyError
 from ..settings import resolve_robot_model
 from ..utils import adb, ports
 from ..utils.can_channels import require_distinct_axol_channels, require_mantis_channels
 from ..utils.certs import ACCEPT_PAGE_HTML
 from ..utils.state_files import mark_privileged_service
 from ..utils.sudo import prime_sudo
+from .bundle_upload import BundleStore, UploadError
 from .commands import (
     COMMANDS,
     NoSuggestionProvider,
@@ -65,6 +67,7 @@ from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
 from .runner import OperationRunner, prove_motors_torque_free
+from .safety_link import SafetyLink
 from .settings import SettingsStore, advanced_schema, settings_schema
 from .telemetry import DiagnosticsRunStore, TelemetryHub
 from .update import SelfUpdater
@@ -74,6 +77,9 @@ _logger = logging.getLogger(__name__)
 # Grace between acknowledging a host shutdown/restart and running it, so the
 # response reaches the panel before the server goes down with the host.
 _HOST_POWER_DELAY_S = 0.5
+# Least time (s) between automatic re-checks of a hardware-cleanup lockout,
+# run while the control panel polls /api/op/status.
+_LOCKOUT_RECHECK_S = 3.0
 
 
 class RunRequest(BaseModel):
@@ -124,6 +130,16 @@ class OpStartRequest(BaseModel):
     cameras: dict[str, Any] | None = None
 
 
+class JogPlanRequest(BaseModel):
+    arm: Literal["left", "right"]
+    position: list[float]
+    quaternion: list[float]
+
+
+class JogExecuteRequest(BaseModel):
+    id: int
+
+
 class RobotConnectRequest(BaseModel):
     """Optional CAN interface selection for a robot-link connect.
 
@@ -171,6 +187,43 @@ class SettingsUpdateRequest(BaseModel):
     # Pre-v2 panels kept the Advanced tree in its own map; still accepted and
     # merged into ``values`` under the canonical keys.
     advanced: dict[str, Any] | None = None
+
+
+class UpdateStartRequest(BaseModel):
+    """Which update to apply.
+
+    ``channel`` switches the install to the latest release or to the main
+    branch; omitted, the update stays on the installed channel.
+    """
+
+    channel: Literal["release", "main"] | None = None
+    # Install the uploaded offline bundle (Install from file) instead.
+    bundle: bool = False
+
+
+class BundleUploadRequest(BaseModel):
+    """Start (or resume) uploading an offline bundle of ``size`` bytes."""
+
+    name: str
+    size: int
+
+
+class BundleCheckRequest(BaseModel):
+    """Accept a bundle older than the installed version."""
+
+    allowOlder: bool = False
+
+
+class OpStopRequest(BaseModel):
+    """What a Stop does with the arms (teleop only).
+
+    ``ask``: when the arms are away from rest, stop nothing and answer
+    ``{"needsChoice": true}`` so the panel can ask the operator; otherwise
+    stop with the default park. ``rest`` parks the arms, ``hold`` leaves the
+    motors holding the arms where they are. Omitted: the default park.
+    """
+
+    arms: Literal["ask", "rest", "hold"] | None = None
 
 
 class EpisodeRequest(BaseModel):
@@ -400,6 +453,34 @@ def _prepare_two_side_motor_args(
     if selected == 0:
         return f"{command_label} must select at least one connected side."
     return None
+
+
+# Per-motor tools that also serve a motor outside the arms, on a test stand:
+# with --channel naming a bus that no arm uses, they skip the arm survey.
+_OFF_ARM_MOTOR_COMMANDS = frozenset({"motor.set-zero-pos"})
+
+
+def _off_arm_motor_launch(
+    command_id: str, args: dict[str, Any], status: dict[str, Any]
+) -> bool:
+    """A single-motor launch on a CAN interface that belongs to no arm.
+
+    Guided zeroing walks a whole arm, so it never qualifies. A channel that
+    any arm uses, or one of the hub's arm interface names, keeps the arm
+    survey and fault gate, so this can never skip them for arm hardware.
+    """
+    if command_id not in _OFF_ARM_MOTOR_COMMANDS or args.get("guided"):
+        return False
+    if str(args.get("arm") or "").strip():
+        return False
+    channel = str(args.get("channel") or "").strip()
+    if not channel:
+        return False
+    reported = status.get("channels")
+    arm_channels = {CAN_LEFT, CAN_RIGHT, CAN_MANTIS_LEFT, CAN_MANTIS_RIGHT}
+    if isinstance(reported, dict):
+        arm_channels |= {str(v) for v in reported.values() if v}
+    return channel not in arm_channels
 
 
 def _prepare_motor_launch_args(
@@ -928,6 +1009,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     # Jelly's wheel bus and lift controller get their own idle links (status
     # only; never commanded) so the panel shows them next to Axol and Mantis.
     jelly = JellyLink()
+    # Jelly's safety board (on the lift bus, where fitted) stays connected for
+    # the whole server life, tasks included: the panel's software E-stop must
+    # work most of all while something is running.
+    safety = SafetyLink()
     runner = OperationRunner(robot, settings=settings, jelly_link=jelly)
     runs = DiagnosticsRunStore(hub)
     # ZED devices are exclusive. Hold this across preview capture and operation
@@ -1001,6 +1086,8 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     # restarting the service. Nothing upgrades automatically. No-ops for
     # dev checkouts.
     updater = SelfUpdater(_is_idle)
+    # Offline bundles uploaded with Install from file (bundle_upload.py).
+    bundles = BundleStore(lambda: updater.version)
 
     def _discovery_running() -> bool:
         return can_discovery_task is not None and not can_discovery_task.done()
@@ -1095,7 +1182,14 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
             from ..cli.can.setup import setup_detected_hubs
 
-            result = await asyncio.to_thread(setup_detected_hubs)
+            # The safety board rides the lift bus; it reopens on its own once
+            # discovery has finished renaming the interfaces. A pause that
+            # fails partway has already set the flag, so resume either way.
+            try:
+                await asyncio.to_thread(safety.pause)
+                result = await asyncio.to_thread(setup_detected_hubs)
+            finally:
+                safety.resume()
             refreshed = await asyncio.to_thread(_attached_hub_state)
             can_discovery.finish(
                 refreshed,
@@ -1351,15 +1445,106 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         load) so the result is current; the steady-state poll omits it and gets
         the cheap debounced/cached value.
         """
-        return await updater.status(force=refresh)
+        status = await updater.status(force=refresh)
+        status["bundle"] = bundles.status()
+        return status
 
     @app.post("/api/update/start")
-    async def update_start() -> JSONResponse:
-        """Apply a user-initiated upgrade; the server restarts onto new code."""
-        started, reason = updater.start()
+    async def update_start(req: UpdateStartRequest | None = None) -> JSONResponse:
+        """Apply a user-initiated upgrade; the server restarts onto new code.
+
+        An empty body updates within the installed channel; ``channel``
+        switches between the latest release and main; ``bundle`` installs the
+        uploaded offline bundle.
+        """
+        if req is not None and req.bundle:
+            bundle = bundles.ready_bundle()
+            if bundle is None:
+                return JSONResponse(
+                    {"error": "No checked file to install. Upload it again."},
+                    status_code=409,
+                )
+            started, reason = updater.start(
+                bundle=bundle, after_install=bundles.discard_installed
+            )
+        else:
+            started, reason = updater.start(req.channel if req is not None else None)
         if not started:
             return JSONResponse({"error": reason}, status_code=409)
         return JSONResponse({"started": True})
+
+    # -- offline bundle upload (Install from file) -----------------------------
+    #
+    # The panel uploads an offline bundle .tar in chunks (resumable), the host
+    # checks its Almond signature and extracts it, and /api/update/start with
+    # {"bundle": true} installs it. See serve/bundle_upload.py.
+
+    def _upload_error(exc: UploadError) -> JSONResponse:
+        body: dict[str, Any] = {"error": str(exc), "bundle": bundles.status()}
+        if exc.code:
+            body["code"] = exc.code
+        return JSONResponse(body, status_code=exc.status)
+
+    def _bundle_refusal() -> JSONResponse | None:
+        if not updater.enabled:
+            return JSONResponse(
+                {"error": "This Host Computer can't install updates from a file."},
+                status_code=409,
+            )
+        if updater.installing or updater.updating:
+            return JSONResponse(
+                {"error": "An update is installing. Wait for it to finish."},
+                status_code=409,
+            )
+        return None
+
+    @app.post("/api/update/bundle")
+    async def bundle_upload_begin(req: BundleUploadRequest) -> JSONResponse:
+        if (refusal := _bundle_refusal()) is not None:
+            return refusal
+        try:
+            return JSONResponse(await bundles.begin(req.name, req.size))
+        except UploadError as exc:
+            return _upload_error(exc)
+
+    @app.put("/api/update/bundle/{upload_id}", response_model=None)
+    async def bundle_upload_chunk(
+        upload_id: str, offset: int, request: Request
+    ) -> JSONResponse:
+        try:
+            return JSONResponse(
+                await bundles.append(upload_id, offset, request.stream())
+            )
+        except UploadError as exc:
+            return _upload_error(exc)
+
+    @app.post("/api/update/bundle/{upload_id}/check")
+    async def bundle_upload_check(
+        upload_id: str, req: BundleCheckRequest | None = None
+    ) -> JSONResponse:
+        allow_older = req.allowOlder if req is not None else False
+        try:
+            return JSONResponse(await bundles.finish(upload_id, allow_older))
+        except UploadError as exc:
+            return _upload_error(exc)
+
+    @app.post("/api/update/bundle/recheck")
+    async def bundle_recheck(req: BundleCheckRequest) -> JSONResponse:
+        if (refusal := _bundle_refusal()) is not None:
+            return refusal
+        try:
+            return JSONResponse(await bundles.recheck(req.allowOlder))
+        except UploadError as exc:
+            return _upload_error(exc)
+
+    @app.delete("/api/update/bundle")
+    async def bundle_discard() -> JSONResponse:
+        if (refusal := _bundle_refusal()) is not None:
+            return refusal
+        try:
+            return JSONResponse(await bundles.discard())
+        except UploadError as exc:
+            return _upload_error(exc)
 
     # -- host power ----------------------------------------------------------
 
@@ -1707,6 +1892,59 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 manually_disconnected_jelly[device] = channel
             return result
 
+    # -- Jelly safety board (software E-stop) --------------------------------
+    #
+    # Never gated on the launch reservation or a running operation: a stop
+    # must go out whatever else the server is doing.
+
+    @app.get("/api/safety/status")
+    async def safety_status() -> dict[str, Any]:
+        """The safety board's E-stop chain, or ``detected: False`` without one."""
+        return safety.status()
+
+    @app.post("/api/safety/stop", response_model=None)
+    async def safety_stop() -> dict[str, Any] | JSONResponse:
+        """Software E-stop: cut power to Axol, confirmed by the board."""
+        try:
+            return await asyncio.to_thread(safety.stop)
+        except (SafetyError, TimeoutError) as exc:
+            return JSONResponse(
+                {"error": str(exc) or "The stop was not confirmed. Press the E-Stop."},
+                status_code=503,
+            )
+
+    @app.post("/api/safety/start", response_model=None)
+    async def safety_start() -> dict[str, Any] | JSONResponse:
+        """Remote start: switch power back on, like the green on-switch."""
+        try:
+            return await asyncio.to_thread(safety.start)
+        except (SafetyError, TimeoutError) as exc:
+            return JSONResponse(
+                {"error": str(exc) or "Power did not come on."},
+                status_code=409,
+            )
+
+    @app.post("/api/safety/power-cycle", response_model=None)
+    async def safety_power_cycle() -> dict[str, Any] | JSONResponse:
+        """Cut power and restore it a few seconds later: resets every motor."""
+        # Held for the whole cycle, so no operation starts while power is off.
+        async with session_launch_reservation:
+            if runner.is_running() or _diagnostic_session_active():
+                return JSONResponse(
+                    {
+                        "error": "Stop the running operation before you "
+                        "power-cycle the motors."
+                    },
+                    status_code=409,
+                )
+            try:
+                return await asyncio.to_thread(safety.power_cycle)
+            except (SafetyError, TimeoutError) as exc:
+                return JSONResponse(
+                    {"error": str(exc) or "Power did not come back on."},
+                    status_code=409,
+                )
+
     @app.get("/api/can/interfaces", response_model=None)
     async def can_interfaces() -> dict[str, Any] | JSONResponse:
         """SocketCAN inventory, trusted profiles, and discovery state."""
@@ -1916,7 +2154,9 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     },
                     status_code=409,
                 )
-            if command.drives_motors:
+            if command.drives_motors and not _off_arm_motor_launch(
+                command_id, launch_args, robot.status()
+            ):
                 status = robot.status()
                 if status.get("profile") != profile:
                     return JSONResponse(
@@ -2065,31 +2305,34 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         """Delete the whole run history (the dashboard's Clear button)."""
         return {"removed": await asyncio.to_thread(runs.clear)}
 
-    # -- lift firmware upload ------------------------------------------------
+    # -- lift, safety board and Mantis firmware upload -----------------------
     #
     # The dashboard's "Update lift firmware" dialog uploads the raw
     # firmware.bin here first; the validated image is stored on the host and
     # its path filled into the lift.update run's --firmware argument.
 
-    @app.post("/api/lift/firmware", response_model=None)
-    async def upload_lift_firmware(request: Request) -> JSONResponse:
+    async def _upload_firmware(
+        request: Request,
+        parse: Callable[[bytes], lift_firmware.FirmwareImage],
+        store: Callable[[lift_firmware.FirmwareImage], Path],
+    ) -> JSONResponse:
         data = bytearray()
         async for part in request.stream():
             data += part
             if len(data) > lift_firmware.MAX_IMAGE_BYTES:
                 return JSONResponse(
                     {
-                        "error": "the file is larger than a lift firmware "
+                        "error": "the file is larger than a firmware "
                         f"partition ({lift_firmware.MAX_IMAGE_BYTES} bytes)"
                     },
                     status_code=413,
                 )
         try:
-            image = lift_firmware.FirmwareImage.parse(bytes(data))
+            image = parse(bytes(data))
         except lift_firmware.FirmwareUpdateError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         try:
-            path = await asyncio.to_thread(lift_firmware.store_upload, image)
+            path = await asyncio.to_thread(store, image)
         except OSError as exc:
             return JSONResponse(
                 {"error": f"could not store the firmware on the host: {exc}"},
@@ -2103,6 +2346,26 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 "buildId": f"0x{image.build_id:08x}",
                 "size": len(image.data),
             }
+        )
+
+    @app.post("/api/lift/firmware", response_model=None)
+    async def upload_lift_firmware(request: Request) -> JSONResponse:
+        return await _upload_firmware(
+            request, lift_firmware.FirmwareImage.parse, lift_firmware.store_upload
+        )
+
+    # The same for `safety.update`: only a safety board firmware.bin passes.
+    @app.post("/api/safety/firmware", response_model=None)
+    async def upload_safety_firmware(request: Request) -> JSONResponse:
+        return await _upload_firmware(
+            request, safety_firmware.parse_image, safety_firmware.store_upload
+        )
+
+    # The same for `mantis.update`: only a Mantis firmware.bin passes.
+    @app.post("/api/mantis/firmware", response_model=None)
+    async def upload_mantis_firmware(request: Request) -> JSONResponse:
+        return await _upload_firmware(
+            request, mantis_firmware.parse_image, mantis_firmware.store_upload
         )
 
     @app.get("/api/diagnostics/runs/{run_id}")
@@ -2431,32 +2694,6 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     # -- tracker setup files -------------------------------------------------
 
-    @app.get("/api/tracker/ultimate/wifi")
-    async def get_ultimate_wifi() -> dict[str, Any]:
-        """Non-secret Ultimate shared-map Wi-Fi configuration status."""
-        from .tracker_setup import ultimate_wifi_snapshot
-
-        return await asyncio.to_thread(ultimate_wifi_snapshot)
-
-    @app.put("/api/tracker/ultimate/wifi", response_model=None)
-    async def put_ultimate_wifi(request: Request) -> JSONResponse:
-        """Save shared-map Wi-Fi values without ever returning the password."""
-        from .tracker_setup import TrackerSetupError, save_ultimate_wifi
-
-        body, error = await redacted_json_body(request)
-        if error is not None:
-            return error
-        try:
-            result = await asyncio.to_thread(save_ultimate_wifi, body)
-        except TrackerSetupError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except OSError:
-            return JSONResponse(
-                {"error": "could not write the Ultimate Wi-Fi configuration"},
-                status_code=400,
-            )
-        return JSONResponse(result)
-
     @app.put("/api/tracker/lighthouse/quality", response_model=None)
     async def put_lighthouse_quality(request: Request) -> JSONResponse:
         """Choose the standard or strict Lighthouse tracking policy."""
@@ -2566,14 +2803,9 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
         def inspect() -> dict[str, Any]:
             from ..cli.tracker_install import lighthouse_readiness
-            from ..cli.tracker_ultimate import (
-                is_ultimate_tracker_key,
-                ultimate_runtime_readiness,
-            )
             from ..mantis.calibration import (
                 DESIGN_TCP_TRANSFORMS,
                 INVALID_TRANSFORM_ENTRY,
-                STALE_TRANSFORM_ENTRY,
                 candidate_transform_for,
                 design_transform_for,
                 has_conflicting_transform_override,
@@ -2588,7 +2820,6 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 validation_snapshot,
             )
             from ..vr.server import get_last_quest_pose_datum
-            from .tracker_setup import TrackerSetupError, calibration_snapshot
 
             config = load_tracker_config()
             transform_entry_statuses: dict[tuple[str, str], str] = {}
@@ -2613,11 +2844,6 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                         result[side] = "measured"
                     elif (
                         transform_entry_statuses.get((side, key))
-                        == STALE_TRANSFORM_ENTRY
-                    ):
-                        result[side] = "stale"
-                    elif (
-                        transform_entry_statuses.get((side, key))
                         == INVALID_TRANSFORM_ENTRY
                     ):
                         result[side] = "missing"
@@ -2637,37 +2863,24 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 return result
 
             resolved: dict[str, dict[str, Any]] = {}
-            for backend in ("survive", "ultimate"):
-                saved = config.bindings.get(backend, {})
-                left = saved.get("left")
-                right = saved.get("right")
-                if backend == config.backend:
-                    left = config.left or left
-                    right = config.right or right
-                resolved[backend] = {"left": left, "right": right}
-                bindings[backend] = {
-                    "complete": bool(
-                        left
-                        and right
-                        and left != right
-                        and (
-                            backend != "survive"
-                            or (
-                                is_lighthouse_serial(left)
-                                and is_lighthouse_serial(right)
-                            )
-                        )
-                        and (
-                            backend != "ultimate"
-                            or (
-                                is_ultimate_tracker_key(left)
-                                and is_ultimate_tracker_key(right)
-                            )
-                        )
-                    ),
-                    "left": left,
-                    "right": right,
-                }
+            saved = config.bindings.get("survive", {})
+            left = saved.get("left")
+            right = saved.get("right")
+            if config.backend == "survive":
+                left = config.left or left
+                right = config.right or right
+            resolved["survive"] = {"left": left, "right": right}
+            bindings["survive"] = {
+                "complete": bool(
+                    left
+                    and right
+                    and left != right
+                    and is_lighthouse_serial(left)
+                    and is_lighthouse_serial(right)
+                ),
+                "left": left,
+                "right": right,
+            }
 
             common_quest_keys = {
                 key
@@ -2752,30 +2965,6 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 "expectedBaseStations": config.expected_base_stations,
                 "qualityMode": config.lighthouse_quality,
                 "validation": validation_snapshot(config),
-            }
-            ultimate = ultimate_runtime_readiness()
-            try:
-                ultimate_calibration = calibration_snapshot("ultimate")
-            except (OSError, TrackerSetupError):
-                # Readiness remains a diagnostic endpoint when an operator-
-                # editable calibration file is malformed. The production CLI
-                # preflight still fails closed because no transform loads.
-                ultimate_transforms = {"left": "missing", "right": "missing"}
-            else:
-                ultimate_transforms = {
-                    side: (
-                        "missing"
-                        if ultimate_calibration[side]["status"] == "unbound"
-                        else ultimate_calibration[side]["status"]
-                    )
-                    for side in ("left", "right")
-                }
-            source_status["ultimate"] = {
-                **ultimate,
-                "binding": bindings["ultimate"],
-                "transforms": ultimate_transforms,
-                "quatOrder": config.ultimate_quat_order,
-                "upAxis": config.ultimate_up_axis,
             }
             left_channel, right_channel = settings.mantis_can_channels()
             return {
@@ -2959,6 +3148,186 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         )
         return {"episode": summary}
 
+    # -- jogging (the Jog page drives the running ``jog`` operation) ---------
+
+    def _jog_session() -> Any:
+        from ..jog.session import active_session
+
+        return active_session()
+
+    def _jog_not_running() -> JSONResponse:
+        return JSONResponse(
+            {"error": "Jogging is not running. Start it from the Jog page."},
+            status_code=409,
+        )
+
+    @app.get("/api/jog/state")
+    async def jog_state() -> dict[str, Any]:
+        session = _jog_session()
+        return {"running": session is not None, **(session.state() if session else {})}
+
+    @app.post("/api/jog/plan", response_model=None)
+    async def jog_plan(req: JogPlanRequest) -> dict[str, Any] | JSONResponse:
+        from ..jog.session import JogError
+
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        try:
+            return await asyncio.to_thread(
+                session.plan, req.arm, req.position, req.quaternion
+            )
+        except JogError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.post("/api/jog/execute", response_model=None)
+    async def jog_execute(req: JogExecuteRequest) -> dict[str, Any] | JSONResponse:
+        from ..jog.session import JogError
+
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        try:
+            return session.execute(req.id)
+        except JogError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.post("/api/jog/rest", response_model=None)
+    async def jog_rest() -> dict[str, Any] | JSONResponse:
+        from ..jog.session import JogError
+
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        try:
+            return await asyncio.to_thread(session.go_to_rest)
+        except JogError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.post("/api/jog/cancel", response_model=None)
+    async def jog_cancel() -> dict[str, Any] | JSONResponse:
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        return {"stopped": session.cancel()}
+
+    @app.websocket("/api/jog/ws")
+    async def jog_ws(ws: WebSocket) -> None:
+        """Hold commands and previews in, jog state out.
+
+        The page sends ``{"type": "hold", "drive": [vx, vy, wz], "lift": d,
+        "arms": {"left": [x, y, z, roll, pitch, yaw]}, "armFrame": "torso",
+        "armSpeed": s}`` every 50 ms while it is connected, zeros included
+        (``arms``, ``armFrame`` and ``armSpeed`` are optional). Silence for
+        longer than the session's hold timeout stops the base, lift and
+        arms, as does closing the socket. State goes out at 20 Hz.
+
+        ``{"type": "preview", "seq": n, "arm": a, "position": p,
+        "quaternion": q}`` asks for the IK preview of a target; the answer
+        comes back as ``{"type": "preview", "seq": n, ...}``. The latest
+        request wins: one still waiting when a newer one arrives is dropped,
+        and a ``seq`` no newer than the last is ignored.
+        """
+        from ..jog.session import JogError
+
+        await ws.accept()
+        last_session: Any = None
+        source = f"ws-{id(ws):x}"
+        preview_wanted = asyncio.Event()
+        preview_request: dict[str, Any] | None = None
+        preview_seq = -math.inf
+
+        async def receive() -> None:
+            nonlocal last_session, preview_request, preview_seq
+            while True:
+                message = await ws.receive_json()
+                session = _jog_session()
+                if session is None or not isinstance(message, dict):
+                    continue
+                last_session = session
+                if message.get("type") == "hold":
+                    drive = message.get("drive") or [0.0, 0.0, 0.0]
+                    try:
+                        if not isinstance(drive, list) or len(drive) != 3:
+                            raise JogError("drive must be [vx, vy, wz]")
+                        session.hold(
+                            *drive,
+                            message.get("lift", 0),
+                            source=source,
+                            arms=message.get("arms"),
+                            frame=message.get("armFrame", "torso"),
+                            speed=message.get("armSpeed", 1.0),
+                        )
+                    except (JogError, TypeError) as exc:
+                        await ws.send_json({"type": "error", "error": str(exc)})
+                elif message.get("type") == "release":
+                    session.release(source)
+                elif message.get("type") == "preview":
+                    seq = message.get("seq")
+                    if (
+                        not isinstance(seq, (int, float))
+                        or isinstance(seq, bool)
+                        or not math.isfinite(seq)
+                        or seq <= preview_seq
+                    ):
+                        continue
+                    preview_seq = seq
+                    preview_request = message
+                    preview_wanted.set()
+
+        async def preview() -> None:
+            nonlocal preview_request
+            while True:
+                await preview_wanted.wait()
+                preview_wanted.clear()
+                request, preview_request = preview_request, None
+                session = _jog_session()
+                if request is None or session is None:
+                    continue
+                reply: dict[str, Any] = {"type": "preview", "seq": request["seq"]}
+                try:
+                    reply.update(
+                        await asyncio.to_thread(
+                            session.preview,
+                            request.get("arm"),
+                            request.get("position") or [],
+                            request.get("quaternion") or [],
+                        )
+                    )
+                except (JogError, TypeError) as exc:
+                    reply["error"] = str(exc)
+                except Exception:  # noqa: BLE001 - keep the socket's holds alive
+                    _logger.exception("jog: preview failed")
+                    reply["error"] = "The preview failed. Try moving the target again."
+                await ws.send_json(reply)
+
+        async def send() -> None:
+            while True:
+                session = _jog_session()
+                state = session.state() if session else {}
+                await ws.send_json(
+                    {"type": "state", "running": session is not None, **state}
+                )
+                await asyncio.sleep(0.05)
+
+        tasks = [
+            asyncio.create_task(receive()),
+            asyncio.create_task(send()),
+            asyncio.create_task(preview()),
+        ]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with contextlib.suppress(BaseException):
+                    await task
+            # The page is gone: if it was driving, the base and lift stop now.
+            session = _jog_session()
+            for candidate in {id(s): s for s in (session, last_session) if s}.values():
+                candidate.disconnect(source)
+
     # -- robot model (URDF + meshes for the pose editor) ---------------------
 
     @app.get("/api/urdf/{asset_path:path}", response_model=None)
@@ -3010,8 +3379,56 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     # -- in-process operations (teleop / gravity / collect / policy) --------
 
+    # The hardware-cleanup lockout clears itself once the motors can be
+    # proven torque-free (the same probe as Re-check motors), checked at most
+    # every _LOCKOUT_RECHECK_S while the control panel polls the status: the
+    # operator only has to restore power after the E-Stop.
+    lockout_recheck = {"t": 0.0, "task": None}
+
+    async def _clear_lockout() -> str | None:
+        """Lift the lockout if the motors read torque-free: the refusal, else None.
+
+        The caller holds ``session_launch_reservation``.
+        """
+        if not runner.hardware_cleanup_lockout():
+            return "no hardware cleanup lockout is active"
+        if runner.is_running(ignore_cleanup_lockout=True):
+            return "An operation is still running. Stop it first."
+        refusal = await asyncio.to_thread(
+            prove_motors_torque_free, robot, runner.lockout_power_lost()
+        )
+        if refusal is not None:
+            return f"{refusal}; the lockout stands"
+        runner.clear_hardware_cleanup_lockout()
+        # The failed run borrowed the Jelly buses too and the lockout kept
+        # them ``busy``; with it lifted, hand them back to the idle links.
+        # A device that fails to reopen shows as ``error`` on its tile,
+        # where Connect can retry — the lockout itself is already proven.
+        try:
+            await asyncio.to_thread(jelly.reacquire)
+        except Exception as exc:  # noqa: BLE001 - devices left in error state
+            _logger.warning("Jelly reacquire after lockout clear failed: %s", exc)
+        return None
+
+    async def _auto_recheck_lockout() -> None:
+        if session_launch_reservation.locked():
+            return
+        async with session_launch_reservation:
+            if runner.hardware_cleanup_lockout() and await _clear_lockout() is None:
+                _logger.info("Motors read torque-free; the safety lockout is lifted")
+
     @app.get("/api/op/status")
     async def op_status() -> dict[str, Any]:
+        task = lockout_recheck["task"]
+        if (
+            runner.hardware_cleanup_lockout()
+            and (task is None or task.done())
+            and time.monotonic() - lockout_recheck["t"] >= _LOCKOUT_RECHECK_S
+        ):
+            lockout_recheck["t"] = time.monotonic()
+            lockout_recheck["task"] = asyncio.create_task(
+                _auto_recheck_lockout(), name="lockout-recheck"
+            )
         session = runner.current()
         return {
             "running": runner.is_running(),
@@ -3037,30 +3454,9 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         back (``busy``) exactly as it was before the probe.
         """
         async with session_launch_reservation:
-            if not runner.hardware_cleanup_lockout():
-                return JSONResponse(
-                    {"error": "no hardware cleanup lockout is active"},
-                    status_code=409,
-                )
-            if runner.is_running(ignore_cleanup_lockout=True):
-                return JSONResponse(
-                    {"error": "An operation is still running. Stop it first."},
-                    status_code=409,
-                )
-            refusal = await asyncio.to_thread(prove_motors_torque_free, robot)
+            refusal = await _clear_lockout()
             if refusal is not None:
-                return JSONResponse(
-                    {"error": f"{refusal}; the lockout stands"}, status_code=409
-                )
-            runner.clear_hardware_cleanup_lockout()
-            # The failed run borrowed the Jelly buses too and the lockout kept
-            # them ``busy``; with it lifted, hand them back to the idle links.
-            # A device that fails to reopen shows as ``error`` on its tile,
-            # where Connect can retry — the lockout itself is already proven.
-            try:
-                await asyncio.to_thread(jelly.reacquire)
-            except Exception as exc:  # noqa: BLE001 - devices left in error state
-                _logger.warning("Jelly reacquire after lockout clear failed: %s", exc)
+                return JSONResponse({"error": refusal}, status_code=409)
             return JSONResponse({"cleared": True})
 
     @app.post("/api/op/start")
@@ -3209,8 +3605,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             return JSONResponse(session.to_dict())
 
     @app.post("/api/op/stop")
-    async def op_stop() -> JSONResponse:
-        session = await asyncio.to_thread(runner.stop)
+    async def op_stop(req: OpStopRequest | None = None) -> JSONResponse:
+        arms = req.arms if req is not None else None
+        if arms == "ask":
+            if runner.arms_need_stop_choice():
+                return JSONResponse({"needsChoice": True})
+            arms = None
+        session = await asyncio.to_thread(runner.stop, arms)
         if session is None:
             return JSONResponse({"error": "no operation running"}, status_code=404)
         return JSONResponse(session.to_dict())
@@ -3370,6 +3771,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         await manager.shutdown()
         await asyncio.to_thread(robot.shutdown)
         await asyncio.to_thread(jelly.shutdown)
+        await asyncio.to_thread(safety.shutdown)
 
     if static_dir is not None:
         _mount_spa(app, static_dir)

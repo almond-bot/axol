@@ -5,11 +5,18 @@ export const F = ({ children }) => <code style={{ whiteSpace: "nowrap" }}>{child
 | <F>--{prefix}left_stiffness</F> | `1.0` | How stiff the left arm is, from `0` (soft, hand-guidable) to `1` (the tuned gains). One number sets every joint, and a 7-element list sets each joint in the order `shoulder_1, shoulder_2, shoulder_3, elbow, wrist_1, wrist_2, wrist_3`. |
 | <F>--{prefix}right_stiffness</F> | `1.0` | Same, for the right arm. |
 | <F>--{prefix}has_gripper</F> | `true` | Set `false` on the gripperless model. The gripper motors are never enabled and datasets record 7 channels per arm instead of 8. |
-| <F>--{prefix}gripper</F> | `parallel` | Which gripper is fitted: `parallel` (the stock two-finger gripper) or `parcel` (the hinged-plate parcel gripper). Box mode works only with `parcel`. |
+| <F>--{prefix}gripper</F> | `parallel` | Which gripper is fitted: `parallel` (the stock two-finger gripper), or `parcel_v1` or `parcel_v2` (the two versions of the hinged-plate parcel gripper). Box mode works only with a parcel gripper. |
 | <F>--{prefix}max_step_rad</F> | `0.5` | Largest joint move (rad) allowed between two consecutive commands. Bigger moves are dropped with a warning. `inf` disables. |
 | <F>--{prefix}controller</F> | `impedance` | Control law for the arms. `impedance` is compliant and runs at 240 Hz, and `position` hands each joint to its motor's own position loop at 400 Hz (see the notes below). |
 | <F>--{prefix}impedance_hz</F> | `240.0` | Command rate (Hz) of the MyActuator impedance joints: `240.0` or the experimental `480.0`. The gains were tuned at 240 Hz. |
-| <F>--{prefix}left.gripper.torque_limit</F> | `0.5` | Grip force: peak gripper torque (Nm). |
+| <F>--{prefix}wrist_thermal.enabled</F> | `true` | Lower a wrist's torque while it cools down when `wrist_2` or `wrist_3` gets hot. See the notes below. `false` turns it off. |
+| <F>--{prefix}wrist_thermal.coil_limit_c</F> | `75.0` | Motor coil temperature (°C) at which the wrist's torque starts to come down. The motor turns itself off at 100 °C. |
+| <F>--{prefix}wrist_thermal.coil_resume_c</F> | `65.0` | Coil temperature (°C) the wrist must cool to before its full torque comes back. |
+| <F>--{prefix}wrist_thermal.driver_limit_c</F> | `105.0` | Motor driver temperature (°C) at which the torque starts to come down. The driver turns itself off at 120 °C. |
+| <F>--{prefix}wrist_thermal.driver_resume_c</F> | `95.0` | Driver temperature (°C) the wrist must cool to before its full torque comes back. |
+| <F>--{prefix}wrist_thermal.cool_torque_nm</F> | `1.5` | Torque (Nm) the wrist is held to while it cools. The motor is rated for 3.5 Nm continuous. |
+| <F>--{prefix}wrist_thermal.ramp_s</F> | `0.25` | Seconds over which the torque comes down, and later comes back. |
+| <F>--{prefix}left.gripper.torque_limit</F> | `0.5` | Grip force: peak gripper torque (Nm), at most `5`. |
 | <F>--{prefix}left.gripper.max_speed</F> | `10.0` | Maximum gripper speed (rad/s). |
 | <F>--{prefix}left.elbow.kp</F> | per joint | Position stiffness of one joint at stiffness `1`, in `[0, 500]`. |
 | <F>--{prefix}left.elbow.kd</F> | per joint | Velocity damping in the motor firmware, in `[0, 5]`. |
@@ -66,6 +73,18 @@ Per-arm and per-joint flags are shown for `left` / `elbow`. Swap in `right`, or 
   With `impedance_hz` at `480.0`, or any joint's own `impedance_hz` at `480.0`, the arm's core runs at 480 Hz. The 480 Hz joints are commanded every tick, and the other impedance joints, including the Damiao wrists, on alternate ticks. `tune.motion --impedance-hz 480` and `tune.motion --fast-impedance right.shoulder_1` set these for one run.
 </Accordion>
 
+<Accordion title="Wrist temperature limit">
+  The wrist motors (`wrist_2` and `wrist_3`) are rated for 3.5 Nm continuous. Held harder for long, for example pressing on something or squeezing a box, they heat up until the motor turns itself off and the wrist goes limp. The temperature limit prevents that:
+
+  1. When a wrist's coil reaches `coil_limit_c`, or its driver reaches `driver_limit_c`, its torque comes down to `cool_torque_nm` over `ramp_s`.
+  2. The torque stays low until both have cooled to their resume temperatures. Expect a few minutes.
+  3. Then the full torque comes back over `ramp_s`.
+
+  While a wrist cools it gives way to anything it pushes on, and it still holds the gripper up. The session log shows a warning when its torque comes down, and a second one if it keeps heating. If you see the second, let the arm rest.
+
+  The limit works on wrists running the default `mit` mode. A wrist on `pv` has no limit.
+</Accordion>
+
 <Accordion title="Firmware position loops (a4 and pv)">
   - A joint on `a4` or `pv` has no compliance and no host feed-forward.
   - An `a4` joint's torque reads NaN, so the contact stop can't see that joint. A `pv` wrist keeps its torque reading.
@@ -76,7 +95,9 @@ Per-arm and per-joint flags are shown for `left` / `elbow`. Swap in `right`, or 
 
   - `planner_accel` at `60000` works best with `cap_track`. Values in between would re-plan every target so the joint barely moves, and are refused.
   - `cap_track` is sent to the realtime core, not written to the motor.
-  - `tf_rated_current_a` needs firmware with command 0x73 (VersionDate 2026042402 or later) and direct tracking (`planner_accel` `0`). The X8-P20 shoulders have it, and the X6-P20 elbow doesn't. Elsewhere the joint stays on plain 0xA4 and the core logs why.
+  - `tf_rated_current_a` needs firmware with command 0x73 (VersionDate 2026042402 or later) and direct tracking (`planner_accel` `0`). Elsewhere the joint stays on plain 0xA4 and the core logs why.
+
+  **Current loop.** The current loop runs in every `wire_mode`, so bring-up sets each MyActuator motor's current-loop gains to the values its firmware version ships with. A joint that is already holding can't take the write. The log names that joint, and its gains are set the next time the arm starts from disabled.
 </Accordion>
 
 <Accordion title="Stiction, dither and Stribeck terms">
@@ -101,6 +122,8 @@ Per-arm and per-joint flags are shown for `left` / `elbow`. Swap in `right`, or 
   | `wrist_2` | 130 | 2.25 | 0 | 0 | 0.65 | 25 | 1.5 |
   | `wrist_3` | 130 | 2.0 | 0 | 0 | 0.75 | 25 | 0.9 |
 
+  **RMD-X8-P20-150 shoulders.** A `shoulder_1` or `shoulder_2` with an RMD-X8-P20-150 motor uses `kd_host` 10 and `kd_host_q` 3. Its other values match the table. Axol reads each motor's model when it enables the arms, and the next session uses the matching defaults. If the log says a session started with the settings for a different shoulder motor, stop the operation and start it again.
+
   **Slow-motion gains.** A joint whose calibration includes its own slow-profile friction fit runs the stiffer set below. [`tune.factory`](/cli/tune-factory) writes that fit by default, and so does [`tune.friction --profile slow --save`](/cli/tune-friction). These gains oscillate on a joint that still uses the fallback friction, so an uncalibrated joint keeps the table above.
 
   | Joint | `kp` | `kd` | `kd_host` | `kd_host_hz` / `kd_host_q` | `stribeck_gain` / `stribeck_pole` |
@@ -110,10 +133,12 @@ Per-arm and per-joint flags are shown for `left` / `elbow`. Swap in `right`, or 
   | `elbow` | 200 | 5.0 | 10 | 1.6 / 1.5 | 0.8 / 40 |
 
   Gains saved in the joint's own calibration entry still override these, for example from `tune.pid --save` or the friction fit's `stribeck_gain`.
+
+  A shoulder with an RMD-X8-P20-150 motor doesn't switch to this set. After calibration it keeps its default gains and uses the measured friction. The calibration saves its `stribeck_gain` as 0 unless you pass `--stribeck-gain`.
 </Accordion>
 
 <Accordion title="Per-motor friction defaults">
-  Fallback values of `fc`, `k`, `fv`, `fo` for each motor, measured on a reference robot with [`tune.friction`](/cli/tune-friction). A joint's slow-profile friction (`fl` and the Stribeck excess) comes only from its own calibration. There is no fallback for it, so calibrate each robot.
+  Fallback values of `fc`, `k`, `fv`, `fo` for each motor, measured on a reference robot with [`tune.friction`](/cli/tune-friction). For the motors in this table, slow-profile friction (`fl` and the Stribeck excess) comes only from calibration. There is no fallback for it, so calibrate each robot.
 
   | Joint | Left arm | Right arm |
   |---|---|---|
@@ -124,4 +149,11 @@ Per-arm and per-joint flags are shown for `left` / `elbow`. Swap in `right`, or 
   | `wrist_1` | `0.3765, 88.91, 0.0298, −0.0115` | `0.5245, 98.58, 0.3062, −0.0097` |
   | `wrist_2` | `0.1521, 780.31, 0, −0.0152` | `0.1092, 899.67, 0, 0.0021` |
   | `wrist_3` | `0.0714, 927.26, 0, 0.0042` | `0.1172, 204.46, 0, 0.0042` |
+
+  Shoulders with RMD-X8-P20-150 motors use these fallback values on both arms. They include `fl`. The Stribeck excess still comes only from calibration.
+
+  | Joint | `fc` | `k` | `fv` | `fo` | `fl` |
+  |---|---|---|---|---|---|
+  | `shoulder_1` | 0.75 | 100 | 0 | 0 | 0.034 |
+  | `shoulder_2` | 0.44 | 100 | 0 | 0 | 0.042 |
 </Accordion>

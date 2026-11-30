@@ -15,16 +15,16 @@ Install the Axol software with one command on the computer connected to Axol. Th
 - **Linux** with **systemd**.
 - **An NVIDIA Jetson**, if you use the ZED cameras for data collection or policies. Supported models are the ZED Box Orin NX 16GB, the AGX Orin (32GB, 64GB or Industrial) and the Thor T5000. On other Linux computers the installer skips the Jetson-only steps.
 
-On the Advantech MIC-742 Thor, first install Advantech's image and camera driver. See [Advantech Thor (MIC-742)](/hardware-setup/thor).
+On the Advantech MIC-742 Thor, first install Advantech's image, JetPack and the camera driver. See [Advantech Thor (MIC-742)](/hardware-setup/thor).
 
-## ZED Box login
+## Default login
 
-If your ZED Box came from Almond, log in with these default credentials:
+Log in with these default credentials:
 
-| Field | Value |
-|---|---|
-| Username | `user` |
-| Password | `admin` |
+| Computer | Username | Password |
+|---|---|---|
+| ZED Box Orin NX 16GB (from Almond) | `user` | `admin` |
+| Advantech Thor (MIC-742) | `mic-742` | `mic-742` |
 
 <Warning>
   If other people can reach this computer on the network, change the password after you first log in.
@@ -45,7 +45,7 @@ The command:
 - Installs the camera streaming software, `adb` for the [Quest-over-USB](/guides/quest-over-usb) link, and Lighthouse tracking for [Mantis](/mantis/tracking) (see [`axol provision`](/cli/provision)). Steps that need the ZED SDK are skipped when it is not installed.
 - On a **ZED Box** (Duo or Mini), upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
 - On a Jetson, tunes the system for real-time robot control (see [`jetson.setup`](/cli/jetson-setup)). The tuning is applied again at every boot.
-- Starts the control panel as a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)).
+- Starts the control panel as a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). You can open it at `https://<host-ip>:8001`.
 
 If an optional step fails, such as Lighthouse tracking, the install finishes with a warning that names it. Axol works without it. Fix the problem and run the install command again to add it. If a required step fails, the install stops with an error. The control panel then shows the failed step, and you can press **Update** to install a fixed release.
 
@@ -68,6 +68,7 @@ Axol updates to each new [release on GitHub](https://github.com/almond-bot/axol/
 - Press **Update** to install it. Axol installs the new release and restarts once no operation is running.
 - Axol never updates until you press **Update**.
 - Running the install command again also updates to the latest release.
+- If the Host Computer has no internet access, install each release from its offline bundle. See [Offline updates](/offline-updates).
 
 To see the service logs or restart the service, run:
 
@@ -81,6 +82,8 @@ systemctl restart axol       # restart manually
 1. On any computer on the same network, open [axol.almond.bot](https://axol.almond.bot).
 2. Enter the IP address of the Host Computer.
 3. The first time, your browser warns about the robot's security certificate. Accept it. You only do this once, for both the control panel and the VR headset link.
+
+You can also open `https://<host-ip>:8001` on the Host Computer's network. It serves the same control panel from the Host Computer, so it works without internet access.
 
 On the first connection, the control panel sets up the connection to Axol's arms for you (see [`can.setup`](/cli/can-setup)). See the [Web Control Panel guide](/guides/control-panel) for the rest of the steps.
 

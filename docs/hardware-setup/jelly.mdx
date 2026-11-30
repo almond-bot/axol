@@ -11,7 +11,7 @@ import MountAxol from "/snippets/hardware/mount-axol.mdx";
 
 Jelly Mobile is a **powered mobile base** for Axol. It has omni-wheels that drive in any direction, a 610 mm telescoping lift and a 2.4 kWh battery. Once Axol is on Jelly, you drive the base and the lift with the headset thumbsticks during teleoperation (see [Jelly in the VR interface guide](/guides/vr-interface#jelly)).
 
-For specs, see the [Jelly Mobile product page](https://www.almond.bot/jelly-mobile). For base and lift dimensions, see the [outline drawing](https://downloads.almond.bot/resources/jelly_outline.pdf) (PDF).
+For specs, see the [Jelly Mobile product page](https://almond.bot/jelly-mobile). For base and lift dimensions, see the [outline drawing](https://downloads.almond.bot/resources/jelly_outline.pdf) (PDF).
 
 ### Tools required
 
@@ -44,6 +44,30 @@ The power panel is on the back of Jelly. It has four parts:
 <Note>
   Cutting power to a running Jetson can corrupt its operating system. Shut the Jetson down from its operating system first, then turn the red power switch off.
 </Note>
+
+### Software E-Stop
+
+Some Jelly builds include a safety board. On those, you can also cut power from the control panel, the command line or Python. A software stop works like the E-Stop: Axol loses power at once, and the arms drop.
+
+| To | Control panel | Command line |
+|---|---|---|
+| Cut power | **Cut power** at the top right of any page | `axol safety.stop` |
+| Switch power back on | **Restore power** at the top right of any page | `axol safety.start` |
+| Restart the motors after a motor fault | **Motor fault** at the top right, then **Power-cycle motors** | `axol safety.power-cycle` |
+| See the state | The status at the top right | `axol safety.status` |
+| Update the safety board's firmware | **Diagnostics → Helpers → Update safety board firmware** | [`axol safety.update`](/cli/safety-update) |
+
+- Power stays off after a stop until someone switches it back on.
+- The Jetson stays on through any stop, so the control panel keeps working.
+- The green on-switch always switches power back on, even after a software stop.
+- Nothing switches power on while the E-Stop is pressed. Release it first.
+- A motor fault clears only when the motor restarts. **Power-cycle motors** switches power off for a few seconds and back on. Support the arms first, because they drop. Stop any running operation before you power-cycle.
+- Guided zeroing (**Set zero position → Guided**) ends with a power cycle so the new wrist zeros take effect. Support both arms, then press **Power-cycle Axol**.
+- A stop during a power cycle keeps power off.
+
+<Warning>
+  A software stop needs the Jetson and its network to work. Keep the E-Stop within reach. It cuts power even when the control panel can't.
+</Warning>
 
 ### Assembling Jelly
 
@@ -84,7 +108,7 @@ The power panel is on the back of Jelly. It has four parts:
 
 The Compute Kit ships separately and goes inside the compartment in Jelly's base. Every cable it needs is already in the compartment, so you only plug them in:
 
-- A **19V DC power lead** (up to **5A**) from Jelly's battery.
+- A **12V DC power lead** from Jelly's **12V, 8A regulator**, which runs on Jelly's battery.
 - The **USB-to-CAN adapters** for the wheels and the lift.
 - Two **antenna cables** (the braided pair on the right in the photo).
 - Axol's **USB-C** control cable.
@@ -98,7 +122,7 @@ The Compute Kit ships separately and goes inside the compartment in Jelly's base
     - **Jetson AGX Orin**: 4× **M6×12** Torx bolts (T30).
   </Step>
   <Step title="Connect power, CAN, and antennas">
-    - Plug the **19V, 5A** DC power lead into the computer's power input.
+    - Plug the **12V, 8A** DC power lead into the computer's power input.
     - Plug the wheel and lift **USB-to-CAN** adapters into its USB ports.
     - Connect the two **antenna cables** to its antenna connectors.
   </Step>
@@ -107,21 +131,20 @@ The Compute Kit ships separately and goes inside the compartment in Jelly's base
   </Step>
 </Steps>
 
+If the computer does not turn on, see [The compute does not turn on](/troubleshooting#the-compute-does-not-turn-on).
+
 <MountAxol />
 
 ### Charging Jelly
 
-Jelly's **2.4 kWh** battery lasts **4 to 10 hours**, depending on how much you drive and use the lift. Charge it through the **Anderson connector** on the power panel with the charger in the box.
+Jelly's **2.4 kWh** battery lasts **4 to 10 hours**, depending on how much you drive and use the lift. Charge it through the **Anderson connector** on the power panel with the charger in the box. You can keep using Axol on Jelly while it charges.
 
 <Steps>
-  <Step title="Power off">
-    Stop driving, shut the Jetson down from its operating system, then turn the red power switch off. The lift holds its height without power, so you can leave it where it is.
-  </Step>
   <Step title="Connect the charger">
     Plug the charger into a wall outlet, then into the Anderson connector on the power panel.
   </Step>
   <Step title="Wait for full">
-    Leave the charger connected until it shows the battery is full. Unplug the charger before you turn Jelly back on.
+    Leave the charger connected until it shows the battery is full, then unplug it.
   </Step>
 </Steps>
 

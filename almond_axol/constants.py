@@ -65,6 +65,12 @@ CAN_DIRECT_LIST: Path = Path("/etc/almond-axol/can/direct_interfaces")
 CAN_MANTIS_LEFT = "can_mantis_l"
 CAN_MANTIS_RIGHT = "can_mantis_r"
 
+# Hard ceiling (Nm) on gripper output torque. A configured torque_limit above
+# it is rejected, and every POSITION_FORCE command is clamped to it (Python
+# drivers here, the realtime core's GRIPPER_MAX_TORQUE in serve.rs), so no
+# setting, CLI flag or code path can squeeze harder.
+GRIPPER_MAX_TORQUE = 5.0
+
 ARM_JOINTS: list[Joint] = [j for j in Joint if j != Joint.GRIPPER]
 
 # Fields per joint slot in a realtime-core command tuple — what an
@@ -149,27 +155,65 @@ _URDF_FILES: dict[AxolModel, str] = {
     AxolModel.OWL: "axol_owl.urdf",
     AxolModel.MOBILE: "axol_jelly.urdf",
 }
-# The mobile Axol with the parcel gripper (AxolConfig.gripper = "parcel"):
-# the same body and arms, the parcel gripper's jaw and hinged plate in place
-# of the parallel gripper and its wrist camera.
+# The mobile Axol with a parcel gripper (AxolConfig.gripper in
+# PARCEL_GRIPPERS): the same body and arms, the parcel gripper's jaw and
+# hinged plate in place of the parallel gripper and its wrist camera.
 _PARCEL_URDF = "axol_jelly_parcel.urdf"
 
-# Static body links the arms must not collide into, per version. pyroki fits
-# one capsule per link, so the body is split into capsule-friendly pieces
-# (the IK collision set, <ik_collision>): the shoulder bar, the head-camera
-# mount, the lift column's top plate and each of its sections. (IK keeps the
-# lifts fully raised, where the Jelly deck and the Ox cart's caster frame
-# are out of reach — see the URDFs' headers.)
+# The grippers ``AxolConfig.gripper`` can name. The two parcel grippers are
+# one design (same model, stroke, mass and box mode) whose jaw motors are
+# mounted opposite ways round, so they differ only in which way each jaw
+# closes (``almond_axol.robot.config.gripper_close_direction``).
+PARCEL_GRIPPERS: tuple[str, ...] = ("parcel_v1", "parcel_v2")
+GRIPPER_TYPES: tuple[str, ...] = ("parallel", *PARCEL_GRIPPERS)
+# Names a gripper went by before, still accepted wherever one is read (a
+# saved setting, ``--axol.gripper``, a browser's stored sim pick): ``parcel``
+# is what ``parcel_v1`` was called while it was the only parcel gripper.
+GRIPPER_ALIASES: dict[str, str] = {"parcel": "parcel_v1"}
+
+
+def normalize_gripper(gripper: object) -> str:
+    """``gripper`` as one of :data:`GRIPPER_TYPES`.
+
+    Lower-cases and strips it, and maps an earlier name
+    (:data:`GRIPPER_ALIASES`) onto the current one.
+
+    Raises:
+        ValueError: If it names no gripper.
+    """
+    name = str(gripper).strip().lower()
+    name = GRIPPER_ALIASES.get(name, name)
+    if name not in GRIPPER_TYPES:
+        raise ValueError(
+            f"gripper must be one of {list(GRIPPER_TYPES)}, got {gripper!r}"
+        )
+    return name
+
+
+def is_parcel_gripper(gripper: object) -> bool:
+    """Whether ``gripper`` names a parcel gripper (either version, or the
+    earlier ``parcel``). ``None`` and unknown names are not."""
+    if gripper is None:
+        return False
+    name = str(gripper).strip().lower()
+    return GRIPPER_ALIASES.get(name, name) in PARCEL_GRIPPERS
+
+
+# Static body links the arms must not collide into, per version: the shoulder
+# bar, the head-camera mount, the lift column's top plate and each of its
+# sections, each with its own IK collision shapes (<ik_collision>; see
+# almond_axol.kinematics.collision). (IK keeps the lifts fully raised, where
+# the Ox cart's caster frame is out of reach — see the URDFs' headers.)
 _TORSO_LINKS: dict[AxolModel, tuple[str, ...]] = {
     AxolModel.CLASSIC: ("base", "s1"),
     AxolModel.STANDALONE: ("s1", "head"),
     # The lift column (base) and its top plate; the caster frame is out of
     # reach with the lift raised.
     AxolModel.OX_CART: ("base", "s1", "lift_plate", "head"),
-    # The mount's column (base) and its foot plate as six strips.
-    AxolModel.OWL: ("base", "s1", "head", *(f"foot_{i}" for i in range(6))),
-    # The lift column's sections and top plate, and the deck as three strips
-    # (in reach with the lift lowered).
+    # The mount's column (base) and its foot plate.
+    AxolModel.OWL: ("base", "s1", "head", "foot"),
+    # The lift column's sections and top plate, and the deck (in reach with
+    # the lift lowered).
     AxolModel.MOBILE: (
         "base",
         "s1",
@@ -177,7 +221,7 @@ _TORSO_LINKS: dict[AxolModel, tuple[str, ...]] = {
         "head",
         "lift_stage",
         "jelly",
-        *(f"deck_{i}" for i in range(3)),
+        "deck",
     ),
 }
 
@@ -188,8 +232,8 @@ def urdf_path(
     """The bundled URDF for ``model`` (meshes resolve relative to :data:`URDF_DIR`).
 
     ``gripper`` (``AxolConfig.gripper``) selects the mobile Axol's
-    parcel-gripper model; the other versions have one URDF each, with the
-    parallel gripper.
+    parcel-gripper model, the same for both parcel grippers; the other
+    versions have one URDF each, with the parallel gripper.
 
     Every version but ``CLASSIC`` is one full model — IK, the viewers and
     physics simulators all load it: every moving part (the Jelly base and
@@ -197,24 +241,20 @@ def urdf_path(
     links carry per-part contact hulls (``<collision>``), masses and drive
     gains. IK loads it through :func:`almond_axol.kinematics.model.ik_urdf`,
     which freezes the joints it does not solve and collides the
-    capsule-friendly ``<ik_collision>`` pieces instead.
+    fitted ``<ik_collision>`` boxes and capsules instead.
     """
-    if gripper == "parcel" and AxolModel(model) is AxolModel.MOBILE:
+    if is_parcel_gripper(gripper) and AxolModel(model) is AxolModel.MOBILE:
         return URDF_DIR / _PARCEL_URDF
     return URDF_DIR / _URDF_FILES[AxolModel(model)]
 
 
-# The Owl mount's foot plate sits under the upper arms' path, behind them:
-# its strip capsules overlap the upper arms' (fat) capsules at the arms'
-# ordinary poses even though the parts clear by ~5 cm, so it is kept off
-# the hard upper-arm guard (built for the upper arm swinging into the torso
-# cross-body); the soft collision cost still keeps the arms off it. The
-# Jelly deck's strips likewise: the deck rises toward the arms as the lift
-# lowers, and a hard stop there would pin an arm the lift brought down next
-# to it rather than let the soft cost ease it away.
-_UPPER_ARM_GUARD_EXEMPT = frozenset(
-    (*(f"foot_{i}" for i in range(6)), *(f"deck_{i}" for i in range(3)))
-)
+# The Owl mount's foot plate sits under the upper arms' path, behind them,
+# not where an upper arm swings into the torso cross-body (what the hard
+# upper-arm guard is for), so it is kept off the guard; the soft collision
+# cost still keeps the arms off it. The Jelly deck likewise: it rises toward
+# the arms as the lift lowers, and a hard stop there would pin an arm the
+# lift brought down next to it rather than let the soft cost ease it away.
+_UPPER_ARM_GUARD_EXEMPT = frozenset(("foot", "deck"))
 
 
 def upper_arm_guard_links(

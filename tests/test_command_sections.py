@@ -55,11 +55,18 @@ class DiagnosticsSectionsTest(unittest.TestCase):
                 by_section[cmd.section].add(cmd_id)
         self.assertEqual(
             by_section["test"],
-            {"diag.rom-enable", "diag.lift-cycle", "diag.zed-cable"},
+            {"diag.rom-enable", "diag.lift-cycle", "diag.zed-cable", "motor.burn-in"},
         )
         self.assertEqual(
             by_section["helper"],
-            {"diag.rom-disable", "lift.home", "lift.goto", "lift.update"},
+            {
+                "diag.rom-disable",
+                "lift.home",
+                "lift.goto",
+                "lift.update",
+                "safety.update",
+                "mantis.update",
+            },
         )
 
 

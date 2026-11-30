@@ -93,6 +93,7 @@ from ..robot.base import (
 )
 from ..robot.config import AxolConfig, JointConfig, check_loop_hz
 from ..robot.gravity import PayloadSide
+from ..robot.motor_models import note_motor_models
 from ..settings import SHARED
 from .link import FeedbackSlot, RtLink, config_header
 
@@ -397,6 +398,9 @@ class Axol(RobotBase):
         profile = getattr(self, "_tracking_profile", "default")
         if profile != "default":
             lines.append(f"tracking_profile {profile}")
+        # The Damiao wrists' temperature limit (always sent, so the core runs
+        # exactly what this package configured).
+        lines.append(self._axol_config().wrist_thermal.config_line())
         trk_vel = self._TRACKER_HEADROOM * self._max_vel
         trk_acc = self._TRACKER_HEADROOM * self._max_accel
         for side, arm in self._arms():
@@ -610,6 +614,9 @@ class Axol(RobotBase):
                     driver = arm.motors[j]._driver
                     await driver._detect_capabilities()
                     await driver._apply_low_voltage_threshold()
+            # The drivers have just read each motor's model: keep it for the
+            # next config, whose shoulder defaults depend on it.
+            note_motor_models("left" if side == 0 else "right", arm.motors)
 
         # Gripper bring-up runs from Python while the bus is still quiet —
         # the exact classic flow (enable/calibrate or attach/restore) the

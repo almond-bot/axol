@@ -8,16 +8,23 @@ TARGETS = ("axol", "mantis")
 
 
 def add_side_and_channel_arguments(
-    parser: argparse.ArgumentParser, *, supports_mantis: bool = True
+    parser: argparse.ArgumentParser,
+    *,
+    supports_mantis: bool = True,
+    channel_replaces_side: bool = False,
 ) -> None:
     """Register the shared arm selector plus the CAN interface override.
 
     ``--l`` / ``--r`` pick which arm the command talks to, on the interface
     the robot's settings map that arm to (the Axol hub's by default, or a
-    direct interface such as ``can0`` set by ``can.setup --left/--right``);
-    ``--channel`` overrides the interface name for one run.
+    direct interface such as ``can0`` found by ``can.setup``); ``--channel``
+    overrides the interface name for one run.
+
+    ``channel_replaces_side`` is for per-motor tools that also serve a motor
+    outside any arm (a test stand): ``--channel`` alone is then enough, and
+    :func:`resolve_channel` asks for one of the two when both are missing.
     """
-    side = parser.add_mutually_exclusive_group(required=True)
+    side = parser.add_mutually_exclusive_group(required=not channel_replaces_side)
     side.add_argument(
         "--l", action="store_true", help=f"Left side (default {CAN_LEFT})"
     )
@@ -36,8 +43,13 @@ def add_side_and_channel_arguments(
         "--channel",
         default=None,
         metavar="IFACE",
-        help="SocketCAN interface to use instead of the selected hardware's "
-        "left/right default (e.g. can0).",
+        help=(
+            "SocketCAN interface the motor is on (e.g. can0). Use it instead of "
+            "--l / --r for a motor outside the arms, such as on a test stand."
+            if channel_replaces_side
+            else "SocketCAN interface to use instead of the selected hardware's "
+            "left/right default (e.g. can0)."
+        ),
     )
 
 
@@ -46,6 +58,8 @@ def resolve_channel(args: argparse.Namespace) -> str:
     channel = getattr(args, "channel", None)
     if channel:
         return channel
+    if not (getattr(args, "l", False) or getattr(args, "r", False)):
+        raise SystemExit("error: pick an arm with --l or --r, or a bus with --channel.")
     if getattr(args, "target", "axol") == "mantis":
         return CAN_MANTIS_LEFT if args.l else CAN_MANTIS_RIGHT
     return configured_arm_channel("left" if args.l else "right")

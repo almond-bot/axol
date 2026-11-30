@@ -20,6 +20,28 @@ the operator apply the update on demand:
   hard-reloads. Hosts originally installed from GitHub (pre-PyPI releases)
   migrate to the PyPI artifact on their next update through the same path.
 
+Installs follow one of two channels, chosen in the control panel:
+
+- ``release`` (the default; what the hosted installer sets up): PyPI, pinned to
+  the newest release tag, as described above.
+- ``main``: a git install of the repository's ``main`` branch
+  (``almond-axol[...] @ git+<repo>@main``). The channel is read back from the
+  PEP 610 ``requested_revision`` uv records for it, so there is no extra state
+  to keep in sync. On this channel an update is offered whenever the branch
+  head differs from the installed commit (resolved by the same read-only
+  ``git ls-remote`` that finds the release tags), and ``axol provision`` builds
+  ``axol-rt`` from that commit (see :mod:`almond_axol.rt.install`).
+
+``start(channel=...)`` with the other channel switches: the same reinstall,
+provision and restart, onto the latest release or onto main's head.
+
+``start(bundle=...)`` installs an offline bundle uploaded through the control
+panel (:mod:`.bundle_upload`, :mod:`almond_axol.offline_bundle`) the same way,
+for a host with no internet access: the reinstall resolves only from the
+bundle's wheels (``--offline --no-index --find-links``, which keeps the host a
+release install), and ``axol provision`` runs with ``AXOL_OFFLINE_BUNDLE`` so
+its steps take what they would download from the bundle.
+
 Because the reinstall rebuilds the tool environment, anything that isn't a
 declared PyPI dependency is dropped and must be reinstalled before we restart
 onto the new code (pyzed, PyGObject), along with the patched zedxonesrc/zedsrc
@@ -78,6 +100,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Callable
 
+from .. import offline_bundle
 from ..utils import reboot
 
 _logger = logging.getLogger(__name__)
@@ -92,6 +115,9 @@ _PYTHON_VERSION = "3.13"
 # so the release check falls back to this; git installs keep using their own
 # origin URL so forks still see their own releases.
 _REPO_URL = "https://github.com/almond-bot/axol"
+# The branch the ``main`` channel tracks.
+_MAIN_BRANCH = "main"
+CHANNELS = ("release", "main")
 # Release tags look like ``v0.1.2``: a leading "v" plus dotted integers.
 # Anything else (pre-release suffixes, arbitrary tags) is ignored by the
 # updater, so cutting a release is what makes installs see an update.
@@ -163,6 +189,28 @@ def installed_origin() -> tuple[str, str] | None:
     if url.startswith("git+"):
         url = url[len("git+") :]
     return url, commit
+
+
+def installed_channel() -> str:
+    """``"main"`` for a git install tracking the main branch, else ``"release"``.
+
+    uv records the revision a git requirement asked for as PEP 610
+    ``vcs_info.requested_revision`` (``git+<url>@main`` records ``"main"``),
+    so a main-channel install identifies itself. PyPI installs, tag-pinned git
+    installs and dev checkouts all report ``"release"``.
+    """
+    try:
+        raw = distribution(_PACKAGE).read_text("direct_url.json")
+    except PackageNotFoundError:
+        return "release"
+    if not raw:
+        return "release"
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return "release"
+    vcs = data.get("vcs_info") or {}
+    return "main" if vcs.get("requested_revision") == _MAIN_BRANCH else "release"
 
 
 def installed_from_index() -> bool:
@@ -262,7 +310,11 @@ def _tail(path: Path, offset: int) -> list[str]:
 
 
 async def _run_step(
-    command: list[str], *, name: str, timeout: float
+    command: list[str],
+    *,
+    name: str,
+    timeout: float,
+    env: dict[str, str] | None = None,
 ) -> tuple[int | None, list[str]]:
     """Run one update step; ``(returncode, its non-empty output lines)``.
 
@@ -274,7 +326,8 @@ async def _run_step(
     then ``None``. Package-manager runs inside it are deliberately out of
     reach (their own session and systemd scope, see :mod:`..utils.packages`):
     a killed dpkg breaks every later install on the host. On failure the output's tail is echoed to the service log.
-    Raises ``OSError`` when the command cannot be started.
+    Raises ``OSError`` when the command cannot be started. ``env`` adds to
+    (and overrides) this process's environment for the step.
     """
     log = _step_log(name)
     with log.open("ab") as out:
@@ -289,6 +342,7 @@ async def _run_step(
             stdout=out,
             stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,
+            env={**os.environ, **env} if env else None,
         )
     returncode: int | None
     try:
@@ -333,6 +387,7 @@ class SelfUpdater:
     def __init__(self, is_idle: Callable[[], bool]) -> None:
         self._is_idle = is_idle
         self._origin = installed_origin()
+        self._channel = installed_channel()
         self._version = installed_version()
         self._commit = installed_commit()
         # Cached newest release (tag + parsed-out version) and when it was last
@@ -341,6 +396,9 @@ class SelfUpdater:
         # rather than on every poll.
         self._remote_tag: str | None = None
         self._remote_version: str | None = None
+        # Head commit of the main branch, resolved by the same ls-remote; what
+        # a main-channel install compares itself against.
+        self._remote_commit: str | None = None
         self._remote_checked_at = 0.0
         self._remote_task: asyncio.Task[None] | None = None
         # Update lifecycle surfaced to the UI: "idle" | "updating" | "error".
@@ -351,6 +409,9 @@ class SelfUpdater:
         # "restarting" | "rebooting" (``None`` when not updating).
         self._phase: str | None = None
         self._update_task: asyncio.Task[None] | None = None
+        # The channel the in-flight update installs, so every panel (not just
+        # the one that clicked) can show a channel switch as it runs.
+        self._target: str | None = None
         # Set when an upgrade landed but the server was busy; restart at the
         # next idle opportunity (a subsequent status poll re-checks).
         self._restart_pending = False
@@ -373,6 +434,10 @@ class SelfUpdater:
         # only takes effect at boot); empty for a plain service restart.
         self._reboot_reasons: list[str] = []
         self._reboot_only = False
+        # The uploaded offline bundle the in-flight update installs (None for
+        # a network update), and what to run once it is installed.
+        self._bundle: offline_bundle.Bundle | None = None
+        self._after_bundle: Callable[[], None] | None = None
 
     @property
     def version(self) -> str | None:
@@ -382,6 +447,11 @@ class SelfUpdater:
     def commit(self) -> str | None:
         """Git commit of the running backend (see :func:`installed_commit`)."""
         return self._commit
+
+    @property
+    def channel(self) -> str:
+        """The update channel this install follows (see :func:`installed_channel`)."""
+        return self._channel
 
     @property
     def release_install(self) -> bool:
@@ -400,6 +470,13 @@ class SelfUpdater:
         return self.release_install and shutil.which("uv") is not None
 
     @property
+    def updating(self) -> bool:
+        """An update (network or offline bundle) is in progress."""
+        return self._state == "updating" or (
+            self._update_task is not None and not self._update_task.done()
+        )
+
+    @property
     def installing(self) -> bool:
         """Whether the tag-pinned reinstall or an ``axol provision`` is running.
 
@@ -414,8 +491,20 @@ class SelfUpdater:
         self._ensure_provision_once()
 
     def _update_available(self) -> bool:
-        """A release tag with a strictly higher version than the install exists."""
-        if not self.enabled or self._version is None or self._remote_version is None:
+        """Newer code exists on this install's channel.
+
+        On ``release``: a release tag with a strictly higher version. On
+        ``main``: the branch head is a different commit than the install.
+        """
+        if not self.enabled:
+            return False
+        if self._channel == "main":
+            return (
+                self._remote_commit is not None
+                and self._commit is not None
+                and self._remote_commit != self._commit
+            )
+        if self._version is None or self._remote_version is None:
             return False
         current = parse_version(self._version)
         latest = parse_version(self._remote_version)
@@ -448,40 +537,97 @@ class SelfUpdater:
             self._schedule_remote_refresh()
         return {
             "enabled": self.enabled,
+            "channel": self._channel,
             "version": self._version,
+            "commit": self._commit,
             "remoteVersion": self._remote_version,
+            "remoteCommit": self._remote_commit,
             "updateAvailable": self._update_available(),
             "idle": self._is_idle(),
             "state": self._state,
+            # The channel being installed while updating; it differs from
+            # ``channel`` during a switch. ``None`` when not updating.
+            "target": self._target if self._state == "updating" else None,
+            # "bundle" while installing an uploaded offline bundle, whose
+            # version is ``targetVersion``; None otherwise.
+            "source": (
+                "bundle"
+                if self._state == "updating" and self._bundle is not None
+                else None
+            ),
+            "targetVersion": (
+                self._bundle.version
+                if self._state == "updating" and self._bundle is not None
+                else None
+            ),
             "phase": self._phase,
             "error": self._error,
             "warning": self._provision_warning,
             "installing": self.installing,
         }
 
-    def start(self) -> tuple[bool, str | None]:
+    def start(
+        self,
+        channel: str | None = None,
+        *,
+        bundle: offline_bundle.Bundle | None = None,
+        after_install: Callable[[], None] | None = None,
+    ) -> tuple[bool, str | None]:
         """Begin a user-initiated upgrade; returns ``(started, reason)``.
 
-        Refuses (``started=False`` with a human-readable reason) for a dev
-        checkout, when no newer release is known, when an update is already
-        running, or when an operation is running. The UI disables the button in
-        those cases, but guard here too. On success the reinstall + provision
-        run in the background and the process exits when idle so systemd
-        relaunches the new code.
+        ``channel`` (``"release"`` or ``"main"``) switches the install to that
+        channel; ``None`` or the current channel updates within it. Refuses
+        (``started=False`` with a human-readable reason) for a dev checkout,
+        for an unknown channel, when there is nothing newer to install, when
+        an update is already running, or when an operation is running. The UI
+        disables the button in those cases, but guard here too. On success the
+        reinstall + provision run in the background and the process exits when
+        idle so systemd relaunches the new code.
+
+        ``bundle`` installs that extracted offline bundle instead (a release,
+        so the install lands on the ``release`` channel); ``after_install``
+        runs once it is installed and provisioned, before the restart.
         """
         if not self.enabled:
             return False, "not a release install"
+        if bundle is not None:
+            if channel is not None:
+                return False, "choose a channel or a bundle, not both"
+            if self._state == "updating" or (
+                self._update_task is not None and not self._update_task.done()
+            ):
+                return False, "an update is already in progress"
+            if bundle.extras != _EXTRAS or bundle.python != _PYTHON_VERSION:
+                return False, "this bundle does not match this install"
+            if not self._is_idle():
+                return False, "server is busy; stop the running operation first"
+            self._state = "updating"
+            self._error = None
+            self._target = "release"
+            self._bundle = bundle
+            self._after_bundle = after_install
+            self._update_task = asyncio.create_task(self._run_update("release"))
+            return True, None
+        target = channel or self._channel
+        if target not in CHANNELS:
+            return False, f"unknown channel {target!r}"
         if self._state == "updating" or (
             self._update_task is not None and not self._update_task.done()
         ):
             return False, "an update is already in progress"
-        if not self._update_available():
+        switching = target != self._channel
+        if not switching and not self._update_available():
             return False, "no update available"
+        if switching and target == "release" and self._remote_tag is None:
+            return False, "the latest release is not known yet; check the network"
         if not self._is_idle():
             return False, "server is busy; stop the running operation first"
         self._state = "updating"
         self._error = None
-        self._update_task = asyncio.create_task(self._run_update())
+        self._target = target
+        self._bundle = None
+        self._after_bundle = None
+        self._update_task = asyncio.create_task(self._run_update(target))
         return True, None
 
     def _schedule_remote_refresh(self) -> None:
@@ -511,28 +657,39 @@ class SelfUpdater:
         if not self.release_install:
             self._remote_checked_at = time.monotonic()
             return
-        # Git installs check their own origin (forks see their own releases);
-        # index installs carry no repository metadata, so use the canonical repo.
-        url = self._origin[0] if self._origin is not None else _REPO_URL
-        latest = await self._resolve_latest_release(url)
+        url = self._repo_url()
+        refs = await self._ls_remote(url, "refs/tags/v*", f"refs/heads/{_MAIN_BRANCH}")
         self._remote_checked_at = time.monotonic()
+        if refs is None:
+            return
+        latest = self._latest_release(refs)
         if latest is not None:
             self._remote_tag, self._remote_version = latest
+        head = next(
+            (sha for sha, ref in refs if ref == f"refs/heads/{_MAIN_BRANCH}"), None
+        )
+        if head is not None:
+            self._remote_commit = head
 
-    async def _resolve_latest_release(self, url: str) -> tuple[str, str] | None:
-        """``(tag, version)`` of the highest release tag, via ``git ls-remote --tags``.
+    def _repo_url(self) -> str:
+        """Where releases and main live for this install.
 
-        Read-only and cheap, so it drives the polled "update available"
-        indicator without touching the install. ``None`` on any failure
-        (offline, no release tags yet); the caller keeps the last known value.
+        Git installs use their own origin (forks see their own releases and
+        main); index installs carry no repository metadata, so use the
+        canonical repo.
         """
+        return self._origin[0] if self._origin is not None else _REPO_URL
+
+    async def _ls_remote(
+        self, url: str, *patterns: str
+    ) -> list[tuple[str, str]] | None:
+        """``(sha, ref)`` pairs from a read-only ``git ls-remote``; ``None`` on failure."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 "git",
                 "ls-remote",
-                "--tags",
                 url,
-                "refs/tags/v*",
+                *patterns,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -542,14 +699,33 @@ class SelfUpdater:
             return None
         if proc.returncode != 0:
             return None
-        best: tuple[tuple[int, ...], str] | None = None
+        refs: list[tuple[str, str]] = []
         for line in out.decode("utf-8", "replace").splitlines():
             parts = line.split()
-            if len(parts) != 2 or not parts[1].startswith("refs/tags/"):
+            if len(parts) == 2:
+                refs.append((parts[0], parts[1]))
+        return refs
+
+    async def _resolve_latest_release(self, url: str) -> tuple[str, str] | None:
+        """``(tag, version)`` of the highest release tag, via ``git ls-remote``.
+
+        Read-only and cheap, so it drives the polled "update available"
+        indicator without touching the install. ``None`` on any failure
+        (offline, no release tags yet); the caller keeps the last known value.
+        """
+        refs = await self._ls_remote(url, "refs/tags/v*")
+        return None if refs is None else self._latest_release(refs)
+
+    @staticmethod
+    def _latest_release(refs: list[tuple[str, str]]) -> tuple[str, str] | None:
+        """``(tag, version)`` of the highest ``vX.Y.Z`` tag among ``refs``."""
+        best: tuple[tuple[int, ...], str] | None = None
+        for _sha, ref in refs:
+            if not ref.startswith("refs/tags/"):
                 continue
             # Annotated tags are also listed peeled as "<tag>^{}"; the tag name
             # is the same either way, so just strip the marker.
-            tag = parts[1][len("refs/tags/") :].removesuffix("^{}")
+            tag = ref[len("refs/tags/") :].removesuffix("^{}")
             version = parse_version(tag)
             if version is None:
                 continue
@@ -566,27 +742,58 @@ class SelfUpdater:
         self._state = "error"
         self._phase = None
 
-    async def _run_update(self) -> None:
+    async def _run_update(self, channel: str | None = None) -> None:
         # The destructive part of the flow, run only on an explicit request.
-        # The tag-pinned `uv tool install --force` rewrites the whole tool env
-        # (pruning pyzed/PyGObject), so it must not overlap an `axol provision`
+        # The `uv tool install --force` rewrites the whole tool env (pruning
+        # pyzed/PyGObject), so it must not overlap an `axol provision`
         # installing them into that same env (a concurrent startup heal). Both
         # take ``_env_lock``; we release it before the post-upgrade
         # `_provision()` below, which re-acquires it (the lock is not reentrant).
+        channel = channel or self._channel
+        bundle = self._bundle
+        # Extra arguments and environment for an offline bundle install.
+        source_args: list[str] = []
+        step_env: dict[str, str] | None = None
         try:
-            if not self.release_install or self._remote_tag is None:
+            if not self.release_install:
                 self._fail("no release to install")
                 return
-            # Snapshot the release being installed: a background status poll
-            # could refresh the cached remote mid-update.
-            tag, target_version = self._remote_tag, self._remote_version
-            # Reinstall pinned to the newest release's version, from PyPI (the
-            # release workflow publishes every release there; GitHub tags stay
-            # the source of truth for what the newest release *is*). `uv tool
-            # upgrade` cannot be used here: it re-resolves the originally
-            # requested version, so it would never move to a new release. The
-            # requirement mirrors the hosted installer's.
-            requirement = f"{_PACKAGE}[{_EXTRAS}]=={target_version or tag.lstrip('v')}"
+            if bundle is not None:
+                target = f"v{bundle.version} (offline bundle)"
+                requirement = bundle.requirement
+                # Find-links, never the wheel's path: a path install records
+                # a direct URL and the host would stop being a release install.
+                source_args = [
+                    "--offline",
+                    "--no-index",
+                    "--find-links",
+                    str(bundle.wheels),
+                ]
+                step_env = {offline_bundle.ENV: str(bundle.root)}
+            elif channel == "main":
+                # The branch, not a pinned commit: uv records the requested
+                # revision, which is how the next start knows it is on main.
+                target = f"{_MAIN_BRANCH} ({(self._remote_commit or 'head')[:7]})"
+                requirement = (
+                    f"{_PACKAGE}[{_EXTRAS}] @ git+{self._repo_url()}@{_MAIN_BRANCH}"
+                )
+            else:
+                if self._remote_tag is None:
+                    self._fail("no release to install")
+                    return
+                # Snapshot the release being installed: a background status
+                # poll could refresh the cached remote mid-update.
+                tag, target_version = self._remote_tag, self._remote_version
+                target = tag
+                # Reinstall pinned to the newest release's version, from PyPI
+                # (the release workflow publishes every release there; GitHub
+                # tags stay the source of truth for what the newest release
+                # *is*). `uv tool upgrade` cannot be used here: it re-resolves
+                # the originally requested version, so it would never move to
+                # a new release. The requirement mirrors the hosted installer's.
+                requirement = (
+                    f"{_PACKAGE}[{_EXTRAS}]=={target_version or tag.lstrip('v')}"
+                )
             self._phase = "upgrading"
             async with self._env_lock:
                 try:
@@ -598,10 +805,17 @@ class SelfUpdater:
                             "--python",
                             _PYTHON_VERSION,
                             "--force",
+                            # Always reinstall the package itself: moving
+                            # between main and a release of the same version
+                            # must not count as already satisfied.
+                            "--reinstall-package",
+                            _PACKAGE,
+                            *source_args,
                             requirement,
                         ],
                         name="uv-tool-install",
                         timeout=_UV_INSTALL_TIMEOUT_S,
+                        env=step_env,
                     )
                 except OSError as exc:
                     self._fail(f"could not run uv: {exc}")
@@ -621,24 +835,30 @@ class SelfUpdater:
             # The reinstall rebuilt the env, so reprovision before restarting
             # onto the new code (pyzed/PyGObject were pruned).
             self._phase = "provisioning"
-            if not await self._provision(require_rt=True):
+            if not await self._provision(require_rt=True, env=step_env):
                 self._fail(self._provision_failure_message())
                 return
+            if bundle is not None and self._after_bundle is not None:
+                # Installed: the uploaded bundle is no longer needed.
+                try:
+                    self._after_bundle()
+                except Exception as exc:  # noqa: BLE001 - cleanup only
+                    _logger.warning("self-update: bundle cleanup failed: %s", exc)
 
             self._reboot_reasons = reboot.pending()
 
-            # The install succeeded, so the target tag is what's on disk now.
+            # The install succeeded, so the target is what's on disk now.
             # Deliberately don't re-read the installed version through
             # importlib.metadata here: its path caches can still serve this
             # process the pre-install metadata, which would make a real upgrade
-            # look like a no-op and skip the restart. `start()` only runs when
-            # the release is strictly newer, so a successful install always
+            # look like a no-op and skip the restart. `start()` only runs for
+            # newer code or a channel switch, so a successful install always
             # warrants the restart.
             _logger.info(
-                "self-update: installed %s (v%s -> v%s); restarting when idle",
-                tag,
+                "self-update: installed %s (from %s v%s); restarting when idle",
+                target,
+                self._channel,
                 self._version,
-                target_version,
             )
             self._phase = "restarting"
             self._restart_pending = True
@@ -684,7 +904,9 @@ class SelfUpdater:
         detail = self._provision_failure or "no output"
         return f"axol provision failed: {detail} (see service logs)"
 
-    async def _provision(self, *, require_rt: bool = False) -> bool:
+    async def _provision(
+        self, *, require_rt: bool = False, env: dict[str, str] | None = None
+    ) -> bool:
         """Provision system deps, optionally requiring a working ``axol-rt``.
 
         The upgrade reinstall rebuilds the tool env and drops everything that
@@ -712,7 +934,10 @@ class SelfUpdater:
         async with self._env_lock:
             try:
                 returncode, lines = await _run_step(
-                    command, name="axol-provision", timeout=_PROVISION_TIMEOUT_S
+                    command,
+                    name="axol-provision",
+                    timeout=_PROVISION_TIMEOUT_S,
+                    env=env,
                 )
             except OSError as exc:
                 _logger.warning("self-update: could not run axol provisioning: %s", exc)

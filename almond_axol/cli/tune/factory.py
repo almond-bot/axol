@@ -35,7 +35,9 @@ longer than stock needs its link mass given up front. ``--mass`` sets a
 link's mass (the gripper is lumped into ``wrist_3``) and ``--com`` seeds its
 CoM; both are written to the calibration file *before* the sweeps, so every
 fit — including the proximal joints that carry the gripper — runs against
-the custom numbers, and they ride along in the cloud document. A fitted CoM
+the custom numbers, and they ride along in the cloud document. A link mass
+set in the panel settings (Advanced → Axol) is taken the same way, below
+any ``--mass``. A fitted CoM
 is always uploaded with the mass it was fitted against. Pass the stock mass
 (``--mass wrist_3=0.75``) to go back after refitting a standard gripper.
 
@@ -74,6 +76,7 @@ from ...robot.calibration_cloud import (
     supabase_credentials,
 )
 from ...robot.config import AxolConfig
+from ...robot.motor_models import note_motor_models
 from ...tuning import (
     JointFrameMotor,
     joint_frame_motors,
@@ -92,11 +95,13 @@ from .friction import (
     _home_all,
     _identify_joint,
     _identify_slow,
+    _motor_model,
     _ramp_verified,
     _safe_torque_off,
     _stribeck_gain,
     fit_and_report,
     slow_profile_seconds,
+    stribeck_fields,
     sweep_load,
 )
 from .gravity import fit_com
@@ -209,6 +214,14 @@ def merge_cloud_document(
         if isinstance(new, dict):
             for joint, entry in new.items():
                 prev = side_doc.get(joint)
+                if (
+                    isinstance(prev, dict)
+                    and "stribeck_dfs" in entry
+                    and "stribeck_gain" not in entry
+                ):
+                    # A fit saved without a gain replaces the stored fit's
+                    # gain too (see update_joint_calibration).
+                    prev = {k: v for k, v in prev.items() if k != "stribeck_gain"}
                 side_doc[joint] = (
                     {**prev, **entry} if isinstance(prev, dict) else dict(entry)
                 )
@@ -290,6 +303,41 @@ def settings_link_overrides(sides: list[str]) -> dict[str, dict[str, LinkOverrid
     return out
 
 
+def merge_settings_overrides(
+    overrides: dict[str, dict[str, LinkOverride]],
+    from_settings: dict[str, dict[str, LinkOverride]],
+    *,
+    keep_gravity: bool,
+) -> list[tuple[str, str]]:
+    """Fold the panel settings' link masses / CoMs into ``overrides`` in place.
+
+    ``--mass`` / ``--com`` always win. Under ``keep_gravity`` the settings'
+    masses and CoMs are both taken as-is (nothing is fitted). Otherwise only
+    their masses are: teleop runs the settings' mass on top of the
+    calibration file, and the fit only identifies m·c, so every CoM must be
+    fitted against that mass or the saved pair is wrong at runtime (a
+    camera or heavier gripper entered in the panel would otherwise be
+    dumped into the light wrist / elbow CoMs and rejected). A settings CoM
+    is not taken as a seed: it would shadow the fitted CoM at runtime
+    anyway, so those links are returned as ``(side, joint)`` for a warning.
+    """
+    shadowed: list[tuple[str, str]] = []
+    for side_str, joints in from_settings.items():
+        for joint_name, link in joints.items():
+            given = overrides.get(side_str, {}).get(joint_name, {})
+            if keep_gravity:
+                taken: LinkOverride = dict(link)  # type: ignore[assignment]
+            else:
+                taken = {"mass": link["mass"]} if "mass" in link else {}
+                # Even a --com seed is only fitted from: the settings CoM
+                # still wins at runtime.
+                if "com" in link:
+                    shadowed.append((side_str, joint_name))
+            if taken:
+                overrides.setdefault(side_str, {})[joint_name] = {**taken, **given}
+    return shadowed
+
+
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """Register the ``tune.factory`` subcommand."""
     p = subparsers.add_parser(
@@ -342,7 +390,8 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         type=float,
         default=None,
         help="Stribeck share saved for every joint (slow profile; default 0.8 "
-        "on shoulder_1, shoulder_2 and the elbow, 0 elsewhere)",
+        "on shoulder_1, shoulder_2 and the elbow, 0 elsewhere and on "
+        "RMD-X8-P20-150 shoulders)",
     )
     p.add_argument(
         "--raw-dir",
@@ -372,9 +421,10 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         action="append",
         default=[],
         metavar="[SIDE.]JOINT=KG",
-        help="Link mass for a custom end-effector (repeatable), e.g. "
-        "wrist_3=1.1 (both arms) or left.wrist_3=1.1. The gripper's mass is "
-        "lumped into wrist_3. Saved and uploaded with the calibration.",
+        help="Link mass for a custom end-effector or wrist camera (repeatable), "
+        "e.g. wrist_3=1.1 (both arms) or left.wrist_3=1.1. The gripper and "
+        "anything mounted on it count as wrist_3. Overrides a mass set in the "
+        "panel settings. Saved and uploaded with the calibration.",
     )
     p.add_argument(
         "--com",
@@ -487,6 +537,10 @@ async def _calibrate_joint(
             # An implausible fit means bad sweep data — keep the CAD CoM but
             # don't lose the friction fit over it.
             print(f"  ! Gravity fit rejected: {exc}")
+            print(
+                "    Keeping this joint's current gravity values. A few rejected "
+                "joints are normal, mostly elbow and wrist_1."
+            )
 
     com_fit = None
     if gravity_fit is not None:
@@ -654,6 +708,10 @@ async def _calibrate_joint_slow(
             gravity_fit = fit_com(q_bins, tau_meas, joint, is_left, other_targets)
         except RuntimeError as exc:
             print(f"  ! Gravity fit rejected: {exc}")
+            print(
+                "    Keeping this joint's current gravity values. A few rejected "
+                "joints are normal, mostly elbow and wrist_1."
+            )
             gravity_fit = None
         if gravity_fit is not None:
             com_fit, fo, tau_before, tau_after = gravity_fit
@@ -676,7 +734,9 @@ async def _calibrate_joint_slow(
     stribeck = None
     if fit is not None:
         entry["friction"] = fit.friction_params()
-        stribeck = fit.stribeck_params(_stribeck_gain(args, joint))
+        stribeck = stribeck_fields(
+            fit, _stribeck_gain(args, joint, side_str, _motor_model(motors[joint]))
+        )
         entry.update(stribeck)
     if com_fit is not None:
         entry["com"] = [round(v, 5) for v in com_fit]
@@ -732,6 +792,7 @@ async def _calibrate_arm(
     async with CanBus(channel) as bus:
         raw_motors = {j: Motor(bus, j) for j in ARM_JOINTS}
         await asyncio.gather(*[m.enable() for m in raw_motors.values()])
+        note_motor_models(side_str, raw_motors)
         motors = await joint_frame_motors(raw_motors, is_left)
         # Every joint on impedance and held where it is before anything moves.
         await _enter_impedance_hold(motors)
@@ -793,11 +854,9 @@ async def _run(args: argparse.Namespace) -> None:
                 f"ERROR: --keep-gravity could not read the shared settings: {exc}"
             )
         from_settings = {}
-    if args.keep_gravity:
-        for side_str, joints in from_settings.items():
-            for joint_name, link in joints.items():
-                given = overrides.get(side_str, {}).get(joint_name, {})
-                overrides.setdefault(side_str, {})[joint_name] = {**link, **given}
+    shadowed = merge_settings_overrides(
+        overrides, from_settings, keep_gravity=args.keep_gravity
+    )
 
     creds = supabase_credentials()
     print("\nAxol factory calibration — friction + gravity, all joints")
@@ -813,14 +872,12 @@ async def _run(args: argparse.Namespace) -> None:
             "  Gravity: kept — fits run against this robot's model "
             "(calibration + panel settings); no CoM or mass is fitted or saved."
         )
-    elif from_settings:
-        links = ", ".join(
-            f"{s} {j}" for s, joints in from_settings.items() for j in joints
-        )
+    elif shadowed:
+        links = ", ".join(f"{s} {j}" for s, j in shadowed)
         print(
-            f"  ! The panel settings override link mass/CoM ({links}): teleop runs "
-            "those, so fitted CoMs there are shadowed and Fo is fitted against a "
-            "different model. Pass --keep-gravity to keep the hand-tuned gravity."
+            f"  ! The panel settings set the center of mass of {links}. Axol uses "
+            "those, not the values this run fits there. Pass --keep-gravity to "
+            "keep the settings, or clear them under General settings → Advanced."
         )
     if creds is None:
         print(

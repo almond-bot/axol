@@ -16,6 +16,9 @@ Note: each motor's encoder zero is calibrated at one of the joint's
 mechanical END STOPS, not at the robot's rest position. ``AxolArm`` adds a
 per-joint offset so the public API stays in joint frame (``0`` = rest).
 
+MyActuator motors that need Change Motor Direction get it turned on before
+they are zeroed, because turning it on moves the zero.
+
 Examples:
     axol motor.set-zero-pos --l --id 0x01
     axol motor.set-zero-pos --r --id 0x06
@@ -33,11 +36,15 @@ from ...motor.bus import CanBus
 from ...motor.damiao import DamiaoMotor
 from ...motor.motor import Motor, make_driver
 from ...robot.axol import EITHER_STOP_JOINTS, closer_end_stop
+from ...robot.safety import SafetyBoard, SafetyError, resolve_safety_channel
+from .. import web_prompt
 from . import add_side_and_channel_arguments, resolve_channel
 
 # Marker prefix a --web-prompts step prints before blocking on stdin (same
 # convention as the ROM diagnostics); the dashboard shows a Continue button.
 PROMPT_MARKER = "[prompt]"
+# Appended to a prompt to name its web button: "[prompt] text [button: Label]".
+BUTTON_MARKER = "[button:"
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -50,7 +57,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
     )
     # Mantis grippers self-calibrate against their hard stops when enabled and
     # have no operator-set joint zero.
-    add_side_and_channel_arguments(p, supports_mantis=False)
+    add_side_and_channel_arguments(p, supports_mantis=False, channel_replaces_side=True)
     p.add_argument(
         "--id",
         type=lambda x: int(x, 0),
@@ -89,7 +96,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
 
 def run(args: argparse.Namespace) -> None:
     """Set a motor's zero position (single ``--id`` or ``--guided`` mode)."""
-    asyncio.run(_run(args))
+    try:
+        asyncio.run(_run(args))
+    except KeyboardInterrupt:
+        print("\nstopped.")
+        sys.exit(130)
 
 
 async def _run(args: argparse.Namespace) -> None:
@@ -163,20 +174,28 @@ _MIN_MOTION_RAD = math.radians(3.0)
 _MAGNITUDE_WARN_RAD = math.radians(20.0)
 
 
-def _prompt(instruction: str, web_prompts: bool) -> bool:
+def _prompt(instruction: str, web_prompts: bool, button: str | None = None) -> bool:
     """Block until the operator confirms a hands-on step.
 
     ``--web-prompts``: emit a ``[prompt]`` marker the dashboard turns into a
-    Continue button, then block until it writes a line to our stdin. Otherwise
-    an ordinary tty Enter prompt. Returns ``False`` on Ctrl-C / EOF.
+    button (Continue, or ``button`` when given), then block until it writes a
+    line to our stdin. Otherwise an ordinary tty Enter prompt. Returns
+    ``False`` on EOF, and on Ctrl-C at a tty prompt (skip this step). The
+    panel's Stop (SIGINT during a web prompt) raises ``KeyboardInterrupt``
+    instead, so the run ends rather than moving on to the next step.
     """
+    if web_prompts:
+        label = f" {BUTTON_MARKER} {button}]" if button else ""
+        if web_prompt.ask(f"{PROMPT_MARKER} {instruction}{label}") == "":
+            print("\n    skipped.")
+            return False
+        return True
     try:
-        if web_prompts:
-            print(f"{PROMPT_MARKER} {instruction}", flush=True)
-            if sys.stdin.readline() == "":
-                raise EOFError
-            return True
-        input(f"  {instruction} — press Enter: ")
+        if button:
+            action = button[0].lower() + button[1:]
+            input(f"  {instruction}\n  Press Enter to {action}, or Ctrl-C to skip: ")
+        else:
+            input(f"  {instruction} — press Enter: ")
         return True
     except (EOFError, KeyboardInterrupt):
         print("\n    skipped.")
@@ -259,11 +278,9 @@ async def _calibrate_joint(
 
     # Prompts are self-contained (they name the joint) since the dashboard
     # shows them on a Continue button without the surrounding log context.
+    instruction = f"{joint.name}: move to the END STOP at {target_deg:+.1f}°"
     while True:
-        if not _prompt(
-            f"{joint.name}: move to the END STOP at {target_deg:+.1f}°",
-            web_prompts,
-        ):
+        if not _prompt(instruction, web_prompts):
             return False
         p_end = await motor.get_position()
         print(f"     end:   {_fmt(p_end)}")
@@ -276,27 +293,24 @@ async def _calibrate_joint(
             continue
 
         if (1 if delta > 0 else -1) != expected_sign:
-            # Wrong direction: rather than restart, send the user to the
-            # correct end stop and zero there on the next Enter.
-            print(
-                f"    ✗ wrong direction (expected {direction}) — move all the way"
-                f" to the OTHER end stop at {target_deg:+.1f}°."
+            # Either the joint went to the other end stop or its motor turns
+            # the wrong way, and the reading can't tell which. Only ever zero
+            # on a move in the expected direction, so a reversed motor is
+            # never zeroed at the wrong stop.
+            print(f"    ✗ moved the wrong way (expected {direction} motion).")
+            instruction = (
+                f"{joint.name} moved the wrong way. Move it to the END STOP at "
+                f"{target_deg:+.1f}°. If it is already there, its motor turns "
+                "the wrong way, so skip this joint and contact Almond support"
             )
-            if not _prompt(
-                f"{joint.name}: wrong direction — move all the way to the OTHER "
-                f"end stop at {target_deg:+.1f}°, then zero",
-                web_prompts,
-            ):
-                return False
-            p_end = await motor.get_position()
-            print(f"     end:   {_fmt(p_end)}")
-        else:
-            mag_diff = abs(abs(delta) - abs(target_rad))
-            if mag_diff > _MAGNITUDE_WARN_RAD:
-                print(
-                    f"    ⚠  moved {math.degrees(abs(delta)):.1f}°, expected"
-                    f" ~{abs(target_deg):.1f}° — make sure you're against the stop."
-                )
+            continue
+
+        mag_diff = abs(abs(delta) - abs(target_rad))
+        if mag_diff > _MAGNITUDE_WARN_RAD:
+            print(
+                f"    ⚠  moved {math.degrees(abs(delta)):.1f}°, expected"
+                f" ~{abs(target_deg):.1f}° — make sure you're against the stop."
+            )
 
         # Right direction → zero immediately, no extra confirmation.
         await motor.set_zero_position()
@@ -305,6 +319,8 @@ async def _calibrate_joint(
 
 
 async def _run_guided(args: argparse.Namespace) -> None:
+    if not (args.l or args.r):
+        raise SystemExit("error: --guided zeroes a whole arm. Pick it with --l or --r.")
     is_left = args.l
     channel = resolve_channel(args)
     side = "LEFT" if is_left else "RIGHT"
@@ -318,6 +334,13 @@ async def _run_guided(args: argparse.Namespace) -> None:
 
     async with CanBus(channel) as bus:
         motors = {joint: Motor(bus, joint) for joint in joints}
+
+        # Motors that turn the wrong way get their direction flag before the
+        # start reference: the flag moves the reading, and the direction
+        # check below relies on it.
+        for joint in joints:
+            if await motors[joint].set_direction_flag():
+                print(f"  {joint.name:<12} turned Change Motor Direction on")
 
         # Capture an in-range start reference for every selected joint up
         # front, so the operator positions the arm once rather than once per
@@ -343,7 +366,8 @@ async def _run_guided(args: argparse.Namespace) -> None:
             print(f"  {joint.name:<12} start: {_fmt(starts[joint])}")
 
         results: list[tuple[Joint, bool]] = []
-        any_damiao = False
+        zeroed_damiao: list[Joint] = []
+        stopped = False
         for joint in joints:
             target, sign = closer_end_stop(joint, is_left)
             motor = motors[joint]
@@ -358,16 +382,78 @@ async def _run_guided(args: argparse.Namespace) -> None:
                     )
             except KeyboardInterrupt:
                 print("\naborted.")
+                # The panel's Stop ends the run. Ctrl-C at a terminal still
+                # goes on to the summary and the Damiao power cycle.
+                stopped = args.web_prompts
                 break
             results.append((joint, ok))
             if ok and isinstance(motor._driver, DamiaoMotor):
-                any_damiao = True
+                zeroed_damiao.append(joint)
 
         print("\n— summary —")
         for joint, ok in results:
             print(f"  {joint.name:<12} {'zeroed' if ok else 'skipped'}")
 
-        if any_damiao:
-            print(
-                "\n⚠  Damiao motors zeroed (WRIST_2 / WRIST_3) — power-cycle required."
+        if stopped:
+            if zeroed_damiao:
+                names = ", ".join(j.name for j in zeroed_damiao)
+                print(f"\n⚠  Damiao motors zeroed ({names}) — power-cycle required.")
+            raise KeyboardInterrupt
+
+        if zeroed_damiao:
+            await _apply_damiao_zeros(
+                [motors[j] for j in zeroed_damiao], args.web_prompts
             )
+
+
+async def _apply_damiao_zeros(motors: list[Motor], web_prompts: bool) -> None:
+    """Power-cycle Axol through Jelly's safety board so new Damiao zeros apply.
+
+    A Damiao only takes a new zero after a reset. With a safety board on the
+    lift bus this cuts power for a few seconds and restores it, once the
+    operator has the arms supported. Without one (or if the operator
+    declines), it falls back to asking for a manual power cycle.
+    """
+    names = ", ".join(m.joint.name for m in motors)
+    manual = f"\n⚠  Damiao motors zeroed ({names}) — power-cycle required."
+    channel = resolve_safety_channel()
+    from ..can.setup import iface_up
+
+    if not iface_up(channel):
+        print(manual)
+        return
+    board = SafetyBoard(channel)
+    try:
+        await board.start(bring_up=False)
+        await board.request_status()
+    except (OSError, SafetyError):
+        # No safety board on this robot.
+        await board.close()
+        print(manual)
+        return
+    try:
+        if not _prompt(
+            f"Zeroing is done. To apply the new zeros on {names}, Axol's power "
+            "goes off for a few seconds and comes back on. The arms drop while "
+            "power is off, so support both arms first.",
+            web_prompts,
+            button="Power-cycle Axol",
+        ):
+            print(manual)
+            return
+        print("\n  power-cycling Axol through the safety board...", flush=True)
+        try:
+            await board.power_cycle()
+        except SafetyError as exc:
+            print(f"\n⚠  power cycle failed: {exc}")
+            print(manual)
+            return
+    finally:
+        await board.close()
+    print("  ✓ power is back on.")
+    for motor in motors:
+        try:
+            print(f"  {motor.joint.name:<12} now: {_fmt(await motor.get_position())}")
+        except Exception as exc:  # noqa: BLE001 - reported, zero already saved
+            print(f"  {motor.joint.name:<12} not answering yet ({exc})")
+    print("  Damiao zeros applied.")

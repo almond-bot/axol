@@ -4,6 +4,9 @@ import { deviceErrorText } from "@/lib/hardware-status"
 import { useCallback, useState, type ReactNode } from "react"
 import type { ConnState } from "@/components/setup-dialog"
 import { BatteryIndicator, WheelGrid } from "@/components/jelly-status"
+import { InstallFromFile } from "@/components/install-from-file"
+import { SoftwareChannel } from "@/components/software-channel"
+import { CHANNEL_LABEL, releaseTag, shortCommit } from "@/lib/update-view"
 import {
   jellyBattery,
   jellyDeviceView,
@@ -23,6 +26,8 @@ import {
   type JellyStatus,
   type MotorHealth,
   type RobotStatus,
+  type UpdateChannel,
+  type UpdateStatus,
 } from "@/lib/supervisor"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -194,13 +199,19 @@ function SelectedBadge({ saving }: { saving: boolean }) {
  *
  * The host tile also carries the host power controls (restart / shut down,
  * each behind a confirmation) — the Disconnect button only drops this
- * browser's view and never touches the machine.
+ * browser's view and never touches the machine — and, on a host that can
+ * update itself, the software channel (latest release or main).
  */
 export function ConnectionsBar({
   conn,
   host,
   hostName,
   version,
+  update,
+  updating = false,
+  onSwitchChannel,
+  onInstallBundle,
+  onUpdateStatus,
   onOpenSetup,
   onHostDisconnect,
   opRunning = false,
@@ -228,6 +239,16 @@ export function ConnectionsBar({
   hostName?: string
   /** Installed release version of the serve host, e.g. "0.1.2". */
   version?: string | null
+  /** The host's update status; the channel switch shows when it can update itself. */
+  update?: UpdateStatus | null
+  /** An update or channel switch is applying. */
+  updating?: boolean
+  /** Reinstalls the host software from the other channel. */
+  onSwitchChannel?: (channel: UpdateChannel) => void
+  /** Installs the uploaded offline bundle (Install from file). */
+  onInstallBundle?: () => void
+  /** Hands a fresh update status to the page (Install from file polls it). */
+  onUpdateStatus?: (status: UpdateStatus) => void
   onOpenSetup: () => void
   onHostDisconnect: () => void
   /** An operation or session is in flight — the server would refuse a power
@@ -575,7 +596,44 @@ export function ConnectionsBar({
         {online && (host || version) ? (
           <div className="flex flex-col gap-2">
             {host && <Detail label="Address">{host}</Detail>}
-            {version && <Detail label="Software">Axol v{version}</Detail>}
+            {update?.channel === "main" ? (
+              <>
+                <Detail label="Software">Main, commit {shortCommit(update.commit)}</Detail>
+                {update.remoteVersion && (
+                  <Detail label="Latest release">{releaseTag(update.remoteVersion)}</Detail>
+                )}
+              </>
+            ) : (
+              version && <Detail label="Software">Axol {releaseTag(version)}</Detail>
+            )}
+            {update?.enabled && update.channel && onSwitchChannel && (
+              <div className="flex min-w-0 items-center justify-between gap-4 text-sm">
+                <span className="shrink-0 text-white/45">Channel</span>
+                <span className="flex min-w-0 items-center gap-2">
+                  <SoftwareChannel
+                    update={update}
+                    updating={updating}
+                    opRunning={opRunning}
+                    hostInstalling={hostInstalling}
+                    onSwitch={onSwitchChannel}
+                  />
+                  <span className="text-white/80">{CHANNEL_LABEL[update.channel]}</span>
+                </span>
+              </div>
+            )}
+            {update?.enabled && update.bundle && onInstallBundle && onUpdateStatus && (
+              <div className="flex min-w-0 items-center justify-between gap-4 text-sm">
+                <span className="shrink-0 text-white/45">Offline update</span>
+                <InstallFromFile
+                  update={update}
+                  updating={updating}
+                  opRunning={opRunning}
+                  hostInstalling={hostInstalling}
+                  onStatus={onUpdateStatus}
+                  onInstall={onInstallBundle}
+                />
+              </div>
+            )}
           </div>
         ) : undefined}
       </DeviceCard>

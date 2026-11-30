@@ -22,6 +22,7 @@ Each motor has a card with its status, temperature, bus voltage and position, up
 
 - A card reads **OK** whether the motor is enabled or disabled.
 - A card turns red when the motor reports an error, such as over-temperature or lost communication, or doesn't answer.
+- A card shows a short name for the error, such as **Shaft encoder**. Hover the status to see the full name, or open the card's details.
 - Click a card to see the motor's details: model, firmware, control mode, gains and live readings.
 
 ### Change a motor's parameters
@@ -48,6 +49,10 @@ The buttons above the motor cards run these commands:
 | **Read all parameters** | Reads every configuration parameter from one motor, or from all motors if you leave the CAN ID blank ([`motor.dump-config`](/cli/motor-dump-config)). |
 | **Edit parameter** | Reads or writes one configuration parameter ([`motor.set-config`](/cli/motor-set-config)). |
 | **Flash firmware** | Installs motor firmware from a `.bin` file on the Host Computer ([`motor.flash`](/cli/motor-flash)). Axol only. |
+
+In these tools, **Bus** picks the motor's arm. For a motor on a test stand, pick its CAN interface, such as `can0`, instead.
+
+**Set zero position** has two tabs. **Specific motor** zeroes one motor. **Guided** zeroes a whole arm, so it shows **Arm** in place of **Bus** and lists only the left and right arms. Pick one before you press **Run**. See [`motor.set-zero-pos`](/cli/motor-set-zero-pos#from-the-control-panel) for the steps.
 
 Mantis grippers calibrate themselves, so Mantis has no zeroing. To restore a saved configuration file, run [`motor.restore-config`](/cli/motor-restore-config) in a terminal.
 
@@ -120,6 +125,7 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 | **ROM enable** ([`diag.rom-enable`](/cli/diag-rom-enable)) | Moves every joint through its full range of motion for two hours. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. |
 | **Lift cycle** ([`diag.lift-cycle`](/cli/diag-lift-cycle)) | Runs the lift up and down on a mounted Axol. Axol only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
+| **Motor burn-in** ([`motor.burn-in`](/cli/motor-burn-in)) | Sets the IDs and zeros of loose motors on a test stand, then turns each one a full turn both ways for hours. Pick the CAN interface the motors are on. Never run it on an assembled arm. |
 
 The card shows the run's state, the elapsed time and the latest output line. You get a notification when it finishes, and the full log is kept in [Run history](#run-history). The ROM and lift tests take over the CAN bus while they run. They drive the arms with the same controller as teleop.
 
@@ -144,7 +150,7 @@ In the ROM test, a deselected motor that doesn't answer is skipped. A deselected
 
 ### Steps that need you
 
-Some tests pause for you, for example to put an item in the gripper. The card then shows the instruction and a **Continue** button, such as "Position the item in the RIGHT gripper, then close it." Nothing moves until you press **Continue**.
+Some tests pause for you, for example to put an item in the gripper. The card then shows the instruction and a **Continue** button, such as "Position the item in the RIGHT gripper, then close it." Nothing moves until you press **Continue**. Press **Stop** to end the run instead.
 
 <a id="helpers"></a>
 
@@ -156,8 +162,10 @@ Some tests pause for you, for example to put an item in the gripper. The card th
 | **Home the lift** ([`lift.home`](/cli/lift-home)) | Calibrates Jelly's lift. Both legs home together by default. Turn on **Independent** only for loose legs off the robot, to level them. |
 | **Raise lift to install height** ([`lift.goto`](/cli/lift-goto)) | Moves the lift to the robot's install height. |
 | **Update lift firmware** ([`lift.update`](/cli/lift-update)) | Pick the lift's `firmware.bin`, then press **Run** to install it over CAN. Run it without a file to see the lift's current firmware. |
+| **Update safety board firmware** ([`safety.update`](/cli/safety-update)) | Pick the safety board's `firmware.bin`, then press **Run** to install it over CAN. It cuts power to Axol first. Shown only on a Jelly with a safety board. |
+| **Update Mantis firmware** ([`mantis.update`](/cli/mantis-update)) | Pick the Mantis `firmware.bin`, then press **Run** to install it on both rigs over CAN. Keep the triggers released. Run it without a file to see each rig's current firmware. |
 
-The lift helpers appear only on Axol on Jelly. To restart or shut down the Host Computer, use **Restart** or **Shut down** on the control panel's [Host Computer card](/guides/control-panel#host-computer).
+The lift helpers appear only on Axol on Jelly. **Update Mantis firmware** appears only when Mantis is selected. To restart or shut down the Host Computer, use **Restart** or **Shut down** on the control panel's [Host Computer card](/guides/control-panel#host-computer).
 
 ## Tuning
 

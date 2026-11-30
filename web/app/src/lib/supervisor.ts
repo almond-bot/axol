@@ -220,21 +220,41 @@ export async function fetchInfo(): Promise<ServerInfo> {
 
 export type UpdateState = "idle" | "updating" | "error"
 
+/**
+ * Where the robot software comes from: the latest release (PyPI, the
+ * installer's default) or the head of the main branch.
+ */
+export type UpdateChannel = "release" | "main"
+
 /** Current step while an update is applying; null when not updating. */
 export type UpdatePhase = "upgrading" | "provisioning" | "restarting" | "rebooting"
 
 export interface UpdateStatus {
   /** Updatable: installed from git as a uv tool with uv available. */
   enabled: boolean
+  /** The channel the install follows. Absent on older hosts (release only). */
+  channel?: UpdateChannel
   /** Installed release version, e.g. "0.1.2". */
   version: string | null
+  /** Installed git commit; null for a PyPI release install. Absent on older hosts. */
+  commit?: string | null
   /** Latest release version (highest vX.Y.Z tag), or null until first resolved/offline. */
   remoteVersion: string | null
-  /** A release with a higher version than the installed one exists. */
+  /** Head commit of main, or null until first resolved/offline. Absent on older hosts. */
+  remoteCommit?: string | null
+  /**
+   * Newer code exists on the installed channel: a higher release version, or
+   * (on main) a different head commit.
+   */
   updateAvailable: boolean
   /** Safe to restart now (no op running). */
   idle: boolean
   state: UpdateState
+  /**
+   * The channel being installed while state is "updating"; it differs from
+   * `channel` during a channel switch. Null otherwise. Absent on older hosts.
+   */
+  target?: UpdateChannel | null
   /** Step while state is "updating" (upgrading/provisioning/restarting/rebooting); else null. */
   phase: UpdatePhase | null
   /** Last update failure, surfaced to the operator; null otherwise. */
@@ -247,6 +267,101 @@ export interface UpdateStatus {
   warning?: string | null
   /** A reinstall or `axol provision` is running; power actions are refused. Absent on older hosts. */
   installing?: boolean
+  /** "bundle" while installing an uploaded offline bundle; null otherwise. Absent on older hosts. */
+  source?: "bundle" | null
+  /** The version being installed from an offline bundle; null otherwise. */
+  targetVersion?: string | null
+  /** The uploaded offline bundle (Install from file). Absent on older hosts. */
+  bundle?: BundleStatus
+}
+
+/** Where an uploaded offline bundle is: uploading, being checked, ready to install, or refused. */
+export type BundleState = "idle" | "uploading" | "checking" | "ready" | "error"
+
+export interface BundleStatus {
+  state: BundleState
+  /** Set while uploading; chunks are sent to this upload. */
+  uploadId: string | null
+  /** File name and size of the upload. */
+  name: string | null
+  size: number
+  /** Bytes the host has stored so far. */
+  received: number
+  /** The bundle's Axol version, once checked. */
+  version: string | null
+  error: string | null
+  /** "older" (allowed after confirming), "installed" or "space". */
+  errorCode: string | null
+}
+
+/** The size of each upload request. */
+export const BUNDLE_CHUNK_BYTES = 32 * 1024 * 1024
+
+/** Start uploading an offline bundle, or resume the host's unfinished upload of the same file. */
+export async function beginBundleUpload(name: string, size: number): Promise<BundleStatus> {
+  return json(
+    await fetch(apiUrl("/api/update/bundle"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, size }),
+    })
+  )
+}
+
+/**
+ * Send one chunk starting at `offset`. A 409 carries the host's current
+ * status, so the caller resumes from `bundle.received`.
+ */
+export async function uploadBundleChunk(
+  uploadId: string,
+  offset: number,
+  chunk: Blob
+): Promise<BundleStatus> {
+  const res = await fetch(
+    apiUrl(`/api/update/bundle/${encodeURIComponent(uploadId)}?offset=${offset}`),
+    { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: chunk }
+  )
+  if (res.status === 409) {
+    const body = (await res.json().catch(() => ({}))) as { bundle?: BundleStatus; code?: string }
+    if (body.code === "offset" && body.bundle) return body.bundle
+  }
+  return json(res)
+}
+
+/** Ask the host to check the complete upload (signature, platform, version, files). */
+export async function checkBundleUpload(uploadId: string): Promise<BundleStatus> {
+  return json(
+    await fetch(apiUrl(`/api/update/bundle/${encodeURIComponent(uploadId)}/check`), {
+      method: "POST",
+    })
+  )
+}
+
+/** Check the uploaded bundle again, accepting a version older than the installed one. */
+export async function recheckBundle(allowOlder: boolean): Promise<BundleStatus> {
+  return json(
+    await fetch(apiUrl("/api/update/bundle/recheck"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allowOlder }),
+    })
+  )
+}
+
+/** Delete the uploaded bundle (or the unfinished upload) from the host. */
+export async function discardBundle(): Promise<BundleStatus> {
+  return json(await fetch(apiUrl("/api/update/bundle"), { method: "DELETE" }))
+}
+
+/** Install the checked offline bundle; the host restarts onto it when idle. */
+export async function startBundleUpdate(): Promise<{ started: boolean }> {
+  return json(
+    await fetch(apiUrl("/api/update/start"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bundle: true }),
+    })
+  )
 }
 
 /**
@@ -258,9 +373,19 @@ export async function fetchUpdateStatus(force = false): Promise<UpdateStatus> {
   return json(await fetch(apiUrl(`/api/update/status${force ? "?refresh=1" : ""}`)))
 }
 
-/** Trigger the on-demand upgrade; the server restarts onto new code when idle. */
-export async function startUpdate(): Promise<{ started: boolean }> {
-  return json(await fetch(apiUrl("/api/update/start"), { method: "POST" }))
+/**
+ * Trigger the on-demand upgrade; the server restarts onto new code when idle.
+ * Pass `channel` to switch between the latest release and main.
+ */
+export async function startUpdate(channel?: UpdateChannel): Promise<{ started: boolean }> {
+  return json(
+    await fetch(apiUrl("/api/update/start"), {
+      method: "POST",
+      ...(channel
+        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel }) }
+        : {}),
+    })
+  )
 }
 
 /**
@@ -422,6 +547,63 @@ export function motorFaultBlockers(
     lines.push(`Fix the motor fault on ${motorFaultLabel(f)}`)
   }
   return lines
+}
+
+/** What keeps a run from using the robot, from the robot link's status. */
+export interface RobotReadiness {
+  /** The "Before you start" lines; empty when nothing is in the way. */
+  blockers: string[]
+  /** The same problem in a few words, for an operation's tile; null when none. */
+  short: string | null
+}
+
+/**
+ * Whether the robot a run drives is there to drive: the link is up on the
+ * right device and its motors answer without faults. The operation's
+ * checklist and its tile both read this, so they always agree.
+ *
+ * `robotFree` runs (sim, arms off) never touch the Axol arms and skip the
+ * Axol checks. A Mantis run always needs its Mantis link.
+ */
+export function robotReadiness({
+  requiresRobot,
+  robotFree,
+  mantis,
+  robot,
+}: {
+  requiresRobot: boolean
+  robotFree: boolean
+  mantis: boolean
+  robot: RobotStatus | null
+}): RobotReadiness {
+  const clear: RobotReadiness = { blockers: [], short: null }
+  if (!requiresRobot) return clear
+  const linked = robot?.state === "connected"
+  const profile = robot?.profile ?? "axol"
+  if (mantis) {
+    if (!linked || profile !== "mantis") {
+      return {
+        blockers: [linked ? "Connect Mantis instead of Axol" : "Connect Mantis"],
+        short: "Connect Mantis",
+      }
+    }
+  } else {
+    if (robotFree) return clear
+    if (!linked || profile !== "axol") {
+      return {
+        blockers: [linked ? "Connect Axol instead of Mantis" : "Connect Axol"],
+        short: "Connect Axol",
+      }
+    }
+  }
+  const device = mantis ? "Mantis" : "Axol"
+  const faults = robot?.faults ?? []
+  const motors = robot?.motors ?? []
+  const blockers = motorFaultBlockers(faults, motors, device)
+  if (blockers.length === 0) return clear
+  const allDown =
+    motors.length > 0 && faults.filter((f) => f.problem === "unreachable").length === motors.length
+  return { blockers, short: allDown ? `Turn on ${device}` : "Check the motors" }
 }
 
 export async function fetchRobotStatus(): Promise<RobotStatus> {
@@ -633,8 +815,87 @@ export async function jellyDisconnect(device: JellyDevice): Promise<JellyStatus>
   return json(await fetch(apiUrl(`/api/jelly/${device}/disconnect`), { method: "POST" }))
 }
 
-/** A lift firmware image the serve host validated and stored for `lift.update`. */
-export interface LiftFirmwareUpload {
+// ---------------------------------------------------------------------------
+// Jelly safety board (software E-stop; always connected, tasks included)
+// ---------------------------------------------------------------------------
+
+/** One status frame from the safety board (almond_axol/robot/safety.py). */
+export interface SafetyBoardStatus {
+  /** The E-Stop is released and its loop is fed. */
+  estopOk: boolean
+  /** The start latch is sealed in. */
+  latched: boolean
+  /** The contactor is closed: Axol has power. */
+  outputOn: boolean
+  /** No software stop is in force. */
+  softwareEnable: boolean
+  remoteStartActive: boolean
+  /** A firmware update is running: power stays off until it finishes. Absent on older hosts. */
+  updateLocked?: boolean
+  heartbeatOn: boolean
+  /** The 24 V rail is high enough to switch the contactor. */
+  supplyOk: boolean
+  supplyVolts: number
+  outputVolts: number
+  /** Why the software enable is off: "none" | "can" | "heartbeat" | "console" | "update". */
+  stopCause: string
+  firmware: string
+  faults: {
+    /** Any relay reading back wrong: the board needs service. */
+    relay: boolean
+    k2Stuck: boolean
+    k2NoClose: boolean
+    k1PoleB: boolean
+    remoteStartFailed: boolean
+    heartbeatLost: boolean
+    /** The 24 V supply dipped since the last start (firmware 0.4+). Absent on older hosts. */
+    supplyDip?: boolean
+  }
+}
+
+export interface SafetyLinkStatus {
+  channel: string
+  /** The host has the board's bus open. */
+  connected: boolean
+  /** Closed for CAN discovery. */
+  paused: boolean
+  /** A power cycle is running. Absent on older hosts. */
+  powerCycling?: boolean
+  /** A safety board has answered since the server started. False on a Jelly without one. */
+  detected: boolean
+  /** The board answered within the last second. */
+  reachable: boolean
+  ageSeconds: number | null
+  /** The latest frame (kept, with `reachable` false, when the board goes quiet). */
+  status: SafetyBoardStatus | null
+  error: string | null
+}
+
+export async function fetchSafetyStatus(): Promise<SafetyLinkStatus> {
+  return json(await fetch(apiUrl("/api/safety/status")))
+}
+
+/** Software E-stop. Rejects unless the board confirmed that power is off. */
+export async function safetyStop(): Promise<SafetyLinkStatus> {
+  return json(await fetch(apiUrl("/api/safety/stop"), { method: "POST" }))
+}
+
+/** Switch power back on, like the green on-switch. Rejects with the reason it did not. */
+export async function safetyStart(): Promise<SafetyLinkStatus> {
+  return json(await fetch(apiUrl("/api/safety/start"), { method: "POST" }))
+}
+
+/**
+ * Switch Axol's power off for a few seconds and back on, which resets every
+ * motor on it. Rejects with the reason when the board refuses or power does
+ * not come back.
+ */
+export async function safetyPowerCycle(): Promise<SafetyLinkStatus> {
+  return json(await fetch(apiUrl("/api/safety/power-cycle"), { method: "POST" }))
+}
+
+/** A firmware image the serve host validated and stored for `lift.update`, `safety.update` or `mantis.update`. */
+export interface FirmwareUpload {
   /** Host-side path, passed as the run's `--firmware` argument. */
   path: string
   version: string
@@ -643,15 +904,25 @@ export interface LiftFirmwareUpload {
   size: number
 }
 
-/** Upload a jelly_legs firmware.bin; the host rejects anything else. */
-export async function uploadLiftFirmware(file: Blob): Promise<LiftFirmwareUpload> {
+export type LiftFirmwareUpload = FirmwareUpload
+
+/** Which board a firmware file is for: the lift (jelly_legs), the safety board or the Mantis trigger. */
+export type FirmwareBoard = "lift" | "safety" | "mantis"
+
+/** Upload a board's firmware.bin; the host rejects any other board's file. */
+export async function uploadFirmware(board: FirmwareBoard, file: Blob): Promise<FirmwareUpload> {
   return json(
-    await fetch(apiUrl("/api/lift/firmware"), {
+    await fetch(apiUrl(`/api/${board}/firmware`), {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: file,
     })
   )
+}
+
+/** Upload a jelly_legs firmware.bin; the host rejects anything else. */
+export async function uploadLiftFirmware(file: Blob): Promise<FirmwareUpload> {
+  return uploadFirmware("lift", file)
 }
 
 /** Healthy = reachable on CAN and reporting no error status. */
@@ -933,8 +1204,32 @@ export async function startOperation(
   )
 }
 
-export async function stopOperation(): Promise<SessionInfo> {
-  return json(await fetch(apiUrl("/api/op/stop"), { method: "POST" }))
+/** What a teleop Stop does with the arms: park them, or leave them holding. */
+export type StopArms = "rest" | "hold"
+
+export async function stopOperation(arms?: StopArms): Promise<SessionInfo> {
+  return json(
+    await fetch(apiUrl("/api/op/stop"), {
+      method: "POST",
+      ...(arms
+        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ arms }) }
+        : {}),
+    })
+  )
+}
+
+/**
+ * Stop, unless teleop's arms are away from rest: then nothing stops and the
+ * answer is `{ needsChoice: true }`, so the panel can ask what the arms do.
+ */
+export async function stopOperationOrAsk(): Promise<SessionInfo | { needsChoice: true }> {
+  return json(
+    await fetch(apiUrl("/api/op/stop"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ arms: "ask" }),
+    })
+  )
 }
 
 /**
@@ -1239,7 +1534,7 @@ export async function sendSessionInput(id: string, line = ""): Promise<{ ok: boo
   )
 }
 
-export type TrackerBackend = "survive" | "ultimate"
+export type TrackerBackend = "survive"
 
 export interface TrackerBinding {
   complete: boolean
@@ -1247,7 +1542,7 @@ export interface TrackerBinding {
   right: string | null
 }
 
-export type TrackerTransformStatus = "measured" | "factory" | "candidate" | "missing" | "stale"
+export type TrackerTransformStatus = "measured" | "factory" | "candidate" | "missing"
 
 export interface TrackerTransformReadiness {
   left: TrackerTransformStatus
@@ -1352,30 +1647,9 @@ export interface LighthouseBaseStationSurvey {
   problems: string[]
 }
 
-export interface UltimateTrackerReadiness {
-  binding: TrackerBinding
-  installed: boolean
-  nativeDependencies: boolean
-  pythonHid: boolean
-  apiCompatible: boolean
-  pinnedPyvut: boolean
-  pinnedRef: string
-  logSuppression: boolean
-  udevReady: boolean
-  operatorAccess: boolean
-  dongleConnected: boolean
-  endpointStatus: "accessible" | "permission-denied" | "missing" | "unavailable"
-  wifiConfig: "valid" | "missing" | "invalid" | "permissions-warning"
-  quatOrder: "xyzw" | "wxyz"
-  upAxis: "y" | "z"
-  issues: string[]
-  transforms: TrackerTransformReadiness
-}
-
 export interface TrackerSourceReadiness {
   quest: QuestTrackerReadiness
   lighthouse: LighthouseTrackerReadiness
-  ultimate: UltimateTrackerReadiness
 }
 
 export interface TrackerBindingsSnapshot {
@@ -1390,47 +1664,7 @@ export async function fetchTrackerBindings(): Promise<TrackerBindingsSnapshot> {
   return json(await fetch(apiUrl("/api/tracker/bindings"), { cache: "no-store" }))
 }
 
-export type MantisTrackerSource = "quest" | "lighthouse" | "ultimate"
-
-export interface UltimateWifiConfig {
-  /** Host path is informational only; credential values never include the password. */
-  path: string
-  configured: boolean
-  status: "valid" | "missing" | "invalid" | "permissions-warning"
-  error: string | null
-  ssid: string
-  country: string
-  freq: number
-  passwordSet: boolean
-}
-
-export interface UltimateWifiUpdate {
-  ssid: string
-  country: string
-  freq: number
-  /** Omit to preserve the existing password. The host never returns it. */
-  pass?: string
-}
-
-export async function fetchUltimateWifiConfig(): Promise<UltimateWifiConfig> {
-  return json(
-    await fetch(apiUrl("/api/tracker/ultimate/wifi"), {
-      cache: "no-store",
-    })
-  )
-}
-
-export async function saveUltimateWifiConfig(
-  update: UltimateWifiUpdate
-): Promise<UltimateWifiConfig> {
-  return json(
-    await fetch(apiUrl("/api/tracker/ultimate/wifi"), {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(update),
-    })
-  )
-}
+export type MantisTrackerSource = "quest" | "lighthouse"
 
 export type TrackerCalibrationStatus = TrackerTransformStatus | "unbound"
 
@@ -1441,19 +1675,15 @@ export interface TrackerCalibrationSide {
   overrideKeys?: string[]
   /** Content revisions guarding confirmation-gated removal against stale tabs. */
   overrideRevisions?: Record<string, string>
-  /** Measured and stale saved values are returned; factory/candidate values stay null. */
+  /** Measured saved values are returned; factory/candidate values stay null. */
   pos: [number, number, number] | null
   quat: [number, number, number, number] | null
-  /** Ultimate parser convention recorded with this measurement, when present. */
-  poseConvention?: { quatOrder: "xyzw" | "wxyz"; upAxis: "y" | "z" } | null
 }
 
 export interface TrackerCalibrationSnapshot {
   path: string
   source: MantisTrackerSource
   keys: { left: string | null; right: string | null }
-  /** Active Ultimate parser convention; absent/null for older hosts and other sources. */
-  activePoseConvention?: { quatOrder: "xyzw" | "wxyz"; upAxis: "y" | "z" } | null
   left: TrackerCalibrationSide
   right: TrackerCalibrationSide
 }
@@ -1529,11 +1759,12 @@ export interface SettingsFieldUI {
 }
 
 /** Show a setting only while the setting `key` (its staged value, else its
- * default) equals `equals` — box mode's settings only with the parcel
- * gripper, say. */
+ * default) equals `equals` or is one of `oneOf` — box mode's settings only
+ * with a parcel gripper, say. */
 export interface ShowWhen {
   key: string
-  equals: SettingValue
+  equals?: SettingValue
+  oneOf?: SettingValue[]
 }
 
 export interface SettingsField {
@@ -1632,11 +1863,16 @@ export function parseAxolMount(value: unknown): AxolMount {
   return AXOL_MOUNTS.find((m) => m === value) ?? "classic"
 }
 
-/** The gripper fitted to both arms (the `axol.gripper` setting). */
+/** The gripper model drawn on both arms. The parcel gripper's two versions
+ * (`parcel_v1` and `parcel_v2` in the `axol.gripper` setting) look the same. */
 export type GripperType = "parallel" | "parcel"
 
+/** The gripper model for an `axol.gripper` value. `parcel` is what hosts
+ * that know one parcel gripper call it. */
 export function parseGripper(value: unknown): GripperType {
-  return value === "parcel" ? "parcel" : "parallel"
+  return value === "parcel" || value === "parcel_v1" || value === "parcel_v2"
+    ? "parcel"
+    : "parallel"
 }
 
 /**
@@ -1763,7 +1999,7 @@ export function filterSchema(nodes: SchemaNode[], exclude: Set<string>): SchemaN
 }
 
 /** Whether a setting gated by `showWhen` is visible: the controlling
- * setting's staged value (else its schema default) equals the wanted one. */
+ * setting's staged value (else its schema default) is a wanted one. */
 export function settingShown(
   showWhen: ShowWhen | undefined,
   values: Record<string, SettingValue>,
@@ -1776,6 +2012,7 @@ export function settingShown(
     staged != null
       ? staged
       : schema.flatMap((c) => c.settings).find((s) => s.key === showWhen.key)?.default
+  if (showWhen.oneOf) return showWhen.oneOf.some((wanted) => wanted === value)
   return value === showWhen.equals
 }
 
@@ -1899,8 +2136,7 @@ export const OPERATIONS: OperationMeta[] = [
   {
     id: "teleop",
     label: "Teleoperation",
-    description:
-      "Drive Axol from a VR headset. Mantis works with Quest, Lighthouse or Ultimate tracking.",
+    description: "Drive Axol from a VR headset. Mantis works with Quest or Lighthouse tracking.",
     fields: ["sim"],
     suggestedFields: [],
     strictFields: [],
@@ -1937,7 +2173,7 @@ export const OPERATIONS: OperationMeta[] = [
     id: "collect-data",
     label: "Collect data",
     description:
-      "Record episodes with the ZED cameras. Mantis works with Quest, Lighthouse or Ultimate tracking.",
+      "Record episodes with the ZED cameras. Mantis works with Quest or Lighthouse tracking.",
     fields: ["repo_id", "task"],
     suggestedFields: [],
     strictFields: [],

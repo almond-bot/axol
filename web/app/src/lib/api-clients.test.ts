@@ -117,6 +117,20 @@ describe("supervisor API client", () => {
     )
   })
 
+  it("sends the teleop stop choice for the arms", async () => {
+    await api.stopOperation()
+    await api.stopOperation("hold")
+    await api.stopOperationOrAsk()
+    const bodies = requests.map((item) => item.init?.body)
+    expect(bodies).toEqual([undefined, '{"arms":"hold"}', '{"arms":"ask"}'])
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => response({ needsChoice: true }))
+    )
+    expect(await api.stopOperationOrAsk()).toEqual({ needsChoice: true })
+  })
+
   it("surfaces server and invalid-host responses as useful errors", async () => {
     vi.stubGlobal(
       "fetch",
@@ -148,6 +162,11 @@ describe("supervisor API client", () => {
     expect(api.urdfUrl("classic", "parcel").endsWith("/api/urdf/axol.urdf")).toBe(true)
     expect(api.urdfUrl("ox_cart").endsWith("/api/urdf/axol_ox_cart.urdf")).toBe(true)
     expect(api.urdfUrl("owl", "parcel").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
+    expect(api.parseGripper("parcel")).toBe("parcel")
+    expect(api.parseGripper("parcel_v1")).toBe("parcel")
+    expect(api.parseGripper("parcel_v2")).toBe("parcel")
+    expect(api.parseGripper("parallel")).toBe("parallel")
+    expect(api.parseGripper(undefined)).toBe("parallel")
     expect(api.parseAxolModel("standalone")).toBe("standalone")
     expect(api.parseAxolModel("hover")).toBe(null)
     // The picker's value: legacy until a mount is saved; Jelly is never picked.

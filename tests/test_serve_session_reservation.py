@@ -25,6 +25,7 @@ from almond_axol.serve.robot_link import (
 from almond_axol.serve.runner import OperationRunner
 from almond_axol.serve.settings import SettingsStore
 from almond_axol.utils import state_files
+from tests.safety_isolation import setUpModule, tearDownModule  # noqa: F401
 
 _UNSET = object()
 
@@ -1114,10 +1115,13 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             for queue in manager.queues:
                 queue.put_nowait(None)
-            for _ in range(20):
-                await asyncio.sleep(0)
-                if finalize.called:
+            # The watcher may hop through worker threads, so a fixed number
+            # of event-loop ticks is not enough on a loaded CI runner.
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not finalize.called:
+                if asyncio.get_running_loop().time() > deadline:
                     break
+                await asyncio.sleep(0.01)
 
         self.assertTrue(finalize.called)
 
@@ -1840,11 +1844,12 @@ class OperationRunnerOwnershipTest(unittest.TestCase):
             link._arms = [arm]
             link._ping_task = None
             link._sample_task = None
-            # The observer publish/watch loops are exercised elsewhere;
+            # The publish and watch loops are exercised elsewhere;
             # finished placeholders keep _open_and_start from spawning them.
             link._publish_task = asyncio.get_running_loop().create_future()
             link._publish_task.set_result(None)
             link._observer_watch_task = link._publish_task
+            link._command_watch_task = link._publish_task
             link._sync_task = None
             link._last_ping = time.time()
             link._loop = asyncio.get_running_loop()
@@ -1881,6 +1886,7 @@ class OperationRunnerOwnershipTest(unittest.TestCase):
             link._sync_task = None
             link._publish_task = None
             link._observer_watch_task = None
+            link._command_watch_task = None
             link._lifecycle_lock = asyncio.Lock()
             link._arms = [arm]
 
@@ -1910,6 +1916,7 @@ class OperationRunnerOwnershipTest(unittest.TestCase):
         link._sync_task = None
         link._publish_task = None
         link._observer_watch_task = None
+        link._command_watch_task = None
         link._lifecycle_lock = asyncio.Lock()
         link._arms = [failed, healthy]
 
@@ -2531,6 +2538,27 @@ class OperationRunnerOwnershipTest(unittest.TestCase):
             session = runner.start("teleop", {"arms": False})
 
         self.assertEqual(session.status, "running")
+        self.assertEqual(robot.releases, 0)
+        worker.start.assert_called_once_with()
+
+    def test_arms_off_jog_is_robot_free_and_keeps_the_axol_link(self) -> None:
+        # Jog follows the same switch: off jogs just Jelly.
+        robot = _Robot(profile="axol")
+        runner = OperationRunner(robot_link=robot)
+        config = SimpleNamespace(
+            sim=False,
+            arms=False,
+            axol=SimpleNamespace(has_gripper=True),
+        )
+        worker = Mock()
+        with (
+            patch.object(runner, "_build_config", return_value=config),
+            patch.object(runner, "_attach_cameras_to_teleop"),
+            patch("almond_axol.serve.runner.threading.Thread", return_value=worker),
+        ):
+            session = runner.start("jog", {"arms": False})
+
+        self.assertEqual(session.status, "running", session.error)
         self.assertEqual(robot.releases, 0)
         worker.start.assert_called_once_with()
 

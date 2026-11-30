@@ -2,18 +2,23 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { ArrowRight, Hand, Loader2, Play, Square, Upload, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { Label } from "@/components/ui/label"
 import { CuratedForm } from "@/components/config-form"
+import type { FieldSuggestion } from "@/components/suggest-input"
 import { cn } from "@/lib/utils"
 import {
   computeArgs,
+  fetchFieldSuggestions,
   flattenFields,
   missingRequired,
-  uploadLiftFirmware,
+  uploadFirmware,
   type CommandSpec,
+  type FirmwareBoard,
+  type FirmwareUpload,
   type FormValue,
-  type LiftFirmwareUpload,
 } from "@/lib/supervisor"
 import { JOINTS, JOINT_COLORS, jointLabel, type JointName } from "@/lib/telemetry"
+import { parsePrompt } from "@/lib/prompt"
 
 // Flags handled by the dashboard itself, never shown in a dialog:
 // - web_prompts: forced on so hands-on steps drive a Continue button.
@@ -143,6 +148,7 @@ export function ActiveRunPanel({
   onContinue: () => void
   onStop: () => void
 }) {
+  const parsed = prompt ? parsePrompt(prompt) : null
   return (
     <Card
       className={cn(
@@ -157,18 +163,18 @@ export function ActiveRunPanel({
           <Elapsed since={since} />
         </span>
       </div>
-      {prompt ? (
+      {parsed ? (
         <div className="flex flex-col gap-2 rounded-lg border border-amber-400/25 bg-amber-400/[0.05] p-2.5">
           <span className="flex items-start gap-1.5 text-xs leading-relaxed text-amber-100/90">
             <Hand className="mt-0.5 size-3.5 shrink-0 text-amber-300" />
-            {prompt}
+            {parsed.text}
           </span>
           <Button
             size="sm"
             className="self-start bg-amber-400 text-black hover:bg-amber-300"
             onClick={onContinue}
           >
-            Continue <ArrowRight />
+            {parsed.button} <ArrowRight />
           </Button>
         </div>
       ) : (
@@ -286,7 +292,22 @@ export interface ActionMode {
   description?: string
   presetArgs?: Record<string, FormValue>
   hideKeys?: string[]
+  /** This mode works on a whole arm, so the bus picker offers only the arms and one is required. */
+  armOnly?: boolean
 }
+
+/**
+ * One choice in a per-motor tool's bus picker: an arm (sent as `--l`/`--r`,
+ * its interface injected from the adapter mapping) or any CAN interface on
+ * the host (sent as `--channel`), for a motor on a test stand.
+ */
+export interface BusOption {
+  /** "left" / "right" for an arm, or "iface:<name>" for an interface. */
+  value: string
+  label: string
+}
+
+const IFACE_PREFIX = "iface:"
 
 /**
  * Parameter dialog for a catalog command. `presetArgs` are merged into the
@@ -302,6 +323,7 @@ export function ActionDialog({
   presetArgs,
   hideKeys,
   modes,
+  busOptions,
   pickerJoints,
   running,
   blocked,
@@ -317,6 +339,11 @@ export function ActionDialog({
   presetArgs?: Record<string, FormValue>
   hideKeys?: string[]
   modes?: ActionMode[]
+  /**
+   * Replace the Arm field with a Bus picker: the arms plus other CAN
+   * interfaces. A preset `arm` becomes the picker's default.
+   */
+  busOptions?: BusOption[]
   /** Restrict the `--joints` picker's choices (default: every joint). */
   pickerJoints?: readonly JointName[]
   running: boolean
@@ -332,27 +359,46 @@ export function ActionDialog({
   const [modeKey, setModeKey] = useState(modes?.[0]?.key ?? null)
   const mode = modes?.find((m) => m.key === modeKey) ?? null
 
-  const effectivePresets = useMemo(
-    () => ({ ...(presetArgs ?? {}), ...(mode?.presetArgs ?? {}) }),
-    [presetArgs, mode]
+  const allFields = useMemo(() => flattenFields(spec.schema), [spec])
+  const busMode = busOptions != null && allFields.some((f) => f.key === "arm")
+  // An arm-only mode (guided zeroing walks a whole arm) offers just the arms.
+  const armOnly = Boolean(mode?.armOnly)
+  const shownBusOptions = useMemo(
+    () => (busOptions ?? []).filter((o) => !armOnly || !o.value.startsWith(IFACE_PREFIX)),
+    [busOptions, armOnly]
   )
+  const [bus, setBus] = useState("")
+  const presetArm = presetArgs?.arm != null ? String(presetArgs.arm) : ""
+  // A test-stand interface picked in another mode doesn't carry over.
+  const busValue = shownBusOptions.some((o) => o.value === bus) ? bus : presetArm
+
+  const effectivePresets = useMemo(() => {
+    const merged: Record<string, FormValue> = {
+      ...(presetArgs ?? {}),
+      ...(mode?.presetArgs ?? {}),
+    }
+    // The bus picker decides the arm (or replaces it with an interface).
+    if (busMode) delete merged.arm
+    return merged
+  }, [presetArgs, mode, busMode])
   const hidden = useMemo(
     () =>
       new Set([
         ...HIDDEN_FLAGS,
         ...(hideKeys ?? []),
         ...(mode?.hideKeys ?? []),
+        ...(busMode ? ["arm", "channel"] : []),
         ...Object.keys(effectivePresets),
       ]),
-    [hideKeys, mode, effectivePresets]
+    [hideKeys, mode, busMode, effectivePresets]
   )
-  const allFields = useMemo(() => flattenFields(spec.schema), [spec])
   const jointsField = useMemo(
     () => allFields.find((f) => f.key === "joints" && !hidden.has("joints")),
     [allFields, hidden]
   )
-  // `--firmware` (lift.update) is a file the operator picks on this machine:
-  // it is uploaded to the host first and the stored path becomes the arg.
+  // `--firmware` (lift.update, safety.update, mantis.update) is a file the
+  // operator picks on this machine: it is uploaded to the host first and the
+  // stored path becomes the arg.
   const firmwareField = useMemo(
     () => allFields.find((f) => f.key === "firmware" && !hidden.has("firmware")),
     [allFields, hidden]
@@ -361,6 +407,24 @@ export function ActionDialog({
     () => allFields.filter((f) => !hidden.has(f.key) && f.key !== "joints" && f.key !== "firmware"),
     [allFields, hidden]
   )
+  // Server-side pick lists for this command's fields (motor.burn-in's CAN
+  // interfaces, say), fetched when the dialog opens. Typing stays free-form.
+  const [suggestions, setSuggestions] = useState<Record<string, FieldSuggestion[]>>({})
+  useEffect(() => {
+    let active = true
+    for (const key of spec.suggestedFields ?? []) {
+      fetchFieldSuggestions(spec.id, key)
+        .then(({ suggestions: rows }) => {
+          if (!active) return
+          const list = rows.map((r) => ({ value: r.value, label: r.label ?? undefined }))
+          setSuggestions((prev) => ({ ...prev, [key]: list }))
+        })
+        .catch(() => {})
+    }
+    return () => {
+      active = false
+    }
+  }, [spec.id, spec.suggestedFields])
   const [uploading, setUploading] = useState(false)
   const hasWebPrompts = allFields.some((f) => f.key === "web_prompts")
 
@@ -380,6 +444,7 @@ export function ActionDialog({
       ...(firmwareField ? [firmwareField] : []),
     ]
     const miss = missingRequired(formFields, overrides)
+    if (busMode && !busValue) miss.unshift(armOnly ? "Arm" : "Bus")
     setMissing(miss)
     if (miss.length > 0) return
     const args = computeArgs(formFields, overrides)
@@ -390,6 +455,10 @@ export function ActionDialog({
       args.joints = pickerJoints.map((j) => j.toLowerCase()).join(",")
     }
     if (hasWebPrompts) args.web_prompts = true
+    if (busMode) {
+      if (busValue.startsWith(IFACE_PREFIX)) args.channel = busValue.slice(IFACE_PREFIX.length)
+      else args.arm = busValue
+    }
     Object.assign(args, effectivePresets)
     onLaunch(args)
   }
@@ -454,6 +523,34 @@ export function ActionDialog({
           <p className="text-xs text-red-300">Required: {missing.join(", ")}</p>
         )}
 
+        {busMode && (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-2">
+              <Label htmlFor="cfg-bus">{armOnly ? "Arm" : "Bus"}</Label>
+              <span className="text-xs text-[#eff483]">*</span>
+            </div>
+            <select
+              id="cfg-bus"
+              value={busValue}
+              disabled={running || busy}
+              onChange={(e) => setBus(e.target.value)}
+              className="h-9 w-full rounded-md border border-input bg-white/[0.02] px-3 text-sm text-foreground outline-none focus-visible:border-ring/70 disabled:opacity-50"
+            >
+              <option value="">Select…</option>
+              {shownBusOptions.map((o) => (
+                <option key={o.value} value={o.value} className="bg-[#1a1a1a]">
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            {!armOnly && (
+              <p className="text-xs text-white/40">
+                Pick an arm, or another CAN interface for a motor on a test stand.
+              </p>
+            )}
+          </div>
+        )}
+
         {jointsField && (
           <JointPicker
             value={overrides.joints}
@@ -465,6 +562,7 @@ export function ActionDialog({
 
         {firmwareField && (
           <FirmwareUploadField
+            board={FIRMWARE_BOARDS[spec.id] ?? "lift"}
             help={firmwareField.help}
             disabled={running || busy}
             onUploading={setUploading}
@@ -475,6 +573,7 @@ export function ActionDialog({
         {fields.length > 0 && (
           <CuratedForm
             fields={fields}
+            suggestions={suggestions}
             overrides={overrides}
             disabled={running || busy}
             onChange={(key, value) => setOverride(key, value)}
@@ -512,25 +611,35 @@ export function ActionDialog({
   )
 }
 
+/** The board each firmware-update command's `--firmware` file is for. */
+const FIRMWARE_BOARDS: Record<string, FirmwareBoard> = {
+  "lift.update": "lift",
+  "safety.update": "safety",
+  "mantis.update": "mantis",
+}
+
 /**
  * File picker for a command's `--firmware` argument: uploads the chosen file
- * to the serve host, which validates it (a jelly_legs firmware.bin) and
- * stores it; the stored path is what the run receives. Clearing or a failed
- * upload leaves the argument unset (the command then only reports).
+ * to the serve host, which validates it (that board's firmware.bin, so the
+ * lift's file is refused for the safety board or Mantis, and the other way
+ * round) and stores it; the stored path is what the run receives. Clearing or
+ * a failed upload leaves the argument unset (the command then only reports).
  */
 export function FirmwareUploadField({
+  board = "lift",
   help,
   disabled,
   onUploading,
   onChange,
 }: {
+  board?: FirmwareBoard
   help?: string | null
   disabled: boolean
   onUploading: (uploading: boolean) => void
   onChange: (path: string | null) => void
 }) {
   const input = useRef<HTMLInputElement>(null)
-  const [uploaded, setUploaded] = useState<LiftFirmwareUpload | null>(null)
+  const [uploaded, setUploaded] = useState<FirmwareUpload | null>(null)
   const [fileName, setFileName] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
@@ -544,7 +653,7 @@ export function FirmwareUploadField({
     setUploading(true)
     onUploading(true)
     try {
-      const result = await uploadLiftFirmware(file)
+      const result = await uploadFirmware(board, file)
       setUploaded(result)
       onChange(result.path)
     } catch (err) {

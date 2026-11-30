@@ -94,6 +94,13 @@ class AxolConfigMassOverlayTest(unittest.TestCase):
                     config_module, "FACTORY_CALIBRATION_PATH", factory_path
                 ),
                 mock.patch.object(config_module, "hub_serial", return_value=SERIAL),
+                # Not this machine's own motor record: the shoulders stay the
+                # X8-P20-120 these tests are about.
+                mock.patch.object(
+                    config_module,
+                    "load_motor_models",
+                    return_value={"left": {}, "right": {}},
+                ),
                 mock.patch.object(
                     config_module,
                     "load_factory_calibration",
@@ -169,3 +176,26 @@ class MergeCloudDocumentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParcelWristMassTest(unittest.TestCase):
+    """The parcel gripper's wrist_3 defaults to its own mass."""
+
+    def test_parcel_gripper_defaults_to_its_own_mass(self) -> None:
+        from almond_axol.robot.config import PARCEL_WRIST_3_MASS, AxolConfig
+
+        cfg = AxolConfig(gripper="parcel")
+        self.assertEqual(PARCEL_WRIST_3_MASS, 0.6)
+        self.assertEqual(cfg.left.wrist_3.mass, 0.6)
+        self.assertEqual(cfg.right.wrist_3.mass, 0.6)
+        self.assertEqual(cfg.resolved().left.wrist_3.mass, 0.6)
+        self.assertEqual(AxolConfig().left.wrist_3.mass, 0.75)
+
+    def test_a_set_mass_is_kept(self) -> None:
+        from almond_axol.robot.config import AxolConfig
+
+        left = AxolConfig().left
+        left.wrist_3.mass = 0.9
+        cfg = AxolConfig(gripper="parcel", left=left)
+        self.assertEqual(cfg.left.wrist_3.mass, 0.9)
+        self.assertEqual(cfg.right.wrist_3.mass, 0.6)

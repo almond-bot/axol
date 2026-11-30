@@ -62,6 +62,12 @@ from ...motor import CanBus, ControlMode, Joint, Motor, MotorError
 from ...robot.axol import arm_limits
 from ...robot.calibration import CALIBRATION_PATH, update_joint_calibration
 from ...robot.gravity import GravityCompensator
+from ...robot.motor_models import (
+    X8_150,
+    note_motor_models,
+    recorded_model,
+    shoulder_variant,
+)
 from ...tuning import (
     JointFrameMotor,
     joint_frame_motors,
@@ -136,14 +142,40 @@ _ARRIVE_TOL = 0.05
 _ARRIVE_TIMEOUT_S = 3.0
 
 
+#: A pass shorter than this (rad) is not run: the target stays where it was.
+_MIN_TRAVEL = 0.02
+#: A commanded start further than this (rad) from the measured position is
+#: not this joint's last target (far more than any load sags a joint): the
+#: ramp starts at the measured position instead.
+_START_SLACK = 0.5
+
+
+def _swept_to(start: float, end: float) -> float:
+    """Where a pass from ``start`` to ``end`` leaves the target (rad)."""
+    return end if abs(end - start) >= _MIN_TRAVEL else start
+
+
 async def _ramp_to(
     motor: JointFrameMotor,
     kp: float,
     kd: float,
     target: float,
     duration: float = 2.0,
+    start: float | None = None,
 ) -> None:
+    """Ramp the joint's target linearly to ``target`` over ``duration``.
+
+    ``start`` is where the last command left the target; pass it whenever it
+    is known. These moves carry no gravity feedforward, so a loaded joint
+    sits ``g/kp`` short of its target (about 5° at 21 Nm on kp 250).
+    Starting at the *measured* position instead drops that spring torque in
+    one cycle: the arm fell about 5° and bounced at every turnaround of a
+    loaded sweep window. ``None`` starts at the measured position, for a
+    joint still on its gravity-fed hold.
+    """
     start_pos = await motor.get_position()
+    if start is not None and abs(start - start_pos) <= _START_SLACK:
+        start_pos = start
     count = max(2, math.ceil(duration * _RATE_HZ) + 1)
     samples = [
         (start_pos + i / (count - 1) * (target - start_pos), target, 0.0)
@@ -236,7 +268,7 @@ async def _enter_impedance_hold(motors: dict[Joint, JointFrameMotor]) -> None:
     Damiao position-velocity): every hold and move is an impedance command
     at :data:`CAL_GAINS` with gravity fed forward. And no joint is left
     free: they once homed one joint at a time on 0xA4 with every other
-    joint reset, brake released and unheld until its turn — a free
+    joint reset and unheld until its turn — a free
     shoulder swung while the joints below it moved (2026-10-07). The mode
     switch's reset drops torque for ~2 s with nothing moving; then every
     joint is held at once.
@@ -467,7 +499,7 @@ async def _run_sweep_raw(
     estimate is already what we want.
     """
     travel = abs(end_pos - start_pos)
-    if travel < 0.02:
+    if travel < _MIN_TRAVEL:
         return []
     v = abs(velocity_rad_s)
     sign = 1.0 if velocity_rad_s > 0 else -1.0
@@ -711,24 +743,28 @@ async def _identify_joint(
         )
         print(f"  Dumping per-bin samples to {dump_csv}")
 
+    # Where the last command left the target (see _ramp_to). None until the
+    # first ramp, which leaves the gravity-fed hold at the measured position.
+    cmd: float | None = None
     try:
         for pass_index, v in enumerate(velocities):
             print(f"\n  v = {math.degrees(v):.1f} deg/s ...")
 
             # Ramp to sweep start with time proportional to distance
-            cur = await motor.get_position()
+            cur = await motor.get_position() if cmd is None else cmd
             ramp_dur = abs(sweep_lo - cur) / _RAMP_SPEED + 1.0
-            await _ramp_to(motor, kp, kd, sweep_lo, duration=ramp_dur)
+            await _ramp_to(motor, kp, kd, sweep_lo, duration=ramp_dur, start=cmd)
             await asyncio.sleep(0.3)
 
             fwd = await _run_sweep_raw(motor, kp, kd, sweep_lo, +v, sweep_hi)
-            cur = await motor.get_position()
+            turn = _swept_to(sweep_lo, sweep_hi)
             print(f"    fwd: {len(fwd)} samples")
 
             # Hold at turnaround to damp velocity before reversing
-            await _ramp_to(motor, kp, kd, cur, duration=2.0)
+            await _ramp_to(motor, kp, kd, turn, duration=2.0, start=turn)
 
-            bwd = await _run_sweep_raw(motor, kp, kd, cur, -v, sweep_lo)
+            bwd = await _run_sweep_raw(motor, kp, kd, turn, -v, sweep_lo)
+            cmd = _swept_to(turn, sweep_lo)
             print(f"    bwd: {len(bwd)} samples")
             if raw_writer is not None:
                 side_name = "left" if is_left else "right"
@@ -926,6 +962,9 @@ async def _identify_slow(
         )
         print(f"  Dumping every cruise sample to {raw_csv}")
     group = 0
+    # Where the last command left the target (see _ramp_to). None until the
+    # first ramp, which leaves the gravity-fed hold at the measured position.
+    cmd: float | None = None
     try:
         for v in speeds:
             for start, end in slow_windows(lo, hi, v, load):
@@ -934,15 +973,21 @@ async def _identify_slow(
                     f"[{math.degrees(start):.1f}, {math.degrees(end):.1f}]° "
                     f"(load {load(start):.1f}-{load(end):.1f} Nm) ..."
                 )
-                cur = await motor.get_position()
+                cur = await motor.get_position() if cmd is None else cmd
                 await _ramp_to(
-                    motor, kp, kd, start, duration=abs(start - cur) / _RAMP_SPEED + 1.0
+                    motor,
+                    kp,
+                    kd,
+                    start,
+                    duration=abs(start - cur) / _RAMP_SPEED + 1.0,
+                    start=cmd,
                 )
                 await asyncio.sleep(0.3)
                 fwd = await _run_sweep_raw(motor, kp, kd, start, +v, end)
-                cur = await motor.get_position()
-                await _ramp_to(motor, kp, kd, cur, duration=2.0)
-                bwd = await _run_sweep_raw(motor, kp, kd, cur, -v, start)
+                turn = _swept_to(start, end)
+                await _ramp_to(motor, kp, kd, turn, duration=2.0, start=turn)
+                bwd = await _run_sweep_raw(motor, kp, kd, turn, -v, start)
+                cmd = _swept_to(turn, start)
                 print(f"    fwd {len(fwd)} / bwd {len(bwd)} samples")
                 for direction, samples in (("+", fwd), ("-", bwd)):
                     for q, tau in samples:
@@ -1066,20 +1111,66 @@ def fit_and_report(
     return fit
 
 
-def _stribeck_gain(args: argparse.Namespace, joint: Joint) -> float:
+def _motor_model(motor: object) -> str | None:
+    """The model a motor's driver read at bring-up, if it read one."""
+    raw = getattr(motor, "motor", motor)
+    model = getattr(getattr(raw, "_driver", None), "_model", None)
+    return model if isinstance(model, str) and model else None
+
+
+def _stribeck_gain(
+    args: argparse.Namespace, joint: Joint, side: str, model: str | None = None
+) -> float | None:
+    """The share of the fitted low-speed excess to save for ``side``'s joint.
+
+    An X8-P20-150 shoulder saves it off unless asked: the cancellation is
+    untested on that motor at the spring it runs (see ``_X8_150_GAINS`` in
+    :mod:`almond_axol.robot.config`). ``model`` is what the motor said in
+    this run; without it (``--fit-csv`` touches no motor) the last recorded
+    model stands in.
+
+    ``None`` means save no gain: a shoulder whose motor is not known. A gain
+    saved in the calibration wins over the defaults for good, so a guess
+    would pin the wrong one. Without it the joint takes the default for the
+    motor it turns out to have. The fit itself is saved either way.
+    """
     if args.stribeck_gain is not None:
         return float(args.stribeck_gain)
+    if joint in (Joint.SHOULDER_1, Joint.SHOULDER_2):
+        model = model or recorded_model(side, joint.value)
+        if model is None:
+            return None
+        if shoulder_variant(model) == X8_150:
+            return 0.0
     return DEFAULT_STRIBECK_GAIN.get(joint, 0.0)
 
 
-def save_slow_fit(fit: "FrictionFit", side: str, joint: Joint, gain: float) -> Path:
+def stribeck_fields(fit: "FrictionFit", gain: float | None) -> dict[str, float]:
+    """The ``stribeck_*`` fields to save: the fit, and the gain unless it is
+    left to the default (``None``, see :func:`_stribeck_gain`)."""
+    fields = fit.stribeck_params(0.0 if gain is None else gain)
+    if gain is None:
+        del fields["stribeck_gain"]
+    return fields
+
+
+def save_slow_fit(
+    fit: "FrictionFit", side: str, joint: Joint, gain: float | None
+) -> Path:
     path = update_joint_calibration(
         side,
         joint.value,
         friction=fit.friction_params(),
-        stribeck=fit.stribeck_params(gain),
+        stribeck=stribeck_fields(fit, gain),
     )
-    print(f"\n  Saved friction + Stribeck (gain {gain:g}) to {path}")
+    if gain is None:
+        print(
+            f"\n  Saved friction + Stribeck fit to {path}. No Stribeck gain "
+            f"saved: {joint.value}'s motor model is not known yet, so the "
+            "default for its motor applies."
+        )
+    else:
+        print(f"\n  Saved friction + Stribeck (gain {gain:g}) to {path}")
     return path
 
 
@@ -1135,7 +1226,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         default=None,
         help="Share of the fitted low-speed excess the runtime cancels, saved "
         "with --profile slow (default 0.8 on shoulder_1, shoulder_2 and the elbow, 0 "
-        "elsewhere: on shoulder_2/3 it made slow motion rougher)",
+        "elsewhere and on RMD-X8-P20-150 shoulders)",
     )
     p.add_argument(
         "--fit-csv",
@@ -1243,7 +1334,7 @@ async def _run(args: argparse.Namespace) -> None:
         print(f"\nFitting {side_str} {joint.value} from {len(data['q'])} saved samples")
         fit = fit_and_report(data, joint, is_left, other_targets)
         if fit is not None and args.save:
-            save_slow_fit(fit, side_str, joint, _stribeck_gain(args, joint))
+            save_slow_fit(fit, side_str, joint, _stribeck_gain(args, joint, side_str))
         elif fit is not None:
             print("\n  (re-run with --save to persist)")
         return
@@ -1257,6 +1348,7 @@ async def _run(args: argparse.Namespace) -> None:
     async with CanBus(channel) as bus:
         raw_motors = {j: Motor(bus, j) for j in ARM_JOINTS}
         await asyncio.gather(*[m.enable() for m in raw_motors.values()])
+        note_motor_models(side_str, raw_motors)
         # Motor encoders are zeroed at end stops; the sweep ranges, gravity
         # poses, and park targets below are joint frame (0 = rest), so wrap
         # the motors in the frame conversion before any position I/O.
@@ -1312,7 +1404,14 @@ async def _run(args: argparse.Namespace) -> None:
                 )
                 fit = fit_and_report(rows, joint, is_left, other_targets)
                 if fit is not None and args.save:
-                    save_slow_fit(fit, side_str, joint, _stribeck_gain(args, joint))
+                    save_slow_fit(
+                        fit,
+                        side_str,
+                        joint,
+                        _stribeck_gain(
+                            args, joint, side_str, _motor_model(raw_motors[joint])
+                        ),
+                    )
                 elif fit is not None:
                     print("\n  (re-run with --save to persist)")
                 return

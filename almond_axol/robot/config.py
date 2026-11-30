@@ -30,9 +30,16 @@ import logging
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
-from ..constants import ARM_JOINTS, Joint
+from ..constants import (
+    ARM_JOINTS,
+    GRIPPER_MAX_TORQUE,
+    GRIPPER_TYPES,
+    Joint,
+    is_parcel_gripper,
+    normalize_gripper,
+)
 from ..motor.motor import _JOINT_CONFIG
 from .calibration import (
     CALIBRATION_PATH,
@@ -41,6 +48,12 @@ from .calibration import (
     load_factory_calibration,
 )
 from .identity import hub_serial
+from .motor_models import (
+    MOTOR_MODELS_PATH,
+    X8_150,
+    load_motor_models,
+    shoulder_variant,
+)
 
 _logger = logging.getLogger(__name__)
 _warned_calibration_identity = False
@@ -86,9 +99,12 @@ class FirmwareGains:
     These are the gains of the motor's own cascaded controller — position
     PI → speed PI → current PI — which is the loop a joint runs on when its
     ``wire_mode`` is ``a4``. Under the MIT impedance frame (``wire_mode``
-    ``mit``, the production law) the firmware ignores them; ``kp`` / ``kd``
-    on :class:`JointConfig` are the impedance gains and travel with every
-    command. Each field is ``None`` by default, meaning "leave whatever the
+    ``mit``, the production law) the firmware ignores the position and speed
+    gains; ``kp`` / ``kd`` on :class:`JointConfig` are the impedance gains
+    and travel with every command. The current loop runs under both, and is
+    not set here: bring-up keeps it at the set the motor's firmware ships
+    with (``almond_axol.motor.myactuator.stock_current_gains``).
+    Each field is ``None`` by default, meaning "leave whatever the
     motor holds". A set value is compared against the motor's stored gain
     while the joint is still disabled at enable (the only state a MyActuator
     accepts a ROM write in) and written only if it differs, so the flash is
@@ -255,7 +271,7 @@ class JointConfig:
         friction: Parameters of the friction-compensation model.
         mass:     Mass of the body driven by this joint (kg). For ``wrist_3``
                   this includes the gripper assembly (fixed-jointed to
-                  ``*_w2``).
+                  ``*_w2``) and the Camera Kit wrist camera and mount.
         com:      Centre of mass of the same body, in the body's URDF link
                   frame (m).
         j_eff:    Effective scalar inertia (kg·m²) for acceleration
@@ -487,35 +503,57 @@ class PositionForceConfig:
     """Position-force control parameters.
 
     Attributes:
-        torque_limit: Peak output torque (Nm).
+        torque_limit: Peak output torque (Nm), at most ``GRIPPER_MAX_TORQUE``.
         max_speed:    Maximum joint speed (rad/s).
     """
 
     torque_limit: float
     max_speed: float
 
+    def __post_init__(self) -> None:
+        if not self.torque_limit <= GRIPPER_MAX_TORQUE:
+            raise ValueError(
+                f"Gripper torque limit {self.torque_limit} Nm is above the "
+                f"{GRIPPER_MAX_TORQUE:g} Nm maximum. Set it to "
+                f"{GRIPPER_MAX_TORQUE:g} or lower."
+            )
 
-GripperType = Literal["parallel", "parcel"]
-GRIPPER_TYPES: tuple[str, ...] = get_args(GripperType)
+
+#: The values ``AxolConfig.gripper`` takes (:data:`GRIPPER_TYPES`), plus
+#: ``"parcel"``, the earlier name for ``"parcel_v1"``: it still parses and is
+#: stored as ``"parcel_v1"``.
+GripperType = Literal["parallel", "parcel_v1", "parcel_v2", "parcel"]
+
+#: wrist_3's default mass (kg, gripper included) with a parcel gripper
+#: fitted, in place of the stock gripper's ``ArmConfig().wrist_3.mass``.
+PARCEL_WRIST_3_MASS = 0.6
+
+# Which way (left jaw, right jaw) each gripper's motors turn to close.
+_CLOSE_DIRECTIONS: dict[str, tuple[int, int]] = {
+    "parallel": (1, 1),
+    "parcel_v1": (1, -1),
+    "parcel_v2": (-1, 1),
+}
+assert set(_CLOSE_DIRECTIONS) == set(GRIPPER_TYPES)
 
 
 def gripper_close_direction(gripper: str, is_left: bool) -> int:
     """Sign of the motor rotation that closes one arm's jaw.
 
     ``+1`` closes toward positive motor angles, ``-1`` toward negative. Both
-    jaws of the stock parallel gripper close toward positive angles; on the
-    parcel gripper the right motor is mounted the other way round, so its
-    jaw closes toward negative ones. The end-stop calibration at enable time
-    sweeps in this direction first to find the closed stop, then back to the
-    open stop — so a wrong sign swaps open/closed and leaves the jaw closed
-    after bring-up (and the measured stroke then gives the wrong
-    ``AxolConfig.gripper`` away).
+    jaws of the stock parallel gripper close toward positive angles. On the
+    parcel gripper the two motors are mirrored: on ``parcel_v1`` the left jaw
+    closes toward positive angles and the right toward negative, and on
+    ``parcel_v2`` each motor is mounted the other way round, so it is the
+    reverse. The end-stop calibration at enable time sweeps in this direction
+    first to find the closed stop, then back to the open stop — so a wrong
+    sign swaps open/closed and leaves the jaw closed after bring-up. The two
+    parcel grippers have the same stroke, so nothing measured tells them
+    apart: jaws that rest closed after bring-up are the sign of the wrong
+    version.
     """
-    if gripper not in GRIPPER_TYPES:
-        raise ValueError(
-            f"gripper must be one of {list(GRIPPER_TYPES)}, got {gripper!r}"
-        )
-    return -1 if gripper == "parcel" and not is_left else 1
+    left, right = _CLOSE_DIRECTIONS[normalize_gripper(gripper)]
+    return left if is_left else right
 
 
 # Placeholder used in :class:`ArmConfig` defaults. Real per-arm friction
@@ -838,6 +876,69 @@ _RIGHT_FRICTION = _ArmFriction(
     wrist_3=FrictionParams(fc=0.1172, k=204.46, fv=0.0, fo=0.0042),
 )
 
+# The RMD-X8-P20-150 shoulders (firmware 2026083101). The X8-P20-120 sets
+# above and below put more ripple into the arm on these: the gearbox has a
+# position-locked ripple at about 36, 44 and 53 cycles per joint revolution,
+# which lands at 3-9 Hz at teleop speeds, and the arm sees it in proportion
+# to the joint's control stiffness there. The joint's own encoder does not
+# show it (it reads the same or better on the stiffer sets); the motor's
+# torque ripple and the held wrist and elbow do. Measured at ROM-test speed
+# (2026-11-13/14, interleaved, live-guarded), shoulder_2 on four arms of two
+# robots and shoulder_1 on two arms of one: the swept joint's torque ripple
+# (cNm, 2-13 Hz), then the reaction of a held joint (mdeg; wrist_2 under
+# shoulder_2, the elbow under shoulder_1):
+#
+#   shoulder_2  X8-P20-120 calibrated gains (500/5/70)   232-496   94-251
+#               X8-P20-120 defaults (250/3.5/35, Q 0.8)  117-275   40-123
+#               this set                                  39-99    11-33
+#   shoulder_1  X8-P20-120 calibrated gains (450/5/110)  204-249   77-120
+#               X8-P20-120 defaults (250/3.5/40, Q 3)    104-106   22-33
+#               host damper 20                             73-74    15-22
+#               this set                                   58-60    11-20
+#
+# with tracking lag and the 1-4 Hz ring after a stop unchanged against the
+# X8-P20-120 defaults. A lower spring (kp 180) was no better on shoulder_2,
+# and a damper pinned at the ripple's 5.4 Hz swung the arm at 2 Hz at rest.
+# Selected per joint by the motor's model (see :mod:`.motor_models`).
+_X8_150_GAINS: dict[str, dict[str, Any]] = {
+    joint: {
+        "kp": 250.0,
+        "kd": 3.5,
+        "kd_host": 10.0,
+        "kd_host_hz": None,
+        "kd_host_q": 3.0,
+    }
+    for joint in ("shoulder_1", "shoulder_2")
+}
+
+# What a slow-profile friction calibration changes on an X8-P20-150 shoulder:
+# nothing in the gains. The stiffer X8-P20-120 slow-motion set is the worst
+# row of the table above, and the Stribeck cancellation is untested on this
+# motor at kp 250 (on the X8-P20-120 it raised shoulder_2's slow ripple 30%
+# there), so ``tune.friction`` saves it off for these joints. Calibration
+# still replaces the fallback friction below with the joint's own fit.
+_X8_150_SLOW_FRICTION_GAINS: dict[str, dict[str, Any]] = {
+    "shoulder_1": {},
+    "shoulder_2": {},
+}
+
+# Fallback friction for an uncalibrated X8-P20-150 shoulder, the same on
+# both arms: the mean of the slow-profile fits of the arms measured so far
+# (``tune.friction --profile slow``, 2026-11-13/14), as sliding friction at
+# no load ``fc`` (Nm) and its growth with gravity load ``fl`` (Nm per Nm):
+#
+#   shoulder_1  0.81 / 0.038   0.69 / 0.031
+#   shoulder_2  0.51 / 0.041   0.58 / 0.045   0.08 / 0.052   0.59 / 0.032
+#
+# The last two shoulder_2 fits swept 1-30°/s, the others 2-8°/s. At the
+# runtime law's ``k``, and with no Stribeck values: as on the X8-P20-120,
+# those come only from a robot's own calibration. ``fo`` is 0, because the
+# fitted offsets (-0.75 to +0.17 Nm) share no sign or size between arms.
+_X8_150_FRICTION: dict[str, FrictionParams] = {
+    "shoulder_1": FrictionParams(fc=0.75, k=100.0, fv=0.0, fo=0.0, fl=0.034),
+    "shoulder_2": FrictionParams(fc=0.44, k=100.0, fv=0.0, fo=0.0, fl=0.042),
+}
+
 # The slow-motion gains (#317), applied per joint over the ArmConfig defaults
 # only where that joint carries its own slow-profile friction calibration
 # (``tune.factory`` or ``tune.friction --profile slow --save``; see
@@ -967,6 +1068,11 @@ def _build_arm(friction: _ArmFriction, *, is_left: bool) -> ArmConfig:
     panel's Advanced settings) apply on top of the built defaults and
     therefore still win.
 
+    A shoulder this hub's arm was last seen with as an RMD-X8-P20-150 (see
+    :mod:`.motor_models`) starts from :data:`_X8_150_GAINS` and
+    :data:`_X8_150_FRICTION` in place of the X8-P20-120 defaults, and takes
+    :data:`_X8_150_SLOW_FRICTION_GAINS` once it is calibrated.
+
     Each :class:`FrictionParams` is copied (``replace()`` with no field
     overrides) so that mutating one config's friction — e.g.
     ``config.left.shoulder_1.friction.fc = 0.5`` — does not aliasing-leak
@@ -990,7 +1096,11 @@ def _build_arm(friction: _ArmFriction, *, is_left: bool) -> ArmConfig:
     # local values winning, so a locally retuned friction fit shadows the
     # factory's while the factory's com (say) still applies.
     side = "left" if is_left else "right"
-    if not CALIBRATION_PATH.is_file() and not FACTORY_CALIBRATION_PATH.is_file():
+    if not (
+        CALIBRATION_PATH.is_file()
+        or FACTORY_CALIBRATION_PATH.is_file()
+        or MOTOR_MODELS_PATH.is_file()
+    ):
         return arm
     try:
         current_hub_serial = hub_serial()
@@ -1006,6 +1116,21 @@ def _build_arm(friction: _ArmFriction, *, is_left: bool) -> ArmConfig:
         return arm
     if current_hub_serial is None:
         return arm
+    # The motors this hub's arm was last seen with pick each shoulder's
+    # default set, under everything the robot's calibration then overlays.
+    models = load_motor_models(expected_hub_serial=current_hub_serial)[side]
+    slow_gains = dict(_SLOW_FRICTION_GAINS)
+    variant: dict[str, JointConfig] = {}
+    for joint in _X8_150_GAINS:
+        if shoulder_variant(models.get(joint)) == X8_150:
+            variant[joint] = replace(
+                getattr(arm, joint),
+                friction=replace(_X8_150_FRICTION[joint]),
+                **_X8_150_GAINS[joint],
+            )
+            slow_gains[joint] = _X8_150_SLOW_FRICTION_GAINS[joint]
+    if variant:
+        arm = replace(arm, **variant)
     factory = load_factory_calibration(expected_hub_serial=current_hub_serial)[side]
     local = load_calibration(expected_hub_serial=current_hub_serial)[side]
     if not factory and not local:
@@ -1018,8 +1143,8 @@ def _build_arm(friction: _ArmFriction, *, is_left: bool) -> ArmConfig:
         jc = getattr(arm, joint.value)
         # The slow-motion gains go under the entry, so gains the entry
         # itself carries (tune.pid --save, its stribeck_gain) still win.
-        if slow_friction_calibrated(entry) and joint.value in _SLOW_FRICTION_GAINS:
-            jc = replace(jc, **_SLOW_FRICTION_GAINS[joint.value])
+        if slow_friction_calibrated(entry) and joint.value in slow_gains:
+            jc = replace(jc, **slow_gains[joint.value])
         overrides[joint.value] = _calibrated_joint(jc, entry)
     return replace(arm, **overrides)
 
@@ -1313,6 +1438,83 @@ def _on_position_loops(arm: ArmConfig) -> ArmConfig:
 
 
 @dataclass
+class WristThermalConfig:
+    """Temperature limit for the Damiao wrists (``wrist_2`` and ``wrist_3``).
+
+    The DM-J4310 is rated for 3.5 Nm continuous. Held past that (leaning on a
+    box, pressing on something), its coil heats until the motor's own
+    over-temperature protection (``OT_VALUE``, 100 °C on Axol) or the
+    driver's 120 °C cutoff turns it off and the wrist goes limp. The
+    realtime core reads the coil and driver temperatures every Damiao
+    feedback frame carries and, once either reaches its limit, ramps that
+    wrist's spring-torque cap down over ``ramp_s`` to ``cool_torque_nm`` and
+    holds it there until both have cooled to their resume temperatures. The
+    cap then ramps back up over ``ramp_s`` and lifts. Gravity feedforward is
+    outside the cap, so the wrist still carries the gripper. Box mode's
+    ``box_wrist_torque`` and a joint's ``torque_limit`` still apply; the
+    lowest cap wins. Impedance (``wire_mode`` ``"mit"``) wrists only.
+
+    Attributes:
+        enabled:          ``False`` turns the limit off.
+        coil_limit_c:     Coil temperature (°C) that starts the cool-down.
+        coil_resume_c:    Coil temperature (°C) the cool-down waits for.
+        driver_limit_c:   Driver (MOSFET) temperature (°C) that starts it.
+        driver_resume_c:  Driver temperature (°C) the cool-down waits for.
+        cool_torque_nm:   Spring-torque cap (Nm) while cooling: well under
+                          the rated 3.5 Nm, so the motor sheds heat.
+        ramp_s:           Seconds over which the cap ramps down at the limit
+                          and back up after the cool-down.
+    """
+
+    enabled: bool = True
+    # A wrist stalled near its peak torque heats its coil ~5 °C/s: 85 °C and
+    # a 2 s ramp let it reach 95 °C before the cap was down, and the motor's
+    # own 100 °C cutoff soon after. 75 °C and 0.25 s leave ~25 °C of margin.
+    coil_limit_c: float = 75.0
+    coil_resume_c: float = 65.0
+    driver_limit_c: float = 105.0
+    driver_resume_c: float = 95.0
+    cool_torque_nm: float = 1.5
+    ramp_s: float = 0.25
+
+    def __post_init__(self) -> None:
+        values = (
+            self.coil_limit_c,
+            self.coil_resume_c,
+            self.driver_limit_c,
+            self.driver_resume_c,
+            self.cool_torque_nm,
+            self.ramp_s,
+        )
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError(f"wrist_thermal values must be finite, got {values}")
+        if self.coil_resume_c >= self.coil_limit_c:
+            raise ValueError(
+                f"wrist_thermal.coil_resume_c ({self.coil_resume_c:g}) must be "
+                f"below coil_limit_c ({self.coil_limit_c:g})"
+            )
+        if self.driver_resume_c >= self.driver_limit_c:
+            raise ValueError(
+                f"wrist_thermal.driver_resume_c ({self.driver_resume_c:g}) must be "
+                f"below driver_limit_c ({self.driver_limit_c:g})"
+            )
+        if self.cool_torque_nm <= 0.0:
+            raise ValueError("wrist_thermal.cool_torque_nm must be positive")
+        if self.ramp_s < 0.0:
+            raise ValueError("wrist_thermal.ramp_s must not be negative")
+
+    def config_line(self) -> str:
+        """The realtime core's ``thermal`` config line."""
+        if not self.enabled:
+            return "thermal off"
+        return (
+            f"thermal {self.coil_limit_c} {self.coil_resume_c} "
+            f"{self.driver_limit_c} {self.driver_resume_c} "
+            f"{self.cool_torque_nm} {self.ramp_s}"
+        )
+
+
+@dataclass
 class AxolConfig:
     """Top-level configuration for both arms and grippers.
 
@@ -1335,14 +1537,18 @@ class AxolConfig:
         gripper:         Which gripper is fitted to both arms: ``"parallel"``
                          (the default — the stock two-finger gripper, ~290°
                          of motor stroke, both jaws closing toward positive
-                         motor angles) or ``"parcel"`` (the hinged-plate
-                         parcel gripper, ~185° of stroke, the right jaw
-                         closing toward negative angles — see
-                         :func:`gripper_close_direction`). The enable-time
-                         end-stop calibration checks the stroke it measures
-                         against this and refuses to bring up a gripper
-                         that looks like the other type. Teleop's box mode
-                         is only available with ``"parcel"``.
+                         motor angles), or ``"parcel_v1"`` or ``"parcel_v2"``
+                         (the hinged-plate parcel gripper, ~185° of stroke;
+                         the two versions' jaw motors turn opposite ways to
+                         close — see :func:`gripper_close_direction`).
+                         ``"parcel"``, the earlier name for ``"parcel_v1"``,
+                         is read as it. The enable-time end-stop calibration
+                         checks the stroke it measures against this and
+                         refuses to bring up a parallel gripper set as a
+                         parcel one, or the reverse. It cannot tell the two
+                         parcel versions apart: with the wrong one the jaws
+                         rest closed after bring-up. Teleop's box mode is
+                         only available with a parcel gripper.
         max_step_rad:    Maximum allowed change in any arm joint (rad)
                          between consecutive ``motion_control`` calls.
                          Commands that exceed this are dropped and a warning
@@ -1387,6 +1593,8 @@ class AxolConfig:
                          on alternate ticks (``tune.motion --impedance-hz
                          480``) — an experiment: their gains, host damping
                          and feedforward were tuned at 240.
+        wrist_thermal:   Temperature limit for the Damiao wrists — see
+                         :class:`WristThermalConfig`. On by default.
     """
 
     left: ArmConfig = field(
@@ -1402,6 +1610,7 @@ class AxolConfig:
     right_stiffness: float | list[float] = 1.0
     controller: str = "impedance"
     impedance_hz: float = IMPEDANCE_LOOP_HZ
+    wrist_thermal: WristThermalConfig = field(default_factory=WristThermalConfig)
 
     @property
     def loop_hz(self) -> float:
@@ -1424,10 +1633,24 @@ class AxolConfig:
         return CONTROLLER_LOOP_HZ["impedance"]
 
     def __post_init__(self) -> None:
-        if self.gripper not in GRIPPER_TYPES:
-            raise ValueError(
-                f"gripper must be one of {list(GRIPPER_TYPES)}, got {self.gripper!r}"
-            )
+        self.gripper = normalize_gripper(self.gripper)  # type: ignore[assignment]
+        if is_parcel_gripper(self.gripper) and self.has_gripper:
+            # wrist_3's mass lumps in the gripper. The coded default is the
+            # stock (parallel) gripper's; a wrist_3 still on it runs the
+            # parcel gripper's instead. Any other mass was set on purpose
+            # (panel, calibration.json, a flag) and is kept.
+            stock = ArmConfig().wrist_3.mass
+            for side in ("left", "right"):
+                arm = getattr(self, side)
+                if math.isclose(arm.wrist_3.mass, stock, abs_tol=1e-9):
+                    setattr(
+                        self,
+                        side,
+                        replace(
+                            arm,
+                            wrist_3=replace(arm.wrist_3, mass=PARCEL_WRIST_3_MASS),
+                        ),
+                    )
 
     def resolved(self) -> "AxolConfig":
         """Return a copy with stiffness baked into the ``left``/``right`` gains.

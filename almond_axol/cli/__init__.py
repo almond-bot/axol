@@ -12,16 +12,18 @@ from . import hub as hub_cmd
 from . import (
     mantis_latency,
     mantis_session,
+    mantis_update,
     tracker_bridge,
     tracker_identify,
     tracker_install,
     tracker_lighthouse,
     tracker_lighthouse_calibrate,
     tracker_pair,
-    tracker_ultimate,
 )
 from . import migrate_dataset as migrate_dataset_cmd
 from . import provision as provision_cmd
+from . import safety as safety_cmd
+from . import safety_update as safety_update_cmd
 from . import serve as serve_cmd
 from .can import driver as can_driver
 from .can import enable as can_enable
@@ -33,6 +35,7 @@ from .lift import goto as lift_goto
 from .lift import home as lift_home
 from .lift import update as lift_update
 from .motion import add_parser as motion_add_parser
+from .motor import burn_in as motor_burn_in
 from .motor import dump_config as motor_dump_config
 from .motor import flash as motor_flash
 from .motor import health as motor_health
@@ -97,6 +100,7 @@ _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
         "waypoints",
         "Teach waypoints by hand, then replay them as straight-line moves.",
     ),
+    "jog": ("jog", "Jog the arms, lift and base from the control panel."),
     "collect-data": ("collect_data", "Record teleoperation episodes."),
     "collect-dagger": (
         "collect_dagger",
@@ -157,10 +161,12 @@ def build_parser() -> argparse.ArgumentParser:
     tracker_lighthouse.add_parser(subparsers)
     tracker_lighthouse_calibrate.add_parser(subparsers)
     tracker_pair.add_parser(subparsers)
-    tracker_ultimate.add_parser(subparsers)
     lift_home.add_parser(subparsers)
     lift_goto.add_parser(subparsers)
     lift_update.add_parser(subparsers)
+    safety_cmd.add_parser(subparsers)
+    safety_update_cmd.add_parser(subparsers)
+    mantis_update.add_parser(subparsers)
     set_can_id.add_parser(subparsers)
     set_zero_pos.add_parser(subparsers)
     motor_info.add_parser(subparsers)
@@ -169,6 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     motor_dump_config.add_parser(subparsers)
     motor_set_config.add_parser(subparsers)
     motor_restore_config.add_parser(subparsers)
+    motor_burn_in.add_parser(subparsers)
     zed_install.add_parser(subparsers)
     zed_driver.add_parser(subparsers)
     gst_install.add_parser(subparsers)
