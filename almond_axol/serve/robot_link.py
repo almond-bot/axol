@@ -33,6 +33,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -1184,10 +1186,34 @@ class RobotLink:
         so the operator can pick another in the UI. Interfaces that are down
         are configured (bitrate, txqueuelen) and brought up; ones already up
         are left untouched. Shared with ``axol can.enable --channels``.
-        """
-        from ..cli.can.setup import bring_up_interfaces
 
-        bring_up_interfaces([arm.channel for arm in self._arms])
+        Arms on direct interfaces (the computer's own CAN controllers) are
+        also remembered for the boot bring-up, as ``can.setup --left/--right``
+        does, so a mapping chosen in the panel survives a reboot. That needs
+        root, which the hosted serve has; a manual serve skips it.
+        """
+        from ..cli.can.setup import (
+            _PROFILE_MANAGED_CHANNELS,
+            bring_up_interfaces,
+            remember_direct_channels,
+        )
+
+        channels = [arm.channel for arm in self._arms]
+        bring_up_interfaces(channels)
+        if (
+            self._profile == "axol"
+            and os.geteuid() == 0
+            and not set(channels) & _PROFILE_MANAGED_CHANNELS
+        ):
+            try:
+                remember_direct_channels(channels)
+            except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+                _logger.warning(
+                    "Could not save the direct CAN interfaces %s for boot; they "
+                    "are up for this session only.",
+                    ", ".join(channels),
+                    exc_info=True,
+                )
 
     def _enable_can(self) -> None:
         """Bring up the CAN interfaces.

@@ -53,6 +53,13 @@ CAN_BRINGUP_SCRIPT: Path = Path("/etc/almond-axol/can/startup.sh")
 # purge runs instead. Written by `axol can.setup`, root-owned like the above.
 CAN_RESET_SCRIPT: Path = Path("/etc/almond-axol/can/reset_adapter.sh")
 
+# Arm buses on a direct CAN interface instead of the arm hub (the Jetson's
+# built-in controllers, a PCIe card, ...): one kernel interface name per line,
+# written by `axol can.setup --left/--right`. CAN_BRINGUP_SCRIPT configures
+# every interface listed here, so they come up at boot and the e-stop purge can
+# flap them through the script's sudo grant. Root-owned like the scripts.
+CAN_DIRECT_LIST: Path = Path("/etc/almond-axol/can/direct_interfaces")
+
 # Mantis handheld data-collection rig: one dual-channel adapter, each channel
 # wired to a single Damiao gripper (CAN ID 0x08, same as Joint.GRIPPER).
 CAN_MANTIS_LEFT = "can_mantis_l"

@@ -58,6 +58,7 @@ configured at once.
 
 import contextlib
 import fcntl
+import json
 import os
 import re
 import secrets
@@ -78,6 +79,7 @@ from ...constants import (
     CAN_BASE,
     CAN_BRINGUP_SCRIPT,
     CAN_CHEST,
+    CAN_DIRECT_LIST,
     CAN_LEFT,
     CAN_MANTIS_LEFT,
     CAN_MANTIS_RIGHT,
@@ -87,6 +89,7 @@ from ...constants import (
 )
 from ...robot.identity import select_hub_serial
 from ...tracker.trigger import TRIGGER_CAN_ID, decode_trigger_payload
+from ...utils.can_channels import require_distinct_axol_channels
 from ...utils.paths import almond_path
 from ...utils.sudo import run_root
 from . import driver
@@ -1936,6 +1939,22 @@ def _write_cron_script(profile: _Profile = _AXOL_PROFILE) -> None:
             f'        ip link set "${{IFACE}}" up\n'
             f"    fi\n"
             f"done\n"
+            f"\n# Arm buses on direct CAN interfaces (`axol can.setup --left/--right`),\n"
+            f"# one kernel name per line in {CAN_DIRECT_LIST}. Each is a\n"
+            f"# separate controller: configured on its own, skipped when absent.\n"
+            f'if [ -f "{CAN_DIRECT_LIST}" ]; then\n'
+            f'    while IFS= read -r IFACE || [ -n "${{IFACE}}" ]; do\n'
+            f'        [[ "${{IFACE}}" =~ ^[A-Za-z0-9_.-]{{1,15}}$ ]] || continue\n'
+            f'        if ip link show "${{IFACE}}" >/dev/null 2>&1; then\n'
+            f'            ip link set "${{IFACE}}" down 2>/dev/null || true\n'
+            f'            ip link set "${{IFACE}}" type can bitrate {_BITRATE}\n'
+            f'            ip link set "${{IFACE}}" txqueuelen {_TXQUEUELEN}\n'
+            f'            ip link set "${{IFACE}}" up\n'
+            f"        else\n"
+            f'            echo "${{IFACE}} not present — skipping bring-up"\n'
+            f"        fi\n"
+            f'    done < "{CAN_DIRECT_LIST}"\n'
+            f"fi\n"
         )
     _install_privileged_script(profile.cron_script, script)
     print("  Done.")
@@ -2246,6 +2265,20 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
         "can.setup",
         help="Auto-detect and configure Axol/Mantis CAN interfaces.",
     )
+    parser.add_argument(
+        "--left",
+        default=None,
+        metavar="IFACE",
+        help="Run the left arm on this CAN interface of the computer (e.g. can0). "
+        "Without --left or --right, can.setup finds the arms itself.",
+    )
+    parser.add_argument(
+        "--right",
+        default=None,
+        metavar="IFACE",
+        help="Run the right arm on this CAN interface of the computer (e.g. can1). "
+        "Without --left or --right, can.setup finds the arms itself.",
+    )
     parser.set_defaults(func=run)
 
 
@@ -2325,7 +2358,11 @@ def _bring_up_can_locked(profile: _Profile = _AXOL_PROFILE) -> None:
         # buses; the RX-wedge probe/re-flap is adapter-specific, so there's
         # nothing to verify.
         run_root(script_command, check=True)
-        print(f"  Done — {profile.label} not attached, its interfaces skipped.")
+        direct = direct_channels() if profile is _AXOL_PROFILE else ()
+        if direct:
+            print(f"  Done — arms on {', '.join(direct)}.")
+        else:
+            print(f"  Done — {profile.label} not attached, its interfaces skipped.")
         return
     run_root(script_command, check=True)
     for attempt in range(3):
@@ -2480,7 +2517,9 @@ def _flap_for_purge(channels: list[str]) -> None:
         # only a USB reset reaches them; the script then runs the bring-up.
         run_root(["bash", str(CAN_RESET_SCRIPT)], check=True)
         return
-    if CAN_BRINGUP_SCRIPT.exists() and set(channels) <= _SCRIPT_MANAGED_CHANNELS:
+    if CAN_BRINGUP_SCRIPT.exists() and set(channels) <= (
+        _SCRIPT_MANAGED_CHANNELS | set(direct_channels())
+    ):
         # The script takes its own locks, so this deliberately does not hold
         # the global setup lock: a caller that did would deadlock it.
         run_root(["bash", str(CAN_BRINGUP_SCRIPT)], check=True)
@@ -2557,6 +2596,381 @@ def is_configured() -> bool:
         and _AXOL_PROFILE.cron_script.exists()
         and _AXOL_PROFILE.hotplug_unit_file.exists()
     )
+
+
+# ---------------------------------------------------------------------------
+# Direct CAN interfaces
+# ---------------------------------------------------------------------------
+#
+# An arm bus may run on a CAN controller the host has itself (the Jetson's
+# built-in mttcan controllers, a PCIe/M.2 card) instead of an Axol hub channel.
+# Those interfaces keep their kernel names (can0, can1, ...): there is no USB
+# serial to pin a udev rename to, and on-board controllers enumerate in a fixed
+# order anyway. The names are listed in CAN_DIRECT_LIST, which the bring-up
+# script reads, so they come up at boot at the same 1 Mbit/s classic CAN as the
+# hub, and the e-stop purge (here and in ``safety.rs``) flaps them through the
+# script's existing sudo grant. The robot's settings carry the same names as
+# ``robot.left_channel`` / ``robot.right_channel``, which every operation and
+# the control panel already follow.
+
+_IFNAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,15}\Z")
+_ARPHRD_CAN = "280"
+_MODULES_LOAD_FILE = Path("/etc/modules-load.d/axol-can.conf")
+_JETSON_RELEASE = Path("/etc/nv_tegra_release")
+# The Jetson's on-chip CAN driver. JetPack builds it as a module but does not
+# always load it at boot.
+_JETSON_CAN_MODULE = "mttcan"
+_DIRECT_IFACE_WAIT_S = 2.0
+# Every name the hub/adapter profiles own. A direct interface can never take
+# one: the purge and RX-recovery paths treat these as hub channels.
+_PROFILE_MANAGED_CHANNELS = _SCRIPT_MANAGED_CHANNELS | {
+    CAN_MANTIS_LEFT,
+    CAN_MANTIS_RIGHT,
+}
+
+
+def direct_channels(list_file: Path | None = None) -> tuple[str, ...]:
+    """The direct arm interfaces the bring-up script configures, in file order.
+
+    Lines that are not a valid interface name are ignored, exactly as the
+    script ignores them. Empty when the list is missing or unreadable.
+    """
+    try:
+        text = (list_file or CAN_DIRECT_LIST).read_text()
+    except OSError:
+        return ()
+    names = (line.strip() for line in text.splitlines())
+    return tuple(dict.fromkeys(name for name in names if _IFNAME_RE.match(name)))
+
+
+def _is_can_interface(name: str) -> bool:
+    try:
+        kind = (Path("/sys/class/net") / name / "type").read_text().strip()
+    except OSError:
+        return False
+    return kind == _ARPHRD_CAN
+
+
+def _driver_module(name: str) -> str | None:
+    """Kernel module behind interface *name*, or None when built in."""
+    module = Path("/sys/class/net") / name / "device" / "driver" / "module"
+    try:
+        return module.resolve(strict=True).name
+    except OSError:
+        return None
+
+
+def _wait_for_interface(name: str) -> bool:
+    deadline = time.monotonic() + _DIRECT_IFACE_WAIT_S
+    while time.monotonic() < deadline:
+        if _is_can_interface(name):
+            return True
+        time.sleep(0.1)
+    return _is_can_interface(name)
+
+
+def _validate_direct_channel(name: str) -> str:
+    """Check that *name* is a CAN interface that can carry an arm directly.
+
+    On a Jetson whose CAN driver is not loaded yet, loads it first.
+
+    Raises:
+        ValueError: With an operator-facing reason when it cannot.
+    """
+    name = name.strip()
+    if not _IFNAME_RE.match(name):
+        raise ValueError(f"{name!r} is not a valid network interface name.")
+    if name in _PROFILE_MANAGED_CHANNELS:
+        raise ValueError(
+            f"{name} is an Axol hub interface. To use the Axol hub, run "
+            "`axol can.setup` without --left or --right."
+        )
+    if not _is_can_interface(name) and _JETSON_RELEASE.exists():
+        run_root(["modprobe", _JETSON_CAN_MODULE], check=False)
+        _wait_for_interface(name)
+    if not _is_can_interface(name):
+        found = sorted(
+            path.name
+            for path in Path("/sys/class/net").glob("*")
+            if _is_can_interface(path.name)
+            and path.name not in _PROFILE_MANAGED_CHANNELS
+        )
+        hint = (
+            f"CAN interfaces on this computer: {', '.join(found)}."
+            if found
+            else (
+                "This computer has no other CAN interface. Check that the CAN "
+                "controller is enabled."
+            )
+        )
+        raise ValueError(f"CAN interface {name} not found. {hint}")
+    identity = _interface_usb_device_identity(Path("/sys/class/net") / name)
+    if identity is not None and identity[1] in {
+        serial for serial in _configured_profile_usb_serials().values() if serial
+    }:
+        raise ValueError(
+            f"{name} belongs to the Axol or Mantis hub. To use the hub, run "
+            "`axol can.setup` without --left or --right."
+        )
+    return name
+
+
+def _write_modules_load(channels: tuple[str, ...]) -> None:
+    """Load the direct interfaces' driver modules at every boot.
+
+    JetPack builds ``mttcan`` as a module and does not always load it, so the
+    @reboot bring-up would find no interface. Built-in drivers need nothing.
+    """
+    modules = sorted({m for m in map(_driver_module, channels) if m})
+    if not modules:
+        if _MODULES_LOAD_FILE.exists():
+            run_root(["rm", "-f", str(_MODULES_LOAD_FILE)], check=True)
+        return
+    content = (
+        "# Written by `axol can.setup` for the direct CAN interfaces in\n"
+        f"# {CAN_DIRECT_LIST}.\n" + "".join(f"{m}\n" for m in modules)
+    )
+    try:
+        if _MODULES_LOAD_FILE.read_text() == content:
+            return
+    except OSError:
+        pass
+    _publish_privileged_text(_MODULES_LOAD_FILE, content)
+
+
+def _bringup_script_reads_direct_list() -> bool:
+    try:
+        return str(CAN_DIRECT_LIST) in CAN_BRINGUP_SCRIPT.read_text()
+    except OSError:
+        return False
+
+
+def remember_direct_channels(channels: list[str] | tuple[str, ...]) -> bool:
+    """Persist *channels* as the host's direct arm interfaces.
+
+    Writes CAN_DIRECT_LIST, (re)writes the bring-up script when it predates
+    the list, and registers it at boot. A no-op when nothing changed, so the
+    robot link can call it on every connect. Returns whether anything was
+    written. Needs root (or sudo).
+    """
+    with _global_setup_lock():
+        return _remember_direct_channels_locked(tuple(channels))
+
+
+def _remember_direct_channels_locked(channels: tuple[str, ...]) -> bool:
+    for name in channels:
+        if not _IFNAME_RE.match(name) or name in _PROFILE_MANAGED_CHANNELS:
+            raise ValueError(f"{name!r} cannot be a direct CAN interface")
+    channels = tuple(dict.fromkeys(channels))
+    unchanged = (
+        direct_channels() == channels
+        and (CAN_DIRECT_LIST.exists() or not channels)
+        and _bringup_script_reads_direct_list()
+        and _CRON_SCRIPT.exists()
+    )
+    if unchanged:
+        return False
+    print(f"Writing direct CAN interfaces to {CAN_DIRECT_LIST} (requires sudo)...")
+    _publish_privileged_text(
+        CAN_DIRECT_LIST,
+        "# Written by `axol can.setup`. Direct CAN interfaces for the arms,\n"
+        "# one per line. The bring-up script configures each at boot.\n"
+        + "".join(f"{name}\n" for name in channels),
+    )
+    _write_modules_load(channels)
+    if not _bringup_script_reads_direct_list():
+        _write_cron_script()
+    _register_cron()
+    return True
+
+
+def configure_direct(
+    left: str | None, right: str | None
+) -> tuple[str | None, str | None]:
+    """Set the arms up on direct CAN interfaces (``can.setup --left/--right``).
+
+    Validates both names, persists them for boot (:func:`remember_direct_channels`),
+    flaps them to a known-empty 1 Mbit/s state, and saves them as the robot's
+    channels in the shared settings. An omitted side turns that arm off.
+
+    Raises:
+        ValueError: An interface is missing, invalid or owned by a hub.
+    """
+    left, right = require_distinct_axol_channels((left, right))
+    if left is None and right is None:
+        raise ValueError("Pass --left, --right or both.")
+    with _global_setup_lock():
+        left = _validate_direct_channel(left) if left else None
+        right = _validate_direct_channel(right) if right else None
+        channels = tuple(name for name in (left, right) if name)
+        for name in channels:
+            if _interface_usb_device_identity(Path("/sys/class/net") / name):
+                print(
+                    f"  WARNING: {name} is a USB adapter. Its name can change "
+                    "when adapters are plugged in a different order. Check "
+                    "the arm mapping after every reboot."
+                )
+        _remember_direct_channels_locked(channels)
+        bring_up_interfaces(list(channels), force_cycle=True)
+    _save_arm_channels(left, right)
+    return left, right
+
+
+def _save_arm_channels(left: str | None, right: str | None) -> None:
+    """Store the arm map in the shared settings (``null`` turns an arm off)."""
+    from ...serve.settings import SettingsStore
+
+    SettingsStore(strict=True).update(
+        values={
+            "robot.left_channel": left or "null",
+            "robot.right_channel": right or "null",
+        }
+    )
+
+
+def _run_direct(left: str | None, right: str | None) -> None:
+    """``can.setup --left/--right``: configure the direct interfaces and report."""
+    try:
+        left, right = configure_direct(left, right)
+    except ValueError as exc:
+        _die(str(exc))
+    print()
+    print("Checking for the arms...")
+    for side, name in (("Left", left), ("Right", right)):
+        if name is None:
+            continue
+        if _probe_axol_shoulder(name):
+            print(f"  {side} arm answers on {name}.")
+        else:
+            print(
+                f"  WARNING: no motor answered on {name}. Check that the {side.lower()} "
+                "arm is powered and wired to this interface."
+            )
+    print()
+    print("Setup complete.")
+    print(f"  Left arm : {left or 'off'}")
+    print(f"  Right arm: {right or 'off'}")
+    print(f"  Startup  : {_CRON_SCRIPT} (runs at @reboot via root crontab)")
+    print("  The arm map is saved in the robot's settings.")
+
+
+# Auto-detection: plain ``can.setup`` with no hub arm probes the host's other
+# CAN interfaces for an arm's shoulder motor. Both arms answer with the same
+# motor IDs, so the side comes from the interface number, the way the hub's
+# channel 0 is the left arm and channel 1 the right: of two arm interfaces the
+# lower-numbered is left; a lone arm is left on an even number (can0) and
+# right on an odd one (can1).
+
+_IFNAME_NUMBER_RE = re.compile(r"(.*?)(\d+)\Z")
+
+
+def _interface_sort_key(name: str) -> tuple[str, int]:
+    match = _IFNAME_NUMBER_RE.match(name)
+    return (match.group(1), int(match.group(2))) if match else (name, -1)
+
+
+def _can_bitrate(name: str) -> int | None:
+    """Configured bitrate of CAN interface *name*, or None when it has none."""
+    result = subprocess.run(
+        ["ip", "-details", "-json", "link", "show", name],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        info = json.loads(result.stdout)[0]["linkinfo"]["info_data"]
+        return int(info["bittiming"]["bitrate"])
+    except (ValueError, LookupError, TypeError):
+        return None
+
+
+def _direct_arm_candidates(exclude_serials: set[str]) -> list[str]:
+    """CAN interfaces that could carry an arm: not a hub or Jelly adapter."""
+    if (
+        _JETSON_RELEASE.exists()
+        and not Path("/sys/module", _JETSON_CAN_MODULE).exists()
+    ):
+        run_root(["modprobe", _JETSON_CAN_MODULE], check=False)
+        deadline = time.monotonic() + _DIRECT_IFACE_WAIT_S
+        while time.monotonic() < deadline and not any(
+            _is_can_interface(path.name) for path in Path("/sys/class/net").glob("*")
+        ):
+            time.sleep(0.1)
+    exclude_serials = exclude_serials | {
+        serial for serial in _configured_profile_usb_serials().values() if serial
+    }
+    candidates = []
+    for path in Path("/sys/class/net").glob("*"):
+        if path.name in _PROFILE_MANAGED_CHANNELS or not _IFNAME_RE.match(path.name):
+            continue
+        if not _is_can_interface(path.name):
+            continue
+        identity = _interface_usb_device_identity(path)
+        if identity is not None and identity[1] in exclude_serials:
+            continue
+        candidates.append(path.name)
+    return sorted(candidates, key=_interface_sort_key)
+
+
+def _direct_interface_has_arm(name: str) -> bool:
+    """Probe *name* for an arm, leaving an interface that was down as it was.
+
+    An interface already up at another bitrate belongs to something else and
+    is not touched.
+    """
+    was_up = iface_up(name)
+    if was_up:
+        if _can_bitrate(name) != _BITRATE:
+            print(f"  {name}: in use at another bitrate, skipped.")
+            return False
+    else:
+        try:
+            bring_up_interfaces([name])
+        except (RuntimeError, subprocess.CalledProcessError):
+            print(f"  {name}: could not be brought up, skipped.")
+            return False
+    if _probe_axol_shoulder(name):
+        print(f"  {name}: arm found.")
+        return True
+    print(f"  {name}: no arm.")
+    if not was_up:
+        run_root(["ip", "link", "set", name, "down"], check=False)
+    return False
+
+
+def _assign_arm_sides(found: list[str]) -> tuple[str | None, str | None]:
+    """(left, right) for the arm interfaces in *found*, sorted by number."""
+    if len(found) == 2:
+        return found[0], found[1]
+    if len(found) == 1:
+        match = _IFNAME_NUMBER_RE.match(found[0])
+        if match and int(match.group(2)) % 2:
+            return None, found[0]
+        return found[0], None
+    return None, None
+
+
+def _find_direct_arms(exclude_serials: set[str]) -> tuple[str | None, str | None]:
+    """Probe the host's CAN interfaces and return the arms' (left, right)."""
+    candidates = _direct_arm_candidates(exclude_serials)
+    if not candidates:
+        return None, None
+    print("Looking for arms on the computer's CAN interfaces...")
+    found = [name for name in candidates if _direct_interface_has_arm(name)]
+    if len(found) > 2:
+        _die(
+            f"Arms answered on {len(found)} CAN interfaces ({', '.join(found)}). "
+            "Choose two with --left and --right."
+        )
+    return _assign_arm_sides(found)
+
+
+def _forget_direct_arms() -> None:
+    """Point the arms back at the hub when they used direct interfaces."""
+    if not direct_channels():
+        return
+    print("Arms found on the Axol hub. Removing the direct CAN interfaces...")
+    _remember_direct_channels_locked(())
+    _save_arm_channels(_CAN_L, _CAN_R)
 
 
 def _apply_setup(
@@ -3464,6 +3878,11 @@ def run(args: object = None) -> None:
 
 def _run_locked(args: object = None) -> None:
     """Implementation of :func:`run` with the global lock held."""
+    left = getattr(args, "left", None)
+    right = getattr(args, "right", None)
+    if left or right:
+        _run_direct(left, right)
+        return
     try:
         installed = driver.ensure_driver()
     except RuntimeError as exc:
@@ -3482,10 +3901,22 @@ def _run_locked(args: object = None) -> None:
     wheels_serial, chest_serial, lift_on_wheel_bus = _find_single_serials(
         hub_serial, mantis_serial, interactive=interactive
     )
-    if not (hub_serial or mantis_serial or wheels_serial or chest_serial):
+    # A configured hub that is unplugged keeps its rules, but only an attached
+    # one stops the search for arms on the computer's own CAN interfaces.
+    hub_attached = hub_serial in _attached_supported_usb_serials()
+    direct_left = direct_right = None
+    if not hub_attached:
+        direct_left, direct_right = _find_direct_arms(
+            {s for s in (hub_serial, mantis_serial, wheels_serial, chest_serial) if s}
+        )
+    direct_found = bool(direct_left or direct_right)
+    if not (hub_serial or mantis_serial or wheels_serial or chest_serial) and (
+        not direct_found
+    ):
         _die(
-            "No CAN adapters found or configured. Connect the Axol/Mantis hub, "
-            "wheel-bus, or chest adapter and re-run."
+            "No arms or CAN adapters found. Power on Axol, check the CAN "
+            "connections, then re-run. To name the arms' CAN interfaces "
+            "yourself, pass --left and --right."
         )
     assignments = {
         "Axol": hub_serial,
@@ -3533,12 +3964,23 @@ def _run_locked(args: object = None) -> None:
         _write_udev_rules(None, profile=_MANTIS_PROFILE)
         _reload_udev()
 
+    if hub_attached:
+        _forget_direct_arms()
+    elif direct_found:
+        try:
+            configure_direct(direct_left, direct_right)
+        except ValueError as exc:
+            _die(str(exc))
+
     if hub_serial:
         _pull_factory_calibration(hub_serial)
 
     print()
     print("Setup complete.")
-    if hub_serial:
+    if direct_found:
+        print(f"  Left arm : {direct_left or 'off (no arm found)'}")
+        print(f"  Right arm: {direct_right or 'off (no arm found)'}")
+    elif hub_serial:
         print(f"  Left arm : {_CAN_L}")
         print(f"  Right arm: {_CAN_R}")
     if wheels_serial:
@@ -3547,8 +3989,9 @@ def _run_locked(args: object = None) -> None:
         print(f"  Chest    : {_CAN_C} (Jelly lift)")
     elif lift_on_wheel_bus:
         print(f"  Lift     : {_CAN_B} (Jelly lift shares the wheel bus)")
-    if hub_serial or wheels_serial or chest_serial:
+    if hub_serial or wheels_serial or chest_serial or direct_found:
         print(f"  Startup  : {_CRON_SCRIPT} (runs at @reboot via root crontab)")
+    if hub_serial or wheels_serial or chest_serial:
         print(
             f"  Hotplug  : {_AXOL_PROFILE.hotplug_unit} (re-runs the startup script "
             "whenever an adapter re-enumerates, e.g. after a mid-session USB drop)"
