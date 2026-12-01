@@ -1,6 +1,7 @@
-"""The camera calibration's arm safety: every move checked against the table
-and watched for contact, and the arms floating (gravity comp) whenever the
-run stops early, instead of turning off where they are."""
+"""The camera calibration's arm safety: every move straight in joint space,
+checked against the table and the robot's body and watched for contact, and
+the arms floating (gravity comp) whenever the run stops early, instead of
+turning off where they are."""
 
 from __future__ import annotations
 
@@ -15,9 +16,12 @@ import numpy as np
 
 from almond_axol.camera_calibration import robot as robot_mod
 from almond_axol.camera_calibration.board import Board
-from almond_axol.constants import AxolModel, urdf_path
+from almond_axol.camera_calibration.clearance import Clearance
+from almond_axol.constants import AxolModel, camera_urdf_path, urdf_path
+from almond_axol.robot.control import CONTACT_DEBOUNCE_S
 from almond_axol.recording.mcap.urdf_tree import UrdfTree
 from almond_axol.synthetic.episode import READY
+from almond_axol.settings import resolve_robot_model
 from almond_axol.synthetic.motion import ArmKinematics
 from almond_axol.teleop.config import VRTeleopConfig
 
@@ -81,24 +85,17 @@ def _session(robot: _Robot, table_z: float | None = -1.0) -> tuple[Any, list[str
     return session, said
 
 
-def _linear(_solver, a, b, **_kw):
-    return [a + s * (b - a) for s in np.linspace(0, 1, 30)]
-
-
-def _patched():
-    return mock.patch(
-        "almond_axol.teleop.trajectory.plan_collision_aware_trajectory", _linear
-    )
-
-
 def _raised() -> dict[str, np.ndarray]:
     return {side: np.asarray(READY[side], float) + 0.05 for side in ("left", "right")}
 
 
 class MoveTest(unittest.TestCase):
-    def test_the_plan_uses_teleops_contact_and_float_values(self) -> None:
+    def test_the_plan_floats_like_teleop_and_stops_sooner(self) -> None:
         plan, teleop = robot_mod.RobotPlan(), VRTeleopConfig()
-        self.assertEqual(plan.contact_threshold, teleop.reset_torque_threshold)
+        # A brush that only passes teleop's return-to-rest limit briefly
+        # still stops a calibration move.
+        self.assertLess(plan.contact_threshold, teleop.reset_torque_threshold)
+        self.assertLess(plan.contact_s, CONTACT_DEBOUNCE_S)
         self.assertEqual(plan.float_kd, teleop.reset_gravity_comp_kd)
         self.assertEqual(plan.float_hz, teleop.frequency)
         # A Stop's float and the teardown fit in the panel's 15 s.
@@ -113,24 +110,23 @@ class MoveTest(unittest.TestCase):
 
         robot = _Robot(residual)
         session, _ = _session(robot)
-        with _patched(), self.assertRaises(robot_mod.ArmContact) as stop:
+        with self.assertRaises(robot_mod.ArmContact) as stop:
             asyncio.run(session.move({"left": _raised()["left"]}))
         self.assertIn("left arm (elbow)", stop.exception.prompt)
         self.assertIn("Nothing was saved", str(stop.exception))
-        # It stopped partway: a 30-step path and its hold were not all sent.
+        # It stopped partway through its 41-step path.
         self.assertLess(len(robot.sent), 20)
 
     def test_friction_below_the_threshold_doesnt_stop_a_move(self) -> None:
-        robot = _Robot(lambda n: (np.full(7, 3.0), np.full(7, -3.0)))
+        robot = _Robot(lambda n: (np.full(7, 4.0), np.full(7, -4.0)))
         session, _ = _session(robot)
-        with _patched():
-            asyncio.run(session.move({"left": _raised()["left"]}))
+        asyncio.run(session.move({"left": _raised()["left"]}))
         self.assertGreaterEqual(len(robot.sent), 30)
 
     def test_no_move_before_the_table_is_measured(self) -> None:
         robot = _Robot()
         session, _ = _session(robot, table_z=None)
-        with _patched(), self.assertRaises(robot_mod.UnsafeMove):
+        with self.assertRaises(robot_mod.UnsafeMove):
             asyncio.run(session.move({"left": _raised()["left"]}))
         self.assertEqual(robot.sent, [])
 
@@ -138,10 +134,25 @@ class MoveTest(unittest.TestCase):
         robot = _Robot()
         # A table above the arms: every pose is too close to it.
         session, _ = _session(robot, table_z=2.0)
-        with _patched(), self.assertRaises(robot_mod.UnsafeMove) as stop:
+        with self.assertRaises(robot_mod.UnsafeMove) as stop:
             asyncio.run(session.move({"left": _raised()["left"]}))
         self.assertEqual(robot.sent, [])
-        self.assertIn("too close to the table", stop.exception.prompt)
+        self.assertIn(
+            "too close to the table or the robot's body", stop.exception.prompt
+        )
+
+    def test_a_move_is_a_smooth_straight_line_no_faster_than_its_speed(self) -> None:
+        a = np.zeros(14)
+        b = np.zeros(14)
+        b[3] = 1.2
+        path = robot_mod.smooth_path(a, b, speed=0.4, rate_hz=250.0)
+        np.testing.assert_allclose(path[0], a)
+        np.testing.assert_allclose(path[-1], b, atol=1e-6)
+        steps = np.diff(np.array(path), axis=0) * 250.0
+        self.assertLessEqual(float(np.max(np.abs(steps))), 0.4 + 1e-3)
+        # Only the moving joint moves: the path is the straight line.
+        self.assertEqual(float(np.max(np.abs(np.array(path)[:, :3]))), 0.0)
+        self.assertEqual(len(robot_mod.smooth_path(a, a, 0.4, 250.0)), 201)
 
 
 def _answer_after(seconds: float):
@@ -244,6 +255,54 @@ class RunSafelyTest(unittest.TestCase):
             asyncio.run(robot_mod.run_safely(session))
         self.assertTrue(asked[0].startswith("The left arm (elbow) hit. The arms float"))
 
+    def test_an_error_after_a_stop_floats_the_arms_without_asking(self) -> None:
+        robot = _Robot()
+        session, said = _session(robot)
+        asked: list[str] = []
+
+        async def run() -> None:
+            # The Stop also ended the recorder: its connection broke.
+            session.stopping = True
+            raise ConnectionResetError(104, "Connection reset by peer")
+
+        async def answer(prompt: str = "") -> str:
+            asked.append(prompt)
+            return "\n"
+
+        session.run = run
+        with (
+            mock.patch.object(robot_mod, "_ask", answer),
+            self.assertRaises(ConnectionResetError),
+        ):
+            asyncio.run(robot_mod.run_safely(session))
+        self.assertEqual(asked, [])
+        self.assertGreater(robot.gravity, 20)
+        self.assertTrue(any(m.startswith("Stopped. The arms float") for m in said))
+
+    def test_a_recording_stopped_keeps_its_stop_when_closing_fails(self) -> None:
+        robot = _Robot()
+        session, _ = _session(robot)
+        session.raised = {"left": np.zeros(7), "right": np.zeros(7)}
+
+        def gone() -> None:
+            raise ConnectionResetError(104, "Connection reset by peer")
+
+        session.recorder = SimpleNamespace(
+            start_episode=lambda task: None, stop_capture=gone
+        )
+        session.relay = SimpleNamespace(set_raw_enabled=lambda on: None)
+
+        async def nothing(*_a, **_k) -> None:
+            return None
+
+        async def stopped(*_a, **_k) -> None:
+            raise asyncio.CancelledError
+
+        session._go_raised = nothing
+        session._head_phase = stopped
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(session.record("A", 4, 1, 1))
+
     def test_a_stop_mid_move_floats_the_arms_before_the_run_ends(self) -> None:
         robot = _Robot()
         session, said = _session(robot)
@@ -271,17 +330,13 @@ class LiftTest(unittest.TestCase):
         rest = {side: np.zeros(7) for side in ("left", "right")}
         robot.left, robot.right = _Arm(rest["left"]), _Arm(rest["right"])
         session, _ = _session(robot)
-        # A table between the hanging arms and READY: 5 cm under READY's
-        # clearance (6 cm for the wrist links, 3 cm for the tool point).
+        # A table between the hanging arms and READY, 5 cm under what READY
+        # keeps clear.
         q_ready = dict(zip(_KIN.joints["left"], READY["left"], strict=True))
-        lowest = min(
-            _TREE.fk(_KIN.base, link, q_ready)[2, 3]
-            for link in ("left_w0", "left_w1", "left_w2", "left_gripper")
-        )
-        tool = _KIN.tcp("left", q_ready)[2, 3]
-        session.table_z = float(min(lowest - 0.06, tool - 0.03)) - 0.05
-        self.assertFalse(session._clear_of_table("left", rest["left"]))
-        self.assertTrue(session._clear_of_table("left", np.asarray(READY["left"])))
+        gaps = Clearance(_KIN, 0.0).gaps("left", q_ready)
+        session.table_z = float(min(gaps[0], gaps[1])) - 0.05
+        self.assertFalse(session._clear("left", rest["left"]))
+        self.assertTrue(session._clear("left", np.asarray(READY["left"])))
         asked: list[str] = []
 
         async def answer(prompt: str = "") -> str:
@@ -293,7 +348,9 @@ class LiftTest(unittest.TestCase):
         with mock.patch.object(robot_mod, "_ask", answer):
             asyncio.run(session._lift_by_hand())
         self.assertEqual(len(asked), 2)
-        self.assertIn("left arm and right arm are still too close", asked[1])
+        self.assertIn(
+            "left arm and right arm are still too close to the table", asked[1]
+        )
         self.assertEqual(set(session.raised), {"left", "right"})
         # Nothing moved on its own: only holds at the hand-placed poses.
         for left, _right in robot.sent:
@@ -365,36 +422,107 @@ class _DipKin:
         return Tree()
 
 
+class _DipClearance:
+    """The tool point 3 cm above a table at 0."""
+
+    def __init__(self) -> None:
+        self.kin = _DipKin()
+
+    def margin(self, side: str, q: dict) -> float:
+        return float(self.kin.tcp(side, q)[2, 3]) - 0.03
+
+
 class RouteTest(unittest.TestCase):
     def setUp(self) -> None:
         from almond_axol.camera_calibration.poses import route
 
-        self.kin = _DipKin()
         self.route = lambda a, b, via: route(
-            self.kin, "left", np.array(a), np.array(b), table_z=0.0, via=np.array(via)
+            "left",
+            np.array(a),
+            np.array(b),
+            clearance=_DipClearance(),
+            via=np.array(via),
         )
 
-    def test_a_clear_straight_move_goes_straight(self) -> None:
+    def test_a_move_well_clear_goes_straight(self) -> None:
         steps = self.route([0.6, 0.0], [0.6, 1.0], via=[0.8, 0.0])
         self.assertEqual(len(steps), 1)
 
-    def test_a_dipping_move_goes_through_the_raised_pose(self) -> None:
+    def test_a_move_that_dips_goes_up_across_and_down(self) -> None:
+        # Straight, the turn dips the tool to 5 cm under the table. Lifted
+        # 12 cm first, the turn stays 4 cm above what it needs.
         steps = self.route([0.25, 0.0], [0.25, 1.0], via=[0.8, 0.0])
-        np.testing.assert_allclose(steps[0], [0.8, 0.0])
-        self.assertEqual(len(steps), 2)
-
-    def test_a_turn_too_low_even_from_the_raised_pose_comes_down_from_above(
-        self,
-    ) -> None:
-        # From the raised pose, turning straight onto the target still dips
-        # to 2.5 cm, so the arm turns 15 cm higher, then comes straight down.
-        steps = self.route([0.25, 0.0], [0.25, 1.0], via=[0.4, 0.0])
         self.assertEqual(len(steps), 3)
-        np.testing.assert_allclose(steps[1], [0.4, 1.0])
+        np.testing.assert_allclose(steps[0], [0.37, 0.0])
+        np.testing.assert_allclose(steps[1], [0.37, 1.0])
+
+    def test_a_move_too_low_to_lift_goes_through_the_raised_pose(self) -> None:
+        # Even lifted 20 cm the turn dips: the arm goes to the raised pose,
+        # turns there, and comes down onto the target from above.
+        steps = self.route([0.05, 0.0], [0.05, 1.0], via=[0.8, 0.0])
+        self.assertEqual(len(steps), 3)
+        np.testing.assert_allclose(steps[0], [0.8, 0.0])
+        np.testing.assert_allclose(steps[-1], [0.05, 1.0])
 
     def test_no_clear_route_is_none(self) -> None:
         # The raised pose itself is too low.
-        self.assertIsNone(self.route([0.25, 0.0], [0.25, 1.0], via=[0.2, 0.5]))
+        self.assertIsNone(self.route([0.05, 0.0], [0.05, 1.0], via=[0.2, 0.5]))
+
+
+_OX = ArmKinematics(
+    UrdfTree.load(
+        camera_urdf_path(
+            resolve_robot_model(None, jelly_enabled=False, mount="ox_cart"),
+            gripper=None,
+        )
+    )
+)
+
+
+class ClearanceTest(unittest.TestCase):
+    """Axol on Ox Cart, a table at 0.47 m in root (where the head camera
+    found it on a robot)."""
+
+    def setUp(self) -> None:
+        from almond_axol.camera_calibration.poses import lifted
+
+        self.clear = Clearance(_OX, 0.47)
+        self.up = {
+            side: lifted(_OX, side, np.asarray(READY[side], float), 0.15)
+            for side in ("left", "right")
+        }
+
+    def q(self, side: str, values: Any) -> dict:
+        return dict(zip(_OX.joints[side], np.asarray(values, float), strict=True))
+
+    def test_an_arm_lifted_above_the_table_is_clear(self) -> None:
+        for side in ("left", "right"):
+            self.assertGreater(
+                self.clear.margin(side, self.q(side, self.up[side])), 0.0
+            )
+
+    def test_the_hand_near_the_table_is_not(self) -> None:
+        # READY holds the tool 8 cm over this table: the gripper's surface
+        # comes within the 10 cm the parts keep.
+        parts, tool, _ = self.clear.gaps("left", self.q("left", READY["left"]))
+        self.assertLess(parts, 0.0)
+        self.assertGreater(tool, 0.0)
+
+    def test_the_hand_at_the_head_camera_is_not(self) -> None:
+        head = _OX.tree.fk(_OX.base, "head_camera_left_optical", {})
+        seed = self.q("left", self.up["left"])
+        target = _OX.tcp("left", seed)
+        target[:3, 3] = head[:3, 3] + np.array([0.12, 0.02, 0.0])
+        q, err = _OX.solve("left", target, seed, iterations=200)
+        self.assertLess(err, 0.02)
+        *_, body = self.clear.gaps("left", q)
+        self.assertLess(body, 0.0)
+
+    def test_the_rest_pose_keeps_its_own_gaps_to_the_body(self) -> None:
+        # The upper arm hangs next to the column at rest: that's allowed.
+        for side in ("left", "right"):
+            *_, body = self.clear.gaps(side, self.q(side, np.zeros(7)))
+            self.assertGreaterEqual(body, 0.0)
 
 
 if __name__ == "__main__":

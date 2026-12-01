@@ -47,6 +47,7 @@ from ..synthetic.motion import min_jerk, rotation_exp, rotation_log
 from ..synthetic.render import Prop
 from .board import Board
 from .optics import Lens
+from .clearance import TableClearance
 from .poses import head_board_poses, route, wrist_poses
 
 _SIDES = ("left", "right")
@@ -378,11 +379,10 @@ class CalibrationSim:
                 for pose in found:
                     target = np.array([pose.joints[n] for n in self.kin.joints[side]])
                     steps = route(
-                        self.kin,
                         side,
                         plan.arm_now[side],
                         target,
-                        table_z=self.table_z,
+                        clearance=TableClearance(self.kin, self.table_z),
                         via=self.tuck[side],
                     )
                     if steps is None:

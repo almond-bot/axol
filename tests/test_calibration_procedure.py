@@ -750,7 +750,7 @@ class RobotSessionTest(unittest.TestCase):
         self.assertEqual([c["side"] for c in added], ["left", "right"])
         self.assertEqual(len(added[0]["covered"]), 4)
         self.assertEqual({len(c.cells) for c in session.wrist_cov.values()}, {16})
-        self.assertEqual(sum("Adding views" in m for m in said), 2)
+        self.assertEqual(sum("Planning views for the rest" in m for m in said), 2)
         # The head phase went on until the right eye's image was covered too,
         # at its 9th view.
         self.assertEqual(HeadRight.views, 9)

@@ -298,11 +298,14 @@ def wrist_poses(
     min_cells: int = 14,
     extra: int = 4,
     covered: Iterable[tuple[int, int]] = (),
+    clearance: object | None = None,
 ) -> list[WristPose]:
     """``count`` reachable, varied wrist camera poses around the board.
 
     ``kin`` is an :class:`~almond_axol.synthetic.motion.ArmKinematics`;
-    ``table_z`` the table top in ``root`` (every arm link stays above it).
+    ``table_z`` the table top in ``root`` (every arm link stays above it), or
+    ``clearance`` (a :class:`~.clearance.Clearance`) the gaps every pose
+    keeps.
     Two of every three tries turn the camera so the board lands in a chosen
     cell of the image: a wide wrist lens sees the board near its centre
     otherwise. When ``count`` poses cover fewer than ``min_cells`` cells
@@ -369,7 +372,10 @@ def wrist_poses(
         reached = kin.tcp(side, q) @ np.linalg.inv(tool) @ camera_in_gripper  # type: ignore[attr-defined]
         if _rotation_angle(reached[:3, :3].T @ camera[:3, :3]) > 0.5:
             continue
-        if not above_table(kin, side, q, table_z):
+        if clearance is not None:
+            if clearance.margin(side, q) < 0.0:  # type: ignore[attr-defined]
+                continue
+        elif not above_table(kin, side, q, table_z):
             continue
         camera_in_board = np.linalg.inv(board_in_root) @ camera
         pixels = _detectable(lens, camera_in_board, points, square)
@@ -403,35 +409,35 @@ def above_table(
     return bool(tcp[2, 3] > table_z + tool_m)
 
 
-# How far an arm lifts its tool straight up before and after a long move,
-# when the move would otherwise swing the gripper close to the table: the
-# first that gives a clear route.
-LIFTS_M = (0.15, 0.30)
-# Joint-space step (rad) at which a path is checked against the table.
+# How far an arm lifts its tool straight up before and after a move between
+# views ("up, across, down"), so the gripper doesn't skim the table: the first
+# that gives a clear route.
+LIFTS_M = (0.12, 0.20)
+# A straight move between views is taken only with this much (m) to spare
+# beyond the clearance it needs; closer ones go up, across and down.
+STRAIGHT_SPARE_M = 0.05
+# Joint-space step (rad) at which a move is checked.
 _PATH_STEP_RAD = 0.02
-# Clearance while moving (m): the wrist links 4 cm (6 cm at a pose) and the
-# tool point 3 cm, as at a pose.
-MOVING_LINKS_M = 0.04
-MOVING_TOOL_M = 0.03
 
 
-def path_clear(
-    kin: object,
-    side: str,
-    q_from: np.ndarray,
-    q_to: np.ndarray,
-    table_z: float,
-) -> bool:
-    """Whether the straight joint-space move from ``q_from`` to ``q_to``
-    keeps the arm above the table (with the moving clearance)."""
+def path_margin(
+    side: str, q_from: np.ndarray, q_to: np.ndarray, clearance: object
+) -> float:
+    """The smallest clearance margin (m) along the straight joint-space move
+    from ``q_from`` to ``q_to``: negative means it comes too close.
+
+    ``clearance`` has ``margin(side, q)`` and its ``kin``.
+    """
     a, b = np.asarray(q_from, float), np.asarray(q_to, float)
-    names = kin.joints[side]  # type: ignore[attr-defined]
+    names = clearance.kin.joints[side]  # type: ignore[attr-defined]
     count = max(2, int(np.ceil(np.max(np.abs(b - a)) / _PATH_STEP_RAD)) + 1)
+    worst = np.inf
     for s in np.linspace(0.0, 1.0, count):
         q = dict(zip(names, a + s * (b - a), strict=True))
-        if not above_table(kin, side, q, table_z, MOVING_LINKS_M, MOVING_TOOL_M):
-            return False
-    return True
+        worst = min(worst, clearance.margin(side, q))  # type: ignore[attr-defined]
+        if worst < 0:
+            break
+    return float(worst)
 
 
 def lifted(kin: object, side: str, q: np.ndarray, height: float) -> np.ndarray | None:
@@ -446,42 +452,56 @@ def lifted(kin: object, side: str, q: np.ndarray, height: float) -> np.ndarray |
 
 
 def route(
-    kin: object,
     side: str,
     q_from: np.ndarray,
     q_to: np.ndarray,
     *,
-    table_z: float,
+    clearance: object,
     via: np.ndarray,
 ) -> list[np.ndarray] | None:
-    """Joint targets from ``q_from`` to ``q_to`` whose every leg keeps the
-    arm above the table, or ``None`` when there are none.
+    """Joint targets from ``q_from`` to ``q_to`` whose every straight leg
+    keeps the arm clear (``clearance``), or ``None`` when there are none.
 
-    Tries, in order: straight; through ``via`` (a raised pose); and with the
-    tool lifted straight up (each of ``LIFTS_M``) before leaving ``q_from``
-    and/or before coming down onto ``q_to``, so a long move that turns the
-    gripper doesn't swing it through the table.
+    Tries, in order: straight, when it keeps ``STRAIGHT_SPARE_M`` to spare;
+    up, across and down (the tool lifted each of ``LIFTS_M`` before leaving
+    and before arriving); straight with less to spare; and through ``via``
+    (a raised pose), with or without the lifts.
     """
+    kin = clearance.kin  # type: ignore[attr-defined]
     q_from, q_to, via = (np.asarray(q, float) for q in (q_from, q_to, via))
     to_via = bool(np.allclose(q_to, via, atol=1e-6))
-    candidates: list[list[np.ndarray]] = [[q_to]]
-    if not to_via:
-        candidates.append([via, q_to])
-    for height in LIFTS_M:
-        up_from = lifted(kin, side, q_from, height)
-        up_to = None if to_via else lifted(kin, side, q_to, height)
-        if up_from is not None:
-            candidates.append([up_from, q_to] if to_via else [up_from, via, q_to])
+
+    def clear(steps: list[np.ndarray]) -> bool:
+        starts = [q_from, *steps[:-1]]
+        return all(
+            path_margin(side, a, b, clearance) >= 0.0
+            for a, b in zip(starts, steps, strict=True)
+        )
+
+    straight = path_margin(side, q_from, q_to, clearance)
+    if straight >= STRAIGHT_SPARE_M:
+        return [q_to]
+    lifts = [
+        (lifted(kin, side, q_from, h), None if to_via else lifted(kin, side, q_to, h))
+        for h in LIFTS_M
+    ]
+    for up_from, up_to in lifts:
+        if up_from is not None and (to_via or up_to is not None):
+            steps = [up_from, q_to] if to_via else [up_from, up_to, q_to]
+            if clear(steps):
+                return steps
+    if straight >= 0.0:
+        return [q_to]
+    candidates: list[list[np.ndarray]] = [] if to_via else [[via, q_to]]
+    for up_from, up_to in lifts:
+        if up_from is not None and not to_via:
+            candidates.append([up_from, via, q_to])
         if up_to is not None:
             candidates.append([via, up_to, q_to])
             if up_from is not None:
                 candidates.append([up_from, via, up_to, q_to])
     for steps in candidates:
-        starts = [q_from, *steps[:-1]]
-        if all(
-            path_clear(kin, side, a, b, table_z)
-            for a, b in zip(starts, steps, strict=True)
-        ):
+        if clear(steps):
             return steps
     return None
 

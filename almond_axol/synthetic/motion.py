@@ -93,9 +93,48 @@ class ArmKinematics:
             )
             for side, names in self.joints.items()
         }
+        self._chains = {
+            side: self.tree.path(self.base, f"{side}_gripper")
+            for side in ("left", "right")
+            if tree.has_link(f"{side}_gripper")
+        }
 
     def tcp(self, side: str, q: Mapping[str, float]) -> np.ndarray:
-        return self.tree.fk(self.base, f"{side}_gripper", q) @ self.tool
+        out = np.eye(4)
+        for joint in self._chains[side]:
+            out = out @ joint.transform(self.tree.value(joint, q))
+        return out @ self.tool
+
+    def _tcp_jacobian(
+        self, side: str, q: Mapping[str, float], names: Sequence[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The TCP pose and its geometric Jacobian (linear rows, then angular
+        rows, both in ``base``) for the joints ``names``, from one pass down
+        the chain."""
+        out = np.eye(4)
+        axes: dict[str, tuple[np.ndarray, np.ndarray, bool]] = {}
+        wanted = set(names)
+        for joint in self._chains[side]:
+            if joint.name in wanted and joint.moving:
+                frame = out @ joint.origin
+                axes[joint.name] = (
+                    frame[:3, :3] @ joint.axis,
+                    frame[:3, 3],
+                    joint.type == "prismatic",
+                )
+            out = out @ joint.transform(self.tree.value(joint, q))
+        tcp = out @ self.tool
+        jac = np.zeros((6, len(names)))
+        for i, name in enumerate(names):
+            if name not in axes:
+                continue
+            axis, origin, prismatic = axes[name]
+            if prismatic:
+                jac[:3, i] = axis
+            else:
+                jac[:3, i] = np.cross(axis, tcp[:3, 3] - origin)
+                jac[3:, i] = axis
+        return tcp, jac
 
     def solve(
         self,
@@ -120,7 +159,7 @@ class ArmKinematics:
         err_norm = math.inf
         for _ in range(iterations):
             q.update(zip(names, x, strict=True))
-            current = self.tcp(side, q)
+            current, jac = self._tcp_jacobian(side, q, names)
             err = np.concatenate(
                 [
                     target[:3, 3] - current[:3, 3],
@@ -130,14 +169,6 @@ class ArmKinematics:
             err_norm = float(np.linalg.norm(err[:3]))
             if err_norm < tolerance and np.linalg.norm(err[3:]) < 10 * tolerance:
                 break
-            jac = np.zeros((6, len(names)))
-            step = 1e-6
-            for i in range(len(names)):
-                q2 = dict(q)
-                q2[names[i]] = x[i] + step
-                moved = self.tcp(side, q2)
-                jac[:3, i] = (moved[:3, 3] - current[:3, 3]) / step
-                jac[3:, i] = rotation_log(moved[:3, :3] @ current[:3, :3].T) / step
             jw = jac * weights[:, None]
             ew = err * weights
             dx = jw.T @ np.linalg.solve(jw @ jw.T + damping * np.eye(6), ew)
