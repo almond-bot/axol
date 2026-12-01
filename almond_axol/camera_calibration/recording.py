@@ -159,6 +159,26 @@ def _still_windows(
     return spans
 
 
+def _messages(path: Path, topics: list[str]) -> Iterable[tuple[str, Any, Any]]:
+    """``(topic, message, decoder)`` for ``topics`` in log-time order, one at
+    a time (the message's data is decoded only when the caller asks)."""
+    from mcap.reader import make_reader
+    from mcap_ros2.decoder import DecoderFactory
+
+    factory = DecoderFactory()
+    decoders: dict[int, Any] = {}
+    with open(path, "rb") as f:
+        reader = make_reader(f)
+        for schema, channel, message in reader.iter_messages(
+            topics=topics, log_time_order=True
+        ):
+            decoder = decoders.get(channel.id)
+            if decoder is None and schema is not None:
+                decoder = factory.decoder_for(channel.message_encoding, schema)
+                decoders[channel.id] = decoder
+            yield channel.topic, message, decoder
+
+
 def read(
     path: Path,
     board: Board,
@@ -170,48 +190,47 @@ def read(
 
     ``arm_joints`` maps ``left`` / ``right`` to that arm's URDF joint names
     (what ``/joint_states`` calls them).
+
+    The file is read in passes and only the frames looked at are decoded, one
+    at a time: a recording holds tens of GB of video, more than the robot's
+    memory. The first pass takes the joint states, the cameras' info and each
+    frame's time; the second decodes the frames at the arms' still moments
+    and every head camera frame of a head phase; the third decodes the head
+    camera's right eye at the moments the left eye found the board held.
     """
     import av
     from mcap.reader import make_reader
-    from mcap_ros2.decoder import DecoderFactory
 
     path = Path(path)
+    topic_camera = {f"{prefix}/video": key for key, prefix in CAMERAS.items()}
+    info_camera = {f"{prefix}/camera_info": key for key, prefix in CAMERAS.items()}
+
+    # Pass 1: everything but the video, and each frame's time.
     metadata: dict[str, dict[str, str]] = {}
+    with open(path, "rb") as f:
+        for record in make_reader(f).iter_metadata():
+            metadata[record.name] = dict(record.metadata)
     infos: dict[str, Any] = {}
     joint_t: list[int] = []
     joint_q: list[list[float]] = []
     names: list[str] = []
-    video: dict[str, list[tuple[int, bytes, str]]] = defaultdict(list)
-    topic_camera = {f"{prefix}/video": key for key, prefix in CAMERAS.items()}
-    info_camera = {f"{prefix}/camera_info": key for key, prefix in CAMERAS.items()}
-    factory = DecoderFactory()
-    decoders: dict[int, Any] = {}
+    frame_times: dict[str, list[int]] = defaultdict(list)
     stereo = None
-    with open(path, "rb") as f:
-        reader = make_reader(f)
-        for record in reader.iter_metadata():
-            metadata[record.name] = dict(record.metadata)
-        for schema, channel, message in reader.iter_messages(log_time_order=True):
-            topic = channel.topic
-            decoder = decoders.get(channel.id)
-            if decoder is None and schema is not None:
-                decoder = factory.decoder_for(channel.message_encoding, schema)
-                decoders[channel.id] = decoder
-            if topic in topic_camera:
-                msg = decoder(message.data)
-                video[topic_camera[topic]].append(
-                    (message.log_time, bytes(msg.data), str(msg.format))
-                )
-            elif topic in info_camera and info_camera[topic] not in infos:
-                infos[info_camera[topic]] = decoder(message.data)
-            elif topic == "/joint_states":
-                msg = decoder(message.data)
-                if not names:
-                    names = list(msg.name)
-                joint_t.append(message.log_time)
-                joint_q.append(list(msg.position))
-            elif topic == "/tf_static" and stereo is None:
-                stereo = _stereo(decoder(message.data))
+    for topic, message, decoder in _messages(
+        path, [*topic_camera, *info_camera, "/joint_states", "/tf_static"]
+    ):
+        if topic in topic_camera:
+            frame_times[topic_camera[topic]].append(message.log_time)
+        elif topic in info_camera and info_camera[topic] not in infos:
+            infos[info_camera[topic]] = decoder(message.data)
+        elif topic == "/joint_states":
+            msg = decoder(message.data)
+            if not names:
+                names = list(msg.name)
+            joint_t.append(message.log_time)
+            joint_q.append(list(msg.position))
+        elif topic == "/tf_static" and stereo is None:
+            stereo = _stereo(decoder(message.data))
     episode = metadata.get("episode", {})
     phases = [Phase(**p) for p in json.loads(episode.get("calibration_phases", "[]"))]
     lenses: dict[str, Lens] = {}
@@ -231,6 +250,9 @@ def read(
     times = np.asarray(joint_t, dtype=np.int64)
     q = np.asarray(joint_q, dtype=np.float64)
     column = {n: i for i, n in enumerate(names)}
+    stamps = {
+        key: np.asarray(values, dtype=np.int64) for key, values in frame_times.items()
+    }
 
     def joints_at(stamp: int) -> dict[str, float]:
         i = int(np.clip(np.searchsorted(times, stamp), 1, len(times) - 1))
@@ -249,83 +271,134 @@ def read(
                 middle = (start + end) // 2
                 for key in CAMERAS:
                     wanted[key].append((middle, "table", phase.placement))
+    # Each camera's frames (by their index in its stream) at those moments.
+    picks: dict[str, dict[int, tuple[str, int]]] = {}
+    for key, at in stamps.items():
+        picked: dict[int, tuple[str, int]] = {}
+        for middle, kind, placement in wanted.get(key, []):
+            picked[int(np.argmin(np.abs(at - middle)))] = (kind, placement)
+        picks[key] = picked
+    # The head phases' frames of the head camera's left eye, by phase.
+    head_phase: dict[int, int] = {}
+    for number, phase in enumerate(phases):
+        if phase.kind != "head" or "head_left" not in stamps:
+            continue
+        at = stamps["head_left"]
+        for i in np.flatnonzero((at >= phase.start_ns) & (at <= phase.end_ns)):
+            head_phase.setdefault(int(i), number)
 
-    def decode(key: str, au: bytes, fmt: str) -> np.ndarray | None:
+    def decode(au: bytes, fmt: str) -> np.ndarray | None:
         ctx = av.CodecContext.create("hevc" if fmt == "h265" else "h264", "r")
         frames = ctx.decode(av.Packet(au)) + ctx.decode(None)
         return frames[0].to_ndarray(format="gray") if frames else None
 
+    def detect(message: Any, decoder: Any) -> Detection | None:
+        msg = decoder(message.data)
+        image = decode(bytes(msg.data), str(msg.format))
+        return board.detect(image) if image is not None else None
+
+    # Corners and frames per camera, in the order the single-pass reader
+    # listed them: the still moments, the right eye's head moments, then the
+    # head phases.
+    still_corners: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    still_frames: dict[str, list[Frame]] = defaultdict(list)
+    held_corners: list[dict[str, Any]] = []
+    held_frames: list[Frame] = []
     head_moments: list[int] = []
-    order = sorted(video, key=lambda k: (k != "head_left", k))
-    for key in order:
-        messages = video[key]
-        stamps = np.array([m[0] for m in messages], dtype=np.int64)
-        picked: dict[int, tuple[str, int]] = {}
-        for middle, kind, placement in wanted.get(key, []):
-            i = int(np.argmin(np.abs(stamps - middle)))
-            picked[i] = (kind, placement)
-        frames: list[Frame] = []
-        for i in sorted(picked):
-            stamp, au, fmt = messages[i]
-            image = decode(key, au, fmt)
-            detection = board.detect(image) if image is not None else None
-            kind, placement = picked[i]
-            out.corners.append(_corner_record(key, stamp, detection, kind, placement))
+    run: list[tuple[int, Detection]] = []
+    previous: Detection | None = None
+    current = -1
+
+    def close() -> None:
+        """End a run of head camera frames: its middle frame, if the board
+        held still for at least two frames."""
+        if len(run) < 2:
+            return
+        i, detection = run[len(run) // 2]
+        stamp = int(stamps["head_left"][i])
+        head_moments.append(stamp)
+        held_corners.append(_corner_record("head_left", stamp, detection, "head", 0))
+        if board.usable(detection):
+            held_frames.append(
+                Frame("head_left", stamp, detection, joints_at(stamp), "head")
+            )
+
+    # Pass 2: the frames at the still moments, and the head phases.
+    index: dict[str, int] = defaultdict(int)
+    for topic, message, decoder in _messages(path, list(topic_camera)):
+        key = topic_camera[topic]
+        i = index[key]
+        index[key] += 1
+        picked_here = picks.get(key, {}).get(i)
+        in_head = key == "head_left" and i in head_phase
+        if picked_here is None and not in_head:
+            continue
+        detection = detect(message, decoder)
+        stamp = int(stamps[key][i])
+        if picked_here is not None:
+            kind, placement = picked_here
+            still_corners[key].append(
+                _corner_record(key, stamp, detection, kind, placement)
+            )
             if board.usable(detection):
-                frames.append(
+                still_frames[key].append(
                     Frame(key, stamp, detection, joints_at(stamp), kind, placement)
                 )
-        # Head phases: every frame, kept where the board held still. The right
-        # eye uses the left eye's moments, so the pair sees the board together.
-        if key == "head_right" and head_moments:
-            for moment in head_moments:
-                i = int(np.argmin(np.abs(stamps - moment)))
-                if abs(int(stamps[i]) - moment) > 2_000_000:
-                    continue
-                stamp, au, fmt = messages[i]
-                image = decode(key, au, fmt)
-                detection = board.detect(image) if image is not None else None
-                out.corners.append(_corner_record(key, stamp, detection, "head", 0))
-                if board.usable(detection):
-                    frames.append(
-                        Frame(key, stamp, detection, joints_at(stamp), "head")
-                    )
-        for phase in phases:
-            if phase.kind != "head" or key != "head_left":
+        if in_head:
+            if head_phase[i] != current:
+                close()
+                run, previous, current = [], None, head_phase[i]
+            if (
+                detection is not None
+                and previous is not None
+                and _held(previous, detection)
+            ):
+                run.append((i, detection))
+            else:
+                close()
+                run = [(i, detection)] if detection is not None else []
+            previous = detection
+    close()
+
+    # Pass 3: the right eye at the moments the left eye found the board held,
+    # so the pair sees the board together.
+    moment_corners: list[dict[str, Any]] = []
+    moment_frames: list[Frame] = []
+    if head_moments and "head_right" in stamps:
+        at = stamps["head_right"]
+        targets: dict[int, int] = defaultdict(int)
+        for moment in head_moments:
+            i = int(np.argmin(np.abs(at - moment)))
+            if abs(int(at[i]) - moment) <= 2_000_000:
+                targets[i] += 1
+        i = -1
+        for _topic, message, decoder in _messages(
+            path, [f"{CAMERAS['head_right']}/video"]
+        ):
+            i += 1
+            if i not in targets:
                 continue
-            inside = [
-                i for i, s in enumerate(stamps) if phase.start_ns <= s <= phase.end_ns
-            ]
-            previous: Detection | None = None
-            run: list[tuple[int, Detection]] = []
-
-            def close(run: list[tuple[int, Detection]]) -> None:
-                if len(run) * 1.0 < 2:
-                    return
-                i, detection = run[len(run) // 2]
-                stamp = int(stamps[i])
-                head_moments.append(stamp)
-                out.corners.append(_corner_record(key, stamp, detection, "head", 0))
+            detection = detect(message, decoder)
+            stamp = int(at[i])
+            for _ in range(targets[i]):
+                moment_corners.append(
+                    _corner_record("head_right", stamp, detection, "head", 0)
+                )
                 if board.usable(detection):
-                    frames.append(
-                        Frame(key, stamp, detection, joints_at(stamp), "head")
+                    moment_frames.append(
+                        Frame("head_right", stamp, detection, joints_at(stamp), "head")
                     )
 
-            for i in inside:
-                stamp, au, fmt = messages[i]
-                image = decode(key, au, fmt)
-                detection = board.detect(image) if image is not None else None
-                if (
-                    detection is not None
-                    and previous is not None
-                    and _held(previous, detection)
-                ):
-                    run.append((i, detection))
-                else:
-                    close(run)
-                    run = [(i, detection)] if detection is not None else []
-                previous = detection
-            close(run)
+    order = sorted(stamps, key=lambda k: (k != "head_left", k))
+    for key in order:
+        frames = list(still_frames[key])
+        out.corners.extend(still_corners[key])
+        if key == "head_right":
+            out.corners.extend(moment_corners)
+            frames.extend(moment_frames)
+        if key == "head_left":
+            out.corners.extend(held_corners)
+            frames.extend(held_frames)
         frames.sort(key=lambda fr: fr.stamp_ns)
         out.frames[key] = frames
         if progress is not None:

@@ -7,6 +7,8 @@ import asyncio
 import contextlib
 import io
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -373,6 +375,51 @@ class CollectConfigTest(unittest.TestCase):
             self.assertTrue(cam.record)
             self.assertFalse(cam.stream)
         self.assertEqual(cfg.format, "mcap")
+
+
+class SavedRecordingsTest(unittest.TestCase):
+    """Checking the recordings a run saved, without the robot (when the run
+    ended before its checks did)."""
+
+    def test_the_command_checks_the_folder_given(self) -> None:
+        import tempfile
+
+        from almond_axol.cli import calibration_cameras as cli
+
+        with tempfile.TemporaryDirectory() as folder:
+            result = SimpleNamespace()
+            with (
+                mock.patch.object(
+                    robot_mod, "solve_recordings", return_value=result
+                ) as solve,
+                mock.patch(
+                    "almond_axol.camera_calibration.procedure.report",
+                    return_value=["PASS"],
+                ),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                cli.main(["--recordings", folder, "--board.id", "B-1"])
+            _cfg, board, given = solve.call_args.args
+            self.assertEqual(str(given), folder)
+            self.assertEqual(board.config.id, "B-1")
+            self.assertIn("PASS", out.getvalue())
+
+    def test_it_needs_the_board_id(self) -> None:
+        from almond_axol.cli import calibration_cameras as cli
+
+        with self.assertRaises(SystemExit) as caught:
+            cli.main(["--recordings", "/nowhere"])
+        self.assertIn("--board.id", str(caught.exception))
+
+    def test_a_folder_without_both_recordings_stops(self) -> None:
+        import tempfile
+
+        cfg = parse(CameraCalibrationCmdConfig, ["--board.id", "B-1"])
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "episode_000000.mcap").write_bytes(b"")
+            with self.assertRaises(robot_mod.StopRun) as caught:
+                robot_mod.solve_recordings(cfg, Board(cfg.board), Path(folder))
+        self.assertIn("found 1", str(caught.exception))
 
 
 if __name__ == "__main__":

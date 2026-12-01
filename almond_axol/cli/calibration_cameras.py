@@ -10,6 +10,8 @@ MCAP episodes recorded by Collect data then place the cameras in
     axol calibration.cameras
     axol calibration.cameras --board.square_mm 39.6
     axol calibration.cameras --from_report ~/.almond/camera_calibration/run-20261124T181500Z
+    axol calibration.cameras --recordings ~/.almond/camera_calibration/recordings/20261201T191008 \
+        --board.id BOARD-1
 
 1. Print the board at 100% (actual size) and tape it flat to something
    rigid. Measure one square; if it isn't 40 mm, pass its size with
@@ -74,6 +76,10 @@ class CameraCalibrationCmdConfig:
     """Solve again from a saved run's folder, without the robot."""
     save_from_report: bool = False
     """With from_report: save the calibration file if it passes."""
+    recordings: str | None = None
+    """Check Recording A and B again from the folder a run saved them in,
+    without the robot. Saves the calibration file if it passes, as the run
+    does. Give the same board settings as the run."""
     output: str = str(DEFAULT_PATH)
     """Where to save the camera calibration file."""
     sim: bool = False
@@ -279,6 +285,23 @@ def _run_procedure(cfg: CameraCalibrationCmdConfig) -> None:
         print(line)
 
 
+def _solve_recordings(cfg: CameraCalibrationCmdConfig) -> None:
+    from ..camera_calibration.board import Board
+    from ..camera_calibration.procedure import report
+    from ..camera_calibration.robot import StopRun, solve_recordings
+
+    if not cfg.board.id:
+        raise SystemExit("Give the board's ID with --board.id, as in the run.")
+    board = Board(cfg.board)
+    print(f"Checking the saved recordings with {board.describe()}.")
+    try:
+        result = solve_recordings(cfg, board, Path(cfg.recordings or ""))
+    except StopRun as exc:
+        raise SystemExit(str(exc)) from None
+    for line in report(result):
+        print(line)
+
+
 def _run_sim(cfg: CameraCalibrationCmdConfig) -> None:
     from dataclasses import replace
 
@@ -318,6 +341,9 @@ def main(argv: list[str]) -> None:
         return
     if cfg.from_report:
         _from_report(cfg)
+        return
+    if cfg.recordings:
+        _solve_recordings(cfg)
         return
     if cfg.sim:
         _run_sim(cfg)

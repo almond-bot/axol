@@ -1245,17 +1245,15 @@ async def run_robot_session(
         _start_mcap_recorder,
         _start_video_relay,
     )
-    from ..constants import camera_urdf_path, urdf_arm_joint_names
+    from ..constants import camera_urdf_path
     from ..kinematics.solver import KinematicsSolver
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
-    from ..robot.identity import hub_serial
     from ..settings import resolve_gripper, resolve_robot_model
     from ..synthetic.motion import ArmKinematics
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
-    from .procedure import run
 
     plan = plan or RobotPlan()
     # Production mode: Collect data's own cameras, resolution, rate and codec.
@@ -1420,9 +1418,40 @@ async def run_robot_session(
         recorder.close()
         relay.shutdown()
         restore_cores()
-    paths = sorted(work.glob("episode_*.mcap"))
+    say(f"Both recordings are saved in {work}.")
+    return solve_recordings(cfg, board, work, say=say, tree=tree, collect=collect)
+
+
+def solve_recordings(
+    cfg: Any,
+    board: Board,
+    folder: Path,
+    *,
+    say: Callable[[str], None] = print,
+    tree: Any = None,
+    collect: Any = None,
+) -> Any:
+    """Run the procedure (fit A, check B, save the file on PASS) on the two
+    recordings a session saved in ``folder``, without the robot."""
+    from ..constants import camera_urdf_path, urdf_arm_joint_names
+    from ..recording.mcap.urdf_tree import UrdfTree
+    from ..robot.identity import hub_serial
+    from ..settings import resolve_gripper, resolve_robot_model
+    from .procedure import run
+
+    folder = Path(folder).expanduser()
+    paths = sorted(folder.glob("episode_*.mcap"))
     if len(paths) < 2:
-        raise RuntimeError(f"Expected two recordings in {work}, found {len(paths)}.")
+        raise StopRun(
+            f"Expected two recordings in {folder}, found {len(paths)}.",
+            "The run didn't save both recordings. Run Calibrate cameras again.",
+        )
+    if tree is None:
+        model = resolve_robot_model()
+        gripper = resolve_gripper(cfg.axol.gripper)
+        tree = UrdfTree.load(camera_urdf_path(model, gripper=gripper))
+    collect = collect or collect_config()
+    codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}
     return run(
         paths[-2],
