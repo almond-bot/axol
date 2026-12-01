@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import os
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -68,9 +69,21 @@ def _plain(value: Any) -> Any:
     raise TypeError(f"{type(value).__name__} is not JSON serialisable")
 
 
-def store_recording(source: Path, folder: Path, name: str) -> Path:
-    """Move (or copy, across file systems) a recording into the package."""
+def store_recording(
+    source: Path, folder: Path, name: str, *, keep: bool = False
+) -> Path:
+    """Move (or copy, across file systems) a recording into the package.
+
+    With ``keep`` (a recording from another package), the source stays: the
+    package gets a hard link to it, or a copy across file systems.
+    """
     target = folder / name
+    if keep:
+        try:
+            os.link(source, target)
+        except OSError:
+            shutil.copy2(source, target)
+        return target
     try:
         source.replace(target)
     except OSError:

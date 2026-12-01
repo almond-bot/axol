@@ -17,6 +17,10 @@ it, per episode:
   camera-to-IMU transform).
 
 Moving joints nothing measures are written once at zero, as before.
+
+The calibration file can also give arm joint offsets (``joint_offsets_rad``);
+:func:`joint_offsets` picks the ones an episode adds to every arm joint
+position it writes (``/joint_states``, the arms on ``/tf``, ``/ee_pose``).
 """
 
 from __future__ import annotations
@@ -75,6 +79,24 @@ class EpisodeFrames:
 
     def sources(self) -> dict[str, str]:
         return {f.child: f.source for f in self.frames}
+
+
+def joint_offsets(scene: Scene, frames: EpisodeFrames) -> dict[str, float]:
+    """The calibration file's joint offsets (rad) for this robot's arm joints.
+
+    An episode adds them to every arm joint position it writes, because the
+    file's wrist camera mounts were fitted with them. Empty without a file in
+    use.
+    """
+    calibration = frames.calibration
+    if calibration is None:
+        return {}
+    names = {name for joints in scene.arm_joints.values() for name in joints}
+    return {
+        name: float(value)
+        for name, value in sorted(calibration.joint_offsets.items())
+        if name in names and value != 0.0
+    }
 
 
 def read_calibration(

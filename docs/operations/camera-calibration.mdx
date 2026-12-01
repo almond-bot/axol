@@ -3,7 +3,7 @@ title: "Calibrating the Cameras"
 description: "Measure where the cameras sit on your Axol so MCAP episodes place them from measurements, not CAD."
 ---
 
-MCAP episodes place each camera in the transform tree. Without a camera calibration, those positions come from CAD. **Calibrate cameras** measures where the head camera and each wrist camera sit on your Axol and saves the result. Episodes use it from the next episode on.
+MCAP episodes place each camera in the transform tree. Without a camera calibration, those positions come from CAD. **Calibrate cameras** measures where the head camera and each wrist camera sit on your Axol, and how far some arm joints read from their true angle. It saves the result, and episodes use it from the next episode on.
 
 Calibrate after you fit the Camera Kit, and after the arms are zeroed. Calibrate again after you move, remount or replace a camera, or after an arm is re-zeroed.
 
@@ -87,6 +87,8 @@ sudo axol calibration.cameras --recordings <folder> --board.id <board ID> --boar
 
 For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration when every check passes, as the run does.
 
+`--recordings` also takes a finished run's evidence package folder, for example to check a run again with a changed limit. That package keeps its recordings, and the new package shares them without using more disk space.
+
 On the command line, run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
 
 ## Read the result
@@ -108,6 +110,7 @@ A calibration passes only if every check passes:
 | Cross-camera error, median and 95th percentile | 1.5 px and 5 px or less | Head camera |
 | Repeatability between A and B | 0.5 degrees and 2.5 mm or less | Each camera |
 | Distance from CAD | 25 mm and 6 degrees or less | Each camera |
+| [Joint offset](#joint-offsets) | 5 degrees or less | Each fitted arm joint |
 
 The [factory intrinsics check](#factory-intrinsics-check) must pass too.
 
@@ -121,7 +124,14 @@ When every check passes, the tool saves the calibration to `~/.almond/camera_cal
 | Distinct poses or coverage of a wrist camera | Put the board nearer the middle of the table, where both arms reach it. |
 | Reprojection error | Check the board is flat and undamaged, and the board size is right. |
 | Repeatability or distance from CAD | Check the camera mounts are tight, then calibrate again. |
+| Joint offset | Zero that arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |
 | Factory intrinsics | Clean the lens, check the board, and calibrate again. If the same camera fails again, contact Almond support. |
+
+### Joint offsets
+
+A joint can read a degree or so away from its true angle, even right after it is zeroed. At the wrist, that moves the camera by millimetres, and by a different amount in every arm pose. So the calibration also measures a zero offset for shoulder 2, shoulder 3, the elbow, wrist 1 and wrist 2 of each arm. Shoulder 1 and wrist 3 get no offset, because the board views can't tell their offsets apart from where the board or the camera sits.
+
+The offsets are fitted on Recording A together with the camera positions, then checked on Recording B the same way. The result lists each one as **joint offset**, with the value Recording B gives on its own. An offset over 5 degrees fails the calibration, because it means the joint was zeroed in the wrong place.
 
 ### Factory intrinsics check
 
@@ -147,7 +157,7 @@ Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `
 
 | File | Contents |
 |---|---|
-| `package.json` | The robot, cameras, board, image mode, each part's hardware ID and firmware, the joint zeroing each arm was on, lens values, the factory intrinsics check, every transform, both recordings with their IDs and SHA-256, every metric and check, and PASS or FAIL. |
+| `package.json` | The robot, cameras, board, image mode, each part's hardware ID and firmware, the joint zeroing each arm was on, lens values, the factory intrinsics check, every transform, the joint offsets, both recordings with their IDs and SHA-256, every metric and check, and PASS or FAIL. |
 | `recording_A.mcap`, `recording_B.mcap` | The two recordings: every camera, the joints and the head camera's IMU. |
 | `corners_A.json`, `corners_B.json` | The board corners found in every frame that was examined, with its timestamp. |
 | `locked_A.json` | The values fitted on Recording A, saved before Recording B was examined. |
@@ -160,6 +170,7 @@ Keep each package with the episodes recorded under that calibration.
 At the start of every episode, Collect data reads `~/.almond/camera_calibration.json`. It uses the file only when it passed, names this robot, and hasn't expired. The robot is named by its Axol hub serial.
 
 - Each measured camera is placed from the file. A lookup between the two frames in the file gives the file's values.
+- The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, and `/ee_pose`. Commands are written as they were sent. The `joint_offsets_rad` metadata lists the offsets, so you can recover the raw readings.
 - A camera that was swapped after calibrating keeps its CAD position until you calibrate again.
 - A calibration expires 30 days after it was made, at its `due_at` time. After that, episodes use the CAD positions until you calibrate again.
 - Without a usable file, episodes use the CAD positions. When you start Collect data, it says why the file isn't used.
@@ -190,7 +201,8 @@ You can measure the cameras another way, for example with motion capture, and wr
   "transforms": [
     {"parent": "root", "child": "head_camera_left_optical",
      "translation_m": [0.07, 0.03, 0.41], "rotation_xyzw": [-0.61, 0.61, -0.36, 0.36]}
-  ]
+  ],
+  "joint_offsets_rad": {"left_s2_0": 0.014}
 }
 ```
 
@@ -199,6 +211,7 @@ You can measure the cameras another way, for example with motion capture, and wr
 - The parent must be fixed to the child, with no moving joint between them.
 - `camera_serial` is optional. When it is set, the transform applies only while that camera is fitted.
 - `due_at` is optional. When it is set, the file isn't used after that time.
+- `joint_offsets_rad` is optional. It gives a zero offset in radians for any arm joint, by its `/joint_states` name. Episodes add it to that joint's position. Each offset must be 10 degrees or less.
 - Frame names can be the defaults below or the names you set in **MCAP frame names**.
 - List only the frames you measured. Every other frame comes from the URDF.
 

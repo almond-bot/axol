@@ -45,7 +45,7 @@ Plan for storage. Every frame is a keyframe, so each 1920x1200 camera at 60 fps 
 | `/wrist/left/video`, `/wrist/right/video` | `foxglove_msgs/CompressedVideo` | Recording fps | The wrist cameras. |
 | `/head/imu` | `sensor_msgs/Imu` | About 200 Hz | The head camera's IMU. See [Head camera IMU](#head-camera-imu). |
 | `<camera>/camera_info` | `sensor_msgs/CameraInfo` | With every frame | The camera's calibration at the recorded size. |
-| `/joint_states` | `sensor_msgs/JointState` | 240 Hz | Measured position, velocity and torque of every joint. |
+| `/joint_states` | `sensor_msgs/JointState` | 240 Hz | Measured position, velocity and torque of every joint. Arm positions include the camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets). |
 | `/joint_command` | `sensor_msgs/JointState` | 120 Hz | Joint and gripper targets sent to the arms. |
 | `/joint_command/info` | `almond_msgs/CommandInfo` | 120 Hz | When each `/joint_command` was sent and how each device follows it. See [Commands](#commands). |
 | `/ee_pose/left`, `/ee_pose/right` | `geometry_msgs/PoseStamped` | 240 Hz | Measured pose of `left_tcp` / `right_tcp`, in the `root` frame. |
@@ -187,7 +187,7 @@ The `calibration` metadata says what was used:
 | `calibration_skipped` | Transforms in the file that were not used, and why. |
 | `tf_sources` | The source of every `/tf_static` transform: `calibration`, `zed_factory`, `urdf`, `gripper_model`, or `urdf_at_zero` for a moving joint nothing measures. |
 | `<camera>.extrinsics` | The source of each camera's mount. |
-| `joint_offsets_rad` | Always `{}`. Joint positions are not corrected: they come from the arms' own [zeros](#joint-zero). |
+| `joint_offsets_rad` | The camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets) added to every arm joint position in `/joint_states`, `/tf` and `/ee_pose`, in radians by joint name, as JSON. Subtract them to get the raw readings. `{}` when none were added. |
 | `intrinsics_validation`, `intrinsics_validation_id` | `PASS` or `FAIL` from the calibration's check of the factory intrinsics and head stereo, and that calibration's ID. Empty when no calibration was used. |
 
 ### Frames
@@ -251,7 +251,7 @@ Joint angles, the TCP frames and the wrist camera mounts all depend on where eac
 | `file`, `file_sha256` | The attached record's name and SHA-256. |
 | `camera_calibration` | `same` when both arms are on the zeroing the camera calibration was made with. `changed` names each arm re-zeroed since. `unknown` when that isn't recorded. Empty without a camera calibration. |
 
-When an arm is re-zeroed after the cameras were calibrated, episodes still use the calibration. Collect data logs a warning and `axol mcap.check` warns. Calibrate the cameras again.
+When an arm is re-zeroed after the cameras were calibrated, episodes still use the calibration and its joint offsets. Collect data logs a warning and `axol mcap.check` warns. Calibrate the cameras again.
 
 ### Hardware IDs
 

@@ -227,6 +227,20 @@ class ProcedureTest(unittest.TestCase):
         )
         cls.rng = np.random.default_rng(3)
         cls.recording = cls._recording()
+        cls.arm_joints = {
+            side: list(cls.kin.joints[side]) for side in ("left", "right")
+        }
+        # Joints that read off by a fixed angle, as a real arm's do.
+        names = cls.arm_joints
+        cls.offsets = {
+            names["left"][1]: np.radians(0.8),
+            names["left"][4]: np.radians(-1.1),
+            names["right"][2]: np.radians(2.3),
+            names["right"][3]: np.radians(0.5),
+            names["right"][5]: np.radians(-0.5),
+        }
+        cls.rng = np.random.default_rng(3)
+        cls.offset_recording = cls._recording(cls.offsets)
 
     @classmethod
     def _detect(
@@ -254,7 +268,9 @@ class ProcedureTest(unittest.TestCase):
         return Detection(np.nonzero(ok)[0], px[ok], markers=20)
 
     @classmethod
-    def _recording(cls):
+    def _recording(cls, offsets=None):
+        """Views projected through the true mounts. With ``offsets``, the
+        arm's true joint angles are each reading plus its offset."""
         from almond_axol.camera_calibration.poses import head_board_poses, wrist_poses
         from almond_axol.camera_calibration.recording import Frame, Recording
 
@@ -290,9 +306,11 @@ class ProcedureTest(unittest.TestCase):
                 )
                 for pose in found:
                     stamp += 1
-                    camera = (
-                        cls.tree.fk("root", f"{side}_w2", pose.joints) @ cls.truth[key]
-                    )
+                    true = {
+                        n: v + (offsets or {}).get(n, 0.0)
+                        for n, v in pose.joints.items()
+                    }
+                    camera = cls.tree.fk("root", f"{side}_w2", true) @ cls.truth[key]
                     det = cls._detect(cls.lenses[key], camera, board)
                     if det is not None:
                         frames[key].append(
@@ -397,6 +415,53 @@ class ProcedureTest(unittest.TestCase):
             mm, deg = change(true, mounts[key])
             self.assertLess(mm, 0.05, key)
             self.assertLess(deg, 0.01, key)
+
+    def test_the_fit_finds_joint_offsets(self) -> None:
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        mounts, solution = fit(
+            self.offset_recording, self.board, self.tree, self.arm_joints
+        )
+        fitted = solution.joint_offsets
+        # Shoulder 1 and wrist 3 are not fitted.
+        for side in ("left", "right"):
+            self.assertNotIn(self.arm_joints[side][0], fitted)
+            self.assertNotIn(self.arm_joints[side][6], fitted)
+        self.assertEqual(len(fitted), 10)
+        for name, value in fitted.items():
+            self.assertAlmostEqual(
+                np.degrees(value), np.degrees(self.offsets.get(name, 0.0)), delta=0.02
+            )
+        for key, true in self.truth.items():
+            mm, deg = change(true, mounts[key])
+            self.assertLess(mm, 0.5, key)
+            self.assertLess(deg, 0.05, key)
+        # Without the offsets, no mount fits every view.
+        _mounts, plain = fit(self.offset_recording, self.board, self.tree)
+        self.assertEqual(plain.joint_offsets, {})
+        self.assertGreater(plain.cameras["right_wrist"].rms_px, 2.0)
+        # With none to find, the fitted offsets stay at zero.
+        _mounts, clean = fit(self.recording, self.board, self.tree, self.arm_joints)
+        for name, value in clean.joint_offsets.items():
+            self.assertLess(abs(np.degrees(value)), 0.01, name)
+
+    def test_the_checks_apply_the_joint_offsets(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            Rig,
+            camera_errors,
+            placements,
+        )
+
+        for offsets, worst in ((self.offsets, 0.05), ({}, 2.0)):
+            rig = Rig(self.tree, self.truth, self.stereo, offsets)
+            places = placements(rig, self.offset_recording, self.board)
+            errors = camera_errors(rig, self.offset_recording, self.board, places)
+            p95 = errors["right_wrist"]["p95_px"]
+            if offsets:
+                self.assertLess(p95, worst)
+            else:
+                self.assertGreater(p95, worst)
 
     def test_the_checks_see_no_error_with_the_true_values(self) -> None:
         from almond_axol.camera_calibration.checks import (
@@ -504,6 +569,32 @@ class JudgeTest(unittest.TestCase):
         )
         failed = {(c.name, c.camera) for c in bad.checks if c.passed is False}
         self.assertIn(("reprojection median", "head_left"), failed)
+        offsets = judge(
+            ProcedureLimits(),
+            errors_b={c: good for c in cameras},
+            counts_a={c: views for c in cameras},
+            counts_b={c: views for c in cameras},
+            cross_a=pair,
+            cross_b=pair,
+            mounts_a=mounts,
+            mounts_b=mounts,
+            cad=mounts,
+            cameras=cameras,
+            offsets_a={"left_s2_0": np.radians(0.8), "left_e1_0": np.radians(6.0)},
+            offsets_b={"left_s2_0": np.radians(0.7)},
+            joint_labels={
+                "left_s2_0": ("left", "shoulder 2"),
+                "left_e1_0": ("left", "elbow"),
+            },
+        )
+        checks = {c.name: c for c in offsets.checks if c.camera == "left arm"}
+        self.assertTrue(checks["joint offset: shoulder 2"].passed)
+        self.assertEqual(
+            checks["joint offset: shoulder 2"].value,
+            "+0.80 deg, +0.70 deg from B alone",
+        )
+        self.assertFalse(checks["joint offset: elbow"].passed)
+        self.assertEqual(checks["joint offset: elbow"].value, "+6.00 deg")
         self.assertIn(("distinct poses A / B", "left_wrist"), failed)
         self.assertIn(("repeatability: translation", "head pair"), failed)
         self.assertFalse(bad.passed)

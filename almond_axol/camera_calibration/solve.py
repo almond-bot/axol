@@ -16,6 +16,11 @@ and one round of rejecting views that disagree with the rest. A placement is
 tied to the robot only through wrist views, so the head camera is solved from
 placements a wrist camera also saw.
 
+With a :class:`JointFit`, the solve also finds a zero offset for some arm
+joints (corrected position = reading + offset). A joint that reads a fixed
+angle off moves the wrist camera differently in every pose, so without the
+offsets no single camera mount fits every view.
+
 A camera passes when it has enough views, small reprojection error, enough
 variety in how its mount turned (wrist cameras), and a result close to CAD
 (a result far from CAD means a bad view or a loose mount, not a real offset).
@@ -23,7 +28,9 @@ variety in how its mount turned (wrist cameras), and a result close to CAD
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -35,6 +42,13 @@ from .optics import Lens
 _OUTLIER_FACTOR = 3.0
 _OUTLIER_FLOOR_PX = 2.0
 _HUBER_PX = 1.0
+# A weak pull of each joint offset toward zero: one pixel of error per degree.
+# A joint seen in many views moves hundreds of corners by pixels per degree,
+# so this only settles offsets the views barely constrain.
+_OFFSET_PRIOR_DEG = 1.0
+# Mount poses kept per set of joint offsets tried (the solver's Jacobian tries
+# one offset at a time, so this covers a whole step).
+_MOUNT_CACHE = 64
 
 
 @dataclass(frozen=True)
@@ -57,9 +71,25 @@ class View:
 
     camera: str  # CameraSpec.key
     placement: int
-    mount_pose: np.ndarray  # the camera's mount in root (4x4)
+    mount_pose: np.ndarray  # the camera's mount in root (4x4), from the readings
     detection: Detection
     capture: int = -1
+    # The joint readings behind ``mount_pose`` (a wrist camera's view), for a
+    # solve that fits joint offsets.
+    joints: Mapping[str, float] | None = None
+
+
+@dataclass(frozen=True)
+class JointFit:
+    """Joints whose zero offset the solve fits with the camera mounts.
+
+    ``tree.fk(base, tip, joints)`` gives a link's pose (the URDF). Leave out
+    a joint whose offset the views can't tell from something else: the last
+    joint before a camera turns it as a different camera mount would.
+    """
+
+    tree: Any
+    names: tuple[str, ...]
 
 
 @dataclass
@@ -104,6 +134,8 @@ class Solution:
     placements: dict[int, np.ndarray]
     # Per input view: its RMS error (px), NaN if it wasn't used.
     view_rms: list[float]
+    # Fitted joint offsets (rad), by joint name; empty without a JointFit.
+    joint_offsets: dict[str, float] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -151,8 +183,20 @@ def _difference(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
     return dt, float(np.degrees(angle))
 
 
+@dataclass
+class _State:
+    """One point of the solve: camera mounts, placements, joint offsets and
+    each view's mount pose with those offsets."""
+
+    cams: dict[str, np.ndarray]
+    places: dict[int, np.ndarray]
+    offsets: dict[str, float]
+    mounts: list[np.ndarray]
+
+
 class _Problem:
-    """The least-squares problem over the cameras and placements in use."""
+    """The least-squares problem over the cameras, placements and joint
+    offsets in use."""
 
     def __init__(
         self,
@@ -161,6 +205,8 @@ class _Problem:
         board: Board,
         cameras: dict[str, np.ndarray],
         placements: dict[int, np.ndarray],
+        joints: JointFit | None = None,
+        offsets: Mapping[str, float] | None = None,
     ) -> None:
         self.specs = specs
         self.views = views
@@ -169,13 +215,44 @@ class _Problem:
         self.cam0 = cameras
         self.place0 = placements
         self.points = [board.points[v.detection.ids] for v in views]
+        self.joints = joints
+        self.joint_keys = tuple(joints.names) if joints is not None else ()
+        offsets = offsets or {}
+        self.offset0 = np.array([float(offsets.get(n, 0.0)) for n in self.joint_keys])
+        # The views whose mount moves with the fitted joints.
+        self.moving = [
+            i
+            for i, v in enumerate(views)
+            if joints is not None
+            and v.joints is not None
+            and specs[v.camera].moves
+            and any(n in v.joints for n in self.joint_keys)
+        ]
+        self._mounts: dict[bytes, list[np.ndarray]] = {}
 
     def n_params(self) -> int:
-        return 6 * (len(self.cam_keys) + len(self.place_keys))
+        return 6 * (len(self.cam_keys) + len(self.place_keys)) + len(self.joint_keys)
 
-    def unpack(
-        self, x: np.ndarray
-    ) -> tuple[dict[str, np.ndarray], dict[int, np.ndarray]]:
+    def _mount_poses(self, offsets: np.ndarray) -> list[np.ndarray]:
+        """Each view's mount pose with ``offsets`` added to its readings."""
+        key = offsets.tobytes()
+        cached = self._mounts.get(key)
+        if cached is not None:
+            return cached
+        out = [v.mount_pose for v in self.views]
+        if self.joints is not None and np.any(offsets != 0.0):
+            add = dict(zip(self.joint_keys, offsets.tolist(), strict=True))
+            for i in self.moving:
+                view = self.views[i]
+                assert view.joints is not None
+                q = {n: v + add.get(n, 0.0) for n, v in view.joints.items()}
+                out[i] = self.joints.tree.fk("root", self.specs[view.camera].mount, q)
+        if len(self._mounts) >= _MOUNT_CACHE:
+            self._mounts.clear()
+        self._mounts[key] = out
+        return out
+
+    def unpack(self, x: np.ndarray) -> _State:
         def pose(base: np.ndarray, block: np.ndarray) -> np.ndarray:
             out = base.copy()
             out[:3, :3] = base[:3, :3] @ _exp(block[:3])
@@ -191,25 +268,33 @@ class _Problem:
             key: pose(self.place0[key], x[6 * (n + j) : 6 * (n + j) + 6])
             for j, key in enumerate(self.place_keys)
         }
-        return cams, places
+        first = 6 * (n + len(self.place_keys))
+        offsets = self.offset0 + x[first : first + len(self.joint_keys)]
+        return _State(
+            cams,
+            places,
+            dict(zip(self.joint_keys, offsets.tolist(), strict=True)),
+            self._mount_poses(offsets),
+        )
 
-    def view_residuals(
-        self, cams: dict[str, np.ndarray], places: dict[int, np.ndarray], i: int
-    ) -> np.ndarray:
+    def view_residuals(self, state: _State, i: int) -> np.ndarray:
         view = self.views[i]
-        root_cam = view.mount_pose @ cams[view.camera]
-        cam_board = np.linalg.inv(root_cam) @ places[view.placement]
+        root_cam = state.mounts[i] @ state.cams[view.camera]
+        cam_board = np.linalg.inv(root_cam) @ state.places[view.placement]
         pts = self.points[i] @ cam_board[:3, :3].T + cam_board[:3, 3]
         projected = self.specs[view.camera].lens.project(pts)
         return (projected - view.detection.pixels).reshape(-1)
 
     def residuals(self, x: np.ndarray) -> np.ndarray:
-        cams, places = self.unpack(x)
+        state = self.unpack(x)
+        prior = np.degrees(np.array([state.offsets[n] for n in self.joint_keys])) * (
+            _HUBER_PX / _OFFSET_PRIOR_DEG
+        )
         return np.concatenate(
-            [self.view_residuals(cams, places, i) for i in range(len(self.views))]
+            [self.view_residuals(state, i) for i in range(len(self.views))] + [prior]
         )
 
-    def solve(self) -> np.ndarray:
+    def solve(self) -> _State:
         from scipy.optimize import least_squares
 
         result = least_squares(
@@ -222,7 +307,7 @@ class _Problem:
             tr_solver="exact",
             max_nfev=100,
         )
-        return result.x
+        return self.unpack(result.x)
 
 
 def _initial(
@@ -266,17 +351,20 @@ def _refine(
     board: Board,
     cameras: dict[str, np.ndarray],
     placements: dict[int, np.ndarray],
-) -> tuple[_Problem, dict[str, np.ndarray], dict[int, np.ndarray]]:
-    """One least-squares solve over ``views``; returns the solved poses."""
+    joints: JointFit | None = None,
+    offsets: Mapping[str, float] | None = None,
+) -> tuple[_Problem, _State]:
+    """One least-squares solve over ``views``; returns the solved state."""
     problem = _Problem(
         specs,
         views,
         board,
         {k: cameras[k] for k in {v.camera for v in views}},
         {k: placements[k] for k in {v.placement for v in views}},
+        joints,
+        offsets,
     )
-    cams, places = problem.unpack(problem.solve())
-    return problem, cams, places
+    return problem, problem.solve()
 
 
 def solve(
@@ -284,13 +372,18 @@ def solve(
     views: list[View],
     board: Board,
     limits: Limits | None = None,
+    joints: JointFit | None = None,
 ) -> Solution:
-    """Each camera's pose in its mount, with the pass/fail checks."""
+    """Each camera's pose in its mount, with the pass/fail checks.
+
+    With ``joints``, the named joints' zero offsets are fitted too.
+    """
     limits = limits or Limits()
     cameras = {key: spec.cad.copy() for key, spec in specs.items()}
     used, placements, board_in_camera = _initial(specs, views, board, cameras)
     rejected: list[View] = []
     view_rms = {id(v): float("nan") for v in views}
+    offsets: dict[str, float] = {n: 0.0 for n in joints.names} if joints else {}
 
     # The wrist cameras and placements first; then each fixed camera starts
     # from its own view of those placements. A fixed camera far from the
@@ -298,9 +391,12 @@ def solve(
     # this close start.
     wrist = [v for v in used if specs[v.camera].moves]
     if wrist:
-        _problem, cams, places = _refine(specs, wrist, board, cameras, placements)
-        cameras.update(cams)
-        placements.update(places)
+        _problem, state = _refine(
+            specs, wrist, board, cameras, placements, joints, offsets
+        )
+        cameras.update(state.cams)
+        placements.update(state.places)
+        offsets.update(state.offsets)
     for key, spec in specs.items():
         seen = [
             placements[v.placement] @ np.linalg.inv(board_in_camera[id(v)])
@@ -313,12 +409,15 @@ def solve(
     for _round in range(2):
         if not used or not placements:
             break
-        problem, cams, places = _refine(specs, used, board, cameras, placements)
-        cameras.update(cams)
-        placements.update(places)
+        problem, state = _refine(
+            specs, used, board, cameras, placements, joints, offsets
+        )
+        cameras.update(state.cams)
+        placements.update(state.places)
+        offsets.update(state.offsets)
         rms = []
         for i, _view in enumerate(used):
-            r = problem.view_residuals(cams, places, i).reshape(-1, 2)
+            r = problem.view_residuals(state, i).reshape(-1, 2)
             rms.append(float(np.sqrt(np.mean(np.sum(r * r, axis=1)))))
         for view, value in zip(used, rms, strict=True):
             view_rms[id(view)] = value
@@ -387,6 +486,7 @@ def solve(
         cameras=results,
         placements=placements,
         view_rms=[view_rms[id(v)] for v in views],
+        joint_offsets=offsets,
     )
 
 

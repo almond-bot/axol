@@ -2355,6 +2355,81 @@ class CalibrationExpiryTest(unittest.TestCase):
         self.assertEqual(meta["calibration"]["due_at"], "2999-01-01T00:00:00Z")
 
 
+class JointOffsetEpisodeTest(unittest.TestCase):
+    """The calibration file's joint offsets are added to every arm joint
+    position an episode writes, and named in its metadata."""
+
+    tearDown = SessionTest.tearDown
+    _record = SessionTest._record
+    _record_and_check = SessionTest._record_and_check
+
+    def setUp(self) -> None:
+        SessionTest.setUp(self)  # type: ignore[arg-type]
+
+    def test_offsets_move_joint_states_tf_and_the_end_effector(self) -> None:
+        import json
+
+        from almond_axol.camera_calibration.file import write
+
+        left = self.scene.arm_joints["left"]
+        right = self.scene.arm_joints["right"]
+        offsets = {left[1]: 0.02, right[4]: -0.03}
+        write(
+            _calibration_doc(self.scene, joint_offsets_rad=offsets),
+            Path(self._tmp.name) / "camera_calibration.json",
+        )
+        self._record_and_check(set(self.readers))
+        path = self.root / "episode_000000.mcap"
+        states, tf, ee = [], {}, []
+        for msg in read_ros2_messages(str(path)):
+            topic = msg.channel.topic
+            if topic == "/joint_states":
+                states.append(msg.ros_msg)
+            elif topic == "/tf":
+                for t in msg.ros_msg.transforms:
+                    tf.setdefault(t.child_frame_id, []).append(t)
+            elif topic == "/ee_pose/left":
+                ee.append(msg.ros_msg)
+        # Every raw position in a row is the same (see SessionTest._record).
+        for state in states[:5]:
+            q = dict(zip(state.name, state.position, strict=True))
+            raw = q[left[0]]
+            self.assertAlmostEqual(q[left[1]], raw + 0.02, places=9)
+            self.assertAlmostEqual(q[right[4]], raw - 0.03, places=9)
+            self.assertAlmostEqual(q[right[0]], raw, places=9)
+            self.assertAlmostEqual(q["left_gripper"], raw, places=9)
+        # /tf turns the joint by its corrected position.
+        joint = self.scene.tree.joints[left[1]]
+        state = dict(zip(states[3].name, states[3].position, strict=True))
+        expected = joint.transform(state[left[1]])
+        sent = tf[joint.child][3].transform.rotation
+        np.testing.assert_allclose(
+            [sent.x, sent.y, sent.z, sent.w],
+            quaternion_xyzw(expected[:3, :3]),
+            atol=1e-6,
+        )
+        # The end effector follows the corrected joints.
+        values = {n: state[n] for n in left}
+        tool = self.scene.tree.fk(
+            self.scene.ee_base(), self.scene.ee_links()["left"], values
+        )
+        position = ee[3].pose.position
+        tools = {m: t for m, _, t in self.scene.tool_frames()}
+        tip = tool @ tools.get(self.scene.ee_links()["left"], np.eye(4))
+        np.testing.assert_allclose(
+            [position.x, position.y, position.z], tip[:3, 3], atol=1e-6
+        )
+        with path.open("rb") as f:
+            meta = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+        self.assertEqual(json.loads(meta["calibration"]["joint_offsets_rad"]), offsets)
+
+    def test_without_a_file_nothing_is_added(self) -> None:
+        self._record_and_check(set(self.readers))
+        with (self.root / "episode_000000.mcap").open("rb") as f:
+            meta = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+        self.assertEqual(meta["calibration"]["joint_offsets_rad"], "{}")
+
+
 class JointZeroEpisodeTest(unittest.TestCase):
     """Episodes name the zeroing each arm is on, attach the zeroing record,
     and say when an arm was re-zeroed after the camera calibration."""

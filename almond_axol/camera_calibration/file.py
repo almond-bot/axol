@@ -16,7 +16,8 @@ of every episode. It is JSON::
          "translation_m": [0.07, 0.03, 0.41],
          "rotation_xyzw": [-0.61, 0.61, -0.36, 0.36],
          "camera_serial": 41234567}
-      ]
+      ],
+      "joint_offsets_rad": {"left_s2_0": 0.0141, "right_e2_0": -0.0201}
     }
 
 Each transform is the child frame's pose in the parent frame (it maps child
@@ -28,8 +29,12 @@ measured frames are listed; everything else comes from the URDF.
 whose camera has since been swapped is not used. ``due_at`` (optional) is when
 the calibration expires: after it, the file is not used.
 ``intrinsics_validation`` (optional) is the factory intrinsics check's numbers
-and its ``result`` (``PASS`` or ``FAIL``); episodes record the result. Other
-keys (the board, the per-camera report) are informational.
+and its ``result`` (``PASS`` or ``FAIL``); episodes record the result.
+``joint_offsets_rad`` (optional) is a zero offset per arm joint, by its
+``/joint_states`` name: corrected position = reported position + offset. The
+wrist camera mounts were fitted with them, so the recorder applies them to
+every joint position it writes. Other keys (the board, the per-camera report)
+are informational.
 """
 
 from __future__ import annotations
@@ -55,6 +60,8 @@ REPORTS_DIR = Path.home() / ".almond" / "camera_calibration"
 _UNIT_TOLERANCE = 1e-3
 # How long a calibration stays valid unless the file says otherwise (days).
 VALID_DAYS = 30
+# A joint offset larger than this is a broken file, not a measurement (rad).
+MAX_JOINT_OFFSET_RAD = math.radians(10.0)
 
 
 class CalibrationFileError(ValueError):
@@ -99,6 +106,8 @@ class CameraCalibration:
     # file's whole ``intrinsics_validation`` block; empty when it has none.
     intrinsics_validation: str = ""
     intrinsics_validation_block: Mapping[str, Any] = field(default_factory=dict)
+    # Joint offsets (rad) by /joint_states name: corrected = reported + offset.
+    joint_offsets: Mapping[str, float] = field(default_factory=dict)
 
     def problem_for(
         self, robot_serial: str | None, now: datetime | None = None
@@ -250,8 +259,35 @@ def parse(raw: bytes, path: Path) -> CameraCalibration:
         sha256=hashlib.sha256(raw).hexdigest(),
         due_at=due_at,
         joint_zero=_joint_zero(doc.get("joint_zero")),
+        joint_offsets=_joint_offsets(doc.get("joint_offsets_rad"), path),
         **_intrinsics_validation(doc.get("intrinsics_validation")),
     )
+
+
+def _joint_offsets(value: Any, path: Path) -> dict[str, float]:
+    """``{joint: offset (rad)}`` from a file's ``joint_offsets_rad``."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise CalibrationFileError(f"{path.name}: joint_offsets_rad is not an object")
+    out: dict[str, float] = {}
+    for name, offset in value.items():
+        try:
+            number = float(offset)
+        except (TypeError, ValueError):
+            number = math.nan
+        if not math.isfinite(number):
+            raise CalibrationFileError(
+                f"{path.name}: joint_offsets_rad.{name} is not a number"
+            )
+        if abs(number) > MAX_JOINT_OFFSET_RAD:
+            raise CalibrationFileError(
+                f"{path.name}: joint_offsets_rad.{name} is "
+                f"{math.degrees(number):.1f} degrees, more than "
+                f"{math.degrees(MAX_JOINT_OFFSET_RAD):.0f}"
+            )
+        out[str(name)] = number
+    return out
 
 
 def _intrinsics_validation(value: Any) -> dict[str, Any]:

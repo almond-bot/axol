@@ -1432,7 +1432,11 @@ def solve_recordings(
     collect: Any = None,
 ) -> Any:
     """Run the procedure (fit A, check B, save the file on PASS) on the two
-    recordings a session saved in ``folder``, without the robot."""
+    recordings a session saved in ``folder``, without the robot.
+
+    ``folder`` is where a run recorded (``episode_*.mcap``) or an evidence
+    package (``recording_A.mcap`` and ``recording_B.mcap``, which stay in it).
+    """
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot.identity import hub_serial
@@ -1441,6 +1445,10 @@ def solve_recordings(
 
     folder = Path(folder).expanduser()
     paths = sorted(folder.glob("episode_*.mcap"))
+    stored = [folder / "recording_A.mcap", folder / "recording_B.mcap"]
+    keep = len(paths) < 2 and all(p.is_file() for p in stored)
+    if keep:
+        paths = stored
     if len(paths) < 2:
         raise StopRun(
             f"Expected two recordings in {folder}, found {len(paths)}.",
@@ -1468,4 +1476,5 @@ def solve_recordings(
             "image_mode_setting": f"{collect.dataset_resolution} {collect.fps} fps {codec}"
         },
         progress=say,
+        keep_recordings=keep,
     )

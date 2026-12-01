@@ -225,6 +225,33 @@ class FileTest(unittest.TestCase):
                 calfile.parse(raw, path)
             self.assertIn(message, str(ctx.exception))
 
+    def test_joint_offsets(self) -> None:
+        offsets = {"left_s2_0": 0.014, "right_e2_0": -0.02}
+        loaded = calfile.parse(
+            json.dumps(self._doc(joint_offsets_rad=offsets)).encode(), Path("x.json")
+        )
+        self.assertEqual(dict(loaded.joint_offsets), offsets)
+        self.assertEqual(
+            dict(
+                calfile.parse(
+                    json.dumps(self._doc()).encode(), Path("x.json")
+                ).joint_offsets
+            ),
+            {},
+        )
+        for value, message in (
+            ([0.1], "not an object"),
+            ({"left_s2_0": "a"}, "left_s2_0 is not a number"),
+            ({"left_s2_0": None}, "left_s2_0 is not a number"),
+            ({"left_s2_0": 0.5}, "28.6 degrees, more than 10"),
+        ):
+            with self.assertRaises(calfile.CalibrationFileError) as ctx:
+                calfile.parse(
+                    json.dumps(self._doc(joint_offsets_rad=value)).encode(),
+                    Path("x.json"),
+                )
+            self.assertIn(message, str(ctx.exception))
+
     def test_failed_calibration_is_not_used(self) -> None:
         loaded = calfile.parse(
             json.dumps(self._doc(status="fail")).encode(), Path("x.json")

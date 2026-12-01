@@ -5,7 +5,8 @@
 - encoded video access units (one per camera exposure) -> ``<camera>/video``
   and ``<camera>/camera_info``, both stamped with the exposure time;
 - 240 Hz joint ring rows -> ``/joint_states``, the arm joints on ``/tf``,
-  and the measured end-effector poses;
+  and the measured end-effector poses, each with the calibration file's
+  joint offsets added (see :func:`.mounts.joint_offsets`);
 - 120 Hz tick ring rows -> ``/joint_command``, the commanded end-effector
   poses, the headset input, and Jelly's odometry, wheels, lift and drive
   command.
@@ -38,7 +39,7 @@ from .rings import (
     mode_name,
     tick_ring_keys,
 )
-from .mounts import EpisodeFrames, resolve
+from .mounts import EpisodeFrames, joint_offsets, resolve
 from .scene import BASE_JOINTS, LIFT_JOINT, VR_FRAME, CameraSource, Scene
 from .urdf_tree import pose7, quaternion_xyzw
 from .writer import EpisodeFile
@@ -112,6 +113,15 @@ class EpisodeRecording:
 
         self._joint_names = scene.joint_state_names()
         self._joint_cols = np.array(scene.joint_columns(), dtype=np.int64)
+        # The calibration's joint offsets on the 16-joint vector (Joint order,
+        # left then right), or None when there are none.
+        self.joint_offsets = joint_offsets(scene, self.frames)
+        self._offsets: np.ndarray | None = None
+        if self.joint_offsets:
+            self._offsets = np.zeros(2 * _N)
+            for s, side in enumerate(SIDES):
+                for i, name in enumerate(scene.arm_joints[side]):
+                    self._offsets[s * _N + i] = self.joint_offsets.get(name, 0.0)
         self._arm_tf = [scene.tree.joints[n] for n in scene.arm_tf_joints()]
         self._ee_links = scene.ee_links()
         self._ee_base = scene.ee_base()
@@ -349,6 +359,8 @@ class EpisodeRecording:
         for row in rows:
             ts = float(row[0])
             positions = row[self._pos0 : self._pos0 + 2 * _N]
+            if self._offsets is not None:
+                positions = positions + self._offsets
             velocities = row[self._vel0 : self._vel0 + 2 * _N]
             efforts = row[self._trq0 : self._trq0 + 2 * _N]
             stamp = self.stamp(ts)

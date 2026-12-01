@@ -65,6 +65,9 @@ class ProcedureLimits:
     # loose mount or a bad view, not a real offset.
     max_cad_mm: float = 25.0
     max_cad_deg: float = 6.0
+    # A sanity bound on each fitted joint offset (not in the procedure): this
+    # far means the joint was zeroed at the wrong place.
+    max_joint_offset_deg: float = 5.0
 
 
 @dataclass
@@ -151,10 +154,13 @@ class Rig:
         tree: Any,
         mounts: Mapping[str, np.ndarray],
         stereo: np.ndarray,
+        offsets: Mapping[str, float] | None = None,
     ) -> None:
         self.tree = tree
         self.mounts = dict(mounts)  # head, left_wrist, right_wrist (camera in mount)
         self.stereo = stereo
+        # Joint offsets (rad): corrected position = reading + offset.
+        self.offsets = dict(offsets or {})
 
     def camera(self, key: str, joints: Mapping[str, float]) -> np.ndarray:
         if key == "head_left":
@@ -162,6 +168,8 @@ class Rig:
         if key == "head_right":
             return self.mounts["head"] @ self.stereo
         side = key.split("_", 1)[0]
+        if self.offsets:
+            joints = {n: v + self.offsets.get(n, 0.0) for n, v in joints.items()}
         return self.tree.fk("root", f"{side}_w2", joints) @ self.mounts[key]
 
 
@@ -433,6 +441,9 @@ def judge(
     mounts_b: Mapping[str, np.ndarray],
     cad: Mapping[str, np.ndarray],
     cameras: Iterable[str],
+    offsets_a: Mapping[str, float] | None = None,
+    offsets_b: Mapping[str, float] | None = None,
+    joint_labels: Mapping[str, tuple[str, str]] | None = None,
 ) -> Outcome:
     out = Outcome()
     L = limits
@@ -576,6 +587,23 @@ def judge(
         f"<= {L.repeat_baseline_pct}%",
         True,
     )
+    labels = joint_labels or {}
+    for name, value in (offsets_a or {}).items():
+        side, label = labels.get(name, ("", name))
+        deg = math.degrees(value)
+        alone = (offsets_b or {}).get(name)
+        text = f"{deg:+.2f} deg" + (
+            f", {math.degrees(alone):+.2f} deg from B alone"
+            if alone is not None
+            else ""
+        )
+        out.add(
+            f"joint offset: {label}",
+            f"{side} arm" if side else "arm",
+            text,
+            f"<= {L.max_joint_offset_deg} deg",
+            abs(deg) <= L.max_joint_offset_deg,
+        )
     return out
 
 

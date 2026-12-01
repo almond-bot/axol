@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import logging
 import math
 import multiprocessing
@@ -703,7 +704,7 @@ def calibration_metadata(
     """
     import hashlib
 
-    from .mounts import resolve
+    from .mounts import joint_offsets, resolve
 
     if frames is None:
         frames = resolve(scene)
@@ -732,9 +733,10 @@ def calibration_metadata(
             f"{renamed.get(child, child)}={src}" for child, src in sources.items()
         ),
         "urdf_sha256": scene.urdf_sha256,
-        # No joint offsets are applied: joint positions come from the arms'
-        # own end-stop zeros (see the joint_zero record).
-        "joint_offsets_rad": "{}",
+        # The calibration file's joint offsets added to every arm joint
+        # position written (rad, by /joint_states name), so raw readings can
+        # be recovered; "{}" when none were added.
+        "joint_offsets_rad": json.dumps(joint_offsets(scene, frames), sort_keys=True),
         "intrinsics": "ZED factory calibration",
         # The calibration's check of the factory intrinsics and head stereo
         # (PASS or FAIL; empty without a calibration or with a file that

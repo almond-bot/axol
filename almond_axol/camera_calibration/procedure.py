@@ -1,7 +1,8 @@
 """The calibration procedure, from two recordings to a package and a file.
 
 1. Fit Recording A: each camera's pose on the robot (the head camera's left
-   eye in ``root``, each wrist camera in its arm's last link).
+   eye in ``root``, each wrist camera in its arm's last link) and a zero
+   offset for each arm joint the views can measure (see :data:`OFFSET_JOINTS`).
 2. Lock the fitted values (``locked_A.json``, with A's SHA-256) before
    Recording B is examined.
 3. Check Recording B with A's values held fixed (:mod:`.checks`), and fit B
@@ -17,7 +18,7 @@ The same code runs on recordings from a robot and from the sim.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,7 +42,7 @@ from .checks import (
 from .file import document, due_after, transform_entry, utc_text, write
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
 from .recording import Recording, read
-from .solve import CameraSpec, Limits, View, solve
+from .solve import CameraSpec, JointFit, Limits, View, solve
 
 _logger = logging.getLogger(__name__)
 
@@ -67,6 +68,23 @@ _CAMERA_OF = {
     "left_wrist": "left_wrist",
     "right_wrist": "right_wrist",
 }
+# The arm joints whose zero offset is fitted, by their place in the arm
+# (0 is shoulder 1): shoulder 2, shoulder 3, the elbow, wrist 1 and wrist 2.
+# Shoulder 1 is left out: both arms turn it about one shared line, so turning
+# it moves the arms as turning the board and the head camera the other way
+# would. Wrist 3 is left out: it turns the wrist camera as a different camera
+# mount would.
+OFFSET_JOINTS = (1, 2, 3, 4, 5)
+# Each arm joint's name, by its place in the arm.
+_JOINT_LABELS = (
+    "shoulder 1",
+    "shoulder 2",
+    "shoulder 3",
+    "elbow",
+    "wrist 1",
+    "wrist 2",
+    "wrist 3",
+)
 
 
 @dataclass
@@ -80,6 +98,8 @@ class SessionResult:
     notes: list[str] = field(default_factory=list)
     # The factory intrinsics check's block (see checks.intrinsics_validation).
     intrinsics: dict[str, Any] = field(default_factory=dict)
+    # Fitted joint offsets (rad) by joint name: corrected = reading + offset.
+    joint_offsets: dict[str, float] = field(default_factory=dict)
 
 
 def specs_for(recording: Recording, tree: Any) -> dict[str, CameraSpec]:
@@ -102,11 +122,48 @@ def specs_for(recording: Recording, tree: Any) -> dict[str, CameraSpec]:
     return specs
 
 
+def joint_labels(
+    arm_joints: Mapping[str, Sequence[str]],
+) -> dict[str, tuple[str, str]]:
+    """``{joint name: (side, "shoulder 2")}`` for every arm joint."""
+    return {
+        name: (side, _JOINT_LABELS[i])
+        for side, names in arm_joints.items()
+        for i, name in enumerate(names)
+        if i < len(_JOINT_LABELS)
+    }
+
+
+def offset_joints(
+    arm_joints: Mapping[str, Sequence[str]], sides: Sequence[str]
+) -> tuple[str, ...]:
+    """The joints of ``sides`` whose zero offset is fitted."""
+    return tuple(
+        arm_joints[side][i]
+        for side in sides
+        if side in arm_joints
+        for i in OFFSET_JOINTS
+        if i < len(arm_joints[side])
+    )
+
+
 def fit(
-    recording: Recording, board: Board, tree: Any
+    recording: Recording,
+    board: Board,
+    tree: Any,
+    arm_joints: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[dict[str, np.ndarray], Any]:
-    """Each camera's pose in its mount from one recording's table views."""
+    """Each camera's pose in its mount from one recording's table views.
+
+    With ``arm_joints``, the joint offsets of each arm with a wrist camera are
+    fitted too (``solution.joint_offsets``).
+    """
     specs = specs_for(recording, tree)
+    joints = None
+    if arm_joints:
+        sides = [s for s in ("left", "right") if f"{s}_wrist" in specs]
+        names = offset_joints(arm_joints, sides)
+        joints = JointFit(tree, names) if names else None
     views: list[View] = []
     for camera, key in _SPEC_OF.items():
         if key not in specs:
@@ -122,9 +179,12 @@ def fit(
                     continue
                 seen.add(frame.placement)
                 pose = np.eye(4)
-            else:
-                pose = tree.fk("root", mount, frame.joints)
-            views.append(View(key, frame.placement, pose, frame.detection))
+                views.append(View(key, frame.placement, pose, frame.detection))
+                continue
+            pose = tree.fk("root", mount, frame.joints)
+            views.append(
+                View(key, frame.placement, pose, frame.detection, joints=frame.joints)
+            )
     loose = Limits(
         min_wrist_views=1,
         min_head_views=1,
@@ -134,7 +194,7 @@ def fit(
         max_change_deg=1e9,
         min_turn_deg=0.0,
     )
-    solution = solve(specs, views, board, loose)
+    solution = solve(specs, views, board, loose, joints)
     mounts = {
         key: result.transform
         for key, result in solution.cameras.items()
@@ -165,8 +225,13 @@ def run(
     identity: Mapping[str, Any] | None = None,
     truth: Mapping[str, np.ndarray] | None = None,
     progress: Callable[[str], None] = print,
+    keep_recordings: bool = False,
 ) -> SessionResult:
-    """Fit A, lock it, check B, write the package (and the file on PASS)."""
+    """Fit A, lock it, check B, write the package (and the file on PASS).
+
+    ``keep_recordings`` leaves the recordings where they are (they belong to
+    another package); otherwise they are moved into this one.
+    """
     limits = limits or ProcedureLimits()
     now = datetime.now(UTC).replace(microsecond=0)
     calibration_id = next_id(robot_serial, now, packages)
@@ -178,7 +243,8 @@ def run(
     progress("Reading Recording A")
     rec_a = read(path_a, board, arm_joints=dict(arm_joints), progress=progress)
     progress("Fitting Recording A")
-    mounts_a, solution_a = fit(rec_a, board, tree)
+    mounts_a, solution_a = fit(rec_a, board, tree, arm_joints)
+    offsets_a = dict(solution_a.joint_offsets)
     locked = {
         "calibration_id": calibration_id,
         "locked_at": utc_text(datetime.now(UTC)),
@@ -188,6 +254,7 @@ def run(
             key: transform_entry(_MOUNTS[key], _FRAMES[key], value)
             for key, value in mounts_a.items()
         },
+        "joint_offsets_rad": offsets_a,
         "intrinsics": rec_a.intrinsics,
         "stereo": None if rec_a.stereo is None else rec_a.stereo.tolist(),
     }
@@ -197,7 +264,7 @@ def run(
     progress("Reading Recording B")
     rec_b = read(path_b, board, arm_joints=dict(arm_joints), progress=progress)
     stereo = rec_a.stereo if rec_a.stereo is not None else np.eye(4)
-    rig = Rig(tree, mounts_a, stereo)
+    rig = Rig(tree, mounts_a, stereo, offsets_a)
     places = placements(rig, rec_b, board)
     errors_b = camera_errors(rig, rec_b, board, places)
     counts_a = view_counts(rec_a, board)
@@ -205,7 +272,8 @@ def run(
     cross_a = cross_camera(rec_a, board, stereo) if "head_right" in rec_a.lenses else {}
     cross_b = cross_camera(rec_b, board, stereo) if "head_right" in rec_b.lenses else {}
     progress("Fitting Recording B on its own, for the repeatability check")
-    mounts_b, _solution_b = fit(rec_b, board, tree)
+    mounts_b, solution_b = fit(rec_b, board, tree, arm_joints)
+    offsets_b = dict(solution_b.joint_offsets)
     cad = {key: tree.fk(_MOUNTS[key], _FRAMES[key], {}) for key in _FRAMES}
     cameras = [
         c
@@ -223,6 +291,9 @@ def run(
         mounts_b=mounts_b,
         cad=cad,
         cameras=cameras,
+        offsets_a=offsets_a,
+        offsets_b=offsets_b,
+        joint_labels=joint_labels(arm_joints),
     )
     progress("Checking the factory intrinsics on Recording B")
     lens_b = lens_errors(rec_b, board)
@@ -250,8 +321,12 @@ def run(
     status = "pass" if passed else "fail"
 
     # The package.
-    stored_a = store_recording(Path(path_a), folder, "recording_A.mcap")
-    stored_b = store_recording(Path(path_b), folder, "recording_B.mcap")
+    stored_a = store_recording(
+        Path(path_a), folder, "recording_A.mcap", keep=keep_recordings
+    )
+    stored_b = store_recording(
+        Path(path_b), folder, "recording_B.mcap", keep=keep_recordings
+    )
     write_json(folder / "corners_A.json", {"recording": "A", "frames": rec_a.corners})
     write_json(folder / "corners_B.json", {"recording": "B", "frames": rec_b.corners})
     entries = [
@@ -272,6 +347,7 @@ def run(
         board=_board_identity(board),
         package=str(folder),
         joint_zero=zero,
+        joint_offsets_rad=offsets_a,
         intrinsics_validation=validation,
     )
     # A session that fitted nothing has no transforms, so no file to write.
@@ -346,6 +422,14 @@ def run(
             ],
             "head_stereo_baseline_mm": float(1000.0 * np.linalg.norm(stereo[:3, 3])),
         },
+        "joint_offsets": {
+            "convention": (
+                "corrected position = reported position + offset, in radians, "
+                "by /joint_states name"
+            ),
+            "fitted": offsets_a,
+            "recording_b_alone": offsets_b,
+        },
         "recordings": {
             "A": {
                 "file": stored_a.name,
@@ -382,6 +466,15 @@ def run(
                 for key in mounts_a
                 if key in mounts_b
             },
+            "joint_offsets_deg": {
+                name: {
+                    "A": float(np.degrees(value)),
+                    "B": float(np.degrees(offsets_b[name]))
+                    if name in offsets_b
+                    else None,
+                }
+                for name, value in offsets_a.items()
+            },
         },
         "checks": [c.as_dict() for c in outcome.checks],
         "statement": (
@@ -400,7 +493,15 @@ def run(
     if passed and entries and calibration_path is not None:
         written = write(doc, calibration_path)
     return SessionResult(
-        passed, calibration_id, folder, outcome, mounts_a, written, notes, validation
+        passed,
+        calibration_id,
+        folder,
+        outcome,
+        mounts_a,
+        written,
+        notes,
+        validation,
+        offsets_a,
     )
 
 

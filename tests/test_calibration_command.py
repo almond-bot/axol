@@ -421,6 +421,42 @@ class SavedRecordingsTest(unittest.TestCase):
                 robot_mod.solve_recordings(cfg, Board(cfg.board), Path(folder))
         self.assertIn("found 1", str(caught.exception))
 
+    def test_an_evidence_package_keeps_its_recordings(self) -> None:
+        import tempfile
+
+        from almond_axol.camera_calibration.package import store_recording
+
+        cfg = parse(CameraCalibrationCmdConfig, ["--board.id", "B-1"])
+        with tempfile.TemporaryDirectory() as folder:
+            old = Path(folder, "old")
+            old.mkdir()
+            for label in ("A", "B"):
+                Path(old, f"recording_{label}.mcap").write_bytes(label.encode())
+            with mock.patch(
+                "almond_axol.camera_calibration.procedure.run", return_value="done"
+            ) as run:
+                result = robot_mod.solve_recordings(
+                    cfg,
+                    Board(cfg.board),
+                    old,
+                    tree=object(),
+                    collect=SimpleNamespace(
+                        mcap_video_codec="h265", dataset_resolution="HD", fps=30
+                    ),
+                )
+            self.assertEqual(result, "done")
+            a, b = run.call_args.args
+            self.assertEqual((a.name, b.name), ("recording_A.mcap", "recording_B.mcap"))
+            self.assertTrue(run.call_args.kwargs["keep_recordings"])
+            new = Path(folder, "new")
+            new.mkdir()
+            kept = store_recording(a, new, "recording_A.mcap", keep=True)
+            self.assertEqual(kept.read_bytes(), b"A")
+            self.assertTrue(a.is_file())
+            moved = store_recording(b, new, "recording_B.mcap")
+            self.assertEqual(moved.read_bytes(), b"B")
+            self.assertFalse(b.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
