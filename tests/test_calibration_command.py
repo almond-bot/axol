@@ -140,10 +140,12 @@ class PromptTest(unittest.TestCase):
                 _session(True).ask("Support both arms.", button="Turn off arms")
             )
         lines = out.getvalue().splitlines()
-        self.assertGreaterEqual(len(lines), 2)
+        self.assertGreaterEqual(len(lines), 3)
         self.assertEqual(
-            set(lines), {"[prompt] Support both arms. [button: Turn off arms]"}
+            set(lines[:-1]), {"[prompt] Support both arms. [button: Turn off arms]"}
         )
+        # The answer read, the panel hides the step's button.
+        self.assertEqual(lines[-1], "[prompt-done]")
 
     def test_a_line_is_read_from_stdin(self) -> None:
         with mock.patch("sys.stdin", io.StringIO("done\n")):

@@ -11,6 +11,10 @@ import signal
 import sys
 import threading
 
+# Printed after the answer to a step is read: the panel stops showing the
+# step's button even when background log records follow the step.
+PROMPT_DONE = "[prompt-done]"
+
 
 def ask(line: str) -> str:
     """Print ``line`` (the ``[prompt]`` marker) and return the panel's answer.

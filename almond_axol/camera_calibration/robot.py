@@ -378,7 +378,10 @@ async def _ask(prompt: str) -> str:
 
 async def _ask_web(text: str, button: str) -> str:
     """Wait for the control panel's button, printing the step again while
-    the operator works so it stays the last line of the log."""
+    the operator works (a panel that opens the run later still finds it), and
+    the answered marker once the answer is read."""
+    from ..cli.web_prompt import PROMPT_DONE
+
     line = f"[prompt] {text} [button: {button}]"
     print(line, flush=True)
     answer = asyncio.ensure_future(_read_line())
@@ -386,6 +389,7 @@ async def _ask_web(text: str, button: str) -> str:
         while True:
             done, _ = await asyncio.wait({answer}, timeout=_PROMPT_REPEAT_S)
             if done:
+                print(PROMPT_DONE, flush=True)
                 return answer.result()
             print(line, flush=True)
     finally:

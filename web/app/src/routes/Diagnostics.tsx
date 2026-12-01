@@ -104,6 +104,7 @@ import {
   type DiagnosticsRunMeta,
   type JointName,
 } from "@/lib/telemetry"
+import { isProgressLine, pendingPromptLine } from "@/lib/prompt"
 
 const WINDOWS: { label: string; seconds: number }[] = [
   { label: "30s", seconds: 30 },
@@ -283,43 +284,27 @@ export default function Diagnostics() {
   const [hardwareSessionBusy, setHardwareSessionBusy] = useState(false)
   const [launchBusy, setLaunchBusy] = useState(false)
   const { lines: activeLines, status: activeStatus } = useSessionLogs(activeRun?.session.id ?? null)
-  // Hands-on steps (the ROM tests' gripper prompts) print a "[prompt] …" marker
-  // and then block on stdin; the run's Continue button answers them. The run is
-  // waiting on one iff its most recent output is that marker — after the operator
-  // answers, the script always prints more output, so a non-prompt tail means
-  // nothing is pending. Deriving the pending prompt from the log tail (instead of
-  // counting how many were answered) keeps it correct on any browser, including
-  // one that adopted a run already in flight from another computer.
-  const promptTail = useMemo(() => {
-    for (let i = activeLines.length - 1; i >= 0; i--) {
-      const l = activeLines[i]
-      if (!l.trim() || l.startsWith("[serve]") || l.startsWith("@@live")) continue
-      return l.startsWith("[prompt] ") ? l.slice("[prompt] ".length).trim() : null
-    }
-    return null
-  }, [activeLines])
-  // Hide the Continue button the instant it's clicked (until the next line
-  // arrives) so a double-click can't send two newlines and skip the following
-  // prompt. Tagged with the session id so the suppression never bleeds from one
-  // run into the next.
-  const [dismissed, setDismissed] = useState<{ id: string; len: number } | null>(null)
+  // Hands-on steps print a "[prompt] …" marker and then block on stdin; the
+  // run's Continue button answers them. The run is waiting on the latest
+  // marker unless plain output (or the "[prompt-done]" marker) followed it;
+  // background log records in between (the realtime core's timing summary,
+  // camera warnings) don't end it. Deriving the pending prompt from the log
+  // keeps it correct on any browser, including one that adopted a run already
+  // in flight from another computer.
+  const promptLine = useMemo(() => pendingPromptLine(activeLines), [activeLines])
+  // Hide a step's button once it is clicked, for as long as that same marker
+  // is the pending one, so a double click (or a log record arriving before
+  // the run reads the answer) can't send two newlines and skip the next step.
+  // Tagged with the session id so it never bleeds from one run into the next.
+  const [dismissed, setDismissed] = useState<{ id: string; index: number } | null>(null)
   const pendingPrompt =
-    promptTail &&
-    !(dismissed && dismissed.id === activeRun?.session.id && dismissed.len === activeLines.length)
-      ? promptTail
+    promptLine &&
+    !(dismissed && dismissed.id === activeRun?.session.id && dismissed.index === promptLine.index)
+      ? promptLine.text
       : null
-  // Latest meaningful output line, surfaced on the running action card as
-  // secondary progress context.
-  const activeLine =
-    [...activeLines]
-      .reverse()
-      .find(
-        (l) =>
-          l.trim() &&
-          !l.startsWith("[serve]") &&
-          !l.startsWith("[prompt] ") &&
-          !l.startsWith("@@live")
-      ) ?? null
+  // Latest line of the run's own output, surfaced on the running action card
+  // as secondary progress context.
+  const activeLine = [...activeLines].reverse().find(isProgressLine) ?? null
 
   const stream = useTelemetryStream(serverOk)
 
@@ -524,16 +509,16 @@ export default function Diagnostics() {
 
   const continuePrompt = useCallback(async () => {
     if (!activeRun) return
-    // Hide the button until the next line arrives (double-click guard); restore
-    // it if the input fails to send.
-    setDismissed({ id: activeRun.session.id, len: activeLines.length })
+    // Hide this step's button (double-click guard); restore it if the input
+    // fails to send.
+    if (promptLine) setDismissed({ id: activeRun.session.id, index: promptLine.index })
     try {
       await sendSessionInput(activeRun.session.id)
     } catch (e) {
       setDismissed(null)
       toast.error(String(e))
     }
-  }, [activeRun, activeLines.length, toast])
+  }, [activeRun, promptLine, toast])
 
   const stopActive = useCallback(async () => {
     if (!activeRun) return
