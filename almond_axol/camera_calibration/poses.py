@@ -299,6 +299,7 @@ def wrist_poses(
     extra: int = 4,
     covered: Iterable[tuple[int, int]] = (),
     clearance: object | None = None,
+    limit_pad: float = 0.08,
 ) -> list[WristPose]:
     """``count`` reachable, varied wrist camera poses around the board.
 
@@ -315,6 +316,10 @@ def wrist_poses(
     ``covered``: image cells already seen. The tries aim at the other cells,
     and poses are chosen for the cells they add (``count=0``: only poses
     that add a cell, up to ``extra``).
+
+    ``limit_pad``: how far (rad) every pose keeps from ``kin``'s joint
+    limits; 0 when those limits already keep clear of the end stops (see
+    :func:`~.robot.kept_from_stops`).
     """
     covered = set(covered)
     width, height = board_size
@@ -367,7 +372,7 @@ def wrist_poses(
             if err > 1e-3:
                 continue
         values = np.array([q[n] for n in names])
-        if np.any(values - lo < 0.08) or np.any(hi - values < 0.08):
+        if np.any(values - lo < limit_pad) or np.any(hi - values < limit_pad):
             continue
         reached = kin.tcp(side, q) @ np.linalg.inv(tool) @ camera_in_gripper  # type: ignore[attr-defined]
         if _rotation_angle(reached[:3, :3].T @ camera[:3, :3]) > 0.5:

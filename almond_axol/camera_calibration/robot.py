@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import sys
 import threading
 import time
@@ -96,6 +97,39 @@ _HEAD_PLACES = {
 }
 _HEAD_CELLS = 12
 _HEAD_TILTS = 4
+# How far the calibration's poses keep each joint from its end stops (rad).
+# Wrist 2 and wrist 3 have stops that aren't laser-aligned, so a pose at
+# their nominal limit can drive the motor into a stop a few degrees short of
+# it (the range of motion test keeps them 5 degrees short for the same
+# reason).
+_STOP_MARGIN_RAD = math.radians(2.0)
+_WRIST_STOP_MARGIN_RAD = math.radians(5.0)
+
+
+def kept_from_stops(kin: Any) -> Any:
+    """A copy of the arm kinematics whose joint limits (which every pose it
+    solves stays within: views, waypoints, the raised pose) are the robot's
+    own where those are tighter than the URDF's, less a margin from each end
+    stop. Kinematics without limits come back as they are."""
+    import copy
+
+    from ..constants import ARM_JOINTS, Joint
+    from ..robot.axol import arm_limits
+
+    if not isinstance(getattr(kin, "limits", None), dict):
+        return kin
+    wrists = (Joint.WRIST_2, Joint.WRIST_3)
+    out = copy.copy(kin)
+    out.limits = {}
+    for side, limits in kin.limits.items():
+        narrowed = np.array(limits, dtype=float)
+        for i, joint in enumerate(ARM_JOINTS[: len(narrowed)]):
+            lo, hi = arm_limits(joint, is_left=side == "left")
+            margin = _WRIST_STOP_MARGIN_RAD if joint in wrists else _STOP_MARGIN_RAD
+            narrowed[i, 0] = max(narrowed[i, 0], lo) + margin
+            narrowed[i, 1] = min(narrowed[i, 1], hi) - margin
+        out.limits[side] = narrowed
+    return out
 
 
 def _plural(n: int, word: str) -> str:
@@ -526,7 +560,8 @@ class RobotSession:
         self.wrist = wrist or {}
         self.wrist_cov: dict[str, Coverage] = {}
         self.robot = robot
-        self.kin = kin
+        # Every pose the session solves keeps clear of the joints' end stops.
+        self.kin = kept_from_stops(kin)
         self.tree = tree
         self.board = board
         self.relay = relay
@@ -956,6 +991,7 @@ class RobotSession:
             clearance=self.clearance,
             seed=dict(zip(names, q_now, strict=True)),
             rng=self.rng,
+            limit_pad=0.0,
             **kw,
         )
 

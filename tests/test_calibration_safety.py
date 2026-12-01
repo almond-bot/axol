@@ -479,6 +479,36 @@ class _DipClearance:
         return float(self.kin.tcp(side, q)[2, 3]) - 0.03
 
 
+class StopMarginTest(unittest.TestCase):
+    """Every pose a session solves keeps clear of the joints' end stops: a
+    wrist driven to its nominal limit presses into a stop that sits a few
+    degrees short of it."""
+
+    def test_the_session_narrows_its_own_copy_of_the_limits(self) -> None:
+        before = {side: limits.copy() for side, limits in _KIN.limits.items()}
+        session, _ = _session(_Robot())
+        for side, limits in before.items():
+            np.testing.assert_array_equal(_KIN.limits[side], limits)
+        deg = {
+            side: np.degrees(session.kin.limits[side]).round(1)
+            for side in ("left", "right")
+        }
+        # Wrist 2 and wrist 3: 5 degrees inside +-90.
+        np.testing.assert_allclose(deg["left"][5:], [[-85, 85], [-85, 85]])
+        # The elbow: the robot's 0 to 150, not the URDF's -24, 2 degrees in.
+        np.testing.assert_allclose(deg["left"][3], [2, 148])
+        np.testing.assert_allclose(deg["right"][3], [-148, -2])
+
+    def test_a_pose_at_the_wrist_limit_is_solved_short_of_it(self) -> None:
+        session, _ = _session(_Robot())
+        names = _KIN.joints["left"]
+        seed = dict(zip(names, np.asarray(READY["left"], float)))
+        # Where the tool is with the last wrist joint at its URDF limit.
+        target = _KIN.tcp("left", {**seed, names[6]: _KIN.limits["left"][6, 1]})
+        q, _err = session.kin.solve("left", target, seed, iterations=150)
+        self.assertLessEqual(q[names[6]], np.radians(85.0) + 1e-9)
+
+
 class RouteTest(unittest.TestCase):
     def setUp(self) -> None:
         from almond_axol.camera_calibration.poses import route
