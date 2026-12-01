@@ -232,9 +232,14 @@ class CanSetupAssignmentTest(unittest.TestCase):
             patch.object(setup, "_identify_dual_adapter", return_value="mantis"),
             patch.object(setup, "_apply_setup") as apply_setup,
             patch.object(setup, "_configure_mantis") as configure_mantis,
+            # The real pull fetches from the cloud and writes
+            # ~/.almond/factory_calibration.json for hub "AXOL", which on a
+            # robot replaces its own cached calibration.
+            patch.object(setup, "_pull_factory_calibration") as pull,
         ):
             setup.ensure_setup()
             setup.ensure_mantis_setup()
+        pull.assert_called_once_with("AXOL")
 
         self.assertEqual(
             events,
