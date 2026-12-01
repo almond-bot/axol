@@ -171,6 +171,40 @@ class ZeroingCommandTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_a_motor_error_still_records_the_joints_before_it(self) -> None:
+        from almond_axol.cli.motor import set_zero_pos
+        from almond_axol.constants import Joint
+        from almond_axol.motor.errors import MotorError
+
+        shoulder = _FakeMotor([1.5, 0.0], motor_id=1)
+        elbow = _FakeMotor([-2.5, 0.0], motor_id=4)
+
+        async def no_answer() -> None:
+            raise MotorError("MyActuator motor 0x04 did not respond within 1.0s")
+
+        elbow.set_zero_position = no_answer  # type: ignore[method-assign]
+        motors = {Joint.SHOULDER_1: shoulder, Joint.ELBOW: elbow}
+
+        @asynccontextmanager
+        async def fake_bus(channel: str):  # type: ignore[no-untyped-def]
+            yield object()
+
+        args = argparse.Namespace(
+            l=True, r=False, channel=None, joints="shoulder_1,elbow", web_prompts=True
+        )
+        with (
+            mock.patch.object(set_zero_pos, "CanBus", fake_bus),
+            mock.patch.object(set_zero_pos, "Motor", lambda bus, joint: motors[joint]),
+            mock.patch.object(set_zero_pos, "_prompt", lambda *a, **k: True),
+            mock.patch.object(jz, "_hub_serial", return_value="HUB1"),
+            self.assertRaises(SystemExit) as stop,
+        ):
+            await set_zero_pos._run_guided(args)
+        self.assertIn("ELBOW did not save its zero", str(stop.exception))
+        self.assertIn("Joints set to elbow", str(stop.exception))
+        (event,) = jz.load()
+        self.assertEqual(list(event["joints"]), ["shoulder_1"])
+
     async def test_single_motor_on_an_arm_is_recorded(self) -> None:
         from almond_axol.cli.motor import set_zero_pos
 

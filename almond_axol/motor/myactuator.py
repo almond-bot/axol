@@ -123,6 +123,11 @@ _MA_MODEL_READ_TRIES = 3
 # Seconds to wait after a 0x76 system reset before the motor answers again.
 # Measured reboot time is ~1.12s; 2.0s leaves margin across motors/temperature.
 _MA_RESET_SETTLE_S = 2.0
+# 0x64 writes the zero to ROM before it answers. One X6-P20 elbow twice gave
+# no answer within the 0.1 s that reads get (2026-12-01) while its other
+# commands and every other joint answered in time, so the zero write gets its
+# own, longer wait.
+_MA_ZERO_WRITE_TIMEOUT_S = 1.0
 
 # AccelerationType enum values from acceleration_type.hpp
 _MA_ACC_POS_PLAN = 0x00  # position planning acceleration
@@ -937,7 +942,9 @@ class MyActuatorMotor(MotorDriver):
         # The flag reflects the reading about the encoder's own zero, so it
         # has to be on before the zero is taken, never after.
         await self.set_direction_flag()
-        await self._request(self._cmd(_MA_SET_ENCODER_ZERO))
+        await self._request(
+            self._cmd(_MA_SET_ENCODER_ZERO), timeout=_MA_ZERO_WRITE_TIMEOUT_S
+        )
         await self._bus._send(_MA_REQ + self._motor_id, self._cmd(_MA_RESET))
         await asyncio.sleep(_MA_RESET_SETTLE_S)
 

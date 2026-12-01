@@ -34,6 +34,7 @@ import sys
 from ...constants import ARM_JOINTS, CAN_LEFT, CAN_RIGHT, Joint
 from ...motor.bus import CanBus
 from ...motor.damiao import DamiaoMotor
+from ...motor.errors import MotorError
 from ...motor.motor import Motor, make_driver
 from ...robot import joint_zero
 from ...robot.axol import EITHER_STOP_JOINTS, closer_end_stop
@@ -418,6 +419,7 @@ async def _run_guided(args: argparse.Namespace) -> None:
         zeroed: dict[str, dict] = {}
         zeroed_damiao: list[Joint] = []
         stopped = False
+        failed: tuple[Joint, MotorError] | None = None
         for joint in joints:
             target, sign = closer_end_stop(joint, is_left)
             motor = motors[joint]
@@ -436,6 +438,11 @@ async def _run_guided(args: argparse.Namespace) -> None:
                 # goes on to the summary and the Damiao power cycle.
                 stopped = args.web_prompts
                 break
+            except MotorError as exc:
+                # The joints before this one are zeroed in their motors, so
+                # the run still ends with the summary and the record.
+                failed = (joint, exc)
+                break
             ok = bool(info)
             results.append((joint, ok))
             if ok:
@@ -446,8 +453,23 @@ async def _run_guided(args: argparse.Namespace) -> None:
         print("\n— summary —")
         for joint, ok in results:
             print(f"  {joint.name:<12} {'zeroed' if ok else 'skipped'}")
-        # Every zero already saved in a motor is recorded, even after a stop.
+        if failed is not None:
+            print(f"  {failed[0].name:<12} failed")
+        # Every zero already saved in a motor is recorded, even after a stop
+        # or a motor error.
         _record("left" if is_left else "right", zeroed, joint_zero.METHOD_GUIDED)
+
+        if failed is not None:
+            joint, exc = failed
+            print(f"\n✗ {joint.name}: {exc}")
+            if zeroed_damiao:
+                names = ", ".join(j.name for j in zeroed_damiao)
+                print(f"\n⚠  Damiao motors zeroed ({names}) — power-cycle required.")
+            raise SystemExit(
+                f"{joint.name} did not save its zero. Power-cycle Axol, then run "
+                f"Set zero position again with Joints set to {joint.value} and "
+                "the joints after it."
+            )
 
         if stopped:
             if zeroed_damiao:
