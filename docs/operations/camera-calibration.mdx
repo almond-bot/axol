@@ -31,14 +31,17 @@ Give the board's ID when you calibrate, for example `--board.id CB-0042`. Use th
 
 For another board, enter its size in **Squares across**, **Squares down**, **Square size (mm)** and **Marker size (mm)** when you calibrate. On the command line, use `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`.
 
-To try the tool before your board arrives, print one on the robot and print it at 100% (actual size):
+To try the tool before your board arrives, download a board and print it at 100% (actual size):
 
-| Paper | Command | Board |
+| Paper | Board | Size fields |
 |---|---|---|
-| A3 | `axol calibration.cameras --print_board ~/calibration_board.pdf` | 12 x 9 squares of 30 mm, 22 mm markers |
-| Letter | `axol calibration.cameras --print_board ~/calibration_board.pdf --board.paper letter --board.squares_x 8 --board.squares_y 6 --board.square_mm 32 --board.marker_mm 24` | 8 x 6 squares of 32 mm, 24 mm markers |
+| [Letter](https://downloads.almond.bot/resources/calibration_board_letter.pdf) (PDF) | 8 x 6 squares of 30 mm, 22 mm markers | Set **Squares across** to 8 and **Squares down** to 6. |
+| [A4](https://downloads.almond.bot/resources/calibration_board_a4.pdf) (PDF) | 8 x 6 squares of 30 mm, 22 mm markers | Set **Squares across** to 8 and **Squares down** to 6. |
+| [A3](https://downloads.almond.bot/resources/calibration_board_a3.pdf) (PDF) | 12 x 9 squares of 30 mm, 22 mm markers | Leave them as they are. |
 
-Measure the printed squares, glue the page flat onto something stiff, and enter the board's size when you calibrate. Don't use a printed board for a calibration your episodes rely on: paper bends and printers scale.
+Check that one square measures 30 mm, then glue the page flat onto something stiff. Write an ID on it for **Board ID**. Don't use a printed board for a calibration your episodes rely on: paper bends and printers scale.
+
+To print a board of another size, run `axol calibration.cameras --print_board ~/calibration_board.pdf` on the robot with `--board.paper` (`letter`, `a4` or `a3`) and the size options.
 
 ## Calibrate
 
