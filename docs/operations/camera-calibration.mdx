@@ -50,19 +50,33 @@ The session makes two separate recordings, both recorded like Collect data, with
 - **Recording A** is for fitting.
 - **Recording B** is for testing. It repeats the same kinds of motion with different poses and a different board placement.
 
-Each recording has two parts. First you move the board in front of the head camera. Then the board lies on the table while each arm moves its wrist camera around it on its own. The arms move slowly. Keep people and objects clear of them, and keep a hand near the E-Stop.
+Each recording has two parts. First you move the board in front of the head camera. Then the board lies on the table while each arm moves its wrist camera around it on its own.
+
+The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. Keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
 1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session.
-2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**. The size fields hold the 12 x 9 board's size, so change them for another board. Press **Run**. The arms rise out of the head camera's way.
-3. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run prints how many poses, tilted views and image cells it has, and says when there are enough.
-4. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera and measures it with both eyes, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
-5. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
-6. Recording B repeats steps 3 and 4 with one board spot.
-7. Support both arms, then press **Turn off arms**. The arms go limp. The run checks the recordings and prints the result.
+2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**. The size fields hold the 12 x 9 board's size, so change them for another board. Press **Run**.
+3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
+4. The arms float. Lift both arms by hand until each gripper is at least 15 cm above the table, clear of the board and anything else. They stay where you leave them. Press **Continue**. The run checks that they are above the table, then moves them to a raised pose.
+5. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run prints how many poses, tilted views and image cells it has, and says when there are enough.
+6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
+7. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
+8. Recording B repeats steps 5 and 6 with one board spot.
+9. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.
 
-If the board measures a different size from the size fields, the run asks you to support the arms, turns them off and stops before they move to the board. Check the board's size, then run it again.
+Keep your hands and body out of the head camera's view of the board while the arms move.
 
-Keep your hands and body out of the head camera's view of the board while the arms move. **Stop** ends the run, saves nothing and turns the arms off, so support them first.
+When the run stops early, the arms float before they turn off:
+
+| What happened | What the run does |
+|---|---|
+| An arm pushes against something | The arms stop and float. Lower them to the rest pose by hand, then press **Turn off arms**. |
+| A move would come too close to the table | The move doesn't start, and the arms float. Lower them, then press **Turn off arms**. |
+| The board measures a different size from the size fields | The run stops before the arms move. Check the board's size, then run it again. |
+| An error | The arms float. Lower them, then press **Turn off arms**. |
+| You press **Stop** | The arms float for 8 seconds, then turn off. Lower them to the rest pose straight away. |
+
+Nothing is saved when the run stops early.
 
 On the command line, run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
 

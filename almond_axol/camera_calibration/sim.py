@@ -385,6 +385,8 @@ class CalibrationSim:
                         table_z=self.table_z,
                         via=self.tuck[side],
                     )
+                    if steps is None:
+                        continue  # no path clear of the table: skip the view
                     for step in steps[:-1]:
                         plan.move_arm(side, step, hold=0.0)
                     plan.move_arm(side, steps[-1])

@@ -851,8 +851,9 @@ COMMANDS: dict[str, CommandDef] = {
         "Calibrate cameras",
         "Measure where the head and wrist cameras sit, so MCAP episodes place them "
         "from measurements. You need the calibration board, a clear table in front "
-        "of the robot and about 30 minutes. The arms move on their own, so keep the "
-        "area around them clear.",
+        "of the robot and about 30 minutes. You lift the arms above the table by "
+        "hand at the start and lower them at the end. In between they move on "
+        "their own, and they stop and float if they touch anything.",
         "Diagnostics",
         "draccus",
         _calibration_cameras,

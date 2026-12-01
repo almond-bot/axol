@@ -595,6 +595,9 @@ class RobotSessionTest(unittest.TestCase):
             async def motion_control(self, left=None, right=None) -> None:
                 sent.append((left, right))
 
+            def torque_residuals(self):
+                return np.zeros(7), np.zeros(7)
+
         solver = SimpleNamespace(
             num_joints=14, left_indices=np.arange(7), right_indices=np.arange(7, 14)
         )
@@ -719,6 +722,11 @@ class RobotSessionTest(unittest.TestCase):
                     return ""
 
                 robot_mod._ask = first
+                # As after the lift by hand: the table measured, the arms
+                # above it with their raised pose found.
+                session.table_z = float(on_table[2, 3])
+                for side in ("left", "right"):
+                    session.raised[side] = session._raise(side, READY[side])
                 try:
                     await session.record("A", 4, 1, 1)
                 finally:

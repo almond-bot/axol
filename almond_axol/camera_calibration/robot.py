@@ -4,6 +4,11 @@ The session records like Collect data, with the same cameras, image mode,
 encoder and recorder (MCAP, every camera, the head camera's IMU, the joints),
 so the calibration sees exactly the images episodes get. Each recording:
 
+0. **Before the first move.** The operator lays the board on the table and
+   the head camera measures the table with the arms at rest. The arms then
+   float in gravity comp and the operator lifts them above the table by
+   hand: the arms never cross the table's height on their own, because the
+   tool knows the table's height but not where its edges are.
 1. **Head phase.** Both arms go to a raised pose. The operator moves the
    board slowly in front of the head camera, pausing at each spot; the tool
    counts distinct poses, tilted views and image coverage (in each eye) as
@@ -16,8 +21,17 @@ so the calibration sees exactly the images episodes get. Each recording:
    a recording's last placement leaves a wrist camera short of 12 image
    cells or 4 quadrants, it adds poses aimed at the cells still missing.
 
-Recording A uses two board placements, Recording B one. Then
+Recording A uses two board placements, Recording B one. At the end the arms
+float again and the operator lowers them before they turn off. Then
 :mod:`.procedure` fits A, locks it, checks B and writes the package.
+
+Safety. Every move is checked against the table before it starts and
+watched while it plays by teleop's contact watchdog (sustained joint torque
+above the gravity model). A contact, a move that would come too close to the
+table, or any error stops the run with the arms floating until the operator
+lowers them and presses **Turn off arms**. A Stop from the control panel
+(SIGINT; the panel allows 15 s) floats the arms for a few seconds, then
+turns them off.
 
 Each step the operator takes is asked for in the terminal (press Enter), or
 with ``web_prompts`` as a ``[prompt]`` line the control panel shows with a
@@ -27,6 +41,7 @@ button (see :mod:`almond_axol.cli.web_prompt`).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sys
 import threading
@@ -41,7 +56,17 @@ import numpy as np
 
 from .board import Board, Detection
 from .optics import Lens
-from .poses import GRID, Coverage, distinct, route, tilted_views, wrist_poses
+from .poses import (
+    GRID,
+    MOVING_LINKS_M,
+    MOVING_TOOL_M,
+    Coverage,
+    above_table,
+    distinct,
+    route,
+    tilted_views,
+    wrist_poses,
+)
 from .recording import Phase, phases_json
 
 _logger = logging.getLogger(__name__)
@@ -57,8 +82,31 @@ _SIZE_SAMPLES = 3
 _SIZE_TRIES = 10
 
 
-class BoardSizeError(RuntimeError):
+class StopRun(RuntimeError):
+    """The run stops. ``prompt`` is what the operator reads while the arms
+    float; the message is the run's last line."""
+
+    def __init__(self, message: str, prompt: str) -> None:
+        super().__init__(message)
+        self.prompt = prompt
+
+
+class BoardSizeError(StopRun):
     """The board on the table doesn't match the board's settings."""
+
+
+class ArmContact(StopRun):
+    """A move pushed against something: the contact watchdog tripped."""
+
+
+class UnsafeMove(StopRun):
+    """A planned move would bring an arm too close to the table."""
+
+
+def _joint_label(joint: str) -> str:
+    """``"left ELBOW"`` as ``"left arm (elbow)"``."""
+    side, _, name = joint.partition(" ")
+    return f"{side} arm ({name.lower().replace('_', ' ')})"
 
 
 def measured_scale(
@@ -116,7 +164,19 @@ class RobotPlan:
     speed: float = 0.4  # rad/s, the fastest joint
     hold_s: float = 0.7
     rate_hz: float = 250.0
-    table_z: float = 0.0  # table top in root; 0: from the first board seen
+    # Table top in root; None: measured with the head camera before the
+    # first move.
+    table_z: float | None = None
+    # Teleop's return-to-rest values (VRTeleopConfig.reset_torque_threshold,
+    # reset_gravity_comp_kd and frequency): a sustained joint torque above
+    # the gravity model past ``contact_threshold`` stops a move; the arms
+    # float with ``float_kd`` damping, refreshed at ``float_hz``.
+    contact_threshold: float = 6.0
+    float_kd: float = 0.25
+    float_hz: float = 120.0
+    # After a Stop, how long the arms float before they turn off. The panel
+    # allows 15 s for the whole stop.
+    stop_float_s: float = 8.0
     # Longest the head phase waits for enough views (s); the checks then say
     # what is missing.
     head_timeout_s: float = 300.0
@@ -154,10 +214,9 @@ class _Arms:
             right=right if self.robot.right is not None else None,
         )
 
-    async def go(
-        self, targets: dict[str, np.ndarray], hold: float | None = None
-    ) -> None:
-        """Move the named arms to their 7 joint targets, then hold still."""
+    async def plan_to(self, targets: dict[str, np.ndarray]) -> list[np.ndarray]:
+        """The joint trajectory that takes the named arms to their 7 joint
+        targets (the others stay where they are)."""
         from ..teleop.trajectory import plan_collision_aware_trajectory
 
         start = self.q_last if self.q_last is not None else self.current()
@@ -178,17 +237,63 @@ class _Arms:
             rate=self.plan.rate_hz,
             min_duration=0.8,
         )
+        return [np.asarray(q, dtype=np.float32) for q in trajectory]
+
+    async def play(self, trajectory: list[np.ndarray], hold: float | None) -> None:
+        """Send ``trajectory``, then hold its end for ``hold`` s, stopping at
+        the first sustained contact.
+
+        Raises:
+            ArmContact: The contact watchdog tripped. The arms hold the last
+                target sent; the caller lets them float.
+        """
+        from ..robot.control import ContactWatchdog
+
+        watchdog = ContactWatchdog(self.plan.contact_threshold)
         dt = 1.0 / self.plan.rate_hz
         hold_steps = round(
             (self.plan.hold_s if hold is None else hold) * self.plan.rate_hz
         )
+        peak = 0.0
         for q in [*trajectory, *([trajectory[-1]] * hold_steps)]:
             began = time.monotonic()
             self.q_last = np.asarray(q, dtype=np.float32)
             await self._send(self.q_last)
+            residuals = self.robot.torque_residuals()
+            for r in residuals:
+                if r is not None and len(r):
+                    peak = max(peak, float(np.max(np.abs(r))))
+            tripped = watchdog.update(residuals)
+            if tripped is not None:
+                joint, value = tripped
+                label = _joint_label(joint)
+                _logger.warning(
+                    "contact: %s torque residual %.1f (stops above %.1f)",
+                    joint,
+                    value,
+                    self.plan.contact_threshold,
+                )
+                raise ArmContact(
+                    f"Stopped: the {label} hit something. Nothing was saved. "
+                    "Clear the space around the arms, then run Calibrate "
+                    "cameras again.",
+                    prompt=f"The {label} pushed against something, so the arms "
+                    "stopped.",
+                )
             spent = time.monotonic() - began
             if spent < dt:
                 await asyncio.sleep(dt - spent)
+        _logger.info(
+            "move done: peak torque residual %.1f (stops above %.1f)",
+            peak,
+            self.plan.contact_threshold,
+        )
+
+    async def hold_here(self) -> None:
+        """Hold the arms where they are, after they floated."""
+        self.robot.reset_command_state()
+        self.q_last = self.current()
+        await self._send(self.q_last)
 
 
 class _Camera:
@@ -319,6 +424,8 @@ class RobotSession:
         # eye, it measures the board's size on the table.
         self.head_stereo = head_stereo
         self._size_unchecked_said = False
+        # A Stop's countdown ran (the arms floated before turning off).
+        self._stop_floated = False
         # The wrist cameras (``board_pixels()``); without them the coverage
         # isn't followed and nothing is added.
         self.wrist = wrist or {}
@@ -353,6 +460,211 @@ class RobotSession:
             await _ask_web(text, button)
         else:
             await _ask(f"{text} Press Enter to {button.lower()}. ")
+
+    def _sides(self) -> list[str]:
+        return [side for side in _SIDES if getattr(self.robot, side) is not None]
+
+    def _clear_of_table(self, side: str, q: np.ndarray, moving: bool = False) -> bool:
+        """Whether one arm at ``q`` keeps its clearance above the table (the
+        moving clearance with ``moving``)."""
+        names = self.kin.joints[side]
+        assert self.table_z is not None
+        margins = (MOVING_LINKS_M, MOVING_TOOL_M) if moving else ()
+        return above_table(
+            self.kin, side, dict(zip(names, q, strict=True)), self.table_z, *margins
+        )
+
+    async def move(
+        self, targets: dict[str, np.ndarray], hold: float | None = None
+    ) -> None:
+        """Move the named arms to their joint targets, then hold still.
+
+        The whole path is checked against the table before it starts, and
+        the contact watchdog watches it as it plays.
+
+        Raises:
+            UnsafeMove: The table isn't measured yet, or the path comes too
+                close to it. Nothing moved.
+            ArmContact: The move pushed against something.
+        """
+        if self.table_z is None:
+            raise UnsafeMove(
+                "Stopped before the arms moved: the table wasn't measured.",
+                prompt="The table wasn't measured, so the arms didn't move.",
+            )
+        trajectory = await self.arms.plan_to(targets)
+        step = max(1, len(trajectory) // 40)
+        for side in targets:
+            for q in [*trajectory[::step], trajectory[-1]]:
+                if not self._clear_of_table(side, self.arms.side_q(q, side), True):
+                    raise UnsafeMove(
+                        f"Stopped before a move of the {side} arm that came too "
+                        "close to the table. Nothing was saved.",
+                        prompt=f"The next move would bring the {side} arm too "
+                        "close to the table, so the arms stopped.",
+                    )
+        await self.arms.play(trajectory, hold)
+
+    def _commanded(self, side: str) -> np.ndarray:
+        q = self.arms.q_last if self.arms.q_last is not None else self.arms.current()
+        return self.arms.side_q(q, side)
+
+    async def _go_to(
+        self, side: str, target: np.ndarray, hold: float | None = None
+    ) -> bool:
+        """Move one arm to ``target`` along a route clear of the table (see
+        :func:`~.poses.route`); ``False`` when there is none (nothing
+        moved)."""
+        steps = route(
+            self.kin,
+            side,
+            self._commanded(side),
+            target,
+            table_z=self.table_z,
+            via=self.raised[side],
+        )
+        if steps is None:
+            return False
+        for i, step in enumerate(steps):
+            # Hold still only at the end, where views are taken.
+            await self.move({side: step}, hold=hold if i == len(steps) - 1 else 0.0)
+        return True
+
+    async def _go_raised(self, side: str, hold: float | None = None) -> None:
+        if not await self._go_to(side, self.raised[side], hold=hold):
+            raise UnsafeMove(
+                f"Stopped: the {side} arm had no way back to the raised pose clear "
+                "of the table. Nothing was saved.",
+                prompt=f"The {side} arm has no way back to the raised pose clear "
+                "of the table, so the arms stopped.",
+            )
+
+    async def _gravity(self, done: asyncio.Event) -> None:
+        """Gravity comp until ``done``: the arms float and move freely by
+        hand."""
+        dt = 1.0 / self.plan.float_hz
+        due = time.perf_counter()
+        while not done.is_set():
+            await self.robot.gravity_compensate(kd=self.plan.float_kd)
+            due += dt
+            await asyncio.sleep(max(0.0, due - time.perf_counter()))
+
+    async def _countdown(self) -> None:
+        self._stop_floated = True
+        seconds = self.plan.stop_float_s
+        self.say(
+            f"Stopped. The arms float for {seconds:.0f} seconds, then turn off. "
+            "Lower them to the rest pose by hand now."
+        )
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            await asyncio.sleep(min(2.0, left))
+            if (left := end - time.monotonic()) > 0.5:
+                self.say(f"Turning off the arms in {left:.0f} s.")
+
+    async def float_arms(self, text: str, button: str, then_hold: bool = True) -> None:
+        """Let the arms float until the operator presses ``button``, then
+        hold them where they were left (``then_hold``).
+
+        A Stop meanwhile floats them for ``plan.stop_float_s`` more, then
+        ends the run.
+        """
+        done = asyncio.Event()
+        floating = asyncio.create_task(self._gravity(done))
+        asking = asyncio.create_task(self.ask(text, button=button))
+        try:
+            finished, _ = await asyncio.wait(
+                {floating, asking}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if floating in finished:
+                floating.result()  # gravity comp failed: raise its error
+            asking.result()
+        except asyncio.CancelledError:
+            await self._countdown()
+            raise
+        finally:
+            asking.cancel()
+            done.set()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await floating
+        if then_hold:
+            await self.arms.hold_here()
+
+    async def float_after_stop(self) -> None:
+        """A Stop while nothing was asked: float the arms, then end."""
+        if self._stop_floated:
+            return
+        done = asyncio.Event()
+        floating = asyncio.create_task(self._gravity(done))
+        try:
+            await self._countdown()
+        finally:
+            done.set()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await floating
+
+    async def float_until_off(self, prompt: str) -> None:
+        """After the run stopped: the arms float until the operator lowers
+        them and turns them off."""
+        await self.float_arms(
+            f"{prompt} The arms float now. Lower them to the rest pose by hand, "
+            "then press Turn off arms.",
+            button="Turn off arms",
+            then_hold=False,
+        )
+
+    async def run(self) -> None:
+        """Both recordings, from arms at rest to arms lowered by hand."""
+        await self._find_table()
+        await self._lift_by_hand()
+        await self.record("A", self.plan.head_a, self.plan.wrist_a, 2)
+        await self.record("B", self.plan.head_b, self.plan.wrist_b, 1)
+        await self.float_arms(
+            "Both recordings are done. The arms float now. Lower them to the rest "
+            "pose by hand, then press Turn off arms.",
+            button="Turn off arms",
+            then_hold=False,
+        )
+
+    async def _find_table(self) -> None:
+        """Measure the table with the head camera while the arms are at rest."""
+        await self.ask(
+            "Lay the board flat on the table in front of the robot, about 40 cm "
+            "out, with nothing else near it. Leave the arms where they are: the "
+            "head camera measures the table first."
+        )
+        board = await self._locate()
+        self.say(
+            f"Found the table and the board {board[0, 3]:.2f} m in front of the robot."
+        )
+
+    async def _lift_by_hand(self) -> None:
+        """The operator lifts the arms above the table: they never cross its
+        height on their own. Then they go to the raised pose."""
+        text = (
+            "The arms float now. Lift both arms by hand until each gripper is at "
+            "least 15 cm above the table, clear of the board and anything else. "
+            "They stay where you leave them. Then press Continue."
+        )
+        while True:
+            await self.float_arms(text, button="Continue")
+            q = self.arms.current()
+            low = [
+                side
+                for side in self._sides()
+                if not self._clear_of_table(side, self.arms.side_q(q, side))
+            ]
+            if not low:
+                break
+            arms = " and ".join(f"{side} arm" for side in low)
+            verb, them = ("is", "it") if len(low) == 1 else ("are", "them")
+            text = (
+                f"The {arms} {verb} still too close to the table. Lift {them} "
+                "higher by hand, then press Continue."
+            )
+        q = self.arms.current()
+        for side in self._sides():
+            self.raised[side] = self._raise(side, self.arms.side_q(q, side))
 
     def _raise(self, side: str, q_now: np.ndarray) -> np.ndarray:
         """The arm raised and drawn back, out of the head camera's way."""
@@ -434,8 +746,7 @@ class RobotSession:
         head camera records one eye).
 
         Raises:
-            BoardSizeError: The board is another size. The operator is asked
-                to support the arms first.
+            BoardSizeError: The board is another size.
         """
         if self.head_right is None or self.head_stereo is None:
             if not self._size_unchecked_said:
@@ -470,16 +781,12 @@ class RobotSession:
         if abs(scale - 1.0) <= _SIZE_TOLERANCE:
             return True
         c = self.board.config
-        await self.ask(
-            f"The board's squares measure about {scale * c.square_mm:.0f} mm, but "
-            f"Square size is {c.square_mm:g} mm. The arms stop here. Support both "
-            "arms: they go limp next.",
-            button="Turn off arms",
-        )
         raise BoardSizeError(
             "Stopped: the board doesn't match its settings. Nothing was saved. "
             "Check Squares across, Squares down, Square size and Marker size "
-            "against the board, then run Calibrate cameras again."
+            "against the board, then run Calibrate cameras again.",
+            prompt=f"The board's squares measure about {scale * c.square_mm:.0f} "
+            f"mm, but Square size is {c.square_mm:g} mm.",
         )
 
     async def _locate(self) -> np.ndarray:
@@ -488,7 +795,7 @@ class RobotSession:
                 pose = await asyncio.to_thread(self.head.board_pose)
                 if pose is not None and await self._check_size():
                     board = self.head_in_root @ pose
-                    if self.table_z == 0.0:
+                    if self.table_z is None:
                         self.table_z = float(board[2, 3])
                     return board
                 await asyncio.sleep(0.1)
@@ -526,7 +833,7 @@ class RobotSession:
             current = await self._visit(side, found, self.raised[side])
             if last:
                 current = await self._top_up(side, board, current)
-            await self.arms.go({side: self.raised[side]}, hold=0.2)
+            await self._go_raised(side, hold=0.2)
             phases.append(Phase("table", start, time.time_ns(), number, side))
 
     async def _plan_wrist(
@@ -552,28 +859,35 @@ class RobotSession:
         self, side: str, poses: list[Any], current: np.ndarray
     ) -> np.ndarray:
         """Move one arm through wrist camera poses, holding still at each;
-        returns where the arm ends."""
+        returns where the arm ends. A pose with no route clear of the table
+        is skipped."""
         names = self.kin.joints[side]
         camera = self.wrist.get(side)
+        skipped = 0
         for pose in poses:
             target = np.array([pose.joints[n] for n in names])
-            steps = route(
+            back = await asyncio.to_thread(
+                route,
                 self.kin,
                 side,
-                current,
                 target,
+                self.raised[side],
                 table_z=self.table_z,
                 via=self.raised[side],
             )
-            for i, step in enumerate(steps):
-                # Hold still only at the pose itself, where views are taken.
-                await self.arms.go(
-                    {side: step}, hold=None if i == len(steps) - 1 else 0.0
-                )
+            # Only a view the arm can also come back from.
+            if back is None or not await self._go_to(side, target):
+                skipped += 1
+                continue
             current = target
             if camera is not None and side in self.wrist_cov:
                 pixels = await asyncio.to_thread(camera.board_pixels)
                 self.wrist_cov[side].add(pixels)
+        if skipped:
+            self.say(
+                f"  {side} arm: skipped {skipped} view(s) it couldn't reach without "
+                "passing too close to the table."
+            )
         return current
 
     async def _top_up(
@@ -614,15 +928,11 @@ class RobotSession:
     async def record(
         self, label: str, head_count: int, wrist_count: int, placements: int
     ) -> None:
-        """One recording, saved by the recorder with its phases."""
-        q = self.arms.current()
-        for side in _SIDES:
-            if getattr(self.robot, side) is not None:
-                self.raised.setdefault(
-                    side, self._raise(side, self.arms.side_q(q, side))
-                )
-        self.say(f"Recording {label}. Raising the arms.")
-        await self.arms.go(dict(self.raised))
+        """One recording, saved by the recorder with its phases. The arms
+        start above the table (see :meth:`_lift_by_hand`)."""
+        self.say(f"Recording {label}. Moving the arms to the raised pose.")
+        for side in self._sides():
+            await self._go_raised(side)
         phases: list[Phase] = []
         self.wrist_cov = {
             side: Coverage(lens.width, lens.height)
@@ -647,6 +957,34 @@ class RobotSession:
             raise RuntimeError(f"Recording {label} failed: {error}")
         self.recorder.save_episode({"calibration_phases": phases_json(phases)})
         self.say(f"Recording {label} saved ({frames} frames per camera).")
+
+
+async def run_safely(session: RobotSession) -> None:
+    """Run the session; however it ends early, the arms float first.
+
+    A Stop (cancellation) floats them for ``plan.stop_float_s``, then lets
+    the run end. Any error, a contact or a refused move floats them until the
+    operator lowers them and presses **Turn off arms**; then the error is
+    raised.
+    """
+    try:
+        await session.run()
+    except asyncio.CancelledError:
+        # Stop from the panel (SIGINT) while nothing was asked.
+        await session.float_after_stop()
+        raise
+    except Exception as exc:
+        prompt = (
+            exc.prompt
+            if isinstance(exc, StopRun)
+            else f"The run stopped on an error: {exc}."
+        )
+        _logger.error("calibration stopped: %s", exc)
+        try:
+            await session.float_until_off(prompt)
+        except Exception:  # noqa: BLE001 - the original error is raised
+            _logger.exception("the arms could not float after the stop")
+        raise
 
 
 def _lens(intrinsics: Any) -> Lens:
@@ -730,6 +1068,10 @@ async def run_robot_session(
             "The cameras didn't start. Check the camera settings, then run "
             "`axol gst.install` if the GStreamer pipeline is missing."
         )
+    # As in Collect data: the raw dataset branch stays closed until a
+    # recording starts. A branch left streaming never goes quiet, so the
+    # recorder can't flush it when the recording starts.
+    relay.set_raw_enabled(False)
     expected = set(collect.robot_config.observation_cameras().keys())
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
@@ -838,12 +1180,7 @@ async def run_robot_session(
                 head_stereo=scene.stereo,
                 web_prompts=bool(getattr(cfg, "web_prompts", False)),
             )
-            await session.record("A", plan.head_a, plan.wrist_a, 2)
-            await session.record("B", plan.head_b, plan.wrist_b, 1)
-            await session.ask(
-                "Both recordings are done. Support both arms: they go limp next.",
-                button="Turn off arms",
-            )
+            await run_safely(session)
     finally:
         recorder.close()
         relay.shutdown()

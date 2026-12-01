@@ -244,16 +244,18 @@ class SizeCheckTest(unittest.TestCase):
         self.assertTrue(asyncio.run(session._check_size()))
         self.assertEqual(asked, [])
 
-    def test_another_size_stops_after_the_operator_supports_the_arms(self) -> None:
+    def test_another_size_stops_the_run(self) -> None:
         session, asked, _ = _sized_session(
             _board((12, 9), 20.0, 15.0), _board((12, 9), 30.0, 22.0)
         )
-        with self.assertRaises(robot_mod.BoardSizeError):
+        with self.assertRaises(robot_mod.BoardSizeError) as stop:
             asyncio.run(session._check_size())
-        self.assertEqual(len(asked), 1)
-        text, button = asked[0]
-        self.assertIn("measure about 20 mm, but Square size is 30 mm", text)
-        self.assertEqual(button, "Turn off arms")
+        # The stop handler shows the prompt while the arms float.
+        self.assertEqual(asked, [])
+        self.assertIn(
+            "measure about 20 mm, but Square size is 30 mm", stop.exception.prompt
+        )
+        self.assertIn("Nothing was saved", str(stop.exception))
 
     def test_one_eye_is_not_checked(self) -> None:
         board = _board((8, 6), 32.0, 24.0)
