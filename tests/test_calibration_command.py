@@ -15,11 +15,14 @@ import numpy as np
 from almond_axol.camera_calibration import robot as robot_mod
 from almond_axol.camera_calibration.board import (
     BOARD_SIZES,
+    OTHER_SIZE,
     Board,
     BoardConfig,
     Detection,
 )
 from almond_axol.camera_calibration.optics import Lens
+from almond_axol.cli.calibration_cameras import CameraCalibrationCmdConfig
+from almond_axol.cli.config import parse
 from almond_axol.serve import commands
 from almond_axol.serve.introspect import Schema, restrict_schema
 
@@ -28,7 +31,18 @@ class CommandTest(unittest.TestCase):
     def test_the_form_asks_for_the_board(self) -> None:
         schema = commands.get_schema("calibration.cameras")
         nodes = {n["key"]: n for n in schema.nodes}
-        self.assertEqual(list(nodes), ["board.id", "board.size", "web_prompts"])
+        self.assertEqual(
+            list(nodes),
+            [
+                "board.id",
+                "board.size",
+                "board.squares_x",
+                "board.squares_y",
+                "board.square_mm",
+                "board.marker_mm",
+                "web_prompts",
+            ],
+        )
         self.assertEqual(nodes["board.id"]["label"], "Board ID")
         self.assertTrue(nodes["board.id"]["required"])
         self.assertIsNone(nodes["board.id"]["default"])
@@ -36,11 +50,14 @@ class CommandTest(unittest.TestCase):
         # The boards Almond sells or hosts, the bought one first.
         size = nodes["board.size"]
         self.assertEqual((size["label"], size["type"]), ("Board", "select"))
-        self.assertEqual(
-            size["options"], ["12 x 9 squares, 30 mm", "8 x 6 squares, 30 mm"]
-        )
+        self.assertEqual(size["options"], [*BOARD_SIZES, OTHER_SIZE])
         self.assertEqual(size["default"], "12 x 9 squares, 30 mm")
-        self.assertEqual(size["options"], list(BOARD_SIZES))
+        # The size fields show only for a board of another size.
+        for key in ("board.squares_x", "board.squares_y", "board.square_mm"):
+            self.assertEqual(
+                nodes[key]["showWhen"], {"key": "board.size", "equals": OTHER_SIZE}
+            )
+        self.assertEqual(nodes["board.square_mm"]["label"], "Square size (mm)")
 
     def test_other_values_never_reach_the_command_line(self) -> None:
         argv = commands.build_argv(
@@ -48,7 +65,7 @@ class CommandTest(unittest.TestCase):
             {
                 "board.id": "LETTER-01",
                 "board.size": "8 x 6 squares, 30 mm",
-                "board.squares_x": 9,
+                "board.dictionary": "DICT_4X4_50",
                 "web_prompts": True,
                 "sim": True,
                 "axol.kd": 3,
@@ -273,12 +290,34 @@ class SizeCheckTest(unittest.TestCase):
 
 
 class BoardPickTest(unittest.TestCase):
+    def test_a_picked_board_wins_over_sizes_sent_with_it(self) -> None:
+        argv = commands.build_argv(
+            "calibration.cameras",
+            {
+                "board.id": "L",
+                "board.size": "8 x 6 squares, 30 mm",
+                "board.squares_x": 12,
+                "board.square_mm": 32,
+            },
+        )
+        cfg = parse(CameraCalibrationCmdConfig, argv)
+        c = Board(cfg.board).config
+        self.assertEqual((c.squares_x, c.square_mm), (8, 30.0))
+
     def test_a_picked_board_sets_its_sizes(self) -> None:
         board = Board(BoardConfig(size="8 x 6 squares, 30 mm", squares_x=12))
         c = board.config
         self.assertEqual(
             (c.squares_x, c.squares_y, c.square_mm, c.marker_mm), (8, 6, 30.0, 22.0)
         )
+
+    def test_other_size_keeps_the_sizes_given(self) -> None:
+        c = Board(
+            BoardConfig(
+                size=OTHER_SIZE, squares_x=8, squares_y=6, square_mm=32, marker_mm=24
+            )
+        ).config
+        self.assertEqual((c.squares_x, c.squares_y, c.square_mm), (8, 6, 32))
 
     def test_no_pick_keeps_the_sizes_given(self) -> None:
         c = Board(

@@ -301,6 +301,11 @@ def _collect_dagger() -> type:
     return DaggerConfig
 
 
+# The Calibrate cameras card's size fields, shown only for a board of
+# another size (the web form's showWhen).
+_OTHER_BOARD = {"key": "board.size", "equals": "Other size"}
+
+
 def _calibration_cameras() -> type:
     from ..cli.calibration_cameras import CameraCalibrationCmdConfig
 
@@ -873,9 +878,34 @@ COMMANDS: dict[str, CommandDef] = {
             "board.size": {
                 "label": "Board",
                 "help": "12 x 9 is the bought board or the A3 print. 8 x 6 is the "
-                "Letter or A4 print.",
-                "options": ["12 x 9 squares, 30 mm", "8 x 6 squares, 30 mm"],
+                "Letter or A4 print. For any other board, pick Other size.",
+                "options": [
+                    "12 x 9 squares, 30 mm",
+                    "8 x 6 squares, 30 mm",
+                    "Other size",
+                ],
                 "default": "12 x 9 squares, 30 mm",
+            },
+            # Shown only for Other size.
+            "board.squares_x": {
+                "label": "Squares across",
+                "help": "Squares along the board's long side.",
+                "showWhen": _OTHER_BOARD,
+            },
+            "board.squares_y": {
+                "label": "Squares down",
+                "help": "Squares along the board's short side.",
+                "showWhen": _OTHER_BOARD,
+            },
+            "board.square_mm": {
+                "label": "Square size (mm)",
+                "help": "One square's side, measured on the board.",
+                "showWhen": _OTHER_BOARD,
+            },
+            "board.marker_mm": {
+                "label": "Marker size (mm)",
+                "help": "One marker's side, measured on the board.",
+                "showWhen": _OTHER_BOARD,
             },
             "web_prompts": {},
         },

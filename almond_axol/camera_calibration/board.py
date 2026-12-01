@@ -39,7 +39,9 @@ BOARD_SIZES: dict[str, tuple[int, int, float, float]] = {
     "12 x 9 squares, 30 mm": (12, 9, 30.0, 22.0),
     "8 x 6 squares, 30 mm": (8, 6, 30.0, 22.0),
 }
-BoardSize = Literal["", "12 x 9 squares, 30 mm", "8 x 6 squares, 30 mm"]
+# A board of another size: the four sizes as given.
+OTHER_SIZE = "Other size"
+BoardSize = Literal["", "12 x 9 squares, 30 mm", "8 x 6 squares, 30 mm", "Other size"]
 
 
 @dataclass(frozen=True)
@@ -68,13 +70,13 @@ class BoardConfig:
     id: str = ""
     # Paper for --print_board (letter, a4 or a3).
     paper: str = "a3"
-    # One of BOARD_SIZES: sets the four sizes above. Empty: the sizes above
-    # as given (another board).
+    # One of BOARD_SIZES: sets the four sizes above. Empty or OTHER_SIZE: the
+    # sizes above as given (another board).
     size: BoardSize = ""
 
     def resolved(self) -> BoardConfig:
         """This board with ``size`` applied to its four sizes."""
-        if not self.size:
+        if self.size in ("", OTHER_SIZE):
             return self
         if self.size not in BOARD_SIZES:
             raise ValueError(
