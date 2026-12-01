@@ -29,9 +29,16 @@ Use a bought ChArUco board on a rigid, flat plate:
 
 Give the board's ID when you calibrate, for example `--board.id CB-0042`. Use the ID printed on the board, or one you write on it. Each calibration records it. Replace a board that is warped or damaged.
 
-For another board, set its size with `--board.squares_x`, `--board.squares_y`, `--board.square_mm`, `--board.marker_mm` and `--board.dictionary`.
+For another board, enter its size in **Squares across**, **Squares down**, **Square size (mm)** and **Marker size (mm)** when you calibrate. On the command line, use `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`.
 
-To try the tool before your board arrives, print one with `axol calibration.cameras --print_board ~/calibration_board.pdf` on A3 paper at 100%. Don't use a printed board for a calibration your episodes rely on: paper bends and printers scale.
+To try the tool before your board arrives, print one on the robot and print it at 100% (actual size):
+
+| Paper | Command | Board |
+|---|---|---|
+| A3 | `axol calibration.cameras --print_board ~/calibration_board.pdf` | 12 x 9 squares of 30 mm, 22 mm markers |
+| Letter | `axol calibration.cameras --print_board ~/calibration_board.pdf --board.paper letter --board.squares_x 8 --board.squares_y 6 --board.square_mm 32 --board.marker_mm 24` | 8 x 6 squares of 32 mm, 24 mm markers |
+
+Measure the printed squares, glue the page flat onto something stiff, and enter the board's size when you calibrate. Don't use a printed board for a calibration your episodes rely on: paper bends and printers scale.
 
 ## Calibrate
 
@@ -43,12 +50,14 @@ The session makes two separate recordings, both recorded like Collect data, with
 Each recording has two parts. First you move the board in front of the head camera. Then the board lies on the table while each arm moves its wrist camera around it on its own. The arms move slowly. Keep people and objects clear of them, and keep a hand near the E-Stop.
 
 1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session.
-2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID** and press **Run**. The arms rise out of the head camera's way.
+2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**. The size fields hold the 12 x 9 board's size, so change them for another board. Press **Run**. The arms rise out of the head camera's way.
 3. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run prints how many poses, tilted views and image cells it has, and says when there are enough.
-4. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
+4. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera and measures it with both eyes, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
 5. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
 6. Recording B repeats steps 3 and 4 with one board spot.
 7. Support both arms, then press **Turn off arms**. The arms go limp. The run checks the recordings and prints the result.
+
+If the board measures a different size from the size fields, the run asks you to support the arms, turns them off and stops before they move to the board. Check the board's size, then run it again.
 
 Keep your hands and body out of the head camera's view of the board while the arms move. **Stop** ends the run, saves nothing and turns the arms off, so support them first.
 

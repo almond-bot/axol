@@ -1,5 +1,5 @@
-"""Calibrate cameras in the control panel: its form, its command line, and the
-steps it asks the operator for."""
+"""Calibrate cameras in the control panel: its form, its command line, the
+steps it asks the operator for, and the board size check."""
 
 from __future__ import annotations
 
@@ -10,27 +10,61 @@ import unittest
 from typing import Any
 from unittest import mock
 
+import numpy as np
+
 from almond_axol.camera_calibration import robot as robot_mod
+from almond_axol.camera_calibration.board import Board, BoardConfig, Detection
+from almond_axol.camera_calibration.optics import Lens
 from almond_axol.serve import commands
 from almond_axol.serve.introspect import Schema, restrict_schema
 
 
 class CommandTest(unittest.TestCase):
-    def test_the_form_asks_only_for_the_board_id(self) -> None:
+    def test_the_form_asks_for_the_board(self) -> None:
         schema = commands.get_schema("calibration.cameras")
-        self.assertEqual([n["key"] for n in schema.nodes], ["board.id", "web_prompts"])
-        board = schema.nodes[0]
-        self.assertEqual(board["label"], "Board ID")
-        self.assertTrue(board["required"])
-        self.assertIsNone(board["default"])
+        nodes = {n["key"]: n for n in schema.nodes}
+        self.assertEqual(
+            list(nodes),
+            [
+                "board.id",
+                "board.squares_x",
+                "board.squares_y",
+                "board.square_mm",
+                "board.marker_mm",
+                "web_prompts",
+            ],
+        )
+        self.assertEqual(nodes["board.id"]["label"], "Board ID")
+        self.assertTrue(nodes["board.id"]["required"])
+        self.assertIsNone(nodes["board.id"]["default"])
         self.assertEqual(schema.required, ["board.id"])
+        # The bought board's size is filled in.
+        self.assertEqual(
+            [nodes[k]["default"] for k in list(nodes)[1:5]], [12, 9, 30.0, 22.0]
+        )
+        self.assertEqual(nodes["board.square_mm"]["label"], "Square size (mm)")
 
     def test_other_values_never_reach_the_command_line(self) -> None:
         argv = commands.build_argv(
             "calibration.cameras",
-            {"board.id": "CB-0042", "web_prompts": True, "sim": True, "axol.kd": 3},
+            {
+                "board.id": "LETTER-01",
+                "board.squares_x": 8,
+                "board.square_mm": 32,
+                "web_prompts": True,
+                "sim": True,
+                "axol.kd": 3,
+            },
         )
-        self.assertEqual(argv, ["--board.id", "CB-0042", "--web_prompts", "true"])
+        self.assertEqual(
+            argv,
+            [
+                "--board.id", "LETTER-01",
+                "--board.squares_x", "8",
+                "--board.square_mm", "32",
+                "--web_prompts", "true",
+            ],
+        )  # fmt: skip
 
     def test_it_is_a_diagnostics_test_that_owns_the_arms_and_cameras(self) -> None:
         cmd = commands.COMMANDS["calibration.cameras"]
@@ -100,6 +134,142 @@ class PromptTest(unittest.TestCase):
     def test_a_line_is_read_from_stdin(self) -> None:
         with mock.patch("sys.stdin", io.StringIO("done\n")):
             self.assertEqual(asyncio.run(robot_mod._read_line()), "done\n")
+
+
+# A ZED X Mini at HD1200: 50 mm between the eyes, the right eye turned a
+# little.
+_LENS = Lens(
+    width=1920,
+    height=1200,
+    k=np.array([[735.0, 0.0, 974.0], [0.0, 735.0, 609.0], [0.0, 0.0, 1.0]]),
+    d=np.zeros(5),
+    fisheye=False,
+)
+
+
+def _rot(axis: int, deg: float) -> np.ndarray:
+    c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    i, j = [a for a in range(3) if a != axis]
+    r = np.eye(3)
+    r[i, i], r[i, j], r[j, i], r[j, j] = c, -s, s, c
+    return r
+
+
+_STEREO = np.eye(4)
+_STEREO[:3, :3] = _rot(1, 0.3) @ _rot(0, -0.1)
+_STEREO[:3, 3] = (0.0498, 0.0001, -0.0003)
+
+
+def _seen(real: Board, distance: float = 0.9) -> tuple[Detection, Detection]:
+    """``real`` lying on a table, seen by both eyes from ``distance``."""
+    board_in_left = np.eye(4)
+    board_in_left[:3, :3] = _rot(0, -150.0) @ _rot(2, 8.0)
+    w, h = real.size_m
+    board_in_left[:3, 3] = (0.0, 0.0, distance)
+    board_in_left[:3, 3] -= board_in_left[:3, :3] @ np.array([w / 2, h / 2, 0.0])
+    pts = real.points @ board_in_left[:3, :3].T + board_in_left[:3, 3]
+    in_right = (pts - _STEREO[:3, 3]) @ _STEREO[:3, :3]
+    ids = np.arange(len(real.points))
+    rng = np.random.default_rng(3)
+    left = _LENS.project(pts) + rng.normal(0.0, 0.1, (len(ids), 2))
+    right = _LENS.project(in_right) + rng.normal(0.0, 0.1, (len(ids), 2))
+    # The right eye misses a few corners the left one sees.
+    return (
+        Detection(ids=ids, pixels=left, markers=20),
+        Detection(ids=ids[3:], pixels=right[3:], markers=20),
+    )
+
+
+def _board(squares: tuple[int, int], square_mm: float, marker_mm: float) -> Board:
+    return Board(BoardConfig(*squares, square_mm, marker_mm, id="T"))
+
+
+class BoardSizeTest(unittest.TestCase):
+    def test_a_board_that_matches_its_settings_measures_one(self) -> None:
+        board = _board((8, 6), 32.0, 24.0)
+        left, right = _seen(board)
+        scale = robot_mod.measured_scale(_LENS, _LENS, _STEREO, board, left, right)
+        self.assertAlmostEqual(scale, 1.0, delta=0.005)
+
+    def test_a_smaller_board_measures_its_real_size(self) -> None:
+        # 20 mm squares printed, 30 mm entered.
+        left, right = _seen(_board((12, 9), 20.0, 15.0))
+        entered = _board((12, 9), 30.0, 22.0)
+        scale = robot_mod.measured_scale(_LENS, _LENS, _STEREO, entered, left, right)
+        self.assertAlmostEqual(scale, 20.0 / 30.0, delta=0.005)
+
+    def test_too_few_corners_in_both_eyes_is_no_measurement(self) -> None:
+        board = _board((8, 6), 32.0, 24.0)
+        left, right = _seen(board)
+        right = Detection(ids=right.ids[:8], pixels=right.pixels[:8], markers=4)
+        self.assertIsNone(
+            robot_mod.measured_scale(_LENS, _LENS, _STEREO, board, left, right)
+        )
+
+
+class _Eye:
+    def __init__(self, seen: Detection | None) -> None:
+        self.lens = _LENS
+        self.seen = seen
+
+    def detection(self) -> Detection | None:
+        return self.seen
+
+
+def _sized_session(
+    real: Board, entered: Board, right_eye: bool = True
+) -> tuple[Any, list[tuple[str, str]], list[str]]:
+    left, right = _seen(real)
+    session = object.__new__(robot_mod.RobotSession)
+    session.board = entered
+    session.head = _Eye(left)
+    session.head_right = _Eye(right) if right_eye else None
+    session.head_stereo = _STEREO
+    session._size_unchecked_said = False
+    asked: list[tuple[str, str]] = []
+    said: list[str] = []
+
+    async def ask(text: str, button: str = "Continue") -> None:
+        asked.append((text, button))
+
+    session.ask = ask
+    session.say = said.append
+    return session, asked, said
+
+
+class SizeCheckTest(unittest.TestCase):
+    def test_a_matching_board_carries_on(self) -> None:
+        board = _board((8, 6), 32.0, 24.0)
+        session, asked, _ = _sized_session(board, board)
+        self.assertTrue(asyncio.run(session._check_size()))
+        self.assertEqual(asked, [])
+
+    def test_another_size_stops_after_the_operator_supports_the_arms(self) -> None:
+        session, asked, _ = _sized_session(
+            _board((12, 9), 20.0, 15.0), _board((12, 9), 30.0, 22.0)
+        )
+        with self.assertRaises(robot_mod.BoardSizeError):
+            asyncio.run(session._check_size())
+        self.assertEqual(len(asked), 1)
+        text, button = asked[0]
+        self.assertIn("measure about 20 mm, but Square size is 30 mm", text)
+        self.assertEqual(button, "Turn off arms")
+
+    def test_one_eye_is_not_checked(self) -> None:
+        board = _board((8, 6), 32.0, 24.0)
+        session, asked, said = _sized_session(board, board, right_eye=False)
+        self.assertTrue(asyncio.run(session._check_size()))
+        self.assertTrue(asyncio.run(session._check_size()))
+        self.assertEqual(asked, [])
+        self.assertEqual(len(said), 1)
+
+    def test_a_board_the_right_eye_doesnt_see_is_not_found_yet(self) -> None:
+        board = _board((8, 6), 32.0, 24.0)
+        session, asked, _ = _sized_session(board, board)
+        session.head_right = _Eye(None)
+        with mock.patch.object(asyncio, "sleep", mock.AsyncMock()):
+            self.assertFalse(asyncio.run(session._check_size()))
+        self.assertEqual(asked, [])
 
 
 if __name__ == "__main__":

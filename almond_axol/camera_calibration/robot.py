@@ -9,7 +9,8 @@ so the calibration sees exactly the images episodes get. Each recording:
    counts distinct poses, tilted views and image coverage (in each eye) as
    they come and says when there are enough.
 2. **Table phases.** The operator lays the board flat on the table. The tool
-   finds it with the head camera, generates wrist camera poses around it and
+   finds it with the head camera, checks the board's size with the head
+   camera's two eyes, generates wrist camera poses around it and
    moves each arm through them, pausing at each (the other arm stays raised).
    The tool finds the board in the wrist camera's image at each pose; when
    a recording's last placement leaves a wrist camera short of 12 image
@@ -38,13 +39,67 @@ from typing import Any
 
 import numpy as np
 
-from .board import Board
+from .board import Board, Detection
 from .optics import Lens
 from .poses import GRID, Coverage, distinct, route, tilted_views, wrist_poses
 from .recording import Phase, phases_json
 
 _logger = logging.getLogger(__name__)
 _SIDES = ("left", "right")
+# How far the board's size measured by the head camera's two eyes may be from
+# its settings. A board of another size puts the board, and the table under
+# it, at the wrong distance, so the arms would aim at the wrong place.
+_SIZE_TOLERANCE = 0.03
+# Corners both eyes must see for one size measurement, and the measurements
+# the check takes (their median is used).
+_SIZE_MIN_CORNERS = 12
+_SIZE_SAMPLES = 3
+_SIZE_TRIES = 10
+
+
+class BoardSizeError(RuntimeError):
+    """The board on the table doesn't match the board's settings."""
+
+
+def measured_scale(
+    left: Lens,
+    right: Lens,
+    stereo: np.ndarray,
+    board: Board,
+    seen_left: Detection,
+    seen_right: Detection,
+) -> float | None:
+    """The board's real size over its size in ``board``, from the corners
+    both eyes of a stereo camera see (``None``: too few seen by both).
+
+    ``stereo`` is the right eye's optical frame in the left eye's (the
+    factory calibration). Each corner is placed where its two rays pass
+    closest; the spread of those points over the spread of the same corners
+    on ``board`` is the scale.
+    """
+    common, il, ir = np.intersect1d(seen_left.ids, seen_right.ids, return_indices=True)
+    if len(common) < _SIZE_MIN_CORNERS:
+        return None
+    a = left.rays(seen_left.pixels[il])
+    b = right.rays(seen_right.pixels[ir]) @ stereo[:3, :3].T
+    origin = stereo[:3, 3]
+    ab = np.sum(a * b, axis=1)
+    ao, bo = a @ origin, b @ origin
+    denom = 1.0 - ab**2
+    if np.any(denom < 1e-12):
+        return None
+    s = (ao - ab * bo) / denom
+    t = (ab * ao - bo) / denom
+    points = 0.5 * (s[:, None] * a + origin + t[:, None] * b)
+    model = board.points[common]
+
+    def spread(p: np.ndarray) -> float:
+        return float(np.sqrt(np.mean(np.sum((p - p.mean(axis=0)) ** 2, axis=1))))
+
+    size = spread(model)
+    return spread(points) / size if size > 0 else None
+
+
 _GRIP_OPEN = 1.0
 
 
@@ -164,9 +219,13 @@ class _Camera:
         self.last_pixels = detection.pixels
         return self.lens.board_pose(self.board.points[detection.ids], detection.pixels)
 
+    def detection(self) -> Detection | None:
+        """The board corners in a fresh frame (``None``: not seen)."""
+        return self._detect(400)
+
     def board_pixels(self) -> np.ndarray:
         """The board corners in a fresh frame (none: not seen)."""
-        detection = self._detect(400)
+        detection = self.detection()
         return np.zeros((0, 2)) if detection is None else detection.pixels
 
 
@@ -248,6 +307,7 @@ class RobotSession:
         say: Callable[[str], None] = print,
         wrist: dict[str, Any] | None = None,
         head_right: _Camera | None = None,
+        head_stereo: np.ndarray | None = None,
         web_prompts: bool = False,
     ) -> None:
         self.web_prompts = web_prompts
@@ -255,6 +315,10 @@ class RobotSession:
         # The head camera's right eye (``board_pixels()``), when it's
         # recorded: the head views then fill both eyes' images.
         self.head_right = head_right
+        # The right eye in the left eye (factory calibration): with the right
+        # eye, it measures the board's size on the table.
+        self.head_stereo = head_stereo
+        self._size_unchecked_said = False
         # The wrist cameras (``board_pixels()``); without them the coverage
         # isn't followed and nothing is added.
         self.wrist = wrist or {}
@@ -361,11 +425,68 @@ class RobotSession:
             await asyncio.sleep(0.1)
         phases.append(Phase("head", start, time.time_ns()))
 
+    async def _check_size(self) -> bool:
+        """Measure the board with the head camera's two eyes and stop the
+        run when it doesn't match the board's settings.
+
+        Returns ``False`` when the two eyes don't both see enough of the
+        board, and ``True`` when its size matches (or can't be measured: the
+        head camera records one eye).
+
+        Raises:
+            BoardSizeError: The board is another size. The operator is asked
+                to support the arms first.
+        """
+        if self.head_right is None or self.head_stereo is None:
+            if not self._size_unchecked_said:
+                self._size_unchecked_said = True
+                self.say(
+                    "The head camera records one eye, so the board's size isn't "
+                    "checked. Make sure the board's settings match the board."
+                )
+            return True
+        scales: list[float] = []
+        for _ in range(_SIZE_TRIES):
+            left = await asyncio.to_thread(self.head.detection)
+            right = await asyncio.to_thread(self.head_right.detection)
+            if left is not None and right is not None:
+                scale = measured_scale(
+                    self.head.lens,
+                    self.head_right.lens,
+                    self.head_stereo,
+                    self.board,
+                    left,
+                    right,
+                )
+                if scale is not None:
+                    scales.append(scale)
+            if len(scales) >= _SIZE_SAMPLES:
+                break
+            await asyncio.sleep(0.05)
+        if len(scales) < _SIZE_SAMPLES:
+            return False
+        scale = float(np.median(scales))
+        _logger.info("board size check: %.4f of its settings", scale)
+        if abs(scale - 1.0) <= _SIZE_TOLERANCE:
+            return True
+        c = self.board.config
+        await self.ask(
+            f"The board's squares measure about {scale * c.square_mm:.0f} mm, but "
+            f"Square size is {c.square_mm:g} mm. The arms stop here. Support both "
+            "arms: they go limp next.",
+            button="Turn off arms",
+        )
+        raise BoardSizeError(
+            "Stopped: the board doesn't match its settings. Nothing was saved. "
+            "Check Squares across, Squares down, Square size and Marker size "
+            "against the board, then run Calibrate cameras again."
+        )
+
     async def _locate(self) -> np.ndarray:
         while True:
             for _ in range(20):
                 pose = await asyncio.to_thread(self.head.board_pose)
-                if pose is not None:
+                if pose is not None and await self._check_size():
                     board = self.head_in_root @ pose
                     if self.table_z == 0.0:
                         self.table_z = float(board[2, 3])
@@ -701,6 +822,7 @@ async def run_robot_session(
                 say=say,
                 wrist=wrist,
                 head_right=head_right,
+                head_stereo=scene.stereo,
                 web_prompts=bool(getattr(cfg, "web_prompts", False)),
             )
             await session.record("A", plan.head_a, plan.wrist_a, 2)

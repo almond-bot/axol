@@ -869,6 +869,22 @@ COMMANDS: dict[str, CommandDef] = {
                 "calibration records it.",
                 "required": True,
             },
+            "board.squares_x": {
+                "label": "Squares across",
+                "help": "Squares along the board's long side.",
+            },
+            "board.squares_y": {
+                "label": "Squares down",
+                "help": "Squares along the board's short side.",
+            },
+            "board.square_mm": {
+                "label": "Square size (mm)",
+                "help": "One square's side, measured on the board.",
+            },
+            "board.marker_mm": {
+                "label": "Marker size (mm)",
+                "help": "One marker's side, measured on the board.",
+            },
             "web_prompts": {},
         },
     ),

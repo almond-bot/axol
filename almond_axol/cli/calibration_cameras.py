@@ -257,7 +257,7 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
 def _run_procedure(cfg: CameraCalibrationCmdConfig) -> None:
     from ..camera_calibration.board import Board
     from ..camera_calibration.procedure import report
-    from ..camera_calibration.robot import run_robot_session
+    from ..camera_calibration.robot import BoardSizeError, run_robot_session
 
     if not cfg.board.id:
         raise SystemExit(
@@ -271,7 +271,10 @@ def _run_procedure(cfg: CameraCalibrationCmdConfig) -> None:
         f"Camera calibration with {board.describe()}. Keep the base parked and the "
         "lift still for the whole session, and keep the area around the arms clear."
     )
-    result = asyncio.run(run_robot_session(cfg, board))
+    try:
+        result = asyncio.run(run_robot_session(cfg, board))
+    except BoardSizeError as exc:
+        raise SystemExit(str(exc)) from None
     for line in report(result):
         print(line)
 

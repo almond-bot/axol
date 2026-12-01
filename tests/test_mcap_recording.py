@@ -421,7 +421,9 @@ class ZedConfTest(unittest.TestCase):
         transform = stereo_transform(calib, "HD1200")  # type: ignore[arg-type]
         assert transform is not None
         np.testing.assert_allclose(transform[:3, 3], [0.05012, 0.00008, -0.00015])
-        expected = Rotation.from_rotvec([-0.001, 0.002, 0.0005]).as_matrix()
+        # The file's rotation takes the left eye's coordinates into the
+        # right eye's: the right eye's orientation is its inverse.
+        expected = Rotation.from_rotvec([-0.001, 0.002, 0.0005]).as_matrix().T
         np.testing.assert_allclose(transform[:3, :3], expected, atol=1e-12)
 
 
