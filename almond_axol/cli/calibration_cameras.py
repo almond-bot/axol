@@ -91,6 +91,9 @@ class CameraCalibrationCmdConfig:
     hand_guided: bool = False
     """Instead of the procedure: one quick session where you move the arms
     by hand. It saves a calibration but no evidence package."""
+    web_prompts: bool = False
+    """Ask for each step with a control panel button instead of Enter (the
+    control panel's Calibrate cameras sets it)."""
     kd: float = 0.5
     """Gravity compensation damping (Nm·s/rad)."""
     fps: int = 30
@@ -316,6 +319,8 @@ def main(argv: list[str]) -> None:
     if cfg.sim:
         _run_sim(cfg)
         return
+    if cfg.web_prompts and cfg.hand_guided:
+        raise SystemExit("The quick check by hand runs in a terminal only.")
     try:
         if cfg.hand_guided:
             _run(cfg)

@@ -17,12 +17,18 @@ so the calibration sees exactly the images episodes get. Each recording:
 
 Recording A uses two board placements, Recording B one. Then
 :mod:`.procedure` fits A, locks it, checks B and writes the package.
+
+Each step the operator takes is asked for in the terminal (press Enter), or
+with ``web_prompts`` as a ``[prompt]`` line the control panel shows with a
+button (see :mod:`almond_axol.cli.web_prompt`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -164,8 +170,62 @@ class _Camera:
         return np.zeros((0, 2)) if detection is None else detection.pixels
 
 
+# A waiting control panel step is printed again this often. Other output
+# (the camera relay's warnings) can land after it, and the panel only shows
+# the button while the step is the last line of the log.
+_PROMPT_REPEAT_S = 5.0
+
+
+async def _read_line(prompt: str = "") -> str:
+    """One line from stdin (``""`` at end of input), read on a daemon thread.
+
+    Not ``asyncio.to_thread``: a Stop (SIGINT) cancels the session while it
+    waits here, and the default executor would then hold the exit until the
+    read returns.
+    """
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future[str] = loop.create_future()
+
+    def deliver(value: str | BaseException) -> None:
+        if answer.done():
+            return
+        if isinstance(value, BaseException):
+            answer.set_exception(value)
+        else:
+            answer.set_result(value)
+
+    def read() -> None:
+        try:
+            if prompt:
+                print(prompt, end="", flush=True)
+            value: str | BaseException = sys.stdin.readline()
+        except Exception as exc:  # noqa: BLE001 - handed to the waiting task
+            value = exc
+        loop.call_soon_threadsafe(deliver, value)
+
+    threading.Thread(target=read, name="calibration-prompt", daemon=True).start()
+    return await answer
+
+
 async def _ask(prompt: str) -> str:
-    return await asyncio.to_thread(input, prompt)
+    """Wait for Enter in the terminal."""
+    return await _read_line(prompt)
+
+
+async def _ask_web(text: str, button: str) -> str:
+    """Wait for the control panel's button, printing the step again while
+    the operator works so it stays the last line of the log."""
+    line = f"[prompt] {text} [button: {button}]"
+    print(line, flush=True)
+    answer = asyncio.ensure_future(_read_line())
+    try:
+        while True:
+            done, _ = await asyncio.wait({answer}, timeout=_PROMPT_REPEAT_S)
+            if done:
+                return answer.result()
+            print(line, flush=True)
+    finally:
+        answer.cancel()
 
 
 class RobotSession:
@@ -188,7 +248,9 @@ class RobotSession:
         say: Callable[[str], None] = print,
         wrist: dict[str, Any] | None = None,
         head_right: _Camera | None = None,
+        web_prompts: bool = False,
     ) -> None:
+        self.web_prompts = web_prompts
         self.wrist_lens = wrist_lens
         # The head camera's right eye (``board_pixels()``), when it's
         # recorded: the head views then fill both eyes' images.
@@ -217,6 +279,17 @@ class RobotSession:
         self.table_z = plan.table_z
         self.rng = np.random.default_rng(int(time.time()))
 
+    async def ask(self, text: str, button: str = "Continue") -> None:
+        """Ask the operator to do ``text`` and wait until they are done.
+
+        ``text`` stands on its own: the control panel shows it on its own
+        with the ``button``.
+        """
+        if self.web_prompts:
+            await _ask_web(text, button)
+        else:
+            await _ask(f"{text} Press Enter to {button.lower()}. ")
+
     def _raise(self, side: str, q_now: np.ndarray) -> np.ndarray:
         """The arm raised and drawn back, out of the head camera's way."""
         names = self.kin.joints[side]
@@ -230,12 +303,12 @@ class RobotSession:
         eyes = [self.head] if self.head_right is None else [self.head, self.head_right]
         poses: list[np.ndarray] = []
         covs = [Coverage(e.lens.width, e.lens.height) for e in eyes]
-        self.say(
+        await self.ask(
             "Hold the board in front of the head camera, 40 to 80 cm away. Move it "
             "slowly to every part of the camera's view, near and far, and tilt it "
-            "toward the camera from each side. Pause about a second at each spot."
+            "toward the camera from each side. Pause about a second at each spot.",
+            button="Start",
         )
-        await _ask("Press Enter when you are ready to start. ")
         start = time.time_ns()
         deadline = time.monotonic() + self.plan.head_timeout_s
         last_report = 0.0
@@ -298,17 +371,27 @@ class RobotSession:
                         self.table_z = float(board[2, 3])
                     return board
                 await asyncio.sleep(0.1)
-            await _ask(
-                "The head camera can't see the whole board. Move it into view on "
-                "the table, then press Enter. "
+            await self.ask(
+                "The head camera can't see the whole board. Move the board into "
+                "view on the table."
             )
 
     async def _table_phase(
-        self, number: int, count: int, phases: list[Phase], last: bool = True
+        self,
+        number: int,
+        count: int,
+        phases: list[Phase],
+        last: bool = True,
+        first: bool = False,
     ) -> None:
-        await _ask(
-            f"Lay the board flat on the table in front of the robot (spot {number}: "
-            "a different place and angle from before), then press Enter. "
+        moved = (
+            ""
+            if first
+            else " Put it in a different place, at another angle from before."
+        )
+        await self.ask(
+            "Lay the board flat on the table in front of the robot, with nothing "
+            f"else near it.{moved} The arms move around it next."
         )
         board = await self._locate()
         self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
@@ -430,7 +513,11 @@ class RobotSession:
             await self._head_phase(head_count, phases)
             for number in range(1, placements + 1):
                 await self._table_phase(
-                    number, wrist_count, phases, last=number == placements
+                    number,
+                    wrist_count,
+                    phases,
+                    last=number == placements,
+                    first=label == "A" and number == 1,
                 )
         finally:
             frames, error = self.recorder.stop_capture()
@@ -614,11 +701,14 @@ async def run_robot_session(
                 say=say,
                 wrist=wrist,
                 head_right=head_right,
+                web_prompts=bool(getattr(cfg, "web_prompts", False)),
             )
             await session.record("A", plan.head_a, plan.wrist_a, 2)
             await session.record("B", plan.head_b, plan.wrist_b, 1)
-            say("Both recordings are done. Rest the arms, then press Enter.")
-            await _ask("")
+            await session.ask(
+                "Both recordings are done. Support both arms: they go limp next.",
+                button="Turn off arms",
+            )
     finally:
         recorder.close()
         relay.shutdown()

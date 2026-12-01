@@ -3,7 +3,7 @@ title: "Calibrating the Cameras"
 description: "Measure where the cameras sit on your Axol so MCAP episodes place them from measurements, not CAD."
 ---
 
-MCAP episodes place each camera in the transform tree. Without a camera calibration, those positions come from CAD. `axol calibration.cameras` measures where the head camera and each wrist camera sit on your Axol and saves the result. Episodes use it from the next episode on.
+MCAP episodes place each camera in the transform tree. Without a camera calibration, those positions come from CAD. **Calibrate cameras** measures where the head camera and each wrist camera sit on your Axol and saves the result. Episodes use it from the next episode on.
 
 Calibrate after you fit the Camera Kit, and after the arms are zeroed. Calibrate again after you move, remount or replace a camera, or after an arm is re-zeroed.
 
@@ -42,15 +42,17 @@ The session makes two separate recordings, both recorded like Collect data, with
 
 Each recording has two parts. First you move the board in front of the head camera. Then the board lies on the table while each arm moves its wrist camera around it on its own. The arms move slowly. Keep people and objects clear of them, and keep a hand near the E-Stop.
 
-1. Park Jelly and leave the lift where it is for the whole session.
-2. Run `axol calibration.cameras --board.id <your board's ID>` on the robot. The arms rise out of the head camera's way.
-3. Press Enter, then hold the board in front of the head camera, 40 to 80 cm away. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The tool prints how many poses, tilted views and image cells it has, and says when there are enough.
-4. When the tool asks, lay the board flat on the table in front of the robot and press Enter. The tool finds it with the head camera, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
-5. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press Enter.
+1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session.
+2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID** and press **Run**. The arms rise out of the head camera's way.
+3. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run prints how many poses, tilted views and image cells it has, and says when there are enough.
+4. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
+5. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
 6. Recording B repeats steps 3 and 4 with one board spot.
-7. Rest the arms on something, then press Enter. The tool checks the recordings and prints the result.
+7. Support both arms, then press **Turn off arms**. The arms go limp. The run checks the recordings and prints the result.
 
-Keep your hands and body out of the head camera's view of the board while the arms move.
+Keep your hands and body out of the head camera's view of the board while the arms move. **Stop** ends the run, saves nothing and turns the arms off, so support them first.
+
+On the command line, run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
 
 ## Read the result
 

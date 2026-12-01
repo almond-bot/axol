@@ -126,6 +126,7 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 | **Lift cycle** ([`diag.lift-cycle`](/cli/diag-lift-cycle)) | Runs the lift up and down on a mounted Axol. Axol only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
 | **Motor burn-in** ([`motor.burn-in`](/cli/motor-burn-in)) | Sets the IDs and zeros of loose motors on a test stand, then turns each one a full turn both ways for hours. Pick the CAN interface the motors are on. Never run it on an assembled arm. |
+| **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID. Each step you take shows a button on the run card. The arms move on their own. Axol only. |
 
 The card shows the run's state, the elapsed time and the latest output line. You get a notification when it finishes, and the full log is kept in [Run history](#run-history). The ROM and lift tests take over the CAN bus while they run. They drive the arms with the same controller as teleop.
 
