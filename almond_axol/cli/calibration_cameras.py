@@ -313,7 +313,7 @@ def main(argv: list[str]) -> None:
         path = board.save_page(Path(cfg.print_board))
         print(
             f"Saved the board to {path}. Print it at 100% (actual size), then check "
-            f"that one square measures {cfg.board.square_mm:g} mm."
+            f"that one square measures {board.config.square_mm:g} mm."
         )
         return
     if cfg.from_report:

@@ -13,7 +13,12 @@ from unittest import mock
 import numpy as np
 
 from almond_axol.camera_calibration import robot as robot_mod
-from almond_axol.camera_calibration.board import Board, BoardConfig, Detection
+from almond_axol.camera_calibration.board import (
+    BOARD_SIZES,
+    Board,
+    BoardConfig,
+    Detection,
+)
 from almond_axol.camera_calibration.optics import Lens
 from almond_axol.serve import commands
 from almond_axol.serve.introspect import Schema, restrict_schema
@@ -23,34 +28,27 @@ class CommandTest(unittest.TestCase):
     def test_the_form_asks_for_the_board(self) -> None:
         schema = commands.get_schema("calibration.cameras")
         nodes = {n["key"]: n for n in schema.nodes}
-        self.assertEqual(
-            list(nodes),
-            [
-                "board.id",
-                "board.squares_x",
-                "board.squares_y",
-                "board.square_mm",
-                "board.marker_mm",
-                "web_prompts",
-            ],
-        )
+        self.assertEqual(list(nodes), ["board.id", "board.size", "web_prompts"])
         self.assertEqual(nodes["board.id"]["label"], "Board ID")
         self.assertTrue(nodes["board.id"]["required"])
         self.assertIsNone(nodes["board.id"]["default"])
         self.assertEqual(schema.required, ["board.id"])
-        # The bought board's size is filled in.
+        # The boards Almond sells or hosts, the bought one first.
+        size = nodes["board.size"]
+        self.assertEqual((size["label"], size["type"]), ("Board", "select"))
         self.assertEqual(
-            [nodes[k]["default"] for k in list(nodes)[1:5]], [12, 9, 30.0, 22.0]
+            size["options"], ["12 x 9 squares, 30 mm", "8 x 6 squares, 30 mm"]
         )
-        self.assertEqual(nodes["board.square_mm"]["label"], "Square size (mm)")
+        self.assertEqual(size["default"], "12 x 9 squares, 30 mm")
+        self.assertEqual(size["options"], list(BOARD_SIZES))
 
     def test_other_values_never_reach_the_command_line(self) -> None:
         argv = commands.build_argv(
             "calibration.cameras",
             {
                 "board.id": "LETTER-01",
-                "board.squares_x": 8,
-                "board.square_mm": 32,
+                "board.size": "8 x 6 squares, 30 mm",
+                "board.squares_x": 9,
                 "web_prompts": True,
                 "sim": True,
                 "axol.kd": 3,
@@ -60,8 +58,7 @@ class CommandTest(unittest.TestCase):
             argv,
             [
                 "--board.id", "LETTER-01",
-                "--board.squares_x", "8",
-                "--board.square_mm", "32",
+                "--board.size", "8 x 6 squares, 30 mm",
                 "--web_prompts", "true",
             ],
         )  # fmt: skip
@@ -253,7 +250,8 @@ class SizeCheckTest(unittest.TestCase):
         # The stop handler shows the prompt while the arms float.
         self.assertEqual(asked, [])
         self.assertIn(
-            "measure about 20 mm, but Square size is 30 mm", stop.exception.prompt
+            "measure about 20 mm, but the board picked has 30 mm squares",
+            stop.exception.prompt,
         )
         self.assertIn("Nothing was saved", str(stop.exception))
 
@@ -272,6 +270,25 @@ class SizeCheckTest(unittest.TestCase):
         with mock.patch.object(asyncio, "sleep", mock.AsyncMock()):
             self.assertFalse(asyncio.run(session._check_size()))
         self.assertEqual(asked, [])
+
+
+class BoardPickTest(unittest.TestCase):
+    def test_a_picked_board_sets_its_sizes(self) -> None:
+        board = Board(BoardConfig(size="8 x 6 squares, 30 mm", squares_x=12))
+        c = board.config
+        self.assertEqual(
+            (c.squares_x, c.squares_y, c.square_mm, c.marker_mm), (8, 6, 30.0, 22.0)
+        )
+
+    def test_no_pick_keeps_the_sizes_given(self) -> None:
+        c = Board(
+            BoardConfig(squares_x=8, squares_y=6, square_mm=32, marker_mm=24)
+        ).config
+        self.assertEqual((c.squares_x, c.square_mm), (8, 32))
+
+    def test_an_unknown_board_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            Board(BoardConfig(size="10 x 7 squares, 25 mm"))  # type: ignore[arg-type]
 
 
 class CollectConfigTest(unittest.TestCase):

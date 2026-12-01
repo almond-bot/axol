@@ -633,7 +633,13 @@ class RobotSession:
             "out, with nothing else near it. Leave the arms where they are: the "
             "head camera measures the table first."
         )
-        board = await self._locate()
+        # The cameras' recording stream stays closed between recordings (see
+        # run_robot_session), and the head camera reads the board from it.
+        self.relay.set_raw_enabled(True)
+        try:
+            board = await self._locate()
+        finally:
+            self.relay.set_raw_enabled(False)
         self.say(
             f"Found the table and the board {board[0, 3]:.2f} m in front of the robot."
         )
@@ -783,10 +789,10 @@ class RobotSession:
         c = self.board.config
         raise BoardSizeError(
             "Stopped: the board doesn't match its settings. Nothing was saved. "
-            "Check Squares across, Squares down, Square size and Marker size "
-            "against the board, then run Calibrate cameras again.",
+            "Pick the board you're using in Board (on the command line, give its "
+            "size), then run Calibrate cameras again.",
             prompt=f"The board's squares measure about {scale * c.square_mm:.0f} "
-            f"mm, but Square size is {c.square_mm:g} mm.",
+            f"mm, but the board picked has {c.square_mm:g} mm squares.",
         )
 
     async def _locate(self) -> np.ndarray:

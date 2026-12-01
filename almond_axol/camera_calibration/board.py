@@ -17,8 +17,9 @@ down the image and z into the board.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -29,6 +30,16 @@ PAPER_MM = {"letter": (279.4, 215.9), "a4": (297.0, 210.0), "a3": (420.0, 297.0)
 MIN_CORNERS = 6
 # Space above a printed board (mm).
 _TOP_MM = 6.0
+
+# The boards Almond sells or hosts for printing, by the name the control
+# panel shows: (squares_x, squares_y, square_mm, marker_mm). The 12 x 9 board
+# is the bought one (and the A3 page); the 8 x 6 board is the Letter and A4
+# pages at downloads.almond.bot.
+BOARD_SIZES: dict[str, tuple[int, int, float, float]] = {
+    "12 x 9 squares, 30 mm": (12, 9, 30.0, 22.0),
+    "8 x 6 squares, 30 mm": (8, 6, 30.0, 22.0),
+}
+BoardSize = Literal["", "12 x 9 squares, 30 mm", "8 x 6 squares, 30 mm"]
 
 
 @dataclass(frozen=True)
@@ -57,6 +68,26 @@ class BoardConfig:
     id: str = ""
     # Paper for --print_board (letter, a4 or a3).
     paper: str = "a3"
+    # One of BOARD_SIZES: sets the four sizes above. Empty: the sizes above
+    # as given (another board).
+    size: BoardSize = ""
+
+    def resolved(self) -> BoardConfig:
+        """This board with ``size`` applied to its four sizes."""
+        if not self.size:
+            return self
+        if self.size not in BOARD_SIZES:
+            raise ValueError(
+                f"unknown board size {self.size!r}; one of: {', '.join(BOARD_SIZES)}"
+            )
+        squares_x, squares_y, square_mm, marker_mm = BOARD_SIZES[self.size]
+        return replace(
+            self,
+            squares_x=squares_x,
+            squares_y=squares_y,
+            square_mm=square_mm,
+            marker_mm=marker_mm,
+        )
 
 
 class Board:
@@ -65,7 +96,7 @@ class Board:
     def __init__(self, config: BoardConfig | None = None) -> None:
         import cv2
 
-        self.config = config or BoardConfig()
+        self.config = (config or BoardConfig()).resolved()
         c = self.config
         if c.squares_x < 3 or c.squares_y < 3:
             raise ValueError("the board needs at least 3 x 3 squares")

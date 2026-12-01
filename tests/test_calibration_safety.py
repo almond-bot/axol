@@ -302,6 +302,33 @@ class LiftTest(unittest.TestCase):
             )
 
 
+class FindTableTest(unittest.TestCase):
+    def test_the_head_camera_measures_the_table_with_the_stream_open(self) -> None:
+        robot = _Robot()
+        session, said = _session(robot, table_z=None)
+        stream: list[bool] = []
+        session.relay = SimpleNamespace(set_raw_enabled=stream.append)
+        head_in_root = _TREE.fk("root", "head_camera_left_optical", {})
+        board_in_root = np.eye(4)
+        board_in_root[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        board_in_root[:3, 3] = (0.4, 0.0, 0.47)
+
+        def board_pose():
+            # Frames arrive only while the recording stream is open.
+            if not stream or not stream[-1]:
+                return None
+            return np.linalg.inv(head_in_root) @ board_in_root
+
+        session.head = SimpleNamespace(board_pose=board_pose)
+        with mock.patch.object(robot_mod, "_ask", _answer_after(0.0)):
+            asyncio.run(session._find_table())
+        self.assertAlmostEqual(session.table_z, 0.47, places=6)
+        # Opened for the measurement, closed again before any recording.
+        self.assertEqual(stream, [True, False])
+        self.assertTrue(any("Found the table" in m for m in said))
+        self.assertEqual(robot.sent, [])
+
+
 class _DipKin:
     """A two-joint arm whose tool height is ``a`` less a dip as ``b`` turns
     through 0.5: turning the gripper at a low height swings it down."""

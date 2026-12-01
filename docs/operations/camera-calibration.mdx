@@ -29,15 +29,15 @@ Use a bought ChArUco board on a rigid, flat plate:
 
 Give the board's ID when you calibrate, for example `--board.id CB-0042`. Use the ID printed on the board, or one you write on it. Each calibration records it. Replace a board that is warped or damaged.
 
-For another board, enter its size in **Squares across**, **Squares down**, **Square size (mm)** and **Marker size (mm)** when you calibrate. On the command line, use `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`.
+When you calibrate, pick the board in **Board**. For a board of another size, run the command line with `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`.
 
 To try the tool before your board arrives, download a board and print it at 100% (actual size):
 
-| Paper | Board | Size fields |
+| Paper | Board | Pick in **Board** |
 |---|---|---|
-| [Letter](https://downloads.almond.bot/resources/calibration_board_letter.pdf) (PDF) | 8 x 6 squares of 30 mm, 22 mm markers | Set **Squares across** to 8 and **Squares down** to 6. |
-| [A4](https://downloads.almond.bot/resources/calibration_board_a4.pdf) (PDF) | 8 x 6 squares of 30 mm, 22 mm markers | Set **Squares across** to 8 and **Squares down** to 6. |
-| [A3](https://downloads.almond.bot/resources/calibration_board_a3.pdf) (PDF) | 12 x 9 squares of 30 mm, 22 mm markers | Leave them as they are. |
+| [Letter](https://downloads.almond.bot/resources/calibration_board_letter.pdf) (PDF) | 8 x 6 squares of 30 mm, 22 mm markers | 8 x 6 squares, 30 mm |
+| [A4](https://downloads.almond.bot/resources/calibration_board_a4.pdf) (PDF) | 8 x 6 squares of 30 mm, 22 mm markers | 8 x 6 squares, 30 mm |
+| [A3](https://downloads.almond.bot/resources/calibration_board_a3.pdf) (PDF) | 12 x 9 squares of 30 mm, 22 mm markers | 12 x 9 squares, 30 mm |
 
 Check that one square measures 30 mm, then glue the page flat onto something stiff. Write an ID on it for **Board ID**. Don't use a printed board for a calibration your episodes rely on: paper bends and printers scale.
 
@@ -55,7 +55,7 @@ Each recording has two parts. First you move the board in front of the head came
 The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. Keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
 1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session.
-2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**. The size fields hold the 12 x 9 board's size, so change them for another board. Press **Run**.
+2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**.
 3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
 4. The arms float. Lift both arms by hand until each gripper is at least 15 cm above the table, clear of the board and anything else. They stay where you leave them. Press **Continue**. The run checks that they are above the table, then moves them to a raised pose.
 5. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run prints how many poses, tilted views and image cells it has, and says when there are enough.
@@ -72,7 +72,7 @@ When the run stops early, the arms float before they turn off:
 |---|---|
 | An arm pushes against something | The arms stop and float. Lower them to the rest pose by hand, then press **Turn off arms**. |
 | A move would come too close to the table | The move doesn't start, and the arms float. Lower them, then press **Turn off arms**. |
-| The board measures a different size from the size fields | The run stops before the arms move. Check the board's size, then run it again. |
+| The board measures a different size from the board picked in **Board** | The run stops before the arms move. Pick the right board, then run it again. |
 | An error | The arms float. Lower them, then press **Turn off arms**. |
 | You press **Stop** | The arms float for 8 seconds, then turn off. Lower them to the rest pose straight away. |
 
