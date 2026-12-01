@@ -27,6 +27,7 @@ import {
   ActiveRunPanel,
   DiagnosticActions,
   type ActionMode,
+  type RunOutcome,
   type BusOption,
 } from "@/components/diagnostics/diagnostic-actions"
 import { CanAdapterDialog } from "@/components/diagnostics/can-adapter-dialog"
@@ -104,7 +105,7 @@ import {
   type DiagnosticsRunMeta,
   type JointName,
 } from "@/lib/telemetry"
-import { isProgressLine, pendingPromptLine } from "@/lib/prompt"
+import { pendingPromptLine } from "@/lib/prompt"
 
 const WINDOWS: { label: string; seconds: number }[] = [
   { label: "30s", seconds: 30 },
@@ -302,9 +303,20 @@ export default function Diagnostics() {
     !(dismissed && dismissed.id === activeRun?.session.id && dismissed.index === promptLine.index)
       ? promptLine.text
       : null
-  // Latest line of the run's own output, surfaced on the running action card
-  // as secondary progress context.
-  const activeLine = [...activeLines].reverse().find(isProgressLine) ?? null
+  // The run that just ended: its panel stays up with the outcome and the
+  // output until closed or until another run starts.
+  const [finishedRun, setFinishedRun] = useState<{
+    label: string
+    since: number | null
+    lines: string[]
+    outcome: RunOutcome
+  } | null>(null)
+  const linesRef = useRef<string[]>([])
+  useEffect(() => {
+    linesRef.current = activeLines
+  }, [activeLines])
+  // The session the operator pressed Stop on, so its end reads as stopped.
+  const stoppedRef = useRef<string | null>(null)
 
   const stream = useTelemetryStream(serverOk)
 
@@ -430,26 +442,37 @@ export default function Diagnostics() {
     if (serverOk) refreshRuns()
   }, [serverOk, refreshRuns])
 
-  // Completion feedback for the active run: toast + refresh the history once
-  // its session reaches a terminal state.
+  // Once the active run's session reaches a terminal state, its panel turns
+  // into the result view (with the output so far) and the history refreshes.
   const notifiedRef = useRef<string | null>(null)
   useEffect(() => {
     if (!activeRun || !activeStatus) return
     if (activeStatus.status !== "exited" && activeStatus.status !== "error") return
     if (notifiedRef.current === activeRun.session.id) return
-    notifiedRef.current = activeRun.session.id
     const label = commands.find((c) => c.id === activeRun.command)?.label ?? activeRun.command
-    if (activeStatus.status === "exited" && (activeStatus.exitCode ?? 0) === 0) {
-      toast.success(`${label} finished.`)
-    } else {
-      toast.error(`${label} failed. Open its run in Run history to see the log.`)
-    }
+    const code = activeStatus.exitCode ?? 0
+    const outcome: RunOutcome =
+      activeStatus.status === "exited" && code === 0
+        ? "finished"
+        : stoppedRef.current === activeRun.session.id || code < 0 || code === 130
+          ? "stopped"
+          : "failed"
+    // Wait for the last lines to arrive before taking the output. Marked done
+    // here, not above, so a later status update that re-runs this effect (and
+    // cancels the timer) schedules it again.
     const t = setTimeout(() => {
+      notifiedRef.current = activeRun.session.id
+      setFinishedRun({
+        label,
+        since: activeRun.session.startedAt,
+        lines: linesRef.current,
+        outcome,
+      })
       refreshRuns()
       setActiveRun(null)
     }, 800)
     return () => clearTimeout(t)
-  }, [activeRun, activeStatus, commands, refreshRuns, toast])
+  }, [activeRun, activeStatus, commands, refreshRuns])
 
   // Fold the configured left/right adapter mapping (set in the CAN enable
   // dialog, persisted on the host) into every launch, keyed by which channel
@@ -496,6 +519,7 @@ export default function Diagnostics() {
           ...args,
           ...channelArgs(command, args),
         })
+        setFinishedRun(null)
         setActiveRun({ command, session })
         if (run) setRuns((prev) => [run, ...prev])
       } catch (e) {
@@ -522,6 +546,7 @@ export default function Diagnostics() {
 
   const stopActive = useCallback(async () => {
     if (!activeRun) return
+    stoppedRef.current = activeRun.session.id
     setLaunchBusy(true)
     try {
       await stopSession(activeRun.session.id)
@@ -1662,17 +1687,32 @@ export default function Diagnostics() {
       )}
 
       {/* Floating status for the run in flight: live line, hands-on prompts
-          (Continue), and Stop — wherever the run was launched from. */}
-      {activeRun && activeLabel && (
+          (Continue), output and Stop, wherever the run was launched from.
+          After it ends, the same panel shows the outcome until closed. */}
+      {activeRun && activeLabel ? (
         <ActiveRunPanel
           label={activeLabel}
           since={activeRun.session.startedAt}
-          line={activeLine}
+          lines={activeLines}
           prompt={pendingPrompt}
           busy={launchBusy}
           onContinue={continuePrompt}
           onStop={stopActive}
         />
+      ) : (
+        finishedRun && (
+          <ActiveRunPanel
+            label={finishedRun.label}
+            since={finishedRun.since}
+            lines={finishedRun.lines}
+            prompt={null}
+            busy={false}
+            outcome={finishedRun.outcome}
+            onContinue={() => {}}
+            onStop={() => {}}
+            onClose={() => setFinishedRun(null)}
+          />
+        )
       )}
     </>
   )

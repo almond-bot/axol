@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { isLogRecord, isProgressLine, pendingPromptLine, PROMPT_DONE } from "./prompt"
+import { isLogRecord, isProgressLine, pendingPromptLine, PROMPT_DONE, runOutput } from "./prompt"
 
 const STEP = "[prompt] Lift both arms. [button: Continue]"
 const RT = "INFO:almond_axol.rt.link:axol-rt: can_alm_axol_l: 2396 ticks, 0 late (0.00%)"
@@ -38,5 +38,27 @@ describe("log records", () => {
     expect(isProgressLine("  head camera: 3 of 24 poses")).toBe(true)
     expect(isProgressLine(RT)).toBe(false)
     expect(isProgressLine(PROMPT_DONE)).toBe(false)
+  })
+})
+
+describe("runOutput", () => {
+  it("lists the run's lines and steps without log records", () => {
+    const lines = [
+      "Found the table.",
+      RT,
+      STEP,
+      PROMPT_DONE,
+      CAM,
+      STEP,
+      "",
+      "  left arm: view 3 of 11   ",
+      "[serve] stopping...",
+      ZED,
+    ]
+    expect(runOutput(lines)).toEqual([
+      { text: "Found the table.", step: false },
+      { text: "Lift both arms.", step: true },
+      { text: "  left arm: view 3 of 11", step: false },
+    ])
   })
 })

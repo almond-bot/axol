@@ -85,6 +85,60 @@ _SIZE_SAMPLES = 3
 _SIZE_TRIES = 10
 
 
+# The head camera looks forward and down, so the top of its image is farther
+# from the robot and the image's left is the robot's left. Keyed by
+# ``(right half, bottom half)``.
+_HEAD_PLACES = {
+    (False, False): "farther out on the robot's left",
+    (True, False): "farther out on the robot's right",
+    (False, True): "closer in on the robot's left",
+    (True, True): "closer in on the robot's right",
+}
+_HEAD_CELLS = 12
+_HEAD_TILTS = 4
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} more {word}{'' if n == 1 else 's'}"
+
+
+def head_enough(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> bool:
+    """Whether the head camera has the views it needs, in each eye."""
+    return (
+        spots >= wanted
+        and tilted >= _HEAD_TILTS
+        and all(len(c.cells) >= _HEAD_CELLS and c.quadrants == 4 for c in covs)
+    )
+
+
+def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> str:
+    """The head camera's progress and what it still needs, as the operator
+    holding the board would do it."""
+    needs: list[str] = []
+    if spots < wanted:
+        needs.append(f"Hold the board still at {_plural(wanted - spots, 'spot')}.")
+    if tilted < _HEAD_TILTS:
+        needs.append(
+            f"Tilt it toward the camera from {_plural(_HEAD_TILTS - tilted, 'side')}."
+        )
+    # Image cells not seen yet, by quarter of the image, in each eye short
+    # of cells or quarters.
+    half = GRID // 2
+    missing: dict[tuple[bool, bool], int] = {}
+    for cov in covs:
+        if len(cov.cells) >= _HEAD_CELLS and cov.quadrants == 4:
+            continue
+        for cu in range(GRID):
+            for cv in range(GRID):
+                if (cu, cv) not in cov.cells:
+                    key = (cu >= half, cv >= half)
+                    missing[key] = missing.get(key, 0) + 1
+    worst = sorted(missing, key=lambda k: -missing[k])[:2]
+    if worst:
+        needs.append(f"Hold it {' and '.join(_HEAD_PLACES[k] for k in worst)}.")
+    return " ".join([f"Head camera: {spots} of {wanted} spots.", *needs])
+
+
 class StopRun(RuntimeError):
     """The run stops. ``prompt`` is what the operator reads while the arms
     float; the message is the run's last line."""
@@ -755,29 +809,17 @@ class RobotSession:
                             covs[1].add(
                                 await asyncio.to_thread(self.head_right.board_pixels)
                             )
-            # The eye with the fewest cells and quadrants.
-            cells = min(len(c.cells) for c in covs)
-            quadrants = min(c.quadrants for c in covs)
-            if now - last_report > 2.0:
-                last_report = now
-                self.say(
-                    f"  head camera: {len(poses)} of {wanted} poses, "
-                    f"{tilted_views(poses)} of 4 tilted views, {cells} of 12 image "
-                    f"cells and {quadrants} of 4 quadrants"
-                    + (" in each eye" if len(covs) > 1 else "")
-                )
-            if (
-                len(poses) >= wanted
-                and cells >= 12
-                and quadrants == 4
-                and tilted_views(poses) >= 4
-            ):
+            tilted = tilted_views(poses)
+            if head_enough(len(poses), wanted, tilted, covs):
                 self.say("Enough head camera views.")
                 break
+            if now - last_report > 2.0:
+                last_report = now
+                self.say(head_progress(len(poses), wanted, tilted, covs))
             if now > deadline:
                 self.say(
-                    "Time is up for the head camera views; carrying on with "
-                    "what there is. The checks will say if it isn't enough."
+                    "Time is up for the head camera views. The run carries on "
+                    "with what it has, and the checks say if it isn't enough."
                 )
                 break
             await asyncio.sleep(0.1)

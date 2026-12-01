@@ -52,3 +52,31 @@ export function pendingPromptLine(lines: string[]): { index: number; text: strin
   }
   return null
 }
+
+/** One entry of a run's output as the run panel lists it. */
+export interface OutputEntry {
+  text: string
+  /** A step the run asked the operator to do. */
+  step: boolean
+}
+
+/**
+ * The run's own output to read back: the lines it printed and the steps it
+ * asked for, without background log records. An entry repeated back to back
+ * (a step asked again) is listed once.
+ */
+export function runOutput(lines: string[]): OutputEntry[] {
+  const out: OutputEntry[] = []
+  for (const l of lines) {
+    let entry: OutputEntry
+    if (l.startsWith("[prompt] ")) {
+      entry = { text: parsePrompt(l.slice("[prompt] ".length).trim()).text, step: true }
+    } else if (isProgressLine(l)) {
+      entry = { text: l.trimEnd(), step: false }
+    } else continue
+    const last = out[out.length - 1]
+    if (last && last.text === entry.text && last.step === entry.step) continue
+    out.push(entry)
+  }
+  return out
+}

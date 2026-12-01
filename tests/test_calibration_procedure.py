@@ -127,6 +127,47 @@ class PoseMeasuresTest(unittest.TestCase):
         self.assertTrue(all(any(np.allclose(f, v) for v in visible) for f in found))
 
 
+class HeadProgressTest(unittest.TestCase):
+    """The head camera step's progress line says what's still needed."""
+
+    @staticmethod
+    def _cov(cells) -> Coverage:
+        cov = Coverage(1920, 1200)
+        cov.cells.update(cells)
+        return cov
+
+    def test_names_what_is_missing(self) -> None:
+        from almond_axol.camera_calibration.robot import head_enough, head_progress
+
+        # Everything but the image's top-right quarter (the robot's right,
+        # farther out) and one bottom-left cell.
+        cells = {(u, v) for u in range(4) for v in range(4)}
+        cells -= {(2, 0), (3, 0), (2, 1), (3, 1), (0, 3)}
+        covs = [self._cov(cells)]
+        text = head_progress(24, 24, 2, covs)
+        self.assertEqual(
+            text,
+            "Head camera: 24 of 24 spots. Tilt it toward the camera from 2 more "
+            "sides. Hold it farther out on the robot's right and closer in on "
+            "the robot's left.",
+        )
+        self.assertFalse(head_enough(24, 24, 2, covs))
+
+    def test_counts_spots_and_stops_when_enough(self) -> None:
+        from almond_axol.camera_calibration.robot import head_enough, head_progress
+
+        full = self._cov({(u, v) for u in range(4) for v in range(4)})
+        self.assertEqual(
+            head_progress(23, 24, 4, [full, full]),
+            "Head camera: 23 of 24 spots. Hold the board still at 1 more spot.",
+        )
+        self.assertTrue(head_enough(24, 24, 4, [full, full]))
+        # The other eye is short: it still counts.
+        short = self._cov({(0, 0), (3, 3)})
+        self.assertFalse(head_enough(24, 24, 4, [full, short]))
+        self.assertIn("Hold it", head_progress(24, 24, 4, [full, short]))
+
+
 class PackageTest(unittest.TestCase):
     def test_ids_count_up_per_robot_and_day(self) -> None:
         from almond_axol.camera_calibration.package import next_id
@@ -755,4 +796,7 @@ class RobotSessionTest(unittest.TestCase):
         # at its 9th view.
         self.assertEqual(HeadRight.views, 9)
         self.assertIn("Enough head camera views.", said)
-        self.assertTrue(any("in each eye" in m for m in said))
+        # Its progress lines said where to hold the board next.
+        self.assertTrue(
+            any(m.startswith("Head camera:") and "Hold it" in m for m in said)
+        )
