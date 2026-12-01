@@ -3218,7 +3218,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         The page sends ``{"type": "hold", "drive": [vx, vy, wz], "lift": d,
         "arms": {"left": [x, y, z, roll, pitch, yaw]}, "armFrame": "torso",
         "armSpeed": s}`` every 50 ms while it is connected, zeros included
-        (``arms``, ``armFrame`` and ``armSpeed`` are optional). Silence for
+        (``arms``, ``armFrame`` and ``armSpeed`` are optional). While a
+        wrist joint's position is unknown,
+        ``"joint": {"arm": "right", "joint": "elbow", "direction": 1}``
+        turns one arm joint (see :mod:`almond_axol.jog.recovery`). Silence for
         longer than the session's hold timeout stops the base, lift and
         arms, as does closing the socket. State goes out at 20 Hz.
 
@@ -3257,6 +3260,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                             arms=message.get("arms"),
                             frame=message.get("armFrame", "torso"),
                             speed=message.get("armSpeed", 1.0),
+                            joint=message.get("joint"),
                         )
                     except (JogError, TypeError) as exc:
                         await ws.send_json({"type": "error", "error": str(exc)})

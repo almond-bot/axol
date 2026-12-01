@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 
+from ..constants import Joint
 from ..robot.jelly import JellyConfig
 from ..robot.lift import JOG_SPEED
 from .sim import LIFT_FULL_TRAVEL_S, BaseSim, LiftSim, body_velocity
@@ -146,6 +148,11 @@ class HardwareBackend:
 
     async def start(self) -> None:
         if self._axol is not None:
+            # A wrist whose position is unknown comes up on a stand-in zero
+            # instead of refusing the arms: the session then offers only
+            # single-joint turns (see .recovery).
+            for arm in self._present_arms().values():
+                arm.accept_unknown_position = True
             await self._axol.__aenter__()
             self._axol_open = True
         if self._jelly is not None:
@@ -166,6 +173,43 @@ class HardwareBackend:
         if self._axol is not None and self._axol_open:
             self._axol_open = False
             await self._axol.__aexit__(None, None, None)
+
+    def _present_arms(self) -> dict[str, Any]:
+        axol = self._axol
+        if axol is None:
+            return {}
+        return {
+            side: arm
+            for side, arm in (("left", axol.left), ("right", axol.right))
+            if arm is not None
+        }
+
+    def arm_sides(self) -> list[str]:
+        """The arms present: ``"left"`` and/or ``"right"``."""
+        return list(self._present_arms())
+
+    def unknown_joints(self) -> list[tuple[str, Joint, float]]:
+        """``(arm, joint, motor reading)`` per joint brought up on a stand-in zero."""
+        if not self.has_arms:
+            return []
+        return [
+            (side, joint, reading)
+            for side, arm in self._present_arms().items()
+            for joint, reading in arm.unknown_positions.items()
+        ]
+
+    def motor_position(self, side: str, joint: Joint) -> float | None:
+        """A joint's latest motor-frame reading from telemetry, or None."""
+        arm = self._present_arms().get(side)
+        motor = None if arm is None else arm.motors.get(joint)
+        if motor is None or not motor.has_position:
+            return None
+        return float(motor.position)
+
+    def set_spring_caps(self, caps: Mapping[Joint, float] | None) -> None:
+        """Cap each arm joint's spring torque (Nm); None clears the caps."""
+        if self.has_arms:
+            self._axol.set_spring_caps(caps)
 
     async def arm_positions(self) -> tuple[np.ndarray, np.ndarray]:
         # The telemetry cache is the only safe read while the core owns the
