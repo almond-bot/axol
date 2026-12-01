@@ -1610,10 +1610,6 @@ class CollectDataSetupTest(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StateListenerTest(unittest.TestCase):
     def test_listener_gets_both_arms_and_a_failing_one_is_dropped(self) -> None:
         from almond_axol.rt.robot import Axol
@@ -2570,3 +2566,40 @@ class RpyTest(unittest.TestCase):
         for rpy in cases:
             m = rpy_matrix(*rpy)
             np.testing.assert_allclose(rpy_matrix(*rpy_from_matrix(m)), m, atol=1e-9)
+
+
+class RecorderCoresTest(unittest.TestCase):
+    """The recorder subprocess's CPU cores."""
+
+    def _start(self, config: dict) -> list:
+        from almond_axol.recording.mcap import recorder as rec
+
+        calls: list = []
+        conn = SimpleNamespace(send=calls.append)
+        with (
+            mock.patch.object(rec.logging, "basicConfig"),
+            mock.patch.object(rec, "_logger"),
+            mock.patch(
+                "almond_axol.utils.affinity.pin_background_and_ik", return_value=True
+            ),
+            mock.patch(
+                "almond_axol.utils.affinity.pin_recorder",
+                side_effect=lambda: calls.append("narrowed"),
+            ),
+            mock.patch.object(
+                rec.McapSession, "open", side_effect=RuntimeError("no session")
+            ),
+        ):
+            rec._mcap_recorder_main(conn, None, config)
+        return calls
+
+    def test_narrows_to_the_recorder_cores(self) -> None:
+        self.assertIn("narrowed", self._start({}))
+
+    def test_keeps_the_ik_core_when_the_caller_shares_it(self) -> None:
+        # Camera calibration: its relay also runs the policy ring.
+        self.assertNotIn("narrowed", self._start({"share_ik_core": True}))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -303,6 +303,53 @@ class RunSafelyTest(unittest.TestCase):
         with self.assertRaises(asyncio.CancelledError):
             asyncio.run(session.record("A", 4, 1, 1))
 
+    def test_a_recorder_failure_stops_the_recording_at_once(self) -> None:
+        robot = _Robot()
+        session, _ = _session(robot)
+        polls: list[int] = []
+        closed: list[str] = []
+
+        def poll() -> str | None:
+            polls.append(1)
+            # The recorder fell behind a few passes into the head step.
+            return (
+                "recorder capture failed: encoded-AU backlog"
+                if len(polls) > 3
+                else None
+            )
+
+        session.recorder = SimpleNamespace(
+            start_episode=lambda task: None,
+            poll_capture_error=poll,
+            stop_capture=lambda: closed.append("capture") or (0, None),
+        )
+        session.relay = SimpleNamespace(set_raw_enabled=lambda on: None)
+        session.head = SimpleNamespace(
+            lens=SimpleNamespace(width=1920, height=1200), board_pose=lambda: None
+        )
+
+        async def nothing(*_a, **_k) -> None:
+            return None
+
+        async def answer(prompt: str = "") -> str:
+            return "\n"
+
+        session._go_raised = nothing
+        with (
+            mock.patch.object(robot_mod, "_ask", answer),
+            self.assertRaises(robot_mod.RecordingFailed) as caught,
+        ):
+            asyncio.run(session.record("A", 4, 1, 1))
+        self.assertEqual(len(polls), 4)
+        self.assertEqual(closed, ["capture"])
+        self.assertIn(
+            "Recording A failed: recorder capture failed", str(caught.exception)
+        )
+        self.assertIn("couldn't save the camera video", caught.exception.prompt)
+        # Outside a recording there is nothing to check.
+        session._check_recording()
+        self.assertEqual(len(polls), 4)
+
     def test_a_stop_mid_move_floats_the_arms_before_the_run_ends(self) -> None:
         robot = _Robot()
         session, said = _session(robot)

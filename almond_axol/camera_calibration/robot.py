@@ -160,6 +160,18 @@ class UnsafeMove(StopRun):
     """A planned move would bring an arm too close to the table."""
 
 
+class RecordingFailed(StopRun):
+    """The recorder stopped saving camera video during a recording."""
+
+    def __init__(self, label: str, error: str) -> None:
+        super().__init__(
+            f"Recording {label} failed: {error}",
+            "The recording stopped: the robot couldn't save the camera video "
+            "fast enough. The arms float now. Lower them to the rest pose by "
+            "hand, then press Turn off arms. Then start the run again.",
+        )
+
+
 def _joint_label(joint: str) -> str:
     """``"left ELBOW"`` as ``"left arm (elbow)"``."""
     side, _, name = joint.partition(" ")
@@ -506,6 +518,8 @@ class RobotSession:
         # The panel's Stop arrived (SIGINT): whatever fails after it, the run
         # floats the arms for the countdown instead of waiting for a button.
         self.stopping = False
+        # The recording in progress ("A", "B"), for the recorder checks.
+        self._recording: str | None = None
         self._clearance: Clearance | None = None
         # The wrist cameras (``board_pixels()``); without them the coverage
         # isn't followed and nothing is added.
@@ -791,6 +805,7 @@ class RobotSession:
         held: np.ndarray | None = None
         still_since = 0.0
         while True:
+            self._check_recording()
             pose = await asyncio.to_thread(self.head.board_pose)
             now = time.monotonic()
             if pose is not None:
@@ -980,6 +995,7 @@ class RobotSession:
                 "reach without passing too close to the table or the robot's body."
             )
         for number, steps in enumerate(routes, start=1):
+            self._check_recording()
             self.say(f"  {side} arm: view {number} of {len(routes)}")
             await self._follow(side, steps)
             current = steps[-1]
@@ -1023,6 +1039,20 @@ class RobotSession:
         )
         return current
 
+    def _check_recording(self) -> None:
+        """Stop the run as soon as the recorder fails, not when the
+        recording ends.
+
+        Raises:
+            RecordingFailed: The recorder reported a capture error.
+        """
+        poll = getattr(self.recorder, "poll_capture_error", None)
+        if self._recording is None or not callable(poll):
+            return
+        error = poll()
+        if error:
+            raise RecordingFailed(self._recording, error)
+
     async def record(
         self, label: str, head_count: int, wrist_count: int, placements: int
     ) -> None:
@@ -1037,6 +1067,7 @@ class RobotSession:
             for side, lens in self.wrist_lens.items()
         }
         self.recorder.start_episode(f"Camera calibration, recording {label}")
+        self._recording = label
         self.relay.set_raw_enabled(True)
         try:
             await self._head_phase(head_count, phases)
@@ -1060,10 +1091,12 @@ class RobotSession:
                 except Exception:  # noqa: BLE001 - the first error is raised
                     _logger.debug("closing the recording after a stop", exc_info=True)
             raise
+        finally:
+            self._recording = None
         frames, error = self.recorder.stop_capture()
         self.relay.set_raw_enabled(False)
         if error:
-            raise RuntimeError(f"Recording {label} failed: {error}")
+            raise RecordingFailed(label, error)
         self.recorder.save_episode({"calibration_phases": phases_json(phases)})
         self.say(f"Recording {label} saved ({frames} frames per camera).")
 
@@ -1130,6 +1163,34 @@ def collect_config(store: Any | None = None) -> Any:
     )
     args = fold_camera_args(args, store.cameras(), streams_video=False)
     return parse(CollectDataConfig, build_argv("collect-data", args))
+
+
+def _pin_to_control_core() -> Callable[[], None]:
+    """Pin this process to the control core(s) for the recordings, with
+    OpenCV's threads to match; returns how to undo it (the solve after the
+    recordings uses every core)."""
+    import os
+
+    import cv2
+
+    from ..utils import affinity
+
+    try:
+        original = os.sched_getaffinity(0)
+    except (AttributeError, OSError):
+        return lambda: None
+    threads = cv2.getNumThreads()
+    if not affinity.pin_realtime():
+        return lambda: None
+    with contextlib.suppress(OSError):
+        cv2.setNumThreads(max(1, len(os.sched_getaffinity(0))))
+
+    def restore() -> None:
+        with contextlib.suppress(OSError):
+            os.sched_setaffinity(0, original)
+        cv2.setNumThreads(threads)
+
+    return restore
 
 
 async def run_robot_session(
@@ -1244,6 +1305,9 @@ async def run_robot_session(
         expected,
         work,
         250,
+        # The relay runs the policy ring beside the dataset branch, which
+        # leaves the background cores almost no time for the recorder.
+        share_ik_core=True,
     )
     solver = KinematicsSolver(cfg.kinematics)
     head = _Camera(
@@ -1276,6 +1340,10 @@ async def run_robot_session(
     }
     import signal
 
+    # Like Collect data, this process (arm moves, board detection, planning)
+    # stays on the control core, off the cores the recorder and the cameras
+    # need. The relay, the recorder and the motor core set their own.
+    restore_cores = _pin_to_control_core()
     try:
         async with robot:
             robot.reset_command_state()
@@ -1315,6 +1383,7 @@ async def run_robot_session(
     finally:
         recorder.close()
         relay.shutdown()
+        restore_cores()
     paths = sorted(work.glob("episode_*.mcap"))
     if len(paths) < 2:
         raise RuntimeError(f"Expected two recordings in {work}, found {len(paths)}.")

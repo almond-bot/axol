@@ -833,8 +833,14 @@ def _start_mcap_recorder(
     expected: set[str],
     dataset_root: Path,
     teleop_hz: int,
+    *,
+    share_ik_core: bool = False,
 ) -> Any:
-    """Spawn the MCAP recorder and feed it the Rust core's 240 Hz joint states."""
+    """Spawn the MCAP recorder and feed it the Rust core's 240 Hz joint states.
+
+    ``share_ik_core``: the relay also runs the policy ring, so the recorder
+    keeps the idle IK core (see :func:`affinity.pin_background_and_ik`).
+    """
     from ..camera_calibration.file import DEFAULT_PATH as CALIBRATION_PATH
     from ..constants import camera_urdf_path
     from ..recording.mcap.custom_metadata import parse_episode_metadata
@@ -905,6 +911,7 @@ def _start_mcap_recorder(
             "software_version": software_version,
             "teleop_hz": teleop_hz,
             "log_level": cfg.log_level,
+            "share_ik_core": share_ik_core,
         },
     )
     axol.add_state_listener(recorder.publish_joint_state)

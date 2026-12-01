@@ -770,9 +770,13 @@ def _mcap_recorder_main(conn: Any, error_conn: Any, config: dict[str, Any]) -> N
     logging.basicConfig(level=config.get("log_level", "INFO"))
     from ...utils import affinity
 
-    # Off the control loop's cores, like the LeRobot recorder.
+    # Off the control loop's cores, like the LeRobot recorder. A caller whose
+    # relay also runs the policy ring (camera calibration) keeps the idle IK
+    # core as well: there the background cores are left ~5 % idle and a
+    # narrowed recorder falls behind within 30 s (affinity.pin_background_and_ik).
     if affinity.pin_background_and_ik():
-        affinity.pin_recorder()
+        if not config.get("share_ik_core", False):
+            affinity.pin_recorder()
     else:
         with contextlib.suppress(AttributeError, OSError):
             os.nice(5)
