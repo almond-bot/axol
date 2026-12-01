@@ -212,6 +212,8 @@ describe("withJointTurn", () => {
   it("names the joint the way the page does", () => {
     expect(recoveryJointLabel({ arm: "right", joint: "wrist_3" })).toBe("Right wrist 3")
     expect(recoveryJointLabel({ arm: "left", joint: "wrist_2" })).toBe("Left wrist 2")
+    expect(recoveryJointLabel({ arm: "left", joint: "shoulder_1" })).toBe("Left shoulder 1")
+    expect(recoveryJointLabel({ arm: "right", joint: "elbow" })).toBe("Right elbow")
   })
 })
 

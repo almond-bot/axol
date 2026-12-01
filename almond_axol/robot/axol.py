@@ -1184,6 +1184,12 @@ class AxolArm:
             dtype=float,
         )
         self._unresolved_offsets: set[Joint] = set(EITHER_STOP_JOINTS) & present
+        #: Bring up a wrist whose position is unknown (parked at an end stop,
+        #: see :class:`UnknownJointPositionError`) on a stand-in zero instead
+        #: of refusing: it reads 0 where it stands and its true angle stays
+        #: unknown. Only Jog's joint recovery sets this.
+        self.accept_unknown_position = False
+        self._unknown_positions: dict[Joint, float] = {}
         # Fixed-stop joints whose encoder zero has not been sanity-checked
         # yet.  resolve_joint_offsets() verifies each one's reading is
         # plausible for a zero at its calibration stop (an unset zero would
@@ -1324,8 +1330,26 @@ class AxolArm:
             joint_index = {j: i for i, j in enumerate(Joint)}
             side = "left" if self._is_left else "right"
             for joint in pending:
-                (stop, wrap), pos = await self._detect_stop_side(joint, side)
+                try:
+                    (stop, wrap), pos = await self._detect_stop_side(joint, side)
+                except UnknownJointPositionError as exc:
+                    if not self.accept_unknown_position:
+                        raise
+                    # A stand-in zero: the joint reads 0 where it stands,
+                    # midway between the two angles it may be at.
+                    self._joint_offsets[joint_index[joint]] = -exc.motor_pos
+                    self._unknown_positions[joint] = exc.motor_pos
+                    self._unresolved_offsets.discard(joint)
+                    _logger.warning(
+                        "%s %s position is unknown (motor %+.1f°): bringing "
+                        "it up on a stand-in zero for joint recovery",
+                        side,
+                        joint.name,
+                        math.degrees(exc.motor_pos),
+                    )
+                    continue
                 offset = stop + wrap
+                self._unknown_positions.pop(joint, None)
                 self._joint_offsets[joint_index[joint]] = offset
                 self._unresolved_offsets.discard(joint)
                 _logger.info(
@@ -1360,6 +1384,16 @@ class AxolArm:
                         joint.name,
                         math.degrees(correction),
                     )
+
+    @property
+    def unknown_positions(self) -> dict[Joint, float]:
+        """Joints brought up on a stand-in zero, with their motor reading then.
+
+        Empty unless :attr:`accept_unknown_position` was set and a wrist sat
+        at an end stop. Such a joint's joint-frame angle is relative to where
+        it stood at bring-up, not its true angle.
+        """
+        return dict(self._unknown_positions)
 
     async def _read_motor_position(self, joint: Joint, use_cache: bool) -> float:
         """Read one joint's motor-frame position, telemetry-aware.

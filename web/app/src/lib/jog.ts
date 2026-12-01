@@ -46,31 +46,34 @@ export interface JogBaseState {
   fault?: boolean
 }
 
-/** A wrist joint whose position is unknown, so the arms can't start. It can
- * only be turned slowly, relative to where its motor reads. */
+/** One arm joint while a wrist's position is unknown. Every joint can then
+ * be turned on its own, slowly; nothing else moves the arms. */
 export interface JogRecoveryJoint {
   arm: JogArm
-  /** `wrist_2` or `wrist_3`. */
+  /** `shoulder_1` to `wrist_3`. */
   joint: string
-  /** Motor reading, radians. */
-  reading: number
-  /** Turned since Jog started, radians. */
-  moved: number
-  /** Furthest it may turn from where it started, radians. */
-  travel: number
-  engaged: boolean
+  /** This joint's position is the unknown one. */
+  unknown: boolean
+  /** Joint angle, radians; null when unknown. */
+  angle: number | null
   moving: -1 | 0 | 1
   /** A direction it may not turn, 0 for none. */
   blocked: -1 | 0 | 1
+  /** Why: it stopped against something, or reached its limit. */
   blockedBy: "stop" | "limit" | null
-  /** The reading resolves to a joint angle again. */
-  found: boolean
+  /** The unknown joint's motor reading, radians. */
+  reading?: number
+  /** How far the unknown joint has turned since Jog started, radians. */
+  moved?: number
+  /** Furthest the unknown joint may turn in one run, radians. */
+  travel?: number
+  /** The unknown joint's reading resolves to a joint angle again. */
+  found?: boolean
   /** That joint angle, radians. */
-  angle: number | null
-  error: string | null
+  foundAngle?: number | null
 }
 
-/** A held turn of one joint whose position is unknown. */
+/** A held turn of one arm joint. */
 export interface JogJointTurn {
   arm: JogArm
   joint: string
@@ -93,8 +96,8 @@ export interface JogState {
   /** The move running: a plan of one arm, or both arms going to rest. */
   execution?: { id: number; arm: JogArm | "both"; progress: number } | null
   lastExecution?: { id: number; arm: JogArm | "both"; status: "done" | "stopped" } | null
-  /** The joints to turn when the arms could not start, else null. */
-  recovery?: JogRecoveryJoint[] | null
+  /** Set while a wrist's position is unknown: only single joints turn. */
+  recovery?: { joints: JogRecoveryJoint[] } | null
 }
 
 export interface JogPlan {
@@ -334,7 +337,7 @@ export function withJointTurn(hold: JogHold, turn: JogJointTurn | null): JogHold
   return { ...hold, joint: { ...turn } }
 }
 
-/** "Right wrist 3" for a joint whose position is unknown. */
+/** "Right wrist 3" for one arm joint. */
 export function recoveryJointLabel(joint: Pick<JogRecoveryJoint, "arm" | "joint">): string {
   const side = joint.arm === "left" ? "Left" : "Right"
   return `${side} ${joint.joint.replace(/_/g, " ")}`

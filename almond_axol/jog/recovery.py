@@ -1,243 +1,235 @@
-"""Turning a wrist joint whose position is unknown, from the Jog page.
+"""Turning single joints from the Jog page while a wrist's position is unknown.
 
 A wrist joint (:data:`~almond_axol.robot.axol.EITHER_STOP_JOINTS`) parked at
 an end stop reads the same for both ways its zero can lie, so its joint
 angle is unknown and the arms refuse to start
 (:class:`~almond_axol.robot.axol.UnknownJointPositionError`). The fix is to
-turn the joint off the stop, which otherwise needs someone at the robot.
+turn the joint off the stop. Something around the robot (a table, a part)
+can block the wrist, so the rest of the arm may have to move first.
 
-When Jog's arm startup is refused for that reason, the session runs a
-:class:`JointRecovery` instead of the arms. It moves only the joints whose
-position is unknown, one at a time, while the operator holds a button:
+Jog brings the arms up anyway in that case: the unknown wrist on a
+stand-in zero (``AxolArm.accept_unknown_position``; it reads 0 where it
+stands, midway between the two angles it can be at), every other joint as
+usual, through the realtime core with gravity compensation and holding.
+Cartesian jogging and planned moves need the true angle, so the page
+offers only a :class:`JointRecovery`: hold a button to turn one joint of
+either arm.
 
-- **Motor frame, relative.** The joint angle is unknown, so moves are
-  relative to where the motor reads now. Nothing else on the arm is touched.
-- **Gentle.** Damiao position-force mode at :data:`SPEED` with the output
-  torque capped at :data:`TORQUE`, so pushing into a stop is harmless.
-- **Bounded.** Each joint moves at most :data:`TRAVEL` from where it
-  started this session.
-- **Stall stop.** At an end stop the joint falls behind its target; past
-  :data:`STALL_LAG` the target snaps back to the measured position and that
-  direction is blocked until the operator turns the other way. Which way
-  is free is exactly what the reading cannot tell: the two possible zeros
-  put the joint against opposite stops.
+- **Slow.** Every joint turns at :data:`SPEED`.
+- **Gentle.** :data:`SPRING_CAPS` caps each joint's spring torque for the
+  whole run (gravity compensation stays outside the cap), so a joint that
+  meets an obstacle or an end stop leans on it lightly.
+- **Stall stop.** A joint that falls :data:`STALL_LAG` behind its target is
+  stopped: the target snaps back to where the joint is and that direction
+  is blocked until the operator turns the other way. Which way the unknown
+  wrist is free is what its reading cannot tell, so trying the wrong way is
+  expected and harmless.
+- **Bounded.** Known joints stay inside their limits. An unknown joint
+  moves at most :data:`TRAVEL` from where it started.
 
-Once the joint has moved clear of the stop, a single reading resolves it
-again (:func:`~almond_axol.robot.axol.either_stop_zero`, which also unwraps
-a reading that powered up 360° off), and the state reports it as found.
-Stopping Jog torques the moved joints off; starting it again brings the
-arms up normally.
+Once an unknown wrist has moved clear of its stop, its motor reading
+resolves again (:func:`~almond_axol.robot.axol.either_stop_zero`, which also
+unwraps a reading that powered up 360° off) and the state reports it as
+found. Stopping Jog parks the known joints at rest and leaves the unknown
+ones where they are, and starting it again brings the arms up normally.
 """
 
 from __future__ import annotations
 
-import logging
 import math
-import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
-from ..constants import Joint
-from ..motor import ControlMode, Motor, MotorError
-from ..robot.axol import EITHER_STOP_JOINTS, UnknownJointPositionError, either_stop_zero
+import numpy as np
 
-_logger = logging.getLogger(__name__)
+from ..constants import ARM_JOINTS, Joint
+from ..motor import MotorError
+from ..robot.axol import arm_limits, either_stop_zero
 
 SPEED = math.radians(10.0)
 """Turn rate while a button is held (rad/s)."""
-TORQUE = 3.0
-"""Output torque cap (Nm): enough to turn a wrist, harmless against a stop."""
 TRAVEL = math.radians(45.0)
-"""Furthest a joint moves from where it started this session (rad)."""
+"""Furthest an unknown joint moves from where it started this run (rad)."""
 STALL_LAG = math.radians(6.0)
-"""How far the joint may fall behind its target before it counts as stopped."""
-REFRESH_S = 0.2
-"""How often an idle joint's reading is refreshed for the page (s)."""
+"""How far a joint may fall behind its target before it counts as stopped."""
+SETTLE = math.radians(1.0)
+"""On release, a joint further than this behind its target holds where it is."""
+SPRING_CAPS: Mapping[Joint, float] = {
+    Joint.SHOULDER_1: 10.0,
+    Joint.SHOULDER_2: 10.0,
+    Joint.SHOULDER_3: 8.0,
+    Joint.ELBOW: 8.0,
+    Joint.WRIST_1: 5.0,
+    Joint.WRIST_2: 3.0,
+    Joint.WRIST_3: 3.0,
+}
+"""Spring torque cap per joint (Nm) while recovering."""
+
+SIDES = ("left", "right")
+DOF = len(ARM_JOINTS)
 
 
 @dataclass
-class _UnknownJoint:
+class _Unknown:
     side: str
     joint: Joint
-    motor: Motor
+    #: Joint-frame command (stand-in zero) at the start of the run.
     start: float
+    #: Latest motor-frame reading.
     reading: float
-    read_at: float = 0.0
-    #: Motor-frame target while engaged; None while the motor is off.
-    target: float | None = None
-    #: The direction last held, to settle the target on release.
-    moving: int = 0
-    #: A direction the joint may not turn (stopped, or at the travel limit).
-    blocked: int = 0
-    blocked_by: str | None = None
-    error: str | None = None
 
-    @property
-    def key(self) -> tuple[str, str]:
-        return (self.side, self.joint.value)
+
+class JointRecovery:
+    """Held single-joint turns of both arms, for the session's arm command.
+
+    Works on the session's ``(14,)`` joint-frame command (left then right)
+    and the measured pose; it never touches the hardware itself.
+    """
+
+    def __init__(
+        self,
+        unknown: list[tuple[str, Joint, float]],
+        command: np.ndarray,
+        arms: set[str],
+    ) -> None:
+        """
+        Args:
+            unknown: ``(arm, joint, motor reading)`` per joint on a stand-in
+                     zero.
+            command: The session's ``(14,)`` arm command at the start.
+            arms:    The arms present (``"left"`` / ``"right"``).
+        """
+        self._arms = set(arms)
+        self._unknown = {
+            (side, joint.value): _Unknown(
+                side, joint, float(command[self._index(side, joint)]), reading
+            )
+            for side, joint, reading in unknown
+        }
+        lo = np.empty(2 * DOF)
+        hi = np.empty(2 * DOF)
+        for side in SIDES:
+            for joint in ARM_JOINTS:
+                i = self._index(side, joint)
+                lo[i], hi[i] = arm_limits(joint, side == "left")
+        for u in self._unknown.values():
+            i = self._index(u.side, u.joint)
+            lo[i] = max(lo[i], u.start - TRAVEL)
+            hi[i] = min(hi[i], u.start + TRAVEL)
+        self._lo, self._hi = lo, hi
+        #: Index of the joint being turned and its direction.
+        self._moving: tuple[int, int] | None = None
+        #: Per joint index: the direction it may not turn, and why.
+        self._blocked: dict[int, tuple[int, str]] = {}
+
+    @staticmethod
+    def _index(side: str, joint: Joint) -> int:
+        return SIDES.index(side) * DOF + ARM_JOINTS.index(joint)
+
+    def offers(self, arm: Any, joint: Any) -> bool:
+        """Whether ``joint`` (a :class:`Joint` value) of ``arm`` can be turned."""
+        return arm in self._arms and joint in {j.value for j in ARM_JOINTS}
+
+    def update_readings(self, read: Callable[[str, Joint], float | None]) -> None:
+        """Refresh the unknown joints' motor readings with ``read(arm, joint)``."""
+        for u in self._unknown.values():
+            value = read(u.side, u.joint)
+            if value is not None and math.isfinite(value):
+                u.reading = float(value)
+
+    def step(
+        self,
+        command: np.ndarray,
+        measured: np.ndarray,
+        turn: tuple[str, str, int] | None,
+        dt: float,
+    ) -> np.ndarray:
+        """Advance one tick; returns the new ``(14,)`` arm command.
+
+        ``turn`` is ``(arm, joint, direction)`` for the button held, or None
+        for none (a dead command source included).
+        """
+        command = command.copy()
+        index, direction = -1, 0
+        if turn is not None:
+            index = self._index(turn[0], Joint(turn[1]))
+            direction = turn[2]
+            if self._blocked.get(index, (0, ""))[0] == direction:
+                direction = 0
+        previous = self._moving
+        if previous is not None and (previous[0] != index or direction == 0):
+            # Let go: hold where the joint is if the target ran ahead.
+            i = previous[0]
+            if abs(command[i] - measured[i]) > SETTLE:
+                command[i] = measured[i]
+            self._moving = None
+        if direction == 0:
+            return command
+        if self._blocked.get(index, (0, ""))[0] == -direction:
+            del self._blocked[index]
+        target = command[index] + direction * SPEED * dt
+        lo, hi = self._lo[index], self._hi[index]
+        if not lo <= target <= hi:
+            target = min(hi, max(lo, target))
+            self._blocked[index] = (direction, "limit")
+        if (target - measured[index]) * direction > STALL_LAG:
+            # Against something: stop pushing and refuse this way until the
+            # operator turns the other way.
+            command[index] = measured[index]
+            self._blocked[index] = (direction, "stop")
+            self._moving = None
+            return command
+        command[index] = target
+        self._moving = (index, direction)
+        return command
+
+    def park_target(self, rest: np.ndarray, command: np.ndarray) -> np.ndarray:
+        """The pose to park at on stop: rest, with the unknown joints left as they are."""
+        target = rest.copy()
+        for u in self._unknown.values():
+            i = self._index(u.side, u.joint)
+            target[i] = command[i]
+        return target
+
+    def state(self, command: np.ndarray) -> dict[str, Any]:
+        """For the page: each arm's joints, and the unknown ones' progress."""
+        joints = []
+        for side in SIDES:
+            if side not in self._arms:
+                continue
+            for joint in ARM_JOINTS:
+                i = self._index(side, joint)
+                u = self._unknown.get((side, joint.value))
+                blocked, by = self._blocked.get(i, (0, None))
+                entry: dict[str, Any] = {
+                    "arm": side,
+                    "joint": joint.value,
+                    "unknown": u is not None,
+                    "angle": None if u is not None else float(command[i]),
+                    "moving": self._moving[1]
+                    if self._moving and self._moving[0] == i
+                    else 0,
+                    "blocked": blocked,
+                    "blockedBy": by,
+                }
+                if u is not None:
+                    found = _found(u.joint, u.reading)
+                    entry.update(
+                        reading=u.reading,
+                        moved=float(command[i]) - u.start,
+                        travel=TRAVEL,
+                        found=found is not None,
+                        foundAngle=found,
+                    )
+                joints.append(entry)
+        return {"joints": joints}
 
 
 def _found(joint: Joint, reading: float) -> float | None:
-    """The joint angle a reading resolves to, or None while it is unknown."""
+    """The joint angle a motor reading resolves to, or None while it is unknown."""
     try:
         stop, wrap = either_stop_zero(joint, reading)
     except MotorError:
         return None
     return reading + stop + wrap
-
-
-class JointRecovery:
-    """Turns the wrist joints whose position is unknown, one at a time."""
-
-    def __init__(self, joints: list[_UnknownJoint]) -> None:
-        self._joints = joints
-
-    @classmethod
-    async def probe(cls, arms: Mapping[str, Any]) -> JointRecovery | None:
-        """Find the joints whose position is unknown.
-
-        ``arms`` maps ``"left"`` / ``"right"`` to an
-        :class:`~almond_axol.robot.axol.AxolArm` on an open bus (connected,
-        not enabled). Only joints that are unknown because they sit at an end
-        stop are offered: one outside its travel needs re-zeroing, which
-        turning cannot fix. Returns None when there are none.
-        """
-        found: list[_UnknownJoint] = []
-        for side, arm in arms.items():
-            for joint in Joint:
-                if joint not in EITHER_STOP_JOINTS or joint not in arm.motors:
-                    continue
-                motor = arm.motors[joint]
-                reading = await motor.get_position()
-                try:
-                    either_stop_zero(joint, reading)
-                except UnknownJointPositionError:
-                    _logger.warning(
-                        "jog: %s %s position is unknown (motor %+.1f°); "
-                        "offering to turn it off the end stop",
-                        side,
-                        joint.name,
-                        math.degrees(reading),
-                    )
-                    found.append(
-                        _UnknownJoint(
-                            side, joint, motor, reading, reading, time.monotonic()
-                        )
-                    )
-                except MotorError:
-                    continue
-        return cls(found) if found else None
-
-    def keys(self) -> set[tuple[str, str]]:
-        """``(arm, joint)`` of every joint that can be turned."""
-        return {j.key for j in self._joints}
-
-    async def step(self, command: tuple[str, str, int] | None, dt: float) -> None:
-        """Advance one tick.
-
-        ``command`` is ``(arm, joint, direction)`` for the button held, or
-        None for none (a dead command source included). Engaged joints are
-        sent a target every tick, which keeps the motor's command timeout
-        fed. A motor error is reported on that joint and turns it off; it
-        never stops the session.
-        """
-        now = time.monotonic()
-        for j in self._joints:
-            direction = 0
-            if command is not None and (command[0], command[1]) == j.key:
-                direction = command[2]
-            try:
-                if j.target is None:
-                    if direction == 0:
-                        if now - j.read_at >= REFRESH_S:
-                            j.reading = await j.motor.get_position()
-                            j.read_at = now
-                        continue
-                    await self._engage(j)
-                await self._drive(j, direction, dt)
-            except MotorError as exc:
-                _logger.warning("jog: turning %s %s failed: %s", *j.key, exc)
-                j.error = f"The motor did not respond: {exc}"
-                await self._turn_off(j)
-
-    async def _engage(self, j: _UnknownJoint) -> None:
-        motor = j.motor
-        # A Damiao takes a mode change only while disabled. A joint left
-        # holding by an earlier session drops torque for a moment here.
-        if await motor.is_holding():
-            await motor.disable()
-        await motor.set_control_mode(ControlMode.POSITION_FORCE)
-        await motor.enable()
-        position = await motor.get_position()
-        await motor.set_position_force(position, SPEED, TORQUE)
-        j.reading = position
-        j.target = position
-        j.error = None
-        _logger.info(
-            "jog: %s %s on, turning from motor %+.1f°", *j.key, math.degrees(position)
-        )
-
-    async def _drive(self, j: _UnknownJoint, direction: int, dt: float) -> None:
-        assert j.target is not None
-        if direction and direction == j.blocked:
-            direction = 0
-        elif direction:
-            j.blocked, j.blocked_by = 0, None
-            lo, hi = j.start - TRAVEL, j.start + TRAVEL
-            target = j.target + direction * SPEED * dt
-            if not lo <= target <= hi:
-                target = min(hi, max(lo, target))
-                j.blocked, j.blocked_by = direction, "limit"
-            j.target = target
-        await j.motor.set_position_force(j.target, SPEED, TORQUE)
-        position = await j.motor.get_position()
-        j.reading = position
-        j.read_at = time.monotonic()
-        if direction and abs(j.target - position) > STALL_LAG:
-            # Against a stop: stop pushing and refuse this way until the
-            # operator turns the other way.
-            j.target = position
-            j.blocked, j.blocked_by = direction, "stop"
-            await j.motor.set_position_force(position, SPEED, TORQUE)
-        elif not direction and j.moving:
-            # Let go: hold where the joint is, not where the target ran to.
-            j.target = position
-            await j.motor.set_position_force(position, SPEED, TORQUE)
-        j.moving = direction
-
-    async def _turn_off(self, j: _UnknownJoint) -> None:
-        j.target = None
-        j.moving = 0
-        try:
-            await j.motor.disable()
-        except MotorError:
-            _logger.warning("jog: could not turn %s %s off", *j.key, exc_info=True)
-
-    async def close(self) -> None:
-        """Turn off every joint this session turned on."""
-        for j in self._joints:
-            if j.target is not None:
-                await self._turn_off(j)
-
-    def state(self) -> list[dict[str, Any]]:
-        """Per joint, for the page."""
-        out = []
-        for j in self._joints:
-            angle = _found(j.joint, j.reading)
-            out.append(
-                {
-                    "arm": j.side,
-                    "joint": j.joint.value,
-                    "reading": j.reading,
-                    "moved": j.reading - j.start,
-                    "travel": TRAVEL,
-                    "engaged": j.target is not None,
-                    "moving": j.moving,
-                    "blocked": j.blocked,
-                    "blockedBy": j.blocked_by,
-                    "found": angle is not None,
-                    "angle": angle,
-                    "error": j.error,
-                }
-            )
-        return out

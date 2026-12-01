@@ -9,7 +9,7 @@ Start and stop Jog from the control panel. The panel connects the Jog screen to 
 
 With `--sim`, nothing touches the hardware. The lift and Jelly are simulated with the same speeds and ramps as the real ones.
 
-If a wrist sits against an end stop, the arms can't start. Jog then starts without them and lets you turn that wrist off the stop from the Jog screen. See [Arms refuse to start at a wrist end stop](/troubleshooting#arms-refuse-to-start-at-a-wrist-end-stop).
+If a wrist sits against an end stop, Axol can't tell its angle. Jog then starts the arms with only single-joint controls, so you can turn the wrist off the stop from the Jog screen. See [Arms refuse to start at a wrist end stop](/troubleshooting#arms-refuse-to-start-at-a-wrist-end-stop).
 
 With `--arms false`, Jog drives only Jelly and never connects to the arms. The same happens when Jelly is attached but the arm hub is not.
 

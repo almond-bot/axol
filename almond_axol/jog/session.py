@@ -19,11 +19,12 @@ from other threads, with three kinds of request:
   stream a plan's trajectory to the arms. It is refused when the arms have
   moved since planning.
 
-When the arms could not start because a wrist joint's position is unknown,
-the backend carries a :class:`~almond_axol.jog.recovery.JointRecovery`
-instead of arms: the only arm control is then a held turn of one of those
-joints (the ``joint`` of a hold command), and the state lists them under
-``recovery``.
+When a wrist joint's position is unknown (parked at an end stop), the
+backend brings that joint up on a stand-in zero and the session runs a
+:class:`~almond_axol.jog.recovery.JointRecovery`: the only arm control is
+then a held turn of one joint of either arm (the ``joint`` of a hold
+command): planned moves are refused, gripper jogs are ignored, and the
+state lists the joints under ``recovery``.
 
 The arms are always streamed a command at the loop rate (the hold pose, or
 the jog, when nothing is executing), which keeps the realtime core's
@@ -109,8 +110,9 @@ class JogBackend(Protocol):
     def lift_state(self) -> dict[str, Any] | None: ...
     def base_state(self) -> dict[str, Any] | None: ...
 
-    recovery: JointRecovery | None
-    """The joints to turn when the arms could not start, else None."""
+    # Optional, hardware only (read with getattr): unknown_joints(); and,
+    # when that lists any, arm_sides(), motor_position(arm, joint) and
+    # set_spring_caps(caps), for the joint recovery.
 
 
 _NO_TWIST = (0.0,) * 6
@@ -122,8 +124,8 @@ class HoldCommand:
 
     ``left`` / ``right`` are each gripper's jog twist, ``(x, y, z, roll,
     pitch, yaw)`` in -1..1, in ``frame`` and scaled by ``speed`` (0..1).
-    ``joint`` is a held turn of a joint whose position is unknown:
-    ``(arm, joint, direction)`` with direction ±1.
+    ``joint`` is a held turn of one arm joint while a wrist's position is
+    unknown: ``(arm, joint, direction)`` with direction ±1.
     """
 
     vx: float = 0.0
@@ -215,10 +217,14 @@ def _joint_turn(
         return None
     if direction not in (-1, 1) or isinstance(direction, bool):
         raise JogError("A joint turns in direction -1 or 1.")
-    key = (value.get("arm"), value.get("joint"))
-    if recovery is None or key not in recovery.keys():
-        raise JogError("Only a joint whose position is unknown can be turned here.")
-    return (str(key[0]), str(key[1]), int(direction))
+    arm, joint = value.get("arm"), value.get("joint")
+    if recovery is None:
+        raise JogError(
+            "Single joints can be turned only while a wrist position is unknown."
+        )
+    if not recovery.offers(arm, joint):
+        raise JogError("Choose a joint of a connected arm.")
+    return (str(arm), str(joint), int(direction))
 
 
 def _pose_from_request(position: list[float], quaternion: list[float]) -> Pose:
@@ -283,6 +289,8 @@ class JogSession:
         # Per arm: (the arms' pose it was solved from, the last preview's
         # solution), the seed for the next preview and plan of that arm.
         self._preview_seed: dict[Arm, tuple[np.ndarray, np.ndarray]] = {}
+        #: Set when a wrist's position is unknown: single-joint turns only.
+        self._joint_recovery: JointRecovery | None = None
         self._stop = threading.Event()
 
     # -- planner -----------------------------------------------------------
@@ -330,8 +338,8 @@ class JogSession:
         the lift direction. ``arms`` maps ``"left"`` / ``"right"`` to that
         gripper's jog twist, ``(x, y, z, roll, pitch, yaw)`` in -1..1, in
         ``frame`` (``"torso"`` or ``"gripper"``), scaled by ``speed`` (0..1).
-        ``joint`` (``{"arm", "joint", "direction"}``) turns a joint whose
-        position is unknown, while the backend offers it.
+        ``joint`` (``{"arm", "joint", "direction"}``) turns one arm joint,
+        only while a wrist's position is unknown.
 
         Each connected page is its own source. Everything follows the source
         that most recently started holding something, so a second page
@@ -377,7 +385,14 @@ class JogSession:
         )
 
     def _recovery(self) -> JointRecovery | None:
-        return getattr(self._backend, "recovery", None)
+        return self._joint_recovery
+
+    def _refuse_in_recovery(self) -> None:
+        if self._joint_recovery is not None:
+            raise JogError(
+                "A wrist position is unknown, so only single joints can be "
+                "turned. Turn the wrist off its end stop, then start Jog again."
+            )
 
     def release(self, source: str = "page") -> None:
         """``source`` let go of every control."""
@@ -435,6 +450,7 @@ class JogSession:
             raise JogError("Choose the left or right arm.")
         if not self._backend.has_arms:
             raise JogError("The arms are not connected.")
+        self._refuse_in_recovery()
         target = _pose_from_request(position, quaternion)
         planner = self._require_planner()
         q_now = self.current_q()
@@ -469,6 +485,7 @@ class JogSession:
             raise JogError("Choose the left or right arm.")
         if not self._backend.has_arms:
             raise JogError("The arms are not connected.")
+        self._refuse_in_recovery()
         target = _pose_from_request(position, quaternion)
         planner = self._require_planner(timeout=0.0)
         q_now = self.current_q()
@@ -526,6 +543,7 @@ class JogSession:
 
     def execute(self, plan_id: int) -> dict[str, Any]:
         """Start streaming a plan to the arms."""
+        self._refuse_in_recovery()
         with self._lock:
             plan = self._plans.get(plan_id)
             if plan is None:
@@ -556,6 +574,7 @@ class JogSession:
 
         if not self._backend.has_arms:
             raise JogError("The arms are not connected.")
+        self._refuse_in_recovery()
         planner = self._require_planner()
         with self._lock:
             if self._execution is not None:
@@ -608,6 +627,9 @@ class JogSession:
         jogs = self._jogs
         recovery = self._recovery()
         arms = None
+        joints = None
+        if recovery is not None and command is not None:
+            joints = recovery.state(command)["joints"]
         if command is not None:
             arms = {
                 "left": [float(v) for v in command[:ARM_DOF]],
@@ -646,7 +668,7 @@ class JogSession:
                 "progress": execution.step / max(1, len(execution.trajectory)),
             },
             "lastExecution": last,
-            "recovery": None if recovery is None else recovery.state(),
+            "recovery": None if joints is None else {"joints": joints},
         }
 
     # -- control loop (the operation's thread) -----------------------------
@@ -678,11 +700,14 @@ class JogSession:
         try:
             if backend.has_arms:
                 left, right = await backend.arm_positions()
+                command = np.concatenate([left[:ARM_DOF], right[:ARM_DOF]]).astype(
+                    np.float32
+                )
+                recovery = self._make_recovery(command)
                 with self._lock:
-                    self._command = np.concatenate(
-                        [left[:ARM_DOF], right[:ARM_DOF]]
-                    ).astype(np.float32)
+                    self._command = command
                     self._grip = (float(left[ARM_DOF]), float(right[ARM_DOF]))
+                    self._joint_recovery = recovery
             dt = 1.0 / self._rate
             last = time.monotonic()
             tick = 0
@@ -697,10 +722,6 @@ class JogSession:
                     hold = self._effective_hold(started)
                 # A late tick moves the arms at most two ticks' worth.
                 await self._step_arms(hold, min(elapsed, 2.0 * dt))
-                recovery = self._recovery()
-                if recovery is not None:
-                    turn = None if hold is None else hold.joint
-                    await recovery.step(turn, min(elapsed, 2.0 * dt))
                 backend.drive(None if hold is None else hold.base, elapsed)
                 if tick % max(1, round(self._rate / 15)) == 0:
                     self._refresh_tips()
@@ -714,6 +735,26 @@ class JogSession:
                 await self._park()
             finally:
                 await backend.stop()
+
+    def _make_recovery(self, command: np.ndarray) -> JointRecovery | None:
+        """Single-joint turns, when a wrist came up on a stand-in zero."""
+        from .recovery import SPRING_CAPS
+
+        backend = self._backend
+        unknown = getattr(backend, "unknown_joints", lambda: [])()
+        if not unknown:
+            return None
+        recovery = JointRecovery(unknown, command, set(backend.arm_sides()))
+        backend.set_spring_caps(SPRING_CAPS)
+        for side, joint, reading in unknown:
+            _logger.warning(
+                "jog: %s %s position is unknown (motor %+.1f°): only single "
+                "joints can be turned",
+                side,
+                joint.name,
+                math.degrees(reading),
+            )
+        return recovery
 
     async def _park(self) -> None:
         """Drive the arms back to rest before the torque comes off.
@@ -734,6 +775,11 @@ class JogSession:
         if planner is None or command is None or not self._backend.has_arms:
             return
         rest = rest_q()
+        recovery = self._joint_recovery
+        if recovery is not None:
+            # A joint on a stand-in zero stays where the operator left it:
+            # its rest angle is unknown.
+            rest = recovery.park_target(rest, command)
         if float(np.max(np.abs(command - rest))) <= PARK_TOLERANCE_RAD:
             return
         config = VRTeleopConfig()
@@ -780,10 +826,36 @@ class JogSession:
             grip = self._grip
         if command is None:
             return
-        command = self._jog_arms(command, None if executing else hold, executing, dt)
+        recovery = self._joint_recovery
+        if recovery is not None and not executing:
+            command = await self._turn_joint(recovery, command, hold, dt)
+        else:
+            command = self._jog_arms(
+                command, None if executing else hold, executing, dt
+            )
         left = np.append(command[:ARM_DOF], grip[0]).astype(np.float32)
         right = np.append(command[ARM_DOF:], grip[1]).astype(np.float32)
         await backend.send_arms(left, right)
+
+    async def _turn_joint(
+        self,
+        recovery: JointRecovery,
+        command: np.ndarray,
+        hold: HoldCommand | None,
+        dt: float,
+    ) -> np.ndarray:
+        """Advance a held single-joint turn by one tick; returns the arm command."""
+        backend = self._backend
+        recovery.update_readings(backend.motor_position)
+        left, right = await backend.arm_positions()
+        measured = np.concatenate([left[:ARM_DOF], right[:ARM_DOF]])
+        command = recovery.step(
+            command, measured, None if hold is None else hold.joint, dt
+        )
+        with self._lock:
+            if self._execution is None:
+                self._command = command.copy()
+        return command
 
     def _jog_arms(
         self,

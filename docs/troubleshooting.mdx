@@ -9,17 +9,20 @@ The arms refuse to start with *Cannot tell which end stop WRIST_3 was zeroed at*
 
 <Steps>
   <Step title="Start Jog">
-    Open **Jog** under **Drive** on the **Operations** page. Leave **sim** off and press **Start**. Jog starts without the arms and shows an **Unknown joint position** card for each joint it can't place.
+    Open **Jog** under **Drive** on the **Operations** page. Leave **sim** off and press **Start**. Jog shows an **Unknown joint position** card that lists the arm joints. The other arm controls are off.
   </Step>
-  <Step title="Turn the joint off the stop">
-    Hold **Turn −** or **Turn +**. The joint turns slowly with a low torque limit and stops when you let go. If it shows *Stopped against the end stop*, hold the other button. Watch the camera feeds or the motor reading to see it move.
+  <Step title="Clear the way">
+    If a table or another object blocks the wrist, turn the other joints first to move the arm clear. Pick the arm under **Arm to turn**, then hold **−** or **+** next to a joint. The joint turns slowly and stops when you let go.
+  </Step>
+  <Step title="Turn the wrist off the stop">
+    Hold **−** or **+** next to the wrist. If it shows *Stopped against the end stop*, hold the other button. Watch the camera feeds or the motor reading to see it move.
   </Step>
   <Step title="Start the arms">
-    When every joint shows **Found**, press **Stop**, then **Start**. The arms start as usual.
+    When the wrist shows **Found**, press **Stop**. The other joints move back to the rest pose and the wrist stays where it is. Press **Start** and the arms start as usual.
   </Step>
 </Steps>
 
-A joint turns at most 45° in one run. If it reaches that limit before it shows **Found**, press **Stop** and **Start**, then turn it again.
+A joint that meets an obstacle stops and won't turn further that way. The wrist turns at most 45° in one run. If it reaches that limit before it shows **Found**, press **Stop** and **Start**, then turn it again.
 
 ## The compute does not turn on
 
