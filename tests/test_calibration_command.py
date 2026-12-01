@@ -272,5 +272,48 @@ class SizeCheckTest(unittest.TestCase):
         self.assertEqual(asked, [])
 
 
+class CollectConfigTest(unittest.TestCase):
+    def test_the_recordings_use_the_saved_cameras(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from almond_axol.serve import runner
+        from almond_axol.serve.settings import SettingsStore
+
+        saved = {
+            "cameras": {
+                "serials": {
+                    "overhead": "53553582",
+                    "left_arm": "308393615",
+                    "right_arm": "303202487",
+                },
+                "stream_resolution": "SVGA",
+                "record_resolution": "HD1200",
+                "stream": {"overhead": "both", "left_arm": True, "right_arm": True},
+                "record": {"overhead": "both", "left_arm": True, "right_arm": True},
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps(saved))
+            with mock.patch.object(runner, "stereo_serials", return_value={53553582}):
+                cfg = robot_mod.collect_config(SettingsStore(path, strict=True))
+        cams = cfg.robot_config.cameras
+        self.assertEqual(
+            {slot: cam.serial for slot, cam in cams.items()},
+            {"overhead": 53553582, "left_arm": 308393615, "right_arm": 303202487},
+        )
+        self.assertTrue(cams["overhead"].stereo)
+        self.assertEqual(cams["overhead"].eyes, "both")
+        # Recorded at the recording resolution; nothing streams.
+        self.assertEqual(cfg.dataset_resolution, "HD1200")
+        for cam in cams.values():
+            self.assertEqual((cam.width, cam.height), (1920, 1200))
+            self.assertTrue(cam.record)
+            self.assertFalse(cam.stream)
+        self.assertEqual(cfg.format, "mcap")
+
+
 if __name__ == "__main__":
     unittest.main()

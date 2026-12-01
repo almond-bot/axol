@@ -211,6 +211,36 @@ def _takes_stream_resolution(op_id: str) -> bool:
         return False
 
 
+def fold_camera_args(
+    args: dict[str, Any],
+    cameras: dict[str, Any] | None,
+    *,
+    streams_video: bool,
+    scaled_stream: bool = False,
+) -> dict[str, Any]:
+    """``args`` with the saved Axol camera spec folded in.
+
+    The panel does this when it starts an op whose camera serials are
+    draccus inputs (``camera_mode == "argv"``: Collect data, Run policy):
+    each assigned camera's serial, eyes, capture size and rate, and the
+    recording resolution. A process that builds such an op's config itself
+    (the camera calibration builds Collect data's) calls this to get the same
+    cameras.
+    """
+    spec = OperationRunner._camera_spec_for_profile(cameras, mantis=False)
+    if not spec:
+        return dict(args)
+    # The helpers it calls are static methods, so the class stands in for an
+    # instance.
+    return OperationRunner._merge_camera_args(
+        OperationRunner,  # type: ignore[arg-type]
+        args,
+        spec,
+        streams_video=streams_video,
+        scaled_stream=scaled_stream,
+    )
+
+
 def _forward_line(sink: Any, line: str) -> None:
     """Emit a completed output line to a session sink.
 

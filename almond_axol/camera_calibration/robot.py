@@ -653,6 +653,32 @@ def _lens(intrinsics: Any) -> Lens:
     return Lens.from_intrinsics(intrinsics)
 
 
+def collect_config(store: Any | None = None) -> Any:
+    """Collect data's config as the control panel starts it: its settings,
+    then the saved cameras (serials, eyes, capture size, recording
+    resolution), so the calibration records the images episodes get.
+
+    The cameras record only: nothing streams to a headset.
+    """
+    from ..cli.collect_data import CollectDataConfig
+    from ..cli.config import parse
+    from ..serve.commands import build_argv
+    from ..serve.runner import fold_camera_args
+    from ..settings import load_store
+
+    store = store or load_store()
+    args = store.merged_args(
+        "collect-data",
+        {
+            "repo_id": "calibration/session",
+            "task": "camera calibration",
+            "format": "mcap",
+        },
+    )
+    args = fold_camera_args(args, store.cameras(), streams_video=False)
+    return parse(CollectDataConfig, build_argv("collect-data", args))
+
+
 async def run_robot_session(
     cfg: Any,
     board: Board,
@@ -666,11 +692,9 @@ async def run_robot_session(
     paths, limits).
     """
     from ..cli.collect_data import (
-        CollectDataConfig,
         _start_mcap_recorder,
         _start_video_relay,
     )
-    from ..cli.config import parse
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..kinematics.solver import KinematicsSolver
     from ..recording.mcap.scene import CameraSource
@@ -685,18 +709,7 @@ async def run_robot_session(
 
     plan = plan or RobotPlan()
     # Production mode: Collect data's own cameras, resolution, rate and codec.
-    collect = parse(
-        CollectDataConfig,
-        [
-            "--repo_id",
-            "calibration/session",
-            "--task",
-            "camera calibration",
-            "--format",
-            "mcap",
-        ],
-        settings_op="collect-data",
-    )
+    collect = collect_config()
     collect.mcap_topics = ""
     collect.mcap_frames = ""
     collect.operator = "calibration"
