@@ -1512,6 +1512,18 @@ class TopicNamesTest(unittest.TestCase):
             )
         )
 
+    def test_both_head_eyes_share_one_imu_topic(self) -> None:
+        from almond_axol.recording.mcap.topics import (
+            default_topics,
+            topic_names_problem,
+        )
+
+        available = default_topics(
+            ["/head/left", "/head/right"], ["/head/imu", "/head/imu"]
+        )
+        self.assertEqual(available.count("/head/imu"), 1)
+        self.assertIsNone(topic_names_problem({}, available))
+
 
 class CollectDataSetupTest(unittest.TestCase):
     def _cfg(self, **overrides):

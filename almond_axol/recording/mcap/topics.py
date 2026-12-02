@@ -62,7 +62,10 @@ def default_topics(
     topics = list(FIXED_TOPICS)
     for prefix in camera_prefixes:
         topics += [f"{prefix}/{name}" for name in CAMERA_TOPICS]
-    topics += [t for t in imu_topics if t not in topics]
+    # A stereo camera's two eyes share one IMU, so its topic can come twice.
+    for topic in imu_topics:
+        if topic not in topics:
+            topics.append(topic)
     return topics
 
 
