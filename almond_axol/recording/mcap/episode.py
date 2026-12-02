@@ -41,7 +41,7 @@ from .rings import (
 )
 from .mounts import EpisodeFrames, joint_offsets, resolve
 from .scene import BASE_JOINTS, LIFT_JOINT, VR_FRAME, CameraSource, Scene
-from .urdf_tree import pose7, quaternion_xyzw
+from .urdf_tree import JointSet, pose7, quaternion_xyzw, quaternions_xyzw
 from .writer import EpisodeFile
 
 FORMAT_VERSION = "1"
@@ -123,6 +123,9 @@ class EpisodeRecording:
                 for i, name in enumerate(scene.arm_joints[side]):
                     self._offsets[s * _N + i] = self.joint_offsets.get(name, 0.0)
         self._arm_tf = [scene.tree.joints[n] for n in scene.arm_tf_joints()]
+        self._arm_tf_frames = [
+            (self.frame(j.parent), self.frame(j.child)) for j in self._arm_tf
+        ]
         self._ee_links = scene.ee_links()
         self._ee_base = scene.ee_base()
         self._ee_paths = {
@@ -134,6 +137,20 @@ class EpisodeRecording:
         tools = {mount: transform for mount, _, transform in scene.tool_frames()}
         self._ee_tool = {
             side: tools[link] for side, link in self._ee_links.items() if link in tools
+        }
+        # Every moving joint /tf and the end-effector poses need, posed
+        # together for each batch of samples (the arm /tf joints first).
+        moving = list(self._arm_tf)
+        names = {j.name for j in moving}
+        for path in self._ee_paths.values():
+            for joint in path:
+                if joint.moving and joint.name not in names:
+                    moving.append(joint)
+                    names.add(joint.name)
+        self._arm_set = JointSet(moving)
+        self._ee_steps = {
+            side: self._arm_set.chain(path, self._ee_tool.get(side))
+            for side, path in self._ee_paths.items()
         }
         self.ee_frames = {
             side: self.frame(name) for side, name in scene.ee_frames().items()
@@ -216,26 +233,11 @@ class EpisodeRecording:
             )
         return out
 
-    def _ee_pose(
-        self,
-        side: str,
-        values: dict[str, float],
-        matrices: dict[str, Any] | None = None,
-    ) -> tuple[float, ...]:
-        tree = self.scene.tree
-        out = None
-        for joint in self._ee_paths[side]:
-            if matrices is not None and joint.name in matrices:
-                step = matrices[joint.name]
-            else:
-                step = joint.transform(tree.value(joint, values))
-            out = step if out is None else out @ step
-        if out is None:
-            out = np.eye(4)
-        tool = self._ee_tool.get(side)
-        if tool is not None:
-            out = out @ tool
-        return pose7(out)
+    def _pose_arms(self, joints16: np.ndarray) -> np.ndarray:
+        """Every joint of :attr:`_arm_set` for each sample: ``(n, J, 4, 4)``."""
+        n = len(joints16)
+        values = self._arm_set.values(self.scene.urdf_value_arrays(joints16), n)
+        return self._arm_set.transforms(values)
 
     # -- static content ----------------------------------------------------
 
@@ -355,45 +357,63 @@ class EpisodeRecording:
     # -- 240 Hz joint rows ---------------------------------------------------
 
     def add_joint_rows(self, rows: np.ndarray) -> None:
+        # The kinematics run once over the whole batch (the recorder's CPU is
+        # tight on an 8-core Jetson); the messages are then written per sample.
+        n = len(rows)
+        if n == 0:
+            self._flush_command_info()
+            return
         cols = self._joint_cols
-        for row in rows:
+        positions = rows[:, self._pos0 : self._pos0 + 2 * _N]
+        if self._offsets is not None:
+            positions = positions + self._offsets
+        velocities = rows[:, self._vel0 : self._vel0 + 2 * _N]
+        efforts = rows[:, self._trq0 : self._trq0 + 2 * _N]
+        transforms = self._pose_arms(positions)
+        k = len(self._arm_tf)
+        if k:
+            arm = transforms[:, :k]
+            tf_xyz = arm[..., :3, 3].tolist()
+            tf_quat = (
+                quaternions_xyzw(arm[..., :3, :3].reshape(-1, 3, 3))
+                .reshape(n, k, 4)
+                .tolist()
+            )
+        ee = {
+            side: JointSet.pose(steps, transforms).tolist()
+            for side, steps in self._ee_steps.items()
+        }
+        pos = positions[:, cols].tolist()
+        vel = velocities[:, cols].tolist()
+        eff = efforts[:, cols].tolist()
+        for r, row in enumerate(rows):
             ts = float(row[0])
-            positions = row[self._pos0 : self._pos0 + 2 * _N]
-            if self._offsets is not None:
-                positions = positions + self._offsets
-            velocities = row[self._vel0 : self._vel0 + 2 * _N]
-            efforts = row[self._trq0 : self._trq0 + 2 * _N]
             stamp = self.stamp(ts)
             self.file.write(
                 "/joint_states",
                 "sensor_msgs/JointState",
-                messages.joint_state(
-                    stamp,
-                    self._joint_names,
-                    positions[cols].tolist(),
-                    velocities[cols].tolist(),
-                    efforts[cols].tolist(),
-                ),
+                messages.joint_state(stamp, self._joint_names, pos[r], vel[r], eff[r]),
                 stamp,
             )
-            values = self.scene.urdf_values(positions)
-            matrices = self._matrices(self._arm_tf, values)
-            if self._arm_tf:
+            if k:
                 self.file.write(
                     "/tf",
                     "tf2_msgs/TFMessage",
                     messages.tf_message(
-                        self._transforms(stamp, self._arm_tf, values, matrices)
+                        [
+                            (stamp, parent, child, xyz, quat)
+                            for (parent, child), xyz, quat in zip(
+                                self._arm_tf_frames, tf_xyz[r], tf_quat[r], strict=True
+                            )
+                        ]
                     ),
                     stamp,
                 )
-            for side in self._ee_links:
+            for side, poses in ee.items():
                 self.file.write(
                     f"/ee_pose/{side}",
                     "geometry_msgs/PoseStamped",
-                    messages.pose_stamped(
-                        stamp, self._ee_frame, self._ee_pose(side, values, matrices)
-                    ),
+                    messages.pose_stamped(stamp, self._ee_frame, poses[r]),
                     stamp,
                 )
             self.joint_samples += 1
@@ -462,15 +482,35 @@ class EpisodeRecording:
     # -- 120 Hz tick rows ----------------------------------------------------
 
     def add_tick_rows(self, rows: np.ndarray) -> None:
-        for row in rows:
-            self._tick_row(row)
+        targets = self._batch_ee_targets(rows)
+        for r, row in enumerate(rows):
+            self._tick_row(row, {side: poses[r] for side, poses in targets.items()})
             self.tick_samples += 1
         self._flush_command_info()
+
+    def _batch_ee_targets(self, rows: np.ndarray) -> dict[str, list]:
+        """Each row's commanded end-effector poses, per side (None when any
+        recorded joint has no command)."""
+        n = len(rows)
+        if n == 0 or not self._ee_links:
+            return {}
+        commanded = rows[:, self._cmd0 : self._cmd0 + 2 * _N]
+        full = np.isfinite(commanded[:, self._joint_cols]).all(axis=1)
+        out: dict[str, list] = {side: [None] * n for side in self._ee_links}
+        if not full.any():
+            return out
+        transforms = self._pose_arms(commanded[full])
+        index = np.flatnonzero(full).tolist()
+        for side, steps in self._ee_steps.items():
+            poses = JointSet.pose(steps, transforms).tolist()
+            for i, pose in zip(index, poses, strict=True):
+                out[side][i] = pose
+        return out
 
     def _col(self, row: np.ndarray, key: str) -> float:
         return float(row[self._tick[key]])
 
-    def _tick_row(self, row: np.ndarray) -> None:
+    def _tick_row(self, row: np.ndarray, ee_targets: dict[str, Any]) -> None:
         ts = float(row[0])
         issue_t = self._col(row, "cmd.issue_t")
         if not math.isfinite(issue_t):
@@ -510,15 +550,13 @@ class EpisodeRecording:
                     issue_t,
                 )
             )
-            if np.isfinite(commanded[cols]).all():
-                values = self.scene.urdf_values(commanded)
-                for side in self._ee_links:
+            for side in self._ee_links:
+                pose = ee_targets.get(side)
+                if pose is not None:
                     self.file.write(
                         f"/ee_target/{side}",
                         "geometry_msgs/PoseStamped",
-                        messages.pose_stamped(
-                            stamp, self._ee_frame, self._ee_pose(side, values)
-                        ),
+                        messages.pose_stamped(stamp, self._ee_frame, pose),
                         stamp,
                     )
         self._teleop(row, ts)

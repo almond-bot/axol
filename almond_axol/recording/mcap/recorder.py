@@ -70,6 +70,11 @@ _CMD_TIMEOUT_S = 10.0
 _SAVE_TIMEOUT_S = 60.0
 # The capture thread's idle wait between polls of the rings (s).
 _POLL_S = 0.010
+# The joint (240 Hz) and tick (120 Hz) rings are read once about this much
+# has arrived. Both rings hold ~8.5 s.
+_RING_BATCH_S = 0.1
+_JOINT_BATCH = round(240 * _RING_BATCH_S)
+_TICK_BATCH = round(120 * _RING_BATCH_S)
 # Refuse to start an episode with less free disk than this (bytes). Four
 # 1920x1200 cameras at 60 fps record about 20 MB/s.
 _MIN_FREE_BYTES = 2 * 1024**3
@@ -435,8 +440,14 @@ class McapSession:
                 with contextlib.suppress(Exception):
                     self.on_error(message)
 
-    def _pump(self) -> bool:
-        """Move everything that has arrived into the episode. True if any did."""
+    def _pump(self, final: bool = False) -> bool:
+        """Move everything that has arrived into the episode. True if any did.
+
+        The joint and tick rows wait until about :data:`_RING_BATCH_S` of
+        them have arrived (or ``final``): the episode poses the arms once per
+        batch, and per sample that costs more CPU than the recorder gets on
+        an 8-core Jetson next to four 60 fps cameras.
+        """
         episode = self.episode
         assert episode is not None
         moved = False
@@ -446,22 +457,29 @@ class McapSession:
                 moved = True
                 if not paused:
                     episode.add_video(source, au, exposure)
-        rows, self._joint_after, lost = self.joint_reader.read_rows_since(
-            self._joint_after
-        )
-        episode.joint_lost += lost
-        if len(rows):
-            moved = True
-            if not paused:
-                episode.add_joint_rows(rows)
-        rows, self._tick_after, lost = self.tick_reader.read_rows_since(
-            self._tick_after
-        )
-        episode.tick_lost += lost
-        if len(rows):
-            moved = True
-            if not paused:
-                episode.add_tick_rows(rows)
+        if (
+            final
+            or self.joint_reader.published() - self._joint_after >= _JOINT_BATCH
+            or self.tick_reader.published() - self._tick_after >= _TICK_BATCH
+        ):
+            rows, self._joint_after, lost = self.joint_reader.read_rows_since(
+                self._joint_after
+            )
+            episode.joint_lost += lost
+            if len(rows):
+                moved = True
+                rows = self._unpaused(rows)
+                if len(rows):
+                    episode.add_joint_rows(rows)
+            rows, self._tick_after, lost = self.tick_reader.read_rows_since(
+                self._tick_after
+            )
+            episode.tick_lost += lost
+            if len(rows):
+                moved = True
+                rows = self._unpaused(rows)
+                if len(rows):
+                    episode.add_tick_rows(rows)
         for topic, (receiver, optical) in self.imus.items():
             samples = receiver.drain()
             if samples:
@@ -470,13 +488,23 @@ class McapSession:
                     episode.add_imu(topic, self.imu_frames.get(topic, optical), samples)
         return moved
 
+    def _unpaused(self, rows: np.ndarray) -> np.ndarray:
+        """The ring rows (time in column 0) not taken while paused."""
+        if not self._pauses:
+            return rows
+        ts = rows[:, 0]
+        keep = np.ones(len(rows), dtype=bool)
+        for begin, end in list(self._pauses):
+            keep &= ~((ts >= begin) & (ts < (end if end is not None else np.inf)))
+        return rows[keep]
+
     def _capture_loop(self) -> None:
         try:
             while not self._stop.is_set():
                 if not self._pump():
                     self._stop.wait(_POLL_S)
             # One last pass for whatever arrived before the stop.
-            self._pump()
+            self._pump(final=True)
         except Exception as exc:  # noqa: BLE001 - reported to the parent
             self._fail(f"{type(exc).__name__}: {exc}")
 

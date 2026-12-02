@@ -352,6 +352,27 @@ class Scene:
                     values[f"{side}_finger_1_joint"] = closed + g * stroke
         return values
 
+    def urdf_value_arrays(self, joints16: np.ndarray) -> dict[str, np.ndarray]:
+        """:meth:`urdf_values` for ``n`` samples: ``(n, 16)`` -> name to ``(n,)``.
+
+        A finger with no reading is 0, as a missing value is in
+        :meth:`.urdf_tree.UrdfTree.value`.
+        """
+        values: dict[str, np.ndarray] = {}
+        n = len(JOINT_NAMES)
+        for s, side in enumerate(SIDES):
+            for i, name in enumerate(self.arm_joints[side]):
+                values[name] = joints16[:, s * n + i].astype(float)
+            if self.finger is not None:
+                opening = joints16[:, s * n + n - 1].astype(float)
+                closed, stroke = self.finger
+                with np.errstate(invalid="ignore"):
+                    finger = closed + np.clip(opening, 0.0, 1.0) * stroke
+                values[f"{side}_finger_1_joint"] = np.where(
+                    np.isfinite(opening), finger, 0.0
+                )
+        return values
+
     def arm_tf_joints(self) -> list[str]:
         """Moving joints published with every joint sample."""
         names = [

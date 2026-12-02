@@ -102,6 +102,63 @@ def pose7(transform: np.ndarray) -> tuple[float, ...]:
     return (float(t[0]), float(t[1]), float(t[2]), *quaternion_xyzw(transform[:3, :3]))
 
 
+# Batched forms of the helpers above, for the recorder's 240 Hz joint feed
+# (see JointSet). Same formulas, so the results match the per-sample helpers
+# to rounding.
+
+
+def quaternions_xyzw(rotations: np.ndarray) -> np.ndarray:
+    """:func:`quaternion_xyzw` for each rotation: ``(n, 3, 3)`` -> ``(n, 4)``."""
+    m = rotations
+    m00, m01, m02 = m[:, 0, 0], m[:, 0, 1], m[:, 0, 2]
+    m10, m11, m12 = m[:, 1, 0], m[:, 1, 1], m[:, 1, 2]
+    m20, m21, m22 = m[:, 2, 0], m[:, 2, 1], m[:, 2, 2]
+    trace = m00 + m11 + m22
+    # The branch quaternion_xyzw takes for each sample (NaN falls through to
+    # the last one, as there).
+    b0 = trace > 0.0
+    b1 = ~b0 & (m00 > m11) & (m00 > m22)
+    b2 = ~b0 & ~b1 & (m11 > m22)
+    b3 = ~(b0 | b1 | b2)
+    out = np.empty((len(m), 4))  # x, y, z, w
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if b0.any():
+            s = np.sqrt(trace[b0] + 1.0) * 2.0
+            out[b0, 3] = 0.25 * s
+            out[b0, 0] = (m21[b0] - m12[b0]) / s
+            out[b0, 1] = (m02[b0] - m20[b0]) / s
+            out[b0, 2] = (m10[b0] - m01[b0]) / s
+        if b1.any():
+            s = np.sqrt(1.0 + m00[b1] - m11[b1] - m22[b1]) * 2.0
+            out[b1, 3] = (m21[b1] - m12[b1]) / s
+            out[b1, 0] = 0.25 * s
+            out[b1, 1] = (m01[b1] + m10[b1]) / s
+            out[b1, 2] = (m02[b1] + m20[b1]) / s
+        if b2.any():
+            s = np.sqrt(1.0 + m11[b2] - m00[b2] - m22[b2]) * 2.0
+            out[b2, 3] = (m02[b2] - m20[b2]) / s
+            out[b2, 0] = (m01[b2] + m10[b2]) / s
+            out[b2, 1] = 0.25 * s
+            out[b2, 2] = (m12[b2] + m21[b2]) / s
+        if b3.any():
+            s = np.sqrt(1.0 + m22[b3] - m00[b3] - m11[b3]) * 2.0
+            out[b3, 3] = (m10[b3] - m01[b3]) / s
+            out[b3, 0] = (m02[b3] + m20[b3]) / s
+            out[b3, 1] = (m12[b3] + m21[b3]) / s
+            out[b3, 2] = 0.25 * s
+        x, y, z, w = out[:, 0], out[:, 1], out[:, 2], out[:, 3]
+        norm = np.sqrt(x * x + y * y + z * z + w * w)
+        norm = np.where(w < 0.0, -norm, norm)
+        return out / norm[:, None]
+
+
+def poses7(transforms: np.ndarray) -> np.ndarray:
+    """:func:`pose7` for each transform: ``(n, 4, 4)`` -> ``(n, 7)``."""
+    return np.concatenate(
+        [transforms[:, :3, 3], quaternions_xyzw(transforms[:, :3, :3])], axis=1
+    )
+
+
 @dataclass(frozen=True)
 class UrdfJoint:
     name: str
@@ -237,3 +294,111 @@ class UrdfTree:
         for joint in self.path(base, tip):
             out = out @ joint.transform(self.value(joint, q))
         return out
+
+
+class JointSet:
+    """Fixed joints of a tree, posed for many samples at once.
+
+    The recorder poses the arms 240 times a second. Done one joint and one
+    sample at a time that is a few hundred small numpy calls per sample, too
+    slow for the CPU the recorder gets on an 8-core Jetson. Here every joint
+    of every sample in a batch goes through the same few calls. The formulas
+    are :meth:`UrdfJoint.transform`'s and :func:`axis_angle_matrix`'s.
+    """
+
+    def __init__(self, joints: list[UrdfJoint]) -> None:
+        self.joints = list(joints)
+        self.index = {j.name: i for i, j in enumerate(self.joints)}
+        self._origin_r = np.array([j.origin[:3, :3] for j in self.joints]).reshape(
+            -1, 3, 3
+        )
+        self._origin_t = np.array([j.origin[:3, 3] for j in self.joints]).reshape(-1, 3)
+        axes = np.array([j.axis for j in self.joints]).reshape(-1, 3)
+        self._x, self._y, self._z = axes[:, 0], axes[:, 1], axes[:, 2]
+        self._revolute = np.array(
+            [j.type in ("revolute", "continuous") for j in self.joints], dtype=bool
+        )
+        prismatic = np.array([j.type == "prismatic" for j in self.joints], dtype=bool)
+        # A prismatic joint moves its child along origin_rotation @ axis.
+        self._slide = np.where(
+            prismatic[:, None], np.einsum("jab,jb->ja", self._origin_r, axes), 0.0
+        )
+        self._sources = []
+        for j in self.joints:
+            if j.mimic is not None:
+                self._sources.append(j.mimic)
+            else:
+                self._sources.append((j.name, 1.0, 0.0))
+
+    def values(self, q: Mapping[str, np.ndarray], n: int) -> np.ndarray:
+        """Each joint's value per sample, ``(n, J)``, following ``<mimic>``;
+        a joint missing from ``q`` is zero, as in :meth:`UrdfTree.value`."""
+        out = np.zeros((n, len(self.joints)))
+        for i, (source, multiplier, offset) in enumerate(self._sources):
+            given = q.get(source)
+            if given is None:
+                out[:, i] = offset
+            elif multiplier == 1.0 and offset == 0.0:
+                out[:, i] = given
+            else:
+                out[:, i] = given * multiplier + offset
+        return out
+
+    def transforms(self, values: np.ndarray) -> np.ndarray:
+        """Parent link to child link for each sample and joint: ``(n, J)`` ->
+        ``(n, J, 4, 4)``."""
+        n, count = values.shape
+        x, y, z = self._x, self._y, self._z
+        c, s = np.cos(values), np.sin(values)
+        t = 1.0 - c
+        rot = np.empty((n, count, 3, 3))
+        rot[..., 0, 0] = t * x * x + c
+        rot[..., 0, 1] = t * x * y - s * z
+        rot[..., 0, 2] = t * x * z + s * y
+        rot[..., 1, 0] = t * x * y + s * z
+        rot[..., 1, 1] = t * y * y + c
+        rot[..., 1, 2] = t * y * z - s * x
+        rot[..., 2, 0] = t * x * z - s * y
+        rot[..., 2, 1] = t * y * z + s * x
+        rot[..., 2, 2] = t * z * z + c
+        rot[:, ~self._revolute] = np.eye(3)
+        out = np.zeros((n, count, 4, 4))
+        out[..., :3, :3] = self._origin_r @ rot
+        out[..., :3, 3] = self._origin_t + self._slide * values[..., None]
+        out[..., 3, 3] = 1.0
+        return out
+
+    def chain(self, path: list[UrdfJoint], tail: np.ndarray | None = None) -> list:
+        """The steps :meth:`pose` multiplies for ``path`` (then ``tail``):
+        an index into this set for a moving joint, a 4x4 for fixed ones
+        (neighbouring fixed joints already multiplied together)."""
+        steps: list = []
+        for joint in path:
+            if joint.name in self.index:
+                steps.append(self.index[joint.name])
+            elif joint.moving:
+                raise KeyError(f"{joint.name} moves but is not in this joint set")
+            elif steps and not isinstance(steps[-1], int):
+                steps[-1] = steps[-1] @ joint.origin
+            else:
+                steps.append(joint.origin)
+        if tail is not None:
+            if steps and not isinstance(steps[-1], int):
+                steps[-1] = steps[-1] @ tail
+            else:
+                steps.append(tail)
+        return steps
+
+    @staticmethod
+    def pose(steps: list, transforms: np.ndarray) -> np.ndarray:
+        """``[x, y, z, qx, qy, qz, qw]`` per sample at the end of a
+        :meth:`chain`, from :meth:`transforms`' output: ``(n, 7)``."""
+        out = None
+        for step in steps:
+            m = transforms[:, step] if isinstance(step, int) else step
+            out = m if out is None else out @ m
+        if out is None:
+            out = np.eye(4)
+        if out.ndim == 2:
+            out = np.repeat(out[None], len(transforms), axis=0)
+        return poses7(out)

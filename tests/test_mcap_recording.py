@@ -44,7 +44,13 @@ from almond_axol.recording.mcap.scene import (
     camera_topic,
     finger_travel,
 )
-from almond_axol.recording.mcap.urdf_tree import UrdfTree, quaternion_xyzw
+from almond_axol.recording.mcap.urdf_tree import (
+    JointSet,
+    UrdfTree,
+    pose7,
+    quaternion_xyzw,
+    quaternions_xyzw,
+)
 from almond_axol.recording.mcap.writer import EpisodeFile
 from almond_axol.recording.mcap.zed_conf import (
     camera_intrinsics,
@@ -579,6 +585,53 @@ class UrdfTreeTest(unittest.TestCase):
             )
             self.assertGreaterEqual(w, 0.0)
 
+    def test_quaternions_match_one_at_a_time(self) -> None:
+        rotations = [Rotation.random(random_state=s).as_matrix() for s in range(40)]
+        # One for each branch: a positive trace, then x, y or z the largest.
+        rotations += [
+            np.eye(3),
+            np.diag([1.0, -1.0, -1.0]),
+            np.diag([-1.0, 1.0, -1.0]),
+            np.diag([-1.0, -1.0, 1.0]),
+            np.full((3, 3), np.nan),
+        ]
+        batch = quaternions_xyzw(np.array(rotations))
+        for rotation, quaternion in zip(rotations, batch, strict=True):
+            np.testing.assert_allclose(
+                quaternion, quaternion_xyzw(rotation), rtol=0, atol=1e-15
+            )
+
+    def test_joint_set_matches_one_joint_at_a_time(self) -> None:
+        tree = UrdfTree.load(urdf_path(AxolModel.MOBILE))
+        moving = tree.moving_joints()
+        self.assertTrue(any(j.type == "prismatic" for j in moving))
+        self.assertTrue(any(j.mimic for j in moving))
+        joints = JointSet(moving)
+        rng = np.random.default_rng(5)
+        n = 7
+        sources = sorted({j.mimic[0] if j.mimic else j.name for j in moving})
+        q = {name: rng.uniform(-1, 1, n) for name in sources[1:]}  # one left out
+        transforms = joints.transforms(joints.values(q, n))
+        tool = np.eye(4)
+        tool[:3, 3] = (0.0, 0.0, 0.1)
+        steps = joints.chain(tree.path(tree.root, "left_gripper"), tool)
+        poses = JointSet.pose(steps, transforms)
+        for r in range(n):
+            sample = {name: float(v[r]) for name, v in q.items()}
+            for i, joint in enumerate(moving):
+                np.testing.assert_allclose(
+                    transforms[r, i],
+                    joint.transform(tree.value(joint, sample)),
+                    rtol=0,
+                    atol=1e-12,
+                )
+            np.testing.assert_allclose(
+                poses[r],
+                pose7(tree.fk(tree.root, "left_gripper", sample) @ tool),
+                rtol=0,
+                atol=1e-12,
+            )
+
     def test_finger_travel_matches_the_ik_model(self) -> None:
         from almond_axol.kinematics.model import _measure_finger_slide
 
@@ -1049,6 +1102,42 @@ class SessionTest(unittest.TestCase):
                 if src == "left_arm" and i == 10:
                     continue  # a dropped exposure stays a gap
                 reader.queue.append((_au(i), start + 0.002 + i / 60, 0.0))
+
+    def _joint_row(self, t: float) -> None:
+        n = 2 * len(Joint)
+        self.joint_writer.write_values(
+            t, np.concatenate([np.zeros(n), np.zeros(n), np.zeros(n), [np.nan] * 4])
+        )
+
+    def test_joint_rows_are_written_in_batches(self) -> None:
+        with mock.patch.object(McapSession, "_capture_loop", lambda self: None):
+            self.session.start("batches")
+        episode = self.session.episode
+        start = time.perf_counter()
+        for i in range(10):
+            self._joint_row(start + i / 240)
+        self.session._pump()
+        self.assertEqual(episode.joint_samples, 0)  # less than a batch
+        for i in range(10, 30):
+            self._joint_row(start + i / 240)
+        self.session._pump()
+        self.assertEqual(episode.joint_samples, 30)
+        for i in range(30, 35):
+            self._joint_row(start + i / 240)
+        self.session._pump(final=True)
+        self.assertEqual(episode.joint_samples, 35)
+
+    def test_rows_taken_while_paused_are_dropped_by_their_time(self) -> None:
+        with mock.patch.object(McapSession, "_capture_loop", lambda self: None):
+            self.session.start("pause")
+        self._joint_row(time.perf_counter())
+        self.session.pause()
+        self._joint_row(time.perf_counter())
+        self.session.resume()
+        self._joint_row(time.perf_counter())
+        # Read after the resume: the paused row is still left out.
+        self.session._pump(final=True)
+        self.assertEqual(self.session.episode.joint_samples, 2)
 
     def test_episode_records_every_topic_once_per_sample(self) -> None:
         self.session.start("pick the cup")
