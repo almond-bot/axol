@@ -1128,6 +1128,16 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 targets={"collect-data": ("mcap_video_codec",)},
             ),
             SettingDef(
+                key="recording.allow_failed_camera_calibration",
+                label="Allow failed camera calibration",
+                type="boolean",
+                help=(
+                    "Record MCAP episodes with a camera calibration that failed its "
+                    "checks. Use it for test recordings only."
+                ),
+                targets={"collect-data": ("allow_failed_camera_calibration",)},
+            ),
+            SettingDef(
                 key="recording.fps",
                 label="Recording fps",
                 type="number",
