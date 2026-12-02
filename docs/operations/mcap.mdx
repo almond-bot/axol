@@ -172,6 +172,8 @@ If a camera has no factory calibration file on the robot, its `camera_info` is l
 
 At the start of each episode, Collect data reads the robot's camera calibration file. It uses the file when the file passed and names this robot.
 
+To record test episodes with a calibration that failed its checks, turn on **Allow failed camera calibration** in Collect data. Each episode then says the calibration failed, and `axol mcap.check` reports it as a failure. Don't use these episodes for training.
+
 - The tree keeps the URDF's shape. Each measured camera's own fixed joint is set so the camera lands where the file says. A TF lookup between a transform's two frames in the file returns the file's values.
 - `/robot_description` carries the same measured joints, so the robot model and `/tf_static` agree.
 - The file itself is attached to the episode as `camera_calibration.json`.
@@ -182,6 +184,7 @@ The `calibration` metadata says what was used:
 |---|---|
 | `calibration_status` | `calibrated` when every recorded camera is placed from the file, `partial` when some are, `uncalibrated` when none are. |
 | `calibration_id`, `calibrated_at`, `due_at` | The file's ID, date and expiry. Empty when no file was used. |
+| `calibration_result` | The calibration's own result: `pass`, or `fail` when **Allow failed camera calibration** is on. Empty when no file was used. |
 | `calibration_file`, `calibration_file_sha256` | The file's name and SHA-256. |
 | `calibration_problem` | Why no file was used, such as no file, a file for another robot, or an expired calibration. |
 | `calibration_skipped` | Transforms in the file that were not used, and why. |

@@ -162,6 +162,9 @@ class McapSession:
         self.calibration_path = Path(
             config.get("camera_calibration_path") or DEFAULT_CALIBRATION_PATH
         ).expanduser()
+        # Use the file even when its calibration failed its checks (for test
+        # recordings); each episode's calibration_result then says "fail".
+        self.allow_failed_calibration = bool(config.get("allow_failed_calibration"))
         self.frames: EpisodeFrames | None = None
         # The joint zeroing record (almond_axol.robot.joint_zero), read again
         # at the start of every episode. ``None`` is ~/.almond/joint_zero.json.
@@ -361,16 +364,26 @@ class McapSession:
             self.config.get("robot_serial") or None,
             imu_poses,
             frame_names=self.frame_names,
+            allow_failed=self.allow_failed_calibration,
         )
-        note = frames.problem or None
+        used = frames.calibration
+        failed = used is not None and used.status != "pass"
+        note = frames.problem or (f"failed {used.calibration_id}" if failed else None)
         if note != self._calibration_note:
             self._calibration_note = note
-            if note:
+            if frames.problem:
                 _logger.warning(
                     "Camera calibration not used: %s. Episodes record the camera "
                     "positions from CAD. Run `axol calibration.cameras` to "
                     "calibrate.",
-                    note,
+                    frames.problem,
+                )
+            elif failed:
+                _logger.warning(
+                    "Camera calibration %s failed its checks and is used because "
+                    "failed calibrations are allowed. Use these episodes for "
+                    "testing only.",
+                    used.calibration_id,
                 )
             elif frames.calibration is not None:
                 _logger.info(
@@ -723,6 +736,9 @@ def calibration_metadata(
     out: dict[str, Any] = {
         "calibration_status": frames.status,
         "calibration_id": used.calibration_id if used is not None else "",
+        # The calibration's own result (pass, or fail when failed
+        # calibrations are allowed); empty without a calibration in use.
+        "calibration_result": used.status if used is not None else "",
         "calibrated_at": used.calibrated_at if used is not None else "",
         "due_at": used.due_at if used is not None else "",
         "calibration_file": used.path.name if used is not None else "",

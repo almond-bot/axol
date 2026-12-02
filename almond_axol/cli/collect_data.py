@@ -875,7 +875,10 @@ def _start_mcap_recorder(
         software_version = ""
     robot_serial = hub_serial() or ""
     hardware = _hardware_record(robot_serial, axol, jelly, gripper)
-    calibration, problem = read_calibration(CALIBRATION_PATH, robot_serial or None)
+    allow_failed = bool(cfg.allow_failed_camera_calibration)
+    calibration, problem = read_calibration(
+        CALIBRATION_PATH, robot_serial or None, allow_failed
+    )
     if calibration is None:
         _logger.warning(
             "Camera calibration not used: %s. Episodes record the camera positions "
@@ -904,6 +907,7 @@ def _start_mcap_recorder(
             "operator": cfg.operator,
             "episode_metadata": parse_episode_metadata(cfg.episode_metadata),
             "camera_calibration_path": str(CALIBRATION_PATH),
+            "allow_failed_calibration": allow_failed,
             "robot_serial": robot_serial,
             "robot_model": model.value,
             "gripper": gripper,
@@ -1030,6 +1034,9 @@ class CollectDataConfig:
     """Rename MCAP transform frames, as default=new pairs separated by commas."""
     mcap_video_codec: McapVideoCodec = "h264"
     """Video codec of MCAP episodes: h264, or h265 for smaller files."""
+    allow_failed_camera_calibration: bool = False
+    """Record MCAP episodes with a camera calibration that failed its checks.
+    Each episode says the calibration failed. Use it for test recordings only."""
 
 
 # ----------------------------------------------------------------------

@@ -4,7 +4,8 @@ The URDF places every fixed frame from CAD. Three sources replace or add to
 it, per episode:
 
 - **The camera calibration file** (``axol calibration.cameras``), when it
-  exists, passed, and names this robot. Each of its transforms gives a
+  exists, passed (or the recording allows a failed one), and names this
+  robot. Each of its transforms gives a
   frame's pose in another frame rigidly attached to it (for example the head
   camera's left optical frame in ``root``). The tree keeps its shape: the
   measured pose becomes the frame's own fixed joint, solved through the CAD
@@ -100,16 +101,20 @@ def joint_offsets(scene: Scene, frames: EpisodeFrames) -> dict[str, float]:
 
 
 def read_calibration(
-    path: Path, robot_serial: str | None
+    path: Path, robot_serial: str | None, allow_failed: bool = False
 ) -> tuple[CameraCalibration | None, str]:
-    """The usable calibration file at ``path`` and ``""``, or ``None`` and why not."""
+    """The usable calibration file at ``path`` and ``""``, or ``None`` and why not.
+
+    ``allow_failed`` also uses a file whose calibration failed its checks; the
+    episode's ``calibration_result`` then says ``fail``.
+    """
     try:
         calibration = load_calibration_file(path)
     except CalibrationFileError as exc:
         return None, str(exc)
     if calibration is None:
         return None, f"there is no camera calibration file ({path})"
-    problem = calibration.problem_for(robot_serial)
+    problem = calibration.problem_for(robot_serial, allow_failed=allow_failed)
     if problem is not None:
         return None, problem
     return calibration, ""
@@ -362,9 +367,12 @@ def episode_frames(
     robot_serial: str | None,
     imu_poses: dict[str, np.ndarray] | None = None,
     frame_names: dict[str, str] | None = None,
+    allow_failed: bool = False,
 ) -> EpisodeFrames:
     """Read the calibration file and resolve the episode's static frames."""
-    calibration, problem = read_calibration(calibration_path, robot_serial)
+    calibration, problem = read_calibration(
+        calibration_path, robot_serial, allow_failed
+    )
     frames = resolve(scene, calibration, problem, imu_poses, frame_names)
     for reason in frames.skipped:
         _logger.warning("Camera calibration: %s", reason)

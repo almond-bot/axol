@@ -15,7 +15,7 @@ Pass several files to check them all. Each line starts with one of these:
 |---|---|
 | `PASS` | The part is there and looks right. |
 | `WARN` | An optional part is missing. For example, a camera with no factory calibration file, camera mounts from CAD, or no headset input. |
-| `FAIL` | The file is broken or contradicts itself. |
+| `FAIL` | The file is broken or contradicts itself, or it was recorded with a camera calibration that failed its checks. |
 
 The command exits with status 1 if any line is `FAIL`.
 
@@ -24,7 +24,7 @@ The checks follow what the file says it recorded, so any set of cameras can pass
 - each recorded camera's video: one codec, a keyframe on every frame, increasing timestamps, no repeated frames, and the measured frame rate;
 - a transform path from the root of the tree to each recorded camera;
 - one `/tf_static` message before the first camera frame, with unit quaternions, one root, and each frame placed once;
-- the camera mounts: measured or from CAD, and, with a camera calibration, that each measured mount matches the file attached to the episode to within 1e-6;
+- the camera mounts: measured or from CAD, and, with a camera calibration, that it passed and that each measured mount matches the file attached to the episode to within 1e-6;
 - whether the camera calibration checked the factory intrinsics, and its result;
 - each camera's `camera_info`, and that it matches the recorded image size;
 - the head camera's IMU, and whether it was left out;

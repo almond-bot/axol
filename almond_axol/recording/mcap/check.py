@@ -14,7 +14,8 @@ codec, whether Axol was on Jelly), so any camera setup can pass. Each line is
   is not a keyframe, timestamps out of order, a repeated frame, calibration
   for the wrong image size, a camera the transform tree can't reach, a broken
   transform tree, camera mounts that differ from the attached calibration
-  file, missing joint states or metadata).
+  file, missing joint states or metadata), or it used a camera calibration
+  that failed its checks.
 - ``WARN``: something optional is absent, such as a camera with no factory
   calibration file, camera mounts from CAD, or no headset input.
 
@@ -577,8 +578,13 @@ def _check_calibration(
         )
     if calibration.get("calibration_problem"):
         detail += f" ({calibration['calibration_problem']})"
+    failed = calibration.get("calibration_result") == "fail"
+    if failed:
+        detail += " (the calibration failed its checks: use for testing only)"
     add(
-        True
+        False
+        if failed
+        else True
         if status == "calibrated"
         else (None if status in ("partial", "uncalibrated") else False),
         "calibration",

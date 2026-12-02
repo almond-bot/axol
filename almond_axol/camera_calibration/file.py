@@ -110,11 +110,15 @@ class CameraCalibration:
     joint_offsets: Mapping[str, float] = field(default_factory=dict)
 
     def problem_for(
-        self, robot_serial: str | None, now: datetime | None = None
+        self,
+        robot_serial: str | None,
+        now: datetime | None = None,
+        allow_failed: bool = False,
     ) -> str | None:
         """Why this file can't be used on ``robot_serial`` (at ``now``), or
-        ``None``."""
-        if self.status != "pass":
+        ``None``. ``allow_failed`` accepts a calibration that failed its checks
+        (for test recordings); the other reasons still apply."""
+        if self.status != "pass" and not allow_failed:
             return (
                 f"{self.path.name} records a failed calibration ({self.calibration_id})"
             )

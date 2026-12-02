@@ -257,6 +257,11 @@ class FileTest(unittest.TestCase):
             json.dumps(self._doc(status="fail")).encode(), Path("x.json")
         )
         self.assertIn("failed calibration", loaded.problem_for("HUB1"))
+        before = calfile.parse_time("2026-11-25T00:00:00Z")
+        self.assertIsNone(loaded.problem_for("HUB1", before, allow_failed=True))
+        self.assertIn(
+            "not this robot", loaded.problem_for("HUB2", before, allow_failed=True)
+        )
 
     def test_accepts_a_file_without_format_fields(self) -> None:
         doc = self._doc()

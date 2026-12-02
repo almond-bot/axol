@@ -2428,6 +2428,44 @@ class JointOffsetEpisodeTest(unittest.TestCase):
         with (self.root / "episode_000000.mcap").open("rb") as f:
             meta = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
         self.assertEqual(meta["calibration"]["joint_offsets_rad"], "{}")
+        self.assertEqual(meta["calibration"]["calibration_result"], "")
+
+    def _write_failed(self) -> dict[str, float]:
+        from almond_axol.camera_calibration.file import write
+
+        offsets = {self.scene.arm_joints["left"][1]: 0.02}
+        doc = _calibration_doc(self.scene, status="fail", joint_offsets_rad=offsets)
+        write(doc, Path(self._tmp.name) / "camera_calibration.json")
+        return offsets
+
+    def _meta(self) -> dict:
+        with (self.root / "episode_000000.mcap").open("rb") as f:
+            return {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+
+    def test_a_failed_calibration_is_not_used(self) -> None:
+        self._write_failed()
+        results = self._record_and_check(set(self.readers))
+        calibration = self._meta()["calibration"]
+        self.assertEqual(calibration["calibration_status"], "uncalibrated")
+        self.assertIn("failed calibration", calibration["calibration_problem"])
+        self.assertEqual(calibration["calibration_result"], "")
+        self.assertEqual(calibration["joint_offsets_rad"], "{}")
+        self.assertEqual(results["calibration"].status, "WARN")
+
+    def test_a_failed_calibration_is_used_when_allowed(self) -> None:
+        import json
+
+        offsets = self._write_failed()
+        self.session.allow_failed_calibration = True
+        results = self._record_and_check(set(self.readers))
+        calibration = self._meta()["calibration"]
+        self.assertEqual(calibration["calibration_status"], "calibrated")
+        self.assertEqual(calibration["calibration_result"], "fail")
+        self.assertEqual(calibration["calibration_problem"], "")
+        self.assertEqual(json.loads(calibration["joint_offsets_rad"]), offsets)
+        self.assertEqual(results["calibration"].status, "FAIL")
+        self.assertIn("failed its checks", results["calibration"].detail)
+        self.assertEqual(results["calibration file"].status, "PASS")
 
 
 class JointZeroEpisodeTest(unittest.TestCase):
