@@ -1330,6 +1330,11 @@ class SessionTest(unittest.TestCase):
         # 120 samples over half a second is 240 Hz.
         self.assertEqual(results["/joint_states"].status, "PASS")
         self.assertEqual(results["/wrist/right/camera_info"].status, "WARN")
+        # The left wrist dropped a frame; the others didn't.
+        self.assertEqual(results["/head/left/video rate"].status, "PASS")
+        rate = results["/wrist/left/video rate"]
+        self.assertEqual(rate.status, "WARN")
+        self.assertIn("1 missing frames", rate.detail)
         # Without a camera calibration file the mounts are CAD: a warning.
         self.assertEqual(results["calibration"].status, "WARN")
         for item in ("/tf_static", "/tf_static rotations", "TF children", "TF root"):

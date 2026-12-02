@@ -293,11 +293,15 @@ def check(path: Path) -> list[Result]:
         key = prefix.strip("/").replace("/", "_")
         width = recording.get(f"{key}.width", "?")
         height = recording.get(f"{key}.height", "?")
+        # The median interval stays at the nominal rate when single frames
+        # drop, so report the average and warn on any missing frame.
+        missing = recording.get(f"{key}.missing_frames", "?")
+        span = (times[-1] - times[0]) / 1e9 if len(times) > 1 else 0.0
+        average = (len(times) - 1) / span if span > 0 else 0.0
         add(
-            True,
+            True if missing == "0" else None,
             f"{topic} rate",
-            f"{_rate(times):.1f} fps measured, {width}x{height}, "
-            f"{recording.get(f'{key}.missing_frames', '?')} missing frames",
+            f"{average:.1f} fps average, {width}x{height}, {missing} missing frames",
         )
 
         frame = s.video_frames[topic]
