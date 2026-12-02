@@ -2695,6 +2695,30 @@ class HardwareEpisodeTest(unittest.TestCase):
         self.assertEqual(results["hardware IDs"].status, "WARN")
 
 
+class SyntheticCalibrationTest(unittest.TestCase):
+    """The synthetic calibration has a robot calibration file's fields."""
+
+    def test_joint_offsets_and_intrinsics_check(self) -> None:
+        import json
+
+        from almond_axol.camera_calibration.file import parse
+        from almond_axol.synthetic.episode import Rig, SyntheticOptions
+
+        with tempfile.TemporaryDirectory() as work:
+            rig = Rig(Path(work), SyntheticOptions(output=Path(work) / "out"))
+        doc = rig.calibration_doc
+        calibration = parse(json.dumps(doc).encode(), Path("camera_calibration.json"))
+        self.assertEqual(calibration.intrinsics_validation, "PASS")
+        self.assertEqual(
+            set(doc["intrinsics_validation"]["cameras"]),
+            {"head_left", "head_right", "left_wrist", "right_wrist"},
+        )
+        arm = {n for names in rig.scene.arm_joints.values() for n in names}
+        self.assertTrue(calibration.joint_offsets)
+        self.assertLessEqual(set(calibration.joint_offsets), arm)
+        self.assertIn("board", doc)
+
+
 class EpisodeMetadataTest(unittest.TestCase):
     def test_pairs(self) -> None:
         from almond_axol.recording.mcap.custom_metadata import parse_episode_metadata

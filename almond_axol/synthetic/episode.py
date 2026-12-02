@@ -11,7 +11,8 @@ Camera Kit, made without hardware:
 - the head camera's IMU, Jelly's wheels, lift and drive commands, and the
   headset input;
 - a camera calibration that places the cameras a few millimetres from CAD,
-  where the rendered cameras really are.
+  where the rendered cameras really are, with arm joint offsets: the
+  calibrated episode's arms read their true angles minus the offsets.
 
 Everything is played, in real time, into the same
 :class:`~almond_axol.recording.mcap.recorder.McapSession` the robot uses, so
@@ -91,6 +92,30 @@ _MOUNT_PARENTS = {
     "head_camera_left_optical": "root",
     "left_wrist_camera_optical": "left_w2",
     "right_wrist_camera_optical": "right_w2",
+}
+# The calibration's arm joint offsets (rad), sized like a real robot's: a
+# calibrated episode's arms read the true angle minus these, and the recorder
+# adds them back.
+_JOINT_OFFSETS = {
+    "left_s2_0": 0.0140,
+    "left_s3_0": 0.0040,
+    "left_e1_0": 0.0150,
+    "left_e2_0": -0.0200,
+    "left_w1_0": -0.0090,
+    "right_s2_0": 0.0155,
+    "right_s3_0": 0.0440,
+    "right_e1_0": 0.0105,
+    "right_e2_0": -0.0235,
+    "right_w1_0": -0.0095,
+}
+# Recording B's lens-only errors and view counts behind the calibration's
+# factory intrinsics check (camera: median, p95, rms, within 3 px, edge p95,
+# edge corners, views, distinct poses, tilted views, cells, corners).
+_LENS_B = {
+    "head_left": (0.31, 0.86, 0.44, 1.0, 0.94, 1240, 236, 64, 14, 13, 7920),
+    "head_right": (0.32, 0.89, 0.45, 1.0, 0.99, 1310, 236, 64, 13, 13, 7880),
+    "left_wrist": (0.24, 0.74, 0.37, 1.0, 1.02, 180, 42, 26, 9, 13, 1510),
+    "right_wrist": (0.22, 0.69, 0.34, 1.0, 0.96, 170, 40, 24, 8, 12, 1430),
 }
 # Arm ready poses (URDF joint values), comfortably inside every joint limit.
 READY = {
@@ -278,6 +303,8 @@ class Rig:
     true camera mounts (a few mm from CAD) the renders use."""
 
     def __init__(self, work: Path, options: SyntheticOptions) -> None:
+        from ..camera_calibration.board import BoardConfig
+        from ..camera_calibration.checks import ProcedureLimits, intrinsics_validation
         from ..camera_calibration.file import document, parse, transform_entry, utc_text
         from ..recording.mcap.mounts import resolve
 
@@ -330,13 +357,55 @@ class Rig:
             self.joint_zero_path, options.robot_serial, now - timedelta(hours=1)
         )
         calibrated_at = utc_text(now)
+        lens_b, counts_b = {}, {}
+        for key, v in _LENS_B.items():
+            med, p95, rms, w3, edge, edge_n, views, poses, tilted, cells, n = v
+            lens_b[key] = {
+                "median_px": med,
+                "p95_px": p95,
+                "rms_px": rms,
+                "within_3px": w3,
+                "edge_p95_px": edge,
+                "edge_corners": edge_n,
+                "views": views,
+                "corners": n,
+            }
+            counts_b[key] = {
+                "distinct_poses": poses,
+                "tilted_views": tilted,
+                "coverage_cells": cells,
+                "quadrants": 4,
+            }
+        _, validation = intrinsics_validation(
+            ProcedureLimits(),
+            lens_b=lens_b,
+            counts_b=counts_b,
+            cross_b={
+                "simultaneous_views": 236,
+                "cross_median_px": 0.64,
+                "cross_p95_px": 1.37,
+                "epipolar_median_px": 0.24,
+                "epipolar_p95_px": 0.52,
+            },
+            cameras=list(_LENS_B),
+        )
+        board = BoardConfig().resolved()
         self.calibration_doc = document(
             robot_serial=options.robot_serial,
             calibration_id=f"{options.robot_serial}-{now:%Y%m%d}-01",
             calibrated_at=calibrated_at,
             status="pass",
             transforms=entries,
+            board={
+                "id": "synthetic",
+                "squares": [board.squares_x, board.squares_y],
+                "square_mm": board.square_mm,
+                "marker_mm": board.marker_mm,
+                "dictionary": board.dictionary,
+            },
             joint_zero=zero_ids,
+            joint_offsets_rad=dict(_JOINT_OFFSETS),
+            intrinsics_validation=validation,
             synthetic=True,
         )
         truth = parse(
@@ -1013,6 +1082,17 @@ def play_episode(
     )
     joint_t = np.arange(0.0, duration, 1.0 / JOINT_HZ)
     torque_bias = np.array([0.0, 6.0, 0.4, 3.2, 0.2, 0.6, 0.1])
+    # A calibrated episode's arms read the true angle minus the calibration's
+    # joint offsets, and their targets are in readings too.
+    reading_off = {
+        side: np.array(
+            [
+                _JOINT_OFFSETS.get(name, 0.0) if spec.calibrated else 0.0
+                for name in rig.scene.arm_joints[side]
+            ]
+        )
+        for side in SIDES
+    }
 
     def joint_row(t: float) -> None:
         i = min(int(round(t / _DT)), len(timeline.t) - 2)
@@ -1022,7 +1102,7 @@ def play_episode(
         k = int(np.clip(np.searchsorted(timeline.cmd_t, t, side="right") - 1, 0, None))
         for s_i, side in enumerate(SIDES):
             sl = slice(s_i * n, s_i * n + 7)
-            pos[sl] = timeline.q[side][i]
+            pos[sl] = timeline.q[side][i] - reading_off[side]
             vel[sl] = (
                 timeline.q[side][i + 1] - timeline.q[side][i - 1 if i else i]
             ) / (2 * _DT if i else _DT)
@@ -1070,7 +1150,9 @@ def play_episode(
         command = {}
         for side in SIDES:
             for j, joint in enumerate(JOINT_NAMES[:7]):
-                command[f"{side}_{joint}.pos"] = float(timeline.cmd_q[side][k][j])
+                command[f"{side}_{joint}.pos"] = float(
+                    timeline.cmd_q[side][k][j] - reading_off[side][j]
+                )
             command[f"{side}_{JOINT_NAMES[7]}.pos"] = float(timeline.cmd_grip[side][k])
         h = int(np.searchsorted(headset_t, t, side="right")) - 1
         frame = None
