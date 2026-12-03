@@ -19,6 +19,7 @@ import {
   HARDWARE_PROFILE_SETTING,
   parseAxolModel,
   parseGripper,
+  parseJellyDesign,
   JELLY_DEVICES,
   JELLY_DEVICE_LABELS,
   OPERATIONS,
@@ -216,7 +217,9 @@ function loadSimRobot(): SimRobot | null {
   try {
     const raw = JSON.parse(localStorage.getItem(SIM_ROBOT_KEY) ?? "null")
     const model = parseAxolModel(raw?.model)
-    return model ? { model, gripper: parseGripper(raw?.gripper) } : null
+    return model
+      ? { model, gripper: parseGripper(raw?.gripper), jelly: parseJellyDesign(raw?.jelly) }
+      : null
   } catch {
     return null
   }
@@ -1131,10 +1134,11 @@ export default function ControlPanel() {
     settingsSnap?.values["kinematics.mount"] == null
   const desiredHardwareProfile: HardwareProfile = hardwareProfile
   // The robot sim runs simulate: this browser's last pick, else the robot this
-  // host is (its model and fitted gripper).
+  // host is (its model, fitted gripper and Jelly).
   const simRobot: SimRobot = simRobotChoice ?? {
     model: settingsSnap?.robotModel ?? "classic",
     gripper: parseGripper(settingsSnap?.values["axol.gripper"]),
+    jelly: parseJellyDesign(settingsSnap?.values["jelly.design"]),
   }
 
   // The host derives the robot model (robotModel) from whether Jelly's CAN
@@ -1978,7 +1982,10 @@ export default function ControlPanel() {
       // the shared settings.
       if (isSimSelected) {
         args["kinematics.robot_model"] = simRobot.model
-        if (simRobot.model === "mobile") args["axol.gripper"] = simRobot.gripper
+        if (simRobot.model === "mobile") {
+          args["axol.gripper"] = simRobot.gripper
+          args["kinematics.jelly_design"] = simRobot.jelly
+        }
       }
       // Send the camera spec whenever any serial is assigned — collect-data /
       // run-policy need at least one, while teleop streams whichever are set to
@@ -2737,6 +2744,7 @@ export default function ControlPanel() {
                           ? {
                               model: settingsSnap.robotModel ?? "classic",
                               gripper: parseGripper(settingsSnap.values["axol.gripper"]),
+                              jelly: parseJellyDesign(settingsSnap.values["jelly.design"]),
                             }
                           : null
                       }
@@ -2783,6 +2791,7 @@ export default function ControlPanel() {
               robot={{
                 model: settingsSnap?.robotModel,
                 gripper: parseGripper(settingsSnap?.values["axol.gripper"]),
+                jelly: parseJellyDesign(settingsSnap?.values["jelly.design"]),
               }}
               liveDataset={policy?.dataset ?? null}
               episodesRecorded={policy?.episodesRecorded ?? null}

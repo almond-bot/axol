@@ -11,7 +11,7 @@ import { useEffect } from "react"
 import { Canvas } from "@react-three/fiber"
 import { OrbitControls } from "@react-three/drei"
 import { Loader2 } from "lucide-react"
-import type { AxolModel, GripperType } from "@/lib/supervisor"
+import type { AxolModel, GripperType, JellyDesign } from "@/lib/supervisor"
 import { useUrdfRobot, type JointLimits } from "./urdf-robot"
 
 export type { JointLimits }
@@ -21,6 +21,7 @@ export default function PoseViewer({
   onLoaded,
   robotModel = "classic",
   gripper = "parallel",
+  jelly = "standard",
   autoRotate = false,
   distance = 1,
 }: {
@@ -32,12 +33,14 @@ export default function PoseViewer({
   robotModel?: AxolModel
   /** The fitted gripper (the mobile Axol has a URDF per gripper). Fixed per mount too. */
   gripper?: GripperType
+  /** Which Jelly the mobile Axol rides on (it has a URDF per Jelly). Fixed per mount too. */
+  jelly?: JellyDesign
   /** Slowly turn the model (a showcase turntable); dragging still orbits. */
   autoRotate?: boolean
   /** Camera distance, as a multiple of the default framing. */
   distance?: number
 }) {
-  const { model, error } = useUrdfRobot(robotModel, gripper, onLoaded)
+  const { model, error } = useUrdfRobot(robotModel, gripper, jelly, onLoaded)
 
   useEffect(() => {
     if (!model) return

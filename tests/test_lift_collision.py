@@ -43,6 +43,19 @@ class LiftShiftTest(unittest.TestCase):
         for link in ("base", "lift_plate", "s1", "head", "left_e1", "right_gripper"):
             np.testing.assert_allclose(row[link], 0, atol=1e-6)
 
+    def test_the_parcel_jelly_lift_leaves_its_deck_and_housing_behind(self) -> None:
+        kw = {"gripper": "parcel_v1", "jelly": "parcel"}
+        shift, travel = lift_link_shift("mobile", **kw)
+        self.assertAlmostEqual(travel, 0.34)
+        names = list(shared_robot("mobile", **kw).links.names)
+        row = {n: shift[names.index(n)] for n in names}
+        # The deck link carries the housing behind the column too.
+        for link in ("jelly", *_DECK):
+            np.testing.assert_allclose(row[link], [0, 0, 2], atol=1e-6)
+        np.testing.assert_allclose(row["lift_stage"], [0, 0, 1], atol=1e-6)
+        for link in ("base", "lift_plate", "s1", "head", "left_e1", "right_gripper"):
+            np.testing.assert_allclose(row[link], 0, atol=1e-6)
+
     def test_versions_without_a_driven_lift_have_none(self) -> None:
         shift, travel = lift_link_shift("owl")
         self.assertEqual(travel, 0.0)

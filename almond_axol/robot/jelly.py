@@ -70,7 +70,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from ..constants import CAN_BASE
+from ..constants import CAN_BASE, normalize_jelly_design
 from ..rt.link import find_binary
 from .battery import BatteryStatus
 from .lift import (
@@ -274,6 +274,12 @@ class JellyConfig:
     """Configuration for Jelly.
 
     Attributes:
+        design:          Which Jelly this is: ``"standard"`` or ``"parcel"``
+                         (the smaller parcel Jelly, which carries the parcel
+                         grippers). Selects the mobile Axol's URDF
+                         (:func:`almond_axol.constants.urdf_path`): the body
+                         IK keeps the arms clear of and the 3D views draw.
+                         Nothing on the bus tells the two apart.
         wheels:          Use the wheels when their bus is attached. Whether a
                          robot *has* Jelly is not configured anywhere: entry
                          points (``axol teleop``, data collection) call
@@ -366,6 +372,7 @@ class JellyConfig:
                          full speed is ~650).
     """
 
+    design: str = "standard"
     wheels: bool = True
     channel: str | None = DEFAULT_CHANNEL
     max_speed: float = 20.0
@@ -386,6 +393,9 @@ class JellyConfig:
     lift: bool = True
     lift_channel: str | None = None
     lift_speed: int = JOG_SPEED
+
+    def __post_init__(self) -> None:
+        self.design = normalize_jelly_design(self.design)
 
 
 def detect_jelly(cfg: JellyConfig) -> JellyConfig | None:

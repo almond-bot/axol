@@ -416,6 +416,7 @@ class ArmKinematics:
         robot_model: str | None = None,
         *,
         gripper: str | None = None,
+        jelly: str | None = None,
         mount: str | None = None,
         collision: bool = True,
         collision_margin: float = 0.02,
@@ -425,13 +426,18 @@ class ArmKinematics:
         Args:
             robot_model:      Axol version (see :func:`~almond_axol.settings.resolve_robot_model`).
             gripper:          Fitted gripper on the mobile Axol (settings if None).
+            jelly:            Jelly design on the mobile Axol (settings if None).
             mount:            Mount when ``robot_model`` is None.
             collision:        Keep the arms clear of the body and each other.
             collision_margin: The Pyroki solver's ``self_collision_margin``:
                               where its collision cost starts (see ``floors``).
             tool_offset:      Gripper tip in the gripper mount frame.
         """
-        from ..settings import resolve_gripper, resolve_robot_model
+        from ..settings import (
+            resolve_gripper,
+            resolve_jelly_design,
+            resolve_robot_model,
+        )
         from .model import (
             finger_slide,
             lift_link_shift,
@@ -441,11 +447,14 @@ class ArmKinematics:
         )
 
         model = resolve_robot_model(robot_model, mount=mount)
-        gripper = resolve_gripper(gripper) if model is AxolModel.MOBILE else "parallel"
+        mobile = model is AxolModel.MOBILE
+        gripper = resolve_gripper(gripper) if mobile else "parallel"
+        jelly = resolve_jelly_design(jelly) if mobile else "standard"
         self.robot_model = model
         self.gripper = gripper
+        self.jelly = jelly
         self._offset = np.asarray(tool_offset, dtype=np.float64)
-        robot = shared_robot(model, gripper=gripper)
+        robot = shared_robot(model, gripper=gripper, jelly=jelly)
         joints = robot.joints
         parents = list(joints.parent_indices)
         twists = np.asarray(joints.twists, dtype=np.float64)
@@ -497,7 +506,11 @@ class ArmKinematics:
         # The shapes (.collision.ArmBodyCollision): capsules on the arms,
         # capsules and boxes on the body, any number per link. Capsule axis
         # ends and box poses are in their link's frame.
-        coll = shared_robot_collision(model, gripper=gripper) if collision else None
+        coll = (
+            shared_robot_collision(model, gripper=gripper, jelly=jelly)
+            if collision
+            else None
+        )
         if coll is not None:
             if list(coll.link_names) != link_names:
                 raise RuntimeError("The collision model's links don't match the robot.")
@@ -548,7 +561,7 @@ class ArmKinematics:
         slot = {c: k for k, c in enumerate(table)}
         box_slot = {b: k for k, b in enumerate(body_boxes)}
         finger_axis, finger_side, finger_closed, finger_stroke = finger_slide(
-            model, gripper=gripper
+            model, gripper=gripper, jelly=jelly
         )
 
         self._arms: dict[Side, _Arm] = {}
@@ -641,7 +654,7 @@ class ArmKinematics:
         self._box_half = box_half[body_boxes] if body_boxes else np.zeros((0, 3))
         self._box_reach = np.linalg.norm(self._box_half, axis=1)
         self._body = (self._body_a0, self._body_b0, self._box_c0)
-        shift, travel = lift_link_shift(model, gripper=gripper)
+        shift, travel = lift_link_shift(model, gripper=gripper, jelly=jelly)
         self._body_shift = np.asarray(
             [shift[cap_link[c]] for c in body_caps], np.float64
         ).reshape(-1, 3)

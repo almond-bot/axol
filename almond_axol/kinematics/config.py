@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from ..constants import normalize_jelly_design
+
 # IK backends: "jax" (Pyroki, the default) and "mink" (MuJoCo velocity QP).
 KINEMATICS_BACKENDS = ("jax", "mink")
 
@@ -193,6 +195,11 @@ class KinematicsConfig:
             arms are kept clear of the body with; the classic Axol ignores
             it. ``None`` (the default) reads ``axol.gripper`` from the shared
             settings.
+        jelly_design: The Jelly the mobile Axol rides on: ``"standard"`` or
+            ``"parcel"`` (``JellyConfig.design``, which teleop passes on).
+            The parcel Jelly has its own URDF, with the parcel gripper. The
+            other versions ignore it. ``None`` (the default) reads
+            ``jelly.design`` from the shared settings.
     """
 
     pos_weight: float = 50.0
@@ -219,6 +226,7 @@ class KinematicsConfig:
     robot_model: str | None = None
     mount: str | None = None
     gripper: str | None = None
+    jelly_design: str | None = None
     backend: str = "jax"
 
     def __post_init__(self) -> None:
@@ -229,6 +237,8 @@ class KinematicsConfig:
                 f"kinematics backend must be one of {KINEMATICS_BACKENDS}, "
                 f"got {self.backend!r}"
             )
+        if self.jelly_design is not None:
+            self.jelly_design = normalize_jelly_design(self.jelly_design)
 
 
 # Solver values the Mantis profile forces (see

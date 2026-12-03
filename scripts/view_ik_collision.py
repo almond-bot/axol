@@ -30,6 +30,7 @@ not shown here.
 Run:
     uv run python scripts/view_ik_collision.py                  # Axol on Jelly
     uv run python scripts/view_ik_collision.py --gripper parcel_v1
+    uv run python scripts/view_ik_collision.py --jelly parcel     # parcel Jelly
     uv run python scripts/view_ik_collision.py --model owl --port 8004
 Then open http://localhost:8003.
 """
@@ -51,6 +52,7 @@ from viser.extras import ViserUrdf
 from almond_axol.constants import (
     GRIPPER_ALIASES,
     GRIPPER_TYPES,
+    JELLY_DESIGNS,
     AxolModel,
     torso_links,
     upper_arm_guard_links,
@@ -123,6 +125,12 @@ def main() -> None:
         choices=[*GRIPPER_TYPES, *GRIPPER_ALIASES],
         help="Fitted gripper (mobile only).",
     )
+    parser.add_argument(
+        "--jelly",
+        default="standard",
+        choices=JELLY_DESIGNS,
+        help="Jelly design (mobile only).",
+    )
     parser.add_argument("--port", type=int, default=8003)
     parser.add_argument(
         "--margin",
@@ -134,14 +142,18 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     model = AxolModel(args.model)
-    gripper = args.gripper if model is AxolModel.MOBILE else "parallel"
+    mobile = model is AxolModel.MOBILE
+    variant = {
+        "gripper": args.gripper if mobile else "parallel",
+        "jelly": args.jelly if mobile else "standard",
+    }
 
     # --- IK collision model, exactly as the solver builds it -------------
-    robot = shared_robot(model, gripper=gripper)
-    rc = shared_robot_collision(model, gripper=gripper)
-    lift_shift, travel = lift_link_shift(model, gripper=gripper)
+    robot = shared_robot(model, **variant)
+    rc = shared_robot_collision(model, **variant)
+    lift_shift, travel = lift_link_shift(model, **variant)
     finger_axis, finger_side, finger_closed, finger_stroke = finger_slide(
-        model, gripper=gripper
+        model, **variant
     )
 
     def link_shift(lowered: float, grip: tuple[float, float]) -> jnp.ndarray:
@@ -201,7 +213,7 @@ def main() -> None:
     upper = np.asarray(robot.joints.upper_limits)
 
     # --- Full visual URDF -------------------------------------------------
-    path = urdf_path(model, gripper=gripper)
+    path = urdf_path(model, **variant)
     full = yourdfpy.URDF.load(str(path), mesh_dir=str(path.parent))
     torso_root = "root" if "root" in full.link_map else full.base_link
     has_lift = travel > 0.0 and _LIFT_JOINT in full.joint_map

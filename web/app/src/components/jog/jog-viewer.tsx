@@ -41,7 +41,13 @@ import {
 } from "three"
 import URDFLoader, { type URDFRobot } from "urdf-loader"
 import { Loader2 } from "lucide-react"
-import { apiUrl, urdfUrl, type AxolModel, type GripperType } from "@/lib/supervisor"
+import {
+  apiUrl,
+  urdfUrl,
+  type AxolModel,
+  type GripperType,
+  type JellyDesign,
+} from "@/lib/supervisor"
 import {
   jointValuesFor,
   type JogArm,
@@ -64,7 +70,7 @@ interface LoadedRobot {
   robot: URDFRobot
 }
 
-function loadRobot(model: AxolModel, gripper: GripperType): Promise<URDFRobot> {
+function loadRobot(model: AxolModel, gripper: GripperType, jelly: JellyDesign): Promise<URDFRobot> {
   return new Promise((resolve, reject) => {
     const manager = new LoadingManager()
     const loader = new URDFLoader(manager)
@@ -92,7 +98,7 @@ function loadRobot(model: AxolModel, gripper: GripperType): Promise<URDFRobot> {
       check()
     }
     loader.load(
-      urdfUrl(model, gripper),
+      urdfUrl(model, gripper, jelly),
       (value) => {
         robot = value
       },
@@ -583,6 +589,7 @@ const SceneCanvas = memo(function SceneCanvas({
 export default function JogViewer({
   robotModel,
   gripper,
+  jelly = "standard",
   state,
   plan,
   preview = null,
@@ -594,6 +601,8 @@ export default function JogViewer({
 }: {
   robotModel: AxolModel
   gripper: GripperType
+  /** Which Jelly the mobile Axol rides on (it has a URDF per Jelly). */
+  jelly?: JellyDesign
   state: JogState | null
   plan: JogPlan | null
   /** The live IK preview of the target, shown as the ghost until there is a plan. */
@@ -624,7 +633,7 @@ export default function JogViewer({
     // The page remounts the viewer (key) for another model, so loading
     // starts from empty state.
     let cancelled = false
-    Promise.all([loadRobot(robotModel, gripper), loadRobot(robotModel, gripper)])
+    Promise.all([loadRobot(robotModel, gripper, jelly), loadRobot(robotModel, gripper, jelly)])
       .then(([robot, ghostRobot]) => {
         if (cancelled) return
         const scene = wrap(robot)
@@ -640,7 +649,7 @@ export default function JogViewer({
     return () => {
       cancelled = true
     }
-  }, [robotModel, gripper])
+  }, [robotModel, gripper, jelly])
 
   if (error)
     return (

@@ -35,6 +35,7 @@ The table below lists the common flags. Every field of the nested `axol`, `teleo
 | `--arms BOOL` | Drive the Axol arms (default: `true`). `false` drives only [Jelly](#jelly). Control panel: **Axol arms** on the Robot tab. |
 | `--left_channel <ch\|null>` | CAN channel for the left arm; `null` disables it. Default: `CAN_LEFT`. |
 | `--right_channel <ch\|null>` | CAN channel for the right arm; `null` disables it. Default: `CAN_RIGHT`. |
+| `--jelly.design TYPE` | Which Jelly Axol rides on: `standard` (default) or `parcel`, the parcel Jelly. Axol keeps the arms clear of the one you pick. Control panel: **Jelly type**. |
 | `--jelly.wheels BOOL` | Drive Jelly's wheels when their CAN interface is attached (default: `true`). Control panel: **Jelly wheels**. |
 | `--jelly.channel <ch\|null>` | CAN interface for Jelly's wheels; `null` disables them. Default: `can_alm_axol_b`, set by [`can.setup`](/cli/can-setup). |
 | `--jelly.lift BOOL` | Run Jelly's lift when its CAN bus is attached (default: `true`). Control panel: **Jelly lift**. |

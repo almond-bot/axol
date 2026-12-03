@@ -132,10 +132,11 @@ class MobileUrdfContractTest(unittest.TestCase):
 
     model = AxolModel.MOBILE
     gripper = "parallel"
+    jelly = "standard"
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.path = urdf_path(cls.model, gripper=cls.gripper)
+        cls.path = urdf_path(cls.model, gripper=cls.gripper, jelly=cls.jelly)
         cls.root = ElementTree.parse(cls.path).getroot()
         cls.classic = ElementTree.parse(URDF_PATH).getroot()
         # What arm IK loads: every joint but the arms' frozen.
@@ -284,6 +285,13 @@ class ParcelUrdfContractTest(MobileUrdfContractTest):
             self.assertIsNone(links[f"{side}_plate"].find("collision"))
 
 
+class ParcelJellyUrdfContractTest(ParcelUrdfContractTest):
+    """Axol on the parcel Jelly: the same arms and parcel gripper on its own
+    base."""
+
+    jelly = "parcel"
+
+
 class StandaloneUrdfContractTest(MobileUrdfContractTest):
     """Axol standalone: the same arms under nothing but the shoulder bar."""
 
@@ -304,18 +312,20 @@ class OwlUrdfContractTest(MobileUrdfContractTest):
 
 # Where scripts/build_urdfs.py writes meshes.
 _GENERATED_DIRS = tuple(
-    f"meshes/{d}/" for d in ("jelly", "jelly_parcel", "standalone", "owl", "ox_cart")
+    f"meshes/{d}/"
+    for d in ("jelly", "jelly_parcel", "parcel_jelly", "standalone", "owl", "ox_cart")
 )
 
 
 class GeneratedMeshesTest(unittest.TestCase):
     def test_one_urdf_per_version(self) -> None:
         # Legacy, standalone, Ox cart, Owl and Jelly — plus Jelly with the
-        # parcel gripper — and nothing else.
+        # parcel gripper and the parcel Jelly — and nothing else.
         self.assertEqual(
             {p.name for p in URDF_PATH.parent.glob("*.urdf")},
             {urdf_path(m).name for m in AxolModel}
-            | {urdf_path(AxolModel.MOBILE, gripper="parcel").name},
+            | {urdf_path(AxolModel.MOBILE, gripper="parcel").name}
+            | {urdf_path(AxolModel.MOBILE, jelly="parcel").name},
         )
 
     def test_every_generated_mesh_is_used(self) -> None:
