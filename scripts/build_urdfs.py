@@ -343,55 +343,43 @@ JELLY = Body(
 # (see Variant.donor).
 PARCEL_JELLY = replace(
     JELLY,
-    anchors={
-        "jelly_base": "jelly",
-        # The lift's two posts: the export hangs the second one on a
-        # loop-closure chain off the base.
-        "jelly_stage_2_1": "lift_stage",
-        "jelly_stage_2": "lift_stage",
-        "jelly_stage_3": "base",
-        "wheel": "wheel_1_link",
-        "wheel_3": "wheel_2_link",
-        "wheel_1": "wheel_3_link",
-        "wheel_2": "wheel_4_link",
-    },
-    moving={
-        "wheel_1_link": Moving("wheel", "wheel_1", "jelly"),
-        "wheel_2_link": Moving("wheel_3", "wheel_2", "jelly"),
-        "wheel_3_link": Moving("wheel_1", "wheel_3", "jelly"),
-        "wheel_4_link": Moving("wheel_2", "wheel_4", "jelly"),
-    },
+    # Jelly's links and wheel joints (each wheel link carries the export joint
+    # that turns it). The lift's two posts: the export hangs the second one on
+    # a loop-closure chain off the base.
+    anchors={**JELLY.anchors, "jelly_stage_2": "lift_stage"},
     # - The top 17 mm of the last lift stage is the plate the shoulder bar
     #   bolts onto, as on Jelly.
     # - The base mesh: the fixed bottom section of the lift column (80 x
     #   144 mm, from the deck's top at 122 mm up to 472 mm), the housing
-    #   behind it (205 x 284 mm, up to 436 mm) and the deck below them. The
-    #   housing gets its own piece, so it does not stretch the deck's shape
-    #   up to its top.
+    #   behind it (205 x 284 mm, up to 436 mm), the lidar's dome through the
+    #   front of the deck (51 mm across, 30 mm above it) and the deck below
+    #   them. The housing and the dome get their own pieces, so they do not
+    #   stretch the deck's shape up to their tops.
     splits={
         "Jelly_Stage_3.stl": (
             ((-_INF, -_INF, 1.143), (_INF,) * 3, "lift_plate", "column_top"),
         ),
         "Jelly_Base.stl": (
             ((-0.041, -0.073, 0.115), (0.041, 0.073, _INF), "column_stub", ""),
-            ((-_INF, -0.143, 0.115), (-0.044, 0.143, _INF), "rear", "deck"),
+            ((-_INF, -0.143, 0.115), (-0.044, 0.143, _INF), "rear", ""),
+            ((0.18, -0.03, 0.124), (_INF, 0.03, _INF), "lidar_dome", "deck"),
         ),
         "Jelly_Stage_2.stl": ((*_ALL, "column_mid", ""),),
     },
-    # The housing stays on the ground with the deck, so it rides on the deck
-    # link (see JELLY).
+    # The housing and the dome stay on the ground with the deck, so they
+    # ride on the deck link (see JELLY).
     ik_hulls={
         "lift_plate": ("lift_plate",),
         "base": ("column_top",),
         "lift_stage": ("column_mid",),
         "jelly": ("column_stub",),
-        "deck": ("deck", "rear"),
+        "deck": ("deck", "rear", "lidar_dome"),
     },
     sim_hulls={
         "lift_plate": (("lift_plate",),),
         "base": (("column_top",),),
         "lift_stage": (("column_mid",),),
-        "jelly": (("column_stub",), ("deck",), ("rear",)),
+        "jelly": (("column_stub",), ("deck",), ("rear",), ("lidar_dome",)),
     },
     # The torso's masses come with the donor's links.
     masses={k: v for k, v in JELLY.masses.items() if k not in _TORSO_MASSES},
@@ -399,11 +387,11 @@ PARCEL_JELLY = replace(
     note=(
         "IK keeps the arms clear of the shoulder bar (s1), the head-camera "
         "mount (head), the lift column's top plate (lift_plate) and its three "
-        "sections (base, lift_stage, jelly), and the deck and the housing on "
-        "it (deck). It freezes the base and lift at zero, the lift fully "
-        "raised, and moves the parts the lift leaves behind (the deck, its "
-        "housing and the lower column) up to the arms by the live lift "
-        "height."
+        "sections (base, lift_stage, jelly), and the deck with the housing "
+        "and the lidar dome on it (deck). It freezes the base and lift at "
+        "zero, the lift fully raised, and moves the parts the lift leaves "
+        "behind (the deck, its housing and dome, and the lower column) up to "
+        "the arms by the live lift height."
     ),
     wheel_offset=0.1835,
     # The export leaves the stages unbounded; they are Jelly's.

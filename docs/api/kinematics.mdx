@@ -86,7 +86,7 @@ Each version tells IK which parts of the body to keep the arms away from:
 
 The parcel gripper model exists for Jelly only. The other versions keep the parallel gripper whichever gripper is fitted.
 
-**Parcel Jelly.** With `jelly.design` set to `parcel` (**Jelly type** in the control panel), Axol on Jelly uses `axol_parcel_jelly.urdf`. The solver reads the setting from `KinematicsConfig.jelly_design`, and teleop fills it in from `JellyConfig.design`. This model always shows the parcel gripper and the head camera. `axol.gripper` still sets which gripper Axol drives. IK keeps the arms clear of the parcel Jelly's deck, lift column and rear housing.
+**Parcel Jelly.** With `jelly.design` set to `parcel` (**Jelly type** in the control panel), Axol on Jelly uses `axol_parcel_jelly.urdf`. The solver reads the setting from `KinematicsConfig.jelly_design`, and teleop fills it in from `JellyConfig.design`. This model always shows the parcel gripper and the head camera. `axol.gripper` still sets which gripper Axol drives. IK keeps the arms clear of the parcel Jelly's deck, lift column, rear housing and lidar dome.
 
 All versions share the same arm chain, so their forward kinematics match. Every generated model has camera optical frames in the ROS optical convention (+z along the optical axis, +x to the right of the image, +y down):
 

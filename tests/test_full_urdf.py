@@ -16,6 +16,7 @@ from xml.etree import ElementTree
 
 import mujoco
 import numpy as np
+import trimesh
 import yourdfpy
 
 from almond_axol.constants import (
@@ -365,6 +366,14 @@ class CameraFramesTest(unittest.TestCase):
         forward = pose[:3, 0]
         self.assertAlmostEqual(np.degrees(np.arcsin(-forward[2])), 8.0, places=3)
         self.assertAlmostEqual(forward[1], 0.0)
+        # Its optical origin is inside the dome, which collides on its own.
+        path = urdf_path(AxolModel.MOBILE, jelly="parcel")
+        dome = trimesh.load(
+            path.parent / "meshes/parcel_jelly/jelly__lidar_dome_collision.stl"
+        )
+        lo, hi = dome.bounds
+        self.assertTrue(np.all(pose[:3, 3] > lo) and np.all(pose[:3, 3] < hi))
+        self.assertAlmostEqual(hi[2] - pose[2, 3], 0.014, delta=0.001)
         for key, other in self.models.items():
             if other is not urdf:
                 with self.subTest(model=key):

@@ -200,6 +200,10 @@ class FittedShapesTest(unittest.TestCase):
                 limit = 2.0 if kind == "box" else 5.0
                 if name == "foot":
                     limit = 3.0
+                # The parcel Jelly's lidar dome (the deck's small box) is a
+                # tilted spherical cap, about half its box.
+                if name == "deck" and kind == "box" and max(size) < 0.1:
+                    limit = 2.5
                 ratio = _volume(kind, size) / max(h.volume for h in inside)
                 self.assertLess(ratio, limit)
 

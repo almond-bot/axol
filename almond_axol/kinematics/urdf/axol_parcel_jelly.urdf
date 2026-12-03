@@ -19,31 +19,31 @@
      instead of each part's collision hull; importers ignore them. IK keeps
      the arms clear of the shoulder bar (s1), the head-camera mount (head),
      the lift column's top plate (lift_plate) and its three sections (base,
-     lift_stage, jelly), and the deck and the housing on it (deck). It
-     freezes the base and lift at zero, the lift fully raised, and moves the
-     parts the lift leaves behind (the deck, its housing and the lower
-     column) up to the arms by the live lift height. Each body part is a box
-     or capsule fitted to it, against a capsule fitted to each arm part
-     (ik_collision cylinders are capsules: the radius, and the straight
-     section's length along the origin's z). IK freezes the plate, so each
-     gripper's collides as one body over its whole swing (left_fingers /
-     right_fingers). Physics: arm joints carry AxolConfig's measured
-     friction as <dynamics friction> (Coulomb, N·m) and damping (viscous,
-     N·m·s/rad), per arm, and the motors' impedance gains as <drive
-     stiffness> (kp, N·m/rad) and damping (kd, N·m·s/rad): a custom element
-     no importer reads, so set them as each joint's position-drive gains
-     after import. Arm masses and CoMs are AxolConfig's tuned gravity-comp
-     values (the wrist-3 body is split so the jaw and plate carry their
-     share while the assembly's total mass and CoM stay as tuned); every
-     other mass is an ESTIMATE (Body.masses in the generator) - replace with
-     measured values. Inertia tensors assume uniform density over each
-     part's convex hull. Effort/velocity: arm joints keep axol.urdf's
-     values; the rest are estimates. The x-drive's omni rollers are not
-     modelled: plain wheels cannot strafe, so drive the base through base_x
-     / base_y / base_yaw (or kinematically). Camera frames (*_optical) use
-     the ROS optical convention (+z forward, +x right, +y down); an Isaac
-     Sim camera attached with ROS camera axes needs no extra rotation. Mesh
-     paths are relative to this file. Head camera frames
+     lift_stage, jelly), and the deck with the housing and the lidar dome on
+     it (deck). It freezes the base and lift at zero, the lift fully raised,
+     and moves the parts the lift leaves behind (the deck, its housing and
+     dome, and the lower column) up to the arms by the live lift height.
+     Each body part is a box or capsule fitted to it, against a capsule
+     fitted to each arm part (ik_collision cylinders are capsules: the
+     radius, and the straight section's length along the origin's z). IK
+     freezes the plate, so each gripper's collides as one body over its
+     whole swing (left_fingers / right_fingers). Physics: arm joints carry
+     AxolConfig's measured friction as <dynamics friction> (Coulomb, N·m)
+     and damping (viscous, N·m·s/rad), per arm, and the motors' impedance
+     gains as <drive stiffness> (kp, N·m/rad) and damping (kd, N·m·s/rad): a
+     custom element no importer reads, so set them as each joint's position-
+     drive gains after import. Arm masses and CoMs are AxolConfig's tuned
+     gravity-comp values (the wrist-3 body is split so the jaw and plate
+     carry their share while the assembly's total mass and CoM stay as
+     tuned); every other mass is an ESTIMATE (Body.masses in the generator)
+     - replace with measured values. Inertia tensors assume uniform density
+     over each part's convex hull. Effort/velocity: arm joints keep
+     axol.urdf's values; the rest are estimates. The x-drive's omni rollers
+     are not modelled: plain wheels cannot strafe, so drive the base through
+     base_x / base_y / base_yaw (or kinematically). Camera frames
+     (*_optical) use the ROS optical convention (+z forward, +x right, +y
+     down); an Isaac Sim camera attached with ROS camera axes needs no extra
+     rotation. Mesh paths are relative to this file. Head camera frames
      (head_camera_*_optical, ZED X Mini Wide): each lens's projection centre
      from Stereolabs' model, 7.2 mm behind its front cover. Lidar frame
      (lidar, Livox Mid-360): its optical origin, where its point cloud is
@@ -801,15 +801,21 @@
     </joint>
     <link name="deck">
         <ik_collision>
-            <origin xyz="3.45114e-06 8.73999e-08 0.08685" rpy="0 -1.5708 0" />
+            <origin xyz="3.44668e-06 9.13235e-08 0.08685" rpy="0 -1.5708 0" />
             <geometry>
                 <box size="0.1237 0.502 0.502" />
             </geometry>
         </ik_collision>
         <ik_collision>
-            <origin xyz="-0.147497 8.73999e-08 0.30335" rpy="-3.14159 0 -3.14159" />
+            <origin xyz="-0.147497 9.13235e-08 0.30335" rpy="-3.14159 0 -3.14159" />
             <geometry>
                 <box size="0.207 0.28621 0.3193" />
+            </geometry>
+        </ik_collision>
+        <ik_collision>
+            <origin xyz="0.215617 9.09284e-08 0.165939" rpy="-0.433323 1.43118 3.14159" />
+            <geometry>
+                <box size="0.02251 0.05293 0.053" />
             </geometry>
         </ik_collision>
     </link>
@@ -848,7 +854,7 @@
         <inertial>
             <origin xyz="-0.0263623 0 0.208175" rpy="0 0 0" />
             <mass value="40" />
-            <inertia ixx="1.18565" ixy="-1.63986e-17" ixz="0.137177" iyy="1.25771" iyz="2.65734e-17" izz="1.28337" />
+            <inertia ixx="1.18565" ixy="-1.96377e-17" ixz="0.137177" iyy="1.25771" iyz="2.269e-17" izz="1.28337" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -877,8 +883,14 @@
                 <mesh filename="meshes/parcel_jelly/jelly__rear_collision.stl" scale="1 1 1" />
             </geometry>
         </collision>
+        <collision>
+            <origin xyz="0 0 0" rpy="0 0 0" />
+            <geometry>
+                <mesh filename="meshes/parcel_jelly/jelly__lidar_dome_collision.stl" scale="1 1 1" />
+            </geometry>
+        </collision>
         <ik_collision>
-            <origin xyz="3.45114e-06 8.73999e-08 0.3227" rpy="-3.14159 0 3.14159" />
+            <origin xyz="3.44668e-06 9.13235e-08 0.3227" rpy="-3.14159 0 3.14159" />
             <geometry>
                 <box size="0.082 0.146 0.35201" />
             </geometry>
@@ -906,7 +918,7 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="3.47557e-06 9.88154e-08 0.6702" rpy="-3.14159 0 3.14159" />
+            <origin xyz="3.42334e-06 9.88154e-08 0.6702" rpy="-3.14159 0 -3.14159" />
             <geometry>
                 <box size="0.07731 0.14131 0.347" />
             </geometry>
@@ -1000,6 +1012,12 @@
             </geometry>
         </collision>
     </link>
+    <link name="lidar" />
+    <joint name="lidar_0" type="fixed">
+        <origin xyz="0.215231 0 0.163216" rpy="0 0.139626 0" />
+        <parent link="jelly" />
+        <child link="lidar" />
+    </joint>
     <link name="world" />
     <link name="floor" />
     <joint name="floor_0" type="fixed">
@@ -1131,7 +1149,6 @@
     </link>
     <link name="head_camera_left_optical" />
     <link name="head_camera_right_optical" />
-    <link name="lidar" />
     <joint name="head_camera_left_optical_0" type="fixed">
         <origin xyz="0.0250092 -0.104017 0.138461" rpy="-2.61799 2.03277e-06 3.14159" />
         <parent link="head" />
@@ -1141,11 +1158,6 @@
         <origin xyz="-0.0249794 -0.104017 0.138461" rpy="-2.61799 2.03277e-06 3.14159" />
         <parent link="head" />
         <child link="head_camera_right_optical" />
-    </joint>
-    <joint name="lidar_0" type="fixed">
-        <origin xyz="0.215231 0 0.163216" rpy="0 0.139626 0" />
-        <parent link="jelly" />
-        <child link="lidar" />
     </joint>
     <joint name="left_plate_joint" type="revolute">
         <origin xyz="-0.0114984 0.0235875 -0.0399892" rpy="3.14158 1.57079 1.57079" />
