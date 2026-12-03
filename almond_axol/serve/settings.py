@@ -874,7 +874,8 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 help=(
                     "How far below the shoulders the box is held when you press A "
                     "to stow it. The arms square the box up, bring it in to the "
-                    "chest at this height, then hold it so you can drive."
+                    "chest at this height, then hold it so you can drive. With "
+                    "Jelly's lift too low for that, the box goes to shoulder height."
                 ),
                 targets={
                     "teleop": ("teleop.box_stow_height",),

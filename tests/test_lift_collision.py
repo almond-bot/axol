@@ -187,10 +187,19 @@ class LiftClearanceTest(unittest.TestCase):
             self.assertGreater(depth, 0.03)
             self.assertGreater(normal[2], 0.9)  # out of the deck is up
 
+    def test_clearance_is_the_closest_arm_to_the_parts_left_behind(self) -> None:
+        s = self.solver
+        raised = s.lift_clearance(self.rest)
+        self.assertGreater(raised, 0.0)
+        self.assertLessEqual(raised, self._deck_clearance(self.rest) + 1e-6)
+        s.set_lift(0.6)
+        self.assertLess(s.lift_clearance(self.rest), -0.03)
+
     def test_versions_without_a_lift_report_none(self) -> None:
         owl = KinematicsSolver(KinematicsConfig(robot_model="owl"))
         self.assertFalse(owl.has_lift_contact)
         self.assertEqual(owl.lift_contact(self.rest), {})
+        self.assertIsNone(owl.lift_clearance(self.rest))
         self.assertIsNone(owl.lift_clear_step(self.rest))
 
     def test_the_rest_goal_clears_the_lowered_deck(self) -> None:

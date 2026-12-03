@@ -1741,6 +1741,26 @@ class KinematicsSolver:
             out[side] = (float(depth[worst]), (normal / norm).astype(np.float32))
         return out
 
+    def lift_clearance(self, q: np.ndarray) -> float | None:
+        """How far (m) the arms are from the parts the lift leaves behind.
+
+        The closest pair between either arm and Jelly's deck, base or lower
+        stage at ``q`` and the live lift height (:meth:`set_lift`), negative
+        inside them. ``None`` where :meth:`lift_contact` reports nothing: a
+        version without a lift, or collision detection off.
+        """
+        if not self.has_lift_contact:
+            return None
+        d = np.asarray(
+            _COLLISION_DISTANCE(
+                self.robot,
+                self.robot_coll,
+                jnp.asarray(self.to_pyroki_order(q), dtype=jnp.float32),
+                self._link_shift,
+            )
+        )
+        return float(d[self._lift_pairs].min())
+
     def lift_clear_step(
         self,
         q: np.ndarray,
