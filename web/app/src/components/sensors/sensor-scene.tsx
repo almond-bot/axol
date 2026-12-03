@@ -19,7 +19,6 @@ import { type OrbitControls as OrbitControlsImpl } from "three-stdlib"
 import {
   BufferAttribute,
   BufferGeometry,
-  CanvasTexture,
   Group,
   Line,
   LineBasicMaterial,
@@ -27,13 +26,13 @@ import {
   Plane,
   Quaternion,
   Vector3,
-  type Texture,
 } from "three"
 import { useUrdfRobot } from "@/components/settings/urdf-robot"
 import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
+import { MapPoints } from "@/components/lidar/map-points"
 import { useJointPose } from "@/components/lidar/joint-push"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
-import { type LidarMap } from "@/lib/lidar-map"
+import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
 import { type LiveRobotSample } from "@/lib/live-robot"
 import { type AxolModel, type GripperType } from "@/lib/supervisor"
 
@@ -45,89 +44,7 @@ export interface SceneView {
 
 /** The base link the lidar's mount and the map pose are measured from. */
 const BASE_LINKS = ["jelly", "cart"]
-const MAP_POINT_SIZE = 0.05
 const POSE_TAU = 0.08
-
-let disc: Texture | null = null
-function discTexture(): Texture {
-  if (disc) return disc
-  const size = 64
-  const canvas = document.createElement("canvas")
-  canvas.width = canvas.height = size
-  const ctx = canvas.getContext("2d")!
-  ctx.beginPath()
-  ctx.arc(size / 2, size / 2, size / 2 - 1, 0, Math.PI * 2)
-  ctx.fillStyle = "#ffffff"
-  ctx.fill()
-  disc = new CanvasTexture(canvas)
-  return disc
-}
-
-/** T_map_base from a pose message, or identity. */
-function poseMatrix(m: number[] | null | undefined, out: Matrix4): Matrix4 {
-  if (!m) return out.identity()
-  return out.set(
-    m[0],
-    m[1],
-    m[2],
-    m[3],
-    m[4],
-    m[5],
-    m[6],
-    m[7],
-    m[8],
-    m[9],
-    m[10],
-    m[11],
-    0,
-    0,
-    0,
-    1
-  )
-}
-
-function MapPoints({ map, clip }: { map: LidarMap; clip: Plane[] }) {
-  const invalidate = useThree((s) => s.invalidate)
-  const geometry = useMemo(() => new BufferGeometry(), [])
-  const texture = useMemo(() => discTexture(), [])
-  const drawn = useRef({ generation: -1, count: 0 })
-  useEffect(() => map.subscribe(() => invalidate()), [map, invalidate])
-  useEffect(() => () => geometry.dispose(), [geometry])
-
-  useFrame(() => {
-    const last = drawn.current
-    if (last.generation === map.generation && last.count === map.count) return
-    if (last.generation !== map.generation) {
-      geometry.setAttribute("position", new BufferAttribute(map.positions, 3))
-      geometry.setAttribute("color", new BufferAttribute(map.colors, 3))
-      last.generation = map.generation
-    } else if (map.count > last.count) {
-      // Upload only the new points.
-      for (const name of ["position", "color"]) {
-        const attr = geometry.getAttribute(name) as BufferAttribute
-        attr.addUpdateRange(last.count * 3, (map.count - last.count) * 3)
-        attr.needsUpdate = true
-      }
-    }
-    last.count = map.count
-    geometry.setDrawRange(0, map.count)
-  })
-
-  return (
-    <points geometry={geometry} frustumCulled={false}>
-      {/* Dimmer than the live scan, so the scan stands out. */}
-      <pointsMaterial
-        vertexColors
-        color="#8a939e"
-        sizeAttenuation
-        map={texture}
-        alphaTest={0.5}
-        size={MAP_POINT_SIZE}
-        clippingPlanes={clip}
-      />
-    </points>
-  )
-}
 
 function Trail({ map }: { map: LidarMap }) {
   const line = useMemo(() => {

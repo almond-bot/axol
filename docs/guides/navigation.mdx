@@ -17,7 +17,7 @@ With a [lidar](/hardware-setup/lidar) on the robot, Axol on Jelly can find its w
 
 ## Make a map
 
-You can make a map from the control panel or from a terminal. Either way, drive the robot with the headset while it maps.
+You can make a map from the control panel or from a terminal. Either way, drive the robot from the control panel: with [Jog](/guides/control-panel#jog) and a game controller, or with teleoperation and the headset.
 
 ### From the control panel
 
@@ -25,11 +25,11 @@ You can make a map from the control panel or from a terminal. Either way, drive 
   <Step title="Pick a starting spot">
     Put the robot where the map should start, such as a charging spot or a mark on the floor. This spot becomes the map's origin.
   </Step>
-  <Step title="Open Sensors">
-    Open [Sensors](/guides/control-panel#sensors) on the **Operations** page. Choose **Live map** in **Map**, then press **Reset map**.
+  <Step title="Start Jog">
+    Open [Jog](/guides/control-panel#jog) on the **Operations** page and press **Start**. Under the 3D view, turn on **Show map**, choose **Live map** in **Map**, then press **Reset map**.
   </Step>
   <Step title="Drive through the space">
-    Start teleoperation in another tab and drive through every area and doorway the robot should reach. Drive slowly and turn slowly. The map grows on the Sensors page as you go. Come back to the starting spot at the end.
+    Drive with a game controller, the keyboard or the **Drive** tab. Go through every area and doorway the robot should reach. Drive slowly and turn slowly. The map grows around the robot as you go. Come back to the starting spot at the end.
   </Step>
   <Step title="Save it">
     Press **Save map**, type a name such as `office`, and press **Save**. Saving takes a few seconds. If a map has that name already, press **Replace it** to overwrite it.
@@ -50,7 +50,7 @@ You can make a map from the control panel or from a terminal. Either way, drive 
     Open `http://<robot>:8010` to watch the map grow.
   </Step>
   <Step title="Drive through the space">
-    Drive the robot with the headset, using teleoperation from the control panel. The teleop screen shows the live lidar scan, and the [Sensors](/guides/control-panel#sensors) page shows the map so far. Drive slowly, turn slowly, and pass through every area and doorway the robot should reach. Come back to the starting spot at the end.
+    Drive the robot with Jog or teleoperation from the control panel. Both show the live lidar scan, and the [Sensors](/guides/control-panel#sensors) page shows the map so far. Drive slowly, turn slowly, and pass through every area and doorway the robot should reach. Come back to the starting spot at the end.
   </Step>
   <Step title="Save it">
     Press **Save map** in the map view, or Ctrl-C in the terminal.

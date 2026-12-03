@@ -359,6 +359,8 @@ The controls are in tabs:
 
 To use a game controller, plug it in, click the page and press any button on it. If the page says the controller isn't supported, move the switch on the back of a Logitech controller to the other letter (D on a Mac). Everything stops when you let go or leave the page.
 
+**Lidar map.** With a [lidar](/hardware-setup/lidar), turn on **Show map** under the 3D view to build a map while you drive Jelly. The map draws around the robot, and it is the same map the [Sensors](#sensors) page shows. The **Map**, **Reset map** and **Save map** controls work like they do on Sensors. See [Make a map](/guides/navigation#make-a-map).
+
 Press **Stop** to end the run. The arms move to the rest pose before the motors turn off. See [`jog`](/cli/jog) for the speed settings.
 
 ### Sensors
@@ -367,7 +369,7 @@ Use **Sensors** to see what the robot senses. Open **Sensors** under **Drive** o
 
 With a [lidar](/hardware-setup/lidar), the page shows a 3D map with the robot model on it, the live scan, and an orange line where the robot has been. These show as soon as you open the page.
 
-- **Live map** builds a map from where the robot is now, and grows it as you drive. Drive the robot with Jog or teleoperation in another tab. **Reset map** clears it and starts again from where the robot is.
+- **Live map** builds a map from where the robot is now, and grows it as you drive. Drive the robot with Jog or teleoperation in another tab, or build the map in Jog itself. **Reset map** clears it and starts again from where the robot is.
 - **Saved** maps are the ones made with **Save map** or [`nav.map`](/guides/navigation#make-a-map). The page finds the robot on the map, which takes a few seconds. If it can't, drive back to an area the map covers, or press **Find robot** to search again.
 
 The map you pick shows for everyone with the page open.

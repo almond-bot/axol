@@ -4,6 +4,7 @@
  * `almond_axol/serve/lidar_map.py`). Kept free of three.js so it tests
  * without a renderer.
  */
+import { type Matrix4 } from "three"
 import { heightColor } from "@/lib/lidar"
 
 /** What the map is doing: building (`mapping`), or finding the robot on a saved map. */
@@ -286,4 +287,27 @@ export async function fetchSavedMaps(url: string): Promise<string[]> {
   } catch {
     return []
   }
+}
+
+/** T_map_base from a pose message, or identity. */
+export function poseMatrix(m: number[] | null | undefined, out: Matrix4): Matrix4 {
+  if (!m) return out.identity()
+  return out.set(
+    m[0],
+    m[1],
+    m[2],
+    m[3],
+    m[4],
+    m[5],
+    m[6],
+    m[7],
+    m[8],
+    m[9],
+    m[10],
+    m[11],
+    0,
+    0,
+    0,
+    1
+  )
 }

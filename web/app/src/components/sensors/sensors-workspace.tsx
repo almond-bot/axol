@@ -10,7 +10,6 @@
 import { useEffect, useRef, useState } from "react"
 import {
   AlertTriangle,
-  Check,
   Loader2,
   Maximize2,
   Minimize2,
@@ -21,10 +20,8 @@ import {
 import { CameraFeeds } from "@/components/camera-feeds"
 import { LidarControls } from "@/components/lidar/lidar-controls"
 import { useJointPush } from "@/components/lidar/joint-push"
+import { MapToolbar } from "@/components/lidar/map-toolbar"
 import { SensorScene, type SceneView } from "@/components/sensors/sensor-scene"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Select, SelectOption } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { useLidarConfigured, useLidarStream } from "@/lib/lidar-stream"
 import {
@@ -33,10 +30,9 @@ import {
   saveLidarSettings,
   type LidarSettings,
 } from "@/lib/lidar"
-import { fetchSavedMaps, mapStatusLine } from "@/lib/lidar-map"
-import { apiUrl, type AxolModel, type GripperType } from "@/lib/supervisor"
+import { mapStatusLine } from "@/lib/lidar-map"
+import { type AxolModel, type GripperType } from "@/lib/supervisor"
 
-const LIVE = "__live__"
 const SHOW_MAP_KEY = "axolSensorsShowMap"
 
 function loadShowMap(): boolean {
@@ -74,35 +70,9 @@ export default function SensorsWorkspace({
   const [follow, setFollow] = useState(true)
   const [showMap, setShowMap] = useState(loadShowMap)
   const [large, setLarge] = useState(false)
-  const [savedMaps, setSavedMaps] = useState<string[]>([])
   const [vrSocket, setVrSocket] = useState<WebSocket | null>(null)
   const joints = useJointPush(vrSocket)
   const viewRef = useRef<SceneView | null>(null)
-  const [naming, setNaming] = useState(false)
-  const [mapName, setMapName] = useState("")
-  const save = mapStatus?.save ?? null
-  // Look again once a save adds a map.
-  const savedName = save?.state === "saved" ? save.name : null
-
-  useEffect(() => {
-    if (configured !== true) return
-    let cancelled = false
-    fetchSavedMaps(apiUrl("/api/lidar/maps")).then((maps) => {
-      if (cancelled) return
-      setSavedMaps(maps)
-      // A save went through: close the name form.
-      if (savedName) setNaming(false)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [configured, savedName])
-
-  const saveMap = (overwrite = false) => {
-    const name = mapName.trim()
-    if (!name) return
-    send({ type: "save-map", name, overwrite })
-  }
 
   // Frame the robot once the map knows where it is.
   const placed = useRef(-1)
@@ -133,7 +103,6 @@ export default function SensorsWorkspace({
 
   const lidarLine = lidarStatusLine(status)
   const mapLine = mapStatusLine(mapStatus)
-  const source = mapStatus?.source ?? null
   const lidarDown = status.state === "error"
   // Draw the scans on the map once it is running.
   const mapEpoch =
@@ -142,57 +111,7 @@ export default function SensorsWorkspace({
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="font-mono text-xs tracking-widest text-white/40 uppercase">Map</span>
-            {configured === true && (
-              <>
-                <Select
-                  aria-label="Map"
-                  value={source ?? LIVE}
-                  onChange={(e) =>
-                    send({
-                      type: "map-source",
-                      source: e.target.value === LIVE ? null : e.target.value,
-                    })
-                  }
-                  className="h-8 w-48"
-                  title="Build a map as you drive, or find the robot on a saved map"
-                >
-                  <SelectOption value={LIVE} label="Live map" />
-                  {savedMaps.map((name) => (
-                    <SelectOption key={name} value={name} label={`Saved: ${name}`} />
-                  ))}
-                  {source && !savedMaps.includes(source) && (
-                    <SelectOption value={source} label={`Saved: ${source}`} />
-                  )}
-                </Select>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => send({ type: "reset-map" })}
-                  title={
-                    source
-                      ? "Search for the robot on the map again"
-                      : "Clear the map and start again from here"
-                  }
-                >
-                  {source ? "Find robot" : "Reset map"}
-                </Button>
-                {!source && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={!mapStatus?.canSave || save?.state === "saving"}
-                    onClick={() => setNaming((v) => !v)}
-                    title="Save the map so the robot can navigate on it"
-                  >
-                    Save map
-                  </Button>
-                )}
-              </>
-            )}
-          </div>
+        <MapToolbar enabled={configured === true} mapStatus={mapStatus} send={send}>
           <div className="flex items-center gap-3 text-xs">
             {configured === true && (
               <>
@@ -234,69 +153,7 @@ export default function SensorsWorkspace({
               {large ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
             </button>
           </div>
-        </div>
-
-        {configured === true && !source && naming && (
-          <form
-            className="flex flex-wrap items-center gap-2"
-            onSubmit={(e) => {
-              e.preventDefault()
-              saveMap()
-            }}
-          >
-            <Input
-              aria-label="Map name"
-              placeholder="Map name, like office"
-              value={mapName}
-              onChange={(e) => setMapName(e.target.value)}
-              className="h-8 w-56"
-              autoFocus
-            />
-            <Button type="submit" size="sm" disabled={!mapName.trim() || save?.state === "saving"}>
-              Save
-            </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setNaming(false)}>
-              Cancel
-            </Button>
-            <span className="text-xs text-white/45">
-              The map starts where you last pressed Reset map.
-            </span>
-          </form>
-        )}
-
-        {configured === true && !source && save && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            {save.state === "saving" && (
-              <span className="flex items-center gap-1 text-white/55">
-                <Loader2 className="size-3.5 animate-spin" />
-                Saving the map as {save.name}…
-              </span>
-            )}
-            {save.state === "saved" && (
-              <span className="flex items-center gap-1 text-emerald-300">
-                <Check className="size-3.5" />
-                Saved as {save.name}. Navigate on it with <code>axol nav.run {save.name}</code>.
-              </span>
-            )}
-            {save.state === "exists" && (
-              <>
-                <span className="flex items-center gap-1 text-amber-300">
-                  <AlertTriangle className="size-3.5" />
-                  {save.error}
-                </span>
-                <Button variant="outline" size="sm" onClick={() => saveMap(true)}>
-                  Replace it
-                </Button>
-              </>
-            )}
-            {save.state === "error" && (
-              <span className="flex items-center gap-1 text-amber-300">
-                <AlertTriangle className="size-3.5" />
-                {save.error}
-              </span>
-            )}
-          </div>
-        )}
+        </MapToolbar>
 
         {configured === true && (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
