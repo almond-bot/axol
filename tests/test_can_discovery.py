@@ -254,6 +254,13 @@ class AttachedHubStateTest(unittest.TestCase):
 
 
 class HeadlessHubResolverTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # The refresh compares against the host's installed scripts, so on a
+        # set-up robot it would try to rewrite them through sudo.
+        refresh = patch.object(setup, "_refresh_generated_can_scripts")
+        refresh.start()
+        self.addCleanup(refresh.stop)
+
     def _run(
         self,
         observations: dict[str, setup.DualHubIdentity | None],

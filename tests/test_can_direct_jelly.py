@@ -201,7 +201,7 @@ class ApplyDirectJellyTest(unittest.TestCase):
         self.cron = self.dir / "startup.sh"
         self.cron.touch()
 
-    def _apply(self, assigned, current_name="can0"):
+    def _apply(self, assigned, current_name="can0", taken=False):
         published: dict[Path, str] = {}
 
         def publish(path: Path, content: str, **_kwargs: object) -> None:
@@ -214,6 +214,7 @@ class ApplyDirectJellyTest(unittest.TestCase):
             patch.object(setup, "_publish_privileged_text", side_effect=publish),
             patch.object(setup, "_iface_of_direct_port", return_value=current_name),
             patch.object(setup, "_iface_present", return_value=True),
+            patch.object(setup, "_interface_name_taken", return_value=taken),
             patch.object(setup, "_write_modules_load") as modules,
             patch.object(setup, "_register_cron") as cron,
             patch.object(setup, "bring_up_interfaces") as bring_up,
@@ -233,6 +234,12 @@ class ApplyDirectJellyTest(unittest.TestCase):
         modules.assert_called_once()
         cron.assert_called_once()
         bring_up.assert_called_once_with([B], force_cycle=True)
+
+    def test_taken_name_stops_setup(self) -> None:
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            _published, _modules, _cron, _bring_up, root = self._apply(
+                {B: (PORT0, "can0")}, taken=True
+            )
 
     def test_unchanged_setup_writes_no_rules(self) -> None:
         self.rules.write_text(setup._direct_jelly_rules({B: (PORT0, "can0")}))

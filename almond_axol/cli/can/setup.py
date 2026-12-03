@@ -2154,6 +2154,10 @@ def _cron_script_text(profile: _Profile = _AXOL_PROFILE) -> str:
             f'    while IFS= read -r IFACE || [ -n "${{IFACE}}" ]; do\n'
             f'        [[ "${{IFACE}}" =~ ^[A-Za-z0-9_.-]{{1,15}}$ ]] || continue\n'
             f'        if ip link show "${{IFACE}}" >/dev/null 2>&1; then\n'
+            f'            if [ "${{ONLY_DOWN}}" = "1" ] && is_up "${{IFACE}}"; then\n'
+            f'                echo "${{IFACE}} already up — left alone"\n'
+            f"                continue\n"
+            f"            fi\n"
             f'            ip link set "${{IFACE}}" down 2>/dev/null || true\n'
             f'            ip link set "${{IFACE}}" type can bitrate {_BITRATE}\n'
             f'            ip link set "${{IFACE}}" txqueuelen {_TXQUEUELEN}\n'
@@ -3580,6 +3584,11 @@ def _release_direct_jelly(keep: dict[str, tuple[DirectPort, str]]) -> None:
         run_root(["ip", "link", "set", name, "name", kernel], check=True)
 
 
+def _interface_name_taken(name: str) -> bool:
+    """Whether a network interface called *name* already exists."""
+    return (Path("/sys/class/net") / name).exists()
+
+
 def _apply_direct_jelly(assigned: dict[str, tuple[DirectPort, str]]) -> None:
     """Persist Jelly's built-in ports, rename them and bring them up."""
     content = _direct_jelly_rules(assigned)
@@ -3603,7 +3612,7 @@ def _apply_direct_jelly(assigned: dict[str, tuple[DirectPort, str]]) -> None:
         iface = _iface_of_direct_port(port)
         if iface is None or iface == name:
             continue
-        if (Path("/sys/class/net") / name).exists():
+        if _interface_name_taken(name):
             _die(
                 f"Cannot rename {iface} to {name}: another interface has that "
                 "name. Unplug the other Jelly CAN adapter, then run "

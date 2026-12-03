@@ -105,6 +105,48 @@ class StartupScriptTest(unittest.TestCase):
         self.assertIn("can7 not present", ran.stdout)
         self.assertFalse(any("bad" in line for line in calls))
 
+    def test_only_down_leaves_a_live_direct_interface_alone(self) -> None:
+        work = Path(tempfile.mkdtemp())
+        list_file = work / "direct_interfaces"
+        list_file.write_text("can0\ncan1\n")
+        script = self._script(list_file)
+        for lock in (setup._GLOBAL_LOCK_FILE, setup._AXOL_PROFILE.lock_file):
+            scratch_lock = work / lock.name
+            scratch_lock.touch()
+            script = script.replace(str(lock), str(scratch_lock))
+        # can0 is up (IFF_UP set), can1 is down.
+        net = work / "net"
+        for name, flags in (("can0", "0x1003"), ("can1", "0x1002")):
+            (net / name).mkdir(parents=True)
+            (net / name / "flags").write_text(flags)
+        script = script.replace("/sys/class/net/", f"{net}/")
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        log = work / "ip.log"
+        fake_ip = bin_dir / "ip"
+        fake_ip.write_text(
+            "#!/bin/bash\n"
+            f'echo "$*" >> "{log}"\n'
+            'if [ "$1 $2" = "link show" ]; then\n'
+            '  case "$3" in can0|can1) exit 0 ;; *) exit 1 ;; esac\n'
+            "fi\n"
+        )
+        fake_ip.chmod(0o755)
+        script_path = work / "startup.sh"
+        script_path.write_text(script)
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+        ran = subprocess.run(
+            ["bash", str(script_path), "--only-down"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        calls = log.read_text().splitlines()
+        self.assertFalse(any(line.startswith("link set can0") for line in calls))
+        self.assertIn("can0 already up", ran.stdout)
+        self.assertIn("link set can1 up", calls)
+
 
 class ValidateDirectChannelTest(unittest.TestCase):
     def test_hub_names_are_refused(self) -> None:
