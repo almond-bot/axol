@@ -74,9 +74,17 @@ The URDF links each mesh to its file on GitHub, at the release of the software t
 | `left_s1_0`, `left_s2_0`, `left_s3_0` | Shoulder 1, 2 and 3 |
 | `left_e1_0` | Elbow |
 | `left_e2_0`, `left_w1_0`, `left_w2_0` | Wrist 1, 2 and 3 |
-| `left_gripper` | Gripper opening, from `0` (closed) to `1` (open) |
+| `left_finger_1_joint` | Gripper fingers, in metres. On Axol on Jelly, `0` is closed and `0.0588` is open. |
 
-The right arm uses the same names with `right_`. Positions are in radians, with zero at the rest pose.
+The right arm uses the same names with `right_`. Arm positions are in radians, with zero at the rest pose.
+
+The finger joint is the URDF's joint that slides the fingers, so the 3D panel opens and closes them. Its two limits in `/robot_description` are fully closed and fully open:
+
+- position is the gripper's opening along that travel, measured between the gripper's two end stops;
+- velocity is in m/s;
+- effort is the gripper motor's torque, in N·m.
+
+A parcel gripper has no finger joint. Its name is `left_gripper`, with the opening from `0` (closed) to `1` (open).
 
 ### Commands
 

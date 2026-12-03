@@ -113,6 +113,8 @@ class EpisodeRecording:
 
         self._joint_names = scene.joint_state_names()
         self._joint_cols = np.array(scene.joint_columns(), dtype=np.int64)
+        # Published units per name: a finger joint in metres, the rest as read.
+        self._unit_scale, self._unit_shift = scene.joint_units()
         # The calibration's joint offsets on the 16-joint vector (Joint order,
         # left then right), or None when there are none.
         self.joint_offsets = joint_offsets(scene, self.frames)
@@ -189,10 +191,7 @@ class EpisodeRecording:
         self.commands_applied = 0
         self.commands_unapplied = 0
         # The device each /joint_states name belongs to: an arm or a gripper.
-        self._devices = [
-            name if name.endswith("_gripper") else f"{name.split('_', 1)[0]}_arm"
-            for name in self._joint_names
-        ]
+        self._devices = scene.joint_devices()
 
         self._write_static()
 
@@ -383,8 +382,8 @@ class EpisodeRecording:
             side: JointSet.pose(steps, transforms).tolist()
             for side, steps in self._ee_steps.items()
         }
-        pos = positions[:, cols].tolist()
-        vel = velocities[:, cols].tolist()
+        pos = (positions[:, cols] * self._unit_scale + self._unit_shift).tolist()
+        vel = (velocities[:, cols] * self._unit_scale).tolist()
         eff = efforts[:, cols].tolist()
         for r, row in enumerate(rows):
             ts = float(row[0])
@@ -518,7 +517,7 @@ class EpisodeRecording:
         stamp = self.stamp(issue_t)
         commanded = row[self._cmd0 : self._cmd0 + 2 * _N]
         cols = self._joint_cols
-        picked = commanded[cols]
+        picked = commanded[cols] * self._unit_scale + self._unit_shift
         keep = np.isfinite(picked)
         if keep.any():
             arm_mode = mode_name(self._col(row, "cmd.arm_mode")) or "impedance"

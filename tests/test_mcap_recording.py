@@ -1193,7 +1193,7 @@ class SessionTest(unittest.TestCase):
         joints = by_topic["/joint_states"]
         self.assertEqual(len(joints), 120)
         self.assertEqual(joints[0].ros_msg.name[:2], ["left_s1_0", "left_s2_0"])
-        self.assertIn("right_gripper", joints[0].ros_msg.name)
+        self.assertIn("right_finger_1_joint", joints[0].ros_msg.name)
         self.assertEqual(len(joints[0].ros_msg.velocity), 16)
         commands = by_topic["/joint_command"]
         infos = [m.ros_msg for m in by_topic["/joint_command/info"]]
@@ -1211,7 +1211,7 @@ class SessionTest(unittest.TestCase):
             first.issue_timestamp.sec * 10**9 + first.issue_timestamp.nanosec,
         )
         self.assertEqual(first.name, commands[0].ros_msg.name)
-        self.assertEqual(first.name[7], "left_gripper")
+        self.assertEqual(first.name[7], "left_finger_1_joint")
         self.assertEqual(first.target_device_id[0], "left_arm")
         self.assertEqual(first.target_device_id[7], "left_gripper")
         self.assertEqual(first.control_mode[0], "impedance")
@@ -2158,6 +2158,30 @@ class CameraMountsTest(unittest.TestCase):
         parcel = _jelly_scene(self.dir, gripper="parcel_v1")
         self.assertEqual(parcel.tool_frames(), [])
 
+    def test_gripper_is_the_finger_joint_in_metres(self) -> None:
+        names = self.scene.joint_state_names()
+        self.assertEqual(names[7], "left_finger_1_joint")
+        self.assertEqual(names[15], "right_finger_1_joint")
+        self.assertEqual(self.scene.joint_devices()[7], "left_gripper")
+        scale, shift = self.scene.joint_units()
+        # Axol on Jelly: 0 m closed, 0.0588 m open.
+        self.assertAlmostEqual(shift[7], 0.0, places=9)
+        self.assertAlmostEqual(scale[7], 0.058804, places=6)
+        self.assertEqual((scale[0], shift[0]), (1.0, 0.0))
+        # A parcel gripper has no sliding fingers: it stays the opening.
+        parcel = Scene.build(
+            urdf_path(AxolModel.MOBILE, gripper="parcel_v1"),
+            has_gripper=True,
+            jelly_wheels=True,
+            jelly_lift=True,
+            cameras={},
+            calibration_dir=self.dir,
+            gripper="parcel_v1",
+        )
+        self.assertEqual(parcel.joint_state_names()[7], "left_gripper")
+        scale, shift = parcel.joint_units()
+        self.assertEqual((scale[7], shift[7]), (1.0, 0.0))
+
     def test_head_imu_frame_from_the_camera(self) -> None:
         pose = np.eye(4)
         pose[:3, 3] = (0.01, -0.005, 0.002)
@@ -2503,7 +2527,11 @@ class JointOffsetEpisodeTest(unittest.TestCase):
             self.assertAlmostEqual(q[left[1]], raw + 0.02, places=9)
             self.assertAlmostEqual(q[right[4]], raw - 0.03, places=9)
             self.assertAlmostEqual(q[right[0]], raw, places=9)
-            self.assertAlmostEqual(q["left_gripper"], raw, places=9)
+            # The gripper is its finger joint, in metres along its travel.
+            closed, stroke = self.scene.finger
+            self.assertAlmostEqual(
+                q["left_finger_1_joint"], closed + raw * stroke, places=9
+            )
         # /tf turns the joint by its corrected position.
         joint = self.scene.tree.joints[left[1]]
         state = dict(zip(states[3].name, states[3].position, strict=True))
