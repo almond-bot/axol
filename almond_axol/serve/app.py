@@ -27,7 +27,7 @@ import numpy as np
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
@@ -195,11 +195,13 @@ class SettingsUpdateRequest(BaseModel):
 class UpdateStartRequest(BaseModel):
     """Which update to apply.
 
-    ``channel`` switches the install to the latest release or to the main
-    branch; omitted, the update stays on the installed channel.
+    ``channel`` switches the install to the latest release, the main branch
+    or (``"branch"`` with ``branch``) another branch; omitted, the update
+    stays on the installed channel.
     """
 
-    channel: Literal["release", "main"] | None = None
+    channel: Literal["release", "main", "branch"] | None = None
+    branch: str | None = Field(default=None, max_length=200)
     # Install the uploaded offline bundle (Install from file) instead.
     bundle: bool = False
 
@@ -1534,13 +1536,27 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         status["bundle"] = bundles.status()
         return status
 
+    @app.get("/api/update/branches")
+    async def update_branches(refresh: bool = False) -> JSONResponse:
+        """Branches the software can be switched to, ``main`` first."""
+        if not updater.enabled:
+            return JSONResponse({"error": "not a release install"}, status_code=409)
+        names = await updater.branches(force=refresh)
+        if names is None:
+            return JSONResponse(
+                {"error": "Could not list branches. Check the robot's internet."},
+                status_code=502,
+            )
+        return JSONResponse({"branches": names})
+
     @app.post("/api/update/start")
     async def update_start(req: UpdateStartRequest | None = None) -> JSONResponse:
         """Apply a user-initiated upgrade; the server restarts onto new code.
 
         An empty body updates within the installed channel; ``channel``
-        switches between the latest release and main; ``bundle`` installs the
-        uploaded offline bundle.
+        (with ``branch`` for the branch channel) switches between the latest
+        release, main and another branch; ``bundle`` installs the uploaded
+        offline bundle.
         """
         if req is not None and req.bundle:
             bundle = bundles.ready_bundle()
@@ -1553,7 +1569,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 bundle=bundle, after_install=bundles.discard_installed
             )
         else:
-            started, reason = updater.start(req.channel if req is not None else None)
+            started, reason = updater.start(
+                req.channel if req is not None else None,
+                branch=req.branch if req is not None else None,
+            )
         if not started:
             return JSONResponse({"error": reason}, status_code=409)
         return JSONResponse({"started": True})

@@ -84,7 +84,7 @@ import {
   type SessionInfo,
   type SettingsPatch,
   type SettingsSnapshot,
-  type UpdateChannel,
+  type UpdateTarget,
   type UpdatePhase,
   type UpdateStatus,
   type UsbStatus,
@@ -166,6 +166,7 @@ import { AppShell, type HostSummary, type NavBadges } from "@/components/app-she
 import { SafetyControl } from "@/components/safety-control"
 import { motorFaultLabels } from "@/lib/safety-view"
 import { jellyDeviceView, type StatusDot } from "@/lib/jelly-view"
+import { installedTarget, sameTarget } from "@/lib/update-view"
 import { useToast } from "@/components/ui/toast"
 import { Button } from "@/components/ui/button"
 import type { SimRobot } from "@/components/sim-robot-picker"
@@ -278,7 +279,7 @@ export default function ControlPanel() {
   const [updatePhase, setUpdatePhase] = useState<UpdatePhase | null>(null)
   // The channel this browser asked to switch to, until the host's status
   // reports the switch itself (`update.target`).
-  const [pendingSwitch, setPendingSwitch] = useState<UpdateChannel | null>(null)
+  const [pendingSwitch, setPendingSwitch] = useState<UpdateTarget | null>(null)
   // The version an Install from file started, until the server reports it.
   const [pendingBundle, setPendingBundle] = useState<string | null>(null)
 
@@ -2121,16 +2122,16 @@ export default function ControlPanel() {
     [connectionGeneration]
   )
 
-  async function handleUpdate(channel?: UpdateChannel, fromFile = false) {
-    if (!fromFile && !channel && !update?.updateAvailable) return
+  async function handleUpdate(target?: UpdateTarget, fromFile = false) {
+    if (!fromFile && !target && !update?.updateAvailable) return
     const generation = connectionGenerationRef.current
     setUpdateAbandoned(false)
     setStartingUpdate(true)
     setUpdatePhase("upgrading")
-    setPendingSwitch(channel ?? null)
+    setPendingSwitch(target ?? null)
     setPendingBundle(fromFile ? (update?.bundle?.version ?? null) : null)
     try {
-      await (fromFile ? startBundleUpdate() : startUpdate(channel))
+      await (fromFile ? startBundleUpdate() : startUpdate(target))
       if (generation !== connectionGenerationRef.current) return
     } catch (e) {
       if (generation !== connectionGenerationRef.current) return
@@ -2234,8 +2235,14 @@ export default function ControlPanel() {
       ? (update.targetVersion ?? pendingBundle)
       : pendingBundle
     : null
-  const switchTarget = updating && !fromFileVersion ? (update?.target ?? pendingSwitch) : null
-  const switchTo = switchTarget !== (update?.channel ?? "release") ? switchTarget : null
+  const serverTarget: UpdateTarget | null = update?.target
+    ? { channel: update.target, branch: update.targetBranch ?? null }
+    : null
+  const switchTarget = updating && !fromFileVersion ? (serverTarget ?? pendingSwitch) : null
+  const switchTo =
+    switchTarget && update && !sameTarget(switchTarget, installedTarget(update))
+      ? switchTarget
+      : null
 
   // Alerts that apply wherever the operator is: an update, a version skew, a
   // robot held after a failed shutdown, and hardware still to identify. Not on
@@ -2632,7 +2639,7 @@ export default function ControlPanel() {
               version={update?.version ?? hostInfo?.version ?? null}
               update={update}
               updating={updating}
-              onSwitchChannel={(channel) => void handleUpdate(channel)}
+              onSwitchChannel={(target) => void handleUpdate(target)}
               onInstallBundle={() => void handleUpdate(undefined, true)}
               onUpdateStatus={applyUpdateStatus}
               onOpenSetup={() => setSetupOpen(true)}

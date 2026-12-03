@@ -224,9 +224,16 @@ export type UpdateState = "idle" | "updating" | "error"
 
 /**
  * Where the robot software comes from: the latest release (PyPI, the
- * installer's default) or the head of the main branch.
+ * installer's default), the head of the main branch, or the head of another
+ * branch.
  */
-export type UpdateChannel = "release" | "main"
+export type UpdateChannel = "release" | "main" | "branch"
+
+/** A channel to switch to; `branch` names the branch on the branch channel. */
+export interface UpdateTarget {
+  channel: UpdateChannel
+  branch?: string | null
+}
 
 /** Current step while an update is applying; null when not updating. */
 export type UpdatePhase = "upgrading" | "provisioning" | "restarting" | "rebooting"
@@ -236,14 +243,21 @@ export interface UpdateStatus {
   enabled: boolean
   /** The channel the install follows. Absent on older hosts (release only). */
   channel?: UpdateChannel
+  /** The branch a main or branch install tracks; null on release. Absent on older hosts. */
+  branch?: string | null
   /** Installed release version, e.g. "0.1.2". */
   version: string | null
   /** Installed git commit; null for a PyPI release install. Absent on older hosts. */
   commit?: string | null
   /** Latest release version (highest vX.Y.Z tag), or null until first resolved/offline. */
   remoteVersion: string | null
-  /** Head commit of main, or null until first resolved/offline. Absent on older hosts. */
+  /**
+   * Head commit of the tracked branch (main on a release install), or null
+   * until first resolved/offline. Absent on older hosts.
+   */
   remoteCommit?: string | null
+  /** Head commit of main, or null until first resolved/offline. Absent on older hosts. */
+  mainCommit?: string | null
   /**
    * Newer code exists on the installed channel: a higher release version, or
    * (on main) a different head commit.
@@ -257,6 +271,8 @@ export interface UpdateStatus {
    * `channel` during a channel switch. Null otherwise. Absent on older hosts.
    */
   target?: UpdateChannel | null
+  /** The branch being installed when `target` is "branch". Absent on older hosts. */
+  targetBranch?: string | null
   /** Step while state is "updating" (upgrading/provisioning/restarting/rebooting); else null. */
   phase: UpdatePhase | null
   /** Last update failure, surfaced to the operator; null otherwise. */
@@ -377,17 +393,28 @@ export async function fetchUpdateStatus(force = false): Promise<UpdateStatus> {
 
 /**
  * Trigger the on-demand upgrade; the server restarts onto new code when idle.
- * Pass `channel` to switch between the latest release and main.
+ * Pass `target` to switch to the latest release, main or another branch.
  */
-export async function startUpdate(channel?: UpdateChannel): Promise<{ started: boolean }> {
+export async function startUpdate(target?: UpdateTarget): Promise<{ started: boolean }> {
+  const body = target
+    ? { channel: target.channel, ...(target.channel === "branch" ? { branch: target.branch } : {}) }
+    : null
   return json(
     await fetch(apiUrl("/api/update/start"), {
       method: "POST",
-      ...(channel
-        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel }) }
+      ...(body
+        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
         : {}),
     })
   )
+}
+
+/** Branches the software can switch to, main first. */
+export async function fetchUpdateBranches(refresh = false): Promise<string[]> {
+  const res = await json<{ branches: string[] }>(
+    await fetch(apiUrl(`/api/update/branches${refresh ? "?refresh=1" : ""}`))
+  )
+  return res.branches
 }
 
 /**
