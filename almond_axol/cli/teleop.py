@@ -610,11 +610,16 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         cfg.kinematics.robot_model = resolve_robot_model(
             jelly_enabled=jelly_cfg is not None, mount=cfg.kinematics.mount
         ).value
+    # Which Jelly this is picks the mobile Axol's URDF, per-run --jelly.design
+    # included.
+    if cfg.kinematics.jelly_design is None:
+        cfg.kinematics.jelly_design = cfg.jelly.design
     if cfg.sim:
         robot = Sim(
             robot_model=cfg.kinematics.robot_model,
             mount=cfg.kinematics.mount,
             gripper=cfg.axol.gripper,
+            jelly=cfg.kinematics.jelly_design,
         )
     else:
         # The Rust realtime core is the sole hardware control backend. Python

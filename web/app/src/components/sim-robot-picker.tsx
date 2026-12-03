@@ -6,14 +6,15 @@
 
 import { cn } from "@/lib/utils"
 import { ROSTER } from "@/lib/axol-roster"
-import type { AxolModel, GripperType } from "@/lib/supervisor"
+import type { AxolModel, GripperType, JellyDesign } from "@/lib/supervisor"
 import { Silhouette } from "@/components/settings/mount-picker"
 import { Switch } from "@/components/ui/switch"
 
-/** The sim run's robot: a version, and (on Jelly) the gripper. */
+/** The sim run's robot: a version, and (on Jelly) the gripper and the Jelly. */
 export interface SimRobot {
   model: AxolModel
   gripper: GripperType
+  jelly: JellyDesign
 }
 
 const ORDER: AxolModel[] = ["classic", "standalone", "ox_cart", "owl", "mobile"]
@@ -72,15 +73,26 @@ export function SimRobotPicker({
         })}
       </div>
       {value.model === "mobile" && (
-        <div className="flex items-center justify-between gap-4">
-          <span className="text-xs text-white/55">Parcel gripper</span>
-          <Switch
-            checked={value.gripper === "parcel"}
-            disabled={disabled}
-            onChange={(on) => onChange({ ...value, gripper: on ? "parcel" : "parallel" })}
-            aria-label="Parcel gripper"
-          />
-        </div>
+        <>
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-xs text-white/55">Parcel Jelly</span>
+            <Switch
+              checked={value.jelly === "parcel"}
+              disabled={disabled}
+              onChange={(on) => onChange({ ...value, jelly: on ? "parcel" : "standard" })}
+              aria-label="Parcel Jelly"
+            />
+          </div>
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-xs text-white/55">Parcel gripper</span>
+            <Switch
+              checked={value.gripper === "parcel"}
+              disabled={disabled}
+              onChange={(on) => onChange({ ...value, gripper: on ? "parcel" : "parallel" })}
+              aria-label="Parcel gripper"
+            />
+          </div>
+        </>
       )}
     </div>
   )

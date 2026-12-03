@@ -156,6 +156,19 @@ _STOW_PLAN_STEP_M = 0.025
 _STOW_PLAN_SPAN_M = 0.20
 _STOW_PLAN_POS_TOL_M = 0.008
 _STOW_ELBOW_OUT_MAX_M = 0.02
+# With Jelly's lift near the bottom, the elbows of a box held
+# box_stow_height below the shoulders hang into the deck. A candidate also
+# has to keep every arm link _STOW_DECK_CLEAR_M clear of the parts the lift
+# leaves behind (the deck, base and lower stage). A candidate inside them
+# ends the search at that height: further out only lowers the elbows. When
+# no candidate at box_stow_height reaches, tucks and clears, and the arms
+# came within _STOW_DECK_NEAR_M of the deck, the search runs again with the
+# box centre at shoulder height (_STOW_PLAN_FALLBACK_HEIGHT_M below them),
+# which lifts the elbows off it. Failing both, the best of all (clear of the
+# deck first, then in reach, then the tighter elbows).
+_STOW_DECK_CLEAR_M = 0.01
+_STOW_DECK_NEAR_M = 0.025
+_STOW_PLAN_FALLBACK_HEIGHT_M = 0.0
 # The move carries the box on a straight line while the arms' posture and
 # elbows blend into the planned pose; it lasts long enough for the box to
 # move at box_stow_speed, turn at _STOW_TURN_RAD_S and every joint to move
@@ -2464,12 +2477,16 @@ class IKWorker:
 
         Tries box centres ``box_stow_reach`` in front of the shoulders and
         then further out (see ``_STOW_PLAN_*``), and returns the first the
-        arms reach with the grippers in their slots; failing every one, the
-        closest miss. Each candidate is solved for the left arm from the
-        rest pose (warm-started from the previous candidate), with its elbow
-        swung ``_STOW_ELBOW_DEG`` toward the base, and mirrored onto the
-        right arm. The solver's posture, step history and collision-guard
-        state are restored afterwards.
+        arms reach with the grippers in their slots, the elbows tucked and
+        the arms clear of Jelly's deck (``_STOW_DECK_CLEAR_M``). None at
+        ``box_stow_height`` with the deck close to the arms (the lift near
+        the bottom): the same again at shoulder height
+        (``_STOW_PLAN_FALLBACK_HEIGHT_M``). Failing every one, the best
+        (clear first, then the closest miss). Each candidate is solved for
+        the left arm from the rest pose (warm-started from the previous
+        candidate), with its elbow swung ``_STOW_ELBOW_DEG`` toward the
+        base, and mirrored onto the right arm. The solver's posture, step
+        history and collision-guard state are restored afterwards.
         """
         cfg = self._config
         solver = self._solver
@@ -2493,32 +2510,50 @@ class IKWorker:
             getattr(solver, "_q_prev", None),
             getattr(solver, "_base_collision_guard_active", None),
         )
-        best: tuple[tuple[bool, bool, float], float, np.ndarray, np.ndarray] | None = (
-            None
-        )
-        seed = self.get_rest_q()
+        best: (
+            tuple[tuple[bool, bool, bool, float], float, np.ndarray, np.ndarray] | None
+        ) = None
         x0 = float(mid[0]) + float(cfg.box_stow_reach)
         n = int(round(_STOW_PLAN_SPAN_M / _STOW_PLAN_STEP_M)) + 1
+        heights = [float(cfg.box_stow_height)]
+        if heights[0] > _STOW_PLAN_FALLBACK_HEIGHT_M:
+            heights.append(_STOW_PLAN_FALLBACK_HEIGHT_M)
+        clearance = solver.lift_clearance if self._has_lift_contact() else None
         try:
-            for k in range(n):
-                center = np.array(
-                    (
-                        x0 + k * _STOW_PLAN_STEP_M,
-                        mid[1],
-                        mid[2] - float(cfg.box_stow_height),
-                    ),
-                    dtype=np.float32,
-                )
-                targets = ideal_gripper_poses(center, rot, box.width, grip_rel, feet)
-                seed, miss = self._solve_stow_arms(seed, targets)
-                out = self._stow_elbow_out(seed)
-                reached = miss <= _STOW_PLAN_POS_TOL_M
-                tucked = out <= _STOW_ELBOW_OUT_MAX_M
-                key = (not reached, not tucked, miss + max(out, 0.0))
-                if best is None or key < best[0]:
-                    best = (key, miss, center, seed.copy())
-                if reached and tucked:
+            for row, height in enumerate(heights):
+                last = row == len(heights) - 1
+                seed = self.get_rest_q()
+                nearest = math.inf
+                found = False
+                for k in range(n):
+                    center = np.array(
+                        (x0 + k * _STOW_PLAN_STEP_M, mid[1], mid[2] - height),
+                        dtype=np.float32,
+                    )
+                    targets = ideal_gripper_poses(
+                        center, rot, box.width, grip_rel, feet
+                    )
+                    seed, miss = self._solve_stow_arms(seed, targets)
+                    out = self._stow_elbow_out(seed)
+                    gap = clearance(seed) if clearance is not None else math.inf
+                    nearest = min(nearest, gap)
+                    clear = gap >= _STOW_DECK_CLEAR_M
+                    reached = miss <= _STOW_PLAN_POS_TOL_M
+                    tucked = out <= _STOW_ELBOW_OUT_MAX_M
+                    key = (not clear, not reached, not tucked, miss + max(out, 0.0))
+                    if best is None or key < best[0]:
+                        best = (key, miss, center, seed.copy())
+                    if reached and tucked and clear:
+                        found = True
+                        break
+                    if gap < 0.0 and not last:
+                        break
+                if found or last or nearest >= _STOW_DECK_NEAR_M:
                     break
+                _logger.info(
+                    "Box stow: with the lift this low the elbows would hit "
+                    "Jelly's deck, so the box is stowed at shoulder height"
+                )
         finally:
             for name, value in zip(
                 ("_posture_pose", "_q_prev", "_base_collision_guard_active"), saved
@@ -2526,7 +2561,12 @@ class IKWorker:
                 if value is not None:
                     setattr(solver, name, value)
         assert best is not None
-        _key, miss, center, q_goal = best
+        key, miss, center, q_goal = best
+        if key[0]:
+            _logger.warning(
+                "Box stow: the arms can't hold this box clear of Jelly's deck "
+                "with the lift this low. Raise the lift before stowing it"
+            )
         if miss > _STOW_PLAN_POS_TOL_M:
             _logger.warning(
                 "Box stow: the arms can't reach the stowed box exactly "

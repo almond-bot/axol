@@ -48,7 +48,7 @@ import numpy as np
 from ..constants import ARM_JOINTS, AxolModel, Joint, is_parcel_gripper, urdf_path
 from ..robot.control import ContactWatchdog
 from ..robot.gravity import GravityCompensator
-from ..settings import resolve_gripper, resolve_robot_model
+from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
 from .absolute_pose import AbsoluteCalibration
 from .box import right_stick_axis
 from .config import VRTeleopConfig
@@ -324,6 +324,9 @@ class VRTeleopCore:
         robot_model: Axol version the IK solver runs (``KinematicsConfig.
             robot_model``); names the URDF the headset overlay loads. ``None``
             infers it from whether Jelly is enabled.
+        jelly_design: The Jelly design the IK solver runs
+            (``KinematicsConfig.jelly_design``), which picks the mobile
+            Axol's URDF too. ``None`` reads it from the shared settings.
         broadcast_mode: Optional callback ``(key: str, value) -> None`` fired
             on the IK thread whenever a live setting changes (see
             :meth:`set_live`), so the adapter can push the new state to the
@@ -343,18 +346,17 @@ class VRTeleopCore:
         broadcast_json: Callable[[dict], None] | None = None,
         robot_model: str | None = None,
         *,
+        jelly_design: str | None = None,
         record_raw_tcp: bool = False,
     ) -> None:
         self.config = config
         # Resolved here, not per broadcast: it may read the settings file.
         model = resolve_robot_model(robot_model)
+        mobile = model is AxolModel.MOBILE
         self._urdf_file = urdf_path(
             model,
-            gripper=(
-                resolve_gripper(config.gripper)
-                if model is AxolModel.MOBILE
-                else "parallel"
-            ),
+            gripper=resolve_gripper(config.gripper) if mobile else "parallel",
+            jelly=resolve_jelly_design(jelly_design) if mobile else "standard",
         ).name
         self._logger = logger
         self._broadcast = broadcast_tracking

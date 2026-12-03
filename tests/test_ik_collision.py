@@ -35,10 +35,11 @@ from almond_axol.teleop.config import VRTeleopConfig
 from almond_axol.teleop.core import VRTeleopCore
 
 _GRIPPERS = ("parallel", "parcel")
-# Every bundled URDF: (version, gripper).
+# Every bundled URDF: (version, gripper, Jelly design).
 _MODELS = (
-    *((AxolModel.MOBILE, g) for g in _GRIPPERS),
-    *((m, "parallel") for m in AxolModel if m is not AxolModel.MOBILE),
+    *((AxolModel.MOBILE, g, "standard") for g in _GRIPPERS),
+    (AxolModel.MOBILE, "parcel", "parcel"),
+    *((m, "parallel", "standard") for m in AxolModel if m is not AxolModel.MOBILE),
 )
 
 
@@ -145,10 +146,10 @@ class FittedShapesTest(unittest.TestCase):
     close to the part it is fitted to (everything in the world frame, every
     joint at zero)."""
 
-    def _check(self, model: AxolModel, gripper: str) -> None:
+    def _check(self, model: AxolModel, gripper: str, jelly: str) -> None:
         from xml.etree import ElementTree
 
-        path = urdf_path(model, gripper=gripper)
+        path = urdf_path(model, gripper=gripper, jelly=jelly)
         root = ElementTree.parse(path).getroot()
         full = yourdfpy.URDF.load(
             str(path), build_collision_scene_graph=False, load_meshes=False
@@ -176,7 +177,9 @@ class FittedShapesTest(unittest.TestCase):
                     pose[:3, 3] = [float(v) for v in o.get("xyz").split()]
                 hulls.append((ref, hull.apply_transform(world @ pose)))
         for ref, hull in hulls:
-            with self.subTest(model=model.value, gripper=gripper, part=ref):
+            with self.subTest(
+                model=model.value, gripper=gripper, jelly=jelly, part=ref
+            ):
                 self.assertTrue(
                     any(_encloses(k, p, sz, hull.vertices) for _, k, p, sz in shapes)
                 )
@@ -184,7 +187,9 @@ class FittedShapesTest(unittest.TestCase):
             # The parcel plate's sweep covers its whole motion.
             if name.endswith("_fingers"):
                 continue
-            with self.subTest(model=model.value, gripper=gripper, link=name):
+            with self.subTest(
+                model=model.value, gripper=gripper, jelly=jelly, link=name
+            ):
                 inside = [
                     h for _, h in hulls if _encloses(kind, pose, size, h.vertices)
                 ]
@@ -199,8 +204,8 @@ class FittedShapesTest(unittest.TestCase):
                 self.assertLess(ratio, limit)
 
     def test_every_version(self) -> None:
-        for model, gripper in _MODELS:
-            self._check(model, gripper)
+        for model, gripper, jelly in _MODELS:
+            self._check(model, gripper, jelly)
 
 
 class FingerSlideTest(unittest.TestCase):
@@ -296,9 +301,9 @@ class FingerSlideTest(unittest.TestCase):
 
 class ShapesTest(unittest.TestCase):
     def test_every_version_collides_boxes_and_capsules(self) -> None:
-        for model, gripper in _MODELS:
-            with self.subTest(model=model.value, gripper=gripper):
-                rc = shared_robot_collision(model, gripper=gripper)
+        for model, gripper, jelly in _MODELS:
+            with self.subTest(model=model.value, gripper=gripper, jelly=jelly):
+                rc = shared_robot_collision(model, gripper=gripper, jelly=jelly)
                 # The shoulder bar at least is a box.
                 self.assertIn("s1", {rc.link_names[k] for k in rc.box_link})
                 # Every arm shape is a capsule: no box is on an arm link.
@@ -314,10 +319,10 @@ class ShapesTest(unittest.TestCase):
                 )
 
     def test_robot_link_order(self) -> None:
-        for model, gripper in _MODELS:
-            with self.subTest(model=model.value, gripper=gripper):
-                rc = shared_robot_collision(model, gripper=gripper)
-                robot = shared_robot(model, gripper=gripper)
+        for model, gripper, jelly in _MODELS:
+            with self.subTest(model=model.value, gripper=gripper, jelly=jelly):
+                rc = shared_robot_collision(model, gripper=gripper, jelly=jelly)
+                robot = shared_robot(model, gripper=gripper, jelly=jelly)
                 self.assertEqual(rc.link_names, tuple(robot.links.names))
 
 

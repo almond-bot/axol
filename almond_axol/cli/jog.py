@@ -89,6 +89,9 @@ def build_session(cfg: JogCmdConfig) -> Any:
     # robot's axol.gripper decides it; a sim run sends the one it simulates.
     if kinematics.gripper is None:
         kinematics.gripper = cfg.axol.gripper
+    # Likewise which Jelly this is (jelly.design).
+    if kinematics.jelly_design is None:
+        kinematics.jelly_design = jelly_cfg.design
 
     def planner() -> JogPlanner:
         # Jogging solves one arm at a time in NumPy (kinematics.arm_ik): the
@@ -100,6 +103,7 @@ def build_session(cfg: JogCmdConfig) -> Any:
             ArmKinematics(
                 kinematics.robot_model,
                 gripper=kinematics.gripper,
+                jelly=kinematics.jelly_design,
                 mount=kinematics.mount,
                 collision=kinematics.self_collision,
                 collision_margin=kinematics.self_collision_margin,

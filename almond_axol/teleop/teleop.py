@@ -211,7 +211,11 @@ class VRTeleop:
         # A session driving Jelly is on the mobile Axol; without one, infer it
         # (a Sim on a Jelly host still models the mobile body). Resolved once
         # so the IK worker and the headset overlay agree.
-        from ..settings import resolve_gripper, resolve_robot_model
+        from ..settings import (
+            resolve_gripper,
+            resolve_jelly_design,
+            resolve_robot_model,
+        )
 
         robot_model = resolve_robot_model(
             kinematics_config.robot_model,
@@ -219,11 +223,13 @@ class VRTeleop:
             mount=kinematics_config.mount,
         )
         kinematics_config = replace(kinematics_config, robot_model=robot_model.value)
-        # The mobile Axol has a URDF per gripper: solve with the fitted one.
+        # The mobile Axol has a URDF per gripper and Jelly design: solve with
+        # the fitted ones.
         if robot_model is AxolModel.MOBILE:
             kinematics_config = replace(
                 kinematics_config,
                 gripper=resolve_gripper(kinematics_config.gripper or config.gripper),
+                jelly_design=resolve_jelly_design(kinematics_config.jelly_design),
             )
         self._robot = robot
         self._jelly = jelly
@@ -248,6 +254,7 @@ class VRTeleop:
             broadcast_mode=lambda key, value: self._live.on_changed(key, value),
             broadcast_json=self._broadcast_json,
             robot_model=kinematics_config.robot_model,
+            jelly_design=kinematics_config.jelly_design,
         )
         # Live session settings (box mode, re-engage, grip force, …): applied
         # from `set` messages off any client, published back as `settings`.

@@ -15,7 +15,13 @@ import { Quaternion, Vector3 } from "three"
 import { Loader2 } from "lucide-react"
 import { useUrdfRobot } from "@/components/settings/urdf-robot"
 import { SIDE_COLORS, SIDES, replayJoints, type Side } from "@/lib/episode-data"
-import type { AxolModel, EpisodeData, EpisodePose, GripperType } from "@/lib/supervisor"
+import type {
+  AxolModel,
+  EpisodeData,
+  EpisodePose,
+  GripperType,
+  JellyDesign,
+} from "@/lib/supervisor"
 
 function pathPoints(pose: EpisodePose | undefined): [number, number, number][] {
   if (!pose) return []
@@ -62,15 +68,17 @@ export default function EpisodeReplay({
   withCommanded,
   robotModel = "classic",
   gripper = "parallel",
+  jelly = "standard",
 }: {
   data: EpisodeData
   frame: number
   withCommanded: boolean
   robotModel?: AxolModel
   gripper?: GripperType
+  jelly?: JellyDesign
 }) {
   // The take as recorded: joints past their limits aren't clamped.
-  const { model, error } = useUrdfRobot(robotModel, gripper, undefined, true)
+  const { model, error } = useUrdfRobot(robotModel, gripper, jelly, undefined, true)
   const joints = useMemo(() => replayJoints(data, frame), [data, frame])
 
   useEffect(() => {

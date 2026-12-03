@@ -38,7 +38,7 @@ from ..constants import (
     urdf_joint_name,
     urdf_path,
 )
-from ..settings import resolve_gripper, resolve_robot_model
+from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
 from .aot import ExportedJit
 from .collision import ArmBodyCollision
 from .config import KinematicsConfig
@@ -901,12 +901,14 @@ class KinematicsSolver:
         """
         self.config = config
         self.robot_model = resolve_robot_model(config.robot_model, mount=config.mount)
-        # The fitted gripper (the mobile Axol has a URDF per gripper).
-        self.gripper = (
-            resolve_gripper(config.gripper)
-            if self.robot_model is AxolModel.MOBILE
-            else "parallel"
+        # The fitted gripper and the Jelly design (the mobile Axol has a URDF
+        # per gripper and Jelly design).
+        mobile = self.robot_model is AxolModel.MOBILE
+        self.gripper = resolve_gripper(config.gripper) if mobile else "parallel"
+        self.jelly_design = (
+            resolve_jelly_design(config.jelly_design) if mobile else "standard"
         )
+        variant = {"gripper": self.gripper, "jelly": self.jelly_design}
 
         enable_persistent_compilation_cache()
 
@@ -914,18 +916,18 @@ class KinematicsSolver:
         # including pyroki's per-instance JointVar class, a static field —
         # lets every solver after the first hit the in-memory jit cache
         # instead of re-tracing and re-running jaxls analysis.
-        self.robot = shared_robot(self.robot_model, gripper=self.gripper)
+        self.robot = shared_robot(self.robot_model, **variant)
         # What the exported programs were traced for (see .aot): the model
         # IK loads, beyond what its arrays' shapes say.
         self._export_fingerprint = hashlib.sha256(
-            ik_urdf_xml(urdf_path(self.robot_model, gripper=self.gripper)).encode()
+            ik_urdf_xml(urdf_path(self.robot_model, **variant)).encode()
         ).hexdigest()
         # Base collision detection is opt-in (config.self_collision): when
         # off, no collision model is built at all — the soft cost is left out
         # of the solve graph and the hard base guard below is skipped, so the
         # only geometric constraint on the arms is their joint limits.
         self.robot_coll: ArmBodyCollision | None = (
-            shared_robot_collision(self.robot_model, gripper=self.gripper)
+            shared_robot_collision(self.robot_model, **variant)
             if config.self_collision
             else None
         )
@@ -934,7 +936,7 @@ class KinematicsSolver:
         # (see set_gripper): IK freezes their joints at zero; the checks move
         # them by the live opening, open until the first call.
         self._lift_shift, self._lift_travel = lift_link_shift(
-            self.robot_model, gripper=self.gripper
+            self.robot_model, **variant
         )
         self._lift_lowered = 0.0
         (
@@ -942,7 +944,7 @@ class KinematicsSolver:
             self._finger_side,
             self._finger_closed,
             self._finger_stroke,
-        ) = finger_slide(self.robot_model, gripper=self.gripper)
+        ) = finger_slide(self.robot_model, **variant)
         self._grip = (1.0, 1.0)
         self._link_shift = self._make_link_shift()
         if self.robot_coll is not None:
@@ -1084,7 +1086,9 @@ class KinematicsSolver:
         # centre — the three shoulder axes meet at one point, fixed in the
         # world — and its wrist centre, where the forearm roll (wrist_1)
         # meets wrist_2, fixed in wrist_2's link.
-        urdf = shared_urdf(self.robot_model, gripper=self.gripper)
+        urdf = shared_urdf(
+            self.robot_model, gripper=self.gripper, jelly=self.jelly_design
+        )
         fk0_np = np.asarray(fk0, np.float64)
         self._swivel: dict[str, _ArmSwivel] = {}
         for side, is_left in (("left", True), ("right", False)):
@@ -1736,6 +1740,26 @@ class KinematicsSolver:
                 continue
             out[side] = (float(depth[worst]), (normal / norm).astype(np.float32))
         return out
+
+    def lift_clearance(self, q: np.ndarray) -> float | None:
+        """How far (m) the arms are from the parts the lift leaves behind.
+
+        The closest pair between either arm and Jelly's deck, base or lower
+        stage at ``q`` and the live lift height (:meth:`set_lift`), negative
+        inside them. ``None`` where :meth:`lift_contact` reports nothing: a
+        version without a lift, or collision detection off.
+        """
+        if not self.has_lift_contact:
+            return None
+        d = np.asarray(
+            _COLLISION_DISTANCE(
+                self.robot,
+                self.robot_coll,
+                jnp.asarray(self.to_pyroki_order(q), dtype=jnp.float32),
+                self._link_shift,
+            )
+        )
+        return float(d[self._lift_pairs].min())
 
     def lift_clear_step(
         self,

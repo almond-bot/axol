@@ -58,8 +58,10 @@ from ..constants import (
     GRIPPER_ALIASES,
     GRIPPER_MAX_TORQUE,
     GRIPPER_TYPES,
+    JELLY_DESIGNS,
     PARCEL_GRIPPERS,
     normalize_gripper,
+    normalize_jelly_design,
 )
 from ..tracker.trigger import validate_trigger_full_scale
 from ..utils.can_channels import require_distinct_axol_channels, require_mantis_channels
@@ -583,10 +585,22 @@ SETTINGS: tuple[SettingCategory, ...] = (
         key="jelly",
         label="Jelly",
         description=(
-            "Which parts of Jelly teleoperation drives. Axol detects Jelly when it is "
-            "attached. Use these switches to turn parts off."
+            "Which Jelly this is, and which parts of it teleoperation drives. Axol "
+            "detects Jelly when it is attached. Use these switches to turn parts off."
         ),
         settings=(
+            SettingDef(
+                key="jelly.design",
+                label="Jelly type",
+                type="select",
+                options=JELLY_DESIGNS,
+                help=(
+                    "Which Jelly Axol rides on. standard is the stock Jelly. parcel "
+                    "is the smaller parcel Jelly. "
+                    "Axol uses it to keep the arms from hitting Jelly, and the 3D "
+                    "views show it."
+                ),
+            ),
             SettingDef(
                 key="jelly.wheels",
                 label="Jelly wheels",
@@ -860,7 +874,8 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 help=(
                     "How far below the shoulders the box is held when you press A "
                     "to stow it. The arms square the box up, bring it in to the "
-                    "chest at this height, then hold it so you can drive."
+                    "chest at this height, then hold it so you can drive. With "
+                    "Jelly's lift too low for that, the box goes to shoulder height."
                 ),
                 targets={
                     "teleop": ("teleop.box_stow_height",),
@@ -1830,6 +1845,11 @@ class SettingsStore:
                 if key == "axol.gripper" and value is not None:
                     try:
                         incoming[key] = normalize_gripper(value)
+                    except ValueError as exc:
+                        raise ValueError(f"{key}: {exc}") from exc
+                if key == "jelly.design" and value is not None:
+                    try:
+                        incoming[key] = normalize_jelly_design(value)
                     except ValueError as exc:
                         raise ValueError(f"{key}: {exc}") from exc
                 if (

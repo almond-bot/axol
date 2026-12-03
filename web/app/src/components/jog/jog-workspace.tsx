@@ -61,8 +61,10 @@ import { nudgePose, rpyDegrees } from "@/lib/jog-pose"
 import {
   parseAxolModel,
   parseGripper,
+  parseJellyDesign,
   type AxolModel,
   type GripperType,
+  type JellyDesign,
   type SessionInfo,
 } from "@/lib/supervisor"
 
@@ -367,7 +369,7 @@ export default function JogWorkspace({
   /** The robot a sim run simulates. */
   simRobot: SimRobot
   /** The robot this host is, once its settings have loaded. */
-  hostRobot: { model: AxolModel; gripper: GripperType } | null
+  hostRobot: { model: AxolModel; gripper: GripperType; jelly: JellyDesign } | null
   /** Where the camera video comes from: the Host Computer's VR server. */
   video: { host: string; vrPort: number }
 }) {
@@ -459,6 +461,7 @@ export default function JogWorkspace({
   const viewMode: Mode = sessionMode ?? (sim ? "sim" : "hardware")
   const sessionModel = parseAxolModel(String(jogSession?.args?.["kinematics.robot_model"] ?? ""))
   const sessionGripper = jogSession?.args?.["axol.gripper"]
+  const sessionJelly = jogSession?.args?.["kinematics.jelly_design"]
   const robotModel: AxolModel =
     viewMode === "sim"
       ? sessionMode
@@ -471,6 +474,12 @@ export default function JogWorkspace({
         ? parseGripper(sessionGripper)
         : simRobot.gripper
       : (hostRobot?.gripper ?? "parallel")
+  const jelly: JellyDesign =
+    viewMode === "sim"
+      ? sessionMode && sessionJelly != null
+        ? parseJellyDesign(sessionJelly)
+        : simRobot.jelly
+      : (hostRobot?.jelly ?? "standard")
   const ready = running && Boolean(state?.ready)
   const executing = state?.execution ?? null
   // Edits and plans belong to one session and one arm pose: starting a new
@@ -729,9 +738,10 @@ export default function JogWorkspace({
                 }
               >
                 <JogViewer
-                  key={`${robotModel}:${gripper}`}
+                  key={`${robotModel}:${gripper}:${jelly}`}
                   robotModel={robotModel}
                   gripper={gripper}
+                  jelly={jelly}
                   state={running ? (state ?? null) : null}
                   plan={plan}
                   preview={shownPreview}

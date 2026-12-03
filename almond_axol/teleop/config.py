@@ -281,7 +281,9 @@ class VRTeleopConfig:
             the arms reach, with the two arms mirror images of each other
             and the elbows tucked toward the base, then freezes the pair for
             driving (``IKWorker._start_stow``). The height is measured from
-            the shoulders, so it moves with Jelly's lift.
+            the shoulders, so it moves with Jelly's lift. With the lift low
+            enough that the elbows would hit Jelly's deck there, the box is
+            stowed at shoulder height instead.
         box_stow_reach: Closest the stow brings the box centre to the
             shoulders' plane (m, forward of it); the plan moves it out until
             the arms reach.

@@ -7,7 +7,13 @@
 import { useEffect, useRef, useState } from "react"
 import { Box3, Group, LoadingManager, Vector3 } from "three"
 import URDFLoader, { type URDFRobot } from "urdf-loader"
-import { apiUrl, urdfUrl, type AxolModel, type GripperType } from "@/lib/supervisor"
+import {
+  apiUrl,
+  urdfUrl,
+  type AxolModel,
+  type GripperType,
+  type JellyDesign,
+} from "@/lib/supervisor"
 
 export interface JointLimits {
   [jointName: string]: { lower: number; upper: number }
@@ -33,6 +39,7 @@ export interface LoadedModel {
 export function useUrdfRobot(
   robotModel: AxolModel,
   gripper: GripperType,
+  jelly: JellyDesign,
   onLoaded?: (limits: JointLimits) => void,
   /** Let joints take values past their URDF limits (a recorded take shown
    *  as it was), instead of clamping them. */
@@ -54,7 +61,7 @@ export function useUrdfRobot(
     // directory at /api/urdf, so both resolve.
     loader.packages = { assembly: apiUrl("/api/urdf") }
     let robot: URDFRobot | null = null
-    loader.load(urdfUrl(robotModel, gripper), (r) => {
+    loader.load(urdfUrl(robotModel, gripper, jelly), (r) => {
       robot = r
       if (ignoreLimits) for (const joint of Object.values(r.joints)) joint.ignoreLimits = true
     })
@@ -116,7 +123,7 @@ export function useUrdfRobot(
       cancelled = true
       clearTimeout(timer)
     }
-  }, [robotModel, gripper, ignoreLimits])
+  }, [robotModel, gripper, jelly, ignoreLimits])
 
   return { model, error }
 }
