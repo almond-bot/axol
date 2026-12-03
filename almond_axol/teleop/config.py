@@ -265,9 +265,8 @@ class VRTeleopConfig:
             grippers from their current poses into the parallel
             configuration before the leader controller takes over 1:1.
         box_elbow_out: How far out the elbows are held in box mode, in
-            degrees from straight down toward each arm's outboard side
-            (``0`` hangs the elbows under the shoulder-wrist line, ``90``
-            holds them out level). ``0`` (the default) keeps them tucked
+            degrees from down toward each arm's outboard side (``0`` hangs
+            the elbows down and a little back, ``90`` holds them out level). ``0`` (the default) keeps them tucked
             beside the body: with the box pulled in to the chest the elbows
             go down and back instead of flaring out sideways. The parallel, fingers-forward gripper
             poses of box mode leave each arm's elbow swivel free; an IK
