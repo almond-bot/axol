@@ -135,7 +135,7 @@ You can preview any card by hovering it. You can pick one only while Axol is con
 
 Until a version is saved, **Set up** on the **Overview** shows the mount cards with a **Save** button. The **Devices** page shows the same cards under **What is Axol mounted on?**. Runs that drive the arms list *Choose what Axol is mounted on* under [Before you start](#before-you-start). Sim runs and runs with the arms off don't need it. While Jelly's wheel or lift adapter is plugged in, the panel doesn't ask what Axol is mounted on.
 
-On Axol on Jelly with the parcel gripper (**Gripper** in **Axol settings → Robot**), the panel uses the parcel gripper's model. On the parcel Jelly (**Jelly type** set to `parcel` in **Jelly settings → Setup**), it uses the parcel Jelly's model with the gripper you set. To force a version, set `kinematics.robot_model` under **General settings → Advanced → Kinematics**, or pass `--kinematics.robot_model` on the CLI.
+On Axol on Jelly with the parcel gripper (**Gripper** in **Axol settings → Robot**), the panel uses the parcel gripper's model. On the parcel Jelly (**Jelly type** set to `parcel` in **Jelly settings → Setup**), it uses the parcel Jelly's model, which shows the parcel gripper. **Gripper** still sets which gripper Axol drives. To force a version, set `kinematics.robot_model` under **General settings → Advanced → Kinematics**, or pass `--kinematics.robot_model` on the CLI.
 
 ### Axol and Mantis
 

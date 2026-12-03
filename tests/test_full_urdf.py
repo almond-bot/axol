@@ -251,13 +251,11 @@ class ParcelFullUrdfTest(JellyFullUrdfTest):
             self.assertAlmostEqual(float(angle), np.pi / 2, places=6)
 
 
-class _ParcelJellyBody:
-    """The parcel Jelly: a smaller base on the same lift, under Jelly's
-    shoulder bar, head camera, arms and grippers."""
+class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
+    """The parcel Jelly: a smaller base on the same lift, with the parcel
+    gripper and the head camera."""
 
     jelly = "parcel"
-    # Links of the gripper's own to compare with Jelly's model.
-    gripper_links: tuple[str, ...] = ()
 
     def test_the_lift_is_jellys(self) -> None:
         for joint in ("lift", "lift_2"):
@@ -275,28 +273,20 @@ class _ParcelJellyBody:
         floor = self.sim.get_transform("floor", "world")[2, 3]
         self.assertAlmostEqual(float(floor), -0.3726, places=3)
 
-    def test_above_the_body_it_is_jellys_model(self) -> None:
-        # The shoulder bar, head camera, arms and grippers are the same
+    def test_above_the_body_it_is_the_parcel_gripper_model(self) -> None:
+        # The shoulder bar, head camera, arms and grippers are the parcel
         # gripper's model on the standard Jelly, as they are.
         donor = ElementTree.parse(
-            urdf_path(AxolModel.MOBILE, gripper=self.gripper)
+            urdf_path(AxolModel.MOBILE, gripper="parcel")
         ).getroot()
         theirs = {ln.attrib["name"]: ln for ln in donor.findall("link")}
         ours = {ln.attrib["name"]: ln for ln in self.root.findall("link")}
-        for name in ("s1", "head", "left_w2", "right_gripper", *self.gripper_links):
+        for name in ("s1", "head", "left_w2", "right_gripper", "left_plate"):
             with self.subTest(link=name):
                 self.assertEqual(
                     [ElementTree.tostring(el).strip() for el in ours[name]],
                     [ElementTree.tostring(el).strip() for el in theirs[name]],
                 )
-
-
-class ParcelJellyFullUrdfTest(_ParcelJellyBody, JellyFullUrdfTest):
-    gripper_links = ("left_finger_1", "right_finger_2", "left_wrist_camera")
-
-
-class ParcelJellyParcelFullUrdfTest(_ParcelJellyBody, ParcelFullUrdfTest):
-    gripper_links = ("left_plate", "right_plate")
 
 
 class OxCartFullUrdfTest(JellyFullUrdfTest):
@@ -337,15 +327,10 @@ class CameraFramesTest(unittest.TestCase):
             for m in AxolModel
             if m is not AxolModel.CLASSIC
         }
-        cls.models[("parcel_jelly", "parallel")] = _load(
-            urdf_path(AxolModel.MOBILE, jelly="parcel")
-        )
         # The parcel gripper's models, on either Jelly: the same head, no
         # wrist cameras.
         cls.parcel = _load(urdf_path(AxolModel.MOBILE, gripper="parcel"))
-        cls.parcel_jelly = _load(
-            urdf_path(AxolModel.MOBILE, gripper="parcel", jelly="parcel")
-        )
+        cls.parcel_jelly = _load(urdf_path(AxolModel.MOBILE, jelly="parcel"))
         for urdf in (*cls.models.values(), cls.parcel, cls.parcel_jelly):
             urdf.update_cfg({n: 0.0 for n in urdf.actuated_joint_names})
 

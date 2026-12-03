@@ -155,9 +155,10 @@ _URDF_FILES: dict[AxolModel, str] = {
 # hinged plate in place of the parallel gripper and its wrist camera.
 _PARCEL_URDF = "axol_jelly_parcel.urdf"
 # Axol on the parcel Jelly (JellyConfig.design = "parcel"): a smaller base on
-# the same lift, with the head camera, one model per gripper as on Jelly.
+# the same lift, with the head camera and the parcel grippers. It is the one
+# model of that base, whatever the gripper setting says: the gripper setting
+# still picks how the grippers are driven (box mode, arm stow, the hardware).
 _PARCEL_JELLY_URDF = "axol_parcel_jelly.urdf"
-_PARCEL_JELLY_PARCEL_URDF = "axol_parcel_jelly_parcel.urdf"
 
 # The Jelly designs ``JellyConfig.design`` can name: the standard Jelly, and
 # the parcel Jelly (a smaller base with a housing behind the lift).
@@ -252,11 +253,12 @@ def urdf_path(
 ) -> Path:
     """The bundled URDF for ``model`` (meshes resolve relative to :data:`URDF_DIR`).
 
-    On the mobile Axol, ``jelly`` (``JellyConfig.design``) selects the
-    standard or the parcel Jelly's models, and on either ``gripper``
-    (``AxolConfig.gripper``) selects the parcel-gripper model, the same for
-    both parcel grippers. The other versions have one URDF each, with the
-    parallel gripper.
+    On the mobile Axol, ``jelly`` (``JellyConfig.design``) selects the parcel
+    Jelly's one model, which shows the parcel gripper whichever gripper
+    drives it; on the standard Jelly,
+    ``gripper`` (``AxolConfig.gripper``) selects the parcel-gripper model,
+    the same for both parcel grippers. The other versions have one URDF
+    each, with the parallel gripper.
 
     Every version but ``CLASSIC`` is one full model — IK, the viewers and
     physics simulators all load it: every moving part (the Jelly base and
@@ -267,12 +269,9 @@ def urdf_path(
     fitted ``<ik_collision>`` boxes and capsules instead.
     """
     if AxolModel(model) is AxolModel.MOBILE:
-        parcel = is_parcel_gripper(gripper)
         if normalize_jelly_design(jelly) == "parcel":
-            return URDF_DIR / (
-                _PARCEL_JELLY_PARCEL_URDF if parcel else _PARCEL_JELLY_URDF
-            )
-        if parcel:
+            return URDF_DIR / _PARCEL_JELLY_URDF
+        if is_parcel_gripper(gripper):
             return URDF_DIR / _PARCEL_URDF
     return URDF_DIR / _URDF_FILES[AxolModel(model)]
 
