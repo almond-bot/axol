@@ -200,6 +200,7 @@ The `calibration` metadata says what was used:
 | `<camera>.extrinsics` | The source of each camera's mount. |
 | `joint_offsets_rad` | The camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets) added to every arm joint position in `/joint_states`, `/tf` and `/ee_pose`, in radians by joint name, as JSON. Subtract them to get the raw readings. `{}` when none were added. |
 | `intrinsics_validation`, `intrinsics_validation_id` | `PASS` or `FAIL` from the calibration's check of the factory intrinsics and head stereo, and that calibration's ID. Empty when no calibration was used. |
+| `proprioception` | `PASS` or `FAIL` from the calibration's [arm accuracy check](/operations/camera-calibration#arm-accuracy-check). The numbers are in the attached `camera_calibration.json`. Empty when no calibration was used. |
 
 ### Frames
 

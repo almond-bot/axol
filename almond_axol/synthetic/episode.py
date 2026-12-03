@@ -117,6 +117,12 @@ _LENS_B = {
     "left_wrist": (0.24, 0.74, 0.37, 1.0, 1.02, 180, 42, 26, 9, 13, 1510),
     "right_wrist": (0.22, 0.69, 0.34, 1.0, 0.96, 170, 40, 24, 8, 12, 1430),
 }
+# The calibration's arm accuracy check, per arm: views, translation RMSE
+# (mm), rotation RMSE (deg), translation p95 and max (mm), rotation max (deg).
+_ARM_ACCURACY = {
+    "left": (24, 3.42, 0.61, 5.83, 6.91, 1.07),
+    "right": (22, 2.95, 0.54, 5.12, 6.18, 0.96),
+}
 # Arm ready poses (URDF joint values), comfortably inside every joint limit.
 READY = {
     "left": (1.12, -0.91, -1.36, 1.79, -1.29, -0.75, 1.09),
@@ -304,7 +310,11 @@ class Rig:
 
     def __init__(self, work: Path, options: SyntheticOptions) -> None:
         from ..camera_calibration.board import BoardConfig
-        from ..camera_calibration.checks import ProcedureLimits, intrinsics_validation
+        from ..camera_calibration.checks import (
+            ProcedureLimits,
+            intrinsics_validation,
+            proprioception,
+        )
         from ..camera_calibration.file import document, parse, transform_entry, utc_text
         from ..recording.mcap.mounts import resolve
 
@@ -389,6 +399,27 @@ class Rig:
             },
             cameras=list(_LENS_B),
         )
+        _, accuracy = proprioception(
+            ProcedureLimits(),
+            {
+                side: dict(
+                    zip(
+                        (
+                            "sample_count",
+                            "translation_rmse_mm",
+                            "rotation_rmse_deg",
+                            "translation_p95_mm",
+                            "translation_max_mm",
+                            "rotation_max_deg",
+                        ),
+                        values,
+                        strict=True,
+                    ),
+                    measurement_point=f"{side}_tcp",
+                )
+                for side, values in _ARM_ACCURACY.items()
+            },
+        )
         board = BoardConfig().resolved()
         self.calibration_doc = document(
             robot_serial=options.robot_serial,
@@ -406,6 +437,7 @@ class Rig:
             joint_zero=zero_ids,
             joint_offsets_rad=dict(_JOINT_OFFSETS),
             intrinsics_validation=validation,
+            proprioception=accuracy,
             synthetic=True,
         )
         truth = parse(

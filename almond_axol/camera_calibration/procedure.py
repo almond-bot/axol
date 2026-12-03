@@ -9,8 +9,11 @@
    on its own for the repeatability check.
 4. Check the factory intrinsics and head stereo on Recording B, each view
    fitted on its own with the factory values held fixed.
-5. Write the evidence package; on PASS, the calibration file. Both carry
-   the factory intrinsics check's numbers and its PASS or FAIL.
+5. Check each arm's accuracy on Recording B: its tool point from the joints
+   against where the head camera measures it (:func:`.checks.arm_accuracy`).
+6. Write the evidence package; on PASS, the calibration file. Both carry
+   the factory intrinsics check's and the arm accuracy check's numbers and
+   their PASS or FAIL.
 
 The same code runs on recordings from a robot and from the sim.
 """
@@ -27,10 +30,12 @@ from typing import Any
 import numpy as np
 
 from .board import Board
+from ..constants import GRIPPER_TIP_OFFSET, is_parcel_gripper
 from .checks import (
     Outcome,
     ProcedureLimits,
     Rig,
+    arm_accuracy,
     camera_errors,
     cross_camera,
     intrinsics_validation,
@@ -100,6 +105,27 @@ class SessionResult:
     intrinsics: dict[str, Any] = field(default_factory=dict)
     # Fitted joint offsets (rad) by joint name: corrected = reading + offset.
     joint_offsets: dict[str, float] = field(default_factory=dict)
+    # The arm accuracy check's block (see checks.arm_accuracy).
+    proprioception: dict[str, Any] = field(default_factory=dict)
+
+
+def tool_points(tree: Any, gripper: str) -> dict[str, tuple[str, np.ndarray]]:
+    """``{side: (frame name, tool point in <side>_w2)}``: the TCP the Axol
+    SDK and the recorder use, or the gripper mount for a parcel gripper,
+    which has no TCP."""
+    out: dict[str, tuple[str, np.ndarray]] = {}
+    for side in ("left", "right"):
+        mount = f"{side}_gripper"
+        if not tree.has_link(mount):
+            continue
+        pose = tree.fk(f"{side}_w2", mount, {})
+        if is_parcel_gripper(gripper):
+            out[side] = (mount, pose)
+            continue
+        tip = np.eye(4)
+        tip[:3, 3] = GRIPPER_TIP_OFFSET
+        out[side] = (f"{side}_tcp", pose @ tip)
+    return out
 
 
 def specs_for(recording: Recording, tree: Any) -> dict[str, CameraSpec]:
@@ -301,6 +327,12 @@ def run(
         limits, lens_b=lens_b, counts_b=counts_b, cross_b=cross_b, cameras=cameras
     )
     outcome.checks.extend(intrinsics_checks)
+    progress("Checking each arm's accuracy on Recording B")
+    gripper = str(rec_a.metadata.get("robot", {}).get("gripper") or "")
+    arm_checks, proprioception = arm_accuracy(
+        limits, rig, rec_b, board, tool_points(tree, gripper)
+    )
+    outcome.checks.extend(arm_checks)
     same_mode = rec_a.intrinsics == rec_b.intrinsics
     outcome.add(
         "image mode",
@@ -349,6 +381,7 @@ def run(
         joint_zero=zero,
         joint_offsets_rad=offsets_a,
         intrinsics_validation=validation,
+        proprioception=proprioception,
     )
     # A session that fitted nothing has no transforms, so no file to write.
     file_in_package = (
@@ -409,6 +442,7 @@ def run(
             for camera, data in rec_a.intrinsics.items()
         },
         "intrinsics_validation": validation,
+        "proprioception": proprioception,
         "transforms": {
             "convention": (
                 "child pose in parent: translation in metres, unit quaternion "
@@ -442,7 +476,8 @@ def run(
                 "recording_id": rec_b.recording_id,
                 "sha256": rec_b.sha256,
                 "used_for": (
-                    "checking, the factory intrinsics check and the repeatability fit"
+                    "checking, the factory intrinsics check, the arm accuracy "
+                    "check and the repeatability fit"
                 ),
             },
         },
@@ -482,8 +517,8 @@ def run(
             f"{locked['locked_at']} (locked_A.json, SHA-256 {locked_sha}) before "
             "Recording B was examined. Recording B was used only to check them, "
             "to check the factory intrinsics and head stereo with those values "
-            "held fixed, and for the separate repeatability fit; its values "
-            "replace nothing."
+            "held fixed, to check each arm's accuracy, and for the separate "
+            "repeatability fit; its values replace nothing."
         ),
         "calibration_file": file_in_package.name if file_in_package else None,
         "notes": notes,
@@ -502,6 +537,7 @@ def run(
         notes,
         validation,
         offsets_a,
+        proprioception,
     )
 
 

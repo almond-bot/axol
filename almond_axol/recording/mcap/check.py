@@ -610,6 +610,17 @@ def _check_calibration(
         )
     elif calibration.get("calibration_id"):
         add(None, "factory intrinsics", "the calibration has no intrinsics check")
+    accuracy = calibration.get("proprioception", "")
+    if accuracy in ("PASS", "FAIL"):
+        add(
+            True if accuracy == "PASS" else None,
+            "arm accuracy",
+            f"calibration {calibration.get('calibration_id')} "
+            + ("passed" if accuracy == "PASS" else "failed")
+            + " its arm accuracy check",
+        )
+    elif calibration.get("calibration_id"):
+        add(None, "arm accuracy", "the calibration has no arm accuracy check")
     add(
         bool(calibration.get("tf_sources")),
         "calibration tf_sources",

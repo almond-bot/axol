@@ -518,8 +518,93 @@ class ProcedureTest(unittest.TestCase):
         self.assertGreater(errors["left_wrist"]["p95_px"], 0.5)
         self.assertLess(errors["right_wrist"]["p95_px"], 0.01)
 
+    def test_arm_accuracy_with_the_true_values(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            Rig,
+            arm_accuracy,
+        )
+        from almond_axol.camera_calibration.procedure import tool_points
+
+        tools = tool_points(self.tree, "parallel")
+        self.assertEqual(
+            {s: n for s, (n, _) in tools.items()},
+            {
+                "left": "left_tcp",
+                "right": "right_tcp",
+            },
+        )
+        self.assertEqual(tool_points(self.tree, "parcel_v1")["left"][0], "left_gripper")
+        limits = ProcedureLimits(arm_samples=1)
+        rig = Rig(self.tree, self.truth, self.stereo)
+        checks, block = arm_accuracy(limits, rig, self.recording, self.board, tools)
+        self.assertEqual(block["result"], "PASS")
+        self.assertEqual(len(checks), 4)
+        for side in ("left", "right"):
+            r = block["results"][side]
+            self.assertEqual(r["coordinate_frame"], "root")
+            self.assertEqual(
+                r["sample_count"], len(self.recording.frames[f"{side}_wrist"])
+            )
+            # Only the solvers' own tolerance.
+            self.assertLess(r["translation_rmse_mm"], 0.05, side)
+            self.assertLess(r["rotation_rmse_deg"], 0.01, side)
+
+    def test_arm_accuracy_sees_joints_that_read_off(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            Rig,
+            arm_accuracy,
+        )
+        from almond_axol.camera_calibration.procedure import tool_points
+
+        tools = tool_points(self.tree, "parallel")
+        limits = ProcedureLimits(arm_samples=1, arm_translation_rmse_mm=5.0)
+        # The joints read off and the checks don't add the offsets.
+        rig = Rig(self.tree, self.truth, self.stereo)
+        checks, block = arm_accuracy(
+            limits, rig, self.offset_recording, self.board, tools
+        )
+        self.assertGreater(block["results"]["right"]["translation_rmse_mm"], 5.0)
+        self.assertEqual(block["results"]["right"]["result"], "FAIL")
+        self.assertEqual(block["result"], "FAIL")
+        self.assertIn(False, [c.passed for c in checks])
+        # With the offsets, the tool point is where it is measured.
+        rig = Rig(self.tree, self.truth, self.stereo, self.offsets)
+        _, block = arm_accuracy(limits, rig, self.offset_recording, self.board, tools)
+        self.assertLess(block["results"]["right"]["translation_rmse_mm"], 0.05)
+        self.assertEqual(block["result"], "PASS")
+
 
 class JudgeTest(unittest.TestCase):
+    def test_the_arm_accuracy_limits(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            arm_stats,
+            proprioception,
+        )
+
+        good = arm_stats("left_tcp", [2.0, 3.0] * 6, [0.4, 0.5] * 6)
+        self.assertAlmostEqual(good["translation_rmse_mm"], np.sqrt(6.5))
+        checks, block = proprioception(
+            ProcedureLimits(),
+            {
+                "left": good,
+                "right": arm_stats("right_tcp", [12.0] * 12, [1.0] * 12),
+            },
+        )
+        self.assertEqual(block["results"]["left"]["result"], "PASS")
+        self.assertEqual(block["results"]["right"]["result"], "FAIL")
+        self.assertEqual(block["result"], "FAIL")
+        self.assertEqual(block["limits"]["translation_rmse_mm"], 10.0)
+        self.assertEqual(block["limits"]["rotation_rmse_deg"], 5.0)
+        # Too few views fails even with small errors.
+        _, block = proprioception(
+            ProcedureLimits(), {"left": arm_stats("left_tcp", [1.0] * 3, [0.1] * 3)}
+        )
+        self.assertEqual(block["result"], "FAIL")
+        self.assertEqual(len(checks), 4)
+
     def test_every_limit_is_judged(self) -> None:
         from almond_axol.camera_calibration.checks import ProcedureLimits, judge
 

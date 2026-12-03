@@ -202,6 +202,14 @@ class FileTest(unittest.TestCase):
         after = datetime(2026, 12, 25, tzinfo=UTC)
         self.assertIn("expired on 2026-12-24", loaded.problem_for("HUB1", now=after))
         self.assertIsNone(calfile.load(Path(directory) / "missing.json"))
+        self.assertEqual(loaded.proprioception, "")
+
+    def test_arm_accuracy_block(self) -> None:
+        block = {"result": "FAIL", "results": {"left": {"translation_rmse_mm": 12.0}}}
+        raw = json.dumps(self._doc(proprioception=block)).encode()
+        loaded = calfile.parse(raw, Path("camera_calibration.json"))
+        self.assertEqual(loaded.proprioception, "FAIL")
+        self.assertEqual(loaded.proprioception_block, block)
 
     def test_broken_files(self) -> None:
         path = Path("x.json")

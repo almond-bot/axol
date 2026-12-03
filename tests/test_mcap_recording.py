@@ -2745,6 +2745,12 @@ class SyntheticCalibrationTest(unittest.TestCase):
         self.assertTrue(calibration.joint_offsets)
         self.assertLessEqual(set(calibration.joint_offsets), arm)
         self.assertIn("board", doc)
+        # The arm accuracy check, per arm at its tool point.
+        self.assertEqual(calibration.proprioception, "PASS")
+        results = calibration.proprioception_block["results"]
+        self.assertEqual(set(results), {"left", "right"})
+        self.assertEqual(results["left"]["measurement_point"], "left_tcp")
+        self.assertEqual(results["left"]["coordinate_frame"], "root")
 
 
 class EpisodeMetadataTest(unittest.TestCase):

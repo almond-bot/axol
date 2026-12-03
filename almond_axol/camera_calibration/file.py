@@ -30,6 +30,9 @@ whose camera has since been swapped is not used. ``due_at`` (optional) is when
 the calibration expires: after it, the file is not used.
 ``intrinsics_validation`` (optional) is the factory intrinsics check's numbers
 and its ``result`` (``PASS`` or ``FAIL``); episodes record the result.
+``proprioception`` (optional) is the arm accuracy check's numbers per arm
+(the tool point from the joints against where it was measured, as RMSE in mm
+and degrees) and its ``result``; episodes record the result.
 ``joint_offsets_rad`` (optional) is a zero offset per arm joint, by its
 ``/joint_states`` name: corrected position = reported position + offset. The
 wrist camera mounts were fitted with them, so the recorder applies them to
@@ -106,6 +109,10 @@ class CameraCalibration:
     # file's whole ``intrinsics_validation`` block; empty when it has none.
     intrinsics_validation: str = ""
     intrinsics_validation_block: Mapping[str, Any] = field(default_factory=dict)
+    # The arm accuracy check's result (``PASS`` or ``FAIL``), with the
+    # file's whole ``proprioception`` block; empty when it has none.
+    proprioception: str = ""
+    proprioception_block: Mapping[str, Any] = field(default_factory=dict)
     # Joint offsets (rad) by /joint_states name: corrected = reported + offset.
     joint_offsets: Mapping[str, float] = field(default_factory=dict)
 
@@ -265,6 +272,7 @@ def parse(raw: bytes, path: Path) -> CameraCalibration:
         joint_zero=_joint_zero(doc.get("joint_zero")),
         joint_offsets=_joint_offsets(doc.get("joint_offsets_rad"), path),
         **_intrinsics_validation(doc.get("intrinsics_validation")),
+        **_block("proprioception", doc.get("proprioception")),
     )
 
 
@@ -296,12 +304,18 @@ def _joint_offsets(value: Any, path: Path) -> dict[str, float]:
 
 def _intrinsics_validation(value: Any) -> dict[str, Any]:
     """The ``intrinsics_validation`` fields of a parsed file."""
+    return _block("intrinsics_validation", value)
+
+
+def _block(name: str, value: Any) -> dict[str, Any]:
+    """A checked block's fields of a parsed file: ``name`` (its ``result``,
+    ``PASS`` or ``FAIL``) and ``<name>_block`` (the whole block)."""
     if not isinstance(value, Mapping):
         return {}
     result = value.get("result")
     return {
-        "intrinsics_validation": result if result in ("PASS", "FAIL") else "",
-        "intrinsics_validation_block": dict(value),
+        name: result if result in ("PASS", "FAIL") else "",
+        f"{name}_block": dict(value),
     }
 
 

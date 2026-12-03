@@ -793,6 +793,9 @@ def calibration_metadata(
             if used is not None and used.intrinsics_validation
             else ""
         ),
+        # The calibration's check of each arm's tool point against where it
+        # was measured (PASS or FAIL; empty as for intrinsics_validation).
+        "proprioception": used.proprioception if used is not None else "",
         "intrinsics_id": digest.hexdigest()[:16],
         "intrinsics_date": (iso_utc(int(newest * 1e9)) if newest is not None else ""),
         "head_stereo": scene.stereo_source or "CAD baseline from the URDF",

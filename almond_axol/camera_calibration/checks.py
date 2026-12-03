@@ -20,6 +20,11 @@ other eye's view through the factory stereo transform. The repeatability
 check fits Recording B on its own and compares it with A; A's values are
 never replaced.
 
+The arm accuracy check (:func:`arm_accuracy`) compares each arm's tool
+point from its joints with where it is measured on Recording B: the head
+camera's two eyes place the board, and each wrist view of it places the wrist
+camera and, through its fitted mount, the tool point.
+
 The factory intrinsics check (:func:`intrinsics_validation`) tests each
 lens on its own: the board's pose is fitted to each of Recording B's views
 separately with the factory lens held fixed, so its errors include no joint
@@ -68,6 +73,11 @@ class ProcedureLimits:
     # A sanity bound on each fitted joint offset (not in the procedure): this
     # far means the joint was zeroed at the wrong place.
     max_joint_offset_deg: float = 5.0
+    # Arm accuracy (see arm_accuracy): the RMS distance between each arm's
+    # tool point from its joints and where the head camera measures it.
+    arm_translation_rmse_mm: float = 10.0
+    arm_rotation_rmse_deg: float = 5.0
+    arm_samples: int = 10
 
 
 @dataclass
@@ -173,18 +183,25 @@ class Rig:
         return self.tree.fk("root", f"{side}_w2", joints) @ self.mounts[key]
 
 
-def placements(rig: Rig, recording: Recording, board: Board) -> dict[int, np.ndarray]:
-    """Each table placement's board pose in root, from the wrist views with
-    the locked mounts (refined by least squares over all their corners)."""
+def placements(
+    rig: Rig,
+    recording: Recording,
+    board: Board,
+    cameras: Iterable[str] = ("left_wrist", "right_wrist"),
+) -> dict[int, np.ndarray]:
+    """Each table placement's board pose in root, from ``cameras``' views
+    with the locked values (refined by least squares over all their corners).
+
+    The default, the wrist views, places the board through the arms. The
+    head's two eyes place it with no arm involved.
+    """
     from scipy.optimize import least_squares
 
     from .solve import _exp
 
     out: dict[int, np.ndarray] = {}
-    for key in ("left_wrist", "right_wrist"):
-        pass
     groups: dict[int, list[Frame]] = {}
-    for key in ("left_wrist", "right_wrist"):
+    for key in cameras:
         for frame in recording.frames.get(key, []):
             if frame.phase == "table":
                 groups.setdefault(frame.placement, []).append(frame)
@@ -758,5 +775,136 @@ def intrinsics_validation(
         },
         "cameras": per_camera,
         **({"head_pair": head_pair} if head_pair is not None else {}),
+    }
+    return checks, block
+
+
+def arm_accuracy(
+    limits: ProcedureLimits,
+    rig: Rig,
+    recording: Recording,
+    board: Board,
+    tools: Mapping[str, tuple[str, np.ndarray]],
+) -> tuple[list[Check], dict[str, Any]]:
+    """Each arm's tool point from its joints against where it is measured,
+    on Recording B with A's values held fixed.
+
+    The head camera's two eyes place the board on the table, with no arm
+    involved (:func:`placements`). Each wrist view's board pose, fitted with
+    the factory lens alone (:func:`view_pose`), then gives where the wrist
+    camera is, and the camera's fitted mount carries that to the tool point.
+    The joints give the other tool pose: the readings plus the joint offsets,
+    through the URDF. ``tools`` is ``{side: (frame name, tool point in
+    <side>_w2)}``. Returns the per-arm checks and the block saved with the
+    calibration (:func:`proprioception`).
+    """
+    places = placements(rig, recording, board, cameras=("head_left", "head_right"))
+    stats: dict[str, dict[str, Any]] = {}
+    for side, (point, tool) in tools.items():
+        key = f"{side}_wrist"
+        mount = rig.mounts.get(key)
+        lens = recording.lenses.get(key)
+        if mount is None or lens is None:
+            continue
+        # The tool point in the wrist camera's frame.
+        in_camera = np.linalg.inv(mount) @ tool
+        mm: list[float] = []
+        deg: list[float] = []
+        for frame in recording.frames.get(key, []):
+            place = places.get(frame.placement)
+            if frame.phase != "table" or place is None:
+                continue
+            seen = view_pose(
+                lens, board.points[frame.detection.ids], frame.detection.pixels
+            )
+            if seen is None:
+                continue
+            measured = place @ np.linalg.inv(seen) @ in_camera
+            predicted = rig.camera(key, frame.joints) @ in_camera
+            d_mm, d_deg = change(predicted, measured)
+            mm.append(d_mm)
+            deg.append(d_deg)
+        stats[side] = arm_stats(point, mm, deg)
+    return proprioception(limits, stats)
+
+
+def arm_stats(point: str, mm: Iterable[float], deg: Iterable[float]) -> dict[str, Any]:
+    """One arm's numbers for :func:`proprioception` from its per-view tool
+    point errors (mm and degrees)."""
+    t = np.asarray(list(mm), dtype=float)
+    r = np.asarray(list(deg), dtype=float)
+    n = len(t)
+    return {
+        "measurement_point": point,
+        "sample_count": n,
+        "translation_rmse_mm": float(np.sqrt(np.mean(t**2))) if n else math.nan,
+        "rotation_rmse_deg": float(np.sqrt(np.mean(r**2))) if n else math.nan,
+        "translation_p95_mm": float(np.percentile(t, 95)) if n else math.nan,
+        "translation_max_mm": float(t.max()) if n else math.nan,
+        "rotation_max_deg": float(r.max()) if n else math.nan,
+    }
+
+
+def proprioception(
+    limits: ProcedureLimits, stats: Mapping[str, Mapping[str, Any]]
+) -> tuple[list[Check], dict[str, Any]]:
+    """The arm accuracy checks and the ``proprioception`` block, from each
+    arm's :func:`arm_stats`."""
+    L = limits
+    checks: list[Check] = []
+    results: dict[str, Any] = {}
+    for side, s in stats.items():
+        n = int(s["sample_count"])
+        t_rmse = float(s["translation_rmse_mm"])
+        r_rmse = float(s["rotation_rmse_deg"])
+        own = [
+            Check(
+                "arm accuracy: translation RMSE",
+                f"{side} arm",
+                f"{t_rmse:.2f} mm over {n} views",
+                f"<= {L.arm_translation_rmse_mm} mm, >= {L.arm_samples} views",
+                n >= L.arm_samples and t_rmse <= L.arm_translation_rmse_mm,
+            ),
+            Check(
+                "arm accuracy: rotation RMSE",
+                f"{side} arm",
+                f"{r_rmse:.3f} deg over {n} views",
+                f"<= {L.arm_rotation_rmse_deg} deg, >= {L.arm_samples} views",
+                n >= L.arm_samples and r_rmse <= L.arm_rotation_rmse_deg,
+            ),
+        ]
+        checks += own
+        results[side] = {
+            "coordinate_frame": "root",
+            "measurement_point": s["measurement_point"],
+            "reference": (
+                "The calibration board on the table, placed by the head camera's "
+                "two eyes and seen by the wrist camera."
+            ),
+            "sample_count": n,
+            "translation_rmse_mm": _finite(t_rmse, 3),
+            "rotation_rmse_deg": _finite(r_rmse, 3),
+            "translation_p95_mm": _finite(s.get("translation_p95_mm"), 3),
+            "translation_max_mm": _finite(s.get("translation_max_mm"), 3),
+            "rotation_max_deg": _finite(s.get("rotation_max_deg"), 3),
+            "result": "PASS" if all(c.passed for c in own) else "FAIL",
+        }
+    passed = bool(results) and all(v["result"] == "PASS" for v in results.values())
+    block: dict[str, Any] = {
+        "result": "PASS" if passed else "FAIL",
+        "recording": "B",
+        "method": (
+            "Wrist camera pose measured from the calibration board, carried to "
+            "the tool point by the fitted camera mount, compared with the tool "
+            "point from the joints. The joints are the readings plus the joint "
+            "offsets, through the URDF. The values were fitted on Recording A "
+            "and are checked on Recording B."
+        ),
+        "limits": {
+            "translation_rmse_mm": L.arm_translation_rmse_mm,
+            "rotation_rmse_deg": L.arm_rotation_rmse_deg,
+            "sample_count": L.arm_samples,
+        },
+        "results": results,
     }
     return checks, block

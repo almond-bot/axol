@@ -112,7 +112,7 @@ A calibration passes only if every check passes:
 | Distance from CAD | 25 mm and 6 degrees or less | Each camera |
 | [Joint offset](#joint-offsets) | 5 degrees or less | Each fitted arm joint |
 
-The [factory intrinsics check](#factory-intrinsics-check) must pass too.
+The [factory intrinsics check](#factory-intrinsics-check) and the [arm accuracy check](#arm-accuracy-check) must pass too.
 
 Change a limit with `--checks.<name>`, for example `--checks.median_px 0.8`. The reprojection RMS and the head camera's epipolar residual are reported but not judged.
 
@@ -126,6 +126,7 @@ When every check passes, the tool saves the calibration to `~/.almond/camera_cal
 | Repeatability or distance from CAD | Check the camera mounts are tight, then calibrate again. |
 | Joint offset | Zero that arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |
 | Factory intrinsics | Clean the lens, check the board, and calibrate again. If the same camera fails again, contact Almond support. |
+| Arm accuracy | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the same arm fails again, contact Almond support. |
 
 ### Joint offsets
 
@@ -153,15 +154,33 @@ Each camera's lens values and the head camera's stereo transform come from the c
 
 The numbers and `PASS` or `FAIL` are saved as `intrinsics_validation` in `package.json` and in the calibration file. Episodes record the result in their `calibration` metadata.
 
+### Arm accuracy check
+
+Each calibration checks how well the joints place each gripper's tool point (`left_tcp` and `right_tcp`). It uses Recording B, with the values from Recording A held fixed:
+
+- The head camera's two eyes find where the board lies on the table. The arms play no part in this.
+- Each wrist camera's view of the board gives where that camera is. The camera's fitted mount then gives where the tool point is.
+- The joints give the tool point too: the joint readings plus the joint offsets, through the URDF.
+
+The check compares the two tool poses in the `root` frame, over every wrist view in Recording B.
+
+| Check | Limit | Applies to |
+|---|---|---|
+| Tool point error, RMS | 10 mm or less | Each arm |
+| Tool rotation error, RMS | 5 degrees or less | Each arm |
+| Wrist views | 10 or more | Each arm |
+
+The numbers and `PASS` or `FAIL` are saved as `proprioception` in `package.json` and in the calibration file. Each arm's entry lists the frame, the tool point, the number of views, and the RMS, 95th percentile and largest errors. Episodes record the result in their `calibration` metadata.
+
 Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `E66138528F2B3F2A-20261201-01`, and a due date 30 days later (`--valid_days`). Its evidence package is a folder named by the ID, in `~/.almond/camera_calibration/`. The package is kept whether the calibration passed or failed. It holds:
 
 | File | Contents |
 |---|---|
-| `package.json` | The robot, cameras, board, image mode, each part's hardware ID and firmware, the joint zeroing each arm was on, lens values, the factory intrinsics check, every transform, the joint offsets, both recordings with their IDs and SHA-256, every metric and check, and PASS or FAIL. |
+| `package.json` | The robot, cameras, board, image mode, each part's hardware ID and firmware, the joint zeroing each arm was on, lens values, the factory intrinsics check, the arm accuracy check, every transform, the joint offsets, both recordings with their IDs and SHA-256, every metric and check, and PASS or FAIL. |
 | `recording_A.mcap`, `recording_B.mcap` | The two recordings: every camera, the joints and the head camera's IMU. |
 | `corners_A.json`, `corners_B.json` | The board corners found in every frame that was examined, with its timestamp. |
 | `locked_A.json` | The values fitted on Recording A, saved before Recording B was examined. |
-| `camera_calibration.json` | The calibration file the session wrote, with `pass` or `fail` and the factory intrinsics check. |
+| `camera_calibration.json` | The calibration file the session wrote, with `pass` or `fail`, the factory intrinsics check and the arm accuracy check. |
 
 Keep each package with the episodes recorded under that calibration.
 
