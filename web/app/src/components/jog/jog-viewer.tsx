@@ -33,6 +33,7 @@ import {
   MeshBasicMaterial,
   MeshStandardMaterial,
   Object3D,
+  Plane,
   Quaternion,
   Sphere,
   Vector3,
@@ -57,7 +58,9 @@ import {
   type JogState,
 } from "@/lib/jog"
 import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
+import { MapPoints } from "@/components/lidar/map-points"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
+import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
 
 const PLAN_COLOR = "#ff9a3c"
 const PATH_COLOR = "#eff483"
@@ -242,11 +245,76 @@ function TorsoFrame({ robot, children }: { robot: URDFRobot; children: React.Rea
   )
 }
 
-/** What the view needs to draw the live lidar scan. */
+/** What the view needs to draw the live lidar scan, and the map if shown. */
 export interface JogLidar {
   cloud: LidarCloud
   settings: LidarSettings
   mount: LidarMount | null
+  map: LidarMap | null
+}
+
+const MAP_TAU = 0.08
+
+/**
+ * The lidar map around the base: it sits where the robot's pose on the map
+ * says, so the base stays put in the view and the map moves under it. Points
+ * above the lidar's **Hide above** height are clipped, like the live scan.
+ */
+function MapLayer({ map, hideAbove }: { map: LidarMap; hideAbove: number }) {
+  const group = useRef<Group>(null)
+  const clip = useMemo(() => [new Plane()], [])
+  const state = useRef({
+    target: new Matrix4(),
+    tPos: new Vector3(),
+    tQuat: new Quaternion(),
+    scale: new Vector3(),
+    pos: new Vector3(),
+    quat: new Quaternion(),
+    one: new Vector3(1, 1, 1),
+    up: new Vector3(),
+    point: new Vector3(),
+    started: false,
+  })
+  useFrame((three, delta) => {
+    const g = group.current
+    const s = state.current
+    if (!g) return
+    const m = map.pose?.m
+    g.visible = Boolean(m)
+    if (!m) {
+      s.started = false
+      return
+    }
+    // Ease toward the newest pose, so the map glides between lidar frames.
+    poseMatrix(m, s.target).decompose(s.tPos, s.tQuat, s.scale)
+    if (!s.started) {
+      s.pos.copy(s.tPos)
+      s.quat.copy(s.tQuat)
+      s.started = true
+    } else {
+      const a = 1 - Math.exp(-Math.min(delta, 0.1) / MAP_TAU)
+      s.pos.lerp(s.tPos, a)
+      s.quat.slerp(s.tQuat, a)
+      // The view draws on demand: keep drawing until the map catches up.
+      if (s.pos.distanceToSquared(s.tPos) > 1e-8 || 1 - Math.abs(s.quat.dot(s.tQuat)) > 1e-9)
+        three.invalidate()
+    }
+    // The map in the base's frame: T_base_map, the inverse of the pose.
+    g.matrix.compose(s.pos, s.quat, s.one).invert()
+    g.matrixWorldNeedsUpdate = true
+    // Keep the map below Hide above, measured from the base's floor.
+    const base = g.parent?.matrixWorld
+    if (base) {
+      s.up.setFromMatrixColumn(base, 2).normalize()
+      s.point.setFromMatrixPosition(base).addScaledVector(s.up, hideAbove)
+      clip[0].setFromNormalAndCoplanarPoint(s.up.negate(), s.point)
+    }
+  })
+  return (
+    <group ref={group} matrixAutoUpdate={false} visible={false}>
+      <MapPoints map={map} clip={clip} />
+    </group>
+  )
 }
 
 /**
@@ -265,6 +333,7 @@ function LidarLayer({ robot, lidar }: { robot: URDFRobot; lidar: JogLidar }) {
   if (!base) return null
   return (
     <group ref={group} matrixAutoUpdate={false}>
+      {lidar.map && <MapLayer map={lidar.map} hideAbove={lidar.settings.hideAbove} />}
       <LidarPoints cloud={lidar.cloud} settings={lidar.settings} />
       {lidar.mount && <LidarMarker mount={lidar.mount} />}
     </group>
@@ -603,7 +672,11 @@ const SceneCanvas = memo(function SceneCanvas({
         far: view.radius * 60,
       }}
       gl={{ antialias: true, preserveDrawingBuffer: true }}
-      onCreated={({ gl }) => gl.setClearColor("#0d0d0f", 1)}
+      onCreated={({ gl }) => {
+        gl.setClearColor("#0d0d0f", 1)
+        // The map hides its points above Hide above with a clipping plane.
+        gl.localClippingEnabled = true
+      }}
     >
       <hemisphereLight args={["#f4f6f8", "#2a2d33", 1.15]} />
       <directionalLight position={[3, 5, 2]} intensity={1.5} />

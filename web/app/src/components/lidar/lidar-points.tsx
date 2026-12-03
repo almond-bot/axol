@@ -5,25 +5,9 @@
  */
 import { useEffect, useMemo, useRef } from "react"
 import { useFrame, useThree } from "@react-three/fiber"
-import { BufferAttribute, BufferGeometry, CanvasTexture, MathUtils, type Texture } from "three"
+import { BufferAttribute, BufferGeometry, MathUtils } from "three"
+import { discTexture } from "@/lib/disc-texture"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
-
-let disc: Texture | null = null
-
-/** A soft-edged white disc, so points draw round instead of square. */
-function discTexture(): Texture {
-  if (disc) return disc
-  const size = 64
-  const canvas = document.createElement("canvas")
-  canvas.width = canvas.height = size
-  const ctx = canvas.getContext("2d")!
-  ctx.beginPath()
-  ctx.arc(size / 2, size / 2, size / 2 - 1, 0, Math.PI * 2)
-  ctx.fillStyle = "#ffffff"
-  ctx.fill()
-  disc = new CanvasTexture(canvas)
-  return disc
-}
 
 /**
  * The live scans, redrawn whenever a frame arrives or a setting changes.

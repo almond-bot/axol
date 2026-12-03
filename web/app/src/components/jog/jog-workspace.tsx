@@ -37,6 +37,7 @@ import { Select, SelectOption } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
 import { LidarControls } from "@/components/lidar/lidar-controls"
+import { MapToolbar } from "@/components/lidar/map-toolbar"
 import { useLidarConfigured, useLidarStream } from "@/lib/lidar-stream"
 import {
   lidarStatusLine,
@@ -44,6 +45,7 @@ import {
   saveLidarSettings,
   type LidarSettings,
 } from "@/lib/lidar"
+import { mapStatusLine } from "@/lib/lidar-map"
 import { CameraFeeds } from "@/components/camera-feeds"
 import type { SimRobot } from "@/components/sim-robot-picker"
 import { useToast } from "@/components/ui/toast"
@@ -105,6 +107,16 @@ const JOG_AXES = [
 ] as const
 
 type Mode = "sim" | "hardware"
+
+const JOG_MAP_KEY = "axolJogShowMap"
+
+function loadJogMap(): boolean {
+  try {
+    return localStorage.getItem(JOG_MAP_KEY) === "1"
+  } catch {
+    return false
+  }
+}
 
 type Edits = { epoch: string; poses: Partial<Record<JogArm, JogPose>> }
 
@@ -505,16 +517,38 @@ export default function JogWorkspace({
   const lidarAvailable = viewMode === "hardware" && lidarConfigured === true
   const [lidarOn, setLidarOn] = useState(true)
   const [lidarSettings, setLidarSettings] = useState<LidarSettings>(loadLidarSettings)
-  const { cloud: lidarCloud, status: lidarStatus } = useLidarStream(lidarAvailable && lidarOn)
+  // The lidar map around the robot, to build one while you drive.
+  const [mapOn, setMapOn] = useState(loadJogMap)
+  const toggleMap = (on: boolean) => {
+    setMapOn(on)
+    try {
+      localStorage.setItem(JOG_MAP_KEY, on ? "1" : "0")
+    } catch {
+      // Private mode or blocked storage: the choice lasts until reload.
+    }
+  }
+  const {
+    cloud: lidarCloud,
+    status: lidarStatus,
+    map: lidarMap,
+    mapStatus,
+    send: sendMap,
+  } = useLidarStream(lidarAvailable && lidarOn, 12000, { map: mapOn })
   const lidarMount = lidarStatus.mount
   const jogLidar = useMemo(
     () =>
       lidarAvailable && lidarOn
-        ? { cloud: lidarCloud, settings: lidarSettings, mount: lidarMount }
+        ? {
+            cloud: lidarCloud,
+            settings: lidarSettings,
+            mount: lidarMount,
+            map: mapOn ? lidarMap : null,
+          }
         : null,
-    [lidarAvailable, lidarOn, lidarCloud, lidarSettings, lidarMount]
+    [lidarAvailable, lidarOn, lidarCloud, lidarSettings, lidarMount, mapOn, lidarMap]
   )
   const lidarLine = lidarStatusLine(lidarStatus)
+  const mapLine = mapStatusLine(mapStatus)
   const executing = state?.execution ?? null
   // Edits and plans belong to one session and one arm pose: starting a new
   // session or finishing a move puts the targets back on the grippers.
@@ -863,6 +897,31 @@ export default function JogWorkspace({
                     </span>
                   )}
                 </div>
+                {lidarOn && (
+                  <div className="flex flex-col gap-2">
+                    <label
+                      className="flex items-center gap-3 text-xs text-white/55"
+                      title="Build a map as you drive, or find the robot on a saved map"
+                    >
+                      <Switch checked={mapOn} onChange={toggleMap} aria-label="Show map" />
+                      Show map
+                      {mapOn && (
+                        <span
+                          className={cn(
+                            "ml-auto flex items-center gap-1 text-right",
+                            mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
+                          )}
+                        >
+                          {mapLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
+                          {mapLine.text}
+                        </span>
+                      )}
+                    </label>
+                    {mapOn && (
+                      <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
+                    )}
+                  </div>
+                )}
                 {lidarOn && (
                   <LidarControls
                     settings={lidarSettings}
