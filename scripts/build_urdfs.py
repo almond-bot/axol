@@ -212,6 +212,11 @@ class Body:
     # The lift's travel per stage (m), for an export that leaves its lift
     # stages unbounded (None: the export's limits).
     lift_travel: float | None = None
+    # The lidar's optical origin, the origin of its point cloud: (parent
+    # link, xyz in m, rpy in rad) in the parent's frame. None: no lidar.
+    lidar: tuple[str, tuple[float, float, float], tuple[float, float, float]] | None = (
+        None
+    )
 
     @property
     def links(self) -> frozenset[str]:
@@ -225,6 +230,7 @@ class Body:
                 *(("world",) if self.lift_links else ()),
                 *(("base_x_link", "base_y_link") if self.planar else ()),
                 *((FLOOR_LINK,) if self.floor else ()),
+                *((LIDAR_LINK,) if self.lidar else ()),
             )
         )
 
@@ -402,6 +408,11 @@ PARCEL_JELLY = replace(
     wheel_offset=0.1835,
     # The export leaves the stages unbounded; they are Jelly's.
     lift_travel=0.34,
+    # The Mid-360 at the front of the deck, centred, its dome through the
+    # deck plate and tilted 8 degrees front down. From the CAD, in the
+    # export root's frame (the jelly link): its optical origin sits 14 mm
+    # below the top of the dome.
+    lidar=("jelly", (0.215231, 0.0, 0.163216), (0.0, np.radians(8.0), 0.0)),
 )
 
 # Axol on its own: the shoulder bar and head, nothing below them.
@@ -518,6 +529,7 @@ HEAD_PROJECTION_BEHIND_COVER = 0.007205
 
 # Frame at the ground under the robot (the export's root).
 FLOOR_LINK = "floor"
+LIDAR_LINK = "lidar"
 
 # One model serves IK, the viewers and physics simulators.
 MODEL_NOTE = (
@@ -576,6 +588,10 @@ SIM_BODY_NOTE = {
     ),
 }
 
+LIDAR_NOTE = (
+    "Lidar frame (lidar, Livox Mid-360): its optical origin, where its point "
+    "cloud is measured from (+x forward, +y left, +z up), {tilt}."
+)
 HEAD_CAMERA_NOTE = (
     "Head camera frames (head_camera_*_optical, ZED X Mini Wide): each lens's "
     "projection centre from Stereolabs' model, 7.2 mm behind its front cover."
@@ -1930,6 +1946,16 @@ def _inertial(element: ET.Element, mass: float, com: np.ndarray, tensor) -> None
 _VIRTUAL_MASS = 0.01
 
 
+def _lidar_note(body: Body) -> str:
+    """The header's sentence on the body's lidar frame."""
+    pitch = float(np.degrees(body.lidar[2][1]))
+    if abs(pitch) < 1e-6:
+        tilt = "level"
+    else:
+        tilt = f"tilted {abs(pitch):g} degrees front {'down' if pitch > 0 else 'up'}"
+    return LIDAR_NOTE.format(tilt=tilt)
+
+
 def _header(variant: Variant) -> str:
     """The generated file's header comment."""
     body = variant.body
@@ -1971,6 +1997,7 @@ def _header(variant: Variant) -> str:
         + model_note
         + " "
         + (WRIST_CAMERA_NOTE if variant.wrist_cameras else HEAD_CAMERA_NOTE)
+        + (" " + _lidar_note(body) if body.lidar is not None else "")
     )
     header = "<!-- " + textwrap.fill(note, 76, subsequent_indent="     ") + "\n-->\n"
     return header
@@ -2009,6 +2036,12 @@ def write_urdf(
         link(name)
     for name, (parent, pose) in cameras.items():
         _joint(robot, f"{name}_0", "fixed", parent, name, pose)
+    if body.lidar is not None:
+        parent, xyz, rpy = body.lidar
+        pose = trimesh.transformations.euler_matrix(*rpy, axes="sxyz")
+        pose[:3, 3] = xyz
+        link(LIDAR_LINK)
+        _joint(robot, f"{LIDAR_LINK}_0", "fixed", parent, LIDAR_LINK, pose)
 
     # A body the torso rides on: world -> (planar base ->) the body's base
     # link -> lift stages -> the torso root (the classic tree). At every

@@ -356,6 +356,20 @@ class CameraFramesTest(unittest.TestCase):
             joint, other = self._frame(self.parcel_jelly, cam), self._frame(ref, cam)
             np.testing.assert_allclose(joint.origin, other.origin, atol=5e-5)
 
+    def test_parcel_jelly_has_the_lidar_frame(self) -> None:
+        # The Mid-360 at the front of the deck, centred, tilted front down.
+        urdf = self.parcel_jelly
+        self.assertEqual(self._frame(urdf, "lidar").parent, "jelly")
+        pose = urdf.get_transform("lidar", "jelly")
+        np.testing.assert_allclose(pose[:3, 3], (0.215231, 0.0, 0.163216), atol=1e-6)
+        forward = pose[:3, 0]
+        self.assertAlmostEqual(np.degrees(np.arcsin(-forward[2])), 8.0, places=3)
+        self.assertAlmostEqual(forward[1], 0.0)
+        for key, other in self.models.items():
+            if other is not urdf:
+                with self.subTest(model=key):
+                    self.assertNotIn("lidar", other.link_map)
+
     def test_frames_are_right_handed_and_placed(self) -> None:
         sim = self.models[("mobile", "parallel")]
         poses = {cam: sim.get_transform(cam) for cam in CAMERAS}

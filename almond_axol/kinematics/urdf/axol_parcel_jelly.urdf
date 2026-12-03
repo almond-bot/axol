@@ -45,7 +45,10 @@
      Sim camera attached with ROS camera axes needs no extra rotation. Mesh
      paths are relative to this file. Head camera frames
      (head_camera_*_optical, ZED X Mini Wide): each lens's projection centre
-     from Stereolabs' model, 7.2 mm behind its front cover.
+     from Stereolabs' model, 7.2 mm behind its front cover. Lidar frame
+     (lidar, Livox Mid-360): its optical origin, where its point cloud is
+     measured from (+x forward, +y left, +z up), tilted 8 degrees front
+     down.
 -->
 <robot name="assembly">
     <link name="base">
@@ -1128,6 +1131,7 @@
     </link>
     <link name="head_camera_left_optical" />
     <link name="head_camera_right_optical" />
+    <link name="lidar" />
     <joint name="head_camera_left_optical_0" type="fixed">
         <origin xyz="0.0250092 -0.104017 0.138461" rpy="-2.61799 2.03277e-06 3.14159" />
         <parent link="head" />
@@ -1137,6 +1141,11 @@
         <origin xyz="-0.0249794 -0.104017 0.138461" rpy="-2.61799 2.03277e-06 3.14159" />
         <parent link="head" />
         <child link="head_camera_right_optical" />
+    </joint>
+    <joint name="lidar_0" type="fixed">
+        <origin xyz="0.215231 0 0.163216" rpy="0 0.139626 0" />
+        <parent link="jelly" />
+        <child link="lidar" />
     </joint>
     <joint name="left_plate_joint" type="revolute">
         <origin xyz="-0.0114984 0.0235875 -0.0399892" rpy="3.14158 1.57079 1.57079" />
