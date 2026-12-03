@@ -596,7 +596,7 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 options=JELLY_DESIGNS,
                 help=(
                     "Which Jelly Axol rides on. standard is the stock Jelly. parcel "
-                    "is the smaller parcel Jelly, which carries the parcel grippers. "
+                    "is the smaller parcel Jelly. "
                     "Axol uses it to keep the arms from hitting Jelly, and the 3D "
                     "views show it."
                 ),

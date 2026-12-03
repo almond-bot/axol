@@ -285,9 +285,15 @@ class ParcelUrdfContractTest(MobileUrdfContractTest):
             self.assertIsNone(links[f"{side}_plate"].find("collision"))
 
 
-class ParcelJellyUrdfContractTest(ParcelUrdfContractTest):
-    """Axol on the parcel Jelly: the same arms and parcel gripper on its own
+class ParcelJellyUrdfContractTest(MobileUrdfContractTest):
+    """Axol on the parcel Jelly: the same arms and parallel gripper on its own
     base."""
+
+    jelly = "parcel"
+
+
+class ParcelJellyParcelUrdfContractTest(ParcelUrdfContractTest):
+    """Axol on the parcel Jelly with the parcel gripper."""
 
     jelly = "parcel"
 
@@ -320,12 +326,16 @@ _GENERATED_DIRS = tuple(
 class GeneratedMeshesTest(unittest.TestCase):
     def test_one_urdf_per_version(self) -> None:
         # Legacy, standalone, Ox cart, Owl and Jelly — plus Jelly with the
-        # parcel gripper and the parcel Jelly — and nothing else.
+        # parcel gripper and the parcel Jelly with either gripper — and
+        # nothing else.
         self.assertEqual(
             {p.name for p in URDF_PATH.parent.glob("*.urdf")},
             {urdf_path(m).name for m in AxolModel}
             | {urdf_path(AxolModel.MOBILE, gripper="parcel").name}
-            | {urdf_path(AxolModel.MOBILE, jelly="parcel").name},
+            | {
+                urdf_path(AxolModel.MOBILE, gripper=g, jelly="parcel").name
+                for g in ("parallel", "parcel")
+            },
         )
 
     def test_every_generated_mesh_is_used(self) -> None:

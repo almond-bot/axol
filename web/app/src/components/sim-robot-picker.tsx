@@ -79,22 +79,15 @@ export function SimRobotPicker({
             <Switch
               checked={value.jelly === "parcel"}
               disabled={disabled}
-              onChange={(on) =>
-                onChange(
-                  on
-                    ? { ...value, jelly: "parcel", gripper: "parcel" }
-                    : { ...value, jelly: "standard" }
-                )
-              }
+              onChange={(on) => onChange({ ...value, jelly: on ? "parcel" : "standard" })}
               aria-label="Parcel Jelly"
             />
           </div>
           <div className="flex items-center justify-between gap-4">
             <span className="text-xs text-white/55">Parcel gripper</span>
-            {/* The parcel Jelly always carries the parcel gripper. */}
             <Switch
-              checked={value.gripper === "parcel" || value.jelly === "parcel"}
-              disabled={disabled || value.jelly === "parcel"}
+              checked={value.gripper === "parcel"}
+              disabled={disabled}
               onChange={(on) => onChange({ ...value, gripper: on ? "parcel" : "parallel" })}
               aria-label="Parcel gripper"
             />

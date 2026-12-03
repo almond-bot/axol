@@ -194,11 +194,16 @@ class UrdfSelectionTest(unittest.TestCase):
             self.assertEqual(urdf_path(model, gripper="parcel"), urdf_path(model))
 
     def test_the_parcel_jelly_has_its_own_urdf(self) -> None:
-        # One model, with the parcel gripper, whatever the gripper setting.
-        for gripper in ("parallel", "parcel_v1", "parcel_v2"):
+        # One model per gripper, as on Jelly.
+        expected = {
+            "parallel": "axol_parcel_jelly.urdf",
+            "parcel_v1": "axol_parcel_jelly_parcel.urdf",
+            "parcel_v2": "axol_parcel_jelly_parcel.urdf",
+        }
+        for gripper, name in expected.items():
             path = urdf_path(AxolModel.MOBILE, gripper=gripper, jelly="parcel")
-            self.assertEqual(path.name, "axol_parcel_jelly.urdf")
-        self.assertTrue(path.is_file())
+            self.assertEqual(path.name, name)
+            self.assertTrue(path.is_file())
         # Only the mobile Axol rides on Jelly.
         for model in MOUNTS:
             self.assertEqual(urdf_path(model, jelly="parcel"), urdf_path(model))
@@ -255,7 +260,11 @@ class OverlayUrdfTest(unittest.TestCase):
 
     def test_follows_the_jelly_design(self) -> None:
         self.assertEqual(
-            self._file("mobile", "parcel_v1", "parcel"), "axol_parcel_jelly.urdf"
+            self._file("mobile", "parcel_v1", "parcel"),
+            "axol_parcel_jelly_parcel.urdf",
+        )
+        self.assertEqual(
+            self._file("mobile", "parallel", "parcel"), "axol_parcel_jelly.urdf"
         )
         self.assertEqual(
             self._file("mobile", "parcel_v1", "standard"), "axol_jelly_parcel.urdf"

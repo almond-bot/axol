@@ -333,8 +333,8 @@ JELLY = Body(
 # centre along x and y) on the same two-stage lift, with a housing on the
 # deck behind the column. Its export carries only the body and arms (no
 # head camera, the parallel gripper without wrist cameras); the shoulder bar,
-# head camera, arms and parcel grippers come from the parcel gripper's model
-# (see Variant.donor).
+# head camera, arms and grippers come from Jelly's model with the same
+# gripper (see Variant.donor).
 PARCEL_JELLY = replace(
     JELLY,
     anchors={
@@ -757,25 +757,41 @@ def _mount(body: Body) -> Variant:
     )
 
 
-# The parcel gripper on the parcel Jelly. Its export has the parallel gripper
-# without wrist cameras and no head camera, so it takes everything above the
-# body from the parcel gripper's model on Jelly.
-PARCEL_ON_PARCEL_JELLY = replace(
-    PARCEL,
-    body=PARCEL_JELLY,
-    marker="gripper_base",
-    anchors={},
-    moving={},
+def _on_parcel_jelly(gripper: Variant, **kw: object) -> Variant:
+    """``gripper`` on the parcel Jelly. Its one export has the parallel
+    gripper without wrist cameras and no head camera, so both grippers' models
+    are built from it, and each takes everything above the body from the
+    gripper's model on Jelly."""
+    return replace(
+        gripper,
+        body=PARCEL_JELLY,
+        marker="gripper_base",
+        anchors={},
+        moving={},
+        donor=gripper.output,
+        **kw,
+    )
+
+
+PARALLEL_ON_PARCEL_JELLY = _on_parcel_jelly(
+    PARALLEL,
     output=URDF_DIR / "axol_parcel_jelly.urdf",
     mesh_subdir="meshes/parcel_jelly",
     share_subdir=None,
-    donor=PARCEL.output,
+)
+# The same body meshes as the parallel gripper's, which is built first.
+PARCEL_ON_PARCEL_JELLY = _on_parcel_jelly(
+    PARCEL,
+    output=URDF_DIR / "axol_parcel_jelly_parcel.urdf",
+    mesh_subdir="meshes/parcel_jelly_parcel",
+    share_subdir="meshes/parcel_jelly",
 )
 
 
 VARIANTS = (
     PARALLEL,
     PARCEL,
+    PARALLEL_ON_PARCEL_JELLY,
     PARCEL_ON_PARCEL_JELLY,
     *(_mount(b) for b in (STANDALONE, OWL, OX_CART)),
 )
@@ -2206,17 +2222,32 @@ def graft(robot: ET.Element, links: dict[str, ET.Element], variant: Variant) -> 
 
 
 def build(args: argparse.Namespace, export_dir: Path) -> None:
-    """Every URDF of one export (its gripper's Variant)."""
+    """Every URDF of one export: its gripper's Variant, or every Variant
+    that builds its body from it and takes the rest from a donor."""
     urdfs = sorted((export_dir / "urdf").glob("*.urdf"))
     if len(urdfs) != 1:
         raise SystemExit(f"expected one URDF under {export_dir / 'urdf'}")
-    classic = _load(CLASSIC_URDF)
     export = _load(urdfs[0])
     body = next(b for b in BODIES if b.matches(export))
     found = [v for v in VARIANTS if v.body is body and v.marker in export.link_map]
-    if len(found) != 1:
+    if not found or (len(found) > 1 and any(v.donor is None for v in found)):
         raise SystemExit(f"{export_dir}: not a known body and gripper's export")
-    variant = found[0]
+    for variant in found:
+        build_variant(args, export_dir, _load(urdfs[0]), variant)
+        mesh_dir = URDF_DIR / variant.mesh_subdir
+        if not any(mesh_dir.iterdir()):
+            mesh_dir.rmdir()  # every mesh is shared
+
+
+def build_variant(
+    args: argparse.Namespace,
+    export_dir: Path,
+    export: yourdfpy.URDF,
+    variant: Variant,
+) -> None:
+    """One Variant's URDF from its export."""
+    classic = _load(CLASSIC_URDF)
+    body = variant.body
     print(f"== {export_dir} ({body.title}, {variant.gripper} gripper)")
     tf, sg = align(classic, export)
     check_equivalent(classic, export, tf, sg, variant)

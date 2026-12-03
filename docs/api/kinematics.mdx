@@ -62,7 +62,8 @@ The bundled URDFs are in `almond_axol/kinematics/urdf/`, one per version. All bu
 | `axol_owl.urdf` | Axol on Owl Mount: a column on a foot plate | fingers |
 | `axol_jelly.urdf` | Axol on Jelly, picked automatically when Jelly is enabled | `base_x`, `base_y`, `base_yaw` (the base in the plane, for simulators), the two-stage lift (`lift`, `lift_2`), wheels, fingers |
 | `axol_jelly_parcel.urdf` | Axol on Jelly with the parcel gripper, when `axol.gripper` is `parcel_v1` or `parcel_v2` | as above, with a hinged plate per gripper |
-| `axol_parcel_jelly.urdf` | Axol on the parcel Jelly, when `jelly.design` is `parcel` | as above |
+| `axol_parcel_jelly.urdf` | Axol on the parcel Jelly, when `jelly.design` is `parcel` | as `axol_jelly.urdf` |
+| `axol_parcel_jelly_parcel.urdf` | Axol on the parcel Jelly with the parcel gripper | as `axol_jelly_parcel.urdf` |
 
 **One model for everything.** Each generated file describes the full robot. IK, the sim viewer, the headset overlay, the control panel's viewer and physics simulators all load it. With every body joint at zero, the torso root (`root`) is the world origin, so poses match `axol.urdf`. IK loads the file through `almond_axol.kinematics.model.ik_urdf`, which:
 
@@ -86,7 +87,7 @@ Each version tells IK which parts of the body to keep the arms away from:
 
 The parcel gripper model exists for Jelly only. The other versions keep the parallel gripper whichever gripper is fitted.
 
-**Parcel Jelly.** With `jelly.design` set to `parcel` (**Jelly type** in the control panel), Axol on Jelly uses `axol_parcel_jelly.urdf`. The solver reads the setting from `KinematicsConfig.jelly_design`, and teleop fills it in from `JellyConfig.design`. This model always has the parcel gripper and the head camera, whatever `axol.gripper` says. IK keeps the arms clear of the parcel Jelly's deck, lift column and rear housing.
+**Parcel Jelly.** With `jelly.design` set to `parcel` (**Jelly type** in the control panel), Axol on Jelly uses `axol_parcel_jelly.urdf`, or `axol_parcel_jelly_parcel.urdf` with the parcel gripper. The solver reads the setting from `KinematicsConfig.jelly_design`, and teleop fills it in from `JellyConfig.design`. Above the base, each model matches the same gripper's model on the standard Jelly. IK keeps the arms clear of the parcel Jelly's deck, lift column and rear housing.
 
 All versions share the same arm chain, so their forward kinematics match. Every generated model has camera optical frames in the ROS optical convention (+z along the optical axis, +x to the right of the image, +y down):
 

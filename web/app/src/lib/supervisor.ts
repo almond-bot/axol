@@ -1876,7 +1876,7 @@ export function parseGripper(value: unknown): GripperType {
 }
 
 /** Which Jelly the mobile Axol rides on (the `jelly.design` setting): the
- * standard Jelly, or the smaller parcel Jelly that carries the parcel grippers. */
+ * standard Jelly, or the smaller parcel Jelly. */
 export type JellyDesign = "standard" | "parcel"
 
 /** A `jelly.design` value, standard when unset or unknown. */
@@ -1886,9 +1886,8 @@ export function parseJellyDesign(value: unknown): JellyDesign {
 
 /**
  * URL of an Axol version's URDF (meshes resolve relative to it via /api/urdf/…).
- * The mobile Axol has one per gripper on the standard Jelly, and one for the
- * parcel Jelly (with the parcel gripper); the other versions show the
- * parallel gripper for either.
+ * The mobile Axol has one per gripper on each Jelly; the other versions show
+ * the parallel gripper for either.
  */
 export function urdfUrl(
   model: AxolModel = "classic",
@@ -1896,8 +1895,10 @@ export function urdfUrl(
   jelly: JellyDesign = "standard"
 ): string {
   let file = URDF_FILES[model]
-  if (model === "mobile" && jelly === "parcel") file = "axol_parcel_jelly.urdf"
-  else if (model === "mobile" && gripper === "parcel") file = "axol_jelly_parcel.urdf"
+  if (model === "mobile") {
+    const base = jelly === "parcel" ? "axol_parcel_jelly" : "axol_jelly"
+    file = gripper === "parcel" ? `${base}_parcel.urdf` : `${base}.urdf`
+  }
   return apiUrl(`/api/urdf/${file}`)
 }
 

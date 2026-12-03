@@ -38,7 +38,7 @@ _GRIPPERS = ("parallel", "parcel")
 # Every bundled URDF: (version, gripper, Jelly design).
 _MODELS = (
     *((AxolModel.MOBILE, g, "standard") for g in _GRIPPERS),
-    (AxolModel.MOBILE, "parcel", "parcel"),
+    *((AxolModel.MOBILE, g, "parcel") for g in _GRIPPERS),
     *((m, "parallel", "standard") for m in AxolModel if m is not AxolModel.MOBILE),
 )
 

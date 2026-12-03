@@ -162,12 +162,13 @@ describe("supervisor API client", () => {
     expect(api.urdfUrl("classic", "parcel").endsWith("/api/urdf/axol.urdf")).toBe(true)
     expect(api.urdfUrl("ox_cart").endsWith("/api/urdf/axol_ox_cart.urdf")).toBe(true)
     expect(api.urdfUrl("owl", "parcel").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
-    // The parcel Jelly has one model, with the parcel gripper, whatever the gripper.
-    for (const gripper of ["parallel", "parcel"] as const) {
-      expect(
-        api.urdfUrl("mobile", gripper, "parcel").endsWith("/api/urdf/axol_parcel_jelly.urdf")
-      ).toBe(true)
-    }
+    // The parcel Jelly has one model per gripper, as Jelly does.
+    expect(
+      api.urdfUrl("mobile", "parallel", "parcel").endsWith("/api/urdf/axol_parcel_jelly.urdf")
+    ).toBe(true)
+    expect(
+      api.urdfUrl("mobile", "parcel", "parcel").endsWith("/api/urdf/axol_parcel_jelly_parcel.urdf")
+    ).toBe(true)
     expect(api.urdfUrl("owl", "parcel", "parcel").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
     expect(api.parseJellyDesign("parcel")).toBe("parcel")
     expect(api.parseJellyDesign(undefined)).toBe("standard")
