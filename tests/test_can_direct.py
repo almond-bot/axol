@@ -356,12 +356,13 @@ class AutoDetectTest(unittest.TestCase):
             patch.object(
                 setup, "_direct_arm_candidates", return_value=["can0", "can1", "can2"]
             ),
-            patch.object(setup, "_direct_interface_has_arm", return_value=True),
+            patch.object(setup, "_direct_port", return_value=None),
+            patch.object(setup, "_identify_direct_bus", return_value="arm"),
             _quiet(),
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit),
         ):
-            setup._find_direct_arms(set())
+            setup._find_direct_buses(set(), arms=True, jelly=False)
 
     def _run(self, *, hub: str | None, attached: set[str], direct=(None, None)):
         with (
@@ -377,7 +378,10 @@ class AutoDetectTest(unittest.TestCase):
             patch.object(
                 setup, "_attached_supported_usb_serials", return_value=attached
             ),
-            patch.object(setup, "_find_direct_arms", return_value=direct) as find,
+            patch.object(
+                setup, "_find_direct_buses", return_value=(direct, [])
+            ) as find,
+            patch.object(setup, "_DIRECT_RULES_FILE", Path("/nonexistent/rules")),
             patch.object(setup, "_apply_setup"),
             patch.object(setup, "_pull_factory_calibration"),
             patch.object(setup, "configure_direct") as configure,
@@ -399,7 +403,7 @@ class AutoDetectTest(unittest.TestCase):
 
     def test_plain_setup_with_the_hub_attached_drops_direct_arms(self) -> None:
         find, configure, forget, _output = self._run(hub="HUB", attached={"HUB"})
-        find.assert_not_called()
+        self.assertFalse(find.call_args.kwargs["arms"])
         configure.assert_not_called()
         forget.assert_called_once()
 

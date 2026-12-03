@@ -931,7 +931,7 @@ class CanSetupAssignmentTest(unittest.TestCase):
                 setup, "_global_setup_lock", return_value=contextlib.nullcontext()
             ),
             patch.object(setup.driver, "ensure_driver", return_value=False),
-            patch.object(setup, "_find_direct_arms", return_value=(None, None)),
+            patch.object(setup, "_find_direct_buses", return_value=((None, None), [])),
             patch.object(
                 setup, "_configured_serial", side_effect=self._configured_axol_only
             ),
@@ -959,7 +959,7 @@ class CanSetupAssignmentTest(unittest.TestCase):
                 setup, "_global_setup_lock", return_value=contextlib.nullcontext()
             ),
             patch.object(setup.driver, "ensure_driver", return_value=False),
-            patch.object(setup, "_find_direct_arms", return_value=(None, None)),
+            patch.object(setup, "_find_direct_buses", return_value=((None, None), [])),
             patch.object(setup, "_configured_serial", return_value=None),
             patch.object(
                 setup,
@@ -989,7 +989,7 @@ class CanSetupAssignmentTest(unittest.TestCase):
                 setup, "_global_setup_lock", return_value=contextlib.nullcontext()
             ),
             patch.object(setup.driver, "ensure_driver", return_value=False),
-            patch.object(setup, "_find_direct_arms", return_value=(None, None)),
+            patch.object(setup, "_find_direct_buses", return_value=((None, None), [])),
             patch.object(setup, "_configured_serial", return_value=None),
             patch.object(setup, "_configured_named_serial", return_value=None),
             patch.object(setup, "_find_dual_serials", return_value=(None, None)),

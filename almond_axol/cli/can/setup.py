@@ -1615,6 +1615,34 @@ def _iface_for_serial(serial: str) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
+def _probe_jelly_bus(iface: str) -> SingleBusIdentity | None:
+    """What of Jelly answers on the up interface ``iface``, if anything.
+
+    Returns ``"wheels"`` (Damiao wheel motors), ``"chest"`` (the jelly_legs
+    lift controller), ``"shared"`` (both: the lift is wired onto the wheel
+    bus), or None. Every frame it sends is a read or the lift board's
+    broadcast-off command, so nothing moves.
+    """
+    # Silence any jelly_legs board before the wheel probe: the board starts
+    # its 50 ms broadcast after the first frame it sees (the wheel probe's
+    # own Damiao reads would wake it), and that stream starves the CANable's
+    # TX path — on a shared bus the wheel probe would then go deaf and the
+    # bus would be misclassified as chest-only. Harmless where no board is
+    # listening; a frame queued on a dead bus is dropped by the reset.
+    _send_once(iface, _JELLY_CMD_ID, _JELLY_SET_RATE_OFF)
+    time.sleep(0.05)
+    wheels = _probe_wheels(iface)
+    chest = _probe_chest(iface)
+    if chest and wheels:
+        # The lift is wired onto the wheel bus: one adapter, both devices.
+        return "shared"
+    if chest:
+        return "chest"
+    if wheels:
+        return "wheels"
+    return None
+
+
 def _identify_adapter(
     serial: str, *, reset: bool = False, recover_silence: bool = True
 ) -> SingleBusIdentity | None:
@@ -1640,23 +1668,9 @@ def _identify_adapter(
 
     attempts = 3 if recover_silence else 1
     for attempt in range(attempts):
-        # Silence any jelly_legs board before the wheel probe: the board starts
-        # its 50 ms broadcast after the first frame it sees (the wheel probe's
-        # own Damiao reads would wake it), and that stream starves the CANable's
-        # TX path — on a shared bus the wheel probe would then go deaf and the
-        # bus would be misclassified as chest-only. Harmless where no board is
-        # listening; a frame queued on a dead bus is dropped by the reset.
-        _send_once(iface, _JELLY_CMD_ID, _JELLY_SET_RATE_OFF)
-        time.sleep(0.05)
-        wheels = _probe_wheels(iface)
-        chest = _probe_chest(iface)
-        if chest and wheels:
-            # The lift is wired onto the wheel bus: one adapter, both devices.
-            return "shared"
-        if chest:
-            return "chest"
-        if wheels:
-            return "wheels"
+        found = _probe_jelly_bus(iface)
+        if found is not None:
+            return found
         if attempt < attempts - 1:
             print(f"    No wheel/Jelly response on {iface}; resetting and retrying...")
             try:
@@ -2080,6 +2094,7 @@ def _write_cron_script(profile: _Profile = _AXOL_PROFILE) -> None:
         f"fi\n"
     )
     if profile is _AXOL_PROFILE:
+        script += _mic74x_transceiver_script()
         script += (
             f"\n# Wheel and chest buses: their own single-channel adapters, so no\n"
             f"# flap-together dance — and each skipped when absent, so an\n"
@@ -2773,6 +2788,16 @@ _JETSON_RELEASE = Path("/etc/nv_tegra_release")
 # The Jetson's on-chip CAN driver. JetPack builds it as a module but does not
 # always load it at boot.
 _JETSON_CAN_MODULE = "mttcan"
+# Advantech MIC-742 / MIC-743 (Jetson Thor): the carrier's CAN transceivers
+# start in standby and are switched on through a GPIO expander at 0x74 on the
+# c610000.i2c controller. Until then the mttcan ports pass internal loopback
+# but never drive the bus. Advantech's procedure, needed after every boot:
+# https://github.com/advantech-edge-ai/MIC-AI/issues/10
+_ADVANTECH_VERSION_FILE = Path("/opt/version")
+_MIC74X_VERSION_RE = re.compile(r"MIC-74[23](?![0-9])")
+_MIC74X_I2C_CONTROLLER = Path("/sys/bus/platform/devices/c610000.i2c")
+_MIC74X_EXPANDER = "0x74"
+_MIC74X_TRANSCEIVER_WRITES = (("0x03", "0x0f"), ("0x07", "0x0f"))
 _DIRECT_IFACE_WAIT_S = 2.0
 # Every name the hub/adapter profiles own. A direct interface can never take
 # one: the purge and RX-recovery paths treat these as hub channels.
@@ -2780,6 +2805,56 @@ _PROFILE_MANAGED_CHANNELS = _SCRIPT_MANAGED_CHANNELS | {
     CAN_MANTIS_LEFT,
     CAN_MANTIS_RIGHT,
 }
+
+
+def _mic74x_i2c_buses() -> list[str]:
+    """I2C bus numbers of the MIC-742/743 transceiver expander, else empty."""
+    try:
+        version = _ADVANTECH_VERSION_FILE.read_text(errors="replace")
+    except OSError:
+        return []
+    if not _MIC74X_VERSION_RE.match(version.strip()):
+        return []
+    return sorted(
+        path.name.removeprefix("i2c-")
+        for path in _MIC74X_I2C_CONTROLLER.glob("i2c-*")
+        if path.name.removeprefix("i2c-").isdigit()
+    )
+
+
+def _enable_board_can_transceivers() -> None:
+    """Switch on the carrier board's CAN transceivers where a board needs it.
+
+    Only the Advantech MIC-742/743 does today. A no-op everywhere else, and
+    best-effort: a failed write leaves the ports silent, which the probe then
+    reports as nothing answering.
+    """
+    for bus in _mic74x_i2c_buses():
+        for register, value in _MIC74X_TRANSCEIVER_WRITES:
+            run_root(
+                ["i2cset", "-f", "-y", bus, _MIC74X_EXPANDER, register, value],
+                check=False,
+            )
+
+
+def _mic74x_transceiver_script() -> str:
+    """Bring-up script lines doing :func:`_enable_board_can_transceivers`."""
+    writes = "".join(
+        f'        i2cset -f -y "${{BUS##*/i2c-}}" {_MIC74X_EXPANDER} {register} '
+        f"{value} || true\n"
+        for register, value in _MIC74X_TRANSCEIVER_WRITES
+    )
+    return (
+        "\n# Advantech MIC-742/MIC-743: the carrier's CAN transceivers start in\n"
+        "# standby and are switched on through an I2C GPIO expander.\n"
+        f"if grep -qsE '^MIC-74[23]' {_ADVANTECH_VERSION_FILE} "
+        "&& command -v i2cset >/dev/null; then\n"
+        f"    for BUS in {_MIC74X_I2C_CONTROLLER}/i2c-*; do\n"
+        '        [ -e "${BUS}" ] || continue\n'
+        f"{writes}"
+        "    done\n"
+        "fi\n"
+    )
 
 
 def direct_channels(list_file: Path | None = None) -> tuple[str, ...]:
@@ -2869,19 +2944,26 @@ def _validate_direct_channel(name: str) -> str:
 
 
 def _write_modules_load(channels: tuple[str, ...]) -> None:
-    """Load the direct interfaces' driver modules at every boot.
+    """Load the driver modules of the direct interfaces at every boot.
+
+    Covers the direct arm interfaces in *channels* and Jelly's built-in ports
+    (:func:`configured_direct_jelly`).
 
     JetPack builds ``mttcan`` as a module and does not always load it, so the
     @reboot bring-up would find no interface. Built-in drivers need nothing.
     """
+    jelly = (
+        _iface_of_direct_port(port) for port, _ in configured_direct_jelly().values()
+    )
+    channels = tuple(channels) + tuple(name for name in jelly if name)
     modules = sorted({m for m in map(_driver_module, channels) if m})
     if not modules:
         if _MODULES_LOAD_FILE.exists():
             run_root(["rm", "-f", str(_MODULES_LOAD_FILE)], check=True)
         return
     content = (
-        "# Written by `axol can.setup` for the direct CAN interfaces in\n"
-        f"# {CAN_DIRECT_LIST}.\n" + "".join(f"{m}\n" for m in modules)
+        "# Written by `axol can.setup` for the arms and Jelly on this computer's\n"
+        "# own CAN interfaces.\n" + "".join(f"{m}\n" for m in modules)
     )
     try:
         if _MODULES_LOAD_FILE.read_text() == content:
@@ -3038,6 +3120,7 @@ def _can_bitrate(name: str) -> int | None:
 
 def _direct_arm_candidates(exclude_serials: set[str]) -> list[str]:
     """CAN interfaces that could carry an arm: not a hub or Jelly adapter."""
+    _enable_board_can_transceivers()
     if (
         _JETSON_RELEASE.exists()
         and not Path("/sys/module", _JETSON_CAN_MODULE).exists()
@@ -3064,30 +3147,54 @@ def _direct_arm_candidates(exclude_serials: set[str]) -> list[str]:
     return sorted(candidates, key=_interface_sort_key)
 
 
-def _direct_interface_has_arm(name: str) -> bool:
-    """Probe *name* for an arm, leaving an interface that was down as it was.
+# What a direct interface turned out to carry: an arm, or part of Jelly.
+DirectBusIdentity = Literal["arm", "wheels", "chest", "shared"]
+_DIRECT_FOUND_LABELS: dict[str, str] = {
+    "arm": "arm found",
+    "wheels": "Jelly wheels found",
+    "chest": "Jelly lift found",
+    "shared": "Jelly wheels and lift found",
+}
 
-    An interface already up at another bitrate belongs to something else and
-    is not touched.
+
+def _identify_direct_bus(
+    name: str, *, arm: bool = True, jelly: bool = False
+) -> DirectBusIdentity | None:
+    """Probe *name* for an arm and/or Jelly, leaving a silent one as it was.
+
+    The arm is asked first: an interface carrying an arm is never also probed
+    for Jelly. An interface already up at another bitrate belongs to something
+    else and is not touched; one that was down and stays silent is taken down
+    again.
     """
     was_up = iface_up(name)
     if was_up:
         if _can_bitrate(name) != _BITRATE:
             print(f"  {name}: in use at another bitrate, skipped.")
-            return False
+            return None
     else:
         try:
             bring_up_interfaces([name])
         except (RuntimeError, subprocess.CalledProcessError):
             print(f"  {name}: could not be brought up, skipped.")
-            return False
-    if _probe_axol_shoulder(name):
-        print(f"  {name}: arm found.")
-        return True
-    print(f"  {name}: no arm.")
+            return None
+    found: DirectBusIdentity | None = None
+    if arm and _probe_axol_shoulder(name):
+        found = "arm"
+    elif jelly:
+        found = _probe_jelly_bus(name)
+    if found is not None:
+        print(f"  {name}: {_DIRECT_FOUND_LABELS[found]}.")
+        return found
+    print(f"  {name}: {'nothing answered' if jelly else 'no arm'}.")
     if not was_up:
         run_root(["ip", "link", "set", name, "down"], check=False)
-    return False
+    return None
+
+
+def _direct_interface_has_arm(name: str) -> bool:
+    """Probe *name* for an arm only (see :func:`_identify_direct_bus`)."""
+    return _identify_direct_bus(name) == "arm"
 
 
 def _assign_arm_sides(found: list[str]) -> tuple[str | None, str | None]:
@@ -3102,19 +3209,49 @@ def _assign_arm_sides(found: list[str]) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _find_direct_arms(exclude_serials: set[str]) -> tuple[str | None, str | None]:
-    """Probe the host's CAN interfaces and return the arms' (left, right)."""
+def _find_direct_buses(
+    exclude_serials: set[str], *, arms: bool, jelly: bool
+) -> tuple[tuple[str | None, str | None], list[tuple[str, SingleBusIdentity]]]:
+    """Probe the host's CAN interfaces for the arms and for Jelly.
+
+    ``arms`` asks every candidate for an arm; ``jelly`` asks the computer's
+    own (non-USB) CAN ports for Jelly's wheels and lift, including ports a
+    previous run already named for Jelly. USB adapters are not probed for
+    Jelly here: :func:`_find_single_serials` identifies those by serial.
+
+    Returns the arms' ``(left, right)`` and every ``(interface, identity)``
+    on which part of Jelly answered.
+    """
+    if not (arms or jelly):
+        return (None, None), []
     candidates = _direct_arm_candidates(exclude_serials)
-    if not candidates:
-        return None, None
-    print("Looking for arms on the computer's CAN interfaces...")
-    found = [name for name in candidates if _direct_interface_has_arm(name)]
-    if len(found) > 2:
+    if jelly:
+        candidates += [n for n in (_CAN_B, _CAN_C) if _direct_port(n) is not None]
+    plan = []
+    for name in candidates:
+        built_in = _direct_port(name) is not None
+        probe_arm = arms and name not in (_CAN_B, _CAN_C)
+        probe_jelly = jelly and built_in
+        if probe_arm or probe_jelly:
+            plan.append((name, probe_arm, probe_jelly))
+    if not plan:
+        return (None, None), []
+    what = "arms and Jelly" if arms and jelly else "arms" if arms else "Jelly"
+    print(f"Looking for {what} on the computer's CAN interfaces...")
+    arm_found: list[str] = []
+    jelly_found: list[tuple[str, SingleBusIdentity]] = []
+    for name, probe_arm, probe_jelly in plan:
+        found = _identify_direct_bus(name, arm=probe_arm, jelly=probe_jelly)
+        if found == "arm":
+            arm_found.append(name)
+        elif found is not None:
+            jelly_found.append((name, found))
+    if len(arm_found) > 2:
         _die(
-            f"Arms answered on {len(found)} CAN interfaces ({', '.join(found)}). "
-            "Choose two with --left and --right."
+            f"Arms answered on {len(arm_found)} CAN interfaces "
+            f"({', '.join(arm_found)}). Choose two with --left and --right."
         )
-    return _assign_arm_sides(found)
+    return _assign_arm_sides(arm_found), jelly_found
 
 
 def _forget_direct_arms() -> None:
@@ -3124,6 +3261,269 @@ def _forget_direct_arms() -> None:
     print("Arms found on the Axol hub. Removing the direct CAN interfaces...")
     _remember_direct_channels_locked(())
     _save_arm_channels(_CAN_L, _CAN_R)
+
+
+# ---------------------------------------------------------------------------
+# Jelly on the computer's own CAN interfaces
+# ---------------------------------------------------------------------------
+#
+# Jelly's wheel bus, and the lift's chest bus, may also run on a CAN port built
+# into the computer, such as a Jetson's mttcan controllers. Unlike a direct
+# arm, which keeps its kernel name, such a port is renamed to can_alm_axol_b /
+# can_alm_axol_c by a udev rule that matches the controller device. Every Jelly
+# consumer (teleop, the control panel, the lift and safety commands, the
+# bring-up script and the e-stop purge grant) then finds it under the same
+# name as a USB wheel adapter, and Jelly counts as attached only when the port
+# carrying it was found. The rules live in a file of their own so the hub and
+# adapter rule writers, which rewrite 90-can.rules whole, never drop them.
+
+_DIRECT_RULES_FILE = Path("/etc/udev/rules.d/90-can-direct.rules")
+_DEVICE_NAME_RE = re.compile(r"[A-Za-z0-9_.:@+-]{1,64}\Z")
+_SYSFS_NUMBER_RE = re.compile(r"(0x)?[0-9a-fA-F]{1,8}\Z")
+_DIRECT_JELLY_LABELS = {_CAN_B: "Jelly wheel bus", _CAN_C: "Jelly lift bus"}
+_DIRECT_RULE_RE = re.compile(
+    r"^# Jelly (?:wheel|lift) bus on the computer's CAN interface "
+    r"([A-Za-z0-9_.-]{1,15})\n"
+    r'SUBSYSTEM=="net", ACTION=="add", KERNELS=="([^"\n]+)", '
+    r'ATTR\{dev_id\}=="([^"\n]+)", ATTR\{dev_port\}=="([^"\n]+)", '
+    r'NAME="([^"\n]+)"$',
+    re.MULTILINE,
+)
+
+
+class DirectPort(NamedTuple):
+    """One CAN port of a controller built into the computer (not USB).
+
+    ``device`` is the controller's kernel device name (``c310000.mttcan``);
+    ``dev_id`` / ``dev_port`` tell the ports of a multi-port controller apart.
+    """
+
+    device: str
+    dev_id: str
+    dev_port: str
+
+
+def _direct_port(name: str) -> DirectPort | None:
+    """The built-in controller port behind CAN interface *name*, if it is one."""
+    path = Path("/sys/class/net") / name
+    if not _is_can_interface(name) or _interface_usb_device_identity(path):
+        return None
+    try:
+        device = (path / "device").resolve(strict=True).name
+        dev_id = (path / "dev_id").read_text().strip()
+        dev_port = (path / "dev_port").read_text().strip()
+    except OSError:
+        return None
+    if not (
+        _DEVICE_NAME_RE.match(device)
+        and _SYSFS_NUMBER_RE.match(dev_id)
+        and _SYSFS_NUMBER_RE.match(dev_port)
+    ):
+        return None
+    return DirectPort(device, dev_id, dev_port)
+
+
+def _iface_of_direct_port(port: DirectPort) -> str | None:
+    """The current interface name of built-in *port*, or None when absent."""
+    for path in sorted(Path("/sys/class/net").glob("*")):
+        if _direct_port(path.name) == port:
+            return path.name
+    return None
+
+
+def configured_direct_jelly(
+    rules_file: Path | None = None,
+) -> dict[str, tuple[DirectPort, str]]:
+    """Jelly's built-in ports from a previous setup.
+
+    Maps ``can_alm_axol_b`` / ``can_alm_axol_c`` to ``(port, kernel name)``,
+    where the kernel name is what the port was called before setup renamed
+    it. Hand-edited or malformed rules are ignored.
+    """
+    try:
+        text = (rules_file or _DIRECT_RULES_FILE).read_text()
+    except OSError:
+        return {}
+    found: dict[str, tuple[DirectPort, str]] = {}
+    for match in _DIRECT_RULE_RE.finditer(text):
+        kernel, device, dev_id, dev_port, name = match.groups()
+        if (
+            name in _DIRECT_JELLY_LABELS
+            and _IFNAME_RE.match(kernel)
+            and _DEVICE_NAME_RE.match(device)
+            and _SYSFS_NUMBER_RE.match(dev_id)
+            and _SYSFS_NUMBER_RE.match(dev_port)
+        ):
+            found[name] = (DirectPort(device, dev_id, dev_port), kernel)
+    return found
+
+
+def _direct_jelly_rules(assigned: dict[str, tuple[DirectPort, str]]) -> str:
+    """udev rules text renaming Jelly's built-in ports (empty for none)."""
+    blocks = [
+        f"# {_DIRECT_JELLY_LABELS[name]} on the computer's CAN interface {kernel}\n"
+        f'SUBSYSTEM=="net", ACTION=="add", KERNELS=="{port.device}", '
+        f'ATTR{{dev_id}}=="{port.dev_id}", ATTR{{dev_port}}=="{port.dev_port}", '
+        f'NAME="{name}"\n'
+        for name in (_CAN_B, _CAN_C)
+        if name in assigned
+        for port, kernel in (assigned[name],)
+    ]
+    if not blocks:
+        return ""
+    return (
+        "# Written by `axol can.setup`. Gives Jelly's CAN ports on this computer\n"
+        "# the same names as Jelly's USB CAN adapters.\n" + "".join(blocks)
+    )
+
+
+def _assign_direct_jelly(
+    found: list[tuple[str, SingleBusIdentity]],
+    roles: SingleBusRoles,
+    verified: set[str],
+) -> tuple[dict[str, tuple[DirectPort, str]], SingleBusRoles]:
+    """Decide which built-in ports carry Jelly, next to the USB adapters.
+
+    A USB adapter that answered keeps its role. A built-in port that answered
+    replaces a USB adapter that was only kept from an earlier setup (silent
+    or unplugged). A previously configured built-in port that stays silent
+    keeps its role, unless another bus took it. Returns the built-in
+    assignment and the USB roles left over.
+    """
+    wheels_serial, chest_serial, lift_on_wheel_bus = roles
+    configured = configured_direct_jelly()
+    kernel_by_port = {port: kernel for port, kernel in configured.values()}
+    assigned: dict[str, tuple[DirectPort, str]] = {}
+    taken: set[DirectPort] = set()
+    for role, name, identities in (
+        ("wheels", _CAN_B, {"wheels", "shared"}),
+        ("chest", _CAN_C, {"chest"}),
+    ):
+        matches = [
+            (iface, identity, port)
+            for iface, identity in found
+            if identity in identities
+            for port in (_direct_port(iface),)
+            if port is not None
+        ]
+        if not matches:
+            continue
+        label = _DIRECT_JELLY_LABELS[name]
+        # Prefer the port that already has this role, then interface order.
+        matches.sort(key=lambda m: (m[2] != configured.get(name, (None,))[0],))
+        iface, identity, port = matches[0]
+        for other, _identity, _port in matches[1:]:
+            print(f"  {other}: also answered as the {label}. Skipping it.")
+        kernel = kernel_by_port.get(port, iface)
+        if role in verified:
+            print(
+                f"  {kernel}: the {label} also answered on a USB CAN adapter. "
+                "Using the USB adapter."
+            )
+            continue
+        if role == "wheels" and wheels_serial:
+            print(
+                f"  Replacing USB adapter {wheels_serial} with {kernel} for the {label}."
+            )
+            wheels_serial = None
+        if role == "chest" and chest_serial:
+            print(
+                f"  Replacing USB adapter {chest_serial} with {kernel} for the {label}."
+            )
+            chest_serial = None
+        assigned[name] = (port, kernel)
+        taken.add(port)
+        if role == "wheels":
+            lift_on_wheel_bus = identity == "shared"
+    if lift_on_wheel_bus and _CAN_B in assigned:
+        if chest_serial and "chest" not in verified:
+            print(
+                "  The lift answered on the wheel bus. Dropping USB adapter "
+                f"{chest_serial} as the lift bus."
+            )
+            chest_serial = None
+        if _CAN_C in assigned:
+            print(
+                "  WARNING: a second Jelly lift controller answered on "
+                f"{assigned[_CAN_C][1]}. The lift uses {_CAN_C} over the wheel bus."
+            )
+
+    # Keep earlier built-in assignments that nothing contradicted.
+    for name, (port, kernel) in configured.items():
+        if name in assigned or port in taken:
+            continue
+        label = _DIRECT_JELLY_LABELS[name]
+        if name == _CAN_B and wheels_serial:
+            continue
+        if name == _CAN_C and (chest_serial or lift_on_wheel_bus):
+            continue
+        if _iface_of_direct_port(port) is None:
+            print(f"  {label}: {kernel} is not present. Keeping its setup.")
+        else:
+            print(f"  {label}: nothing answered on {kernel}. Keeping its setup.")
+        assigned[name] = (port, kernel)
+        taken.add(port)
+    return assigned, SingleBusRoles(wheels_serial, chest_serial, lift_on_wheel_bus)
+
+
+def _release_direct_jelly(keep: dict[str, tuple[DirectPort, str]]) -> None:
+    """Give built-in ports that lose a Jelly name their kernel name back.
+
+    Runs before any USB adapter is renamed, so a Jelly name a built-in port
+    held is free for the adapter that takes it over.
+    """
+    for name, (port, kernel) in configured_direct_jelly().items():
+        if keep.get(name, (None,))[0] == port or _iface_of_direct_port(port) != name:
+            continue
+        if (Path("/sys/class/net") / kernel).exists():
+            print(f"  WARNING: {name} keeps its name until the next reboot.")
+            continue
+        print(f"  {name} -> {kernel} (no longer used for Jelly)")
+        run_root(["ip", "link", "set", name, "down"], check=True)
+        run_root(["ip", "link", "set", name, "name", kernel], check=True)
+
+
+def _apply_direct_jelly(assigned: dict[str, tuple[DirectPort, str]]) -> None:
+    """Persist Jelly's built-in ports, rename them and bring them up."""
+    content = _direct_jelly_rules(assigned)
+    try:
+        current: str | None = _DIRECT_RULES_FILE.read_text()
+    except OSError:
+        current = None
+    if content != (current or ""):
+        if content:
+            print(f"Writing udev rules to {_DIRECT_RULES_FILE} (requires sudo)...")
+            _publish_privileged_text(_DIRECT_RULES_FILE, content)
+        else:
+            run_root(["rm", "-f", str(_DIRECT_RULES_FILE)], check=True)
+        run_root(["udevadm", "control", "--reload-rules"], check=True)
+    if not assigned:
+        if current:
+            _write_modules_load(direct_channels())
+        return
+    print("Naming Jelly's CAN interfaces on this computer (requires sudo)...")
+    for name, (port, _kernel) in assigned.items():
+        iface = _iface_of_direct_port(port)
+        if iface is None or iface == name:
+            continue
+        if (Path("/sys/class/net") / name).exists():
+            _die(
+                f"Cannot rename {iface} to {name}: another interface has that "
+                "name. Unplug the other Jelly CAN adapter, then run "
+                "`axol can.setup` again."
+            )
+        print(f"  {iface} -> {name}")
+        run_root(["ip", "link", "set", iface, "down"], check=True)
+        run_root(["ip", "link", "set", iface, "name", name], check=True)
+    _write_modules_load(direct_channels())
+    if not _CRON_SCRIPT.exists():
+        _write_cron_script()
+    _register_cron()
+    present = [
+        name for name in (_CAN_B, _CAN_C) if name in assigned and _iface_present(name)
+    ]
+    if present:
+        bring_up_interfaces(present, force_cycle=True)
 
 
 def _apply_setup(
@@ -3790,6 +4190,7 @@ def _find_single_serials(
     mantis_serial: str | None = None,
     *,
     interactive: bool = True,
+    verified: set[str] | None = None,
 ) -> SingleBusRoles:
     """Assign single-channel adapters to the wheel/chest buses.
 
@@ -3810,7 +4211,11 @@ def _find_single_serials(
     backs is dropped rather than kept as an unverified fallback.
 
     Returns :class:`SingleBusRoles` — ``(wheels_serial, chest_serial,
-    lift_on_wheel_bus)``; either serial may be None.
+    lift_on_wheel_bus)``; either serial may be None. When ``verified`` is
+    given, it receives the roles (``"wheels"`` / ``"chest"``) that an adapter
+    positively answered for or the operator assigned, as opposed to a kept,
+    unverified pin. A device found on one of the computer's own CAN
+    interfaces may replace only the latter.
     """
     configured = {
         "wheels": _configured_named_serial(_CAN_B),
@@ -3986,6 +4391,12 @@ def _find_single_serials(
     chest = assigned["chest"]
     if wheels and wheels == chest:
         _die(f"Adapter {wheels} cannot be assigned to both wheel and chest buses.")
+    if verified is not None:
+        verified.update(
+            role
+            for role, serial in assigned.items()
+            if serial and source[role] in {"detected", "operator"}
+        )
     return SingleBusRoles(wheels, chest, lift_on_wheel_bus)
 
 
@@ -4054,25 +4465,30 @@ def _run_locked(args: object = None) -> None:
     configured_chest = _configured_named_serial(_CAN_C)
     interactive = _stdin_is_tty()
     hub_serial, mantis_serial = _find_dual_serials(interactive=interactive)
-    wheels_serial, chest_serial, lift_on_wheel_bus = _find_single_serials(
-        hub_serial, mantis_serial, interactive=interactive
+    verified: set[str] = set()
+    roles = _find_single_serials(
+        hub_serial, mantis_serial, interactive=interactive, verified=verified
     )
     # A configured hub that is unplugged keeps its rules, but only an attached
     # one stops the search for arms on the computer's own CAN interfaces.
+    # Jelly is looked for there unless USB adapters answered for all of it.
     hub_attached = hub_serial in _attached_supported_usb_serials()
-    direct_left = direct_right = None
-    if not hub_attached:
-        direct_left, direct_right = _find_direct_arms(
-            {s for s in (hub_serial, mantis_serial, wheels_serial, chest_serial) if s}
-        )
+    jelly_on_usb = "wheels" in verified and ("chest" in verified or roles[2])
+    (direct_left, direct_right), jelly_found = _find_direct_buses(
+        {s for s in (hub_serial, mantis_serial, roles[0], roles[1]) if s},
+        arms=not hub_attached,
+        jelly=not jelly_on_usb,
+    )
+    direct_jelly, roles = _assign_direct_jelly(jelly_found, roles, verified)
+    wheels_serial, chest_serial, lift_on_wheel_bus = roles
     direct_found = bool(direct_left or direct_right)
     if not (hub_serial or mantis_serial or wheels_serial or chest_serial) and (
-        not direct_found
+        not (direct_found or direct_jelly)
     ):
         _die(
-            "No arms or CAN adapters found. Power on Axol, check the CAN "
-            "connections, then re-run. To name the arms' CAN interfaces "
-            "yourself, pass --left and --right."
+            "No arms, Jelly or CAN adapters found. Power on Axol and Jelly, "
+            "check the CAN connections, then re-run. To name the arms' CAN "
+            "interfaces yourself, pass --left and --right."
         )
     assignments = {
         "Axol": hub_serial,
@@ -4096,6 +4512,7 @@ def _run_locked(args: object = None) -> None:
     mantis_reclassified = (
         configured_mantis is not None and configured_mantis == hub_serial
     )
+    _release_direct_jelly(direct_jelly)
     if hub_serial or wheels_serial or chest_serial:
         _apply_setup(hub_serial, wheels_serial, chest_serial)
     elif axol_role_reclassified:
@@ -4120,6 +4537,7 @@ def _run_locked(args: object = None) -> None:
         _write_udev_rules(None, profile=_MANTIS_PROFILE)
         _reload_udev()
 
+    _apply_direct_jelly(direct_jelly)
     if hub_attached:
         _forget_direct_arms()
     elif direct_found:
@@ -4139,13 +4557,17 @@ def _run_locked(args: object = None) -> None:
     elif hub_serial:
         print(f"  Left arm : {_CAN_L}")
         print(f"  Right arm: {_CAN_R}")
-    if wheels_serial:
-        print(f"  Wheels   : {_CAN_B}")
-    if chest_serial:
-        print(f"  Chest    : {_CAN_C} (Jelly lift)")
+    on_computer = {
+        name: f" (the computer's {kernel})"
+        for name, (_p, kernel) in direct_jelly.items()
+    }
+    if wheels_serial or _CAN_B in direct_jelly:
+        print(f"  Wheels   : {_CAN_B}{on_computer.get(_CAN_B, '')}")
+    if chest_serial or _CAN_C in direct_jelly:
+        print(f"  Chest    : {_CAN_C}{on_computer.get(_CAN_C, '')} (Jelly lift)")
     elif lift_on_wheel_bus:
         print(f"  Lift     : {_CAN_B} (Jelly lift shares the wheel bus)")
-    if hub_serial or wheels_serial or chest_serial or direct_found:
+    if hub_serial or wheels_serial or chest_serial or direct_found or direct_jelly:
         print(f"  Startup  : {_CRON_SCRIPT} (runs at @reboot via root crontab)")
     if hub_serial or wheels_serial or chest_serial:
         print(
