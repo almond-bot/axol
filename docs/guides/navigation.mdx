@@ -17,6 +17,27 @@ With a [lidar](/hardware-setup/lidar) on the robot, Axol on Jelly can find its w
 
 ## Make a map
 
+You can make a map from the control panel or from a terminal. Either way, drive the robot with the headset while it maps.
+
+### From the control panel
+
+<Steps>
+  <Step title="Pick a starting spot">
+    Put the robot where the map should start, such as a charging spot or a mark on the floor. This spot becomes the map's origin.
+  </Step>
+  <Step title="Open Sensors">
+    Open [Sensors](/guides/control-panel#sensors) on the **Operations** page. Choose **Live map** in **Map**, then press **Reset map**.
+  </Step>
+  <Step title="Drive through the space">
+    Start teleoperation in another tab and drive through every area and doorway the robot should reach. Drive slowly and turn slowly. The map grows on the Sensors page as you go. Come back to the starting spot at the end.
+  </Step>
+  <Step title="Save it">
+    Press **Save map**, type a name such as `office`, and press **Save**. Saving takes a few seconds. If a map has that name already, press **Replace it** to overwrite it.
+  </Step>
+</Steps>
+
+### From a terminal
+
 <Steps>
   <Step title="Pick a starting spot">
     Put the robot where the map should start, such as a charging spot or a mark on the floor. This spot becomes the map's origin. Starting each later session here lets the robot find itself right away.

@@ -4,8 +4,9 @@
 it in, in one of two ways:
 
 - **live** (``source=None``): lidar odometry from where the robot is when
-  the map starts. The map grows as the robot drives, like ``axol nav.map``,
-  but nothing is saved.
+  the map starts. The map grows as the robot drives. It also feeds the
+  same :class:`~almond_axol.nav.mapping.MapBuilder` as ``axol nav.map``, so
+  :meth:`LiveMap.save` can save it as a map ``axol nav.run`` drives on.
 - **saved map** (``source="office"``): localizes on a map made with
   ``axol nav.map``, like ``axol nav.run``, and draws that map.
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -79,6 +81,7 @@ class LiveMap:
         odometry: Builds the odometry (tests swap it).
         localizer: Builds the localizer from a loaded map (tests swap it).
         load_map: Loads a saved map by name.
+        builder: Builds the navigation map a live map can save (tests swap it).
     """
 
     def __init__(
@@ -91,6 +94,7 @@ class LiveMap:
         odometry: Callable[[np.ndarray], Any] | None = None,
         localizer: Callable[[Any, np.ndarray], Any] | None = None,
         load_map: Callable[[str], Any] | None = None,
+        builder: Callable[[], Any] | None = None,
     ) -> None:
         self.source = source
         self.voxel = voxel
@@ -108,12 +112,18 @@ class LiveMap:
         self._lost_frames = 0
         self._odometry = None
         self._localizer = None
+        self._builder = None
         if source is None:
             if odometry is None:
                 from ..nav.odometry import LidarOdometry
 
                 odometry = LidarOdometry
+            if builder is None:
+                from ..nav.mapping import MapBuilder
+
+                builder = MapBuilder
             self._odometry = odometry(t_base_lidar)
+            self._builder = builder()
         else:
             if load_map is None:
                 from ..nav.mapping import Map
@@ -180,6 +190,7 @@ class LiveMap:
             pose = result.pose
             self.state = "mapping"
             self.match = float(result.inlier_ratio)
+            self._builder.add(pose, np.asarray(result.points))
             if self._should_insert(pose):
                 self._last_insert = pose.copy()
                 pts = np.asarray(result.points, np.float64)
@@ -226,6 +237,30 @@ class LiveMap:
         self.trail.append(here)
         if len(self.trail) > _TRAIL_MAX:
             del self.trail[: len(self.trail) - _TRAIL_MAX]
+
+    # -- saving ----------------------------------------------------------
+
+    @property
+    def can_save(self) -> bool:
+        """A live map that has seen something (a saved map is already saved)."""
+        return self._builder is not None and bool(self._builder.keyframes)
+
+    def save(self, name: str) -> Path:
+        """Save the live map as a navigation map named ``name``.
+
+        Its origin is where this map started. Overwrites a map of that name;
+        the caller checks first.
+        """
+        from ..nav.mapping import map_path
+        from ..recording.ownership import restore_dataset_ownership
+
+        directory = map_path(name)
+        if not self.can_save:
+            raise ValueError("The map is empty. Drive a little, then save it.")
+        path = self._builder.build(name).save(directory)
+        # The root service hands the files back to whoever owns the maps folder.
+        restore_dataset_ownership(path)
+        return path
 
     # -- messages --------------------------------------------------------
 

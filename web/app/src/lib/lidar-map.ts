@@ -28,6 +28,30 @@ export interface LidarMapStatus {
   distance: number
   /** The map reached its size limit and stopped growing. */
   full: boolean
+  /** A live map with something in it, which Save map can save. */
+  canSave: boolean
+  /** The last Save map on this map, or null. */
+  save: MapSave | null
+}
+
+/** Saving the live map for navigation. `exists`: a map has that name already. */
+export interface MapSave {
+  state: "saving" | "saved" | "exists" | "error"
+  name: string
+  error: string | null
+}
+
+const SAVE_STATES = new Set<MapSave["state"]>(["saving", "saved", "exists", "error"])
+
+function parseSave(raw: unknown): MapSave | null {
+  if (!raw || typeof raw !== "object") return null
+  const s = raw as Record<string, unknown>
+  if (!SAVE_STATES.has(s.state as MapSave["state"])) return null
+  return {
+    state: s.state as MapSave["state"],
+    name: typeof s.name === "string" ? s.name : "",
+    error: typeof s.error === "string" && s.error ? s.error : null,
+  }
 }
 
 const STATES = new Set<LidarMapState>([
@@ -52,6 +76,8 @@ export function parseMapStatus(raw: unknown): LidarMapStatus | null {
     points: num(m.points),
     distance: num(m.distance),
     full: m.full === true,
+    canSave: m.canSave === true,
+    save: parseSave(m.save),
   }
 }
 

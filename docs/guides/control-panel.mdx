@@ -368,9 +368,11 @@ Use **Sensors** to see what the robot senses. Open **Sensors** under **Drive** o
 With a [lidar](/hardware-setup/lidar), the page shows a 3D map with the robot model on it, the live scan, and an orange line where the robot has been. These show as soon as you open the page.
 
 - **Live map** builds a map from where the robot is now, and grows it as you drive. Drive the robot with Jog or teleoperation in another tab. **Reset map** clears it and starts again from where the robot is.
-- **Saved** maps are the ones made with [`nav.map`](/guides/navigation#make-a-map). The page finds the robot on the map, which takes a few seconds. If it can't, drive back to an area the map covers, or press **Find robot** to search again.
+- **Saved** maps are the ones made with **Save map** or [`nav.map`](/guides/navigation#make-a-map). The page finds the robot on the map, which takes a few seconds. If it can't, drive back to an area the map covers, or press **Find robot** to search again.
 
-The map you pick shows for everyone with the page open. The live map is not saved. Use `nav.map` to make a map you can navigate with.
+The map you pick shows for everyone with the page open.
+
+To keep a live map, press **Save map**, type a name and press **Save**. It saves a map you can [navigate](/guides/navigation) on, like `nav.map` does. The map starts where you last pressed **Reset map**, so press **Reset map** at the spot you want as the map's origin before you drive.
 
 | Control | What it does |
 |---|---|

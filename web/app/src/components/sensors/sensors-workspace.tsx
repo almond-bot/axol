@@ -10,6 +10,7 @@
 import { useEffect, useRef, useState } from "react"
 import {
   AlertTriangle,
+  Check,
   Loader2,
   Maximize2,
   Minimize2,
@@ -22,6 +23,7 @@ import { LidarControls } from "@/components/lidar/lidar-controls"
 import { useJointPush } from "@/components/lidar/joint-push"
 import { SensorScene, type SceneView } from "@/components/sensors/sensor-scene"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { Select, SelectOption } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { useLidarConfigured, useLidarStream } from "@/lib/lidar-stream"
@@ -76,17 +78,31 @@ export default function SensorsWorkspace({
   const [vrSocket, setVrSocket] = useState<WebSocket | null>(null)
   const joints = useJointPush(vrSocket)
   const viewRef = useRef<SceneView | null>(null)
+  const [naming, setNaming] = useState(false)
+  const [mapName, setMapName] = useState("")
+  const save = mapStatus?.save ?? null
+  // Look again once a save adds a map.
+  const savedName = save?.state === "saved" ? save.name : null
 
   useEffect(() => {
     if (configured !== true) return
     let cancelled = false
     fetchSavedMaps(apiUrl("/api/lidar/maps")).then((maps) => {
-      if (!cancelled) setSavedMaps(maps)
+      if (cancelled) return
+      setSavedMaps(maps)
+      // A save went through: close the name form.
+      if (savedName) setNaming(false)
     })
     return () => {
       cancelled = true
     }
-  }, [configured])
+  }, [configured, savedName])
+
+  const saveMap = (overwrite = false) => {
+    const name = mapName.trim()
+    if (!name) return
+    send({ type: "save-map", name, overwrite })
+  }
 
   // Frame the robot once the map knows where it is.
   const placed = useRef(-1)
@@ -163,6 +179,17 @@ export default function SensorsWorkspace({
                 >
                   {source ? "Find robot" : "Reset map"}
                 </Button>
+                {!source && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!mapStatus?.canSave || save?.state === "saving"}
+                    onClick={() => setNaming((v) => !v)}
+                    title="Save the map so the robot can navigate on it"
+                  >
+                    Save map
+                  </Button>
+                )}
               </>
             )}
           </div>
@@ -208,6 +235,68 @@ export default function SensorsWorkspace({
             </button>
           </div>
         </div>
+
+        {configured === true && !source && naming && (
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault()
+              saveMap()
+            }}
+          >
+            <Input
+              aria-label="Map name"
+              placeholder="Map name, like office"
+              value={mapName}
+              onChange={(e) => setMapName(e.target.value)}
+              className="h-8 w-56"
+              autoFocus
+            />
+            <Button type="submit" size="sm" disabled={!mapName.trim() || save?.state === "saving"}>
+              Save
+            </Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setNaming(false)}>
+              Cancel
+            </Button>
+            <span className="text-xs text-white/45">
+              The map starts where you last pressed Reset map.
+            </span>
+          </form>
+        )}
+
+        {configured === true && !source && save && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {save.state === "saving" && (
+              <span className="flex items-center gap-1 text-white/55">
+                <Loader2 className="size-3.5 animate-spin" />
+                Saving the map as {save.name}…
+              </span>
+            )}
+            {save.state === "saved" && (
+              <span className="flex items-center gap-1 text-emerald-300">
+                <Check className="size-3.5" />
+                Saved as {save.name}. Navigate on it with <code>axol nav.run {save.name}</code>.
+              </span>
+            )}
+            {save.state === "exists" && (
+              <>
+                <span className="flex items-center gap-1 text-amber-300">
+                  <AlertTriangle className="size-3.5" />
+                  {save.error}
+                </span>
+                <Button variant="outline" size="sm" onClick={() => saveMap(true)}>
+                  Replace it
+                </Button>
+              </>
+            )}
+            {save.state === "error" && (
+              <span className="flex items-center gap-1 text-amber-300">
+                <AlertTriangle className="size-3.5" />
+                {save.error}
+              </span>
+            )}
+          </div>
+        )}
 
         {configured === true && (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">

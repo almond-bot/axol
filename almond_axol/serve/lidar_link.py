@@ -38,7 +38,9 @@ A viewer that connects with ``?map=1`` also gets the live map
   map: where the robot has been.
 
 and may send ``{"type": "map-source", "source": None | "<saved map>"}`` (a
-live map, or localize on a saved one) and ``{"type": "reset-map"}``. The map
+live map, or localize on a saved one), ``{"type": "reset-map"}`` and
+``{"type": "save-map", "name": "office", "overwrite": false}`` (save the live
+map for ``axol nav.run``). The map
 is shared, so these change it for every viewer.
 """
 
@@ -184,6 +186,9 @@ class LidarHub:
         self._map_seq: int | None = None
         self._map_wake = threading.Event()
         self._map_thread: threading.Thread | None = None
+        # A save the map thread should do, and how the last one went.
+        self._map_save_request: tuple[str, bool] | None = None
+        self._map_save: dict[str, Any] | None = None
 
     # -- viewers -----------------------------------------------------------
 
@@ -236,10 +241,57 @@ class LidarHub:
             if source == self._map_source:
                 return
             self._map_source = source
+        elif kind == "save-map":
+            self._request_save(message.get("name"), message.get("overwrite") is True)
+            return
         elif kind != "reset-map":
             return
         self._map_rebuild = True
         self._map_wake.set()
+
+    def _request_save(self, name: Any, overwrite: bool) -> None:
+        from ..nav.mapping import list_maps, map_path
+
+        name = name.strip() if isinstance(name, str) else ""
+        if self._map_source is not None or self._map_save_request is not None:
+            return
+        try:
+            map_path(name)
+        except ValueError:
+            self._finish_save(
+                name,
+                "error",
+                "Name the map with letters, digits, '-', '_' or '.'.",
+            )
+            return
+        if not overwrite and name in list_maps():
+            self._finish_save(name, "exists", f"There is already a map named {name}.")
+            return
+        self._map_save_request = (name, overwrite)
+        self._map_save = {"state": "saving", "name": name, "error": None}
+        self._broadcast(self.status(), droppable=False)
+        self._map_wake.set()
+
+    def _finish_save(self, name: str, state: str, error: str | None = None) -> None:
+        self._map_save = {"state": state, "name": name, "error": error}
+        self._broadcast(self.status(), droppable=False)
+
+    def _do_save(self, live: LiveMap | None) -> None:
+        request, self._map_save_request = self._map_save_request, None
+        if request is None:
+            return
+        name, _ = request
+        if live is None or self._map_source is not None:
+            self._finish_save(name, "error", "There is no live map to save.")
+            return
+        try:
+            live.save(name)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the viewer
+            _logger.exception("saving the live map failed")
+            self._finish_save(name, "error", f"The map wasn't saved: {exc}")
+            return
+        _logger.info("saved the live map as %s", name)
+        self._finish_save(name, "saved")
 
     def status(self) -> dict[str, Any]:
         stream = self._stream
@@ -269,9 +321,12 @@ class LidarHub:
             "points": 0,
             "distance": 0.0,
             "full": False,
+            "canSave": False,
+            "save": self._map_save,
         }
         if live is not None:
             info.update(live.summary())
+            info["canSave"] = self._map_source is None and live.can_save
         elif self._map_error:
             info["state"] = "error"
         return info
@@ -376,7 +431,11 @@ class LidarHub:
                         self._broadcast(self.status(), droppable=False)
                         continue
                 self._send_map(live)
+                if self._map_save_request is not None:
+                    self._do_save(live)
         finally:
+            if self._map_save_request is not None:
+                self._do_save(None)
             self._map = None
             self._map_error = None
             self._map_seq = None
@@ -387,6 +446,8 @@ class LidarHub:
         self._map_epoch += 1
         self._map = None
         self._map_error = None
+        if self._map_save_request is None:
+            self._map_save = None
         with self._lock:
             for sub in self._subs:
                 sub.fresh = True

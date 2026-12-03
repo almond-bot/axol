@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from almond_axol.lidar.config import LidarConfig, LidarMount, pose_matrix
 from almond_axol.lidar.stream import LidarFrame, StreamStats
 from almond_axol.nav.geometry import Pose2D, planar_matrix, pose2d
-from almond_axol.nav.mapping import MapBuilder
+from almond_axol.nav.mapping import OCCUPIED, Map, MapBuilder, list_maps
 from almond_axol.nav.odometry import LidarOdometry
 from almond_axol.nav.sim import SimLidar, office_route, office_world
 from almond_axol.serve import app as app_module
@@ -72,6 +72,28 @@ def test_live_map_stops_growing_when_full() -> None:
     live.update(lidar.scan(START, 0.0))
     assert live.size == 500 and live.full
     assert live.summary()["full"]
+
+
+def test_live_map_saves_a_map_nav_run_can_load(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    monkeypatch.setenv("ALMOND_HOME", str(tmp_path))
+    lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=3)
+    live = LiveMap(MOUNT)
+    assert not live.can_save
+    for k in range(40):
+        live.update(lidar.scan(Pose2D(1.5 + 0.05 * k, 3.5, 0.0), k * 0.1))
+    assert live.can_save
+    path = live.save("hall")
+    assert path == tmp_path / "maps" / "hall"
+    assert list_maps() == ["hall"]
+    saved = Map.load("hall")
+    assert saved.name == "hall" and len(saved.cloud) > 1000
+    assert (saved.grid.data == OCCUPIED).any()
+    # The map's origin is where the live map started.
+    np.testing.assert_allclose(saved.trajectory[0][:2], [0.0, 0.0], atol=0.05)
+    with pytest.raises(ValueError):
+        live.save("../etc")
 
 
 class _FakeLocalizer:
@@ -242,6 +264,49 @@ def test_websocket_streams_the_live_map(monkeypatch: pytest.MonkeyPatch) -> None
                 msg = ws.receive()
                 assert not (msg.get("bytes") or b"").startswith(b"LDM1")
     assert sources[:3] == [None, None, "office"]
+
+
+def _save_status(ws, want: str) -> dict:  # noqa: ANN001
+    for _ in range(200):
+        save = (_next(ws, "status")["map"] or {}).get("save")
+        if save and save["state"] == want:
+            return save
+    raise AssertionError(f"no save with state {want!r}")
+
+
+def test_websocket_saves_the_live_map(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    monkeypatch.setenv("ALMOND_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        app_module,
+        "LidarHub",
+        lambda: LidarHub(
+            load_config=_config, stream_factory=_FakeStream, linger=0.1, retry=0.1
+        ),
+    )
+    with TestClient(app_module.create_app()) as client:
+        with client.websocket_connect("/api/lidar/ws?map=1") as ws:
+            _next(ws, "pose")
+            ws.send_text(json.dumps({"type": "save-map", "name": "bad name"}))
+            assert "letters, digits" in _save_status(ws, "error")["error"]
+            ws.send_text(json.dumps({"type": "save-map", "name": " lab "}))
+            assert _save_status(ws, "saved")["name"] == "lab"
+            ws.send_text(json.dumps({"type": "save-map", "name": "lab"}))
+            assert _save_status(ws, "exists")["name"] == "lab"
+            ws.send_text(
+                json.dumps({"type": "save-map", "name": "lab", "overwrite": True})
+            )
+            assert _save_status(ws, "saved")["name"] == "lab"
+            # A new map clears the result.
+            ws.send_text(json.dumps({"type": "reset-map"}))
+            for _ in range(100):
+                status = _next(ws, "status")["map"]
+                if status and status["epoch"] == 2:
+                    break
+            assert status["save"] is None
+        assert client.get("/api/lidar/maps").json() == {"maps": ["lab"]}
+    assert Map.load("lab").name == "lab"
 
 
 def test_maps_endpoint_lists_saved_maps(

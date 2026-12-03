@@ -117,6 +117,19 @@ describe("lidar map", () => {
     })
     expect(mapStatusLine(null).tone).toBe("wait")
     expect(parseMapStatus({ state: "weird" })!.state).toBe("starting")
+    expect(status.canSave).toBe(false)
+    expect(status.save).toBeNull()
+    const saving = parseMapStatus({
+      canSave: true,
+      save: { state: "exists", name: "lab", error: "There is already a map named lab." },
+    })!
+    expect(saving.canSave).toBe(true)
+    expect(saving.save).toEqual({
+      state: "exists",
+      name: "lab",
+      error: "There is already a map named lab.",
+    })
+    expect(parseMapStatus({ save: { state: "odd", name: "x" } })!.save).toBeNull()
     expect(parseMapStatus(null)).toBeNull()
   })
 })

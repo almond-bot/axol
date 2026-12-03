@@ -44,7 +44,10 @@ export function useLidarConfigured(): boolean | null {
 }
 
 /** A request to change the shared live map. */
-export type LidarMapCommand = { type: "map-source"; source: string | null } | { type: "reset-map" }
+export type LidarMapCommand =
+  | { type: "map-source"; source: string | null }
+  | { type: "reset-map" }
+  | { type: "save-map"; name: string; overwrite: boolean }
 
 export interface LidarStreamResult {
   cloud: LidarCloud
