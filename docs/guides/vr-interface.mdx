@@ -206,6 +206,8 @@ Stow the box before you drive. The arms then hold it close to the chest, with bo
 
 The grippers keep the grasp they had when you pressed **A**, even if you let go of the triggers. The stow takes a few seconds, and your hands don't move the box while it runs. If the box presses against the robot on the way in, the arms stop 1 cm short of it.
 
+On Axol on Jelly with the lift near the bottom, the elbows would hit the deck at that height. The arms then stow the box at shoulder height instead. If a wide box still can't clear the deck, `axol teleop` logs a warning. Raise the lift and press **A** again.
+
 Press a grip to stop the stow, or to lead the pair again afterwards. **A** stows the box in teleop only, because data collection uses A to record.
 
 For a long drive, you can also freeze the pair where it is:
@@ -305,7 +307,8 @@ On Axol on Jelly, the thumbsticks drive the base, so you can move Axol without l
 - The lift starts once the right thumbstick is about halfway forward or back.
 - Speed follows how far you push the stick. The first part of the travel is slow, for creeping up on a spot, and a full push is full speed. Set the curve with `--jelly.stick_expo` (default `0.6`, `0` is linear).
 - In box mode, the right thumbstick's forward and back sets the grip width. Hold a thumbstick click to run the lift instead: right raises it and left lowers it. See [Driving with the box](#driving-with-the-box).
-- If the headset link drops while you drive, Jelly stops. A parked Jelly keeps holding its position.
+- If commands from the headset stop for 0.2 s while you drive, Jelly ramps to a stop and holds its position with the wheels on. When commands resume, Jelly follows the stick again with its normal ramp.
+- If the link stays down for 1 s and Jelly couldn't park, its wheels turn off. A parked Jelly keeps holding its position.
 - After several minutes of driving mostly one way, a parked Jelly brakes its wheels instead of holding them, and it can creep slowly on a slope. Power Jelly off and on to restore the full hold.
 - If a parked wheel turns fast or moves too far, Jelly turns its wheels off and stops parking until you restart the session.
 - A policy never drives Jelly. Data collection doesn't record Jelly unless you turn on [Record Jelly](/operations/data-collection#record-jelly), so you can move Axol between takes without affecting the recording.

@@ -35,6 +35,7 @@ The table below lists the common flags. Every field of the nested `axol`, `teleo
 | `--arms BOOL` | Drive the Axol arms (default: `true`). `false` drives only [Jelly](#jelly). Control panel: **Axol arms** on the Robot tab. |
 | `--left_channel <ch\|null>` | CAN channel for the left arm; `null` disables it. Default: `CAN_LEFT`. |
 | `--right_channel <ch\|null>` | CAN channel for the right arm; `null` disables it. Default: `CAN_RIGHT`. |
+| `--jelly.design TYPE` | Which Jelly Axol rides on: `standard` (default) or `parcel`, the parcel Jelly. Axol keeps the arms clear of the one you pick. Control panel: **Jelly type**. |
 | `--jelly.wheels BOOL` | Drive Jelly's wheels when their CAN interface is attached (default: `true`). Control panel: **Jelly wheels**. |
 | `--jelly.channel <ch\|null>` | CAN interface for Jelly's wheels; `null` disables them. Default: `can_alm_axol_b`, set by [`can.setup`](/cli/can-setup). |
 | `--jelly.lift BOOL` | Run Jelly's lift when its CAN bus is attached (default: `true`). Control panel: **Jelly lift**. |
@@ -152,7 +153,7 @@ To switch box mode on or off during a session, press the headset's **Box** butto
 | `--teleop.box_width_min` / `box_width_max` | Width limits between the two contact faces (defaults: `0` / `0.70` m). The gripper bodies raise the minimum where needed. The parcel gripper's faces can close all the way together. |
 | `--teleop.box_align_duration` | Time to blend into the pair when box mode engages (default: `1.5` s). |
 | `--teleop.box_elbow_out` | How far out the elbows are held, in degrees from straight down (default: `0`, tucked beside the body). Live control: **Elbows out**. |
-| `--teleop.box_stow_height` | How far below the shoulders **A** stows the box, in meters (default: `0.15`). |
+| `--teleop.box_stow_height` | How far below the shoulders **A** stows the box, in meters (default: `0.15`). With Jelly's lift too low for that, the box goes to shoulder height. |
 | `--teleop.box_stow_reach` | Closest the stow brings the box to the shoulders, in meters forward of them (default: `0.15`). The arms stop further out if they can't reach that close. |
 | `--teleop.box_stow_speed` | How fast the stow moves the box, in m/s (default: `0.12`). |
 | `--teleop.box_elbow_weight` | Strength of the elbow hint (default: `10`). `0` turns it off, and **Elbows out** does nothing. |
@@ -170,6 +171,7 @@ With `--cameras` set, teleop opens the ZED cameras attached to the robot by seri
 
 - Streaming needs `pyzed` ([`zed.install`](/cli/zed-install)) and the GStreamer hardware encoder stack ([`gst.install`](/cli/gst-install)). The hosted installer sets up both.
 - The headset stream runs at 30 fps. Cameras can capture faster for recording or policies.
+- When a viewer's link can't carry the full video, the cameras send less detail so the picture keeps moving. Every viewer gets the same stream from each camera, so the slowest headset or browser sets the quality for all of them. The log shows `camera stream <name>: bitrate` each time it changes.
 - Stereo ZED X cameras are detected from their serial number. A stereo overhead camera streams both eyes and shows each eye to its own lens. A stereo wrist camera streams one eye, like a mono camera. Use `--camera_eyes` to change this.
 - Without the GStreamer stack, teleop falls back to the ZED SDK.
 - If no hardware encoder is present, the video is encoded in software. Use `--resolution SVGA` in that case.

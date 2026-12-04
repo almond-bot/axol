@@ -561,6 +561,28 @@ class ElbowSwivelHintTest(unittest.TestCase):
         self.assertAlmostEqual(float(rad[1]), 0.0, places=6)
         self.assertLess(float(rad[2]), 0.0)
 
+    def test_back_lean_tucks_a_wrist_under_the_shoulder(self) -> None:
+        # The box pulled in to the chest: the wrist hangs almost under the
+        # shoulder, a little inboard. Straight down is then nearly along the
+        # shoulder-wrist line, and what is left of it points outboard, so the
+        # plain hint swings the elbow out to the side. Leaning it back sends
+        # the elbow behind instead.
+        wrist = _SHOULDER_L + np.array((0.0, -0.07, -0.3), np.float32)
+        elbow = _SHOULDER_L + np.array((-0.05, 0.05, -0.2), np.float32)
+        plain = elbow_swivel_hint(_SHOULDER_L, elbow, wrist, 1.0, 0.0)
+        tucked = elbow_swivel_hint(_SHOULDER_L, elbow, wrist, 1.0, 0.0, 0.5)
+        _, rad_plain = self._decompose(plain, _SHOULDER_L, wrist)
+        _, rad_tucked = self._decompose(tucked, _SHOULDER_L, wrist)
+        self.assertGreater(float(rad_plain[1]), abs(float(rad_plain[0])))
+        self.assertLess(float(rad_tucked[0]), 0.0)
+        self.assertGreater(abs(float(rad_tucked[0])), float(rad_tucked[1]))
+        # Still reachable: the same swing radius.
+        self.assertAlmostEqual(
+            float(np.linalg.norm(rad_plain)),
+            float(np.linalg.norm(rad_tucked)),
+            places=5,
+        )
+
     def test_right_arm_mirrors(self) -> None:
         wrist = self.wrist * np.array((1, -1, 1), np.float32)
         elbow = self.elbow_in * np.array((1, -1, 1), np.float32)

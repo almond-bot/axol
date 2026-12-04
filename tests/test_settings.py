@@ -262,7 +262,7 @@ class DiagnosticSettingsTest(unittest.TestCase):
         self.assertNotIn("jelly.lift", robot_keys)
         jelly_category = next(c for c in schema if c["key"] == "jelly")
         jelly_keys = [s["key"] for s in jelly_category["settings"]]
-        self.assertEqual(jelly_keys, ["jelly.wheels", "jelly.lift"])
+        self.assertEqual(jelly_keys, ["jelly.design", "jelly.wheels", "jelly.lift"])
         self.assertNotIn("jelly.enabled", robot_keys + jelly_keys)
         for setting in (*robot["settings"], *jelly_category["settings"]):
             if setting["key"] in ("robot.arms", "jelly.wheels", "jelly.lift"):

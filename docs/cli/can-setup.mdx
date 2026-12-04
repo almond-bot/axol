@@ -31,12 +31,61 @@ Every bus is optional. `can.setup` configures whatever it finds.
 |-----------|--------|---------|
 | `can_alm_axol_l` | Left arm | Axol Hub, channel 0 |
 | `can_alm_axol_r` | Right arm | Axol Hub, channel 1 |
-| `can_alm_axol_b` | Jelly wheel motors, and the lift when it shares this bus | Single-channel adapter |
-| `can_alm_axol_c` | Jelly lift controller on a separate bus | Single-channel adapter |
+| `can_alm_axol_b` | Jelly wheel motors, and the lift when it shares this bus | Single-channel adapter, or a CAN interface on the computer |
+| `can_alm_axol_c` | Jelly lift controller on a separate bus | Single-channel adapter, or a CAN interface on the computer |
 | `can_mantis_l` | Left Mantis gripper | Mantis Hub, channel 0 |
 | `can_mantis_r` | Right Mantis gripper | Mantis Hub, channel 1 |
 
-The Mantis Hub is the same dual-channel board as the Axol Hub. Axol and Mantis can be set up together in one run, and setting up one never removes the other. The Jetson's built-in CAN controller is left alone.
+The Mantis Hub is the same dual-channel board as the Axol Hub. Axol and Mantis can be set up together in one run, and setting up one never removes the other.
+
+## Run the arms on the computer's CAN interfaces
+
+Each arm can connect straight to a CAN interface on the computer instead of the Axol Hub. Examples are the Jetson's built-in CAN controllers or a PCIe CAN card.
+
+Before you run `can.setup`:
+
+- Connect each arm's CAN wires to the interface through a CAN transceiver. Some carrier boards have one built in.
+- Terminate each bus with 120 Ω at both ends.
+- Connect the left arm to the lower-numbered interface, such as `can0`, and the right arm to the next one, such as `can1`.
+- Power on Axol.
+
+When no Axol Hub is attached, `can.setup` looks for the arms on the computer's CAN interfaces. It does the following:
+
+1. On a Jetson, loads the CAN driver if needed.
+2. Asks each CAN interface for the arm's shoulder motor. It skips interfaces in use at another bitrate.
+3. Assigns the sides the same way as the Axol Hub's channels 0 and 1:
+   - With two arms found, the lower-numbered interface is the left arm.
+   - With one arm found, an even-numbered interface (`can0`) is the left arm and an odd-numbered one (`can1`) is the right arm.
+4. Saves the interfaces so they come up at 1 Mbit/s on every boot.
+5. Saves the mapping as **Left arm CAN channel** and **Right arm CAN channel** in the robot's settings. Teleop, data collection, the control panel and the `motor.*` and `tune.*` commands all use it.
+
+Check the summary at the end. If the left and right arms are swapped, swap the cables or name the interfaces yourself:
+
+```bash
+axol can.setup --left can1 --right can0
+```
+
+To run one arm only, pass only `--left` or only `--right`. The other arm is turned off.
+
+Each arm needs its own interface, because both arms use the same motor IDs. A USB CAN adapter's name can change when adapters are plugged in a different order, so check the mapping after a reboot. Choosing interfaces in the [control panel](/guides/control-panel#axol-and-mantis) saves them for boot too.
+
+To go back to the Axol Hub, plug it in and run `axol can.setup`. It finds the arms on the hub and points the settings back at it.
+
+`can.setup` downloads the factory calibration by the Axol Hub's serial number. Without the hub it can't download it. Copy `~/.almond/factory_calibration.json` from a computer that has it.
+
+## Connect Jelly to the computer's CAN interfaces
+
+Jelly can connect straight to a CAN interface on the computer instead of a USB CAN adapter. An example is a built-in CAN port on the compute.
+
+When Jelly doesn't answer on a USB CAN adapter, `can.setup` looks for it on the computer's CAN interfaces. It does the following:
+
+1. Asks each CAN interface for Jelly's wheel motors and lift controller. It skips interfaces in use at another bitrate.
+2. Names the interface that answers `can_alm_axol_b`, or `can_alm_axol_c` for a separate lift bus.
+3. Saves the name so the interface keeps it and comes up at 1 Mbit/s on every boot.
+
+[`axol teleop`](/cli/teleop) and the lift commands then find Jelly the same way as on a USB CAN adapter. To go back to a USB CAN adapter, plug it in and run `axol can.setup` again.
+
+On an Advantech MIC-742 or MIC-743, the CAN ports are switched off when the computer starts. `can.setup` switches them on, and the startup script switches them on again at every boot. Wire each port to the pins in Advantech's CANBUS connector pinout, with H to H and L to L.
 
 ## Jelly lift wiring
 
@@ -47,7 +96,7 @@ Jelly's lift controller can be wired in either of two ways:
 
 `can.setup` detects which wiring you have. [`axol teleop`](/cli/teleop), [`lift.home`](/cli/lift-home), [`lift.goto`](/cli/lift-goto) and [`diag.lift-cycle`](/cli/diag-lift-cycle) use `can_alm_axol_c` when it exists and `can_alm_axol_b` otherwise. If you move the lift onto the wheel bus, run `axol can.setup` again.
 
-You don't need `can.setup` to drive Jelly, because [`axol teleop`](/cli/teleop) brings Jelly's interface up itself. Running it gives the adapter a name that stays the same across reboots. The [control panel](/guides/control-panel#axol-and-mantis) also pins a powered Jelly's adapters when it detects them.
+On a USB CAN adapter, you don't need `can.setup` to drive Jelly, because [`axol teleop`](/cli/teleop) brings Jelly's interface up itself. Running it gives the adapter a name that stays the same across reboots. The [control panel](/guides/control-panel#axol-and-mantis) also pins a powered Jelly's adapters when it detects them.
 
 ## How adapters are identified
 
@@ -75,7 +124,7 @@ Each Mantis gripper motor must be on CAN ID `0x08`. `can.setup` checks the motor
 ## If something goes wrong
 
 - **Secure Boot blocks the driver.** `can.setup` stops before it changes the driver. Sign and enroll the module, or use a newer kernel whose built-in `gs_usb` driver supports your adapters. See [`can.driver`](/cli/can-driver).
-- **`TX queue stalled` after an emergency stop.** Unplug the Axol Hub and plug it back in before you run anything that moves the arms.
+- **`TX queue stalled` after an emergency stop.** Unplug the Axol Hub and plug it back in before you run anything that moves the arms. On the computer's own CAN interfaces, run `axol can.enable` instead.
 - **The hub drops off USB on a Raspberry Pi 5** (`disabled by hub (EMI?)` in `dmesg`). `can.setup` already turns on the Pi 5 USB noise filter. If it keeps happening, add a ferrite choke or shielding to the hub's USB cable, or put a small powered USB hub between the Pi and the Axol Hub.
 
 ## Recovery after an emergency stop

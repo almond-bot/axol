@@ -122,10 +122,14 @@ def _updater(
     idle: bool = True,
     index: bool = True,
     channel: str = "release",
+    branch: str | None = None,
     origin: tuple[str, str] | None = None,
 ):
+    if branch is None and channel == "main":
+        branch = "main"
     monkeypatch.setattr(update, "installed_origin", lambda: origin)
     monkeypatch.setattr(update, "installed_channel", lambda: channel)
+    monkeypatch.setattr(update, "installed_branch", lambda: branch)
     monkeypatch.setattr(update, "installed_from_index", lambda: index)
     monkeypatch.setattr(update, "installed_version", lambda: "1.0.0")
     monkeypatch.setattr(update, "installed_commit", lambda: "commit")
@@ -582,17 +586,21 @@ def test_installed_channel_reads_the_requested_revision(monkeypatch) -> None:
             vcs["requested_revision"] = revision
         return json.dumps({"url": "https://example.test/axol", "vcs_info": vcs})
 
-    for direct_url, channel in [
-        (install("main"), "main"),
-        (install("v1.2.3"), "release"),
-        (install(None), "release"),
-        (None, "release"),
-        ("not json", "release"),
+    for direct_url, channel, branch in [
+        (install("main"), "main", "main"),
+        (install("feature/lidar-1"), "branch", "feature/lidar-1"),
+        (install("v1.2.3"), "release", None),
+        (install("0123456789abcdef0123456789abcdef01234567"), "release", None),
+        (install("bad name"), "release", None),
+        (install(None), "release", None),
+        (None, "release", None),
+        ("not json", "release", None),
     ]:
         monkeypatch.setattr(
             update, "distribution", lambda name, raw=direct_url: _Dist(raw)
         )
         assert update.installed_channel() == channel
+        assert update.installed_branch() == branch
 
     def missing(name):
         raise update.PackageNotFoundError(name)
@@ -678,6 +686,8 @@ def test_switching_channels(monkeypatch) -> None:
 
         async def spawn(*args, **kwargs):
             commands.append(args)
+            if args[1] == "ls-remote":
+                return _AsyncProc(f"abcdef0 {args[-1]}\n".encode(), **kwargs)
             return _AsyncProc(b"done", **kwargs)
 
         monkeypatch.setattr(update.asyncio, "create_subprocess_exec", spawn)
@@ -685,14 +695,21 @@ def test_switching_channels(monkeypatch) -> None:
         monkeypatch.setattr(update.os, "_exit", exits.append)
 
         assert updater.start("beta") == (False, "unknown channel 'beta'")
-        # A switch to main needs no newer release.
+        # A switch to main needs no newer release; the install first checks
+        # the branch exists.
         assert updater.start("main") == (True, None)
         assert updater._update_task is not None
         await updater._update_task
-        assert commands[0][-1] == (
+        assert commands[0] == (
+            "git",
+            "ls-remote",
+            "https://github.com/almond-bot/axol",
+            "refs/heads/main",
+        )
+        assert commands[1][-1] == (
             "almond-axol[lerobot,sim] @ git+https://github.com/almond-bot/axol@main"
         )
-        assert commands[1][1:] == ("provision", "--no-reboot", "--require-rt")
+        assert commands[2][1:] == ("provision", "--no-reboot", "--require-rt")
         assert exits == [0]
 
         # Back to release: needs the latest release tag, not a newer version.
@@ -718,3 +735,162 @@ def test_switching_channels(monkeypatch) -> None:
         assert disabled.start("main") == (False, "not a release install")
 
     asyncio.run(exercise())
+
+
+def test_switching_to_a_branch(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        commands: list[tuple[str, ...]] = []
+        heads = {"refs/heads/feature/x": "1234567abc"}
+
+        async def spawn(*args, **kwargs):
+            commands.append(args)
+            if args[1] == "ls-remote":
+                out = "".join(
+                    f"{sha} {ref}\n" for ref, sha in heads.items() if ref == args[-1]
+                )
+                return _AsyncProc(out.encode(), **kwargs)
+            return _AsyncProc(b"done", **kwargs)
+
+        monkeypatch.setattr(update.asyncio, "create_subprocess_exec", spawn)
+        exits: list[int] = []
+        monkeypatch.setattr(update.os, "_exit", exits.append)
+
+        assert updater.start("branch") == (False, "choose a branch")
+        assert updater.start("branch", branch="x@y") == (
+            False,
+            "invalid branch name 'x@y'",
+        )
+        assert updater.start("release", branch="x") == (
+            False,
+            "a branch only goes with the branch channel",
+        )
+
+        # A branch that is gone by the time the install starts fails cleanly.
+        assert updater.start("branch", branch="gone") == (True, None)
+        assert updater._target_branch == "gone"
+        assert updater._update_task is not None
+        await updater._update_task
+        assert (await updater.status())["error"] == "branch 'gone' not found"
+
+        commands.clear()
+        assert updater.start("branch", branch="feature/x") == (True, None)
+        status = await updater.status()
+        assert status["target"] == "branch"
+        assert status["targetBranch"] == "feature/x"
+        await updater._update_task
+        installs = [c for c in commands if c[:3] == ("uv", "tool", "install")]
+        assert installs[0][-1] == (
+            "almond-axol[lerobot,sim] @ "
+            "git+https://github.com/almond-bot/axol@feature/x"
+        )
+        assert exits == [0]
+
+        # Picking main from the branch list is the main channel.
+        fresh = _updater(monkeypatch)
+        monkeypatch.setattr(fresh, "_run_update", _never)
+        assert fresh.start("branch", branch="main") == (True, None)
+        assert fresh._target == "main"
+        assert fresh._target_branch == "main"
+
+    asyncio.run(exercise())
+
+
+async def _never(*args, **kwargs) -> None:
+    return None
+
+
+def test_branch_channel_tracks_its_branch(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(
+            monkeypatch,
+            index=False,
+            channel="branch",
+            branch="feature/x",
+            origin=("https://example.test/axol", "commit"),
+        )
+        spawned: list[tuple[str, ...]] = []
+        branch_head: bytes | None = b"commit"
+
+        async def spawn(*args, **kwargs):
+            spawned.append(args)
+            out = b"t1 refs/tags/v1.0.0\nm1 refs/heads/main\n"
+            if branch_head is not None:
+                out += branch_head + b" refs/heads/feature/x\n"
+            return _AsyncProc(out, **kwargs)
+
+        monkeypatch.setattr(update.asyncio, "create_subprocess_exec", spawn)
+        status = await updater.status(force=True)
+        assert spawned[-1][3:] == (
+            "refs/tags/v*",
+            "refs/heads/main",
+            "refs/heads/feature/x",
+        )
+        assert status["channel"] == "branch"
+        assert status["branch"] == "feature/x"
+        assert status["remoteCommit"] == "commit"
+        assert status["mainCommit"] == "m1"
+        assert status["updateAvailable"] is False
+        # Updating within the channel stays on the branch; so does naming it.
+        assert updater.start() == (False, "no update available")
+        assert updater.start("branch", branch="feature/x") == (
+            False,
+            "no update available",
+        )
+
+        branch_head = b"newer"
+        status = await updater.status(force=True)
+        assert status["updateAvailable"] is True
+        monkeypatch.setattr(updater, "_run_update", _never)
+        assert updater.start() == (True, None)
+        assert updater._target_branch == "feature/x"
+
+        # A deleted branch offers nothing.
+        branch_head = None
+        updater._update_task = None
+        updater._state = "idle"
+        status = await updater.status(force=True)
+        assert status["remoteCommit"] is None
+        assert status["updateAvailable"] is False
+
+    asyncio.run(exercise())
+
+
+def test_branch_list(monkeypatch) -> None:
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        calls = 0
+        reachable = True
+
+        async def spawn(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            assert args[3:] == ("refs/heads/*",)
+            if not reachable:
+                return _AsyncProc(b"", returncode=128, **kwargs)
+            return _AsyncProc(
+                b"a refs/heads/zeta\nb refs/heads/main\nc refs/heads/alpha\n"
+                b"d refs/heads/bad..name\n",
+                **kwargs,
+            )
+
+        monkeypatch.setattr(update.asyncio, "create_subprocess_exec", spawn)
+        assert await updater.branches() == ["main", "alpha", "zeta"]
+        # Cached within the debounce window; ``force`` lists again.
+        assert await updater.branches() == ["main", "alpha", "zeta"]
+        assert calls == 1
+        reachable = False
+        assert await updater.branches(force=True) == ["main", "alpha", "zeta"]
+        assert calls == 2
+
+        offline = _updater(monkeypatch)
+        assert await offline.branches() is None
+
+    asyncio.run(exercise())
+
+
+def test_valid_branch_names() -> None:
+    for good in ["main", "feature/x", "direct-can-fd-support-73be4040", "a.b_c"]:
+        assert update.valid_branch(good), good
+    for bad in ["", "-x", "a..b", "a//b", "x@y", "x y", "x#y", "x/", "x.", ".x"]:
+        assert not update.valid_branch(bad), bad

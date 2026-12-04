@@ -33,6 +33,7 @@ import {
   MeshBasicMaterial,
   MeshStandardMaterial,
   Object3D,
+  Plane,
   Quaternion,
   Sphere,
   Vector3,
@@ -41,7 +42,13 @@ import {
 } from "three"
 import URDFLoader, { type URDFRobot } from "urdf-loader"
 import { Loader2 } from "lucide-react"
-import { apiUrl, urdfUrl, type AxolModel, type GripperType } from "@/lib/supervisor"
+import {
+  apiUrl,
+  urdfUrl,
+  type AxolModel,
+  type GripperType,
+  type JellyDesign,
+} from "@/lib/supervisor"
 import {
   jointValuesFor,
   type JogArm,
@@ -50,6 +57,10 @@ import {
   type JogPreview,
   type JogState,
 } from "@/lib/jog"
+import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
+import { MapPoints } from "@/components/lidar/map-points"
+import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
+import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
 
 const PLAN_COLOR = "#ff9a3c"
 const PATH_COLOR = "#eff483"
@@ -64,7 +75,7 @@ interface LoadedRobot {
   robot: URDFRobot
 }
 
-function loadRobot(model: AxolModel, gripper: GripperType): Promise<URDFRobot> {
+function loadRobot(model: AxolModel, gripper: GripperType, jelly: JellyDesign): Promise<URDFRobot> {
   return new Promise((resolve, reject) => {
     const manager = new LoadingManager()
     const loader = new URDFLoader(manager)
@@ -92,7 +103,7 @@ function loadRobot(model: AxolModel, gripper: GripperType): Promise<URDFRobot> {
       check()
     }
     loader.load(
-      urdfUrl(model, gripper),
+      urdfUrl(model, gripper, jelly),
       (value) => {
         robot = value
       },
@@ -230,6 +241,101 @@ function TorsoFrame({ robot, children }: { robot: URDFRobot; children: React.Rea
   return (
     <group ref={group} matrixAutoUpdate={false}>
       {children}
+    </group>
+  )
+}
+
+/** What the view needs to draw the live lidar scan, and the map if shown. */
+export interface JogLidar {
+  cloud: LidarCloud
+  settings: LidarSettings
+  mount: LidarMount | null
+  map: LidarMap | null
+}
+
+const MAP_TAU = 0.08
+
+/**
+ * The lidar map around the base: it sits where the robot's pose on the map
+ * says, so the base stays put in the view and the map moves under it. Points
+ * above the lidar's **Hide above** height are clipped, like the live scan.
+ */
+function MapLayer({ map, hideAbove }: { map: LidarMap; hideAbove: number }) {
+  const group = useRef<Group>(null)
+  const clip = useMemo(() => [new Plane()], [])
+  const state = useRef({
+    target: new Matrix4(),
+    tPos: new Vector3(),
+    tQuat: new Quaternion(),
+    scale: new Vector3(),
+    pos: new Vector3(),
+    quat: new Quaternion(),
+    one: new Vector3(1, 1, 1),
+    up: new Vector3(),
+    point: new Vector3(),
+    started: false,
+  })
+  useFrame((three, delta) => {
+    const g = group.current
+    const s = state.current
+    if (!g) return
+    const m = map.pose?.m
+    g.visible = Boolean(m)
+    if (!m) {
+      s.started = false
+      return
+    }
+    // Ease toward the newest pose, so the map glides between lidar frames.
+    poseMatrix(m, s.target).decompose(s.tPos, s.tQuat, s.scale)
+    if (!s.started) {
+      s.pos.copy(s.tPos)
+      s.quat.copy(s.tQuat)
+      s.started = true
+    } else {
+      const a = 1 - Math.exp(-Math.min(delta, 0.1) / MAP_TAU)
+      s.pos.lerp(s.tPos, a)
+      s.quat.slerp(s.tQuat, a)
+      // The view draws on demand: keep drawing until the map catches up.
+      if (s.pos.distanceToSquared(s.tPos) > 1e-8 || 1 - Math.abs(s.quat.dot(s.tQuat)) > 1e-9)
+        three.invalidate()
+    }
+    // The map in the base's frame: T_base_map, the inverse of the pose.
+    g.matrix.compose(s.pos, s.quat, s.one).invert()
+    g.matrixWorldNeedsUpdate = true
+    // Keep the map below Hide above, measured from the base's floor.
+    const base = g.parent?.matrixWorld
+    if (base) {
+      s.up.setFromMatrixColumn(base, 2).normalize()
+      s.point.setFromMatrixPosition(base).addScaledVector(s.up, hideAbove)
+      clip[0].setFromNormalAndCoplanarPoint(s.up.negate(), s.point)
+    }
+  })
+  return (
+    <group ref={group} matrixAutoUpdate={false} visible={false}>
+      <MapPoints map={map} clip={clip} />
+    </group>
+  )
+}
+
+/**
+ * The lidar scan, in the frame of the base it is mounted on (Jelly, or the
+ * Ox Cart), so it moves and turns with the base. Hidden on a model without one.
+ */
+function LidarLayer({ robot, lidar }: { robot: URDFRobot; lidar: JogLidar }) {
+  const group = useRef<Group>(null)
+  const base = robot.links.jelly ?? robot.links.cart
+  useFrame(() => {
+    const g = group.current
+    if (!base || !g) return
+    g.matrix.copy(base.matrixWorld)
+    g.matrixWorldNeedsUpdate = true
+  })
+  if (!base) return null
+  return (
+    <group ref={group} matrixAutoUpdate={false}>
+      {lidar.map && <MapLayer map={lidar.map} hideAbove={lidar.settings.hideAbove} />}
+      <LidarPoints cloud={lidar.cloud} settings={lidar.settings} />
+      {lidar.mount && <LidarMarker mount={lidar.mount} />}
     </group>
   )
 }
@@ -544,10 +650,12 @@ const SceneCanvas = memo(function SceneCanvas({
   live,
   planned,
   store,
+  lidar,
 }: {
   live: LoadedRobot
   planned: LoadedRobot
   store: SceneStore
+  lidar: JogLidar | null
 }) {
   // Frame the whole robot once per model.
   const view = useMemo(() => framing(live.scene, FOV), [live])
@@ -564,12 +672,17 @@ const SceneCanvas = memo(function SceneCanvas({
         far: view.radius * 60,
       }}
       gl={{ antialias: true, preserveDrawingBuffer: true }}
-      onCreated={({ gl }) => gl.setClearColor("#0d0d0f", 1)}
+      onCreated={({ gl }) => {
+        gl.setClearColor("#0d0d0f", 1)
+        // The map hides its points above Hide above with a clipping plane.
+        gl.localClippingEnabled = true
+      }}
     >
       <hemisphereLight args={["#f4f6f8", "#2a2d33", 1.15]} />
       <directionalLight position={[3, 5, 2]} intensity={1.5} />
       <directionalLight position={[-3, 2.5, -2]} intensity={0.45} />
       <LiveScene live={live} planned={planned} store={store} />
+      {lidar && <LidarLayer robot={live.robot} lidar={lidar} />}
       <gridHelper
         args={[12, 48, "#3a3d44", "#24262b"]}
         position={[view.target.x, view.floor, view.target.z]}
@@ -583,6 +696,7 @@ const SceneCanvas = memo(function SceneCanvas({
 export default function JogViewer({
   robotModel,
   gripper,
+  jelly = "standard",
   state,
   plan,
   preview = null,
@@ -591,9 +705,12 @@ export default function JogViewer({
   onTargetChange,
   onSelectArm,
   onDragging = () => undefined,
+  lidar = null,
 }: {
   robotModel: AxolModel
   gripper: GripperType
+  /** Which Jelly the mobile Axol rides on (it has a URDF per Jelly). */
+  jelly?: JellyDesign
   state: JogState | null
   plan: JogPlan | null
   /** The live IK preview of the target, shown as the ghost until there is a plan. */
@@ -603,6 +720,8 @@ export default function JogViewer({
   onTargetChange: (pose: JogPose) => void
   onSelectArm: (arm: JogArm) => void
   onDragging?: (dragging: boolean) => void
+  /** The live lidar scan to draw around the base, or null for none. */
+  lidar?: JogLidar | null
 }) {
   const [live, setLive] = useState<LoadedRobot | null>(null)
   const [planned, setPlanned] = useState<LoadedRobot | null>(null)
@@ -624,7 +743,7 @@ export default function JogViewer({
     // The page remounts the viewer (key) for another model, so loading
     // starts from empty state.
     let cancelled = false
-    Promise.all([loadRobot(robotModel, gripper), loadRobot(robotModel, gripper)])
+    Promise.all([loadRobot(robotModel, gripper, jelly), loadRobot(robotModel, gripper, jelly)])
       .then(([robot, ghostRobot]) => {
         if (cancelled) return
         const scene = wrap(robot)
@@ -640,7 +759,7 @@ export default function JogViewer({
     return () => {
       cancelled = true
     }
-  }, [robotModel, gripper])
+  }, [robotModel, gripper, jelly])
 
   if (error)
     return (
@@ -654,5 +773,5 @@ export default function JogViewer({
         <Loader2 className="size-4 animate-spin" /> Loading the robot model…
       </div>
     )
-  return <SceneCanvas live={live} planned={planned} store={store} />
+  return <SceneCanvas live={live} planned={planned} store={store} lidar={lidar} />
 }

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import json
 import logging
 import math
 import os
@@ -25,7 +27,7 @@ import numpy as np
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
@@ -64,6 +66,7 @@ from .commands import (
     safety_flags,
 )
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
+from .lidar_link import DEFAULT_POINTS, LidarHub, lidar_configured
 from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
 from .runner import OperationRunner, prove_motors_torque_free
@@ -192,11 +195,13 @@ class SettingsUpdateRequest(BaseModel):
 class UpdateStartRequest(BaseModel):
     """Which update to apply.
 
-    ``channel`` switches the install to the latest release or to the main
-    branch; omitted, the update stays on the installed channel.
+    ``channel`` switches the install to the latest release, the main branch
+    or (``"branch"`` with ``branch``) another branch; omitted, the update
+    stays on the installed channel.
     """
 
-    channel: Literal["release", "main"] | None = None
+    channel: Literal["release", "main", "branch"] | None = None
+    branch: str | None = Field(default=None, max_length=200)
     # Install the uploaded offline bundle (Install from file) instead.
     bundle: bool = False
 
@@ -935,11 +940,18 @@ def _usb_status_dict(status: adb.AdbStatus) -> dict[str, Any]:
     }
 
 
-async def _wait_for_disconnect(ws: WebSocket) -> None:
-    """Return once the client's close frame arrives."""
+async def _wait_for_disconnect(
+    ws: WebSocket, on_text: Callable[[str], None] | None = None
+) -> None:
+    """Return once the client's close frame arrives.
+
+    Text messages before it go to ``on_text`` when given.
+    """
     try:
-        while (await ws.receive())["type"] != "websocket.disconnect":
-            pass
+        while (message := await ws.receive())["type"] != "websocket.disconnect":
+            text = message.get("text")
+            if on_text is not None and text is not None:
+                on_text(text)
     except (WebSocketDisconnect, RuntimeError):
         # Starlette reports the close as a disconnect message on a live socket,
         # but raises once the connection has already gone: WebSocketDisconnect
@@ -949,7 +961,9 @@ async def _wait_for_disconnect(ws: WebSocket) -> None:
 
 
 async def _stream_until_disconnect(
-    ws: WebSocket, queue: asyncio.Queue[Any]
+    ws: WebSocket,
+    queue: asyncio.Queue[Any],
+    on_text: Callable[[str], None] | None = None,
 ) -> AsyncIterator[Any]:
     """Yield queued messages until the client disconnects.
 
@@ -958,7 +972,7 @@ async def _stream_until_disconnect(
     on SIGTERM -- is never observed, and an idle stream holds its handler task
     (and the server shutdown) open indefinitely.
     """
-    disconnect = asyncio.ensure_future(_wait_for_disconnect(ws))
+    disconnect = asyncio.ensure_future(_wait_for_disconnect(ws, on_text))
     try:
         while True:
             pending = asyncio.ensure_future(queue.get())
@@ -999,6 +1013,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     manager = SessionManager()
     hub = TelemetryHub()
+    lidar_hub = LidarHub()
     settings = SettingsStore()
     # The link opens the interfaces configured in the shared settings (the
     # Axol hub's persistent names unless the operator picked others).
@@ -1043,6 +1058,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     can_discovery = _CanDiscoveryCache()
     can_discovery_launch = asyncio.Lock()
     can_discovery_task: asyncio.Task[None] | None = None
+    # Whether the current (or last launched) discovery pass may probe, reset
+    # or rename Jelly's wheel/chest buses. A retry of a silent arm hub with
+    # the Jelly adapters already pinned leaves them alone, so Jelly stays
+    # connected through it (see _jelly_discovery_blocked).
+    can_discovery_touches_jelly = True
 
     def _diagnostic_session_active() -> bool:
         return bool(diagnostic_cleanup_pending or camera_cleanup_pending) or any(
@@ -1106,6 +1126,28 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             can_discovery.validated_identity = tuple(attached.validation_identity)
         can_discovery.observe(attached, running=running)
 
+    def _jelly_discovery_blocked(attached: Any | None) -> bool:
+        """Whether CAN discovery must hold Jelly's wheel/lift links closed.
+
+        Discovery blocks managed interfaces because it may probe, reset or
+        rename them. A pinned wheel/chest adapter is only at stake while a
+        pass that touches it is running, while a fresh hardware epoch waits
+        for its first full pass, after a failed pass, or while a single-
+        channel adapter is itself unresolved. A dual hub whose motors stay
+        silent (Axol unpowered, E-Stop) never holds Jelly back: its retries
+        leave the pinned Jelly buses alone.
+        """
+        status = can_discovery.status
+        if status == "running":
+            return can_discovery_touches_jelly
+        if status in {"needed", "error"}:
+            return True
+        if status == "unidentified":
+            return attached is None or bool(
+                getattr(attached, "jelly_bus_unresolved", True)
+            )
+        return False
+
     async def _can_inventory(*, observe_discovery: bool = True) -> dict[str, Any]:
         """Build one authoritative interface/profile/discovery snapshot."""
         interfaces, attached = await asyncio.gather(
@@ -1141,11 +1183,15 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             == ("mantis", mantis_channels[0], mantis_channels[1])
         )
         devices: dict[str, Any] = {}
+        jelly_blocked = _jelly_discovery_blocked(attached)
         for device in JELLY_DEVICES:
             presence = device_presence(device)
             presence["automaticConnectSuppressed"] = (
                 manually_disconnected_jelly.get(device) == presence["channel"]
             )
+            # The panel's automatic Jelly connect waits on this, not on the
+            # overall discovery status, which a silent arm hub keeps failed.
+            presence["discoveryBlocked"] = jelly_blocked
             devices[device] = presence
         return {
             "serverInstanceId": server_instance_id,
@@ -1160,8 +1206,31 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             "discovery": can_discovery.payload(),
         }
 
-    async def _run_can_discovery(initial_state: Any) -> None:
-        """Own the launch reservation until disconnect, setup, and rescan finish."""
+    async def _run_can_discovery(initial_state: Any, *, hub_only: bool = False) -> None:
+        """Own the launch reservation until disconnect, setup, and rescan finish.
+
+        ``hub_only`` retries a silent dual hub without touching the pinned
+        Jelly buses: the Jelly links and the safety board stay open unless
+        the pass ends up rewriting the robot profile, whose bring-up cycles
+        those buses (setup then releases them first).
+        """
+        jelly_released = False
+
+        def release_jelly() -> None:
+            # Close the Jelly links and pause the safety board, which rides
+            # the lift bus; it reopens on its own once discovery has finished
+            # renaming the interfaces. A pause that fails partway has already
+            # set the flag, so the caller resumes it either way.
+            nonlocal jelly_released, can_discovery_touches_jelly
+            can_discovery_touches_jelly = True
+            jelly_state = jelly.disconnect_all()
+            if any(
+                entry.get("state") != "disconnected" for entry in jelly_state.values()
+            ):
+                raise RuntimeError("Jelly link did not prove it released CAN")
+            jelly_released = True
+            safety.pause()
+
         try:
             disconnected = await asyncio.to_thread(robot.disconnect)
             confirmed = await asyncio.to_thread(robot.status)
@@ -1172,24 +1241,27 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 or confirmed.get("connected") is not False
             ):
                 raise RuntimeError("robot link did not prove it released CAN")
-            # Discovery probes and may rename the wheel/chest interfaces too,
-            # so the Jelly links must not hold them open either.
-            jelly_state = await asyncio.to_thread(jelly.disconnect_all)
-            if any(
-                entry.get("state") != "disconnected" for entry in jelly_state.values()
-            ):
-                raise RuntimeError("Jelly link did not prove it released CAN")
 
             from ..cli.can.setup import setup_detected_hubs
 
-            # The safety board rides the lift bus; it reopens on its own once
-            # discovery has finished renaming the interfaces. A pause that
-            # fails partway has already set the flag, so resume either way.
             try:
-                await asyncio.to_thread(safety.pause)
-                result = await asyncio.to_thread(setup_detected_hubs)
+                if hub_only:
+                    result = await asyncio.to_thread(
+                        functools.partial(
+                            setup_detected_hubs,
+                            probe_pinned_single=False,
+                            before_single_bus_reset=release_jelly,
+                        )
+                    )
+                else:
+                    # Discovery probes and may rename the wheel/chest
+                    # interfaces too, so the Jelly links must not hold them
+                    # open either.
+                    await asyncio.to_thread(release_jelly)
+                    result = await asyncio.to_thread(setup_detected_hubs)
             finally:
-                safety.resume()
+                if jelly_released:
+                    safety.resume()
             refreshed = await asyncio.to_thread(_attached_hub_state)
             can_discovery.finish(
                 refreshed,
@@ -1218,7 +1290,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         *, force: bool = False
     ) -> asyncio.Task[None] | JSONResponse:
         """Start one cancellation-safe discovery task or join the current one."""
-        nonlocal can_discovery_task
+        nonlocal can_discovery_task, can_discovery_touches_jelly
         async with can_discovery_launch:
             if _discovery_running():
                 assert can_discovery_task is not None
@@ -1243,6 +1315,15 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 session_launch_reservation.release()
                 raise
             can_discovery.observe(initial_state)
+            # A forced retry of a pass that left only a dual hub unresolved
+            # (its motors silent) leaves the pinned Jelly buses alone. A fresh
+            # hardware epoch ("needed") and a failed pass always get the full
+            # pass, which re-probes those buses too.
+            hub_only = (
+                force
+                and can_discovery.status in {"partial", "unidentified"}
+                and not getattr(initial_state, "jelly_bus_unresolved", True)
+            )
             if force and can_discovery.status in {
                 "partial",
                 "unidentified",
@@ -1281,9 +1362,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 session_launch_reservation.release()
                 inventory = await _can_inventory()
                 return JSONResponse(inventory)
+            can_discovery_touches_jelly = not hub_only
             can_discovery.observe(initial_state, running=True)
             can_discovery_task = asyncio.create_task(
-                _run_can_discovery(initial_state),
+                _run_can_discovery(initial_state, hub_only=hub_only),
                 name="can-hardware-discovery",
             )
             return can_discovery_task
@@ -1318,7 +1400,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             if channel is not None
         )
 
-    async def _discover_before_manual_connect() -> None:
+    async def _discover_before_manual_connect(*, jelly_device: bool = False) -> None:
         """Run the CAN discovery a manual Connect would otherwise be refused on.
 
         A root serve revalidates every configured hub once per process, so
@@ -1328,14 +1410,19 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         nothing USB-visible -- so the operator's Connect is the retry: launch
         (or join) a forced pass and let the connect's own checks judge the
         result. Busy and rate-limit refusals fall through to those checks too.
+        A Jelly Connect (``jelly_device``) skips the pass when only a silent
+        dual hub is unresolved: probing the arms again cannot help the base.
         """
         if os.geteuid() != 0:
             return
+        attached = None
         if not _discovery_running():
             async with session_launch_reservation:
                 attached = await asyncio.to_thread(_attached_hub_state)
                 _observe_can_state(attached, running=_discovery_running())
         if can_discovery.status not in _CAN_DISCOVERY_BLOCKING:
+            return
+        if jelly_device and not _jelly_discovery_blocked(attached):
             return
         task = await _launch_or_join_can_discovery(force=True)
         if not isinstance(task, JSONResponse):
@@ -1449,13 +1536,27 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         status["bundle"] = bundles.status()
         return status
 
+    @app.get("/api/update/branches")
+    async def update_branches(refresh: bool = False) -> JSONResponse:
+        """Branches the software can be switched to, ``main`` first."""
+        if not updater.enabled:
+            return JSONResponse({"error": "not a release install"}, status_code=409)
+        names = await updater.branches(force=refresh)
+        if names is None:
+            return JSONResponse(
+                {"error": "Could not list branches. Check the robot's internet."},
+                status_code=502,
+            )
+        return JSONResponse({"branches": names})
+
     @app.post("/api/update/start")
     async def update_start(req: UpdateStartRequest | None = None) -> JSONResponse:
         """Apply a user-initiated upgrade; the server restarts onto new code.
 
         An empty body updates within the installed channel; ``channel``
-        switches between the latest release and main; ``bundle`` installs the
-        uploaded offline bundle.
+        (with ``branch`` for the branch channel) switches between the latest
+        release, main and another branch; ``bundle`` installs the uploaded
+        offline bundle.
         """
         if req is not None and req.bundle:
             bundle = bundles.ready_bundle()
@@ -1468,7 +1569,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 bundle=bundle, after_install=bundles.discard_installed
             )
         else:
-            started, reason = updater.start(req.channel if req is not None else None)
+            started, reason = updater.start(
+                req.channel if req is not None else None,
+                branch=req.branch if req is not None else None,
+            )
         if not started:
             return JSONResponse({"error": reason}, status_code=409)
         return JSONResponse({"started": True})
@@ -1832,7 +1936,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         if req is None or not req.automatic:
             # A fresh base/lift adapter has no pinned interface until discovery
             # names it, so a manual Connect runs that pass first.
-            await _discover_before_manual_connect()
+            await _discover_before_manual_connect(jelly_device=True)
         async with session_launch_reservation:
             if runner.is_running() or _diagnostic_session_active():
                 return JSONResponse(
@@ -1843,12 +1947,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     status_code=409,
                 )
             automatic = req is not None and req.automatic
-            if automatic and can_discovery.status in {
-                "needed",
-                "running",
-                "unidentified",
-                "error",
-            }:
+            attached = None
+            if automatic:
+                # Judge the live USB state, as the robot link does, rather
+                # than whatever the browser last polled.
+                attached = await asyncio.to_thread(_attached_hub_state)
+                _observe_can_state(attached, running=_discovery_running())
+            if automatic and _jelly_discovery_blocked(attached):
                 return JSONResponse(
                     {
                         "error": "automatic connection is waiting for CAN "
@@ -2061,6 +2166,53 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             pass
         finally:
             hub.unsubscribe(queue)
+
+    # -- lidar (live scans for the 3D views) ---------------------------------
+
+    @app.get("/api/lidar/status")
+    async def lidar_status() -> dict[str, Any]:
+        """Whether a lidar is set up, so the panel knows to show its view."""
+        configured = await asyncio.to_thread(lidar_configured)
+        return {"configured": configured}
+
+    @app.get("/api/lidar/maps")
+    async def lidar_maps() -> dict[str, Any]:
+        """Saved maps (``axol nav.map``) the Sensors page can show."""
+        from ..nav.mapping import list_maps
+
+        return {"maps": await asyncio.to_thread(list_maps)}
+
+    @app.websocket("/api/lidar/ws")
+    async def lidar_ws(
+        ws: WebSocket, points: int = DEFAULT_POINTS, map: bool = False
+    ) -> None:
+        """Live lidar frames in the base frame (see :mod:`.lidar_link`).
+
+        ``points`` caps the points per frame (about 10 frames a second).
+        ``map`` adds the live map and the robot's pose on it.
+        """
+        await ws.accept()
+        sub = lidar_hub.subscribe(points, map=map)
+
+        def on_text(text: str) -> None:
+            try:
+                lidar_hub.command(json.loads(text))
+            except ValueError:
+                pass
+
+        try:
+            async with contextlib.aclosing(
+                _stream_until_disconnect(ws, sub.queue, on_text if map else None)
+            ) as stream:
+                async for message in stream:
+                    if isinstance(message, bytes):
+                        await ws.send_bytes(message)
+                    else:
+                        await ws.send_json(message)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            lidar_hub.unsubscribe(sub)
 
     # -- diagnostics runs (script launches with telemetry capture) -----------
 
@@ -3772,6 +3924,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         await asyncio.to_thread(robot.shutdown)
         await asyncio.to_thread(jelly.shutdown)
         await asyncio.to_thread(safety.shutdown)
+        await asyncio.to_thread(lidar_hub.shutdown)
 
     if static_dir is not None:
         _mount_spa(app, static_dir)

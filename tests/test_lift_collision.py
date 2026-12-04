@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -24,7 +25,7 @@ from almond_axol.kinematics.solver import KinematicsSolver, body_collision_dista
 from almond_axol.robot.jelly import Jelly
 from almond_axol.teleop.config import VRTeleopConfig
 from almond_axol.teleop.core import VRTeleopCore
-from almond_axol.teleop.worker import IKWorker
+from almond_axol.teleop.worker import IKWorker, _DeckPlane
 
 _DECK = ("deck",)
 
@@ -40,6 +41,19 @@ class LiftShiftTest(unittest.TestCase):
             np.testing.assert_allclose(row[link], [0, 0, 2], atol=1e-6)
         np.testing.assert_allclose(row["lift_stage"], [0, 0, 1], atol=1e-6)
         # The top section, plate, shoulder bar and arms ride the lift.
+        for link in ("base", "lift_plate", "s1", "head", "left_e1", "right_gripper"):
+            np.testing.assert_allclose(row[link], 0, atol=1e-6)
+
+    def test_the_parcel_jelly_lift_leaves_its_deck_and_housing_behind(self) -> None:
+        kw = {"gripper": "parcel_v1", "jelly": "parcel"}
+        shift, travel = lift_link_shift("mobile", **kw)
+        self.assertAlmostEqual(travel, 0.34)
+        names = list(shared_robot("mobile", **kw).links.names)
+        row = {n: shift[names.index(n)] for n in names}
+        # The deck link carries the housing behind the column too.
+        for link in ("jelly", *_DECK):
+            np.testing.assert_allclose(row[link], [0, 0, 2], atol=1e-6)
+        np.testing.assert_allclose(row["lift_stage"], [0, 0, 1], atol=1e-6)
         for link in ("base", "lift_plate", "s1", "head", "left_e1", "right_gripper"):
             np.testing.assert_allclose(row[link], 0, atol=1e-6)
 
@@ -174,10 +188,19 @@ class LiftClearanceTest(unittest.TestCase):
             self.assertGreater(depth, 0.03)
             self.assertGreater(normal[2], 0.9)  # out of the deck is up
 
+    def test_clearance_is_the_closest_arm_to_the_parts_left_behind(self) -> None:
+        s = self.solver
+        raised = s.lift_clearance(self.rest)
+        self.assertGreater(raised, 0.0)
+        self.assertLessEqual(raised, self._deck_clearance(self.rest) + 1e-6)
+        s.set_lift(0.6)
+        self.assertLess(s.lift_clearance(self.rest), -0.03)
+
     def test_versions_without_a_lift_report_none(self) -> None:
         owl = KinematicsSolver(KinematicsConfig(robot_model="owl"))
         self.assertFalse(owl.has_lift_contact)
         self.assertEqual(owl.lift_contact(self.rest), {})
+        self.assertIsNone(owl.lift_clearance(self.rest))
         self.assertIsNone(owl.lift_clear_step(self.rest))
 
     def test_the_rest_goal_clears_the_lowered_deck(self) -> None:
@@ -236,6 +259,98 @@ class LiftClearanceTest(unittest.TestCase):
             float(np.dot(contact["left"][1], shifted - lp)), 0.0, places=4
         )
         self.assertAlmostEqual(float(shifted[0] - lp[0]), 0.03, places=2)
+
+
+class LiftBodyDistanceTest(unittest.TestCase):
+    """The numpy distance box mode's elbow clearing reads matches the solve's."""
+
+    def test_matches_the_collision_model_along_the_upper_arm(self) -> None:
+        s = KinematicsSolver(
+            KinematicsConfig(
+                robot_model="mobile", gripper="parcel_v1", jelly_design="parcel"
+            )
+        )
+        rc = s.robot_coll
+        q = np.zeros(14, np.float32)
+        q[:7] = (0.3, 0.2, 0.1, 0.9, 0.0, 0.2, 0.0)
+        q[7:] = (0.3, -0.2, -0.1, 0.9, 0.0, -0.2, 0.0)
+        names = [
+            (rc.link_names[int(i)], rc.link_names[int(j)])
+            for i, j in zip(rc.active_idx_i, rc.active_idx_j)
+        ]
+        arm_link = [a if a.startswith(("left_", "right_")) else b for a, b in names]
+        for lift in (0.6, 0.2):
+            s.set_lift(lift)
+            d = np.asarray(
+                body_collision_distance(
+                    s.robot, rc, jnp.asarray(s.to_pyroki_order(q)), s.link_shift
+                )
+            )
+            for side, caps in s.elbow_capsules(q).items():
+                self.assertEqual(len(caps), 2)
+                t = np.linspace(0.0, 1.0, 400)[:, None]
+                near = min(
+                    float(
+                        (
+                            s.lift_body_distance(c[None, :3] + t * (c[3:6] - c[:3]))
+                            - c[6]
+                        ).min()
+                    )
+                    for c in caps
+                )
+                model = min(
+                    float(d[k])
+                    for k in np.flatnonzero(s._lift_pairs)
+                    if arm_link[k] in (f"{side}_e1", f"{side}_e2")
+                )
+                self.assertAlmostEqual(near, model, delta=0.002)
+
+
+class SharedDeckHoldTest(unittest.TestCase):
+    """Box mode raises the box centre for both hands at once."""
+
+    def _worker(self, solved: dict[str, float]) -> IKWorker:
+        worker = IKWorker.__new__(IKWorker)
+        eye = np.eye(3, dtype=np.float32)
+
+        def fk(_q):
+            return tuple(
+                (np.array([0.3, y, solved[side]], np.float32), eye)
+                for side, y in (("left", 0.15), ("right", -0.15))
+            )
+
+        worker._solver = SimpleNamespace(fk=fk)
+        worker._deck_plane = {}
+        return worker
+
+    def test_an_arm_off_the_deck_does_not_lower_the_box_held_up_by_the_other(
+        self,
+    ) -> None:
+        # The right hand rests on the deck's top. The left hand left the top
+        # and sits above the height it remembers, so on its own it would give
+        # that back. Lowering the shared box would press the right hand into
+        # the deck, the next solve would raise it again, and the box would
+        # chatter.
+        worker = self._worker({"left": 0.560, "right": 0.561})
+        worker._deck_plane["left"] = _DeckPlane(
+            z=0.550, hand_z=0.553, raised=0.008, t=time.perf_counter()
+        )
+        eye = np.eye(3, dtype=np.float32)
+        targets = {
+            side: (np.array([0.3, y, 0.5605], np.float32), eye)
+            for side, y in (("left", 0.15), ("right", -0.15))
+        }
+        up = np.array([0.0, 0.0, 1.0], np.float32)
+        shifts = worker._hold_lift_plane(
+            np.zeros(14, np.float32), targets, {"right": (0.001, up)}, shared=True
+        )
+        self.assertEqual(shifts, {})
+        self.assertAlmostEqual(worker._deck_plane["left"].raised, 0.008)
+        # With neither hand on the deck, the box gives the height back.
+        shifts = worker._hold_lift_plane(
+            np.zeros(14, np.float32), targets, {}, shared=True
+        )
+        self.assertLess(float(shifts["left"][2]), 0.0)
 
 
 class IdleLiftClearTest(unittest.TestCase):

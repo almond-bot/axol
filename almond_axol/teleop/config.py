@@ -265,9 +265,8 @@ class VRTeleopConfig:
             grippers from their current poses into the parallel
             configuration before the leader controller takes over 1:1.
         box_elbow_out: How far out the elbows are held in box mode, in
-            degrees from straight down toward each arm's outboard side
-            (``0`` hangs the elbows under the shoulder-wrist line, ``90``
-            holds them out level). ``0`` (the default) keeps them tucked
+            degrees from down toward each arm's outboard side (``0`` hangs
+            the elbows down and a little back, ``90`` holds them out level). ``0`` (the default) keeps them tucked
             beside the body: with the box pulled in to the chest the elbows
             go down and back instead of flaring out sideways. The parallel, fingers-forward gripper
             poses of box mode leave each arm's elbow swivel free; an IK
@@ -281,7 +280,9 @@ class VRTeleopConfig:
             the arms reach, with the two arms mirror images of each other
             and the elbows tucked toward the base, then freezes the pair for
             driving (``IKWorker._start_stow``). The height is measured from
-            the shoulders, so it moves with Jelly's lift.
+            the shoulders, so it moves with Jelly's lift. With the lift low
+            enough that the elbows would hit Jelly's deck there, the box is
+            stowed at shoulder height instead.
         box_stow_reach: Closest the stow brings the box centre to the
             shoulders' plane (m, forward of it); the plan moves it out until
             the arms reach.

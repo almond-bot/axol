@@ -102,15 +102,20 @@ The **Channel** line on the Host Computer card shows where the software comes fr
 |---|---|---|
 | **Release** | The latest release. This is the default. | A newer release is out. |
 | **Main** | The newest code on the `main` branch, including changes that are not in a release yet. It has had less testing. | New changes land on `main`. The banner links to them. |
+| **Branch** | The newest code on a branch you pick. Use it to try a change before it reaches `main`. It may not be finished or tested. | New changes land on that branch. |
 
 To change channels:
 
 1. Stop any running operation.
-2. Press **Switch to main** or **Switch to release** on the **Channel** line.
-3. Check the version change in the confirmation. **View changes** or **Release notes** opens the list of changes. Then press the switch button again.
-4. Wait for the panel to reconnect. The banner at the top shows each step, the same as for an update.
+2. Press **Change channel** on the **Channel** line.
+3. Pick **Release**, **Main** or **Branch**. For **Branch**, type the branch name or pick it from the list.
+4. Check the version change in the dialog. **View changes** or **Release notes** opens the list of changes.
+5. Press **Switch to release**, **Switch to main** or **Switch to branch**.
+6. Wait for the panel to reconnect. The banner at the top shows each step, the same as for an update.
 
-On **Main**, the **Software** line shows the installed commit and **Latest release** shows the release that **Switch to release** installs. Running the install command again also puts the host back on **Release**.
+On **Main** or **Branch**, the **Software** line shows the branch and the installed commit. **Latest release** shows the release that **Switch to release** installs. Running the install command again also puts the host back on **Release**.
+
+If a branch is deleted, the host stays on the code it has. Switch to **Release** or **Main** to get updates again.
 
 The banner also warns when the panel and the host run different versions. This happens with an old browser tab or an outdated local UI build. Update the host, or rebuild the local UI.
 
@@ -122,7 +127,7 @@ If the Host Computer has no internet access, install a release from its offline 
 
 Axol comes in several versions with the same arms. The version tells Axol where its mount is, so the arms don't hit it, and sets the joint limits.
 
-When Jelly is attached, Axol uses **Axol on Jelly** automatically. This applies while Jelly's wheel or lift adapter is plugged in and not switched off under **Jelly settings → Wheels & lift**. Otherwise, pick what Axol is mounted on under **Mount** at the top of **Axol settings → Robot**, then press **Save**:
+When Jelly is attached, Axol uses **Axol on Jelly** automatically. This applies while Jelly's wheel or lift adapter is plugged in and not switched off under **Jelly settings → Setup**. Otherwise, pick what Axol is mounted on under **Mount** at the top of **Axol settings → Robot**, then press **Save**:
 
 | Version | Mount |
 |---|---|
@@ -135,7 +140,7 @@ You can preview any card by hovering it. You can pick one only while Axol is con
 
 Until a version is saved, **Set up** on the **Overview** shows the mount cards with a **Save** button. The **Devices** page shows the same cards under **What is Axol mounted on?**. Runs that drive the arms list *Choose what Axol is mounted on* under [Before you start](#before-you-start). Sim runs and runs with the arms off don't need it. While Jelly's wheel or lift adapter is plugged in, the panel doesn't ask what Axol is mounted on.
 
-On Axol on Jelly with the parcel gripper (**Gripper** in **Axol settings → Robot**), the panel uses the parcel gripper's model. To force a version, set `kinematics.robot_model` under **General settings → Advanced → Kinematics**, or pass `--kinematics.robot_model` on the CLI.
+On Axol on Jelly with the parcel gripper (**Gripper** in **Axol settings → Robot**), the panel uses the parcel gripper's model. On the parcel Jelly (**Jelly type** set to `parcel` in **Jelly settings → Setup**), it uses the parcel Jelly's model, which shows the parcel gripper. **Gripper** still sets which gripper Axol drives. To force a version, set `kinematics.robot_model` under **General settings → Advanced → Kinematics**, or pass `--kinematics.robot_model` on the CLI.
 
 ### Axol and Mantis
 
@@ -146,6 +151,8 @@ If the automatic connection fails twice, press **Connect** on the card. After yo
 **Switching between Axol and Mantis.** Unplug one and plug in the other. The panel sees that the connected device is gone, identifies the new one and connects it. You don't need to press **Disconnect** first.
 
 **If hardware is plugged in but not answering.** The **Overview** and **Devices** say *Hardware is plugged in but not answering*. This usually means its power is off. Turn it on: the panel checks again on its own and connects it. While Axol or Mantis is connected, press **Check again** instead. If it still doesn't connect, run `axol can.setup` in a terminal.
+
+**Axol on Jelly with the arms switched off.** Jelly's wheels and lift connect and stay connected while the panel waits for Axol to answer. Checking Axol again doesn't interrupt them.
 
 To change which CAN interface each side uses, go to **Axol settings → Robot** or **Mantis settings → CAN**.
 
@@ -227,7 +234,7 @@ Settings that apply to every run live on the **Settings** page. Switch between *
 
 | Tab | What's in it |
 |---|---|
-| **Wheels & lift** | **Jelly wheels** and **Jelly lift**. Turn one off to leave that part of Jelly still, even when it is attached. |
+| **Setup** | **Jelly type**, and the **Jelly wheels** and **Jelly lift** switches. Set **Jelly type** to `parcel` on the parcel Jelly. Turn a switch off to leave that part of Jelly still, even when it is attached. |
 | **Parameters** | Drive speeds and other Jelly settings. |
 
 **General settings**
@@ -302,10 +309,11 @@ While the operation starts, its screen shows what it is doing and how far along 
 
 | Operation | Needs | What it does |
 |---|---|---|
-| **Teleoperation** | Axol, Mantis, or sim | Drive Axol from a Quest. With Jelly attached, the thumbsticks drive Jelly too. With Mantis selected, drive the rig grippers from their triggers. Turn on **sim** to drive a simulated Axol in the browser, and pick its version under **Sim robot**. See [Teleoperation](/operations/teleop#run-it). |
+| **Teleoperation** | Axol, Mantis, or sim | Drive Axol from a Quest. With Jelly attached, the thumbsticks drive Jelly too. With Mantis selected, drive the rig grippers from their triggers. Turn on **sim** to drive a simulated Axol in the browser, and pick its version under **Sim robot**. For Axol on Jelly, turn on **Parcel Jelly**, **Parcel gripper** or both to simulate those. See [Teleoperation](/operations/teleop#run-it). |
 | **Gravity compensation** | Axol | Hold the arms weightless so you can move them by hand. |
 | **Waypoints** | Axol or sim | Teach a path by hand and replay it. See [Waypoints](#waypoints). |
 | **Jog** | Axol, Jelly, or sim | Move a gripper to a pose you drag in 3D, jog it with buttons, and drive the lift and Jelly. See [Jog](#jog). |
+| **Sensors** | A lidar or cameras | See the lidar's live 3D map with the robot on it, and the camera feeds. Nothing moves. See [Sensors](#sensors). |
 | **Collect data** | Axol or Mantis, and cameras | Record episodes into a LeRobot dataset. Pick an existing dataset under **repo id** to add to it. See [Data collection](/operations/data-collection#run-it). |
 | **Replay dataset** | Axol | Play a recorded episode on the arms, then return to rest. Turn on **loop** to repeat until **Stop**, and **interpolate** to smooth playback. |
 | **Run policy** | Axol and cameras | Run a LeRobot policy on the robot or on an [inference server](/cli/inference-server). Choose policy type `custom` to run [your own model](/operations/custom-policy), which needs no checkpoint path. |
@@ -358,7 +366,33 @@ The controls are in tabs:
 
 To use a game controller, plug it in, click the page and press any button on it. If the page says the controller isn't supported, move the switch on the back of a Logitech controller to the other letter (D on a Mac). Everything stops when you let go or leave the page.
 
+**Lidar map.** With a [lidar](/hardware-setup/lidar), turn on **Show map** under the 3D view to build a map while you drive Jelly. The map draws around the robot, and it is the same map the [Sensors](#sensors) page shows. The **Map**, **Reset map** and **Save map** controls work like they do on Sensors. See [Make a map](/guides/navigation#make-a-map).
+
 Press **Stop** to end the run. The arms move to the rest pose before the motors turn off. See [`jog`](/cli/jog) for the speed settings.
+
+### Sensors
+
+Use **Sensors** to see what the robot senses. Open **Sensors** under **Drive** on the **Operations** page. It needs no headset, and it never moves the robot.
+
+With a [lidar](/hardware-setup/lidar), the page shows a 3D map with the robot model on it, the live scan, and an orange line where the robot has been. These show as soon as you open the page.
+
+- **Live map** builds a map from where the robot is now, and grows it as you drive. Drive the robot with Jog or teleoperation in another tab, or build the map in Jog itself. **Reset map** clears it and starts again from where the robot is.
+- **Saved** maps are the ones made with **Save map** or [`nav.map`](/guides/navigation#make-a-map). The page finds the robot on the map, which takes a few seconds. If it can't, drive back to an area the map covers, or press **Find robot** to search again.
+
+The map you pick shows for everyone with the page open.
+
+To keep a live map, press **Save map**, type a name and press **Save**. It saves a map you can [navigate](/guides/navigation) on, like `nav.map` does. The map starts where you last pressed **Reset map**, so press **Reset map** at the spot you want as the map's origin before you drive.
+
+| Control | What it does |
+|---|---|
+| **Show map** | Shows the map. Turn it off to see only the live scan. |
+| **Follow robot** | Keeps the view on the robot as it moves. |
+| **View from above** | Looks straight down on the robot. |
+| **Reset view** | Goes back to the view behind the robot. |
+
+The **History**, **Point size**, **Hide above** and **Color by** controls are the same as the [lidar view's](/hardware-setup/lidar#see-the-scan-in-the-control-panel). **Hide above** also hides the map's ceiling.
+
+Press **Start** to stream the cameras. The camera feeds show under the map. While teleoperation, Jog or data collection runs, the page shows that operation's camera feeds, so you can watch the map while you drive. During teleoperation, the robot model also moves its arms and lift with the real ones.
 
 ### Before you start
 

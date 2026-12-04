@@ -117,7 +117,7 @@ def test_fastapi_read_only_routes_without_hardware(tmp_path: Path) -> None:
         assert client.get("/api/sessions/missing/log").status_code == 404
         # A dev checkout is not updatable, with or without a channel switch;
         # an unknown channel never reaches the updater.
-        for body in (None, {"channel": "main"}):
+        for body in (None, {"channel": "main"}, {"channel": "branch", "branch": "x"}):
             refused = client.post("/api/update/start", json=body)
             assert refused.status_code == 409
             assert refused.json() == {"error": "not a release install"}
@@ -125,6 +125,9 @@ def test_fastapi_read_only_routes_without_hardware(tmp_path: Path) -> None:
             client.post("/api/update/start", json={"channel": "beta"}).status_code
             == 422
         )
+        too_long = {"channel": "branch", "branch": "x" * 201}
+        assert client.post("/api/update/start", json=too_long).status_code == 422
+        assert client.get("/api/update/branches").status_code == 409
         assert (
             client.get("/assets/bundle.js")
             .headers["cache-control"]

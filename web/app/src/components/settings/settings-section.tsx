@@ -18,6 +18,7 @@ import {
   settingShown,
   parseAxolMount,
   parseGripper,
+  parseJellyDesign,
   visibleAdvancedSections,
   type AdvancedSection,
   type AxolModel,
@@ -339,8 +340,8 @@ export function SettingsSection({
 
   // Tabs within the active scope. Axol: hardware first (cameras), then arm
   // behaviour categories with the pose editor after Teleop & VR. Mantis: the
-  // tracking flow, trigger calibration, cameras, CAN. Jelly: the wheels / lift switches and
-  // the drive parameters. General: Quest, the remaining categories, and
+  // tracking flow, trigger calibration, cameras, CAN. Jelly: its type and the wheels / lift
+  // switches, and the drive parameters. General: Quest, the remaining categories, and
   // Advanced.
   const tabs: { key: SettingsTab; label: string }[] = []
   if (scope === "axol") {
@@ -358,10 +359,7 @@ export function SettingsSection({
       { key: "mantis-can", label: "CAN" }
     )
   } else if (scope === "jelly") {
-    tabs.push(
-      { key: "jelly", label: "Wheels & lift" },
-      { key: JELLY_PARAMETERS_TAB, label: "Parameters" }
-    )
+    tabs.push({ key: "jelly", label: "Setup" }, { key: JELLY_PARAMETERS_TAB, label: "Parameters" })
   } else {
     tabs.push({ key: "usb", label: "Quest" })
     for (const cat of schema) {
@@ -604,6 +602,7 @@ export function SettingsSection({
                 onChange={setValue}
                 robotModel={snapshot?.robotModel ?? "classic"}
                 gripper={parseGripper(snapshot?.values["axol.gripper"])}
+                jelly={parseJellyDesign(snapshot?.values["jelly.design"])}
               />
             ) : tab === "advanced" ? (
               <AdvancedPanel

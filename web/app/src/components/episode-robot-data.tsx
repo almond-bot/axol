@@ -16,6 +16,7 @@ import {
   type DatasetEpisode,
   type EpisodeData,
   type GripperType,
+  type JellyDesign,
 } from "@/lib/supervisor"
 import { cn } from "@/lib/utils"
 
@@ -133,6 +134,7 @@ export function EpisodeRobotData({
   onSeek,
   robotModel,
   gripper,
+  jelly,
 }: {
   repoId: string
   episode: DatasetEpisode
@@ -140,6 +142,8 @@ export function EpisodeRobotData({
   onSeek: (t: number) => void
   robotModel?: AxolModel
   gripper?: GripperType
+  /** Which Jelly the mobile Axol rides on: the 3D replay draws it. */
+  jelly?: JellyDesign
 }) {
   const requestKey = `${repoId}:${episode.index}`
   const [loaded, setLoaded] = useState<{
@@ -222,6 +226,7 @@ export function EpisodeRobotData({
                 withCommanded={withCommanded}
                 robotModel={robotModel}
                 gripper={gripper}
+                jelly={jelly}
               />
             </Suspense>
           </div>
