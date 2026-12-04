@@ -1941,7 +1941,8 @@ class AppliedTargetTest(unittest.TestCase):
 
 
 class StreamResolutionTest(unittest.TestCase):
-    """Collect data captures at the larger resolution and scales the headset."""
+    """Collect data and Collect DAgger capture at the larger resolution and
+    scale the headset."""
 
     def _merge(self, scaled: bool) -> dict:
         from almond_axol.serve.runner import OperationRunner
@@ -1971,21 +1972,41 @@ class StreamResolutionTest(unittest.TestCase):
         self.assertEqual(args["robot_config.cameras.left_arm.width"], 960)
         self.assertNotIn("stream_resolution", args)
 
-    def test_only_collect_data_takes_a_separate_stream_resolution(self) -> None:
+    def test_the_recording_ops_take_a_separate_stream_resolution(self) -> None:
         from almond_axol.serve.runner import _takes_stream_resolution
 
-        mcap = {"format": "mcap"}
-        self.assertTrue(_takes_stream_resolution("collect-data", mcap))
-        self.assertFalse(_takes_stream_resolution("collect-dagger", mcap))
-        self.assertFalse(_takes_stream_resolution("run-policy", mcap))
+        # Any recording format: a LeRobot dataset is saved at the Recording
+        # resolution too, not the (smaller) streaming one.
+        self.assertTrue(_takes_stream_resolution("collect-data"))
+        self.assertTrue(_takes_stream_resolution("collect-dagger"))
+        # Run policy never streams, so it captures at the Recording resolution.
+        self.assertFalse(_takes_stream_resolution("run-policy"))
+        self.assertFalse(_takes_stream_resolution("teleop"))
 
-    def test_a_lerobot_recording_captures_at_the_streaming_resolution(self) -> None:
-        from almond_axol.serve.runner import _takes_stream_resolution
+    def test_collect_dagger_passes_the_stream_resolution_to_the_relay(self) -> None:
+        from almond_axol.cli import collect_data
+        from almond_axol.cli.collect_dagger import DaggerConfig
 
-        self.assertFalse(_takes_stream_resolution("collect-data", {}))
-        self.assertFalse(
-            _takes_stream_resolution("collect-data", {"format": "lerobot"})
-        )
+        cfg = mock.Mock(spec=DaggerConfig)
+        cfg.fps = 30
+        cfg.stream_resolution = "SVGA"
+        cam = mock.Mock(serial=101, fps=60, record=True, stream=True, stereo=False)
+        cam.resolution_name.return_value = "HD1200"
+        cfg.robot_config = mock.Mock(cameras={"left_arm": cam})
+        relay = mock.Mock()
+        with (
+            mock.patch("almond_axol.video.video.webrtc_available", return_value=True),
+            mock.patch(
+                "almond_axol.video.video_proc.VideoRelayProcess", return_value=relay
+            ) as process,
+        ):
+            collect_data._start_video_relay(
+                cfg, "HD1200", raw_transport="gstshm+pyshm", policy_fps=20
+            )
+        spec = process.call_args.args[0]["left_arm"]
+        self.assertEqual(spec["resolution"], "HD1200")
+        self.assertEqual(spec["dataset_resolution"], "HD1200")
+        self.assertEqual(spec["stream_resolution"], "SVGA")
 
     def test_headset_branches_scale_down_on_the_gpu(self) -> None:
         from almond_axol.video.gst_zed import ZedGstCamera, ZedGstStereoCamera
