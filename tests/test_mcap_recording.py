@@ -1022,6 +1022,8 @@ class SessionTest(unittest.TestCase):
                 "robot_serial": "HUB123",
                 "robot_model": "mobile",
                 "software_version": "9.9.9",
+                "arm_disengage_timeout_s": 0.5,
+                "arm_holdover_s": 0.08,
                 "wheel_signs": dict(WHEEL_SIGNS),
                 "topic_names": getattr(self, "topic_names", {}),
                 "camera_calibration_path": str(
@@ -1305,6 +1307,9 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(metadata["recording"]["wrist_left.gaps"], "1")
         self.assertEqual(metadata["recording"]["wrist_left.missing_frames"], "1")
         self.assertEqual(metadata["recording"]["joint_samples"], "120")
+        # What the arms do when commands stop.
+        self.assertEqual(metadata["recording"]["arm_disengage_timeout_s"], "0.5")
+        self.assertEqual(metadata["recording"]["arm_holdover_s"], "0.08")
         self.assertEqual(metadata["recording"]["ee_frames"], "left_tcp,right_tcp")
         self.assertEqual(metadata["recording"]["commands_applied"], "60")
         self.assertEqual(
@@ -1438,6 +1443,9 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(jelly["slew_per_s"], "0.25")
         self.assertEqual(jelly["heading_hold"], "on")
         self.assertEqual(jelly["lift_stick_threshold"], "0.5")
+        # What Jelly's wheel motors and lift do when commands stop.
+        self.assertEqual(jelly["wheel_motor_timeout_s"], "0.2")
+        self.assertEqual(jelly["lift_controller_timeout_s"], "0.3")
         self.assertEqual(jelly["full_speed_m_s"], "0.8980")
         self.assertEqual(jelly["full_turn_rad_s"], "2.0807")
 

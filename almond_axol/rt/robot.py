@@ -108,6 +108,11 @@ _N_ARM = len(ARM_JOINTS)
 # ``VRTeleopConfig.reset_gravity_comp_kd`` (the classic contact hold).
 _LIMP_KD = 0.25
 
+# How long the core carries a late target forward along the stream's
+# velocity, gliding to rest (``HOLDOVER_MAX`` in rust/axol-rt/src/serve.rs).
+# Only the default tracking profile carries; ``mink`` holds the last target.
+HOLDOVER_MAX_S = 0.080
+
 # Wire-mode tokens the core understands (``bringup::WireMode::parse``).
 _WIRE_MODES = frozenset({"mit", "a4", "pv"})
 #: The firmware-position-loop tokens and the motor ids they are valid for:
@@ -1074,6 +1079,16 @@ class Axol(RobotBase):
                 if remaining <= 0:
                     return None
                 self._state_cond.wait(remaining)
+
+    @property
+    def holdover_s(self) -> float:
+        """How long a late target glides to rest before the arms hold (s).
+
+        :data:`HOLDOVER_MAX_S` on the default tracking profile, ``0`` on
+        ``mink``, which holds the last target as soon as it is late.
+        """
+        profile = getattr(self, "_tracking_profile", "default")
+        return HOLDOVER_MAX_S if profile == "default" else 0.0
 
     @property
     def records_measurements_at_control_rate(self) -> bool:

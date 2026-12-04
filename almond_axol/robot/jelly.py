@@ -76,6 +76,7 @@ from ..rt.link import find_binary
 from .battery import BatteryStatus
 from .lift import (
     DOWN,
+    JOG_DEADMAN_S,
     JOG_SPEED,
     STOP,
     UP,
@@ -437,6 +438,8 @@ def drive_settings(cfg: JellyConfig) -> dict[str, Any]:
         "yaw_hold_max": cfg.yaw_hold_max,
         "control_rate_hz": cfg.frequency,
         "command_timeout_s": cfg.command_timeout,
+        "wheel_motor_timeout_s": cfg.can_timeout_ms / 1000.0,
+        "lift_controller_timeout_s": JOG_DEADMAN_S,
         "lift_speed_counts_s": cfg.lift_speed,
         "lift_stick_threshold": LIFT_STICK_THRESHOLD,
         "stick_decide_radius": STICK_DECIDE_RADIUS,

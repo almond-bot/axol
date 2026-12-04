@@ -124,8 +124,11 @@ HOME_MODE_INDEPENDENT = 1
 # Default jog speed in encoder counts/s (650 ≈ the firmware's full speed).
 JOG_SPEED = 650
 
+# The firmware's jog deadman (s): a JOG not refreshed within it stops the legs.
+JOG_DEADMAN_S = 0.3
+
 # Motion-frame stream cadence while a command source is attached (JOG or
-# STOP every tick); must stay well inside the firmware's 300 ms jog deadman.
+# STOP every tick); must stay well inside the firmware's jog deadman.
 _JOG_RESEND_S = 0.05
 # Status poll cadence (broadcast is off — see the module docstring).
 _STATUS_POLL_S = 0.2

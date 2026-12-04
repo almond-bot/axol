@@ -224,6 +224,17 @@ def _jelly_drive() -> dict[str, Any]:
     return drive_settings(JellyConfig())
 
 
+def _arm_stop_timings() -> dict[str, float]:
+    """The arms' stop timings Collect data records, at their defaults."""
+    from ..rt.robot import HOLDOVER_MAX_S
+    from ..teleop.config import VRTeleopConfig
+
+    return {
+        "arm_disengage_timeout_s": VRTeleopConfig().disengage_timeout,
+        "arm_holdover_s": HOLDOVER_MAX_S,
+    }
+
+
 def synthetic_hardware(robot_serial: str, gripper: str = "parallel") -> dict[str, Any]:
     """A hardware record for Axol on Jelly, made by the real ID code from
     made-up motor registers (different for every motor, the same on every
@@ -1358,6 +1369,7 @@ def make_episodes(
             "joint_zero_path": str(rig.joint_zero_path),
             "hardware": synthetic_hardware(options.robot_serial),
             "teleop_hz": CONTROL_HZ,
+            **_arm_stop_timings(),
         },
         cameras=readers,
         scene=rig.scene,

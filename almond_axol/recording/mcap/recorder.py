@@ -636,6 +636,8 @@ class McapSession:
             "images": "unrectified sensor images",
             "joint_rate_hz": 240,
             "command_rate_hz": config.get("teleop_hz", 120),
+            "arm_disengage_timeout_s": config.get("arm_disengage_timeout_s", ""),
+            "arm_holdover_s": config.get("arm_holdover_s", ""),
             "ee_frames": ",".join(
                 episode.ee_frames[side] for side in sorted(episode.ee_frames)
             ),

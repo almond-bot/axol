@@ -859,6 +859,7 @@ def _start_mcap_recorder(
             "robot connection doesn't provide."
         )
     kin = getattr(cfg.teleop_config, "kinematics_config", None)
+    vrt = getattr(cfg.teleop_config, "vr_teleop_config", None)
     jelly = teleop.jelly
     model = resolve_robot_model(
         getattr(kin, "robot_model", None),
@@ -914,6 +915,8 @@ def _start_mcap_recorder(
             "hardware": hardware,
             "software_version": software_version,
             "teleop_hz": teleop_hz,
+            "arm_disengage_timeout_s": getattr(vrt, "disengage_timeout", ""),
+            "arm_holdover_s": getattr(axol, "holdover_s", ""),
             "log_level": cfg.log_level,
             "share_ik_core": share_ik_core,
         },

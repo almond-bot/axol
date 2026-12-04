@@ -54,7 +54,7 @@ Plan for storage. Every frame is a keyframe, so each 1920x1200 camera at 60 fps 
 | `/teleop/joy` | `sensor_msgs/Joy` | Headset rate | Grips, thumbsticks and buttons. See [Teleop input](#teleop-input). |
 | `/base/odom` | `nav_msgs/Odometry` | 50 Hz | Jelly's pose and velocity, worked out from its wheels. |
 | `/base/wheel_states` | `sensor_msgs/JointState` | 50 Hz | Jelly's wheel angles (rad, zero at the start of the episode) and speeds. |
-| `/base/lift` | `sensor_msgs/JointState` | On change, and once a second | Jelly's lift (`lift`), in metres lowered from fully raised. |
+| `/base/lift` | `sensor_msgs/JointState` | On change, and once a second | Jelly's lift (`lift`): how far each of its two stages has lowered from fully raised, in metres. The arms lower twice this value. |
 | `/base/command` | `almond_msgs/BaseCommand` | Each command | The drive and lift command sent to Jelly. See [Commands](#commands). |
 | `/base/cmd_vel` | `geometry_msgs/TwistStamped` | On change | The speed Jelly's wheels are driven at, in m/s and rad/s. |
 | `/tf` | `tf2_msgs/TFMessage` | As measured | Every moving joint: the arms and grippers at 240 Hz, Jelly's base at 50 Hz, the lift when it moves. |
@@ -234,7 +234,7 @@ Each file has these metadata records.
 |---|---|
 | `episode` | `index`, `uuid` (unique to each episode), `task`, `operator`, `outcome` (`success` or `failure`), `start_time`, `end_time`, `duration_s`, `paused_s`, `end_gesture_time` |
 | `robot` | `serial` (the Axol hub serial), `model`, `gripper`, `finger_closed_m` and `finger_open_m` (the finger joint's position in metres at opening `0` and `1`), `jelly`, `software_version`, `hostname`, `compute_serial` (the Jetson's serial) |
-| `recording` | Frame counts, measured frame rate, gaps and missing frames for each camera with its serial and frame, joint sample counts, the IMU's frame and serial, the frames `/ee_pose` and `/ee_target` are for (`ee_frames`), and the clock offset |
+| `recording` | Frame counts, measured frame rate, gaps and missing frames for each camera with its serial and frame, joint sample counts, the IMU's frame and serial, the frames `/ee_pose` and `/ee_target` are for (`ee_frames`), the clock offset, and the arm control settings (see [Arm control](#arm-control)) |
 | `calibration` | The camera calibration used (see [Camera mounts](#camera-mounts)), and each camera's factory calibration file with its name, SHA-256 and date (`intrinsics_id`, `intrinsics_date`) |
 | `joint_zero` | The joint zeroing each arm was on (see [Joint zero](#joint-zero)) |
 | `hardware` | Each part's hardware ID and firmware (see [Hardware IDs](#hardware-ids)) |
@@ -296,7 +296,9 @@ On Axol on Jelly, the `jelly` record holds the stick and drive settings the epis
 | `yaw_hold_gain`, `yaw_hold_max` | The heading hold's gain and its largest correction. |
 | `control_rate_hz` | How often the wheel speeds are updated. |
 | `command_timeout_s` | How long Jelly waits for the headset before it stops. |
-| `lift_speed_counts_s` | The lift's speed, in encoder counts per second. The lift runs at this one speed. |
+| `wheel_motor_timeout_s` | How long a wheel motor waits for a command before it turns off its torque. |
+| `lift_controller_timeout_s` | How long the lift waits for a command before its controller stops it. |
+| `lift_speed_counts_s` | The lift's speed, in encoder counts per second. The lift runs at this one speed. The default, `650`, is full speed: about 40 mm/s at the arms. |
 | `lift_stick_threshold` | How far the right stick moves forward or back before the lift runs. |
 | `stick_decide_radius` | How far the right stick moves before a push picks its job: turn or lift. |
 | `lift_stick_max_angle_deg` | How close to straight forward or back a push must be to run the lift. |
@@ -317,6 +319,17 @@ A `/base/command` with `vx`, `vy` and `wz` asks for these speeds, where `s = max
 | Counter-clockwise | `full_turn_rad_s × wz / s` rad/s |
 
 `/base/cmd_vel` holds the speed after the ramp.
+
+### Arm control
+
+The `recording` record holds how the arms were controlled.
+
+| Key | Contents |
+|---|---|
+| `joint_rate_hz` | How often the arm controller commands the motors and reads them back. `/joint_states` runs at this rate. |
+| `command_rate_hz` | How often new joint targets are sent to the arm controller. `/joint_command` runs at this rate. |
+| `arm_disengage_timeout_s` | How long the arms wait for the headset before they stop following it. They hold their last target meanwhile. After it, they hold in place until the operator engages again. |
+| `arm_holdover_s` | How long the arm controller keeps moving along a late target's last speed, slowing to a stop. After it, the arms hold the last target. `0` when the **IK solver** is Mink: the arms hold the last target right away. |
 
 ## Base odometry
 
