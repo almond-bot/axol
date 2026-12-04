@@ -397,10 +397,16 @@ PARCEL_JELLY = replace(
     # The export leaves the stages unbounded; they are Jelly's.
     lift_travel=0.34,
     # The Mid-360 at the front of the deck, centred, its dome through the
-    # deck plate and tilted 8 degrees front down. From the CAD, in the
-    # export root's frame (the jelly link): its optical origin sits 14 mm
-    # below the top of the dome.
-    lidar=("jelly", (0.215231, 0.0, 0.163216), (0.0, np.radians(8.0), 0.0)),
+    # deck plate, which tilts it 8 degrees front down. It sits turned 90
+    # degrees right on that plate (its +x to the right, +y forward): about
+    # the plate's normal, so the tilt stays front down and becomes a roll in
+    # its own frame. From the CAD, in the export root's frame (the jelly
+    # link): its optical origin sits 14 mm below the top of the dome.
+    lidar=(
+        "jelly",
+        (0.215231, 0.0, 0.163216),
+        (np.radians(-8.0), 0.0, np.radians(-90.0)),
+    ),
 )
 
 # Axol on its own: the shoulder bar and head, nothing below them.
@@ -578,7 +584,7 @@ SIM_BODY_NOTE = {
 
 LIDAR_NOTE = (
     "Lidar frame (lidar, Livox Mid-360): its optical origin, where its point "
-    "cloud is measured from (+x forward, +y left, +z up), {tilt}."
+    "cloud is measured from, {heading}, {tilt}."
 )
 HEAD_CAMERA_NOTE = (
     "Head camera frames (head_camera_*_optical, ZED X Mini Wide): each lens's "
@@ -1935,13 +1941,35 @@ _VIRTUAL_MASS = 0.01
 
 
 def _lidar_note(body: Body) -> str:
-    """The header's sentence on the body's lidar frame."""
-    pitch = float(np.degrees(body.lidar[2][1]))
-    if abs(pitch) < 1e-6:
+    """The header's sentence on the body's lidar frame: which way its +x
+    faces seen from above, and how far its +z leans off vertical."""
+    rot = trimesh.transformations.euler_matrix(*body.lidar[2], axes="sxyz")[:3, :3]
+    x_axis, z_axis = rot[:, 0], rot[:, 2]
+    yaw = round(float(np.degrees(np.arctan2(x_axis[1], x_axis[0]))), 3)
+    axes = {
+        0.0: "(+x forward, +y left, +z up)",
+        -90.0: "turned 90 degrees right (+x right, +y forward, +z up)",
+        90.0: "turned 90 degrees left (+x left, +y back, +z up)",
+        180.0: "turned around (+x back, +y right, +z up)",
+        -180.0: "turned around (+x back, +y right, +z up)",
+    }
+    heading = axes.get(
+        yaw, f"turned {abs(yaw):g} degrees {'left' if yaw > 0 else 'right'} (+z up)"
+    )
+    lean = float(np.degrees(np.arccos(np.clip(z_axis[2], -1.0, 1.0))))
+    if lean < 1e-6:
         tilt = "level"
     else:
-        tilt = f"tilted {abs(pitch):g} degrees front {'down' if pitch > 0 else 'up'}"
-    return LIDAR_NOTE.format(tilt=tilt)
+        # Which way the top leans, in the parent's frame.
+        fwd, left = float(z_axis[0]), float(z_axis[1])
+        if abs(left) < 1e-9:
+            side = "front down" if fwd > 0 else "front up"
+        elif abs(fwd) < 1e-9:
+            side = "left side down" if left > 0 else "right side down"
+        else:
+            side = f"toward {np.degrees(np.arctan2(left, fwd)):.0f} degrees"
+        tilt = f"tilted {round(lean, 3):g} degrees {side}"
+    return LIDAR_NOTE.format(heading=heading, tilt=tilt)
 
 
 def _header(variant: Variant) -> str:

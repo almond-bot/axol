@@ -47,8 +47,8 @@
      (head_camera_*_optical, ZED X Mini Wide): each lens's projection centre
      from Stereolabs' model, 7.2 mm behind its front cover. Lidar frame
      (lidar, Livox Mid-360): its optical origin, where its point cloud is
-     measured from (+x forward, +y left, +z up), tilted 8 degrees front
-     down.
+     measured from, turned 90 degrees right (+x right, +y forward, +z up),
+     tilted 8 degrees front down.
 -->
 <robot name="assembly">
     <link name="base">
@@ -1014,7 +1014,7 @@
     </link>
     <link name="lidar" />
     <joint name="lidar_0" type="fixed">
-        <origin xyz="0.215231 0 0.163216" rpy="0 0.139626 0" />
+        <origin xyz="0.215231 0 0.163216" rpy="-0.139626 0 -1.5708" />
         <parent link="jelly" />
         <child link="lidar" />
     </joint>

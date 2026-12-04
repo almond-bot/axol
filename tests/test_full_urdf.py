@@ -358,14 +358,17 @@ class CameraFramesTest(unittest.TestCase):
             np.testing.assert_allclose(joint.origin, other.origin, atol=5e-5)
 
     def test_parcel_jelly_has_the_lidar_frame(self) -> None:
-        # The Mid-360 at the front of the deck, centred, tilted front down.
+        # The Mid-360 at the front of the deck, centred, tilted front down,
+        # and turned 90 degrees right: its +y faces forward, its +x right.
         urdf = self.parcel_jelly
         self.assertEqual(self._frame(urdf, "lidar").parent, "jelly")
         pose = urdf.get_transform("lidar", "jelly")
         np.testing.assert_allclose(pose[:3, 3], (0.215231, 0.0, 0.163216), atol=1e-6)
-        forward = pose[:3, 0]
+        forward = pose[:3, 1]
         self.assertAlmostEqual(np.degrees(np.arcsin(-forward[2])), 8.0, places=3)
-        self.assertAlmostEqual(forward[1], 0.0)
+        self.assertAlmostEqual(forward[1], 0.0, places=5)
+        self.assertGreater(forward[0], 0.0)
+        np.testing.assert_allclose(pose[:3, 0], (0.0, -1.0, 0.0), atol=1e-5)
         # Its optical origin is inside the dome, which collides on its own.
         path = urdf_path(AxolModel.MOBILE, jelly="parcel")
         dome = trimesh.load(
