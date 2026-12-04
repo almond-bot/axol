@@ -406,11 +406,49 @@ class _GstStreamConsumer:
     width: int
     height: int
     fps: int
+    #: Bitrate (bits/s) the headset encoder is built with; 0 without one. The
+    #: WebRTC relay lowers it below this when a viewer's link can't keep up
+    #: (see ``set_stream_bitrate`` and ``video.bitrate``).
+    stream_bitrate: int = 0
+    #: Name of the headset ``nvv4l2h264enc`` element in the pipeline.
+    _stream_encoder: str | None = None
 
     # -- encoded (WebRTC PrecodedVideoTrack) --------------------------------
     @property
     def alive(self) -> bool:
         return bool(self._alive_fn())
+
+    def _encoder_pipeline(self) -> Any:
+        return getattr(self, "_pipeline", None)
+
+    def set_stream_bitrate(self, bitrate: int) -> bool:
+        """Retune the running headset encoder to ``bitrate`` bits/s.
+
+        ``nvv4l2h264enc`` takes a new ``bitrate`` while PLAYING (it checks the
+        property's flags first, so an encoder that can't is left alone).
+        Returns False when the stream has no encoder, the pipeline isn't
+        running, or the encoder refuses; the caller then stops trying.
+        """
+        pipeline = self._encoder_pipeline()
+        if pipeline is None or self._stream_encoder is None:
+            return False
+        try:
+            Gst, _ = _require_gst()
+            enc = pipeline.get_by_name(self._stream_encoder)
+            if enc is None:
+                return False
+            spec = enc.find_property("bitrate")
+            if spec is None or not int(spec.flags) & int(Gst.PARAM_MUTABLE_PLAYING):
+                return False
+            enc.set_property("bitrate", int(bitrate))
+        except Exception as exc:  # noqa: BLE001 - keep streaming at the old rate
+            _logger.warning(
+                "camera stream %s: could not change the bitrate (%s)",
+                self._stream_encoder,
+                exc,
+            )
+            return False
+        return True
 
     def subscribe(self) -> queue.Queue[list[bytes]]:
         if self._enc is None:
@@ -1604,6 +1642,9 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
         self._raw_sink_override = raw_sink
         self._raw_socket_path = raw_socket_path
         self._enc = _AUChannel(lambda: self.alive) if want_encoded else None
+        if want_encoded:
+            self.stream_bitrate = _bitrate_for(self.width, self.height, self.stream_fps)
+            self._stream_encoder = "venc"
         self._raw = (
             _RawBuffer(self.raw_width, self.raw_height)
             if want_raw and raw_sink is None and raw_socket_path is None
@@ -1615,7 +1656,7 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
         return f"ZedGstCamera(serial={self.serial})"
 
     def _pipeline_str(self) -> str:
-        bitrate = _bitrate_for(self.width, self.height, self.stream_fps)
+        bitrate = self.stream_bitrate
         src = (
             f"zedxonesrc name={_SOURCE_ELEMENT_NAME} camera-sn={self.serial} "
             f"camera-resolution={_RESOLUTION_ENUM[self.resolution]} "
@@ -1800,6 +1841,8 @@ class _GstEye(_GstStreamConsumer):
         width: int,
         height: int,
         fps: int,
+        stream_encoder: str | None = None,
+        stream_bitrate: int = 0,
     ) -> None:
         self._parent = parent
         self._enc = enc
@@ -1808,6 +1851,12 @@ class _GstEye(_GstStreamConsumer):
         self.width = width
         self.height = height
         self.fps = fps
+        if enc is not None:
+            self._stream_encoder = stream_encoder
+            self.stream_bitrate = stream_bitrate
+
+    def _encoder_pipeline(self) -> Any:
+        return self._parent._pipeline
 
     @property
     def is_connected(self) -> bool:
@@ -1960,7 +2009,16 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 else None
             )
             view_fps = self.fps if side in self._raw_sides else self.stream_fps
-            view = _GstEye(self, enc, raw, self.width, self.height, view_fps)
+            view = _GstEye(
+                self,
+                enc,
+                raw,
+                self.width,
+                self.height,
+                view_fps,
+                stream_encoder=f"venc_{side[0]}",
+                stream_bitrate=_bitrate_for(self.width, self.height, self.stream_fps),
+            )
             return enc, raw, view
 
         # Only build the eye(s) named in ``self._sides``; the unbuilt eye's
@@ -1989,6 +2047,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 self.width * 2,
                 self.height,
                 self.stream_fps,
+                stream_encoder="venc_s",
+                stream_bitrate=2
+                * _bitrate_for(self.width, self.height, self.stream_fps),
             )
 
     def __repr__(self) -> str:

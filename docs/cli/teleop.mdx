@@ -171,6 +171,7 @@ With `--cameras` set, teleop opens the ZED cameras attached to the robot by seri
 
 - Streaming needs `pyzed` ([`zed.install`](/cli/zed-install)) and the GStreamer hardware encoder stack ([`gst.install`](/cli/gst-install)). The hosted installer sets up both.
 - The headset stream runs at 30 fps. Cameras can capture faster for recording or policies.
+- When a viewer's link can't carry the full video, the cameras send less detail so the picture keeps moving. Every viewer gets the same stream from each camera, so the slowest headset or browser sets the quality for all of them. The log shows `camera stream <name>: bitrate` each time it changes.
 - Stereo ZED X cameras are detected from their serial number. A stereo overhead camera streams both eyes and shows each eye to its own lens. A stereo wrist camera streams one eye, like a mono camera. Use `--camera_eyes` to change this.
 - Without the GStreamer stack, teleop falls back to the ZED SDK.
 - If no hardware encoder is present, the video is encoded in software. Use `--resolution SVGA` in that case.
