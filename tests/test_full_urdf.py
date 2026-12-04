@@ -119,10 +119,11 @@ class JellyFullUrdfTest(unittest.TestCase):
 
     def test_fingers_open_together(self) -> None:
         # Driving the first finger's joint moves both fingers their full
-        # stroke, in opposite directions (the second finger mimics).
+        # stroke, in opposite directions (the second finger mimics): 47.5 mm
+        # each, the gripper's 95 mm opening.
         limit = self.sim.joint_map["left_finger_1_joint"].limit
         stroke = max((limit.lower, limit.upper), key=abs)
-        self.assertGreater(abs(stroke), 0.03)
+        self.assertAlmostEqual(abs(limit.upper - limit.lower), 0.0475, places=9)
         self.sim.update_cfg(self.zero)
         closed = [
             self.sim.get_transform(f"left_finger_{i}")[:3, 3].copy() for i in (1, 2)

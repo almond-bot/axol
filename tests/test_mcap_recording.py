@@ -651,7 +651,7 @@ class UrdfTreeTest(unittest.TestCase):
         assert travel is not None
         meta = finger_metadata(travel)
         self.assertEqual(
-            meta, {"finger_closed_m": "0.000000", "finger_open_m": "0.058804"}
+            meta, {"finger_closed_m": "0.000000", "finger_open_m": "0.047500"}
         )
         self.assertEqual(
             finger_metadata(None), {"finger_closed_m": "", "finger_open_m": ""}

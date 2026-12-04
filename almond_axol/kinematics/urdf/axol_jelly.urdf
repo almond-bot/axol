@@ -7,7 +7,7 @@
      centre, in the world frame), the lift (lift, 0 = fully raised, lowering
      each of the two stages; lift_2 mimics it), the four wheels
      (continuous), each gripper's fingers (left_finger_1 / right_finger_1,
-     the second finger mimics; 0 = closed, 0.0588 m = open). With every body
+     the second finger mimics; 0 = closed, 0.0475 m = open). With every body
      joint at zero the torso root (link root) is the world origin, so poses
      match the classic axol.urdf. IK (almond_axol.kinematics.model) freezes
      every joint but the arms' and collides the custom ik_collision elements
@@ -1295,14 +1295,14 @@
         <parent link="left_gripper" />
         <child link="left_finger_1" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.058804" />
+        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.0475" />
     </joint>
     <joint name="left_finger_2_joint" type="prismatic">
         <origin xyz="-0.0125578 -0.0324116 -0.0542893" rpy="1.5708 -3.76379e-12 4.69282e-06" />
         <parent link="left_gripper" />
         <child link="left_finger_2" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.058804" />
+        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.0475" />
         <mimic joint="left_finger_1_joint" multiplier="1" offset="0" />
     </joint>
     <joint name="right_finger_1_joint" type="prismatic">
@@ -1310,14 +1310,14 @@
         <parent link="right_gripper" />
         <child link="right_finger_1" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.058804" />
+        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.0475" />
     </joint>
     <joint name="right_finger_2_joint" type="prismatic">
         <origin xyz="-0.0125574 -0.0324172 -0.0542887" rpy="1.5708 7.34641e-06 3.26795e-06" />
         <parent link="right_gripper" />
         <child link="right_finger_2" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.058804" />
+        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.0475" />
         <mimic joint="right_finger_1_joint" multiplier="1" offset="0" />
     </joint>
     <joint name="wheel_1" type="continuous">

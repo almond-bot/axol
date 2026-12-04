@@ -584,7 +584,7 @@ PARALLEL = Variant(
     wrist_cameras=True,
     gripper_joints=(
         "each gripper's fingers (left_finger_1 / right_finger_1, the second "
-        "finger mimics; 0 = closed, 0.0588 m = open)"
+        "finger mimics; 0 = closed, 0.0475 m = open)"
     ),
     wrist_parts_note="the gripper, fingers and wrist camera",
 )
@@ -642,6 +642,25 @@ def _mount(body: Body) -> Variant:
 
 
 VARIANTS = (PARALLEL, PARCEL, *(_mount(b) for b in (STANDALONE, OWL, OX_CART)))
+
+
+# How far each finger slides from closed to fully open (m): half the
+# parallel gripper's 95 mm opening, as both fingers move. The exports' finger
+# ranges are the CAD's (58.8 mm on Jelly's, 44 mm on the others), not the
+# mechanism's.
+FINGER_TRAVEL_M = 0.0475
+
+
+def finger_range(lower: float, upper: float) -> tuple[float, float]:
+    """A finger joint's limits: the export's closed end, and
+    :data:`FINGER_TRAVEL_M` from it toward the export's open end.
+
+    Every export's fingers sit at or near closed at zero, so the closed end is
+    the limit nearer zero (``tests/test_ik_collision.py`` checks it against
+    where the fingers' parts meet)."""
+    if abs(lower) <= abs(upper):
+        return lower, lower + FINGER_TRAVEL_M
+    return upper - FINGER_TRAVEL_M, upper
 
 
 def _load(path: Path) -> yourdfpy.URDF:
@@ -1930,7 +1949,8 @@ def write_urdf(
                 effort_velocity=SIM_LIMITS["plate"],
             )
         else:
-            # Fingers: 0 = the export's pose, along its axis over its range.
+            # Fingers: 0 = the export's pose, along its axis, from the
+            # export's closed end over the gripper's travel.
             _joint(
                 robot,
                 f"{name}_joint",
@@ -1939,7 +1959,7 @@ def write_urdf(
                 name,
                 pose,
                 joint.axis,
-                (float(joint.limit.lower), float(joint.limit.upper)),
+                finger_range(float(joint.limit.lower), float(joint.limit.upper)),
                 mimic=f"{moving.mimic}_joint" if moving.mimic else None,
                 effort_velocity=SIM_LIMITS["finger"],
             )
