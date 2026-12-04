@@ -775,6 +775,8 @@ export default function JogWorkspace({
   // Problems with a live run: the page lost its link to Jog, or the IK
   // solver failed. Start and stop errors show like any operation's.
   const runProblem = jogSession ? (state?.solverError ?? linkError) : null
+  // Live camera feeds, shown beside the 3D view while jogging the robot.
+  const showCameras = running && sessionMode === "hardware"
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
@@ -794,153 +796,166 @@ export default function JogWorkspace({
         </p>
       )}
 
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_380px] lg:items-start">
-        <div className="flex min-w-0 flex-col gap-6">
-          <Card className="gap-0 overflow-hidden p-0">
-            <div className="relative h-[clamp(420px,64vh,680px)]">
-              <Suspense
-                fallback={
-                  <div className="flex h-full items-center justify-center gap-2 text-sm text-white/45">
-                    <Loader2 className="size-4 animate-spin" /> Loading the 3D view…
-                  </div>
-                }
-              >
-                <JogViewer
-                  key={`${robotModel}:${gripper}:${jelly}`}
-                  robotModel={robotModel}
-                  gripper={gripper}
-                  jelly={jelly}
-                  state={running ? (state ?? null) : null}
-                  plan={plan}
-                  preview={shownPreview}
-                  activeArm={arm}
-                  target={canMoveArm || plan ? target : null}
-                  onTargetChange={changeTarget}
-                  onSelectArm={selectArm}
-                  lidar={jogLidar}
-                />
-              </Suspense>
-              {running && !ready && (
-                <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
-                  <span className="flex items-center gap-2 rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
-                    <Loader2 className="size-3.5 animate-spin" /> Starting the IK solver…
-                  </span>
+      {/* One grid in every layout, so the 3D view keeps its state when the
+          cameras appear. With cameras, the view and the feeds share the top
+          row and the status and controls move to a row below. */}
+      <div
+        className={cn(
+          "grid gap-6 lg:items-start",
+          showCameras ? "lg:grid-cols-2" : "lg:grid-cols-[minmax(0,1fr)_380px]"
+        )}
+      >
+        <Card className="min-w-0 gap-0 overflow-hidden p-0">
+          <div className="relative h-[clamp(420px,64vh,680px)]">
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center gap-2 text-sm text-white/45">
+                  <Loader2 className="size-4 animate-spin" /> Loading the 3D view…
                 </div>
-              )}
-              {!running && (
-                <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
-                  <span className="rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
-                    Press Start to jog.
-                  </span>
-                </div>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-2 border-t border-white/10 px-4 py-3 text-xs text-white/50">
-              <Move3d className="size-4" />
-              Drag the gizmo arrows to move the target and its rings to turn it. Drag empty space to
-              orbit, scroll to zoom.
-              {target && (
-                <>
-                  <span data-testid="jog-target" className="font-mono text-white/70 tabular-nums">
-                    Target {target.position.map((v) => (v * 1000).toFixed(0)).join(", ")} mm
-                  </span>
-                  <span
-                    data-testid="jog-target-rpy"
-                    className="font-mono text-white/70 tabular-nums"
-                    title="Roll, pitch and yaw in the robot's axes"
-                  >
-                    {rpyDegrees(target.quaternion)
-                      .map((v) => v.toFixed(0))
-                      .join(", ")}
-                    °
-                  </span>
-                </>
-              )}
-              {plan && planError && (
-                <span
-                  className={cn("ml-auto", plan.reachable ? "text-emerald-300" : "text-amber-300")}
-                >
-                  {plan.reachable
-                    ? `Reaches the target in ${plan.duration.toFixed(1)} s`
-                    : `Closest reachable pose: ${planError.mm.toFixed(0)} mm and ${planError.degrees.toFixed(0)}° from the target`}
+              }
+            >
+              <JogViewer
+                key={`${robotModel}:${gripper}:${jelly}`}
+                robotModel={robotModel}
+                gripper={gripper}
+                jelly={jelly}
+                state={running ? (state ?? null) : null}
+                plan={plan}
+                preview={shownPreview}
+                activeArm={arm}
+                target={canMoveArm || plan ? target : null}
+                onTargetChange={changeTarget}
+                onSelectArm={selectArm}
+                lidar={jogLidar}
+              />
+            </Suspense>
+            {running && !ready && (
+              <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
+                <span className="flex items-center gap-2 rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
+                  <Loader2 className="size-3.5 animate-spin" /> Starting the IK solver…
                 </span>
-              )}
-              {!plan && shownPreview && previewError && (
-                <span
-                  data-testid="jog-preview"
-                  className={cn(
-                    "ml-auto",
-                    shownPreview.reachable ? "text-emerald-300" : "text-amber-300"
-                  )}
-                >
-                  {shownPreview.reachable
-                    ? "Preview: the gripper reaches the target"
-                    : `Preview: closest pose is ${previewError.mm.toFixed(0)} mm and ${previewError.degrees.toFixed(0)}° away`}
-                </span>
-              )}
-            </div>
-            {lidarAvailable && (
-              <div className="flex flex-col gap-3 border-t border-white/10 px-4 py-3">
-                <div className="flex items-center gap-3 text-xs text-white/55">
-                  <Switch checked={lidarOn} onChange={setLidarOn} aria-label="Show lidar" />
-                  <span>Show lidar</span>
-                  {lidarOn && (
-                    <span
-                      className={cn(
-                        "ml-auto text-right",
-                        lidarLine.tone === "bad"
-                          ? "text-amber-300"
-                          : "font-mono text-[0.65rem] text-white/40"
-                      )}
-                    >
-                      {lidarLine.text}
-                    </span>
-                  )}
-                </div>
-                {lidarOn && (
-                  <div className="flex flex-col gap-2">
-                    <label
-                      className="flex items-center gap-3 text-xs text-white/55"
-                      title="Build a map as you drive, or find the robot on a saved map"
-                    >
-                      <Switch checked={mapOn} onChange={toggleMap} aria-label="Show map" />
-                      Show map
-                      {mapOn && (
-                        <span
-                          className={cn(
-                            "ml-auto flex items-center gap-1 text-right",
-                            mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
-                          )}
-                        >
-                          {mapLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
-                          {mapLine.text}
-                        </span>
-                      )}
-                    </label>
-                    {mapOn && (
-                      <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
-                    )}
-                  </div>
-                )}
-                {lidarOn && (
-                  <LidarControls
-                    settings={lidarSettings}
-                    onChange={(next) => {
-                      setLidarSettings(next)
-                      saveLidarSettings(next)
-                    }}
-                  />
-                )}
               </div>
             )}
-          </Card>
-
-          {running && sessionMode === "hardware" && video && (
-            <CameraFeeds host={video.host} vrPort={video.vrPort} />
+            {!running && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+                <span className="rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
+                  Press Start to jog.
+                </span>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 border-t border-white/10 px-4 py-3 text-xs text-white/50">
+            <Move3d className="size-4" />
+            Drag the gizmo arrows to move the target and its rings to turn it. Drag empty space to
+            orbit, scroll to zoom.
+            {target && (
+              <>
+                <span data-testid="jog-target" className="font-mono text-white/70 tabular-nums">
+                  Target {target.position.map((v) => (v * 1000).toFixed(0)).join(", ")} mm
+                </span>
+                <span
+                  data-testid="jog-target-rpy"
+                  className="font-mono text-white/70 tabular-nums"
+                  title="Roll, pitch and yaw in the robot's axes"
+                >
+                  {rpyDegrees(target.quaternion)
+                    .map((v) => v.toFixed(0))
+                    .join(", ")}
+                  °
+                </span>
+              </>
+            )}
+            {plan && planError && (
+              <span
+                className={cn("ml-auto", plan.reachable ? "text-emerald-300" : "text-amber-300")}
+              >
+                {plan.reachable
+                  ? `Reaches the target in ${plan.duration.toFixed(1)} s`
+                  : `Closest reachable pose: ${planError.mm.toFixed(0)} mm and ${planError.degrees.toFixed(0)}° from the target`}
+              </span>
+            )}
+            {!plan && shownPreview && previewError && (
+              <span
+                data-testid="jog-preview"
+                className={cn(
+                  "ml-auto",
+                  shownPreview.reachable ? "text-emerald-300" : "text-amber-300"
+                )}
+              >
+                {shownPreview.reachable
+                  ? "Preview: the gripper reaches the target"
+                  : `Preview: closest pose is ${previewError.mm.toFixed(0)} mm and ${previewError.degrees.toFixed(0)}° away`}
+              </span>
+            )}
+          </div>
+          {lidarAvailable && (
+            <div className="flex flex-col gap-3 border-t border-white/10 px-4 py-3">
+              <div className="flex items-center gap-3 text-xs text-white/55">
+                <Switch checked={lidarOn} onChange={setLidarOn} aria-label="Show lidar" />
+                <span>Show lidar</span>
+                {lidarOn && (
+                  <span
+                    className={cn(
+                      "ml-auto text-right",
+                      lidarLine.tone === "bad"
+                        ? "text-amber-300"
+                        : "font-mono text-[0.65rem] text-white/40"
+                    )}
+                  >
+                    {lidarLine.text}
+                  </span>
+                )}
+              </div>
+              {lidarOn && (
+                <div className="flex flex-col gap-2">
+                  <label
+                    className="flex items-center gap-3 text-xs text-white/55"
+                    title="Build a map as you drive, or find the robot on a saved map"
+                  >
+                    <Switch checked={mapOn} onChange={toggleMap} aria-label="Show map" />
+                    Show map
+                    {mapOn && (
+                      <span
+                        className={cn(
+                          "ml-auto flex items-center gap-1 text-right",
+                          mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
+                        )}
+                      >
+                        {mapLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
+                        {mapLine.text}
+                      </span>
+                    )}
+                  </label>
+                  {mapOn && (
+                    <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
+                  )}
+                </div>
+              )}
+              {lidarOn && (
+                <LidarControls
+                  settings={lidarSettings}
+                  onChange={(next) => {
+                    setLidarSettings(next)
+                    saveLidarSettings(next)
+                  }}
+                />
+              )}
+            </div>
           )}
-        </div>
+        </Card>
 
-        <div className="flex flex-col gap-6">
+        {showCameras && (
+          <div className="min-w-0">
+            <CameraFeeds host={video.host} vrPort={video.vrPort} />
+          </div>
+        )}
+
+        <div
+          className={cn(
+            "flex min-w-0 flex-col gap-6",
+            showCameras && "lg:col-span-2 lg:grid lg:grid-cols-2 lg:items-start"
+          )}
+        >
           <RobotStatus state={running ? (state ?? null) : null} activeArm={arm} plan={plan} />
 
           <Card>
