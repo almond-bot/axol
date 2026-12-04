@@ -201,9 +201,18 @@ class Body:
     # The Jelly base drives in the plane: base_x / base_y / base_yaw joints
     # a simulator can drive.
     planar: bool = False
+    # The lift's full travel (m) and full speed (m/s) at the torso, from the
+    # product spec, split evenly over the stages. None keeps the export's
+    # travel and SIM_LIMITS' speed.
+    lift_spec: tuple[float, float] | None = None
 
 
 _TORSO_MASSES = {"s1": 3.0, "head": 0.3}
+
+# Jelly's lift at the torso: 610 mm of travel at 40 mm/s
+# (https://almond.bot/jelly-mobile), so each of its two stages travels
+# 305 mm at 20 mm/s. The export's stages are the CAD's (340 mm each).
+JELLY_LIFT_SPEC = (0.61, 0.04)
 
 JELLY = Body(
     key="mobile",
@@ -288,6 +297,7 @@ JELLY = Body(
         "the arms by the live lift height."
     ),
     planar=True,
+    lift_spec=JELLY_LIFT_SPEC,
 )
 
 # Axol on its own: the shoulder bar and head, nothing below them.
@@ -454,8 +464,9 @@ BODY_JOINTS_NOTE = {
     "mobile": (
         "the Jelly base in the plane (base_x, base_y, base_yaw about the "
         "Jelly centre, in the world frame), the lift (lift, 0 = fully raised, "
-        "lowering each of the two stages; lift_2 mimics it), the four wheels "
-        "(continuous), "
+        "0.305 m = fully lowered, lowering each of the two stages; lift_2 "
+        "mimics it, so the torso lowers twice the lift value), the four "
+        "wheels (continuous), "
     ),
     "ox_cart": "the cart's lift (lift, 0 = fully raised, positive lowers), ",
 }
@@ -1823,6 +1834,7 @@ def write_urdf(
     cameras: dict[str, tuple[str, np.ndarray]],
     export: yourdfpy.URDF,
     lift_travel: float,
+    lift_velocity: float,
     inertials: dict[str, tuple[float, np.ndarray, np.ndarray]],
     dynamics: dict[str, dict[str, float]],
 ) -> None:
@@ -1915,7 +1927,7 @@ def write_urdf(
                 np.array([0, 0, -1.0]),
                 (0.0, lift_travel),
                 mimic="lift" if k else None,
-                effort_velocity=SIM_LIMITS["lift"],
+                effort_velocity=(SIM_LIMITS["lift"][0], lift_velocity),
             )
     elif frames.floor is not None:
         link(FLOOR_LINK)
@@ -2031,6 +2043,15 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
     tf, sg = align(classic, export)
     check_equivalent(classic, export, tf, sg, variant)
     lift_travel = check_lift(export, body.lift_joints)
+    lift_velocity = SIM_LIMITS["lift"][1]
+    if body.lift_spec is not None:
+        stages = len(body.lift_joints)
+        lift_travel = body.lift_spec[0] / stages
+        lift_velocity = body.lift_spec[1] / stages
+        print(
+            f"lift: {stages} stage(s) of {lift_travel:.3f} m "
+            f"at {lift_velocity:g} m/s (spec)"
+        )
     limits = export_limits(export, sg)
     for name, (lo, hi) in limits.items():
         old = classic.joint_map[name].limit
@@ -2075,6 +2096,7 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
         cameras,
         export,
         lift_travel,
+        lift_velocity,
         sim_inertials(col, sim_plan),
         sim_dynamics(),
     )
