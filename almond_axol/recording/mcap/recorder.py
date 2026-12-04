@@ -621,6 +621,7 @@ class McapSession:
             "serial": config.get("robot_serial") or "",
             "model": config.get("robot_model") or "",
             "gripper": config.get("gripper") or "",
+            **finger_metadata(scene.finger),
             "jelly": "yes" if (scene.jelly_wheels or scene.jelly_lift) else "no",
             "software_version": config.get("software_version") or "",
             "hostname": config.get("hostname") or socket.gethostname(),
@@ -709,6 +710,24 @@ class McapSession:
         }
 
 
+def finger_metadata(finger: tuple[float, float] | None) -> dict[str, str]:
+    """The finger joint's position at gripper opening 0 and 1, in metres.
+
+    ``/joint_states`` gives the gripper as its opening (0 closed, 1 open), the
+    unit the SDK uses; ``/tf`` moves ``<side>_finger_1_joint`` linearly between
+    these two values (:func:`.scene.finger_travel`). Empty without a finger
+    joint (parcel grippers).
+    """
+    if finger is None:
+        return {"finger_closed_m": "", "finger_open_m": ""}
+    closed, stroke = finger
+    # + 0.0 turns a rounded -0.0 into 0.0.
+    return {
+        "finger_closed_m": f"{round(closed, 6) + 0.0:.6f}",
+        "finger_open_m": f"{round(closed + stroke, 6) + 0.0:.6f}",
+    }
+
+
 def jelly_metadata(drive: dict[str, Any]) -> dict[str, Any]:
     """The ``jelly`` record: the drive settings in use and full stick speeds.
 
@@ -795,7 +814,7 @@ def calibration_metadata(
         ),
         # The calibration's check of each arm's tool point against where it
         # was measured (PASS or FAIL; empty as for intrinsics_validation).
-        "proprioception": used.proprioception if used is not None else "",
+        "arm_accuracy": used.arm_accuracy if used is not None else "",
         "intrinsics_id": digest.hexdigest()[:16],
         "intrinsics_date": (iso_utc(int(newest * 1e9)) if newest is not None else ""),
         "head_stereo": scene.stereo_source or "CAD baseline from the URDF",

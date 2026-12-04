@@ -48,6 +48,7 @@ from ..synthetic.render import Prop
 from .board import Board
 from .optics import Lens
 from .clearance import TableClearance
+from .file import VALID_DAYS
 from .poses import head_board_poses, route, wrist_poses
 
 _SIDES = ("left", "right")
@@ -488,7 +489,7 @@ def run_session(
     options: SimOptions | None = None,
     limits: Any = None,
     calibration_path: Path | None = None,
-    valid_days: float = 30.0,
+    valid_days: float = VALID_DAYS,
     progress: Callable[[str], None] = print,
 ) -> Any:
     """Record A and B in the sim and run the procedure on them."""

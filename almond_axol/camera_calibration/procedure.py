@@ -44,7 +44,7 @@ from .checks import (
     placements,
     view_counts,
 )
-from .file import document, due_after, transform_entry, utc_text, write
+from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
 from .recording import Recording, read
 from .solve import CameraSpec, JointFit, Limits, View, solve
@@ -106,7 +106,7 @@ class SessionResult:
     # Fitted joint offsets (rad) by joint name: corrected = reading + offset.
     joint_offsets: dict[str, float] = field(default_factory=dict)
     # The arm accuracy check's block (see checks.arm_accuracy).
-    proprioception: dict[str, Any] = field(default_factory=dict)
+    arm_accuracy: dict[str, Any] = field(default_factory=dict)
 
 
 def tool_points(tree: Any, gripper: str) -> dict[str, tuple[str, np.ndarray]]:
@@ -247,7 +247,7 @@ def run(
     packages: Path,
     calibration_path: Path | None,
     limits: ProcedureLimits | None = None,
-    valid_days: float = 30.0,
+    valid_days: float = VALID_DAYS,
     identity: Mapping[str, Any] | None = None,
     truth: Mapping[str, np.ndarray] | None = None,
     progress: Callable[[str], None] = print,
@@ -329,7 +329,7 @@ def run(
     outcome.checks.extend(intrinsics_checks)
     progress("Checking each arm's accuracy on Recording B")
     gripper = str(rec_a.metadata.get("robot", {}).get("gripper") or "")
-    arm_checks, proprioception = arm_accuracy(
+    arm_checks, accuracy = arm_accuracy(
         limits, rig, rec_b, board, tool_points(tree, gripper)
     )
     outcome.checks.extend(arm_checks)
@@ -381,7 +381,7 @@ def run(
         joint_zero=zero,
         joint_offsets_rad=offsets_a,
         intrinsics_validation=validation,
-        proprioception=proprioception,
+        arm_accuracy=accuracy,
     )
     # A session that fitted nothing has no transforms, so no file to write.
     file_in_package = (
@@ -442,7 +442,7 @@ def run(
             for camera, data in rec_a.intrinsics.items()
         },
         "intrinsics_validation": validation,
-        "proprioception": proprioception,
+        "arm_accuracy": accuracy,
         "transforms": {
             "convention": (
                 "child pose in parent: translation in metres, unit quaternion "
@@ -537,7 +537,7 @@ def run(
         notes,
         validation,
         offsets_a,
-        proprioception,
+        accuracy,
     )
 
 

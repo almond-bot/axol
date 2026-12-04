@@ -99,10 +99,12 @@ A calibration passes only if every check passes:
 
 | Check | Limit | Applies to |
 |---|---|---|
-| Reprojection error, median | 0.5 px or less | Each camera |
-| Reprojection error, 95th percentile | 2 px or less | Each camera |
-| Corners within 3 px | 95% or more | Each camera |
-| Error in the outer 20% of the image, 95th percentile | 5 px or less | Each camera |
+| Reprojection error, median | 0.5 px or less | Head camera |
+| Reprojection error, 95th percentile | 2 px or less | Head camera |
+| Corners within 3 px | 95% or more | Head camera |
+| Error in the outer 20% of the image, 95th percentile | 5 px or less | Head camera |
+| Reprojection error, median | 2 px or less | Each wrist camera |
+| Reprojection error, 95th percentile | 6 px or less | Each wrist camera |
 | Distinct poses in A and in B | 20 and 10 or more | Each camera |
 | Tilted views (15 degrees or more, from directions 10 degrees apart) | 4 or more | Each camera |
 | Image coverage | 12 of 16 cells, all four quadrants | Each camera |
@@ -112,11 +114,13 @@ A calibration passes only if every check passes:
 | Distance from CAD | 25 mm and 6 degrees or less | Each camera |
 | [Joint offset](#joint-offsets) | 5 degrees or less | Each fitted arm joint |
 
-The [factory intrinsics check](#factory-intrinsics-check) and the [arm accuracy check](#arm-accuracy-check) must pass too.
+The wrist cameras' views are predicted through the arm's joint angles, so their error includes how closely the arm reaches each pose, not only the lens. That is why their limits are wider. Their corners within 3 px and outer-image error are reported but not judged. The [factory intrinsics check](#factory-intrinsics-check) holds every lens, the wrist cameras' included, to 0.5 px.
 
-Change a limit with `--checks.<name>`, for example `--checks.median_px 0.8`. The reprojection RMS and the head camera's epipolar residual are reported but not judged.
+The factory intrinsics check must pass too.
 
-When every check passes, the tool saves the calibration to `~/.almond/camera_calibration.json`. When a check fails, nothing is saved, and the previous calibration stays in use until it expires:
+Change a limit with `--checks.<name>`, for example `--checks.wrist_median_px 1.5`. The reprojection RMS and the head camera's epipolar residual are reported but not judged. So is the [arm accuracy check](#arm-accuracy-check), unless you set its limits.
+
+When every check passes, the tool saves the calibration to `~/.almond/camera_calibration.json`. When a check fails, nothing is saved, and the previous calibration stays in use:
 
 | Failed check | What to do |
 |---|---|
@@ -126,7 +130,7 @@ When every check passes, the tool saves the calibration to `~/.almond/camera_cal
 | Repeatability or distance from CAD | Check the camera mounts are tight, then calibrate again. |
 | Joint offset | Zero that arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |
 | Factory intrinsics | Clean the lens, check the board, and calibrate again. If the same camera fails again, contact Almond support. |
-| Arm accuracy | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the same arm fails again, contact Almond support. |
+| Arm accuracy, when you set its limits | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the same arm fails again, contact Almond support. |
 
 ### Joint offsets
 
@@ -162,36 +166,30 @@ Each calibration checks how well the joints place each gripper's tool point (`le
 - Each wrist camera's view of the board gives where that camera is. The camera's fitted mount then gives where the tool point is.
 - The joints give the tool point too: the joint readings plus the joint offsets, through the URDF.
 
-The check compares the two tool poses in the `root` frame, over every wrist view in Recording B.
+The check compares the two tool poses in the `root` frame, over every wrist view in Recording B. It reports the errors without a limit. To judge them, set the limits your application needs. For example, `--checks.arm_translation_rmse_mm 10 --checks.arm_rotation_rmse_deg 5` fails a calibration when an arm's tool point is more than 10 mm or 5 degrees RMS off, or has fewer than 10 wrist views (`--checks.arm_samples`).
 
-| Check | Limit | Applies to |
-|---|---|---|
-| Tool point error, RMS | 10 mm or less | Each arm |
-| Tool rotation error, RMS | 5 degrees or less | Each arm |
-| Wrist views | 10 or more | Each arm |
+The numbers are saved as `arm_accuracy` in `package.json` and in the calibration file. Each arm's entry lists the frame, the tool point, the number of views, and the RMS, 95th percentile and largest errors. The result is `MEASURED` without limits, or `PASS` or `FAIL` with them. Episodes record the result in their `calibration` metadata.
 
-The numbers and `PASS` or `FAIL` are saved as `proprioception` in `package.json` and in the calibration file. Each arm's entry lists the frame, the tool point, the number of views, and the RMS, 95th percentile and largest errors. Episodes record the result in their `calibration` metadata.
-
-Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `E66138528F2B3F2A-20261201-01`, and a due date 30 days later (`--valid_days`). Its evidence package is a folder named by the ID, in `~/.almond/camera_calibration/`. The package is kept whether the calibration passed or failed. It holds:
+Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `E66138528F2B3F2A-20261201-01`. Its evidence package is a folder named by the ID, in `~/.almond/camera_calibration/`. The package is kept whether the calibration passed or failed. It holds:
 
 | File | Contents |
 |---|---|
-| `package.json` | The robot, cameras, board, image mode, each part's hardware ID and firmware, the joint zeroing each arm was on, lens values, the factory intrinsics check, the arm accuracy check, every transform, the joint offsets, both recordings with their IDs and SHA-256, every metric and check, and PASS or FAIL. |
+| `package.json` | The robot, cameras, board, image mode, each part's hardware ID and firmware, the joint zeroing each arm was on, lens values, the factory intrinsics check, the arm accuracy numbers, every transform, the joint offsets, both recordings with their IDs and SHA-256, every metric and check, and PASS or FAIL. |
 | `recording_A.mcap`, `recording_B.mcap` | The two recordings: every camera, the joints and the head camera's IMU. |
 | `corners_A.json`, `corners_B.json` | The board corners found in every frame that was examined, with its timestamp. |
 | `locked_A.json` | The values fitted on Recording A, saved before Recording B was examined. |
-| `camera_calibration.json` | The calibration file the session wrote, with `pass` or `fail`, the factory intrinsics check and the arm accuracy check. |
+| `camera_calibration.json` | The calibration file the session wrote, with `pass` or `fail`, the factory intrinsics check and the arm accuracy numbers. |
 
 Keep each package with the episodes recorded under that calibration.
 
 ## How episodes use the calibration
 
-At the start of every episode, Collect data reads `~/.almond/camera_calibration.json`. It uses the file only when it passed, names this robot, and hasn't expired. The robot is named by its Axol hub serial.
+At the start of every episode, Collect data reads `~/.almond/camera_calibration.json`. It uses the file only when it passed and names this robot. The robot is named by its Axol hub serial.
 
 - Each measured camera is placed from the file. A lookup between the two frames in the file gives the file's values.
 - The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, and `/ee_pose`. Commands are written as they were sent. The `joint_offsets_rad` metadata lists the offsets, so you can recover the raw readings.
 - A camera that was swapped after calibrating keeps its CAD position until you calibrate again.
-- A calibration expires 30 days after it was made, at its `due_at` time. After that, episodes use the CAD positions until you calibrate again.
+- A calibration stays in use until you replace it. To make calibrations expire, for example to enforce a recalibration schedule, run `axol calibration.cameras` with `--valid_days`. The file then gets a `due_at` time, and after it episodes use the CAD positions until you calibrate again.
 - Without a usable file, episodes use the CAD positions. When you start Collect data, it says why the file isn't used.
 
 The episode's `calibration` metadata says which calibration was used and where each transform came from. See [Camera mounts](/operations/mcap#camera-mounts).

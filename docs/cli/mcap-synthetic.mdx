@@ -43,8 +43,8 @@ For example, to match a pipeline that uses its own names:
 
 ```bash
 axol mcap.synthetic ~/mcap-sample --codec h265 \
-  --topic_names "/head/left/video=/top-left-camera/image-raw" \
-  --frame_names "root=lift_link"
+  --topic_names "/head/left/video=/cameras/head_left/compressed" \
+  --frame_names "root=torso"
 ```
 
 The command renders offscreen with MuJoCo and encodes with PyAV, which come with the `lerobot` extra. On a computer without a GPU, it renders in software.

@@ -25,7 +25,7 @@ The cameras, image mode and encoder come from Collect data's settings, and the a
 | `--hand_guided` | `false` | A quick session where you move the arms by hand, without the two recordings or an evidence package. |
 | `--packages DIR` | `~/.almond/camera_calibration` | Folder for the evidence packages. |
 | `--checks.<name>` | | The procedure's limits, such as `--checks.median_px 0.5`. |
-| `--valid_days` | `30` | Days until a calibration expires. `0` means it never expires. |
+| `--valid_days` | `0` | Days until a calibration expires. `0` means it stays in use until a newer one replaces it. |
 | `--cameras "{slot: serial}"` | Panel settings | Cameras to calibrate: `overhead`, `left_arm`, `right_arm`. |
 | `--output PATH` | `~/.almond/camera_calibration.json` | Where to save the calibration. |
 | `--from_report DIR` | | Solve a saved run again, without the robot. |

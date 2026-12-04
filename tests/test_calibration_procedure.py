@@ -535,7 +535,9 @@ class ProcedureTest(unittest.TestCase):
             },
         )
         self.assertEqual(tool_points(self.tree, "parcel_v1")["left"][0], "left_gripper")
-        limits = ProcedureLimits(arm_samples=1)
+        limits = ProcedureLimits(
+            arm_samples=1, arm_translation_rmse_mm=10.0, arm_rotation_rmse_deg=5.0
+        )
         rig = Rig(self.tree, self.truth, self.stereo)
         checks, block = arm_accuracy(limits, rig, self.recording, self.board, tools)
         self.assertEqual(block["result"], "PASS")
@@ -577,17 +579,43 @@ class ProcedureTest(unittest.TestCase):
 
 
 class JudgeTest(unittest.TestCase):
+    def test_arm_accuracy_is_reported_by_default(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            arm_accuracy_report,
+            arm_stats,
+        )
+
+        checks, block = arm_accuracy_report(
+            ProcedureLimits(),
+            {
+                "left": arm_stats("left_tcp", [2.0] * 12, [0.4] * 12),
+                "right": arm_stats("right_tcp", [40.0] * 3, [9.0] * 3),
+            },
+        )
+        self.assertEqual(len(checks), 4)
+        self.assertTrue(all(c.passed is None and c.limit == "report" for c in checks))
+        self.assertEqual(block["results"]["right"]["result"], "MEASURED")
+        self.assertEqual(block["result"], "MEASURED")
+        self.assertIsNone(block["limits"]["translation_rmse_mm"])
+        self.assertAlmostEqual(block["results"]["right"]["translation_rmse_mm"], 40.0)
+        # Nothing measured and nothing to judge: no result.
+        self.assertEqual(arm_accuracy_report(ProcedureLimits(), {})[1]["result"], "")
+
     def test_the_arm_accuracy_limits(self) -> None:
         from almond_axol.camera_calibration.checks import (
             ProcedureLimits,
+            arm_accuracy_report,
             arm_stats,
-            proprioception,
         )
 
+        limits = ProcedureLimits(
+            arm_translation_rmse_mm=10.0, arm_rotation_rmse_deg=5.0
+        )
         good = arm_stats("left_tcp", [2.0, 3.0] * 6, [0.4, 0.5] * 6)
         self.assertAlmostEqual(good["translation_rmse_mm"], np.sqrt(6.5))
-        checks, block = proprioception(
-            ProcedureLimits(),
+        checks, block = arm_accuracy_report(
+            limits,
             {
                 "left": good,
                 "right": arm_stats("right_tcp", [12.0] * 12, [1.0] * 12),
@@ -599,11 +627,18 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(block["limits"]["translation_rmse_mm"], 10.0)
         self.assertEqual(block["limits"]["rotation_rmse_deg"], 5.0)
         # Too few views fails even with small errors.
-        _, block = proprioception(
-            ProcedureLimits(), {"left": arm_stats("left_tcp", [1.0] * 3, [0.1] * 3)}
+        _, block = arm_accuracy_report(
+            limits, {"left": arm_stats("left_tcp", [1.0] * 3, [0.1] * 3)}
         )
         self.assertEqual(block["result"], "FAIL")
         self.assertEqual(len(checks), 4)
+        # A limit on one error judges that one only.
+        checks, block = arm_accuracy_report(
+            ProcedureLimits(arm_translation_rmse_mm=10.0),
+            {"left": arm_stats("left_tcp", [2.0] * 12, [9.0] * 12)},
+        )
+        self.assertEqual([c.passed for c in checks], [True, None])
+        self.assertEqual(block["result"], "PASS")
 
     def test_every_limit_is_judged(self) -> None:
         from almond_axol.camera_calibration.checks import ProcedureLimits, judge
@@ -654,6 +689,34 @@ class JudgeTest(unittest.TestCase):
         )
         failed = {(c.name, c.camera) for c in bad.checks if c.passed is False}
         self.assertIn(("reprojection median", "head_left"), failed)
+        # The wrist cameras, seen through the arm joints, have wider limits.
+        self.assertNotIn(("reprojection median", "left_wrist"), failed)
+        wrist = judge(
+            ProcedureLimits(),
+            errors_b={
+                "left_wrist": {
+                    **good,
+                    "median_px": 1.8,
+                    "p95_px": 6.5,
+                    "within_3px": 0.7,
+                    "edge_p95_px": 9.0,
+                }
+            },
+            counts_a={"left_wrist": views},
+            counts_b={"left_wrist": views},
+            cross_a=pair,
+            cross_b=pair,
+            mounts_a=mounts,
+            mounts_b=mounts,
+            cad=mounts,
+            cameras=["left_wrist"],
+        )
+        by_name = {c.name: c for c in wrist.checks if c.camera == "left_wrist"}
+        self.assertTrue(by_name["reprojection median"].passed)
+        self.assertEqual(by_name["reprojection median"].limit, "<= 2.0 px")
+        self.assertFalse(by_name["reprojection p95"].passed)
+        self.assertIsNone(by_name["corners within 3 px"].passed)
+        self.assertIsNone(by_name["edge-region p95"].passed)
         offsets = judge(
             ProcedureLimits(),
             errors_b={c: good for c in cameras},

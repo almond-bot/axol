@@ -643,6 +643,20 @@ class UrdfTreeTest(unittest.TestCase):
         self.assertAlmostEqual(travel[0], closed)
         self.assertAlmostEqual(travel[1], stroke)
 
+    def test_finger_metadata_turns_the_opening_into_metres(self) -> None:
+        from almond_axol.recording.mcap.recorder import finger_metadata
+
+        path = urdf_path(AxolModel.MOBILE)
+        travel = finger_travel(path, UrdfTree.load(path))
+        assert travel is not None
+        meta = finger_metadata(travel)
+        self.assertEqual(
+            meta, {"finger_closed_m": "0.000000", "finger_open_m": "0.058804"}
+        )
+        self.assertEqual(
+            finger_metadata(None), {"finger_closed_m": "", "finger_open_m": ""}
+        )
+
 
 class OdometryTest(unittest.TestCase):
     def test_full_stick_speeds_match_the_wheel_mix(self) -> None:
@@ -1193,7 +1207,7 @@ class SessionTest(unittest.TestCase):
         joints = by_topic["/joint_states"]
         self.assertEqual(len(joints), 120)
         self.assertEqual(joints[0].ros_msg.name[:2], ["left_s1_0", "left_s2_0"])
-        self.assertIn("right_finger_1_joint", joints[0].ros_msg.name)
+        self.assertIn("right_gripper", joints[0].ros_msg.name)
         self.assertEqual(len(joints[0].ros_msg.velocity), 16)
         commands = by_topic["/joint_command"]
         infos = [m.ros_msg for m in by_topic["/joint_command/info"]]
@@ -1211,7 +1225,7 @@ class SessionTest(unittest.TestCase):
             first.issue_timestamp.sec * 10**9 + first.issue_timestamp.nanosec,
         )
         self.assertEqual(first.name, commands[0].ros_msg.name)
-        self.assertEqual(first.name[7], "left_finger_1_joint")
+        self.assertEqual(first.name[7], "left_gripper")
         self.assertEqual(first.target_device_id[0], "left_arm")
         self.assertEqual(first.target_device_id[7], "left_gripper")
         self.assertEqual(first.control_mode[0], "impedance")
@@ -1283,6 +1297,8 @@ class SessionTest(unittest.TestCase):
         self.assertNotEqual(metadata["episode"]["end_gesture_time"], "")
         self.assertEqual(metadata["robot"]["serial"], "HUB123")
         self.assertEqual(metadata["robot"]["software_version"], "9.9.9")
+        # The finger travel that turns the 0-1 opening into metres.
+        self.assertNotEqual(metadata["robot"]["finger_open_m"], "")
         self.assertNotIn("jelly", metadata)  # no drive settings passed
         self.assertEqual(metadata["recording"]["video_codec"], "h265")
         self.assertEqual(metadata["recording"]["wrist_left.frames"], "29")
@@ -1427,13 +1443,13 @@ class SessionTest(unittest.TestCase):
 
     def test_renamed_topics_are_written_and_checked(self) -> None:
         self.session.topic_names = {
-            "/head/left/video": "/top-left-camera/image-raw",
+            "/head/left/video": "/cameras/head_left/compressed",
             "/joint_states": "/robot/joints",
         }
         results = self._record_and_check(set(self.readers))
         path = self.root / "episode_000000.mcap"
         topics = {m.channel.topic for m in read_ros2_messages(str(path))}
-        self.assertIn("/top-left-camera/image-raw", topics)
+        self.assertIn("/cameras/head_left/compressed", topics)
         self.assertIn("/robot/joints", topics)
         self.assertNotIn("/head/left/video", topics)
         self.assertNotIn("/joint_states", topics)
@@ -1442,10 +1458,10 @@ class SessionTest(unittest.TestCase):
             metadata = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
         self.assertEqual(
             metadata["recording"]["topic_names"],
-            "/head/left/video=/top-left-camera/image-raw, /joint_states=/robot/joints",
+            "/head/left/video=/cameras/head_left/compressed, /joint_states=/robot/joints",
         )
         self.assertEqual(
-            metadata["recording"]["head_left.topic"], "/top-left-camera/image-raw"
+            metadata["recording"]["head_left.topic"], "/cameras/head_left/compressed"
         )
         # The checker maps the names back and finds nothing wrong.
         self.assertEqual(results["/head/left/video keyframes"].status, "PASS")
@@ -1560,11 +1576,11 @@ class TopicNamesTest(unittest.TestCase):
         self.assertEqual(parse_topic_names(""), {})
         self.assertEqual(
             parse_topic_names(
-                " /head/left/video = /top-left-camera/image-raw ,\n"
+                " /head/left/video = /cameras/head_left/compressed ,\n"
                 "/joint_states=/robot/joints,, /tf=/tf"
             ),
             {
-                "/head/left/video": "/top-left-camera/image-raw",
+                "/head/left/video": "/cameras/head_left/compressed",
                 "/joint_states": "/robot/joints",
             },
         )
@@ -2158,30 +2174,6 @@ class CameraMountsTest(unittest.TestCase):
         parcel = _jelly_scene(self.dir, gripper="parcel_v1")
         self.assertEqual(parcel.tool_frames(), [])
 
-    def test_gripper_is_the_finger_joint_in_metres(self) -> None:
-        names = self.scene.joint_state_names()
-        self.assertEqual(names[7], "left_finger_1_joint")
-        self.assertEqual(names[15], "right_finger_1_joint")
-        self.assertEqual(self.scene.joint_devices()[7], "left_gripper")
-        scale, shift = self.scene.joint_units()
-        # Axol on Jelly: 0 m closed, 0.0588 m open.
-        self.assertAlmostEqual(shift[7], 0.0, places=9)
-        self.assertAlmostEqual(scale[7], 0.058804, places=6)
-        self.assertEqual((scale[0], shift[0]), (1.0, 0.0))
-        # A parcel gripper has no sliding fingers: it stays the opening.
-        parcel = Scene.build(
-            urdf_path(AxolModel.MOBILE, gripper="parcel_v1"),
-            has_gripper=True,
-            jelly_wheels=True,
-            jelly_lift=True,
-            cameras={},
-            calibration_dir=self.dir,
-            gripper="parcel_v1",
-        )
-        self.assertEqual(parcel.joint_state_names()[7], "left_gripper")
-        scale, shift = parcel.joint_units()
-        self.assertEqual((scale[7], shift[7]), (1.0, 0.0))
-
     def test_head_imu_frame_from_the_camera(self) -> None:
         pose = np.eye(4)
         pose[:3, 3] = (0.01, -0.005, 0.002)
@@ -2274,16 +2266,16 @@ class CalibratedSessionTest(unittest.TestCase):
         )
 
 
-# Somm's frame names (their TF requirements), as a customer would set them.
-SOMM_FRAMES = {
+# Frame names a customer might set to match their own pipeline.
+CUSTOM_FRAMES = {
     "jelly": "base_link",
-    "root": "lift_link",
-    "head_camera_left_optical": "head_left_optical",
-    "head_camera_right_optical": "head_right_optical",
-    "left_w2": "left_wrist_link",
-    "right_w2": "right_wrist_link",
-    "left_wrist_camera_optical": "left_wrist_optical",
-    "right_wrist_camera_optical": "right_wrist_optical",
+    "root": "torso",
+    "head_camera_left_optical": "head_left_cam",
+    "head_camera_right_optical": "head_right_cam",
+    "left_w2": "left_flange",
+    "right_w2": "right_flange",
+    "left_wrist_camera_optical": "left_wrist_cam",
+    "right_wrist_camera_optical": "right_wrist_cam",
 }
 
 
@@ -2327,8 +2319,8 @@ class FrameNamesTest(unittest.TestCase):
 
         self.assertEqual(parse_frame_names(""), {})
         self.assertEqual(
-            parse_frame_names("root=lift_link,\n jelly = base_link, world=world"),
-            {"root": "lift_link", "jelly": "base_link"},
+            parse_frame_names("root=torso,\n jelly = base_link, world=world"),
+            {"root": "torso", "jelly": "base_link"},
         )
         for text in ("root", "root=", "/root=lift", "root=a b", "root=a,root=b"):
             with self.subTest(text=text), self.assertRaises(ValueError):
@@ -2338,7 +2330,7 @@ class FrameNamesTest(unittest.TestCase):
         from almond_axol.recording.mcap.topics import frame_names_problem
 
         available = ["world", "jelly", "root", "left_tcp"]
-        self.assertIsNone(frame_names_problem({"root": "lift_link"}, available))
+        self.assertIsNone(frame_names_problem({"root": "torso"}, available))
         problem = frame_names_problem({"torso": "x"}, available)
         self.assertIn("no torso frame", problem or "")
         problem = frame_names_problem({"root": "jelly"}, available)
@@ -2361,7 +2353,7 @@ class FrameNamesTest(unittest.TestCase):
 
 
 class RenamedFramesTest(unittest.TestCase):
-    """An episode written with Somm's frame names, calibrated."""
+    """An episode written with a customer's frame names, calibrated."""
 
     tearDown = SessionTest.tearDown
     _record = SessionTest._record
@@ -2369,7 +2361,7 @@ class RenamedFramesTest(unittest.TestCase):
 
     def setUp(self) -> None:
         SessionTest.setUp(self)  # type: ignore[arg-type]
-        self.session.frame_names = dict(SOMM_FRAMES)
+        self.session.frame_names = dict(CUSTOM_FRAMES)
 
     def _write_calibration(self, renamed: bool) -> None:
         from almond_axol.camera_calibration.file import write
@@ -2377,8 +2369,8 @@ class RenamedFramesTest(unittest.TestCase):
         doc = _calibration_doc(self.scene)
         if renamed:
             for entry in doc["transforms"]:
-                entry["parent"] = SOMM_FRAMES.get(entry["parent"], entry["parent"])
-                entry["child"] = SOMM_FRAMES.get(entry["child"], entry["child"])
+                entry["parent"] = CUSTOM_FRAMES.get(entry["parent"], entry["parent"])
+                entry["child"] = CUSTOM_FRAMES.get(entry["child"], entry["child"])
         write(doc, Path(self._tmp.name) / "camera_calibration.json")
 
     def _messages(self) -> dict[str, list]:
@@ -2393,7 +2385,7 @@ class RenamedFramesTest(unittest.TestCase):
         results = self._record_and_check(set(self.readers))
         self.assertFalse([r for r in results.values() if r.status == "FAIL"], results)
         self.assertEqual(results["calibration"].status, "PASS")
-        for frame in ("head_left_optical", "left_wrist_optical", "right_wrist_optical"):
+        for frame in ("head_left_cam", "left_wrist_cam", "right_wrist_cam"):
             self.assertEqual(results[f"mount of {frame}"].status, "PASS")
 
         by_topic = self._messages()
@@ -2401,7 +2393,7 @@ class RenamedFramesTest(unittest.TestCase):
             t.child_frame_id: t.header.frame_id
             for t in by_topic["/tf_static"][0].transforms
         }
-        self.assertEqual(static["head_right_optical"], "head")
+        self.assertEqual(static["head_right_cam"], "head")
         self.assertEqual(static["left_tcp"], "left_gripper")
         self.assertNotIn("head_camera_left_optical", static)
         dynamic = {
@@ -2409,35 +2401,33 @@ class RenamedFramesTest(unittest.TestCase):
             for m in by_topic["/tf"]
             for t in m.transforms
         }
-        self.assertEqual(dynamic["left_wrist_link"], "left_w1")
+        self.assertEqual(dynamic["left_flange"], "left_w1")
         self.assertEqual(dynamic["base_link"], "base_y_link")
-        self.assertEqual(dynamic["lift_link"], "lift_stage")
+        self.assertEqual(dynamic["torso"], "lift_stage")
         self.assertEqual(
-            by_topic["/head/left/camera_info"][0].header.frame_id, "head_left_optical"
+            by_topic["/head/left/camera_info"][0].header.frame_id, "head_left_cam"
         )
-        self.assertEqual(by_topic["/ee_pose/left"][0].header.frame_id, "lift_link")
+        self.assertEqual(by_topic["/ee_pose/left"][0].header.frame_id, "torso")
         odom = by_topic["/base/odom"][0]
         self.assertEqual(
             (odom.header.frame_id, odom.child_frame_id), ("world", "base_link")
         )
         urdf = by_topic["/robot_description"][0].data
-        self.assertIn('<link name="lift_link"', urdf)
-        self.assertIn('<child link="left_wrist_optical"', urdf)
+        self.assertIn('<link name="torso"', urdf)
+        self.assertIn('<child link="left_wrist_cam"', urdf)
         self.assertNotIn('name="root"', urdf)
 
         with (self.root / "episode_000000.mcap").open("rb") as f:
             meta = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
-        self.assertIn("root=lift_link", meta["recording"]["frame_names"])
-        self.assertEqual(meta["recording"]["head_left.frame_id"], "head_left_optical")
-        self.assertIn(
-            "head_left_optical=calibration", meta["calibration"]["tf_sources"]
-        )
+        self.assertIn("root=torso", meta["recording"]["frame_names"])
+        self.assertEqual(meta["recording"]["head_left.frame_id"], "head_left_cam")
+        self.assertIn("head_left_cam=calibration", meta["calibration"]["tf_sources"])
 
     def test_a_calibration_file_in_the_renamed_frames_applies(self) -> None:
         self._write_calibration(renamed=True)
         results = self._record_and_check(set(self.readers))
         self.assertEqual(results["calibration"].status, "PASS", results["calibration"])
-        self.assertEqual(results["mount of left_wrist_optical"].status, "PASS")
+        self.assertEqual(results["mount of left_wrist_cam"].status, "PASS")
         self.assertFalse([r for r in results.values() if r.status == "FAIL"])
 
     def test_unknown_frames_stop_the_recorder(self) -> None:
@@ -2527,11 +2517,7 @@ class JointOffsetEpisodeTest(unittest.TestCase):
             self.assertAlmostEqual(q[left[1]], raw + 0.02, places=9)
             self.assertAlmostEqual(q[right[4]], raw - 0.03, places=9)
             self.assertAlmostEqual(q[right[0]], raw, places=9)
-            # The gripper is its finger joint, in metres along its travel.
-            closed, stroke = self.scene.finger
-            self.assertAlmostEqual(
-                q["left_finger_1_joint"], closed + raw * stroke, places=9
-            )
+            self.assertAlmostEqual(q["left_gripper"], raw, places=9)
         # /tf turns the joint by its corrected position.
         joint = self.scene.tree.joints[left[1]]
         state = dict(zip(states[3].name, states[3].position, strict=True))
@@ -2745,9 +2731,9 @@ class SyntheticCalibrationTest(unittest.TestCase):
         self.assertTrue(calibration.joint_offsets)
         self.assertLessEqual(set(calibration.joint_offsets), arm)
         self.assertIn("board", doc)
-        # The arm accuracy check, per arm at its tool point.
-        self.assertEqual(calibration.proprioception, "PASS")
-        results = calibration.proprioception_block["results"]
+        # The arm accuracy, per arm at its tool point, measured with no limit.
+        self.assertEqual(calibration.arm_accuracy, "MEASURED")
+        results = calibration.arm_accuracy_block["results"]
         self.assertEqual(set(results), {"left", "right"})
         self.assertEqual(results["left"]["measurement_point"], "left_tcp")
         self.assertEqual(results["left"]["coordinate_frame"], "root")

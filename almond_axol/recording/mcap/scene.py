@@ -318,60 +318,14 @@ class Scene:
 
     # -- joint values ------------------------------------------------------
 
-    def finger_joint(self, side: str) -> str | None:
-        """The URDF joint that slides ``side``'s fingers, or ``None`` for a
-        gripper without sliding fingers (the parcel gripper) or none."""
-        if not self.has_gripper or self.finger is None:
-            return None
-        return f"{side}_finger_1_joint"
-
     def joint_state_names(self) -> list[str]:
-        """``/joint_states`` names: URDF arm joints, then the gripper.
-
-        The gripper is its finger joint (:meth:`finger_joint`, in metres)
-        when the URDF has sliding fingers, else ``<side>_gripper`` (the
-        opening, 0 closed to 1 open).
-        """
+        """``/joint_states`` names: URDF arm joints, then ``<side>_gripper``."""
         names: list[str] = []
         for side in SIDES:
             names += self.arm_joints[side]
             if self.has_gripper:
-                names.append(self.finger_joint(side) or f"{side}_gripper")
+                names.append(f"{side}_gripper")
         return names
-
-    def joint_devices(self) -> list[str]:
-        """The device of each :meth:`joint_state_names` entry: ``<side>_arm``
-        or ``<side>_gripper``."""
-        devices: list[str] = []
-        for side in SIDES:
-            devices += [f"{side}_arm"] * len(self.arm_joints[side])
-            if self.has_gripper:
-                devices.append(f"{side}_gripper")
-        return devices
-
-    def joint_units(self) -> tuple[np.ndarray, np.ndarray]:
-        """``(scale, shift)`` per :meth:`joint_columns` entry.
-
-        A published position is ``reading * scale + shift`` and a velocity
-        ``reading * scale``. Arm joints are as read (rad). A finger joint is
-        ``closed + opening * stroke`` (m): the mapping ``/tf`` and IK use,
-        without the clip to the joint's limits, so the opening can be got
-        back exactly. A gripper without sliding fingers stays the opening.
-        """
-        scale: list[float] = []
-        shift: list[float] = []
-        for side in SIDES:
-            scale += [1.0] * len(self.arm_joints[side])
-            shift += [0.0] * len(self.arm_joints[side])
-            if self.has_gripper:
-                if self.finger_joint(side) is not None and self.finger is not None:
-                    closed, stroke = self.finger
-                    scale.append(stroke)
-                    shift.append(closed)
-                else:
-                    scale.append(1.0)
-                    shift.append(0.0)
-        return np.array(scale), np.array(shift)
 
     def joint_columns(self) -> list[int]:
         """Index into a 16-joint (Joint order, left then right) vector per name."""

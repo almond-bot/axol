@@ -1110,7 +1110,7 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 type="text",
                 help=(
                     "Rename transform frames in MCAP episodes, as default=new pairs "
-                    "separated by commas. For example: root=lift_link. Leave empty "
+                    "separated by commas. For example: root=torso. Leave empty "
                     "to keep the default names."
                 ),
                 effective_default="the default names",

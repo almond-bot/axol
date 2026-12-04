@@ -74,17 +74,11 @@ The URDF links each mesh to its file on GitHub, at the release of the software t
 | `left_s1_0`, `left_s2_0`, `left_s3_0` | Shoulder 1, 2 and 3 |
 | `left_e1_0` | Elbow |
 | `left_e2_0`, `left_w1_0`, `left_w2_0` | Wrist 1, 2 and 3 |
-| `left_finger_1_joint` | Gripper fingers, in metres. On Axol on Jelly, `0` is closed and `0.0588` is open. |
+| `left_gripper` | Gripper opening, from `0` (closed) to `1` (open) |
 
 The right arm uses the same names with `right_`. Arm positions are in radians, with zero at the rest pose.
 
-The finger joint is the URDF's joint that slides the fingers, so the 3D panel opens and closes them. Its two limits in `/robot_description` are fully closed and fully open:
-
-- position is the gripper's opening along that travel, measured between the gripper's two end stops;
-- velocity is in m/s;
-- effort is the gripper motor's torque, in N·m.
-
-A parcel gripper has no finger joint. Its name is `left_gripper`, with the opening from `0` (closed) to `1` (open).
+`/tf` moves the fingers with the URDF's `left_finger_1_joint`. To get its position in metres, use `finger_closed_m + opening × (finger_open_m - finger_closed_m)`, with both values from the `robot` metadata. A parcel gripper has no finger joint, so both values are empty.
 
 ### Commands
 
@@ -138,7 +132,7 @@ Each `/joint_command` message holds one control tick's targets for the arms and 
 To use your own topic names, set **MCAP topic names** under **Settings**, then **Recording**. Write `default=new` pairs, separated by commas:
 
 ```
-/head/left/video=/top-left-camera/image-raw, /joint_states=/robot/joints
+/head/left/video=/cameras/head_left/compressed, /joint_states=/robot/joints
 ```
 
 Only the names change. The message types stay the same. Collect data won't start if a name is misspelled, isn't a topic this session records, or would clash with another topic. Each file lists its renames in the `recording` metadata as `topic_names`. On the command line, use `--mcap_topics`.
@@ -200,7 +194,7 @@ The `calibration` metadata says what was used:
 | `<camera>.extrinsics` | The source of each camera's mount. |
 | `joint_offsets_rad` | The camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets) added to every arm joint position in `/joint_states`, `/tf` and `/ee_pose`, in radians by joint name, as JSON. Subtract them to get the raw readings. `{}` when none were added. |
 | `intrinsics_validation`, `intrinsics_validation_id` | `PASS` or `FAIL` from the calibration's check of the factory intrinsics and head stereo, and that calibration's ID. Empty when no calibration was used. |
-| `proprioception` | `PASS` or `FAIL` from the calibration's [arm accuracy check](/operations/camera-calibration#arm-accuracy-check). The numbers are in the attached `camera_calibration.json`. Empty when no calibration was used. |
+| `arm_accuracy` | `MEASURED`, `PASS` or `FAIL` from the calibration's [arm accuracy check](/operations/camera-calibration#arm-accuracy-check). The numbers are in the attached `camera_calibration.json`. Empty when no calibration was used. |
 
 ### Frames
 
@@ -222,7 +216,7 @@ Optical frames have z forward out of the lens, x to the right and y down in the 
 To use your own frame names, set **MCAP frame names** under **Settings**, then **Recording**. Write `default=new` pairs, separated by commas:
 
 ```
-root=lift_link, jelly=base_link, head_camera_left_optical=head_left_optical
+root=torso, jelly=base_link, head_camera_left_optical=head_left_cam
 ```
 
 A renamed frame is renamed everywhere the episode names it:
@@ -239,7 +233,7 @@ Each file has these metadata records.
 | Record | Keys |
 |---|---|
 | `episode` | `index`, `uuid` (unique to each episode), `task`, `operator`, `outcome` (`success` or `failure`), `start_time`, `end_time`, `duration_s`, `paused_s`, `end_gesture_time` |
-| `robot` | `serial` (the Axol hub serial), `model`, `gripper`, `jelly`, `software_version`, `hostname`, `compute_serial` (the Jetson's serial) |
+| `robot` | `serial` (the Axol hub serial), `model`, `gripper`, `finger_closed_m` and `finger_open_m` (the finger joint's position in metres at opening `0` and `1`), `jelly`, `software_version`, `hostname`, `compute_serial` (the Jetson's serial) |
 | `recording` | Frame counts, measured frame rate, gaps and missing frames for each camera with its serial and frame, joint sample counts, the IMU's frame and serial, the frames `/ee_pose` and `/ee_target` are for (`ee_frames`), and the clock offset |
 | `calibration` | The camera calibration used (see [Camera mounts](#camera-mounts)), and each camera's factory calibration file with its name, SHA-256 and date (`intrinsics_id`, `intrinsics_date`) |
 | `joint_zero` | The joint zeroing each arm was on (see [Joint zero](#joint-zero)) |

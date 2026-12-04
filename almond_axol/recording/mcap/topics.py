@@ -4,7 +4,7 @@ Every episode is written with the default topic names below. The **MCAP topic
 names** setting (``recording.mcap_topics``, collect-data's ``mcap_topics``)
 renames any of them, as comma-separated ``default=new`` pairs::
 
-    /head/left/video=/top-left-camera/image-raw, /joint_states=/robot/joints
+    /head/left/video=/cameras/head_left/compressed, /joint_states=/robot/joints
 
 Only names change; message types and contents stay the same. Each file
 records its renames in the ``recording`` metadata (``topic_names``), so a
@@ -13,7 +13,7 @@ reader can map them back.
 The **MCAP frame names** setting (``recording.mcap_frames``, collect-data's
 ``mcap_frames``) renames transform frames the same way::
 
-    root=lift_link, head_camera_left_optical=head_left_optical
+    root=torso, head_camera_left_optical=head_left_cam
 
 A renamed frame is renamed everywhere the episode names it: ``/tf``,
 ``/tf_static``, the links of ``/robot_description``, and every message's
@@ -119,7 +119,7 @@ def parse_frame_names(text: str | None) -> dict[str, str]:
         text,
         "MCAP frame names",
         _FRAME,
-        "root=lift_link",
+        "root=torso",
         "a frame name. Use letters, digits, _ - . or /, with no leading /.",
     )
 

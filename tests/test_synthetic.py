@@ -170,7 +170,8 @@ class TimelineTest(unittest.TestCase):
         self.assertGreater(float(held.min()), 0.2)
         # The calibration places the cameras a few mm from CAD.
         self.assertEqual(rig.calibration_doc["status"], "pass")
-        self.assertTrue(rig.calibration_doc["due_at"])
+        # It stays in use until a newer calibration replaces it.
+        self.assertNotIn("due_at", rig.calibration_doc)
         self.assertEqual(len(rig.calibration_doc["transforms"]), 3)
 
 

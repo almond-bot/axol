@@ -187,7 +187,8 @@ class FileTest(unittest.TestCase):
                 [1, 2, 3],
             )
             doc = self._doc(
-                transforms=[calfile.transform_entry("a", "b", pose, camera_serial=7)]
+                transforms=[calfile.transform_entry("a", "b", pose, camera_serial=7)],
+                due_at="2026-12-24T18:15:00Z",
             )
             calfile.write(doc, path)
             loaded = calfile.load(path)
@@ -202,14 +203,28 @@ class FileTest(unittest.TestCase):
         after = datetime(2026, 12, 25, tzinfo=UTC)
         self.assertIn("expired on 2026-12-24", loaded.problem_for("HUB1", now=after))
         self.assertIsNone(calfile.load(Path(directory) / "missing.json"))
-        self.assertEqual(loaded.proprioception, "")
+        self.assertEqual(loaded.arm_accuracy, "")
+
+    def test_no_expiry_by_default(self) -> None:
+        doc = self._doc()
+        self.assertNotIn("due_at", doc)
+        loaded = calfile.parse(
+            json.dumps(doc).encode(), Path("camera_calibration.json")
+        )
+        self.assertEqual(loaded.due_at, "")
+        later = datetime(2036, 1, 1, tzinfo=UTC)
+        self.assertIsNone(loaded.problem_for("HUB1", now=later))
 
     def test_arm_accuracy_block(self) -> None:
-        block = {"result": "FAIL", "results": {"left": {"translation_rmse_mm": 12.0}}}
-        raw = json.dumps(self._doc(proprioception=block)).encode()
-        loaded = calfile.parse(raw, Path("camera_calibration.json"))
-        self.assertEqual(loaded.proprioception, "FAIL")
-        self.assertEqual(loaded.proprioception_block, block)
+        for result in ("FAIL", "MEASURED"):
+            block = {
+                "result": result,
+                "results": {"left": {"translation_rmse_mm": 12.0}},
+            }
+            raw = json.dumps(self._doc(arm_accuracy=block)).encode()
+            loaded = calfile.parse(raw, Path("camera_calibration.json"))
+            self.assertEqual(loaded.arm_accuracy, result)
+            self.assertEqual(loaded.arm_accuracy_block, block)
 
     def test_broken_files(self) -> None:
         path = Path("x.json")

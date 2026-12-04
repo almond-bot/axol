@@ -47,6 +47,10 @@ from .poses import Coverage, distinct, in_edge, tilted_views
 from .recording import Frame, Recording
 
 
+# The cameras on the arms: their views are predicted through the joints.
+WRIST_CAMERAS = ("left_wrist", "right_wrist")
+
+
 @dataclass
 class ProcedureLimits:
     """The procedure's limits (all on Recording B unless named A)."""
@@ -55,6 +59,13 @@ class ProcedureLimits:
     p95_px: float = 2.0
     within_3px: float = 0.95
     edge_p95_px: float = 5.0
+    # The wrist cameras' views are predicted through the arm joints, so their
+    # errors carry the arm's pose error (a few tenths of a degree), not only
+    # the lens: they get their own median and p95, and their corners within
+    # 3 px and edge-region p95 are reported, not judged. The factory
+    # intrinsics check holds each lens to the limits above.
+    wrist_median_px: float = 2.0
+    wrist_p95_px: float = 6.0
     cross_median_px: float = 1.5
     cross_p95_px: float = 5.0
     distinct_a: int = 20
@@ -75,8 +86,10 @@ class ProcedureLimits:
     max_joint_offset_deg: float = 5.0
     # Arm accuracy (see arm_accuracy): the RMS distance between each arm's
     # tool point from its joints and where the head camera measures it.
-    arm_translation_rmse_mm: float = 10.0
-    arm_rotation_rmse_deg: float = 5.0
+    # Reported, not judged, unless a limit is set; arm_samples is the fewest
+    # wrist views a judged arm needs.
+    arm_translation_rmse_mm: float | None = None
+    arm_rotation_rmse_deg: float | None = None
     arm_samples: int = 10
 
 
@@ -476,33 +489,37 @@ def judge(
             num(e.get(k))
             for k in ("median_px", "p95_px", "within_3px", "edge_p95_px", "rms_px")
         )
+        # Through the arm joints (see ProcedureLimits.wrist_median_px).
+        wrist = key in WRIST_CAMERAS
+        max_median = L.wrist_median_px if wrist else L.median_px
+        max_p95 = L.wrist_p95_px if wrist else L.p95_px
         out.add(
             "reprojection median",
             key,
             f"{med:.3f} px",
-            f"<= {L.median_px} px",
-            med <= L.median_px,
+            f"<= {max_median} px",
+            med <= max_median,
         )
         out.add(
             "reprojection p95",
             key,
             f"{p95:.3f} px",
-            f"<= {L.p95_px} px",
-            p95 <= L.p95_px,
+            f"<= {max_p95} px",
+            p95 <= max_p95,
         )
         out.add(
             "corners within 3 px",
             key,
             f"{100 * w3:.1f}%",
-            f">= {100 * L.within_3px:g}%",
-            w3 >= L.within_3px,
+            "report" if wrist else f">= {100 * L.within_3px:g}%",
+            None if wrist else w3 >= L.within_3px,
         )
         out.add(
             "edge-region p95",
             key,
             f"{edge:.3f} px ({e.get('edge_corners', 0)} corners)",
-            f"<= {L.edge_p95_px} px",
-            bool(e.get("edge_corners")) and edge <= L.edge_p95_px,
+            "report" if wrist else f"<= {L.edge_p95_px} px",
+            None if wrist else bool(e.get("edge_corners")) and edge <= L.edge_p95_px,
         )
         out.add("reprojection RMS", key, f"{rms:.3f} px", "report", None)
         da, db = int(a.get("distinct_poses", 0)), int(b.get("distinct_poses", 0))
@@ -796,7 +813,7 @@ def arm_accuracy(
     The joints give the other tool pose: the readings plus the joint offsets,
     through the URDF. ``tools`` is ``{side: (frame name, tool point in
     <side>_w2)}``. Returns the per-arm checks and the block saved with the
-    calibration (:func:`proprioception`).
+    calibration (:func:`arm_accuracy_report`).
     """
     places = placements(rig, recording, board, cameras=("head_left", "head_right"))
     stats: dict[str, dict[str, Any]] = {}
@@ -825,11 +842,11 @@ def arm_accuracy(
             mm.append(d_mm)
             deg.append(d_deg)
         stats[side] = arm_stats(point, mm, deg)
-    return proprioception(limits, stats)
+    return arm_accuracy_report(limits, stats)
 
 
 def arm_stats(point: str, mm: Iterable[float], deg: Iterable[float]) -> dict[str, Any]:
-    """One arm's numbers for :func:`proprioception` from its per-view tool
+    """One arm's numbers for :func:`arm_accuracy_report` from its per-view tool
     point errors (mm and degrees)."""
     t = np.asarray(list(mm), dtype=float)
     r = np.asarray(list(deg), dtype=float)
@@ -845,32 +862,61 @@ def arm_stats(point: str, mm: Iterable[float], deg: Iterable[float]) -> dict[str
     }
 
 
-def proprioception(
+def arm_accuracy_report(
     limits: ProcedureLimits, stats: Mapping[str, Mapping[str, Any]]
 ) -> tuple[list[Check], dict[str, Any]]:
-    """The arm accuracy checks and the ``proprioception`` block, from each
-    arm's :func:`arm_stats`."""
+    """The arm accuracy checks and the ``arm_accuracy`` block, from each
+    arm's :func:`arm_stats`.
+
+    Each error is judged only when its limit is set
+    (``arm_translation_rmse_mm`` / ``arm_rotation_rmse_deg``); otherwise it is
+    reported, and the result is ``MEASURED`` rather than ``PASS`` or ``FAIL``.
+    """
     L = limits
     checks: list[Check] = []
     results: dict[str, Any] = {}
+
+    def check(
+        name: str,
+        side: str,
+        value: str,
+        unit: str,
+        error: float,
+        n: int,
+        limit: float | None,
+    ) -> Check:
+        if limit is None:
+            return Check(name, f"{side} arm", value, "report", None)
+        return Check(
+            name,
+            f"{side} arm",
+            value,
+            f"<= {limit} {unit}, >= {L.arm_samples} views",
+            n >= L.arm_samples and error <= limit,
+        )
+
     for side, s in stats.items():
         n = int(s["sample_count"])
         t_rmse = float(s["translation_rmse_mm"])
         r_rmse = float(s["rotation_rmse_deg"])
         own = [
-            Check(
+            check(
                 "arm accuracy: translation RMSE",
-                f"{side} arm",
+                side,
                 f"{t_rmse:.2f} mm over {n} views",
-                f"<= {L.arm_translation_rmse_mm} mm, >= {L.arm_samples} views",
-                n >= L.arm_samples and t_rmse <= L.arm_translation_rmse_mm,
+                "mm",
+                t_rmse,
+                n,
+                L.arm_translation_rmse_mm,
             ),
-            Check(
+            check(
                 "arm accuracy: rotation RMSE",
-                f"{side} arm",
+                side,
                 f"{r_rmse:.3f} deg over {n} views",
-                f"<= {L.arm_rotation_rmse_deg} deg, >= {L.arm_samples} views",
-                n >= L.arm_samples and r_rmse <= L.arm_rotation_rmse_deg,
+                "deg",
+                r_rmse,
+                n,
+                L.arm_rotation_rmse_deg,
             ),
         ]
         checks += own
@@ -887,11 +933,18 @@ def proprioception(
             "translation_p95_mm": _finite(s.get("translation_p95_mm"), 3),
             "translation_max_mm": _finite(s.get("translation_max_mm"), 3),
             "rotation_max_deg": _finite(s.get("rotation_max_deg"), 3),
-            "result": "PASS" if all(c.passed for c in own) else "FAIL",
+            "result": _result(own),
         }
-    passed = bool(results) and all(v["result"] == "PASS" for v in results.values())
     block: dict[str, Any] = {
-        "result": "PASS" if passed else "FAIL",
+        # No arm measured: a set limit fails; with none there is no result.
+        "result": _result(checks)
+        if results
+        else (
+            "FAIL"
+            if L.arm_translation_rmse_mm is not None
+            or L.arm_rotation_rmse_deg is not None
+            else ""
+        ),
         "recording": "B",
         "method": (
             "Wrist camera pose measured from the calibration board, carried to "
@@ -908,3 +961,12 @@ def proprioception(
         "results": results,
     }
     return checks, block
+
+
+def _result(checks: Iterable[Check]) -> str:
+    """``PASS`` or ``FAIL`` over the judged checks; ``MEASURED`` when none is
+    judged."""
+    judged = [c.passed for c in checks if c.passed is not None]
+    if not judged:
+        return "MEASURED"
+    return "PASS" if all(judged) else "FAIL"

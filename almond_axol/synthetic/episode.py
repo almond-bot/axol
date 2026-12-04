@@ -312,8 +312,8 @@ class Rig:
         from ..camera_calibration.board import BoardConfig
         from ..camera_calibration.checks import (
             ProcedureLimits,
+            arm_accuracy_report,
             intrinsics_validation,
-            proprioception,
         )
         from ..camera_calibration.file import document, parse, transform_entry, utc_text
         from ..recording.mcap.mounts import resolve
@@ -399,7 +399,7 @@ class Rig:
             },
             cameras=list(_LENS_B),
         )
-        _, accuracy = proprioception(
+        _, accuracy = arm_accuracy_report(
             ProcedureLimits(),
             {
                 side: dict(
@@ -437,7 +437,7 @@ class Rig:
             joint_zero=zero_ids,
             joint_offsets_rad=dict(_JOINT_OFFSETS),
             intrinsics_validation=validation,
-            proprioception=accuracy,
+            arm_accuracy=accuracy,
             synthetic=True,
         )
         truth = parse(
