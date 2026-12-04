@@ -2577,6 +2577,8 @@ export default function ControlPanel() {
         title={page[view].title}
         back={routeOp ? "/control/operations" : undefined}
         wide={routeOp === "jog" || routeOp === "sensors"}
+        // A live Jog run uses the whole window for the 3D view and cameras.
+        full={routeOp === "jog" && isLive && runningOp === "jog"}
         description={page[view].description}
         actions={runningChip}
         notices={view === "request-data" || view === "request-teleoperator" ? undefined : notices}

@@ -806,7 +806,12 @@ export default function JogWorkspace({
         )}
       >
         <Card className="min-w-0 gap-0 overflow-hidden p-0">
-          <div className="relative h-[clamp(420px,64vh,680px)]">
+          <div
+            className={cn(
+              "relative",
+              running ? "h-[clamp(420px,72vh,1000px)]" : "h-[clamp(420px,64vh,680px)]"
+            )}
+          >
             <Suspense
               fallback={
                 <div className="flex h-full items-center justify-center gap-2 text-sm text-white/45">
