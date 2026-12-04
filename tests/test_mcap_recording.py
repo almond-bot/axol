@@ -1974,9 +1974,18 @@ class StreamResolutionTest(unittest.TestCase):
     def test_only_collect_data_takes_a_separate_stream_resolution(self) -> None:
         from almond_axol.serve.runner import _takes_stream_resolution
 
-        self.assertTrue(_takes_stream_resolution("collect-data"))
-        self.assertFalse(_takes_stream_resolution("collect-dagger"))
-        self.assertFalse(_takes_stream_resolution("run-policy"))
+        mcap = {"format": "mcap"}
+        self.assertTrue(_takes_stream_resolution("collect-data", mcap))
+        self.assertFalse(_takes_stream_resolution("collect-dagger", mcap))
+        self.assertFalse(_takes_stream_resolution("run-policy", mcap))
+
+    def test_a_lerobot_recording_captures_at_the_streaming_resolution(self) -> None:
+        from almond_axol.serve.runner import _takes_stream_resolution
+
+        self.assertFalse(_takes_stream_resolution("collect-data", {}))
+        self.assertFalse(
+            _takes_stream_resolution("collect-data", {"format": "lerobot"})
+        )
 
     def test_headset_branches_scale_down_on_the_gpu(self) -> None:
         from almond_axol.video.gst_zed import ZedGstCamera, ZedGstStereoCamera

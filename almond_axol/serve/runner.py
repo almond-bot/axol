@@ -201,10 +201,16 @@ def _managed_tracker_bridge_main(
             pass
 
 
-def _takes_stream_resolution(op_id: str) -> bool:
-    """Whether ``op_id`` can stream its headset feed smaller than its capture."""
+def _takes_stream_resolution(op_id: str, args: dict[str, Any]) -> bool:
+    """Whether ``op_id`` streams its headset feed smaller than its capture.
+
+    Only Collect data recording MCAP does. Every other run, a LeRobot
+    recording included, captures at the streaming resolution.
+    """
     from .commands import get_schema
 
+    if str(args.get("format") or "lerobot") != "mcap":
+        return False
     try:
         return "stream_resolution" in get_schema(op_id).emit
     except Exception:  # noqa: BLE001 - an op without a schema can't
@@ -853,7 +859,7 @@ class OperationRunner:
                     args,
                     cameras,
                     streams_video=cmd.streams_video,
-                    scaled_stream=_takes_stream_resolution(op_id),
+                    scaled_stream=_takes_stream_resolution(op_id, args),
                 )
 
             # Expose the immutable, fully merged run selection to every UI
@@ -1499,11 +1505,12 @@ class OperationRunner:
         resolution — the size the dataset was recorded at and the policy was
         trained on.
 
-        ``scaled_stream`` (an op with a ``stream_resolution`` field: collect-data)
-        lets a camera capture at the larger of the two resolutions and stream a
-        smaller headset feed, scaled down on the GPU: the capture is the larger
-        resolution and ``stream_resolution`` carries the headset's. Without it a
-        streaming camera captures at the streaming resolution, as before.
+        ``scaled_stream`` (collect-data recording MCAP, which has a
+        ``stream_resolution`` field) lets a camera capture at the larger of the
+        two resolutions and stream a smaller headset feed, scaled down on the
+        GPU: the capture is the larger resolution and ``stream_resolution``
+        carries the headset's. Without it a streaming camera captures at the
+        streaming resolution, as before.
 
         Recording/policy fps is independent of the fixed 30 fps headset stream.
         Cameras normally stay at their 60 fps capture rate and the dataset or

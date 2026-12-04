@@ -4,6 +4,7 @@ import {
   HARDWARE_PROFILE_ARG,
   CUSTOM_POLICY_TYPE,
   applyPolicyTypeRules,
+  applyRecordingFormatRules,
   cameraCount,
   cameraSerials,
   computeArgs,
@@ -13,6 +14,7 @@ import {
   filterSchema,
   flattenFields,
   isCustomPolicyRun,
+  isMcapRun,
   isModified,
   isRobotFreeRun,
   loadLocalHardwareProfile,
@@ -271,6 +273,27 @@ describe("supervisor pure helpers", () => {
     expect(applyPolicyTypeRules(other, false)).toBe(other)
     expect(isCustomPolicyRun({ policy_type: CUSTOM_POLICY_TYPE })).toBe(true)
     expect(isCustomPolicyRun({ policy_type: "act" })).toBe(false)
+  })
+
+  it("shows Operator and Episode metadata only for an MCAP recording", () => {
+    const field = (key: string): SchemaField => ({
+      kind: "field",
+      key,
+      label: key,
+      type: "text",
+      default: null,
+      required: false,
+    })
+    const fields = ["repo_id", "task", "operator", "episode_metadata"].map(field)
+    expect(applyRecordingFormatRules(fields, true)).toBe(fields)
+    expect(applyRecordingFormatRules(fields, false).map((f) => f.key)).toEqual(["repo_id", "task"])
+    // The run's own format wins; otherwise the saved Recording format decides.
+    const mcap = { "recording.format": "mcap" }
+    expect(isMcapRun({}, mcap)).toBe(true)
+    expect(isMcapRun({}, { "recording.format": "lerobot" })).toBe(false)
+    expect(isMcapRun({}, null)).toBe(false)
+    expect(isMcapRun({ format: "lerobot" }, mcap)).toBe(false)
+    expect(isMcapRun({ format: "mcap" }, null)).toBe(true)
   })
 
   it("resolves curated and per-run fields with required ones first", () => {

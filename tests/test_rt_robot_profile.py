@@ -51,6 +51,11 @@ class TrackingProfileTest(TestCase):
         mink = Axol._wrap(_hardware(), tracking_profile="mink")
         self.assertEqual(mink.holdover_s, 0.0)
 
+    def test_bring_up_skips_the_hardware_id_reads_by_default(self):
+        robot = Axol._wrap(_hardware())
+        self.assertFalse(robot.read_hardware_ids)
+        self.assertEqual(robot.hardware_ids, {})
+
     def test_holdover_matches_the_core(self):
         serve = Path(__file__).parents[1] / "rust/axol-rt/src/serve.rs"
         found = re.search(r"const HOLDOVER_MAX: f64 = ([0-9.]+);", serve.read_text())

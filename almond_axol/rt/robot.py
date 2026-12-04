@@ -305,6 +305,10 @@ class Axol(RobotBase):
         # firmware and Damiao IDs, read at the last bring-up (see
         # almond_axol.robot.hardware_ids); empty until then.
         self.hardware_ids: dict[str, Any] = {}
+        # Whether ``enable`` reads them. It adds register reads to every
+        # bring-up, so only a session that records them (an MCAP recording)
+        # turns it on.
+        self.read_hardware_ids = False
         self._loop_hz = loop_hz
         self._watchdog_ms = watchdog_ms
         self._max_vel = max_vel
@@ -634,8 +638,10 @@ class Axol(RobotBase):
             note_motor_models("left" if side == 0 else "right", arm.motors)
 
         # Each part's hardware ID and firmware, read while the bus is still
-        # quiet; episodes record them. Never fails the bring-up.
-        self.hardware_ids = await self._read_hardware_ids()
+        # quiet when the session records them. Never fails the bring-up.
+        self.hardware_ids = (
+            await self._read_hardware_ids() if self.read_hardware_ids else {}
+        )
 
         # Gripper bring-up runs from Python while the bus is still quiet —
         # the exact classic flow (enable/calibrate or attach/restore) the

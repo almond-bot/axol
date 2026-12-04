@@ -82,7 +82,7 @@ Nothing is saved when the run stops early.
 If the run ends after both recordings but before the result, you can check the recordings again without redoing them. The run prints the folder they're in ("Both recordings are saved in …"). On the robot, run this with that folder and the same board settings as the run:
 
 ```bash
-sudo axol calibration.cameras --recordings <folder> --board.id <board ID> --board.size "12 x 9 squares, 30 mm"
+sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --board.size "12 x 9 squares, 30 mm"
 ```
 
 For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration when every check passes, as the run does.

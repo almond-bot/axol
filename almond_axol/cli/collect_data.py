@@ -1923,6 +1923,12 @@ def _run_session(
     )
     robot.configure_control_trace(trace_prefix)
     teleop = AxolVRTeleop(cfg.teleop_config)
+    if mcap_mode:
+        # MCAP episodes record each part's hardware ID and firmware, read at
+        # bring-up. Other sessions skip the extra CAN reads.
+        robot.configure_hardware_ids(True)
+        if teleop.jelly is not None:
+            teleop.jelly.read_hardware_ids = True
 
     # Check resume eligibility before connecting (file check only)
     meta = dataset_root / "meta"

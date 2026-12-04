@@ -2360,6 +2360,30 @@ export function applyPolicyTypeRules(fields: SchemaField[], custom: boolean): Sc
   })
 }
 
+/** The shared setting that picks LeRobot or MCAP episodes. */
+export const RECORDING_FORMAT_SETTING = "recording.format"
+
+/** Collect data's per-run fields that only an MCAP episode saves. */
+const MCAP_ONLY_RUN_FIELDS = new Set(["operator", "episode_metadata"])
+
+/**
+ * Whether this run records MCAP episodes: the run's own `format` arg, else the
+ * saved Recording format setting.
+ */
+export function isMcapRun(
+  args: Record<string, unknown>,
+  sharedValues: Record<string, unknown> | null | undefined
+): boolean {
+  const runValue = args.format
+  if (runValue !== undefined && runValue !== null) return runValue === "mcap"
+  return sharedValues?.[RECORDING_FORMAT_SETTING] === "mcap"
+}
+
+/** Drops the MCAP-only fields from a run that records a LeRobot dataset. */
+export function applyRecordingFormatRules(fields: SchemaField[], mcap: boolean): SchemaField[] {
+  return mcap ? fields : fields.filter((f) => !MCAP_ONLY_RUN_FIELDS.has(f.key))
+}
+
 // ---------------------------------------------------------------------------
 // Per-operation settings: localStorage persistence + JSON import/export
 // ---------------------------------------------------------------------------

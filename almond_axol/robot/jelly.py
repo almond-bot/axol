@@ -649,6 +649,9 @@ class Jelly:
         # (see almond_axol.robot.hardware_ids) and the lift board's firmware,
         # read at the last enable; episodes record them.
         self.hardware_ids: dict[str, Any] = {}
+        # Whether ``enable`` reads them. It adds CAN reads to every enable, so
+        # only a session that records them (an MCAP recording) turns it on.
+        self.read_hardware_ids = False
 
     @property
     def config(self) -> JellyConfig:
@@ -770,7 +773,11 @@ class Jelly:
                     exc,
                 )
             else:
-                read_firmware = getattr(lift, "read_firmware", None)
+                read_firmware = (
+                    getattr(lift, "read_firmware", None)
+                    if self.read_hardware_ids
+                    else None
+                )
                 firmware = await read_firmware() if read_firmware else {}
                 if firmware:
                     self.hardware_ids["lift"] = dict(firmware)
@@ -785,11 +792,12 @@ class Jelly:
             if not iface_up(cfg.channel):
                 bring_up_interfaces([cfg.channel])
             # The wheel motors' IDs, before the wheel core takes the bus.
-            from .hardware_ids import read_wheels
+            if self.read_hardware_ids:
+                from .hardware_ids import read_wheels
 
-            self.hardware_ids["base"] = await read_wheels(
-                cfg.channel, [(w.name, w.motor_id) for w in WHEELS]
-            )
+                self.hardware_ids["base"] = await read_wheels(
+                    cfg.channel, [(w.name, w.motor_id) for w in WHEELS]
+                )
             self._proc = subprocess.Popen(
                 [
                     find_binary(),
