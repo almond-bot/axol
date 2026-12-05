@@ -10,11 +10,13 @@ import numpy as np
 
 from almond_axol.synthetic.motion import (
     ArmKinematics,
-    Path as TcpPath,
     Waypoint,
     pose,
     rotation_exp,
     rotation_log,
+)
+from almond_axol.synthetic.motion import (
+    Path as TcpPath,
 )
 from almond_axol.synthetic.render import LensSpec, lens_rays
 

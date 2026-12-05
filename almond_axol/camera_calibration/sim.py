@@ -46,9 +46,9 @@ from ..synthetic.episode import (
 from ..synthetic.motion import min_jerk, rotation_exp, rotation_log
 from ..synthetic.render import Prop
 from .board import Board
-from .optics import Lens
 from .clearance import TableClearance
 from .file import VALID_DAYS
+from .optics import Lens
 from .poses import head_board_poses, route, wrist_poses
 
 _SIDES = ("left", "right")

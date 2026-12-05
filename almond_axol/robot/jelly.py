@@ -68,8 +68,8 @@ import struct
 import subprocess
 import time
 from dataclasses import dataclass, replace
-from typing import Any
 from pathlib import Path
+from typing import Any
 
 from ..constants import CAN_BASE
 from ..rt.link import find_binary

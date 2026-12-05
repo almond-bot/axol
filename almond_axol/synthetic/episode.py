@@ -56,7 +56,8 @@ from ..recording.mcap.rings import (
 )
 from ..recording.mcap.scene import CameraSource, Scene, imu_frame_id, imu_topic
 from ..recording.mcap.urdf_tree import UrdfTree, quaternion_xyzw
-from .motion import ArmKinematics, Path as TcpPath, Waypoint, min_jerk, pose
+from .motion import ArmKinematics, Waypoint, min_jerk, pose
+from .motion import Path as TcpPath
 from .render import LensImager, LensSpec, Prop, SceneRenderer
 from .zed_files import write_files
 

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 import tempfile
 import time
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -515,8 +515,7 @@ class SessionTest(unittest.TestCase):
         from almond_axol.camera_calibration.session import camera_specs, rigid_mount
         from almond_axol.constants import AxolModel, urdf_path
         from almond_axol.recording.mcap.urdf_tree import UrdfTree
-
-        from .test_mcap_recording import FISHEYE_CONF, HEAD_CONF
+        from tests.test_mcap_recording import FISHEYE_CONF, HEAD_CONF
 
         tree = UrdfTree.load(urdf_path(AxolModel.MOBILE))
         self.assertEqual(rigid_mount(tree, "left_wrist_camera_optical"), "left_w2")

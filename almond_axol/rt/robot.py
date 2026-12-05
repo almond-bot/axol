@@ -64,8 +64,8 @@ command instead. See the Safety notes in ``rust/axol-rt/src/serve.rs``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import bisect
+import contextlib
 import logging
 import math
 import threading

@@ -18,10 +18,10 @@ from almond_axol.camera_calibration import robot as robot_mod
 from almond_axol.camera_calibration.board import Board
 from almond_axol.camera_calibration.clearance import Clearance
 from almond_axol.constants import AxolModel, camera_urdf_path, urdf_path
-from almond_axol.robot.control import CONTACT_DEBOUNCE_S
 from almond_axol.recording.mcap.urdf_tree import UrdfTree
-from almond_axol.synthetic.episode import READY
+from almond_axol.robot.control import CONTACT_DEBOUNCE_S
 from almond_axol.settings import resolve_robot_model
+from almond_axol.synthetic.episode import READY
 from almond_axol.synthetic.motion import ArmKinematics
 from almond_axol.teleop.config import VRTeleopConfig
 
