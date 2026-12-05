@@ -520,7 +520,6 @@ export default function JogWorkspace({
   const [lidarSettings, setLidarSettings] = useState<LidarSettings>(loadLidarSettings)
   // The lidar map around the robot, to build one while you drive.
   const [mapOn, setMapOn] = useState(loadJogMap)
-  const [follow, setFollow] = useState(true)
   const toggleMap = (on: boolean) => {
     setMapOn(on)
     try {
@@ -866,7 +865,6 @@ export default function JogWorkspace({
                 onTargetChange={changeTarget}
                 onSelectArm={selectArm}
                 lidar={jogLidar}
-                follow={follow}
               />
             </Suspense>
             {running && !ready && (
@@ -965,13 +963,6 @@ export default function JogWorkspace({
                         {mapLine.text}
                       </span>
                     )}
-                  </label>
-                  <label
-                    className="flex items-center gap-3 text-xs text-white/55"
-                    title="Move the view with the robot as it drives"
-                  >
-                    <Switch checked={follow} onChange={setFollow} aria-label="Follow robot" />
-                    Follow robot
                   </label>
                   {mapOn && (
                     <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />

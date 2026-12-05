@@ -43,7 +43,7 @@ import {
   type Material,
 } from "three"
 import URDFLoader, { type URDFRobot } from "urdf-loader"
-import { Loader2 } from "lucide-react"
+import { Loader2, LocateFixed } from "lucide-react"
 import {
   apiUrl,
   urdfUrl,
@@ -714,27 +714,71 @@ function Overlay({
   )
 }
 
-/** Keep the camera on the robot as the base drives: shift it by the torso's
- *  move across the floor, leaving height and orbit angle alone. Off, the
- *  camera stays where the operator left it. */
-function FollowBase({ robot, enabled }: { robot: URDFRobot; enabled: boolean }) {
+// How far (m) the view's centre may move off the robot before it counts as
+// the operator panning away, which stops the follow.
+const PAN_SLOP = 0.01
+
+/**
+ * Keep the camera on the robot as the base drives, like a maps app: shift
+ * it by the torso's move across the floor, leaving height and orbit angle
+ * alone. Panning the view off the robot stops the follow (orbit and zoom
+ * keep it). Bumping ``snap`` brings the view back to the robot and follows
+ * again.
+ */
+function FollowBase({
+  robot,
+  following,
+  onStop,
+  snap,
+}: {
+  robot: URDFRobot
+  following: boolean
+  onStop: () => void
+  snap: MutableRefObject<number>
+}) {
   const last = useRef<Vector3 | null>(null)
+  // Where the follow last left the view's centre, and that centre's offset
+  // from the torso when the view was first framed.
+  const expected = useRef<Vector3 | null>(null)
+  const offset = useRef<Vector3 | null>(null)
+  const snapped = useRef(snap.current)
   useFrame((three) => {
     const root = robot.links.root
-    if (!root) return
+    const controls = three.controls as unknown as { target?: Vector3 } | null
+    const target = controls?.target
+    if (!root || !target) return
     const now = root.getWorldPosition(new Vector3())
+    if (!offset.current) offset.current = target.clone().sub(now)
     const previous = last.current
     last.current = now
-    // Tracked while off too, so turning it on doesn't jump the camera.
-    if (!previous || !enabled) return
-    const shift = new Vector3(now.x - previous.x, 0, now.z - previous.z)
-    if (shift.lengthSq() === 0) return
-    three.camera.position.add(shift)
-    // OrbitControls updates itself each frame. Calling update() here too ran
-    // its damping twice on frames the base moved, so a pan sped up and
-    // slowed down while driving.
-    const controls = three.controls as unknown as { target?: Vector3 } | null
-    controls?.target?.add(shift)
+    if (snap.current !== snapped.current) {
+      snapped.current = snap.current
+      const centre = now.clone().add(offset.current)
+      three.camera.position.add(centre.clone().sub(target))
+      target.copy(centre)
+      expected.current = centre
+      three.invalidate()
+      return
+    }
+    if (!following) {
+      expected.current = null
+      return
+    }
+    if (expected.current && target.distanceTo(expected.current) > PAN_SLOP) {
+      expected.current = null
+      onStop()
+      return
+    }
+    if (previous) {
+      const shift = new Vector3(now.x - previous.x, 0, now.z - previous.z)
+      if (shift.lengthSq() > 0) {
+        three.camera.position.add(shift)
+        // OrbitControls updates itself each frame. Calling update() here
+        // too would run its damping twice on frames the base moved.
+        target.add(shift)
+      }
+    }
+    expected.current = target.clone()
   })
   return null
 }
@@ -842,13 +886,17 @@ const SceneCanvas = memo(function SceneCanvas({
   planned,
   store,
   lidar,
-  follow,
+  following,
+  onStopFollowing,
+  snap,
 }: {
   live: LoadedRobot
   planned: LoadedRobot
   store: SceneStore
   lidar: JogLidar | null
-  follow: boolean
+  following: boolean
+  onStopFollowing: () => void
+  snap: MutableRefObject<number>
 }) {
   // Frame the whole robot once per model.
   const view = useMemo(() => framing(live.scene, FOV), [live])
@@ -881,7 +929,7 @@ const SceneCanvas = memo(function SceneCanvas({
         position={[view.target.x, view.floor, view.target.z]}
       />
       <CameraRig target={view.target} radius={view.radius} />
-      <FollowBase robot={live.robot} enabled={follow} />
+      <FollowBase robot={live.robot} following={following} onStop={onStopFollowing} snap={snap} />
     </Canvas>
   )
 })
@@ -899,7 +947,6 @@ export default function JogViewer({
   onSelectArm,
   onDragging = () => undefined,
   lidar = null,
-  follow = true,
 }: {
   robotModel: AxolModel
   gripper: GripperType
@@ -916,9 +963,10 @@ export default function JogViewer({
   onDragging?: (dragging: boolean) => void
   /** The live lidar scan to draw around the base, or null for none. */
   lidar?: JogLidar | null
-  /** Move the camera with the base as it drives. Off, the view stays put. */
-  follow?: boolean
 }) {
+  const [following, setFollowing] = useState(true)
+  const snap = useRef(0)
+  const stopFollowing = useCallback(() => setFollowing(false), [])
   const [live, setLive] = useState<LoadedRobot | null>(null)
   const [planned, setPlanned] = useState<LoadedRobot | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -969,5 +1017,34 @@ export default function JogViewer({
         <Loader2 className="size-4 animate-spin" /> Loading the robot model…
       </div>
     )
-  return <SceneCanvas live={live} planned={planned} store={store} lidar={lidar} follow={follow} />
+  // Only a robot on a base drives away from the view.
+  const drives = Boolean(live.robot.links.jelly ?? live.robot.links.cart)
+  return (
+    <div className="relative h-full w-full">
+      <SceneCanvas
+        live={live}
+        planned={planned}
+        store={store}
+        lidar={lidar}
+        following={following}
+        onStopFollowing={stopFollowing}
+        snap={snap}
+      />
+      {drives && !following && (
+        <button
+          type="button"
+          onClick={() => {
+            snap.current += 1
+            setFollowing(true)
+            invalidate()
+          }}
+          title="Center the view on the robot and follow it"
+          className="absolute top-3 right-3 flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs text-white/80 backdrop-blur transition-colors hover:bg-black/80 hover:text-white"
+        >
+          <LocateFixed className="size-3.5" />
+          Follow robot
+        </button>
+      )}
+    </div>
+  )
 }
