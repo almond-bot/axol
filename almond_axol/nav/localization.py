@@ -10,9 +10,13 @@ odometry's drift::
 stop matching (the robot was carried somewhere else, or the map is out of
 date) the state goes to ``lost`` and navigation stops.
 
-The starting pose comes from :meth:`Localizer.initialize`, which searches
-around a guess (by default where the robot was last localized, else the
-map's origin) over position and heading.
+The starting pose comes from :meth:`Localizer.initialize`. It matches the
+last :attr:`LocalizerConfig.init_frames` scans stacked together (the Mid-360
+fills in its view over about a second), first around a guess (by default
+where the robot was last localized, else the map's origin), then over the
+whole map: a 2D correlation of the scan's wall-height points against the
+map's walls ranks every free cell and heading, and the best few are refined
+in 3D. A pose away from the guess wins only by a clear margin.
 """
 
 from __future__ import annotations
@@ -20,15 +24,18 @@ from __future__ import annotations
 import json
 import logging
 import math
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt
+from scipy.signal import correlate
 from scipy.spatial import cKDTree
 
 from ..lidar.stream import ImuSample, LidarFrame
 from ..utils.state_files import secure_atomic_write_json, secure_read_text
 from .geometry import Pose2D, inverse, planar_matrix, pose2d, transform_points
-from .mapping import Map, map_path
+from .mapping import FREE, Map, map_path, voxel_downsample
 from .odometry import LidarOdometry, OdometryConfig, OdometryResult, _gicp
 
 _logger = logging.getLogger(__name__)
@@ -58,6 +65,18 @@ class LocalizerConfig:
                        looks (m).
         search_step:   Spacing of the position search (m).
         yaw_steps:     Headings tried when the heading is unknown.
+        init_frames:   Recent scans stacked for :meth:`Localizer.initialize`.
+        global_search: Search the whole map when no good match is found near
+                       the guess.
+        global_resolution: Cell size of the whole-map search (m).
+        global_yaw_step: Heading spacing of the whole-map search (deg).
+        global_range:  Scan points farther than this are left out of the
+                       whole-map search (m).
+        global_candidates: Best whole-map poses refined in 3D.
+        wall_sigma:    How quickly a point's score falls off with its
+                       distance from a wall in the whole-map search (m).
+        global_margin: How much better a match away from the guess must
+                       score to be taken over the one near it.
     """
 
     map_voxel: float = 0.1
@@ -71,6 +90,14 @@ class LocalizerConfig:
     search_step: float = 0.5
     yaw_steps: int = 12
     threads: int = 4
+    init_frames: int = 10
+    global_search: bool = True
+    global_resolution: float = 0.1
+    global_yaw_step: float = 5.0
+    global_range: float = 12.0
+    global_candidates: int = 8
+    wall_sigma: float = 0.15
+    global_margin: float = 0.05
 
 
 @dataclass
@@ -109,12 +136,47 @@ class Localizer:
         )
         # Wall-height map points, for scoring a match (see LocalizerConfig).
         band = cloud[(cloud[:, 2] > 0.3) & (cloud[:, 2] < 2.0)]
-        self._structure = cKDTree(band if len(band) else cloud)
+        self._band = band if len(band) else cloud
+        self._structure = cKDTree(self._band)
         self.t_map_odom = np.eye(4)
         self.state = INITIALIZING
         self._poor = 0
         self._frames = 0
         self.last: Fix | None = None
+        # (T_odom_base, points in the base frame) of the latest scans.
+        self._recent: deque[tuple[np.ndarray, np.ndarray]] = deque(
+            maxlen=max(self.config.init_frames, 1)
+        )
+        self._field: tuple[np.ndarray, np.ndarray, float, float] | None = None
+
+    @property
+    def scans(self) -> int:
+        """Recent scans ready to stack for :meth:`initialize`."""
+        return len(self._recent)
+
+    def guess(self) -> Pose2D:
+        """Where to look first: the last localized pose, else the map's origin."""
+        return load_last_pose(self.map.name) or self.map.start
+
+    def observe(
+        self, frame: LidarFrame, imu: list[ImuSample] | None = None
+    ) -> OdometryResult:
+        """Track one frame with odometry only, and keep it for :meth:`initialize`."""
+        odo = self.odometry.update(frame, imu)
+        self._remember(odo)
+        return odo
+
+    def _remember(self, odo: OdometryResult) -> None:
+        if len(odo.points):
+            self._recent.append((odo.pose.copy(), np.asarray(odo.points, np.float64)))
+
+    def _stacked(self, odo: OdometryResult) -> np.ndarray:
+        """The recent scans in the current base frame."""
+        to_base = inverse(odo.pose)
+        clouds = [transform_points(to_base @ pose, pts) for pose, pts in self._recent]
+        if len(clouds) <= 1:
+            return np.asarray(odo.points, np.float64)
+        return voxel_downsample(np.concatenate(clouds), 0.05).astype(np.float64)
 
     # -- matching ------------------------------------------------------
 
@@ -186,13 +248,13 @@ class Localizer:
         fix whose ``state`` is ``ok`` when the best match is trustworthy.
         """
         cfg = self.config
-        guess = guess or load_last_pose(self.map.name) or self.map.start
-        self.odometry.reset()
-        odo = self.odometry.update(frame, imu)
+        guess = guess or self.guess()
+        odo = self.observe(frame, imu)
         # The odometry frame is levelled from the IMU; keep that roll/pitch.
         level = odo.pose.copy()
         level[:3, 3] = 0.0
-        source = self._source(odo.points if len(odo.points) else frame.xyz)
+        pts = self._stacked(odo)
+        source = self._source(pts if len(pts) else frame.xyz)
         yaws = (
             [guess.yaw]
             if know_heading
@@ -208,7 +270,6 @@ class Localizer:
             for dy in range(-n, n + 1)
             if math.hypot(dx, dy) <= n + 1e-9
         ]
-        pts = odo.points.astype(np.float64)
         # Coarse pass: a thinned scan, a few iterations from every candidate,
         # ranked with a loose score. Then refine the best few properly.
         coarse, _ = self.sg.preprocess_points(
@@ -221,13 +282,21 @@ class Localizer:
                 t, _, _ = self.match(coarse, init, max_corr=1.5, iters=10)
                 ranked.append((self.score(t, pts, distance=0.3), t))
         ranked.sort(key=lambda item: -item[0])
-        best = (None, -1.0)
+        best = (np.eye(4), -1.0)
         for _, t in ranked[:3]:
-            t, _, _ = self.match(source, t, max_corr=1.0, iters=20)
-            t, _, _ = self.match(source, t, iters=40)
-            s = self.score(t, pts)
-            if s > best[1]:
-                best = (t, s)
+            best = max(best, self._refine(source, t, pts), key=lambda b: b[1])
+        if cfg.global_search:
+            # Look everywhere too: a similar-looking spot near the guess can
+            # match well. A pose elsewhere wins only by a clear margin, since
+            # the robot is usually where it was left.
+            near = best
+            for x, y, yaw in self.global_candidates(transform_points(level, pts)):
+                init = planar_matrix(x, y, yaw) @ level
+                t, _, _ = self.match(coarse, init, max_corr=1.5, iters=10)
+                t, s = self._refine(source, t, pts)
+                far = np.linalg.norm(t[:2, 3] - near[0][:2, 3]) > 0.5
+                if s > best[1] and (not far or s > near[1] + cfg.global_margin):
+                    best = (t, s)
         t_map_base, ratio = best
         self.t_map_odom = t_map_base @ inverse(odo.pose)
         self.state = self._state_for(ratio)
@@ -238,6 +307,96 @@ class Localizer:
             "localized at %s (match %.0f%%, %s)", fix.pose2d, ratio * 100, self.state
         )
         return fix
+
+    def _refine(
+        self, source, t: np.ndarray, pts: np.ndarray
+    ) -> tuple[np.ndarray, float]:
+        t, _, _ = self.match(source, t, max_corr=1.0, iters=20)
+        t, _, _ = self.match(source, t, iters=40)
+        return t, self.score(t, pts)
+
+    def _wall_field(self) -> tuple[np.ndarray, np.ndarray, float, float]:
+        """How close each cell is to a wall (1 on one), and where the robot fits.
+
+        At :attr:`LocalizerConfig.global_resolution`, over the map's grid.
+        Built once, on the first whole-map search.
+        """
+        if self._field is None:
+            cfg = self.config
+            grid = self.map.grid
+            res = cfg.global_resolution
+            ox, oy = grid.origin_x, grid.origin_y
+            h = max(int(math.ceil(grid.shape[0] * grid.resolution / res)), 1)
+            w = max(int(math.ceil(grid.shape[1] * grid.resolution / res)), 1)
+            walls = np.zeros((h, w), bool)
+            rows = np.floor((self._band[:, 1] - oy) / res).astype(int)
+            cols = np.floor((self._band[:, 0] - ox) / res).astype(int)
+            inside = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+            walls[rows[inside], cols[inside]] = True
+            d = distance_transform_edt(~walls) * res if walls.any() else np.inf
+            field = np.exp(-0.5 * (np.asarray(d) / cfg.wall_sigma) ** 2)
+            # Candidate cells: free space on the map's grid.
+            cy, cx = np.mgrid[0:h, 0:w]
+            gr, gc = grid.to_cell(ox + (cx + 0.5) * res, oy + (cy + 0.5) * res)
+            ok = grid.inside(gr, gc)
+            free = np.zeros((h, w), bool)
+            free[ok] = grid.data[gr[ok], gc[ok]] == FREE
+            self._field = (
+                np.broadcast_to(field, (h, w)).astype(np.float32),
+                free,
+                ox,
+                oy,
+            )
+        return self._field
+
+    def global_candidates(
+        self, points_level: np.ndarray
+    ) -> list[tuple[float, float, float]]:
+        """The best ``(x, y, yaw)`` on the whole map for a levelled scan.
+
+        ``points_level`` is the scan in a frame with the base's roll and pitch
+        (and any heading) taken out; a candidate pose is then
+        ``planar_matrix(x, y, yaw) @ level``. Each free cell and heading is
+        scored by how close the scan's wall-height points land to the map's
+        walls, as one FFT correlation per heading.
+        """
+        cfg = self.config
+        field, free, ox, oy = self._wall_field()
+        if not free.any():
+            return []
+        res = cfg.global_resolution
+        z = points_level[:, 2]
+        flat = points_level[(z > 0.3) & (z < 2.0), :2]
+        flat = flat[np.hypot(flat[:, 0], flat[:, 1]) < cfg.global_range]
+        if len(flat) < 50:
+            return []
+        # One point per cell, so dense nearby walls don't outvote the rest.
+        flat = np.unique(np.round(flat / res), axis=0) * res
+        r = int(math.ceil(cfg.global_range / res)) + 1
+        found: list[tuple[float, float, float, float]] = []
+        per_yaw = max(cfg.global_candidates * 3, 10)
+        for yaw in np.arange(0.0, 2 * math.pi, math.radians(cfg.global_yaw_step)):
+            score = wall_scores(field, flat, float(yaw), res, r)
+            score = np.where(free, score, -np.inf).ravel()
+            k = min(per_yaw, score.size)
+            for i in np.argpartition(-score, k - 1)[:k]:
+                if np.isfinite(score[i]):
+                    row, col = divmod(int(i), field.shape[1])
+                    x = ox + (col + 0.5) * res
+                    y = oy + (row + 0.5) * res
+                    found.append((float(score[i]) / len(flat), x, y, float(yaw)))
+        found.sort(key=lambda f: -f[0])
+        picked: list[tuple[float, float, float]] = []
+        for _, x, y, yaw in found:
+            if all(
+                math.hypot(x - px, y - py) > 0.5
+                or abs(math.remainder(yaw - pyaw, 2 * math.pi)) > math.radians(20)
+                for px, py, pyaw in picked
+            ):
+                picked.append((x, y, yaw))
+                if len(picked) >= cfg.global_candidates:
+                    break
+        return picked
 
     def set_pose(self, pose: Pose2D) -> None:
         """Declare where the robot is now (operator override)."""
@@ -261,6 +420,7 @@ class Localizer:
     ) -> Fix:
         cfg = self.config
         odo = self.odometry.update(frame, imu, prior)
+        self._remember(odo)
         self._frames += 1
         predicted = self.t_map_odom @ odo.pose
         ratio = self.last.match_ratio if self.last else 0.0
@@ -284,6 +444,25 @@ class Localizer:
         fix = Fix(odo.stamp, self.t_map_odom @ odo.pose, self.state, ratio, odo)
         self.last = fix
         return fix
+
+
+def wall_scores(
+    field: np.ndarray, points: np.ndarray, yaw: float, res: float, reach: int
+) -> np.ndarray:
+    """Score a 2D scan at every cell of ``field`` for one heading.
+
+    ``score[row, col]`` sums ``field`` under each of ``points`` (``(n, 2)``,
+    metres) turned by ``yaw`` and placed with the robot at that cell's
+    centre. Points farther than ``reach`` cells are dropped. One FFT
+    correlation does every cell at once.
+    """
+    c, s = math.cos(yaw), math.sin(yaw)
+    ix = np.round((c * points[:, 0] - s * points[:, 1]) / res).astype(int)
+    iy = np.round((s * points[:, 0] + c * points[:, 1]) / res).astype(int)
+    keep = (np.abs(ix) <= reach) & (np.abs(iy) <= reach)
+    kernel = np.zeros((2 * reach + 1, 2 * reach + 1), np.float32)
+    np.add.at(kernel, (iy[keep] + reach, ix[keep] + reach), 1.0)
+    return correlate(field, kernel, mode="same", method="fft")
 
 
 # -- remembering where the robot was -----------------------------------------

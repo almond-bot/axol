@@ -249,6 +249,10 @@ class NavSession:
         with self._lock:
             pending, self._pending_pose = self._pending_pose, None
         if self.state == LOCALIZING or self.fix is None:
+            if self.localizer.scans + 1 < self.localizer.config.init_frames:
+                # Gather about a second of scans before searching the map.
+                self.localizer.observe(frame, imu)
+                return None
             fix = self.localizer.initialize(frame, imu, self.initial_pose)
             with self._lock:
                 self.fix = fix

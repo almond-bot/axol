@@ -99,6 +99,9 @@ def test_live_map_saves_a_map_nav_run_can_load(
 class _FakeLocalizer:
     """Lost after the first fix, found again by the next search."""
 
+    config = SimpleNamespace(init_frames=1)
+    scans = 0
+
     def __init__(self, nav_map, t_base_lidar) -> None:  # noqa: ANN001
         self.last = None
         self.state = "initializing"

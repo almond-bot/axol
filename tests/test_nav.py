@@ -17,8 +17,10 @@ from almond_axol.nav.localization import (
     OK,
     Fix,
     Localizer,
+    LocalizerConfig,
     load_last_pose,
     save_last_pose,
+    wall_scores,
 )
 from almond_axol.nav.mapping import (
     FREE,
@@ -37,6 +39,7 @@ from almond_axol.nav.session import (
     ARRIVED,
     BLOCKED,
     IDLE,
+    LOCALIZING,
     NOT_LOCALIZED,
     NavConfig,
     NavSession,
@@ -165,6 +168,48 @@ class LocalizationTest(_TempHome):
             fix = loc.update(lidar.scan(truth, k * 0.1))
         est = map_to_world(fix.pose2d)
         self.assertLess(math.hypot(est.x - truth.x, est.y - truth.y), 0.05)
+
+    def test_searches_the_whole_map_when_the_guess_is_wrong(self) -> None:
+        # In the other room, 6.5 m from the guess: the search near the
+        # guess can't find it, the whole-map search must.
+        m = office_map()
+        truth = Pose2D(8.0, 2.2, 2.0)
+        guess = world_to_map(START)
+        for global_search in (False, True):
+            lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=5)
+            loc = Localizer(m, MOUNT, LocalizerConfig(global_search=global_search))
+            # A still robot: stack about a second of scans.
+            for k in range(loc.config.init_frames - 1):
+                loc.observe(lidar.scan(truth, k * 0.1))
+            self.assertEqual(loc.scans, loc.config.init_frames - 1)
+            fix = loc.initialize(lidar.scan(truth, 1.0), guess=guess)
+            est = map_to_world(fix.pose2d)
+            error = math.hypot(est.x - truth.x, est.y - truth.y)
+            if not global_search:
+                self.assertTrue(fix.state != OK or error > 0.5)
+                continue
+            self.assertEqual(fix.state, OK, fix.match_ratio)
+            self.assertLess(error, 0.05)
+            self.assertLess(abs(wrap_angle(est.yaw - truth.yaw)), math.radians(2))
+
+    def test_wall_scores_match_a_direct_sum(self) -> None:
+        rng = np.random.default_rng(0)
+        field = rng.random((9, 12)).astype(np.float32)
+        pts = rng.uniform(-1.5, 1.5, (25, 2))
+        for reach in (4, 20):  # a kernel smaller and larger than the grid
+            got = wall_scores(field, pts, 1.1, 0.1, reach)
+            c, s = math.cos(1.1), math.sin(1.1)
+            ix = np.round((c * pts[:, 0] - s * pts[:, 1]) / 0.1).astype(int)
+            iy = np.round((s * pts[:, 0] + c * pts[:, 1]) / 0.1).astype(int)
+            keep = (np.abs(ix) <= reach) & (np.abs(iy) <= reach)
+            h, w = field.shape
+            want = np.zeros_like(field)
+            for row in range(h):
+                for col in range(w):
+                    for a, b in zip(iy[keep], ix[keep], strict=True):
+                        if 0 <= row + a < h and 0 <= col + b < w:
+                            want[row, col] += field[row + a, col + b]
+            np.testing.assert_allclose(got, want, atol=1e-4)
 
     def test_reports_lost_in_an_unknown_place(self) -> None:
         m = office_map()
@@ -327,9 +372,12 @@ class SessionTest(_TempHome):
         goal = world_to_map(Pose2D(8.0, 3.0, math.pi / 2))
 
         def kick(k: int, s: NavSession) -> None:
-            if k == 0:
+            # The first second gathers scans to find the robot.
+            if k == s.localizer.config.init_frames - 1:
                 self.assertEqual(s.status().state, IDLE)
                 s.goto([goal])
+            elif k < s.localizer.config.init_frames - 1:
+                self.assertEqual(s.status().state, LOCALIZING)
 
         st = _run(session, base, lidar, 500, on_step=kick)
         self.assertEqual(st.state, ARRIVED, st.message)
@@ -424,8 +472,8 @@ class SessionTest(_TempHome):
         session = NavSession(Map.load("office"), MOUNT)
         with self.assertRaises(RuntimeError):
             session.add_waypoint("too-early")
-        session.step(lidar.scan(START, 0.0), now=0.0)
-        session.step(lidar.scan(START, 0.1), now=0.1)
+        for k in range(session.localizer.config.init_frames + 1):
+            session.step(lidar.scan(START, k * 0.1), now=k * 0.1)
         pose = session.add_waypoint("dock")
         self.assertLess(math.hypot(pose.x, pose.y), 0.05)
         self.assertEqual(NavWaypoints.load("office").names(), ["dock"])

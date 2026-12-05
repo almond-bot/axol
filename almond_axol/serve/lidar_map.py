@@ -226,6 +226,12 @@ class LiveMap:
 
         loc = self._localizer
         if loc.last is None:
+            # Gather about a second of scans first: one scan is too sparse
+            # to find the robot reliably.
+            if loc.scans + 1 < loc.config.init_frames:
+                loc.observe(frame, imu)
+                self.state = "initializing"
+                return loc.guess().matrix()
             fix = loc.initialize(frame, imu)
         elif loc.state == "lost":
             self._lost_frames += 1
