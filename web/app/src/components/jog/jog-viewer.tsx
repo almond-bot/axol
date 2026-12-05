@@ -11,6 +11,7 @@
  */
 import {
   memo,
+  type MutableRefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -212,6 +213,66 @@ function applyJoints(robot: URDFRobot, values: Record<string, number>) {
   invalidate()
 }
 
+/** Where the base has driven to (Jelly's odometry), as the page reports it. */
+interface BasePose {
+  x: number
+  y: number
+  yaw: number
+}
+
+/** The joint values without the base's drive pose, and that pose if present. */
+function splitBase(values: Record<string, number>): [Record<string, number>, BasePose | null] {
+  const { base_x, base_y, base_yaw, ...joints } = values
+  if (base_x === undefined || base_y === undefined || base_yaw === undefined) return [joints, null]
+  return [joints, { x: base_x, y: base_y, yaw: base_yaw }]
+}
+
+// How the drawn base eases to each new drive pose (s), and how far (m) a pose
+// has to jump to be drawn there at once.
+const BASE_TAU = 0.06
+const BASE_SNAP_M = 1.0
+
+/**
+ * Draws the base gliding between the page's 20 Hz drive poses, instead of
+ * stepping, so the robot and the camera that follows it move smoothly.
+ * Mounted first, so the overlays read the eased pose in the same frame.
+ */
+function BaseEase({
+  robots,
+  target,
+}: {
+  robots: URDFRobot[]
+  target: MutableRefObject<BasePose | null>
+}) {
+  const shown = useRef<BasePose | null>(null)
+  useFrame((three, delta) => {
+    const t = target.current
+    if (!t) return
+    const s = shown.current
+    let next: BasePose
+    let settled = true
+    if (!s || Math.hypot(t.x - s.x, t.y - s.y) > BASE_SNAP_M) {
+      next = { ...t }
+    } else {
+      const a = 1 - Math.exp(-Math.min(delta, 0.1) / BASE_TAU)
+      const turn = Math.atan2(Math.sin(t.yaw - s.yaw), Math.cos(t.yaw - s.yaw))
+      next = { x: s.x + (t.x - s.x) * a, y: s.y + (t.y - s.y) * a, yaw: s.yaw + turn * a }
+      settled = Math.hypot(t.x - next.x, t.y - next.y) < 1e-4 && Math.abs(turn) < 1e-4
+      if (settled) next = { ...t }
+    }
+    shown.current = next
+    for (const robot of robots) {
+      let changed = false
+      if (robot.joints.base_x?.setJointValue(next.x)) changed = true
+      if (robot.joints.base_y?.setJointValue(next.y)) changed = true
+      if (robot.joints.base_yaw?.setJointValue(next.yaw)) changed = true
+      if (changed) robot.updateMatrixWorld(true)
+    }
+    if (!settled) three.invalidate()
+  })
+  return null
+}
+
 /** Frame the whole robot: fit its bounding sphere in the vertical field of view. */
 function framing(scene: Group, fov: number) {
   scene.updateMatrixWorld(true)
@@ -334,20 +395,28 @@ function NavOverlay({
   )
 }
 
-const MAP_TAU = 0.08
+// How the map eases to each new pose (s), and how far off (m, or 1 - |q·q|
+// for about 20°) a pose has to be to jump there instead (relocalized).
+const MAP_TAU = 0.25
+const MAP_SNAP_M = 0.5
+const MAP_SNAP_DOT = 0.015
 
 /**
- * The lidar map around the base: it sits where the robot's pose on the map
- * says, so the base stays put in the view and the map moves under it. Points
- * above the lidar's **Hide above** height are clipped, like the live scan.
+ * The lidar map, fixed in the scene while the robot drives across it. Each
+ * new pose on the map re-aims it from where the base is drawn, and it eases
+ * there, so the base's own moves and the lidar's pose updates (each at their
+ * own rate) don't shake it. Points above the lidar's **Hide above** height
+ * are clipped, like the live scan.
  */
 function MapLayer({
   map,
+  base,
   hideAbove,
   picking = false,
   onPick,
 }: {
   map: LidarMap
+  base: Object3D
   hideAbove: number
   picking?: boolean
   onPick?: (x: number, y: number) => void
@@ -355,6 +424,8 @@ function MapLayer({
   const group = useRef<Group>(null)
   const clip = useMemo(() => [new Plane()], [])
   const state = useRef({
+    last: null as LidarMap["pose"],
+    pose: new Matrix4(),
     target: new Matrix4(),
     tPos: new Vector3(),
     tQuat: new Quaternion(),
@@ -370,36 +441,41 @@ function MapLayer({
     const g = group.current
     const s = state.current
     if (!g) return
-    const m = map.pose?.m
-    g.visible = Boolean(m)
-    if (!m) {
+    const pose = map.pose
+    g.visible = Boolean(pose)
+    if (!pose) {
       s.started = false
+      s.last = null
       return
     }
-    // Ease toward the newest pose, so the map glides between lidar frames.
-    poseMatrix(m, s.target).decompose(s.tPos, s.tQuat, s.scale)
-    if (!s.started) {
-      s.pos.copy(s.tPos)
-      s.quat.copy(s.tQuat)
-      s.started = true
-    } else {
-      const a = 1 - Math.exp(-Math.min(delta, 0.1) / MAP_TAU)
-      s.pos.lerp(s.tPos, a)
-      s.quat.slerp(s.tQuat, a)
-      // The view draws on demand: keep drawing until the map catches up.
-      if (s.pos.distanceToSquared(s.tPos) > 1e-8 || 1 - Math.abs(s.quat.dot(s.tQuat)) > 1e-9)
-        three.invalidate()
+    base.updateWorldMatrix(true, false)
+    if (pose !== s.last) {
+      s.last = pose
+      // The map in the scene: T_world_base · T_base_map (the pose's inverse).
+      poseMatrix(pose.m, s.pose).invert()
+      s.target.copy(base.matrixWorld).multiply(s.pose)
+      s.target.decompose(s.tPos, s.tQuat, s.scale)
+      const far =
+        s.pos.distanceToSquared(s.tPos) > MAP_SNAP_M ** 2 ||
+        1 - Math.abs(s.quat.dot(s.tQuat)) > MAP_SNAP_DOT
+      if (!s.started || far) {
+        s.pos.copy(s.tPos)
+        s.quat.copy(s.tQuat)
+        s.started = true
+      }
     }
-    // The map in the base's frame: T_base_map, the inverse of the pose.
-    g.matrix.compose(s.pos, s.quat, s.one).invert()
+    const a = 1 - Math.exp(-Math.min(delta, 0.1) / MAP_TAU)
+    s.pos.lerp(s.tPos, a)
+    s.quat.slerp(s.tQuat, a)
+    // The view draws on demand: keep drawing until the map settles.
+    if (s.pos.distanceToSquared(s.tPos) > 1e-8 || 1 - Math.abs(s.quat.dot(s.tQuat)) > 1e-9)
+      three.invalidate()
+    g.matrix.compose(s.pos, s.quat, s.one)
     g.matrixWorldNeedsUpdate = true
     // Keep the map below Hide above, measured from the base's floor.
-    const base = g.parent?.matrixWorld
-    if (base) {
-      s.up.setFromMatrixColumn(base, 2).normalize()
-      s.point.setFromMatrixPosition(base).addScaledVector(s.up, hideAbove)
-      clip[0].setFromNormalAndCoplanarPoint(s.up.negate(), s.point)
-    }
+    s.up.setFromMatrixColumn(base.matrixWorld, 2).normalize()
+    s.point.setFromMatrixPosition(base.matrixWorld).addScaledVector(s.up, hideAbove)
+    clip[0].setFromNormalAndCoplanarPoint(s.up.negate(), s.point)
   })
   return (
     <group ref={group} matrixAutoUpdate={false} visible={false}>
@@ -425,18 +501,21 @@ function LidarLayer({ robot, lidar }: { robot: URDFRobot; lidar: JogLidar }) {
   })
   if (!base) return null
   return (
-    <group ref={group} matrixAutoUpdate={false}>
+    <>
       {lidar.map && (
         <MapLayer
           map={lidar.map}
+          base={base}
           hideAbove={lidar.settings.hideAbove}
           picking={lidar.picking}
           onPick={lidar.onPick}
         />
       )}
-      <LidarPoints cloud={lidar.cloud} settings={lidar.settings} />
-      {lidar.mount && <LidarMarker mount={lidar.mount} />}
-    </group>
+      <group ref={group} matrixAutoUpdate={false}>
+        <LidarPoints cloud={lidar.cloud} settings={lidar.settings} />
+        {lidar.mount && <LidarMarker mount={lidar.mount} />}
+      </group>
+    </>
   )
 }
 
@@ -646,9 +725,11 @@ function FollowBase({ robot }: { robot: URDFRobot }) {
     const shift = new Vector3(now.x - previous.x, 0, now.z - previous.z)
     if (shift.lengthSq() === 0) return
     three.camera.position.add(shift)
-    const controls = three.controls as unknown as { target?: Vector3; update?: () => void } | null
+    // OrbitControls updates itself each frame. Calling update() here too ran
+    // its damping twice on frames the base moved, so a pan sped up and
+    // slowed down while driving.
+    const controls = three.controls as unknown as { target?: Vector3 } | null
     controls?.target?.add(shift)
-    controls?.update?.()
   })
   return null
 }
@@ -718,17 +799,22 @@ function LiveScene({
     useSyncExternalStore(store.subscribe, store.get)
   const liftTravel = Number(live.robot.joints.lift?.limit?.upper ?? 0)
   const values = useMemo(() => jointValuesFor(state, liftTravel), [state, liftTravel])
+  const baseTarget = useRef<BasePose | null>(null)
   useEffect(() => {
-    applyJoints(live.robot, values)
+    const [joints, base] = splitBase(values)
+    applyJoints(live.robot, joints)
+    baseTarget.current = base
+    if (base) invalidate()
   }, [live, values])
   const shown: Ghost | null = plan ?? preview
   useEffect(() => {
     if (!shown) return
     if (showArmOnly(planned.robot, shown.arm)) invalidate()
-    applyJoints(planned.robot, jointValuesFor(state, liftTravel, shown))
+    applyJoints(planned.robot, splitBase(jointValuesFor(state, liftTravel, shown))[0])
   }, [planned, shown, state, liftTravel])
   return (
     <>
+      <BaseEase robots={[live.robot, planned.robot]} target={baseTarget} />
       <primitive object={live.scene} />
       <primitive object={planned.scene} visible={Boolean(shown)} />
       <Overlay
