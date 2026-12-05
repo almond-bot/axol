@@ -715,8 +715,9 @@ function Overlay({
 }
 
 /** Keep the camera on the robot as the base drives: shift it by the torso's
- *  move across the floor, leaving height and orbit angle alone. */
-function FollowBase({ robot }: { robot: URDFRobot }) {
+ *  move across the floor, leaving height and orbit angle alone. Off, the
+ *  camera stays where the operator left it. */
+function FollowBase({ robot, enabled }: { robot: URDFRobot; enabled: boolean }) {
   const last = useRef<Vector3 | null>(null)
   useFrame((three) => {
     const root = robot.links.root
@@ -724,7 +725,8 @@ function FollowBase({ robot }: { robot: URDFRobot }) {
     const now = root.getWorldPosition(new Vector3())
     const previous = last.current
     last.current = now
-    if (!previous) return
+    // Tracked while off too, so turning it on doesn't jump the camera.
+    if (!previous || !enabled) return
     const shift = new Vector3(now.x - previous.x, 0, now.z - previous.z)
     if (shift.lengthSq() === 0) return
     three.camera.position.add(shift)
@@ -840,11 +842,13 @@ const SceneCanvas = memo(function SceneCanvas({
   planned,
   store,
   lidar,
+  follow,
 }: {
   live: LoadedRobot
   planned: LoadedRobot
   store: SceneStore
   lidar: JogLidar | null
+  follow: boolean
 }) {
   // Frame the whole robot once per model.
   const view = useMemo(() => framing(live.scene, FOV), [live])
@@ -877,7 +881,7 @@ const SceneCanvas = memo(function SceneCanvas({
         position={[view.target.x, view.floor, view.target.z]}
       />
       <CameraRig target={view.target} radius={view.radius} />
-      <FollowBase robot={live.robot} />
+      <FollowBase robot={live.robot} enabled={follow} />
     </Canvas>
   )
 })
@@ -895,6 +899,7 @@ export default function JogViewer({
   onSelectArm,
   onDragging = () => undefined,
   lidar = null,
+  follow = true,
 }: {
   robotModel: AxolModel
   gripper: GripperType
@@ -911,6 +916,8 @@ export default function JogViewer({
   onDragging?: (dragging: boolean) => void
   /** The live lidar scan to draw around the base, or null for none. */
   lidar?: JogLidar | null
+  /** Move the camera with the base as it drives. Off, the view stays put. */
+  follow?: boolean
 }) {
   const [live, setLive] = useState<LoadedRobot | null>(null)
   const [planned, setPlanned] = useState<LoadedRobot | null>(null)
@@ -962,5 +969,5 @@ export default function JogViewer({
         <Loader2 className="size-4 animate-spin" /> Loading the robot model…
       </div>
     )
-  return <SceneCanvas live={live} planned={planned} store={store} lidar={lidar} />
+  return <SceneCanvas live={live} planned={planned} store={store} lidar={lidar} follow={follow} />
 }
