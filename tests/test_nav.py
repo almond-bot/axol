@@ -717,6 +717,9 @@ class SessionTest(_TempHome):
         st = _run(session, base, lidar, 500, on_step=kick)
         self.assertEqual(st.state, ARRIVED, st.message)
         self.assertLess(math.hypot(base.pose.x - 8.0, base.pose.y - 3.0), 0.12)
+        # The panel draws the path and its goal only while driving.
+        self.assertEqual(st.path, [])
+        self.assertIsNone(st.goal)
 
     def test_stops_for_an_unmapped_obstacle(self) -> None:
         m = office_map()

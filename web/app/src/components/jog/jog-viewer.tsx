@@ -341,13 +341,16 @@ function NavOverlay({
   const subscribe = useCallback((listener: () => void) => map.subscribe(listener), [map])
   const nav: NavStatus | null = useSyncExternalStore(subscribe, () => map.nav)
   useEffect(() => invalidate(), [nav, picking])
+  // Only while there is a goal: the path and its ring go once the robot
+  // arrives, gives up or is stopped.
+  const active = Boolean(nav?.goal)
   const path = useMemo(() => {
-    const flat = nav?.path ?? []
+    const flat = active ? (nav?.path ?? []) : []
     const points: Vector3[] = []
     for (let i = 0; i + 1 < flat.length; i += 2)
       points.push(new Vector3(flat[i], flat[i + 1], 0.03))
     return points
-  }, [nav?.path])
+  }, [active, nav?.path])
   const goal = path.length > 0 ? path[path.length - 1] : null
   return (
     <>

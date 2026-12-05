@@ -419,6 +419,7 @@ class NavSession:
                 if self._goal is None:
                     self.state = ARRIVED
                     self.message = f"Arrived at {name}."
+                    self.path = []
                 return cmd
             self._set_command(cmd.vx, cmd.vy, cmd.wz, now)
             return cmd
