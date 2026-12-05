@@ -4,12 +4,34 @@ from __future__ import annotations
 
 import argparse
 import math
+import tempfile
 import unittest
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from almond_axol.cli.motor import set_zero_pos
 from almond_axol.constants import Joint
+from almond_axol.robot import joint_zero
+
+# Keep the zeros these tests save out of ~/.almond/joint_zero.json under
+# plain unittest too (pytest's conftest does the same).
+_joint_zero_dir: tempfile.TemporaryDirectory[str] | None = None
+_joint_zero_patch: Any = None
+
+
+def setUpModule() -> None:
+    global _joint_zero_dir, _joint_zero_patch
+    _joint_zero_dir = tempfile.TemporaryDirectory()
+    path = Path(_joint_zero_dir.name) / "joint_zero.json"
+    _joint_zero_patch = mock.patch.object(joint_zero, "default_path", lambda: path)
+    _joint_zero_patch.start()
+
+
+def tearDownModule() -> None:
+    _joint_zero_patch.stop()
+    _joint_zero_dir.cleanup()
 
 
 class _FakeMotor:

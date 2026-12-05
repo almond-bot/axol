@@ -46,7 +46,6 @@ from .optics import Lens
 from .poses import Coverage, distinct, in_edge, tilted_views
 from .recording import Frame, Recording
 
-
 # The cameras on the arms: their views are predicted through the joints.
 WRIST_CAMERAS = ("left_wrist", "right_wrist")
 

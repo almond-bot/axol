@@ -29,8 +29,8 @@ from typing import Any
 
 import numpy as np
 
-from .board import Board
 from ..constants import GRIPPER_TIP_OFFSET, is_parcel_gripper
+from .board import Board
 from .checks import (
     Outcome,
     ProcedureLimits,

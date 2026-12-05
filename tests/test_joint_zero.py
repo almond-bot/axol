@@ -134,7 +134,21 @@ class _FakeMotor:
         return False
 
 
-class ZeroingCommandTest(unittest.IsolatedAsyncioTestCase):
+class _IsolatedRecord:
+    """Give each test a fresh default zeroing record, so ``jz.load()`` sees
+    only the zeros that test saved."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "joint_zero.json"
+        patcher = mock.patch.object(jz, "default_path", lambda: path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+
+class ZeroingCommandTest(_IsolatedRecord, unittest.IsolatedAsyncioTestCase):
     """``axol motor.set-zero-pos`` records each zero it saves."""
 
     async def test_guided_records_the_zeroed_joints(self) -> None:
@@ -250,7 +264,7 @@ class ZeroingCommandTest(unittest.IsolatedAsyncioTestCase):
             )
 
 
-class SdkZeroingTest(unittest.IsolatedAsyncioTestCase):
+class SdkZeroingTest(_IsolatedRecord, unittest.IsolatedAsyncioTestCase):
     async def test_arm_set_zero_position_is_recorded(self) -> None:
         from almond_axol.constants import Joint
         from almond_axol.robot.axol import AxolArm
