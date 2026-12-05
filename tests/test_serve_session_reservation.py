@@ -24,6 +24,7 @@ from almond_axol.serve.robot_link import (
 )
 from almond_axol.serve.runner import OperationRunner
 from almond_axol.serve.settings import SettingsStore
+from almond_axol.serve.telemetry import DiagnosticsRunStore
 from almond_axol.utils import state_files
 from tests.safety_isolation import setUpModule, tearDownModule  # noqa: F401
 
@@ -471,6 +472,11 @@ class _CancellationResistantClosingArm:
         pass
 
 
+# Diagnostics runs the test apps launch are saved here, not in the real
+# ~/.almond/diagnostics/runs (where a robot keeps its own runs).
+_RUNS_DIR = tempfile.TemporaryDirectory(prefix="axol-test-runs-")
+
+
 def _test_app(
     manager: _Manager,
     runner: _Runner,
@@ -498,6 +504,11 @@ def _test_app(
             app_module,
             "SelfUpdater",
             side_effect=make_updater,
+        ),
+        patch.object(
+            app_module,
+            "DiagnosticsRunStore",
+            side_effect=lambda hub: DiagnosticsRunStore(hub, Path(_RUNS_DIR.name)),
         ),
     ):
         return app_module.create_app()

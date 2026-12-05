@@ -1,0 +1,1041 @@
+"""The calibration procedure: generated poses, view measures, the fit, the checks."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from almond_axol.camera_calibration.board import Board, Detection
+from almond_axol.camera_calibration.optics import Lens
+from almond_axol.camera_calibration.poses import (
+    Coverage,
+    distinct,
+    look_at,
+    tilt,
+    tilted_views,
+)
+
+
+def _pose(rot: np.ndarray, t) -> np.ndarray:
+    out = np.eye(4)
+    out[:3, :3] = rot
+    out[:3, 3] = t
+    return out
+
+
+def _lens(fisheye: bool) -> Lens:
+    return Lens.from_intrinsics(
+        SimpleNamespace(
+            fx=456.0 if fisheye else 735.0,
+            fy=456.0 if fisheye else 735.0,
+            cx=960.0,
+            cy=600.0,
+            width=1920,
+            height=1200,
+            distortion_model="equidistant" if fisheye else "rational_polynomial",
+            d=(0.068, 0.0047, -0.0022, -4e-5)
+            if fisheye
+            else (0.109, 0.063, -2e-4, -1.6e-4, -0.039, 0.117, 0.1135, -0.0526),
+        )
+    )
+
+
+class PoseMeasuresTest(unittest.TestCase):
+    def test_look_at_points_the_lens_at_the_target(self) -> None:
+        pose = look_at(
+            np.array([0.1, 0.2, 0.5]), np.zeros(3), np.array([1.0, 0, 0]), 30
+        )
+        r = pose[:3, :3]
+        np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-12)
+        self.assertAlmostEqual(np.linalg.det(r), 1.0)
+        z = -pose[:3, 3] / np.linalg.norm(pose[:3, 3])
+        np.testing.assert_allclose(r[:, 2], z, atol=1e-12)
+
+    def test_tilt_and_distinct_poses(self) -> None:
+        facing = _pose(np.eye(3), [0.0, 0.0, -0.3])  # camera on the board's -z side
+        distance, angle, _direction = tilt(facing)
+        self.assertAlmostEqual(distance, 0.3)
+        self.assertAlmostEqual(angle, 0.0)
+        tilted = _pose(
+            Rotation.from_euler("x", 20, degrees=True).as_matrix(), [0, 0, -0.3]
+        )
+        self.assertAlmostEqual(tilt(tilted)[1], 20.0, places=6)
+        close = _pose(np.eye(3), [0.01, 0.0, -0.3])
+        far = _pose(np.eye(3), [0.06, 0.0, -0.3])
+        self.assertEqual(distinct([facing, close, far]), [0, 2])
+
+    def test_tilted_views_need_different_directions(self) -> None:
+        def view(direction: float) -> np.ndarray:
+            r = Rotation.from_euler("ZX", [direction, 20], degrees=True).as_matrix()
+            return _pose(r, [0, 0, -0.3])
+
+        self.assertEqual(tilted_views([view(0), view(5), view(90), view(180)]), 3)
+
+    def test_coverage(self) -> None:
+        cov = Coverage(1920, 1200)
+        cov.add(np.array([[10.0, 10.0], [960.0, 600.0], [1900.0, 1190.0]]))
+        self.assertEqual(cov.quadrants, 2)
+        self.assertTrue(cov.centre and cov.edge)
+        self.assertEqual(len(cov.cells), 3)
+
+    def test_a_wrist_view_can_put_the_board_anywhere_in_the_image(self) -> None:
+        from almond_axol.camera_calibration.poses import _turned_to
+
+        lens = _lens(True)
+        target = np.array([0.1, -0.05, 0.0])
+        camera = look_at(
+            np.array([0.15, 0.1, 0.3]), target, np.array([1.0, 0.0, 0.0]), 20
+        )
+        # Up to 75 degrees off the axis (this lens sees past 90 at its corners).
+        for pixel in ((450.0, 330.0), (1550.0, 600.0), (960.0, 1100.0)):
+            turned = _turned_to(lens, camera, pixel)
+            np.testing.assert_allclose(turned[:3, 3], camera[:3, 3])
+            in_camera = np.linalg.inv(turned) @ np.append(target, 1.0)
+            np.testing.assert_allclose(
+                lens.project(in_camera[None, :3])[0], pixel, atol=0.5
+            )
+
+    def test_planned_coverage_counts_only_corners_the_detector_finds(self) -> None:
+        from almond_axol.camera_calibration.poses import (
+            _detectable,
+            _project,
+            _turned_to,
+        )
+
+        board = Board()
+        lens = _lens(True)
+        w, h = board.size_m
+        # The camera 0.25 m above the board's centre, turned so the board's
+        # centre lands near the image's right edge: part of it is cut off.
+        centre = np.array([w / 2, h / 2, 0.0])
+        camera = look_at(
+            centre + np.array([0.0, 0.0, -0.25]), centre, np.array([1.0, 0, 0])
+        )
+        camera = _turned_to(lens, camera, (1550.0, 600.0))
+        visible = _project(lens, camera, board.points)
+        found = _detectable(lens, camera, board.points, board.square_m)
+        self.assertGreater(len(visible), len(found))
+        self.assertGreater(len(found), 12)
+        # None of the kept corners sits at the cut edge of the board.
+        self.assertLess(found[:, 0].max(), 1920 - 12)
+        self.assertTrue(all(any(np.allclose(f, v) for v in visible) for f in found))
+
+
+class HeadProgressTest(unittest.TestCase):
+    """The head camera step's progress line says what's still needed."""
+
+    @staticmethod
+    def _cov(cells) -> Coverage:
+        cov = Coverage(1920, 1200)
+        cov.cells.update(cells)
+        return cov
+
+    def test_names_what_is_missing(self) -> None:
+        from almond_axol.camera_calibration.robot import head_enough, head_progress
+
+        # Everything but the image's top-right quarter (the robot's right,
+        # farther out) and one bottom-left cell.
+        cells = {(u, v) for u in range(4) for v in range(4)}
+        cells -= {(2, 0), (3, 0), (2, 1), (3, 1), (0, 3)}
+        covs = [self._cov(cells)]
+        text = head_progress(24, 24, 2, covs)
+        self.assertEqual(
+            text,
+            "Head camera: 24 of 24 spots. Tilt it toward the camera from 2 more "
+            "sides. Hold it farther out on the robot's right and closer in on "
+            "the robot's left.",
+        )
+        self.assertFalse(head_enough(24, 24, 2, covs))
+
+    def test_counts_spots_and_stops_when_enough(self) -> None:
+        from almond_axol.camera_calibration.robot import head_enough, head_progress
+
+        full = self._cov({(u, v) for u in range(4) for v in range(4)})
+        self.assertEqual(
+            head_progress(23, 24, 4, [full, full]),
+            "Head camera: 23 of 24 spots. Hold the board still at 1 more spot.",
+        )
+        self.assertTrue(head_enough(24, 24, 4, [full, full]))
+        # The other eye is short: it still counts.
+        short = self._cov({(0, 0), (3, 3)})
+        self.assertFalse(head_enough(24, 24, 4, [full, short]))
+        self.assertIn("Hold it", head_progress(24, 24, 4, [full, short]))
+
+
+class PackageTest(unittest.TestCase):
+    def test_ids_count_up_per_robot_and_day(self) -> None:
+        from almond_axol.camera_calibration.package import next_id
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            when = datetime(2026, 12, 1, tzinfo=UTC)
+            first = next_id("AXOL-0001", when, root)
+            self.assertEqual(first, "AXOL-0001-20261201-01")
+            (root / first).mkdir()
+            (root / "AXOL-0001-20261201-07").mkdir()
+            (root / "AXOL-0002-20261201-09").mkdir()
+            self.assertEqual(next_id("AXOL-0001", when, root), "AXOL-0001-20261201-08")
+
+
+class ProcedureTest(unittest.TestCase):
+    """A recording made from exact projections: the fit finds the true
+    mounts, and the checks see no error."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from almond_axol.constants import AxolModel, urdf_path
+        from almond_axol.recording.mcap.urdf_tree import UrdfTree
+        from almond_axol.synthetic.episode import READY
+        from almond_axol.synthetic.motion import ArmKinematics
+
+        cls.board = Board()
+        cls.tree = UrdfTree.load(urdf_path(AxolModel.MOBILE))
+        cls.kin = ArmKinematics(cls.tree)
+        cls.ready = READY
+        cls.lenses = {
+            "head_left": _lens(False),
+            "head_right": _lens(False),
+            "left_wrist": _lens(True),
+            "right_wrist": _lens(True),
+        }
+        cad = {
+            "head": cls.tree.fk("root", "head_camera_left_optical", {}),
+            "left_wrist": cls.tree.fk("left_w2", "left_wrist_camera_optical", {}),
+            "right_wrist": cls.tree.fk("right_w2", "right_wrist_camera_optical", {}),
+        }
+
+        def nudge(pose: np.ndarray, mm, deg) -> np.ndarray:
+            r = Rotation.from_euler("xyz", deg, degrees=True).as_matrix()
+            return pose @ _pose(r, np.asarray(mm) / 1000)
+
+        cls.truth = {
+            "head": nudge(cad["head"], (2.0, -1.0, 1.5), (0.3, -0.2, 0.1)),
+            "left_wrist": nudge(cad["left_wrist"], (1.2, 0.8, -1.4), (-0.5, 0.3, 0.2)),
+            "right_wrist": nudge(
+                cad["right_wrist"], (-1.0, 1.2, 0.7), (0.4, 0.3, -0.4)
+            ),
+        }
+        cls.stereo = _pose(
+            Rotation.from_rotvec([0.002, 0.008, 0.001]).as_matrix(),
+            [0.0498, -9e-5, 1.4e-4],
+        )
+        cls.rng = np.random.default_rng(3)
+        cls.recording = cls._recording()
+        cls.arm_joints = {
+            side: list(cls.kin.joints[side]) for side in ("left", "right")
+        }
+        # Joints that read off by a fixed angle, as a real arm's do.
+        names = cls.arm_joints
+        cls.offsets = {
+            names["left"][1]: np.radians(0.8),
+            names["left"][4]: np.radians(-1.1),
+            names["right"][2]: np.radians(2.3),
+            names["right"][3]: np.radians(0.5),
+            names["right"][5]: np.radians(-0.5),
+        }
+        cls.rng = np.random.default_rng(3)
+        cls.offset_recording = cls._recording(cls.offsets)
+
+    @classmethod
+    def _detect(
+        cls, lens: Lens, camera: np.ndarray, board_pose: np.ndarray
+    ) -> Detection | None:
+        in_camera = np.linalg.inv(camera) @ board_pose
+        pts = cls.board.points @ in_camera[:3, :3].T + in_camera[:3, 3]
+        px = lens.project(pts)
+        ok = (
+            (pts[:, 2] > 0.05)
+            & (px[:, 0] >= 0)
+            & (px[:, 0] < 1920)
+            & (px[:, 1] >= 0)
+            & (px[:, 1] < 1200)
+        )
+        # Far off the axis the lens model folds back into the image, which a
+        # real image never shows: keep points whose pixel maps back to them.
+        front = np.where(ok)[0]
+        if len(front):
+            back = lens.normalized(px[front])
+            want = pts[front, :2] / pts[front, 2:]
+            ok[front[np.linalg.norm(back - want, axis=1) > 1e-6]] = False
+        if ok.sum() < 20:
+            return None
+        return Detection(np.nonzero(ok)[0], px[ok], markers=20)
+
+    @classmethod
+    def _recording(cls, offsets=None):
+        """Views projected through the true mounts. With ``offsets``, the
+        arm's true joint angles are each reading plus its offset."""
+        from almond_axol.camera_calibration.poses import head_board_poses, wrist_poses
+        from almond_axol.camera_calibration.recording import Frame, Recording
+
+        frames: dict[str, list] = {k: [] for k in cls.lenses}
+        stamp = 0
+        table_z = 0.417
+        for placement, (x, y, yaw) in enumerate(
+            ((0.56, 0.06, 8.0), (0.54, -0.07, -14.0)), start=1
+        ):
+            base = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+            r = Rotation.from_euler("z", yaw, degrees=True).as_matrix() @ base
+            w, h = cls.board.size_m
+            board = _pose(
+                r, np.array([x, y, table_z]) - r @ np.array([w / 2, h / 2, 0.0])
+            )
+            for side in ("left", "right"):
+                key = f"{side}_wrist"
+                found = wrist_poses(
+                    cls.kin,
+                    side,
+                    board_in_root=board,
+                    board_size=cls.board.size_m,
+                    points=cls.board.points,
+                    lens=cls.lenses[key],
+                    camera_in_gripper=cls.tree.fk(
+                        f"{side}_gripper", f"{side}_wrist_camera_optical", {}
+                    ),
+                    table_z=table_z,
+                    seed=dict(zip(cls.kin.joints[side], cls.ready[side], strict=True)),
+                    count=6,
+                    rng=cls.rng,
+                    tries=80,
+                )
+                for pose in found:
+                    stamp += 1
+                    true = {
+                        n: v + (offsets or {}).get(n, 0.0)
+                        for n, v in pose.joints.items()
+                    }
+                    camera = cls.tree.fk("root", f"{side}_w2", true) @ cls.truth[key]
+                    det = cls._detect(cls.lenses[key], camera, board)
+                    if det is not None:
+                        frames[key].append(
+                            Frame(
+                                key, stamp, det, dict(pose.joints), "table", placement
+                            )
+                        )
+            stamp += 1
+            for eye, camera in (
+                ("head_left", cls.truth["head"]),
+                ("head_right", cls.truth["head"] @ cls.stereo),
+            ):
+                det = cls._detect(cls.lenses[eye], camera, board)
+                frames[eye].append(Frame(eye, stamp, det, {}, "table", placement))
+        for board in head_board_poses(
+            cls.lenses["head_left"],
+            cls.truth["head"],
+            board_size=cls.board.size_m,
+            points=cls.board.points,
+            count=8,
+            rng=cls.rng,
+            min_z=0.55,
+        ):
+            stamp += 1
+            for eye, camera in (
+                ("head_left", cls.truth["head"]),
+                ("head_right", cls.truth["head"] @ cls.stereo),
+            ):
+                det = cls._detect(cls.lenses[eye], camera, board)
+                if det is not None:
+                    frames[eye].append(Frame(eye, stamp, det, {}, "head"))
+        return Recording(
+            path=Path("synthetic.mcap"),
+            recording_id="r",
+            sha256="0" * 64,
+            metadata={},
+            phases=[],
+            lenses=cls.lenses,
+            intrinsics={},
+            frames=frames,
+            stereo=cls.stereo,
+        )
+
+    def test_head_views_cover_both_eyes(self) -> None:
+        from almond_axol.camera_calibration.poses import (
+            Coverage,
+            _detectable,
+            _solid,
+            head_board_poses,
+        )
+
+        square = self.board.square_m
+
+        def coverage(boards, eye, key):
+            lens = self.lenses[key]
+            cov = Coverage(lens.width, lens.height)
+            for board in boards:
+                camera_in_board = np.linalg.inv(board) @ self.truth["head"] @ eye
+                cov.add(
+                    _solid(
+                        _detectable(lens, camera_in_board, self.board.points, square),
+                        lens.width,
+                        lens.height,
+                    )
+                )
+            return cov
+
+        def plan(extra):
+            return head_board_poses(
+                self.lenses["head_left"],
+                self.truth["head"],
+                board_size=self.board.size_m,
+                points=self.board.points,
+                count=4,
+                rng=np.random.default_rng(5),
+                min_z=0.45,
+                eyes=[(self.lenses["head_right"], self.stereo)],
+                extra=extra,
+            )
+
+        few = plan(0)
+        self.assertEqual(len(few), 4)
+        short = coverage(few, np.eye(4), "head_left")
+        self.assertLess(len(short.cells), 12)
+        more = plan(12)
+        self.assertGreater(len(more), 4)
+        # The first poses don't change; the added ones fill both eyes.
+        for a, b in zip(few, more[:4], strict=True):
+            np.testing.assert_allclose(a, b)
+        for eye, key in ((np.eye(4), "head_left"), (self.stereo, "head_right")):
+            cov = coverage(more, eye, key)
+            self.assertGreaterEqual(len(cov.cells), 12, key)
+            self.assertEqual(cov.quadrants, 4, key)
+
+    def test_the_fit_finds_the_true_mounts(self) -> None:
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        self.assertGreaterEqual(len(self.recording.frames["left_wrist"]), 8)
+        mounts, _solution = fit(self.recording, self.board, self.tree)
+        for key, true in self.truth.items():
+            mm, deg = change(true, mounts[key])
+            self.assertLess(mm, 0.05, key)
+            self.assertLess(deg, 0.01, key)
+
+    def test_the_fit_finds_joint_offsets(self) -> None:
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        mounts, solution = fit(
+            self.offset_recording, self.board, self.tree, self.arm_joints
+        )
+        fitted = solution.joint_offsets
+        # Shoulder 1 and wrist 3 are not fitted.
+        for side in ("left", "right"):
+            self.assertNotIn(self.arm_joints[side][0], fitted)
+            self.assertNotIn(self.arm_joints[side][6], fitted)
+        self.assertEqual(len(fitted), 10)
+        for name, value in fitted.items():
+            self.assertAlmostEqual(
+                np.degrees(value), np.degrees(self.offsets.get(name, 0.0)), delta=0.02
+            )
+        for key, true in self.truth.items():
+            mm, deg = change(true, mounts[key])
+            self.assertLess(mm, 0.5, key)
+            self.assertLess(deg, 0.05, key)
+        # Without the offsets, no mount fits every view.
+        _mounts, plain = fit(self.offset_recording, self.board, self.tree)
+        self.assertEqual(plain.joint_offsets, {})
+        self.assertGreater(plain.cameras["right_wrist"].rms_px, 2.0)
+        # With none to find, the fitted offsets stay at zero.
+        _mounts, clean = fit(self.recording, self.board, self.tree, self.arm_joints)
+        for name, value in clean.joint_offsets.items():
+            self.assertLess(abs(np.degrees(value)), 0.01, name)
+
+    def test_the_checks_apply_the_joint_offsets(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            Rig,
+            camera_errors,
+            placements,
+        )
+
+        for offsets, worst in ((self.offsets, 0.05), ({}, 2.0)):
+            rig = Rig(self.tree, self.truth, self.stereo, offsets)
+            places = placements(rig, self.offset_recording, self.board)
+            errors = camera_errors(rig, self.offset_recording, self.board, places)
+            p95 = errors["right_wrist"]["p95_px"]
+            if offsets:
+                self.assertLess(p95, worst)
+            else:
+                self.assertGreater(p95, worst)
+
+    def test_the_checks_see_no_error_with_the_true_values(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            Rig,
+            camera_errors,
+            cross_camera,
+            placements,
+        )
+
+        rig = Rig(self.tree, self.truth, self.stereo)
+        places = placements(rig, self.recording, self.board)
+        self.assertEqual(set(places), {1, 2})
+        errors = camera_errors(rig, self.recording, self.board, places)
+        for key, stats in errors.items():
+            # Only the solvers' own tolerance.
+            self.assertLess(stats["p95_px"], 0.05, key)
+        cross = cross_camera(self.recording, self.board, self.stereo)
+        self.assertGreater(cross["simultaneous_views"], 0)
+        self.assertLess(cross["cross_p95_px"], 0.05)
+        self.assertLess(cross["epipolar_p95_px"], 0.05)
+
+    def test_a_wrong_mount_shows_in_the_errors(self) -> None:
+        from almond_axol.camera_calibration.checks import Rig, camera_errors, placements
+
+        wrong = dict(self.truth)
+        wrong["head"] = self.truth["head"] @ _pose(
+            Rotation.from_euler("x", 1.0, degrees=True).as_matrix(), [0, 0, 0]
+        )
+        rig = Rig(self.tree, wrong, self.stereo)
+        errors = camera_errors(
+            rig, self.recording, self.board, placements(rig, self.recording, self.board)
+        )
+        self.assertGreater(errors["head_left"]["p95_px"], 5.0)
+        self.assertLess(errors["left_wrist"]["p95_px"], 0.05)
+
+    def test_the_lens_check_ignores_mounts_and_joints(self) -> None:
+        from dataclasses import replace
+
+        from almond_axol.camera_calibration.checks import lens_errors
+
+        errors = lens_errors(self.recording, self.board)
+        for key, stats in errors.items():
+            self.assertEqual(stats["views"], len(self.recording.frames[key]), key)
+            self.assertLess(stats["p95_px"], 0.01, key)
+        # A wrist reading that is off (a joint or the mount) moves the whole
+        # view, which the per-view fit absorbs: only the lens is tested.
+        # A lens that is off shows.
+        wrong = dict(self.recording.lenses)
+        lens = wrong["left_wrist"]
+        k = lens.k.copy()
+        k[0, 0] *= 1.02
+        wrong["left_wrist"] = replace(lens, k=k)
+        errors = lens_errors(replace(self.recording, lenses=wrong), self.board)
+        self.assertGreater(errors["left_wrist"]["p95_px"], 0.5)
+        self.assertLess(errors["right_wrist"]["p95_px"], 0.01)
+
+    def test_arm_accuracy_with_the_true_values(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            Rig,
+            arm_accuracy,
+        )
+        from almond_axol.camera_calibration.procedure import tool_points
+
+        tools = tool_points(self.tree, "parallel")
+        self.assertEqual(
+            {s: n for s, (n, _) in tools.items()},
+            {
+                "left": "left_tcp",
+                "right": "right_tcp",
+            },
+        )
+        self.assertEqual(tool_points(self.tree, "parcel_v1")["left"][0], "left_gripper")
+        limits = ProcedureLimits(
+            arm_samples=1, arm_translation_rmse_mm=10.0, arm_rotation_rmse_deg=5.0
+        )
+        rig = Rig(self.tree, self.truth, self.stereo)
+        checks, block = arm_accuracy(limits, rig, self.recording, self.board, tools)
+        self.assertEqual(block["result"], "PASS")
+        self.assertEqual(len(checks), 4)
+        for side in ("left", "right"):
+            r = block["results"][side]
+            self.assertEqual(r["coordinate_frame"], "root")
+            self.assertEqual(
+                r["sample_count"], len(self.recording.frames[f"{side}_wrist"])
+            )
+            # Only the solvers' own tolerance.
+            self.assertLess(r["translation_rmse_mm"], 0.05, side)
+            self.assertLess(r["rotation_rmse_deg"], 0.01, side)
+
+    def test_arm_accuracy_sees_joints_that_read_off(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            Rig,
+            arm_accuracy,
+        )
+        from almond_axol.camera_calibration.procedure import tool_points
+
+        tools = tool_points(self.tree, "parallel")
+        limits = ProcedureLimits(arm_samples=1, arm_translation_rmse_mm=5.0)
+        # The joints read off and the checks don't add the offsets.
+        rig = Rig(self.tree, self.truth, self.stereo)
+        checks, block = arm_accuracy(
+            limits, rig, self.offset_recording, self.board, tools
+        )
+        self.assertGreater(block["results"]["right"]["translation_rmse_mm"], 5.0)
+        self.assertEqual(block["results"]["right"]["result"], "FAIL")
+        self.assertEqual(block["result"], "FAIL")
+        self.assertIn(False, [c.passed for c in checks])
+        # With the offsets, the tool point is where it is measured.
+        rig = Rig(self.tree, self.truth, self.stereo, self.offsets)
+        _, block = arm_accuracy(limits, rig, self.offset_recording, self.board, tools)
+        self.assertLess(block["results"]["right"]["translation_rmse_mm"], 0.05)
+        self.assertEqual(block["result"], "PASS")
+
+
+class JudgeTest(unittest.TestCase):
+    def test_arm_accuracy_is_reported_by_default(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            arm_accuracy_report,
+            arm_stats,
+        )
+
+        checks, block = arm_accuracy_report(
+            ProcedureLimits(),
+            {
+                "left": arm_stats("left_tcp", [2.0] * 12, [0.4] * 12),
+                "right": arm_stats("right_tcp", [40.0] * 3, [9.0] * 3),
+            },
+        )
+        self.assertEqual(len(checks), 4)
+        self.assertTrue(all(c.passed is None and c.limit == "report" for c in checks))
+        self.assertEqual(block["results"]["right"]["result"], "MEASURED")
+        self.assertEqual(block["result"], "MEASURED")
+        self.assertIsNone(block["limits"]["translation_rmse_mm"])
+        self.assertAlmostEqual(block["results"]["right"]["translation_rmse_mm"], 40.0)
+        # Nothing measured and nothing to judge: no result.
+        self.assertEqual(arm_accuracy_report(ProcedureLimits(), {})[1]["result"], "")
+
+    def test_the_arm_accuracy_limits(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            arm_accuracy_report,
+            arm_stats,
+        )
+
+        limits = ProcedureLimits(
+            arm_translation_rmse_mm=10.0, arm_rotation_rmse_deg=5.0
+        )
+        good = arm_stats("left_tcp", [2.0, 3.0] * 6, [0.4, 0.5] * 6)
+        self.assertAlmostEqual(good["translation_rmse_mm"], np.sqrt(6.5))
+        checks, block = arm_accuracy_report(
+            limits,
+            {
+                "left": good,
+                "right": arm_stats("right_tcp", [12.0] * 12, [1.0] * 12),
+            },
+        )
+        self.assertEqual(block["results"]["left"]["result"], "PASS")
+        self.assertEqual(block["results"]["right"]["result"], "FAIL")
+        self.assertEqual(block["result"], "FAIL")
+        self.assertEqual(block["limits"]["translation_rmse_mm"], 10.0)
+        self.assertEqual(block["limits"]["rotation_rmse_deg"], 5.0)
+        # Too few views fails even with small errors.
+        _, block = arm_accuracy_report(
+            limits, {"left": arm_stats("left_tcp", [1.0] * 3, [0.1] * 3)}
+        )
+        self.assertEqual(block["result"], "FAIL")
+        self.assertEqual(len(checks), 4)
+        # A limit on one error judges that one only.
+        checks, block = arm_accuracy_report(
+            ProcedureLimits(arm_translation_rmse_mm=10.0),
+            {"left": arm_stats("left_tcp", [2.0] * 12, [9.0] * 12)},
+        )
+        self.assertEqual([c.passed for c in checks], [True, None])
+        self.assertEqual(block["result"], "PASS")
+
+    def test_every_limit_is_judged(self) -> None:
+        from almond_axol.camera_calibration.checks import ProcedureLimits, judge
+
+        good = {
+            "median_px": 0.2,
+            "p95_px": 0.8,
+            "within_3px": 1.0,
+            "edge_p95_px": 1.0,
+            "edge_corners": 50,
+            "rms_px": 0.3,
+        }
+        views = {
+            "distinct_poses": 22,
+            "tilted_views": 6,
+            "coverage_cells": 14,
+            "quadrants": 4,
+        }
+        cameras = ["head_left", "left_wrist"]
+        pair = {"simultaneous_views": 12, "cross_median_px": 0.4, "cross_p95_px": 1.2}
+        mounts = {"head": np.eye(4)}
+        outcome = judge(
+            ProcedureLimits(),
+            errors_b={c: good for c in cameras},
+            counts_a={c: views for c in cameras},
+            counts_b={c: views for c in cameras},
+            cross_a=pair,
+            cross_b=pair,
+            mounts_a=mounts,
+            mounts_b=mounts,
+            cad=mounts,
+            cameras=cameras,
+        )
+        self.assertTrue(
+            outcome.passed, [c for c in outcome.checks if c.passed is False]
+        )
+        bad = judge(
+            ProcedureLimits(),
+            errors_b={c: {**good, "median_px": 0.7} for c in cameras},
+            counts_a={c: views for c in cameras},
+            counts_b={c: {**views, "distinct_poses": 9} for c in cameras},
+            cross_a=pair,
+            cross_b=pair,
+            mounts_a=mounts,
+            mounts_b={"head": _pose(np.eye(3), [0.004, 0, 0])},
+            cad=mounts,
+            cameras=cameras,
+        )
+        failed = {(c.name, c.camera) for c in bad.checks if c.passed is False}
+        self.assertIn(("reprojection median", "head_left"), failed)
+        # The wrist cameras, seen through the arm joints, have wider limits.
+        self.assertNotIn(("reprojection median", "left_wrist"), failed)
+        wrist = judge(
+            ProcedureLimits(),
+            errors_b={
+                "left_wrist": {
+                    **good,
+                    "median_px": 1.8,
+                    "p95_px": 6.5,
+                    "within_3px": 0.7,
+                    "edge_p95_px": 9.0,
+                }
+            },
+            counts_a={"left_wrist": views},
+            counts_b={"left_wrist": views},
+            cross_a=pair,
+            cross_b=pair,
+            mounts_a=mounts,
+            mounts_b=mounts,
+            cad=mounts,
+            cameras=["left_wrist"],
+        )
+        by_name = {c.name: c for c in wrist.checks if c.camera == "left_wrist"}
+        self.assertTrue(by_name["reprojection median"].passed)
+        self.assertEqual(by_name["reprojection median"].limit, "<= 2.0 px")
+        self.assertFalse(by_name["reprojection p95"].passed)
+        self.assertIsNone(by_name["corners within 3 px"].passed)
+        self.assertIsNone(by_name["edge-region p95"].passed)
+        offsets = judge(
+            ProcedureLimits(),
+            errors_b={c: good for c in cameras},
+            counts_a={c: views for c in cameras},
+            counts_b={c: views for c in cameras},
+            cross_a=pair,
+            cross_b=pair,
+            mounts_a=mounts,
+            mounts_b=mounts,
+            cad=mounts,
+            cameras=cameras,
+            offsets_a={"left_s2_0": np.radians(0.8), "left_e1_0": np.radians(6.0)},
+            offsets_b={"left_s2_0": np.radians(0.7)},
+            joint_labels={
+                "left_s2_0": ("left", "shoulder 2"),
+                "left_e1_0": ("left", "elbow"),
+            },
+        )
+        checks = {c.name: c for c in offsets.checks if c.camera == "left arm"}
+        self.assertTrue(checks["joint offset: shoulder 2"].passed)
+        self.assertEqual(
+            checks["joint offset: shoulder 2"].value,
+            "+0.80 deg, +0.70 deg from B alone",
+        )
+        self.assertFalse(checks["joint offset: elbow"].passed)
+        self.assertEqual(checks["joint offset: elbow"].value, "+6.00 deg")
+        self.assertIn(("distinct poses A / B", "left_wrist"), failed)
+        self.assertIn(("repeatability: translation", "head pair"), failed)
+        self.assertFalse(bad.passed)
+
+    def test_the_factory_intrinsics_check(self) -> None:
+        import json
+
+        from almond_axol.camera_calibration.checks import (
+            ProcedureLimits,
+            intrinsics_validation,
+        )
+
+        lens = {
+            "median_px": 0.2,
+            "p95_px": 0.8,
+            "within_3px": 1.0,
+            "edge_p95_px": 1.0,
+            "edge_corners": 50,
+            "rms_px": 0.3,
+            "corners": 900,
+            "views": 14,
+        }
+        views = {
+            "distinct_poses": 12,
+            "tilted_views": 5,
+            "coverage_cells": 12,
+            "quadrants": 4,
+        }
+        pair = {"simultaneous_views": 12, "cross_median_px": 0.4, "cross_p95_px": 1.2}
+        cameras = ["head_left", "head_right", "left_wrist"]
+        checks, block = intrinsics_validation(
+            ProcedureLimits(),
+            lens_b={c: lens for c in cameras},
+            counts_b={c: views for c in cameras},
+            cross_b=pair,
+            cameras=cameras,
+        )
+        self.assertTrue(all(c.passed for c in checks))
+        self.assertEqual(block["result"], "PASS")
+        self.assertEqual(block["recording"], "B")
+        self.assertEqual(block["cameras"]["left_wrist"]["median_px"], 0.2)
+        self.assertEqual(block["head_pair"]["result"], "PASS")
+        self.assertEqual(block["limits"]["edge_p95_px"], 5.0)
+        json.dumps(block, allow_nan=False)  # saved as plain JSON
+
+        # Each limit fails on its own.
+        for change, name in (
+            ({"median_px": 0.6}, "factory intrinsics: reprojection median"),
+            ({"p95_px": 2.5}, "factory intrinsics: reprojection p95"),
+            ({"within_3px": 0.9}, "factory intrinsics: corners within 3 px"),
+            ({"edge_p95_px": 6.0}, "factory intrinsics: edge-region p95"),
+            ({"edge_corners": 0}, "factory intrinsics: edge-region p95"),
+        ):
+            checks, block = intrinsics_validation(
+                ProcedureLimits(),
+                lens_b={"left_wrist": {**lens, **change}},
+                counts_b={"left_wrist": views},
+                cross_b={},
+                cameras=["left_wrist"],
+            )
+            failed = [c.name for c in checks if c.passed is False]
+            self.assertEqual(failed, [name], change)
+            self.assertEqual(block["result"], "FAIL")
+            self.assertNotIn("head_pair", block)
+        for change, name in (
+            ({"distinct_poses": 9}, "factory intrinsics: distinct poses (B)"),
+            ({"tilted_views": 3}, "factory intrinsics: tilted views (B)"),
+            ({"coverage_cells": 11}, "factory intrinsics: image coverage (B)"),
+            ({"quadrants": 3}, "factory intrinsics: image coverage (B)"),
+        ):
+            checks, _block = intrinsics_validation(
+                ProcedureLimits(),
+                lens_b={"left_wrist": lens},
+                counts_b={"left_wrist": {**views, **change}},
+                cross_b={},
+                cameras=["left_wrist"],
+            )
+            self.assertEqual([c.name for c in checks if c.passed is False], [name])
+        _checks, block = intrinsics_validation(
+            ProcedureLimits(),
+            lens_b={"head_left": lens},
+            counts_b={"head_left": views},
+            cross_b={**pair, "cross_p95_px": 5.5},
+            cameras=["head_left"],
+        )
+        self.assertEqual(block["cameras"]["head_left"]["result"], "PASS")
+        self.assertEqual(block["head_pair"]["result"], "FAIL")
+        self.assertEqual(block["result"], "FAIL")
+        # A camera with no views fails, with no numbers rather than NaN.
+        _checks, block = intrinsics_validation(
+            ProcedureLimits(), lens_b={}, counts_b={}, cross_b={}, cameras=["head_left"]
+        )
+        self.assertIsNone(block["cameras"]["head_left"]["median_px"])
+        self.assertEqual(block["result"], "FAIL")
+        json.dumps(block, allow_nan=False)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class RobotSessionTest(unittest.TestCase):
+    """The robot session's flow, with stand-ins for the hardware."""
+
+    def test_a_recording_moves_through_its_phases(self) -> None:
+        import asyncio
+        import json
+        from unittest import mock
+
+        from almond_axol.camera_calibration import robot as robot_mod
+        from almond_axol.camera_calibration.poses import WristPose
+        from almond_axol.constants import AxolModel, urdf_path
+        from almond_axol.recording.mcap.urdf_tree import UrdfTree
+        from almond_axol.synthetic.episode import READY
+        from almond_axol.synthetic.motion import ArmKinematics
+
+        tree = UrdfTree.load(urdf_path(AxolModel.MOBILE))
+        kin = ArmKinematics(tree)
+        board = Board()
+        sent: list[tuple[np.ndarray, np.ndarray]] = []
+
+        class Arm:
+            def __init__(self, q) -> None:
+                self.positions = np.append(np.asarray(q, np.float32), 1.0)
+
+        class Robot:
+            left = Arm(READY["left"])
+            right = Arm(READY["right"])
+
+            async def motion_control(self, left=None, right=None) -> None:
+                sent.append((left, right))
+
+            def torque_residuals(self):
+                return np.zeros(7), np.zeros(7)
+
+        solver = SimpleNamespace(
+            num_joints=14, left_indices=np.arange(7), right_indices=np.arange(7, 14)
+        )
+        calls: list[str] = []
+        recorder = SimpleNamespace(
+            start_episode=lambda task: calls.append("start"),
+            stop_capture=lambda: (calls.append("stop") or (40, None)),
+            save_episode=lambda info: calls.append(("save", info)),
+        )
+        relay = SimpleNamespace(set_raw_enabled=lambda on: calls.append(("raw", on)))
+        head_in_root = tree.fk("root", "head_camera_left_optical", {})
+        on_table = _pose(np.diag([1.0, -1.0, -1.0]), [0.4, -0.1, 0.42])
+        held = [
+            _pose(
+                Rotation.from_euler(
+                    "XZ", [20 if i % 2 else 0, a], degrees=True
+                ).as_matrix(),
+                [0.02 * i, 0.01 * i, 0.5],
+            )
+            # The last two only matter while the right eye is short.
+            for i, a in enumerate([*range(0, 360, 45), 0, 90])
+        ]
+
+        class Head:
+            lens = _lens(False)
+            last_pixels = np.array(
+                [
+                    [x, y]
+                    for x in np.linspace(10, 1900, 8)
+                    for y in np.linspace(10, 1190, 8)
+                ]
+            )
+            calls = 0
+            table = False
+
+            def board_pose(self):
+                if self.table:
+                    return np.linalg.inv(head_in_root) @ on_table
+                Head.calls += 1
+                return held[min(Head.calls // 6, len(held) - 1)]
+
+        head = Head()
+
+        class Wrist:
+            """Sees the board in the image's centre at the first pose, then
+            everywhere."""
+
+            def __init__(self) -> None:
+                self.views = 0
+
+            def board_pixels(self):
+                self.views += 1
+                if self.views == 1:
+                    return np.array(
+                        [[x, y] for x in (700.0, 1200.0) for y in (450.0, 750.0)]
+                    )
+                return Head.last_pixels
+
+        class HeadRight:
+            """The right eye: sees only the left half of its image for its
+            first 8 views, then all of it."""
+
+            lens = _lens(False)
+            views = 0
+
+            def board_pixels(self):
+                HeadRight.views += 1
+                if HeadRight.views <= 8:
+                    return Head.last_pixels[Head.last_pixels[:, 0] < 900]
+                return Head.last_pixels
+
+        said: list[str] = []
+        session = robot_mod.RobotSession(
+            robot=Robot(),
+            solver=solver,
+            kin=kin,
+            tree=tree,
+            board=board,
+            relay=relay,
+            recorder=recorder,
+            head=head,
+            wrist_lens={"left": _lens(True), "right": _lens(True)},
+            plan=robot_mod.RobotPlan(
+                head_a=4, rate_hz=50.0, hold_s=0.02, head_timeout_s=30.0
+            ),
+            work=Path("."),
+            say=said.append,
+            wrist={"left": Wrist(), "right": Wrist()},
+            head_right=HeadRight(),
+        )
+
+        def linear(_solver, a, b, **_kw):
+            return [a + s * (b - a) for s in np.linspace(0, 1, 5)]
+
+        planned: list[dict] = []
+
+        def poses(_kin, side, **kw):
+            planned.append({"side": side, **kw})
+            q = dict(zip(kin.joints[side], READY[side], strict=True))
+            return [WristPose(q, np.eye(4), np.eye(4), np.zeros((0, 2)))]
+
+        async def answer(_prompt: str) -> str:
+            head.table = True
+            return ""
+
+        with (
+            mock.patch(
+                "almond_axol.teleop.trajectory.plan_collision_aware_trajectory", linear
+            ),
+            mock.patch.object(robot_mod, "wrist_poses", poses),
+            mock.patch.object(robot_mod, "_ask", answer),
+        ):
+            head.table = False
+
+            async def run() -> None:
+                # The head phase asks first (Enter), then sees held poses.
+                head.table = False
+                original = robot_mod._ask
+
+                async def first(prompt: str) -> str:
+                    robot_mod._ask = answer
+                    return ""
+
+                robot_mod._ask = first
+                # As after the lift by hand: the table measured, the arms
+                # above it with their raised pose found.
+                session.table_z = float(on_table[2, 3])
+                for side in ("left", "right"):
+                    session.raised[side] = session._raise(side, READY[side])
+                try:
+                    await session.record("A", 4, 1, 1)
+                finally:
+                    robot_mod._ask = original
+
+            asyncio.run(run())
+        self.assertEqual(calls[:2], ["start", ("raw", True)])
+        self.assertIn("stop", calls)
+        save = next(c for c in calls if isinstance(c, tuple) and c[0] == "save")
+        phases = json.loads(save[1]["calibration_phases"])
+        self.assertEqual([p["kind"] for p in phases], ["head", "table", "table"])
+        self.assertEqual({p["arm"] for p in phases[1:]}, {"left", "right"})
+        self.assertTrue(all(p["end_ns"] >= p["start_ns"] for p in phases))
+        self.assertGreater(len(sent), 10)
+        # The arms end raised, out of the head camera's way.
+        last_left = sent[-1][0][:7]
+        np.testing.assert_allclose(last_left, session.raised["left"], atol=1e-5)
+        # Each wrist camera saw 4 image cells at its planned pose, so views
+        # aimed at the other cells were added; they filled the image.
+        added = [c for c in planned if c.get("count") == 0]
+        self.assertEqual([c["side"] for c in added], ["left", "right"])
+        self.assertEqual(len(added[0]["covered"]), 4)
+        self.assertEqual({len(c.cells) for c in session.wrist_cov.values()}, {16})
+        self.assertEqual(sum("Planning views for the rest" in m for m in said), 2)
+        # The head phase went on until the right eye's image was covered too,
+        # at its 9th view.
+        self.assertEqual(HeadRight.views, 9)
+        self.assertIn("Enough head camera views.", said)
+        # Its progress lines said where to hold the board next.
+        self.assertTrue(
+            any(m.startswith("Head camera:") and "Hold it" in m for m in said)
+        )

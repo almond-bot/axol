@@ -65,6 +65,21 @@ function setVectorComponent(
   else onChange(field.key, next)
 }
 
+/** Whether a field gated by `showWhen` is shown: the controlling field's
+ * value (else its default) is a wanted one. */
+function curatedShown(
+  field: SchemaField,
+  fields: SchemaField[],
+  overrides: Record<string, FormValue>
+): boolean {
+  const when = field.showWhen
+  if (!when) return true
+  const staged = overrides[when.key]
+  const value = staged != null ? staged : fields.find((f) => f.key === when.key)?.default
+  if (when.oneOf) return when.oneOf.some((wanted) => wanted === value)
+  return value === when.equals
+}
+
 /**
  * Renders a curated, flat list of fields (a hand-picked subset of an op's
  * full schema) — used by the operation panels and the diagnostics actions.
@@ -84,9 +99,10 @@ export function CuratedForm({
   if (fields.length === 0) {
     return <p className="text-sm text-white/40">No settings. Press Start.</p>
   }
+  const shown = fields.filter((f) => curatedShown(f, fields, common.overrides))
   return (
     <div className="flex flex-col gap-4">
-      {fields.map((f) => (
+      {shown.map((f) => (
         <FieldRow
           key={f.key}
           field={f}

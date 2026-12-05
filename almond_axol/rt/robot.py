@@ -64,6 +64,7 @@ command instead. See the Safety notes in ``rust/axol-rt/src/serve.rs``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import bisect
 import logging
 import math
@@ -71,7 +72,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Self
+from typing import Any, Self
 
 import numpy as np
 
@@ -106,6 +107,11 @@ _N_ARM = len(ARM_JOINTS)
 # gravity-comp tuples Python keeps streaming. Matches
 # ``VRTeleopConfig.reset_gravity_comp_kd`` (the classic contact hold).
 _LIMP_KD = 0.25
+
+# How long the core carries a late target forward along the stream's
+# velocity, gliding to rest (``HOLDOVER_MAX`` in rust/axol-rt/src/serve.rs).
+# Only the default tracking profile carries; ``mink`` holds the last target.
+HOLDOVER_MAX_S = 0.080
 
 # Wire-mode tokens the core understands (``bringup::WireMode::parse``).
 _WIRE_MODES = frozenset({"mit", "a4", "pv"})
@@ -295,11 +301,21 @@ class Axol(RobotBase):
         # it nothing has been enabled, after it the joints *not* listed were
         # found holding and must survive a failed bring-up untouched.
         self._enable_cold: list[tuple[str, Motor]] | None = None
+        # ``{side: {"arm": ..., "gripper": ...}}``: each arm's motor models,
+        # firmware and Damiao IDs, read at the last bring-up (see
+        # almond_axol.robot.hardware_ids); empty until then.
+        self.hardware_ids: dict[str, Any] = {}
+        # Whether ``enable`` reads them. It adds register reads to every
+        # bring-up, so only a session that records them (an MCAP recording)
+        # turns it on.
+        self.read_hardware_ids = False
         self._loop_hz = loop_hz
         self._watchdog_ms = watchdog_ms
         self._max_vel = max_vel
         self._max_accel = max_accel
         self._seq = 0
+        # The seq of the newest target sent to each side (0 = left, 1 = right).
+        self._sent_seq: dict[int, int] = {}
         self._limp_announced = False
         # Telemetry packets received per side since arm.
         self._fb_packets = [0, 0]
@@ -330,6 +346,9 @@ class Axol(RobotBase):
         self._state_cond = threading.Condition()
         self._state_sides: set[int] = set()
         self._state_side_ts: dict[int, float] = {}
+        # Callbacks given every complete 240 Hz state sample (see
+        # add_state_listener): the MCAP recorder's joint ring.
+        self._state_listeners: list[Callable[..., None]] = []
 
     @property
     def left(self) -> AxolArm | None:
@@ -618,6 +637,12 @@ class Axol(RobotBase):
             # next config, whose shoulder defaults depend on it.
             note_motor_models("left" if side == 0 else "right", arm.motors)
 
+        # Each part's hardware ID and firmware, read while the bus is still
+        # quiet when the session records them. Never fails the bring-up.
+        self.hardware_ids = (
+            await self._read_hardware_ids() if self.read_hardware_ids else {}
+        )
+
         # Gripper bring-up runs from Python while the bus is still quiet —
         # the exact classic flow (enable/calibrate or attach/restore) the
         # core can't do. The core then streams its POSITION_FORCE commands.
@@ -802,6 +827,20 @@ class Axol(RobotBase):
                 )
             await asyncio.sleep(0.02)
 
+    async def _read_hardware_ids(self) -> dict[str, Any]:
+        """Each arm's motor models, firmware and Damiao IDs (the gripper's
+        among them), from Python's drivers on the quiet bus."""
+        from ..robot import hardware_ids
+
+        out: dict[str, Any] = {}
+        for side, arm in self._arms():
+            label = "left" if side == 0 else "right"
+            try:
+                out[label] = await hardware_ids.read_arm(arm)
+            except Exception:  # noqa: BLE001 - IDs are informational
+                _logger.exception("rt: could not read the %s arm's hardware IDs", label)
+        return out
+
     async def _bring_up_gripper(self, arm: AxolArm) -> None:
         """The classic gripper bring-up (see ``AxolArm.enable``), standalone.
 
@@ -888,6 +927,7 @@ class Axol(RobotBase):
                     # will publish once the robot is ready.
                     snapshot = None
                 if snapshot is not None:
+                    fresh = False
                     with self._state_cond:
                         if (
                             not self._state_history
@@ -895,6 +935,9 @@ class Axol(RobotBase):
                         ):
                             self._state_history.append(snapshot)
                             self._state_cond.notify_all()
+                            fresh = True
+                    if fresh and self._state_listeners:
+                        self._notify_state_listeners(snapshot, left, right)
                 self._state_sides.clear()
                 self._state_side_ts.clear()
             if self._rec is not None and self._recording_engaged:
@@ -932,6 +975,66 @@ class Axol(RobotBase):
                     self._record_side_ts.clear()
 
         return feed
+
+    @property
+    def last_target_seqs(self) -> tuple[int | None, int | None]:
+        """``(left, right)``: the seq of the newest target sent to each arm.
+
+        Every :meth:`motion_control` (and gravity comp) sends each arm one
+        target with its own seq; the core reports when it started applying
+        it (see :meth:`add_state_listener`). ``None`` before the first send.
+        """
+        return self._sent_seq.get(0), self._sent_seq.get(1)
+
+    def add_state_listener(self, listener: Callable[..., None]) -> None:
+        """Call ``listener`` with every complete 240 Hz state sample.
+
+        Called as ``listener(perf_ts, positions, velocities, torques,
+        applied)`` on the telemetry thread, where each array is ``(16,)``: the
+        left arm's 8 joints then the right arm's, in Joint order and the units
+        of :attr:`AxolArm.positions`, :attr:`AxolArm.velocities` and
+        :attr:`AxolArm.torques`. ``applied`` is ``(left_seq, left_ts,
+        right_seq, right_ts)``: per arm, the seq of the newest target the core
+        has started sending to the motors and when (``perf_counter``), NaN
+        before the first. It must be quick and must not block; an exception
+        is logged once and the listener is dropped.
+        """
+        self._state_listeners.append(listener)
+
+    def remove_state_listener(self, listener: Callable[..., None]) -> None:
+        """Stop calling a listener added with :meth:`add_state_listener`."""
+        with contextlib.suppress(ValueError):
+            self._state_listeners.remove(listener)
+
+    def _notify_state_listeners(
+        self, snapshot: tuple, left: AxolArm, right: AxolArm
+    ) -> None:
+        perf_ts, left_pos, right_pos, left_trq, right_trq = snapshot
+        try:
+            velocities = np.concatenate([left.velocities, right.velocities])
+        except (KeyError, MotorError, RuntimeError, TypeError, ValueError):
+            velocities = np.full(2 * len(left_pos), np.nan, dtype=np.float32)
+        positions = np.concatenate([left_pos, right_pos])
+        torques = np.concatenate([left_trq, right_trq])
+        applied = self._applied_targets()
+        for listener in list(self._state_listeners):
+            try:
+                listener(perf_ts, positions, velocities, torques, applied)
+            except Exception:  # noqa: BLE001 - never break the telemetry feed
+                _logger.exception("rt: state listener failed; removing it")
+                self.remove_state_listener(listener)
+
+    def _applied_targets(self) -> tuple[float, float, float, float]:
+        """``(left_seq, left_ts, right_seq, right_ts)`` from the link, NaN-filled."""
+        out = [math.nan] * 4
+        wall_minus_perf = time.time() - time.perf_counter()
+        for side in (0, 1):
+            applied = self._link.applied.get(side)
+            if applied is not None:
+                seq, wall_ts = applied
+                out[2 * side] = float(seq)
+                out[2 * side + 1] = wall_ts - wall_minus_perf
+        return out[0], out[1], out[2], out[3]
 
     def state_nearest(
         self, target_perf_ts: float, timeout: float = 0.1
@@ -984,6 +1087,16 @@ class Axol(RobotBase):
                 self._state_cond.wait(remaining)
 
     @property
+    def holdover_s(self) -> float:
+        """How long a late target glides to rest before the arms hold (s).
+
+        :data:`HOLDOVER_MAX_S` on the default tracking profile, ``0`` on
+        ``mink``, which holds the last target as soon as it is late.
+        """
+        profile = getattr(self, "_tracking_profile", "default")
+        return HOLDOVER_MAX_S if profile == "default" else 0.0
+
+    @property
     def records_measurements_at_control_rate(self) -> bool:
         """Whether this wrapper owns the standard ``_meas`` recording."""
         return self._rec is not None
@@ -1028,6 +1141,7 @@ class Axol(RobotBase):
         def sink(cmds: list[tuple[float, ...]]) -> None:
             self._seq += 1
             self._link.send_target(side, self._seq, cmds)
+            self._sent_seq[side] = self._seq
 
         return sink
 

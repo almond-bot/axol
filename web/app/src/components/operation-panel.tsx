@@ -15,11 +15,13 @@ import {
 import {
   HARDWARE_PROFILE_ARG,
   applyPolicyTypeRules,
+  applyRecordingFormatRules,
   fetchDatasets,
   fetchFieldSuggestions,
   fetchTrackerBindings,
   isArmsOffRun,
   isCustomPolicyRun,
+  isMcapRun,
   isRobotFreeRun,
   isSimRun,
   robotReadiness,
@@ -174,10 +176,17 @@ export function OperationPanel({
   // Run Policy's policy path is required for a LeRobot checkpoint but optional
   // for a custom policy server, so the rule follows the selected policy type.
   const customPolicy = isCustomPolicyRun(effectiveSettings)
+  // Operator and Episode metadata are saved only in MCAP episodes.
+  const mcapRun = isMcapRun(effectiveSettings, liveArgs ? null : sharedValues)
   const runFields = useMemo(
     () =>
-      spec ? applyPolicyTypeRules(perRunFields(spec, meta, hardwareProfile), customPolicy) : [],
-    [spec, meta, hardwareProfile, customPolicy]
+      spec
+        ? applyRecordingFormatRules(
+            applyPolicyTypeRules(perRunFields(spec, meta, hardwareProfile), customPolicy),
+            mcapRun
+          )
+        : [],
+    [spec, meta, hardwareProfile, customPolicy, mcapRun]
   )
   // A live run reports the device it was actually started on; otherwise the
   // next run follows the panel-wide selection.

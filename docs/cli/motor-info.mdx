@@ -3,7 +3,9 @@ title: "motor.info"
 description: "Print the status of one motor, or every motor on a bus."
 ---
 
-Prints the status of one motor, or of every motor on the bus when you omit `--id`. Use it to check that a motor answers at a given CAN ID. It shows position, velocity, torque, temperature, voltage and the status or error code. MyActuator motors also report their model and firmware version, and Damiao motors report their control mode.
+Prints the status of one motor, or of every motor on the bus when you omit `--id`. Use it to check that a motor answers at a given CAN ID. It shows position, velocity, torque, temperature, voltage and the status or error code. MyActuator motors also report their model and firmware version. Damiao motors report their control mode, firmware and hardware ID.
+
+A Damiao motor's hardware ID, such as `DM-3F9A21C4B7E0`, comes from the factory calibration stored in the motor, because Damiao motors have no serial number. It is the ID [MCAP episodes](/operations/mcap#hardware-ids) record for each gripper, wheel and wrist motor. It stays the same across power cycles and zeroing. To check a motor's ID, run `axol motor.info` on it, power-cycle Axol, and run it again.
 
 | Flag | Description |
 |---|---|
@@ -18,4 +20,5 @@ axol motor.info --l                   # scan all 8 motors on the left bus
 axol motor.info --l --id 0x01
 axol motor.info --r --id 6 --type damiao
 axol motor.info --target mantis --l   # left Mantis gripper (ID 8)
+axol motor.info --l --id 8            # left gripper, with its hardware ID
 ```

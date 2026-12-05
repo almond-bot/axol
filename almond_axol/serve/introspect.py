@@ -17,6 +17,7 @@ import inspect
 import json
 import re
 import types
+from collections.abc import Mapping
 from dataclasses import MISSING
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
@@ -37,6 +38,7 @@ _KNOWN_OPTIONS: dict[str, list[str]] = {
     "log_level": ["DEBUG", "INFO", "WARNING", "ERROR"],
     "mantis_source": ["quest", "lighthouse"],
     "dataset_resolution": ["SVGA", "HD1080", "HD1200"],
+    "stream_resolution": ["SVGA", "HD1080", "HD1200"],
     "eyes": ["both", "left", "right"],
     "controller": ["impedance", "position"],
     "aggregate_fn": [
@@ -370,6 +372,7 @@ _HIDDEN_FORM_KEYS: frozenset[str] = frozenset(
         "camera_eyes",
         "resolution",
         "dataset_resolution",
+        "stream_resolution",
         "robot_config.cameras",
     }
 )
@@ -441,6 +444,41 @@ def build_schema(config_class: type) -> Schema:
     # corresponding ``--robot_config.cameras.*`` / ``--dataset_resolution``
     # overrides. None of the hidden fields are required.
     nodes = _prune_hidden(nodes)
+    return Schema(nodes=nodes, required=sorted(required), emit=emit)
+
+
+def restrict_schema(schema: Schema, fields: Mapping[str, Mapping[str, Any]]) -> Schema:
+    """Keep only ``fields`` of a draccus :class:`Schema`, as top-level fields.
+
+    ``fields`` maps a dotted leaf key to overrides for its node (``label``,
+    ``help``, ``required``), in the order the form shows them. ``emit`` keeps
+    just those keys, so :func:`~almond_axol.serve.commands.build_argv` drops
+    anything else a form sends.
+
+    Raises:
+        KeyError: A key isn't a leaf of the schema.
+    """
+    leaves: dict[str, dict[str, Any]] = {}
+
+    def collect(nodes: list[dict[str, Any]]) -> None:
+        for node in nodes:
+            if node["kind"] == "group":
+                collect(node["children"])
+            else:
+                leaves[node["key"]] = node
+
+    collect(schema.nodes)
+    nodes: list[dict[str, Any]] = []
+    required: list[str] = []
+    for key, overrides in fields.items():
+        if key not in leaves or key not in schema.emit:
+            raise KeyError(f"{key} is not a field of this command")
+        node = {**leaves[key], **overrides}
+        if node.get("required"):
+            node["default"] = None
+            required.append(key)
+        nodes.append(node)
+    emit = {key: schema.emit[key] for key in fields}
     return Schema(nodes=nodes, required=sorted(required), emit=emit)
 
 

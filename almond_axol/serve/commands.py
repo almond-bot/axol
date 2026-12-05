@@ -36,7 +36,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
-from .introspect import Schema, build_argparse_schema, build_schema
+from .introspect import Schema, build_argparse_schema, build_schema, restrict_schema
 
 # Display order for the catalog's category groups.
 CATEGORY_ORDER = ["Operate", "Diagnostics", "Calibrate", "Setup"]
@@ -99,6 +99,7 @@ class CommandDef:
         settings_like: str | None = None,
         module: str = "almond_axol",
         section: str | None = None,
+        form_fields: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self.id = id
         self.cli = cli
@@ -227,6 +228,19 @@ class CommandDef:
         # or "tuning" (the tuning workbench's suites). Meaningless outside
         # that category; leave it None there.
         self.section = section
+        # A draccus command whose form shows only these config keys, each as
+        # a top-level field with the given overrides (label, help, required).
+        # Every other field keeps its default, or comes from the shared
+        # settings the command reads itself, and can't be set from the panel.
+        # For a config too deep to show whole (calibration.cameras embeds the
+        # arms' and the solver's configs).
+        if form_fields is not None and kind != "draccus":
+            raise ValueError(f"{id}: form_fields applies to draccus commands only")
+        self.form_fields: dict[str, dict[str, Any]] | None = (
+            None
+            if form_fields is None
+            else {k: dict(v) for k, v in form_fields.items()}
+        )
         self._loader = loader
 
     @property
@@ -285,6 +299,17 @@ def _collect_dagger() -> type:
     from ..cli.collect_dagger import DaggerConfig
 
     return DaggerConfig
+
+
+# The Calibrate cameras card's size fields, shown only for a board of
+# another size (the web form's showWhen).
+_OTHER_BOARD = {"key": "board.size", "equals": "Other size"}
+
+
+def _calibration_cameras() -> type:
+    from ..cli.calibration_cameras import CameraCalibrationCmdConfig
+
+    return CameraCalibrationCmdConfig
 
 
 def _replay_dataset() -> type:
@@ -524,7 +549,7 @@ COMMANDS: dict[str, CommandDef] = {
         # start recording and save or discard an episode, and mirrors the
         # headset HUD (phase, episode number, saved count).
         episode_control=_collect_data_control,
-        per_run_fields=("repo_id", "task"),
+        per_run_fields=("repo_id", "task", "operator", "episode_metadata"),
     ),
     "collect-dagger": CommandDef(
         "collect-dagger",
@@ -825,6 +850,66 @@ COMMANDS: dict[str, CommandDef] = {
     # motion is never launched concurrently with teleop or another
     # diagnostic. drives_motors stays False: the arm-motor fault gate is
     # irrelevant to the lift, and homing must stay available regardless.
+    "calibration.cameras": CommandDef(
+        "calibration.cameras",
+        "calibration.cameras",
+        "Calibrate cameras",
+        "Measure where the head and wrist cameras sit, so MCAP episodes place them "
+        "from measurements. You need the calibration board, a clear table in front "
+        "of the robot and about 30 minutes. You lift the arms above the table by "
+        "hand at the start and lower them at the end. In between they move on "
+        "their own, and they stop and float if they touch anything.",
+        "Diagnostics",
+        "draccus",
+        _calibration_cameras,
+        requires_hardware=True,
+        drives_motors=True,
+        requires_cameras=True,
+        uses_cameras=True,
+        hardware_profiles=("axol",),
+        section="test",
+        form_fields={
+            "board.id": {
+                "label": "Board ID",
+                "help": "The ID printed on the board, or one you write on it. Each "
+                "calibration records it.",
+                "required": True,
+            },
+            "board.size": {
+                "label": "Board",
+                "help": "12 x 9 is the bought board or the A3 print. 8 x 6 is the "
+                "Letter or A4 print. For any other board, pick Other size.",
+                "options": [
+                    "12 x 9 squares, 30 mm",
+                    "8 x 6 squares, 30 mm",
+                    "Other size",
+                ],
+                "default": "12 x 9 squares, 30 mm",
+            },
+            # Shown only for Other size.
+            "board.squares_x": {
+                "label": "Squares across",
+                "help": "Squares along the board's long side.",
+                "showWhen": _OTHER_BOARD,
+            },
+            "board.squares_y": {
+                "label": "Squares down",
+                "help": "Squares along the board's short side.",
+                "showWhen": _OTHER_BOARD,
+            },
+            "board.square_mm": {
+                "label": "Square size (mm)",
+                "help": "One square's side, measured on the board.",
+                "showWhen": _OTHER_BOARD,
+            },
+            "board.marker_mm": {
+                "label": "Marker size (mm)",
+                "help": "One marker's side, measured on the board.",
+                "showWhen": _OTHER_BOARD,
+            },
+            "web_prompts": {},
+        },
+    ),
     "lift.home": CommandDef(
         "lift.home",
         "lift.home",
@@ -1085,7 +1170,10 @@ def get_schema(command_id: str) -> Schema:
         cmd = COMMANDS[command_id]
         loaded = cmd.load()
         if cmd.kind == "draccus":
-            _schema_cache[command_id] = build_schema(loaded)
+            schema = build_schema(loaded)
+            if cmd.form_fields is not None:
+                schema = restrict_schema(schema, cmd.form_fields)
+            _schema_cache[command_id] = schema
         else:
             _schema_cache[command_id] = build_argparse_schema(loaded)
     return _schema_cache[command_id]

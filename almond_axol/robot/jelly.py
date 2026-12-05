@@ -68,6 +68,7 @@ import struct
 import subprocess
 import time
 from dataclasses import dataclass, replace
+from typing import Any
 from pathlib import Path
 
 from ..constants import CAN_BASE
@@ -75,6 +76,7 @@ from ..rt.link import find_binary
 from .battery import BatteryStatus
 from .lift import (
     DOWN,
+    JOG_DEADMAN_S,
     JOG_SPEED,
     STOP,
     UP,
@@ -416,6 +418,35 @@ def _iface_exists(channel: str) -> bool:
     return (_SYS_NET / channel).exists()
 
 
+def drive_settings(cfg: JellyConfig) -> dict[str, Any]:
+    """The stick and drive settings in use, for each episode's ``jelly`` metadata.
+
+    What a reader needs to turn ``/teleop/joy`` into the command Jelly was
+    asked for, and that command into speeds: the configured values and the
+    fixed stick constants. The recorder adds the full stick speeds
+    (:func:`almond_axol.recording.mcap.recorder.jelly_metadata`).
+    """
+    return {
+        "deadzone": cfg.deadzone,
+        "stick_expo": cfg.stick_expo,
+        "max_wheel_speed_rad_s": cfg.max_speed,
+        "turn_scale": cfg.turn_scale,
+        "slew_per_s": cfg.slew,
+        "axis_snap_deg": cfg.axis_snap_deg,
+        "heading_hold": "on" if cfg.imu and cfg.yaw_hold_gain != 0.0 else "off",
+        "yaw_hold_gain": cfg.yaw_hold_gain,
+        "yaw_hold_max": cfg.yaw_hold_max,
+        "control_rate_hz": cfg.frequency,
+        "command_timeout_s": cfg.command_timeout,
+        "wheel_motor_timeout_s": cfg.can_timeout_ms / 1000.0,
+        "lift_controller_timeout_s": JOG_DEADMAN_S,
+        "lift_speed_counts_s": cfg.lift_speed,
+        "lift_stick_threshold": LIFT_STICK_THRESHOLD,
+        "stick_decide_radius": STICK_DECIDE_RADIUS,
+        "lift_stick_max_angle_deg": LIFT_STICK_MAX_ANGLE_DEG,
+    }
+
+
 def _pack_config(cfg: JellyConfig) -> bytes:
     """The ``C`` message that configures the Rust core.
 
@@ -579,6 +610,11 @@ class Jelly:
         # atomic under the GIL), consumed by the command task.
         self._target: tuple[float, float, float, int] = (0.0, 0.0, 0.0, STOP)
         self._target_time: float = 0.0
+        # The same target as one immutable record for observers (recording):
+        # (command id, monotonic issue time, vx, vy, wz, lift). The id counts
+        # set_command calls this session.
+        self._command_count = 0
+        self._command: tuple[int, float, float, float, float, int] | None = None
         # The last VR frame object mapped by apply_vr_frame. A frame that is
         # handed over twice (a poller re-reading the server's latest frame,
         # say) must not count as a fresh command.
@@ -609,6 +645,13 @@ class Jelly:
         # and awaiting re-enable, or a fault the core will not clear).
         self.linked: bool = False
         self.wheel_fault: bool = False
+        # ``{"base": ..., "lift": ...}``: the wheel motors' IDs and the base's
+        # (see almond_axol.robot.hardware_ids) and the lift board's firmware,
+        # read at the last enable; episodes record them.
+        self.hardware_ids: dict[str, Any] = {}
+        # Whether ``enable`` reads them. It adds CAN reads to every enable, so
+        # only a session that records them (an MCAP recording) turns it on.
+        self.read_hardware_ids = False
 
     @property
     def config(self) -> JellyConfig:
@@ -688,6 +731,7 @@ class Jelly:
         """Start Jelly resources; :meth:`enable` owns rollback."""
         cfg = self._config
         self._ready.clear()
+        self.hardware_ids = {}
         self.send_failed = False
         self.linked = False
         self.wheel_fault = False
@@ -729,6 +773,14 @@ class Jelly:
                     exc,
                 )
             else:
+                read_firmware = (
+                    getattr(lift, "read_firmware", None)
+                    if self.read_hardware_ids
+                    else None
+                )
+                firmware = await read_firmware() if read_firmware else {}
+                if firmware:
+                    self.hardware_ids["lift"] = dict(firmware)
                 if cfg.channel is not None and lift.channel == cfg.channel:
                     _logger.info(
                         "Jelly lift: jelly_legs shares the wheel bus %s", lift.channel
@@ -739,6 +791,13 @@ class Jelly:
 
             if not iface_up(cfg.channel):
                 bring_up_interfaces([cfg.channel])
+            # The wheel motors' IDs, before the wheel core takes the bus.
+            if self.read_hardware_ids:
+                from .hardware_ids import read_wheels
+
+                self.hardware_ids["base"] = await read_wheels(
+                    cfg.channel, [(w.name, w.motor_id) for w in WHEELS]
+                )
             self._proc = subprocess.Popen(
                 [
                     find_binary(),
@@ -917,10 +976,27 @@ class Jelly:
             # turn a malformed network/SDK value into full Jelly speed.
             self._target = (0.0, 0.0, 0.0, STOP)
             self._target_time = time.monotonic()
+            self._note_command()
             raise
 
         self._target = (vx, vy, wz, int(lift))
         self._target_time = time.monotonic()
+        self._note_command()
+
+    def _note_command(self) -> None:
+        self._command_count += 1
+        self._command = (self._command_count, self._target_time, *self._target)
+
+    @property
+    def latest_command(self) -> tuple[int, float, float, float, float, int] | None:
+        """The newest drive and lift command, or ``None`` before the first.
+
+        ``(command_id, issued_at, vx, vy, wz, lift)``: ``command_id`` counts
+        :meth:`set_command` calls this session, ``issued_at`` is when it was
+        called (:func:`time.monotonic`), the speeds are fractions of full
+        speed and ``lift`` is ``UP``, ``STOP`` or ``DOWN``.
+        """
+        return self._command
 
     def apply_vr_frame(  # noqa: ANN001
         self, frame, resetting: bool = False, box_mode: bool = False

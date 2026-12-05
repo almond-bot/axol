@@ -58,6 +58,7 @@ direction and refuses to jog again until the operator releases to STOP.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import operator
 import struct
@@ -123,8 +124,11 @@ HOME_MODE_INDEPENDENT = 1
 # Default jog speed in encoder counts/s (650 ≈ the firmware's full speed).
 JOG_SPEED = 650
 
+# The firmware's jog deadman (s): a JOG not refreshed within it stops the legs.
+JOG_DEADMAN_S = 0.3
+
 # Motion-frame stream cadence while a command source is attached (JOG or
-# STOP every tick); must stay well inside the firmware's 300 ms jog deadman.
+# STOP every tick); must stay well inside the firmware's jog deadman.
 _JOG_RESEND_S = 0.05
 # Status poll cadence (broadcast is off — see the module docstring).
 _STATUS_POLL_S = 0.2
@@ -332,6 +336,9 @@ class Lift:
         # Set by the owner while something else on the rail draws current
         # (Jelly: the wheels are turning), so the sag is not read as charge.
         self.external_load = False
+        # The board's firmware once :meth:`read_firmware` has asked:
+        # ``{"firmware": "0.9", "build_id": "0x..."}``, or empty.
+        self.firmware: dict[str, str] = {}
 
     @staticmethod
     def _validate_jog_speed(speed: int) -> int:
@@ -480,6 +487,33 @@ class Lift:
             raise
         self._task = asyncio.create_task(self._run(), name="lift-command")
         _logger.info("lift: jelly_legs driver on %s", self._channel)
+
+    async def read_firmware(self) -> dict[str, str]:
+        """Ask the board for its firmware version and build (FW_INFO) and
+        keep it in :attr:`firmware`. Empty when the board doesn't answer
+        (or runs firmware without FW_INFO); never raises. Call it after
+        :meth:`start`."""
+        from .lift_firmware import LiftFirmwareUpdater
+
+        bus = self._bus
+        if bus is None:
+            return {}
+        updater: LiftFirmwareUpdater | None = None
+        try:
+            updater = LiftFirmwareUpdater(bus)
+            info = await updater.info(timeout=0.2, retries=2)
+        except Exception:  # noqa: BLE001 - the version is informational
+            info = None
+        finally:
+            if updater is not None:
+                with contextlib.suppress(AttributeError, ValueError):
+                    bus._listeners.remove(updater._on_message)
+        self.firmware = (
+            {}
+            if info is None
+            else {"firmware": info.version, "build_id": f"0x{info.build_id:08x}"}
+        )
+        return self.firmware
 
     async def close(self) -> None:
         """Stop all motion, quiet broadcasts, and close the bus.

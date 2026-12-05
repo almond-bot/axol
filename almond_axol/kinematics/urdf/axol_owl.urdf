@@ -1061,14 +1061,14 @@
         <parent link="left_gripper" />
         <child link="left_finger_1" />
         <axis xyz="-1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-0.0330428" upper="0.0109572" />
+        <limit effort="50" velocity="0.1" lower="-0.0365428" upper="0.0109572" />
     </joint>
     <joint name="left_finger_2_joint" type="prismatic">
         <origin xyz="-0.0341078 -0.0224134 -0.0575393" rpy="1.5708 -3.75488e-12 -5.30718e-06" />
         <parent link="left_gripper" />
         <child link="left_finger_2" />
         <axis xyz="-1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-0.0330428" upper="0.0109572" />
+        <limit effort="50" velocity="0.1" lower="-0.0365428" upper="0.0109572" />
         <mimic joint="left_finger_1_joint" multiplier="1" offset="0" />
     </joint>
     <joint name="right_finger_1_joint" type="prismatic">
@@ -1076,14 +1076,14 @@
         <parent link="right_gripper" />
         <child link="right_finger_1" />
         <axis xyz="-1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-0.0330428" upper="0.0109572" />
+        <limit effort="50" velocity="0.1" lower="-0.0365428" upper="0.0109572" />
     </joint>
     <joint name="right_finger_2_joint" type="prismatic">
         <origin xyz="-0.0341076 -0.022415 -0.0575384" rpy="1.57079 7.34637e-06 -1.20392e-05" />
         <parent link="right_gripper" />
         <child link="right_finger_2" />
         <axis xyz="-1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-0.0330428" upper="0.0109572" />
+        <limit effort="50" velocity="0.1" lower="-0.0365428" upper="0.0109572" />
         <mimic joint="right_finger_1_joint" multiplier="1" offset="0" />
     </joint>
 </robot>

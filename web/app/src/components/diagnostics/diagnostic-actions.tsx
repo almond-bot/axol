@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { ArrowRight, Hand, Loader2, Play, Square, Upload, X } from "lucide-react"
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  Hand,
+  Loader2,
+  Play,
+  Square,
+  Upload,
+  X,
+} from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Label } from "@/components/ui/label"
@@ -18,7 +28,7 @@ import {
   type FormValue,
 } from "@/lib/supervisor"
 import { JOINTS, JOINT_COLORS, jointLabel, type JointName } from "@/lib/telemetry"
-import { parsePrompt } from "@/lib/prompt"
+import { parsePrompt, runOutput } from "@/lib/prompt"
 
 // Flags handled by the dashboard itself, never shown in a dialog:
 // - web_prompts: forced on so hands-on steps drive a Continue button.
@@ -126,42 +136,102 @@ function Elapsed({ since }: { since: number | null }) {
   return <span className="font-mono tabular-nums">{m > 0 ? `${m}m ${s % 60}s` : `${s}s`}</span>
 }
 
+/** How a run ended, for the run panel's result view. */
+export type RunOutcome = "finished" | "stopped" | "failed"
+
+const OUTCOME_LABEL: Record<RunOutcome, string> = {
+  finished: "Finished",
+  stopped: "Stopped",
+  failed: "Failed",
+}
+
 /**
- * Floating status panel for the run in flight — one canonical home for the
- * live output line, hands-on prompts (Continue button), and Stop, wherever
- * the run was launched from (action cards or the Motors-section buttons).
+ * Floating status panel for the run in flight: one canonical home for the
+ * run's latest line, hands-on prompts (Continue button), its output so far,
+ * and Stop, wherever the run was launched from (action cards or the
+ * Motors-section buttons). Once the run ends it stays up with the outcome and
+ * the output until closed, so the result can be read in place.
  */
 export function ActiveRunPanel({
   label,
   since,
-  line,
+  lines,
   prompt,
   busy,
+  outcome = null,
   onContinue,
   onStop,
+  onClose,
 }: {
   label: string
   since: number | null
-  line: string | null
+  /** The run's log so far. */
+  lines: string[]
   prompt: string | null
   busy: boolean
+  /** Set once the run has ended. */
+  outcome?: RunOutcome | null
   onContinue: () => void
   onStop: () => void
+  onClose?: () => void
 }) {
-  const parsed = prompt ? parsePrompt(prompt) : null
+  const output = useMemo(() => runOutput(lines), [lines])
+  const parsed = prompt && !outcome ? parsePrompt(prompt) : null
+  // The pending step is in its own box, not repeated at the end of the list.
+  const tail = output[output.length - 1]
+  const listed = parsed && tail?.step && tail.text === parsed.text ? output.slice(0, -1) : output
+  const latest = [...output].reverse().find((e) => !e.step) ?? null
+  // The output list starts open once the run has ended.
+  const [openPick, setOpenPick] = useState<boolean | null>(null)
+  const open = openPick ?? outcome != null
+  const listRef = useRef<HTMLDivElement>(null)
+  // Follow the newest line unless the operator scrolled up to read.
+  const stickRef = useRef(true)
+  useEffect(() => {
+    const el = listRef.current
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight
+  }, [listed.length, open])
+
   return (
     <Card
       className={cn(
-        "fixed right-[max(1rem,env(safe-area-inset-right))] bottom-[max(1rem,env(safe-area-inset-bottom))] left-[max(1rem,env(safe-area-inset-left))] z-40 gap-2.5 bg-[#1a1a1a] p-4 shadow-2xl sm:left-auto sm:w-80",
-        prompt ? "border-amber-400/50" : "border-emerald-400/30"
+        "fixed right-[max(1rem,env(safe-area-inset-right))] bottom-[max(1rem,env(safe-area-inset-bottom))] left-[max(1rem,env(safe-area-inset-left))] z-40 max-h-[calc(100dvh-2rem)] gap-2.5 overflow-auto bg-[#1a1a1a] p-4 shadow-2xl sm:left-auto sm:w-[26rem]",
+        outcome === "failed"
+          ? "border-red-400/50"
+          : parsed
+            ? "border-amber-400/50"
+            : outcome
+              ? "border-white/15"
+              : "border-emerald-400/30"
       )}
     >
       <div className="flex items-center gap-2">
-        <span className="size-2 animate-pulse rounded-full bg-emerald-400" />
+        <span
+          className={cn(
+            "size-2 rounded-full",
+            outcome == null && "animate-pulse bg-emerald-400",
+            outcome === "finished" && "bg-emerald-400",
+            outcome === "stopped" && "bg-white/40",
+            outcome === "failed" && "bg-red-400"
+          )}
+        />
         <span className="text-sm font-semibold text-white/90">{label}</span>
-        <span className="ml-auto text-xs text-emerald-300">
-          <Elapsed since={since} />
-        </span>
+        {outcome ? (
+          <span
+            className={cn(
+              "ml-auto text-xs",
+              outcome === "finished" && "text-emerald-300",
+              outcome === "stopped" && "text-white/50",
+              outcome === "failed" && "text-red-300"
+            )}
+          >
+            {OUTCOME_LABEL[outcome]}
+          </span>
+        ) : (
+          <span className="ml-auto text-xs text-emerald-300">
+            <Elapsed since={since} />
+          </span>
+        )}
       </div>
       {parsed ? (
         <div className="flex flex-col gap-2 rounded-lg border border-amber-400/25 bg-amber-400/[0.05] p-2.5">
@@ -178,17 +248,61 @@ export function ActiveRunPanel({
           </Button>
         </div>
       ) : (
-        line && <span className="truncate font-mono text-[0.7rem] text-white/45">{line}</span>
+        !outcome &&
+        latest && (
+          <p className="text-xs leading-relaxed break-words text-white/70">{latest.text.trim()}</p>
+        )
       )}
-      <Button
-        variant="ghost"
-        size="sm"
-        className="self-start text-white/50"
-        onClick={onStop}
-        disabled={busy}
-      >
-        <Square /> Stop
-      </Button>
+      {listed.length > 0 && (
+        <>
+          <button
+            type="button"
+            onClick={() => setOpenPick(!open)}
+            className="flex items-center gap-1 self-start text-xs text-white/45 hover:text-white/70"
+          >
+            {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+            {open ? "Hide output" : "Show output"}
+          </button>
+          {open && (
+            <div
+              ref={listRef}
+              onScroll={(e) => {
+                const el = e.currentTarget
+                stickRef.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 8
+              }}
+              className="flex max-h-64 flex-col gap-1 overflow-auto rounded-md border border-white/10 bg-black/30 p-2 font-mono text-[0.7rem] leading-relaxed"
+            >
+              {listed.map((entry, i) => (
+                <div
+                  key={i}
+                  className={cn(
+                    "flex items-start gap-1.5 break-words whitespace-pre-wrap",
+                    entry.step ? "text-amber-200/80" : "text-white/65"
+                  )}
+                >
+                  {entry.step && <Hand className="mt-0.5 size-3 shrink-0 text-amber-300/70" />}
+                  <span className="min-w-0">{entry.text}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {outcome ? (
+        <Button variant="ghost" size="sm" className="self-start text-white/50" onClick={onClose}>
+          <X /> Close
+        </Button>
+      ) : (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="self-start text-white/50"
+          onClick={onStop}
+          disabled={busy}
+        >
+          <Square /> Stop
+        </Button>
+      )}
     </Card>
   )
 }
