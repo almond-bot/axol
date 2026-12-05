@@ -49,6 +49,7 @@ import numpy as np
 
 from ...camera_calibration.file import DEFAULT_PATH as DEFAULT_CALIBRATION_PATH
 from ...robot import hardware_ids, joint_zero
+from ...robot.lift import JOG_SPEED, JOG_SPEED_ARMS_M_S
 from ...video.shm_frames import SnapshotReader, SnapshotWriter
 from .episode import FORMAT_VERSION, EpisodeRecording, iso_utc
 from .imu import ImuReceiver
@@ -739,13 +740,20 @@ def jelly_metadata(drive: dict[str, Any]) -> dict[str, Any]:
     s``, with ``s = max(1, |vx| + |vy| + turn_scale * |wz|)``: the wheel mix
     scales the command down so no wheel passes its top speed. The speeds use
     the wheel geometry the odometry uses (:mod:`.odometry`).
+
+    ``lift_speed_m_s`` is how fast the arms rise or lower while the lift
+    runs: ``lift_speed_counts_s`` scaled from the spec speed at full jog
+    speed, capped there (the firmware runs no faster). ``/base/lift`` holds
+    one stage's travel, so it changes at half this.
     """
     rim = float(drive.get("max_wheel_speed_rad_s", 0.0)) * WHEEL_RADIUS_M
     turn = min(max(float(drive.get("turn_scale", 1.0)), 0.0), 1.0)
+    lift = min(max(float(drive.get("lift_speed_counts_s", 0.0)), 0.0), JOG_SPEED)
     return {
         **drive,
         "full_speed_m_s": f"{rim * math.sqrt(2.0):.4f}",
         "full_turn_rad_s": f"{rim * turn / (math.sqrt(2.0) * WHEEL_HALF_SPACING_M):.4f}",
+        "lift_speed_m_s": f"{JOG_SPEED_ARMS_M_S * lift / JOG_SPEED:.4f}",
         "wheel_radius_m": WHEEL_RADIUS_M,
         "wheel_half_spacing_m": WHEEL_HALF_SPACING_M,
     }

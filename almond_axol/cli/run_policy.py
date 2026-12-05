@@ -2880,7 +2880,7 @@ def _run(
         if push_to_hub:
             from ..recording.hub_auth import require_hub_login
 
-            require_hub_login()
+            require_hub_login(repo_id)
 
     # Finalize the camera set before the robot opens the cameras: prune the
     # unassigned placeholder slots (at least one must be set, and should be the

@@ -175,9 +175,19 @@ def _gst_argv(
         # represent 1/fps, and that rounding breaks LeRobot's per-row timestamp
         # lookup — see H264MuxStreamingEncoder / the concat re-stamp).
         f"mp4mux trak-timescale={fps * 1000}",
-        f"filesink location={out_path} sync=false",
     ]
-    return ["gst-launch-1.0", "-q", *" ! ".join(pipeline).split()]
+    # The output path is one argv item of its own: the dataset folder is named
+    # after the repo ID, which may contain spaces, so it must not go through
+    # the whitespace split.
+    return [
+        "gst-launch-1.0",
+        "-q",
+        *" ! ".join(pipeline).split(),
+        "!",
+        "filesink",
+        f"location={out_path}",
+        "sync=false",
+    ]
 
 
 def _to_hwc_rgb_uint8(frame: "NDArray") -> "NDArray":

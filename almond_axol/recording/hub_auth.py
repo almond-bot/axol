@@ -85,15 +85,29 @@ def _token_source(token: str) -> str:
     return str(constants.HF_TOKEN_PATH)
 
 
-def require_hub_login() -> None:
-    """Fail before recording if the end-of-session upload can't authenticate.
+def require_hub_login(repo_id: str | None = None) -> None:
+    """Fail before recording if the end-of-session upload can't work.
 
-    Raises ``RuntimeError`` with what to do when there is no token, the Hub
-    rejects it, or it is read-only. A network failure only warns: the robot
-    may be offline now and online when the session ends.
+    Raises ``RuntimeError`` with what to do when ``repo_id`` isn't a name the
+    Hub accepts (a local dataset may have spaces, a Hub repo may not), there
+    is no token, the Hub rejects it, or it is read-only. A network failure
+    only warns: the robot may be offline now and online when the session ends.
     """
     from huggingface_hub import HfApi, get_token
     from huggingface_hub.errors import HfHubHTTPError
+
+    if repo_id is not None:
+        from huggingface_hub.utils import HFValidationError, validate_repo_id
+
+        try:
+            validate_repo_id(repo_id)
+        except HFValidationError as exc:
+            raise RuntimeError(
+                f'HuggingFace Hub doesn\'t accept the repo ID "{repo_id}". Use '
+                'letters, numbers, "-", "_" and "." with no spaces, and at most '
+                'one "/" (for example "my-team/task_1"), '
+                f"{_TURN_OFF}"
+            ) from exc
 
     hf = _hf_command()
     token = get_token()

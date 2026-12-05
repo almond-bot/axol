@@ -299,6 +299,7 @@ On Axol on Jelly, the `jelly` record holds the stick and drive settings the epis
 | `wheel_motor_timeout_s` | How long a wheel motor waits for a command before it turns off its torque. |
 | `lift_controller_timeout_s` | How long the lift waits for a command before its controller stops it. |
 | `lift_speed_counts_s` | The lift's speed, in encoder counts per second. The lift runs at this one speed. The default, `650`, is full speed: about 40 mm/s at the arms. |
+| `lift_speed_m_s` | How fast the arms rise or lower while the lift runs, in m/s. `/base/lift` changes at half this speed, because it holds one stage's travel. This value comes from the lift's specification, not a measurement. |
 | `lift_stick_threshold` | How far the right stick moves forward or back before the lift runs. |
 | `stick_decide_radius` | How far the right stick moves before a push picks its job: turn or lift. |
 | `lift_stick_max_angle_deg` | How close to straight forward or back a push must be to run the lift. |

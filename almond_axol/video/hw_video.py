@@ -126,6 +126,16 @@ def dataset_intra_vbr_bitrate(
     return target, int(target * _DATASET_INTRA_PEAK_MULT)
 
 
+def gst_quote(value: str) -> str:
+    """``value`` as one quoted property value for ``Gst.parse_launch``.
+
+    An unquoted value ends at the first space, so a file path with a space in
+    it (a dataset folder named after a repo ID like ``Task 1``) fails with
+    ``no element "1"``.
+    """
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _gst_argv(width: int, height: int, fps: int, bitrate: int) -> list[str]:
     """``gst-launch-1.0`` argv: BGRA on stdin -> H.264 byte stream on stdout.
 

@@ -123,6 +123,9 @@ HOME_MODE_INDEPENDENT = 1
 
 # Default jog speed in encoder counts/s (650 ≈ the firmware's full speed).
 JOG_SPEED = 650
+# How fast the arms rise or lower at JOG_SPEED (m/s, the spec figure): 610 mm
+# of travel in about 15 s. Each of the two stages moves at half this.
+JOG_SPEED_ARMS_M_S = 0.040
 
 # The firmware's jog deadman (s): a JOG not refreshed within it stops the legs.
 JOG_DEADMAN_S = 0.3

@@ -1844,7 +1844,7 @@ def _run_session(
     if push_to_hub:
         from ..recording.hub_auth import require_hub_login
 
-        require_hub_login()
+        require_hub_login(repo_id)
 
     # Flag physically-stereo ZED X before the relay/robot opens the cameras so
     # the relay and in-process fallback both use the stereo grab path. The pure

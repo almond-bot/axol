@@ -72,7 +72,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..video.hw_video import hw_h264_available
+from ..video.hw_video import gst_quote, hw_h264_available
 
 _logger = logging.getLogger(__name__)
 
@@ -394,7 +394,7 @@ class _CameraH264Muxer:
         Gst = self._gst
         mux = (
             f"mp4mux trak-timescale={self._mux_timescale} "
-            f"! filesink location={self.video_path} sync=false"
+            f"! filesink location={gst_quote(str(self.video_path))} sync=false"
         )
         pipeline = Gst.parse_launch(
             "appsrc name=src is-live=false format=time do-timestamp=false "
