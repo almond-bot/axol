@@ -689,18 +689,19 @@ class OdometryTest(unittest.TestCase):
             self.assertAlmostEqual(got[2], turn * wz / s, delta=1e-3)
 
     def test_lift_speed_in_metres_per_second(self) -> None:
-        # Full jog speed is the spec 40 mm/s at the arms; slower jogs scale
-        # with the counts, and the firmware runs no faster than full speed.
+        # Full jog speed (650 counts/s over ~11900 counts of 610 mm travel)
+        # is ~33 mm/s at the arms; slower jogs scale with the counts, and the
+        # firmware runs no faster than full speed.
         def lift(counts: int) -> str:
             cfg = JellyConfig(lift_speed=counts)
             return jelly_metadata(drive_settings(cfg))["lift_speed_m_s"]
 
-        self.assertEqual(lift(650), "0.0400")
-        self.assertEqual(lift(325), "0.0200")
-        self.assertEqual(lift(2000), "0.0400")
+        self.assertEqual(lift(650), "0.0333")
+        self.assertEqual(lift(325), "0.0167")
+        self.assertEqual(lift(2000), "0.0333")
         self.assertEqual(lift(0), "0.0000")
         self.assertEqual(
-            jelly_metadata(drive_settings(JellyConfig()))["lift_speed_m_s"], "0.0400"
+            jelly_metadata(drive_settings(JellyConfig()))["lift_speed_m_s"], "0.0333"
         )
 
     def _drive(
@@ -1463,7 +1464,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(jelly["lift_controller_timeout_s"], "0.3")
         self.assertEqual(jelly["full_speed_m_s"], "0.8980")
         self.assertEqual(jelly["full_turn_rad_s"], "2.0807")
-        self.assertEqual(jelly["lift_speed_m_s"], "0.0400")
+        self.assertEqual(jelly["lift_speed_m_s"], "0.0333")
 
     def test_renamed_topics_are_written_and_checked(self) -> None:
         self.session.topic_names = {

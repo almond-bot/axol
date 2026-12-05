@@ -123,9 +123,15 @@ HOME_MODE_INDEPENDENT = 1
 
 # Default jog speed in encoder counts/s (650 ≈ the firmware's full speed).
 JOG_SPEED = 650
-# How fast the arms rise or lower at JOG_SPEED (m/s, the spec figure): 610 mm
-# of travel in about 15 s. Each of the two stages moves at half this.
-JOG_SPEED_ARMS_M_S = 0.040
+# The homed travel in encoder counts (jelly_legs firmware: ~11900, measured
+# at the homing speed) and the height it spans at the arms: two 305 mm stages.
+TRAVEL_COUNTS = 11900
+TRAVEL_ARMS_M = 0.610
+# How fast the arms rise or lower once the legs cruise at JOG_SPEED (m/s):
+# ~33 mm/s, the full 610 mm in ~18 s. The desk legs are rated 40 mm/s, but the
+# firmware's velocity loop caps them at 650 counts/s. Each stage moves at half
+# this, and a loaded leg can run slower if its PI loop saturates the duty.
+JOG_SPEED_ARMS_M_S = TRAVEL_ARMS_M * JOG_SPEED / TRAVEL_COUNTS
 
 # The firmware's jog deadman (s): a JOG not refreshed within it stops the legs.
 JOG_DEADMAN_S = 0.3

@@ -742,8 +742,8 @@ def jelly_metadata(drive: dict[str, Any]) -> dict[str, Any]:
     the wheel geometry the odometry uses (:mod:`.odometry`).
 
     ``lift_speed_m_s`` is how fast the arms rise or lower while the lift
-    runs: ``lift_speed_counts_s`` scaled from the spec speed at full jog
-    speed, capped there (the firmware runs no faster). ``/base/lift`` holds
+    cruises: ``lift_speed_counts_s`` over the firmware's counts per metre of
+    travel, capped at full jog speed (the firmware runs no faster). ``/base/lift`` holds
     one stage's travel, so it changes at half this.
     """
     rim = float(drive.get("max_wheel_speed_rad_s", 0.0)) * WHEEL_RADIUS_M
