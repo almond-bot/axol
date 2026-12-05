@@ -300,3 +300,46 @@ def test_saved_map_hands_each_fix_to_navigation() -> None:
         localizer=_FakeLocalizer,
     )
     assert plain.nav is None
+
+
+def test_remembered_obstacles_reach_viewers_when_they_change() -> None:
+    cloud = np.array([[0, 0, 0], [1, 2, 1]], np.float32)
+    nav = FakeNav()
+    nav.obstacle_version = 0  # type: ignore[attr-defined]
+    cells = np.zeros((0, 2))
+    nav.obstacle_cells = lambda: cells  # type: ignore[attr-defined]
+    live = LiveMap(
+        MOUNT,
+        "office",
+        load_map=lambda name: SimpleNamespace(name=name, cloud=cloud),
+        localizer=_FakeLocalizer,
+        navigator=lambda *a: nav,
+    )
+    hub = LidarHub()
+    sent: list[tuple[Any, Any]] = []
+    hub._broadcast = lambda message, subs=None, droppable=True: sent.append(  # type: ignore[method-assign]
+        (message, subs)
+    )
+    viewer = SimpleNamespace(map=True, fresh=True, max_points=1000)
+    hub._subs = [viewer]  # type: ignore[list-item]
+
+    def obstacles() -> list[dict[str, Any]]:
+        out = [
+            m for m, _ in sent if isinstance(m, dict) and m.get("type") == "obstacles"
+        ]
+        sent.clear()
+        return out
+
+    # A new viewer gets them with the whole map, even when there are none.
+    hub._send_map(live)
+    assert [m["cells"] for m in obstacles()] == [[]]
+    # Nothing changed: nothing sent.
+    hub._send_map(live)
+    assert obstacles() == []
+    cells = np.array([[1.05, -0.2], [3.15, 0.4]])
+    nav.obstacle_version = 1  # type: ignore[attr-defined]
+    hub._send_map(live)
+    (message,) = obstacles()
+    assert message["cells"] == [105, -20, 315, 40]
+    assert message["size"] == 0.1
+    assert hub._nav_status(live)["obstacles"] == 0  # the fake has no layer

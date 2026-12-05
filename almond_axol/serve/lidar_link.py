@@ -21,9 +21,10 @@ Messages on the socket:
     {"type": "status", "state": "starting" | "streaming" | "error",
      "error": str | None, "shared": bool, "pointsPerSecond": float,
      "mount": {"x": .., "y": .., "z": .., "roll": .., "pitch": .., "yaw": ..},
-     "map": None | {"source": str | None, "epoch": int, "error": str | None,
-                    "state": str, "points": int, "distance": float,
-                    "full": bool}}
+     "map": None | {"source": str | None, "updating": bool, "epoch": int,
+                    "error": str | None, "state": str, "points": int,
+                    "distance": float, "full": bool, "canSave": bool,
+                    "save": None | {...}}}
 
 A viewer that connects with ``?map=1`` also gets the live map
 (:mod:`.lidar_map`), run while at least one such viewer is connected:
@@ -36,12 +37,20 @@ A viewer that connects with ``?map=1`` also gets the live map
   a viewer can draw each scan where the robot was when it was taken.
 - ``{"type": "trail", "epoch", "points": [[x, y, z], ...]}`` with each full
   map: where the robot has been.
+- ``{"type": "obstacles", "epoch", "size", "cells": [x0, y0, x1, y1, ...]}``
+  on a saved map, with each full map and whenever they change: obstacles
+  that aren't on the map, which navigation remembers and plans around
+  (:mod:`almond_axol.nav.obstacles`). Cell centres in centimetres, ``size``
+  in metres.
 
 and may send ``{"type": "map-source", "source": None | "<saved map>"}`` (a
-live map, or localize on a saved one), ``{"type": "reset-map"}`` and
-``{"type": "save-map", "name": "office", "overwrite": false}`` (save the live
-map for ``axol nav.run``). The map
-is shared, so these change it for every viewer.
+live map, or localize on a saved one), ``{"type": "update-map", "update":
+true | false}`` (on a saved map: find the robot on it, then add what it
+sees, see :mod:`.lidar_map`), ``{"type": "reset-map"}`` and ``{"type":
+"save-map", "name": "office", "overwrite": false}`` (save the live map, or
+the updated saved map, for ``axol nav.run``). Saving an update switches back
+to driving on the saved map. The map is shared, so these change it for every
+viewer.
 
 On a saved map, a running Jog session can drive the robot to a goal
 (:attr:`LiveMap.nav <.lidar_map.LiveMap.nav>`, steering through
@@ -56,8 +65,9 @@ On a saved map, a running Jog session can drive the robot to a goal
 
 The map status then carries ``"nav": {"state", "message", "goal",
 "remaining", "path": [[x, y], ...], "waypoints": [{"name", "x", "y",
-"yaw"}], "driveBlocker": str | None, "error": str | None}``, sent again
-whenever the drive's state, message or path changes.
+"yaw"}], "obstacles": int, "driveBlocker": str | None, "error": str | None}``,
+sent again whenever the drive's state, message, path or remembered obstacles
+change.
 """
 
 from __future__ import annotations
@@ -198,7 +208,7 @@ class LidarHub:
         stream_factory: Callable[..., LidarStream] = LidarStream,
         linger: float = LINGER_S,
         retry: float = RETRY_S,
-        map_factory: Callable[[np.ndarray, str | None], LiveMap] = LiveMap,
+        map_factory: Callable[..., LiveMap] = LiveMap,
     ) -> None:
         self._load_config = load_config
         self._stream_factory = stream_factory
@@ -219,6 +229,10 @@ class LidarHub:
         # The live map (see .lidar_map), on its own thread.
         self._map: LiveMap | None = None
         self._map_source: str | None = None
+        # Updating the saved map (see .lidar_map), rather than driving on it.
+        self._map_update = False
+        # Keep the last save's result through the next rebuild.
+        self._keep_save = False
         self._map_epoch = 0
         self._map_error: str | None = None
         self._map_rebuild = True
@@ -234,6 +248,7 @@ class LidarHub:
         self._autopilot: _MapAutopilot | None = None
         self._nav_error: str | None = None
         self._nav_seen: tuple[Any, ...] | None = None
+        self._obstacles_sent: int | None = None
 
     # -- viewers -----------------------------------------------------------
 
@@ -286,6 +301,14 @@ class LidarHub:
             if source == self._map_source:
                 return
             self._map_source = source
+            self._map_update = False
+        elif kind == "update-map":
+            update = message.get("update") is True
+            if update and self._map_source is None:
+                return
+            if update == self._map_update or self._map_save_request is not None:
+                return
+            self._map_update = update
         elif kind == "save-map":
             self._request_save(message.get("name"), message.get("overwrite") is True)
             return
@@ -413,6 +436,7 @@ class LidarHub:
             "remaining": round(float(st.remaining), 2),
             "path": [[round(float(x), 3), round(float(y), 3)] for x, y in shown],
             "waypoints": [w.to_json() for w in list(nav.waypoints.items)],
+            "obstacles": len(getattr(nav, "obstacles", ())),
             "driveBlocker": blocker,
             "error": self._nav_error,
         }
@@ -423,7 +447,14 @@ class LidarHub:
         if nav is None:
             return False
         st = nav.status()
-        seen = (st.state, st.message, st.goal, len(st.path), tuple(st.path[-1:]))
+        seen = (
+            st.state,
+            st.message,
+            st.goal,
+            len(st.path),
+            tuple(st.path[-1:]),
+            getattr(nav, "obstacle_version", None),
+        )
         if seen == self._nav_seen:
             return False
         self._nav_seen = seen
@@ -433,7 +464,7 @@ class LidarHub:
         from ..nav.mapping import list_maps, map_path
 
         name = name.strip() if isinstance(name, str) else ""
-        if self._map_source is not None or self._map_save_request is not None:
+        if not self._saveable() or self._map_save_request is not None:
             return
         try:
             map_path(name)
@@ -452,6 +483,10 @@ class LidarHub:
         self._broadcast(self.status(), droppable=False)
         self._map_wake.set()
 
+    def _saveable(self) -> bool:
+        """A live map, or an update of a saved one."""
+        return self._map_source is None or self._map_update
+
     def _finish_save(self, name: str, state: str, error: str | None = None) -> None:
         self._map_save = {"state": state, "name": name, "error": error}
         self._broadcast(self.status(), droppable=False)
@@ -461,7 +496,7 @@ class LidarHub:
         if request is None:
             return
         name, _ = request
-        if live is None or self._map_source is not None:
+        if live is None or not self._saveable():
             self._finish_save(name, "error", "There is no live map to save.")
             return
         try:
@@ -472,6 +507,13 @@ class LidarHub:
             return
         _logger.info("saved the live map as %s", name)
         self._finish_save(name, "saved")
+        if self._map_update:
+            # Drive on the updated map.
+            self._map_source = name
+            self._map_update = False
+            self._keep_save = True
+            self._map_rebuild = True
+            self._map_wake.set()
 
     def status(self) -> dict[str, Any]:
         stream = self._stream
@@ -495,6 +537,7 @@ class LidarHub:
         live = self._map
         info: dict[str, Any] = {
             "source": self._map_source,
+            "updating": self._map_update,
             "epoch": self._map_epoch,
             "error": self._map_error,
             "state": "starting",
@@ -506,7 +549,7 @@ class LidarHub:
         }
         if live is not None:
             info.update(live.summary())
-            info["canSave"] = self._map_source is None and live.can_save
+            info["canSave"] = self._saveable() and live.can_save
             info["nav"] = self._nav_status(live)
         elif self._map_error:
             info["state"] = "error"
@@ -629,17 +672,22 @@ class LidarHub:
     def _rebuild_map(self) -> None:
         self._map_rebuild = False
         self._map_epoch += 1
+        self._obstacles_sent = None
         self._drop_autopilot("Stopped: the map changed.")
         self._map = None
         self._map_error = None
-        if self._map_save_request is None:
+        if self._map_save_request is None and not self._keep_save:
             self._map_save = None
+        self._keep_save = False
         with self._lock:
             for sub in self._subs:
                 sub.fresh = True
         source = self._map_source
         try:
-            self._map = self._map_factory(self._mount.copy(), source)
+            if self._map_update and source is not None:
+                self._map = self._map_factory(self._mount.copy(), source, update=True)
+            else:
+                self._map = self._map_factory(self._mount.copy(), source)
         except Exception as exc:  # noqa: BLE001 - surfaced to the viewer
             _logger.info("live map: %s", exc)
             self._map_error = _map_error(exc, source)
@@ -656,6 +704,12 @@ class LidarHub:
             whole = encode_map_chunk(epoch, live.all_points(), replace=True)
             self._broadcast(whole, fresh, droppable=False)
             self._broadcast(live.trail_message(epoch), fresh, droppable=False)
+        version = getattr(live, "obstacle_version", None)
+        if version is not None and (fresh or version != self._obstacles_sent):
+            changed = version != self._obstacles_sent
+            self._obstacles_sent = version
+            message = live.obstacles_message(epoch)
+            self._broadcast(message, subs if changed else fresh, droppable=False)
         rest = [s for s in subs if s not in fresh]
         if len(new) and rest:
             chunk = encode_map_chunk(epoch, new, replace=False)

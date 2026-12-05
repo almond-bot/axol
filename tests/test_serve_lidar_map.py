@@ -143,6 +143,138 @@ def test_saved_map_draws_the_map_and_searches_again_when_lost() -> None:
     assert live.size == 2
 
 
+class _FoundAt:
+    """A localizer that finds the robot where the test says it is."""
+
+    config = SimpleNamespace(init_frames=1)
+    scans = 0
+    pose = np.eye(4)
+
+    def __init__(self, nav_map, t_base_lidar) -> None:  # noqa: ANN001
+        self.last = None
+        self.state = "initializing"
+
+    def initialize(self, frame, imu=None, guess=None):  # noqa: ANN001, ANN201
+        self.state = "ok"
+        self.last = SimpleNamespace(pose=self.pose, state="ok", match_ratio=0.9)
+        return self.last
+
+    update = initialize
+
+
+def test_updating_a_saved_map_adds_what_the_robot_sees_now(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    import os
+
+    from almond_axol.nav.waypoints import NavWaypoints
+
+    monkeypatch.setenv("ALMOND_HOME", os.path.realpath(tmp_path))
+    first = LiveMap(MOUNT)
+    lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=3)
+    for k in range(40):
+        first.update(lidar.scan(Pose2D(1.5 + 0.05 * k, 3.5, 0.0), k * 0.1))
+    first.save("hall")
+    wps = NavWaypoints.load("hall")
+    wps.set("door", Pose2D(2.0, 0.0, 0.0))
+    wps.save()
+    before = Map.load("hall")
+
+    # A cart nobody mapped, 1.5 m ahead of where the update starts.
+    world = office_world()
+    world.add_box(4.5, 3.5, 0.5, 0.5, 1.0)
+    lidar = SimLidar(world, MOUNT, points_per_frame=4000, seed=4)
+    start = Pose2D(2.5, 3.5, 0.0)
+    found = type("Found", (_FoundAt,), {"pose": planar_matrix(1.0, 0.0, 0.0)})
+    live = LiveMap(MOUNT, "hall", update=True, localizer=found)
+    assert live.updating and live.nav is None and not live.can_save
+    for k in range(30):
+        live.update(lidar.scan(Pose2D(start.x + 0.03 * k, 3.5, 0.0), k * 0.1))
+    assert live.state == "updating"
+    assert live.summary()["updating"] is True
+    # It maps on from where it was found, in the saved map's frame.
+    np.testing.assert_allclose(live.pose[:2, 3], [1.0 + 0.03 * 29, 0.0], atol=0.08)
+    assert live.can_save
+    live.save("hall")
+    after = Map.load("hall")
+    cart = (3.0, 0.0)  # (4.5, 3.5) in the office, on the map
+    assert before.grid.value_at(cart[0] - 0.24, 0.0) != OCCUPIED
+    assert OCCUPIED in [
+        after.grid.value_at(cart[0] - 0.24 + dx, dy)
+        for dx in (-0.05, 0.0, 0.05)
+        for dy in (-0.05, 0.0, 0.05)
+    ]
+    assert NavWaypoints.load("hall").names() == ["door"]
+    # Saved under a new name, the waypoints come along.
+    live.save("hall-2")
+    assert NavWaypoints.load("hall-2").names() == ["door"]
+
+
+class _FakeLive:
+    can_save = True
+    nav = None
+
+    def __init__(self, source: str | None, update: bool) -> None:
+        self.source, self.updating = source, update
+        self.saved: list[str] = []
+
+    def save(self, name: str) -> None:
+        self.saved.append(name)
+
+    def summary(self) -> dict:
+        return {"state": "ok", "points": 0, "distance": 0.0, "full": False}
+
+
+def test_hub_updates_a_saved_map_then_drives_on_it() -> None:
+    calls: list[tuple[str | None, bool]] = []
+
+    def factory(mount, source, update=False):  # noqa: ANN001, ANN202
+        calls.append((source, update))
+        return _FakeLive(source, update)
+
+    hub = LidarHub(map_factory=factory)
+    hub._broadcast = lambda *a, **k: None  # type: ignore[method-assign]
+    hub._map_thread = SimpleNamespace(is_alive=lambda: True)  # type: ignore[assignment]
+    hub._rebuild_map()
+    # A live map has nothing to update.
+    hub.command({"type": "update-map", "update": True})
+    assert not hub._map_update and not hub._map_rebuild
+
+    hub.command({"type": "map-source", "source": "office"})
+    hub._rebuild_map()
+    assert not hub._map_status()["canSave"]
+    hub.command({"type": "save-map", "name": "office", "overwrite": True})
+    assert hub._map_save_request is None  # a saved map can't be saved as is
+
+    hub.command({"type": "update-map", "update": True})
+    hub._rebuild_map()
+    assert calls[-1] == ("office", True)
+    status = hub._map_status()
+    assert status["updating"] and status["canSave"]
+    updating = hub._map
+    hub.command({"type": "save-map", "name": "office", "overwrite": True})
+    hub._do_save(updating)
+    assert updating.saved == ["office"]
+    # Saved: drive on the updated map, and keep saying it saved.
+    assert hub._map_source == "office" and not hub._map_update and hub._map_rebuild
+    hub._rebuild_map()
+    assert calls[-1] == ("office", False)
+    status = hub._map_status()
+    assert status["save"]["state"] == "saved" and not status["updating"]
+
+    # Picking another map, or stopping, ends an update without saving.
+    hub.command({"type": "update-map", "update": True})
+    hub._rebuild_map()
+    hub.command({"type": "update-map", "update": False})
+    assert not hub._map_update and hub._map_rebuild
+    hub._rebuild_map()
+    assert calls[-1] == ("office", False)
+    assert hub._map_save is None
+    hub.command({"type": "update-map", "update": True})
+    hub.command({"type": "map-source", "source": None})
+    assert not hub._map_update
+
+
 # -- the hub and the websocket --------------------------------------------
 
 

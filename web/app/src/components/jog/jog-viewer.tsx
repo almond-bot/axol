@@ -60,6 +60,7 @@ import {
 } from "@/lib/jog"
 import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
 import { MapPoints } from "@/components/lidar/map-points"
+import { ObstacleCells } from "@/components/lidar/obstacle-cells"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
 import { poseMatrix, type LidarMap, type NavStatus } from "@/lib/lidar-map"
 
@@ -403,6 +404,7 @@ function MapLayer({
   return (
     <group ref={group} matrixAutoUpdate={false} visible={false}>
       <MapPoints map={map} clip={clip} />
+      <ObstacleCells map={map} />
       <NavOverlay map={map} picking={picking} onPick={onPick} />
     </group>
   )

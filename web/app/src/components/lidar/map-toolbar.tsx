@@ -1,8 +1,8 @@
 /**
  * The lidar map's controls, shared by the Sensors page and Jog: pick the live
- * map or a saved one, reset it, and save the live map for navigation. The map
- * is shared by everyone viewing it, so these act on the same map on both
- * pages.
+ * map or a saved one, reset it, save the live map for navigation, and update
+ * a saved map with what the robot sees now. The map is shared by everyone
+ * viewing it, so these act on the same map on both pages.
  */
 import { useEffect, useState, type ReactNode } from "react"
 import { AlertTriangle, Check, Loader2 } from "lucide-react"
@@ -36,6 +36,9 @@ export function MapToolbar({
   const [mapName, setMapName] = useState("")
   const save = mapStatus?.save ?? null
   const source = mapStatus?.source ?? null
+  const updating = source !== null && (mapStatus?.updating ?? false)
+  // A live map, or an update of a saved one, can be saved.
+  const canEdit = !source || updating
   // Look again once a save adds a map.
   const savedName = save?.state === "saved" ? save.name : null
 
@@ -93,22 +96,51 @@ export function MapToolbar({
                 size="sm"
                 onClick={() => send({ type: "reset-map" })}
                 title={
-                  source
-                    ? "Search for the robot on the map again"
-                    : "Clear the map and start again from here"
+                  updating
+                    ? "Drop the changes and find the robot on the map again"
+                    : source
+                      ? "Search for the robot on the map again"
+                      : "Clear the map and start again from here"
                 }
               >
-                {source ? "Find robot" : "Reset map"}
+                {updating ? "Start over" : source ? "Find robot" : "Reset map"}
               </Button>
-              {!source && (
+              {source && !updating && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => send({ type: "update-map", update: true })}
+                  title="Add what the robot sees now to this map"
+                >
+                  Update map
+                </Button>
+              )}
+              {canEdit && (
                 <Button
                   variant="outline"
                   size="sm"
                   disabled={!mapStatus?.canSave || save?.state === "saving"}
-                  onClick={() => setNaming((v) => !v)}
+                  onClick={() => {
+                    if (updating && !mapName.trim() && source) setMapName(source)
+                    setNaming((v) => !v)
+                  }}
                   title="Save the map so the robot can navigate on it"
                 >
                   Save map
+                </Button>
+              )}
+              {updating && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={save?.state === "saving"}
+                  onClick={() => {
+                    setNaming(false)
+                    send({ type: "update-map", update: false })
+                  }}
+                  title="Drop the changes and go back to the saved map"
+                >
+                  Cancel update
                 </Button>
               )}
             </>
@@ -117,7 +149,7 @@ export function MapToolbar({
         {children}
       </div>
 
-      {enabled && !source && naming && (
+      {enabled && canEdit && naming && (
         <form
           className="flex flex-wrap items-center gap-2"
           onSubmit={(e) => {
@@ -140,12 +172,14 @@ export function MapToolbar({
             Cancel
           </Button>
           <span className="text-xs text-white/45">
-            The map starts where you last pressed Reset map.
+            {updating
+              ? "Use the same name to replace the map."
+              : "The map starts where you last pressed Reset map."}
           </span>
         </form>
       )}
 
-      {enabled && !source && save && (
+      {enabled && save && (canEdit || save.state === "saved") && (
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {save.state === "saving" && (
             <span className="flex items-center gap-1 text-white/55">
@@ -156,7 +190,9 @@ export function MapToolbar({
           {save.state === "saved" && (
             <span className="flex items-center gap-1 text-emerald-300">
               <Check className="size-3.5" />
-              Saved as {save.name}. To drive to goals on it, pick it in the map list in Jog.
+              {source === save.name
+                ? `Saved as ${save.name}.`
+                : `Saved as ${save.name}. To drive to goals on it, pick it in the map list in Jog.`}
             </span>
           )}
           {save.state === "exists" && (

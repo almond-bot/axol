@@ -11,6 +11,10 @@ it in, in one of two ways:
   ``axol nav.map``, like ``axol nav.run``, and draws that map. It also runs
   a :class:`~almond_axol.nav.session.NavSession` on each fix (:attr:`LiveMap.nav`),
   so Jog can drive the robot to a goal on the map (see ``lidar_link``).
+- **update** (``source="office", update=True``): finds the robot on the
+  saved map, then maps on from there in the saved map's frame, like a live
+  map. :meth:`LiveMap.save` saves the saved map with the new drive added
+  (see :class:`~almond_axol.nav.mapping.MapBuilder`'s ``base``).
 
 The map is kept as a set of occupied voxels (:data:`VOXEL` apart), so the
 panel only needs the voxels that are new since the last update. Viewers get
@@ -47,6 +51,8 @@ _TRAIL_STEP = 0.1
 _TRAIL_MAX = 20_000
 # Frames between attempts to find the robot again once it is lost.
 _RELOCALIZE_EVERY = 50
+# Most remembered obstacles sent to the panel.
+_OBSTACLES_MAX = 20_000
 _BIAS = 1 << 20
 _MASK = (1 << 21) - 1
 
@@ -96,7 +102,8 @@ class LiveMap:
         odometry: Builds the odometry (tests swap it).
         localizer: Builds the localizer from a loaded map (tests swap it).
         load_map: Loads a saved map by name.
-        builder: Builds the navigation map a live map can save (tests swap it).
+        builder: Builds the navigation map a live map can save (tests swap
+            it). An update calls it with ``base=`` the saved map.
         navigator: Builds the navigation for a saved map from ``(map, mount,
             localizer)``. Defaults to a ``NavSession`` when the map and
             localizer are the real ones, else none.
@@ -114,8 +121,10 @@ class LiveMap:
         load_map: Callable[[str], Any] | None = None,
         builder: Callable[[], Any] | None = None,
         navigator: Callable[[Any, np.ndarray, Any], Any] | None = None,
+        update: bool = False,
     ) -> None:
         self.source = source
+        self.updating = bool(update and source is not None)
         self.nav: Any = None
         self.voxel = voxel
         self.max_voxels = max_voxels
@@ -133,6 +142,13 @@ class LiveMap:
         self._odometry = None
         self._localizer = None
         self._builder = None
+        self._base_map: Any = None
+        self._t_base_lidar = t_base_lidar
+        self._make_odometry: Callable[[np.ndarray], Any] | None = None
+        self._make_builder: Callable[..., Any] | None = None
+        # T_map_odom once an update has found the robot.
+        self._offset: np.ndarray | None = None
+        self._mapped_pose = np.eye(4)
         if source is None:
             if odometry is None:
                 from ..nav.odometry import LidarOdometry
@@ -157,7 +173,19 @@ class LiveMap:
                 localizer = Localizer
             nav_map = load_map(source)
             self._localizer = localizer(nav_map, t_base_lidar)
-            if navigator is not None:
+            if self.updating:
+                if odometry is None:
+                    from ..nav.odometry import LidarOdometry
+
+                    odometry = LidarOdometry
+                if builder is None:
+                    from ..nav.mapping import MapBuilder
+
+                    builder = MapBuilder
+                self._base_map = nav_map
+                self._make_odometry = odometry
+                self._make_builder = builder
+            elif navigator is not None:
                 self.nav = navigator(nav_map, t_base_lidar, self._localizer)
             self._add(np.asarray(nav_map.cloud, np.float64))
 
@@ -207,19 +235,42 @@ class LiveMap:
     def update(self, frame: LidarFrame, imu: list[ImuSample] | None = None) -> None:
         """Track the robot through one frame and grow the map."""
         self.frames += 1
-        if self._localizer is not None:
+        if self._localizer is not None and self._odometry is None:
             pose = self._localize(frame, imu)
+            if self.updating and self.state == "ok":
+                # Found on the saved map: map on from here, in its frame.
+                self._odometry = self._make_odometry(self._t_base_lidar)
+                self._builder = self._make_builder(base=self._base_map)
+                self._offset = None
+                self._map_on(frame, imu, start=pose)
+                pose = self._mapped_pose
         else:
-            result = self._odometry.update(frame, imu)
-            pose = result.pose
-            self.state = "mapping"
-            self.match = float(result.inlier_ratio)
-            self._builder.add(pose, np.asarray(result.points))
-            if self._should_insert(pose):
-                self._last_insert = pose.copy()
-                pts = np.asarray(result.points, np.float64)
-                self._add(pts @ pose[:3, :3].T + pose[:3, 3])
+            self._map_on(frame, imu)
+            pose = self._mapped_pose
         self._track(pose)
+
+    def _map_on(
+        self,
+        frame: LidarFrame,
+        imu: list[ImuSample] | None,
+        start: np.ndarray | None = None,
+    ) -> None:
+        """Odometry on one frame, added to the map being built."""
+        result = self._odometry.update(frame, imu)
+        pose = np.asarray(result.pose, float)
+        if self.updating:
+            if self._offset is None:
+                base = start if start is not None else np.eye(4)
+                self._offset = np.asarray(base, float) @ np.linalg.inv(pose)
+            pose = self._offset @ pose
+        self.state = "updating" if self.updating else "mapping"
+        self.match = float(result.inlier_ratio)
+        self._builder.add(pose, np.asarray(result.points))
+        if self._should_insert(pose):
+            self._last_insert = pose.copy()
+            pts = np.asarray(result.points, np.float64)
+            self._add(pts @ pose[:3, :3].T + pose[:3, 3])
+        self._mapped_pose = pose
 
     def _localize(self, frame: LidarFrame, imu: list[ImuSample] | None) -> np.ndarray:
         from ..nav.geometry import pose2d
@@ -278,22 +329,30 @@ class LiveMap:
 
     @property
     def can_save(self) -> bool:
-        """A live map that has seen something (a saved map is already saved)."""
+        """A live map or an update that has seen something (a saved map is
+        already saved)."""
         return self._builder is not None and bool(self._builder.keyframes)
 
     def save(self, name: str) -> Path:
-        """Save the live map as a navigation map named ``name``.
+        """Save the live map, or the updated saved map, as ``name``.
 
-        Its origin is where this map started. Overwrites a map of that name;
-        the caller checks first.
+        A live map's origin is where it started; an update keeps the saved
+        map's, and its waypoints come along when saved under a new name.
+        Overwrites a map of that name; the caller checks first.
         """
         from ..nav.mapping import map_path
+        from ..nav.waypoints import NavWaypoints
         from ..recording.ownership import restore_dataset_ownership
 
         directory = map_path(name)
         if not self.can_save:
             raise ValueError("The map is empty. Drive a little, then save it.")
         path = self._builder.build(name).save(directory)
+        if self.updating and self.source and name != self.source:
+            old = NavWaypoints.load(self.source)
+            if old.items and not NavWaypoints.path_for(name).exists():
+                old.map_name = name
+                old.save()
         # The root service hands the files back to whoever owns the maps folder.
         restore_dataset_ownership(path)
         return path
@@ -312,6 +371,27 @@ class LiveMap:
             "match": None if self.match is None else round(self.match, 3),
         }
 
+    @property
+    def obstacle_version(self) -> int | None:
+        """Ticks when the navigation's remembered obstacles change; None without one."""
+        version = getattr(self.nav, "obstacle_version", None)
+        return None if version is None else int(version)
+
+    def obstacles_message(self, epoch: int) -> dict[str, Any]:
+        """Obstacles navigation remembers that aren't on the map."""
+        nav = self.nav
+        get = getattr(nav, "obstacle_cells", None)
+        cells = np.zeros((0, 2)) if get is None else np.asarray(get(), float)
+        cells = cells.reshape(-1, 2)[:_OBSTACLES_MAX]
+        size = float(getattr(getattr(nav, "planner", None), "res", 0.1))
+        return {
+            "type": "obstacles",
+            "epoch": epoch,
+            "size": round(size, 3),
+            # Cell centres, x and y in centimetres, flat.
+            "cells": np.round(cells * 100.0).astype(int).ravel().tolist(),
+        }
+
     def trail_message(self, epoch: int) -> dict[str, Any]:
         step = max(1, len(self.trail) // 5000)
         return {
@@ -323,6 +403,7 @@ class LiveMap:
     def summary(self) -> dict[str, Any]:
         return {
             "state": self.state,
+            "updating": self.updating,
             "points": self.size,
             "distance": round(self.distance, 2),
             "full": self.full,

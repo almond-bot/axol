@@ -11,7 +11,9 @@ robot itself were removed earlier, by the odometry's ``self_box``.
 Points on walls the map already has (``known``) only stop the base when they
 are within :attr:`SafetyConfig.known_margin` of the footprint. The planner
 already keeps the path clear of them, and a path past a wall or through a
-doorway would otherwise stop for the wall it is passing.
+doorway would otherwise stop for the wall it is passing. Points on obstacles
+the navigation remembers (``remembered``, see :mod:`.obstacles`) are treated
+the same way, with :attr:`SafetyConfig.remembered_margin`.
 
 This is a second line of defence behind the planner, and both are behind
 the E-Stop. It only sees what the lidar sees: low objects below the lidar's
@@ -47,6 +49,7 @@ class SafetyConfig:
                       that wall (m). Keep it at or below the gap the planner
                       leaves beside the base (``robot_radius - half_width``).
         known_margin: Clear distance kept from mapped walls (m).
+        remembered_margin: Clear distance kept from remembered obstacles (m).
     """
 
     half_length: float = 0.30
@@ -59,6 +62,7 @@ class SafetyConfig:
     min_points: int = 8
     known_tolerance: float = 0.15
     known_margin: float = 0.03
+    remembered_margin: float = 0.05
 
 
 @dataclass
@@ -79,10 +83,12 @@ class ObstacleMonitor:
         vx: float = 0.0,
         vy: float = 0.0,
         known: np.ndarray | None = None,
+        remembered: np.ndarray | None = None,
     ) -> SafetyVerdict:
         """Check one scan against the motion about to be commanded.
 
-        ``known`` marks the points that lie on walls the map already has.
+        ``known`` marks the points that lie on walls the map already has,
+        and ``remembered`` those on obstacles the planner already avoids.
         """
         cfg = self.config
         if points_base is None or len(points_base) == 0:
@@ -97,9 +103,19 @@ class ObstacleMonitor:
         dx = np.maximum(np.abs(pts[:, 0]) - cfg.half_length, 0.0)
         dy = np.maximum(np.abs(pts[:, 1]) - cfg.half_width, 0.0)
         edge = np.hypot(dx, dy)
-        new = ~mapped
-        nearest = float(edge[new].min()) if new.any() else math.inf
-        stop = np.where(mapped, edge <= cfg.known_margin, edge <= cfg.stop_margin)
+        held = (
+            np.zeros(len(pts), bool)
+            if remembered is None
+            else np.asarray(remembered)[band] & ~mapped
+        )
+        new = ~mapped & ~held
+        obstacle = ~mapped
+        nearest = float(edge[obstacle].min()) if obstacle.any() else math.inf
+        stop = np.where(
+            mapped,
+            edge <= cfg.known_margin,
+            np.where(held, edge <= cfg.remembered_margin, edge <= cfg.stop_margin),
+        )
         speed = math.hypot(vx, vy)
         if speed > 1e-3:
             # Sweep the stop zone ahead along the direction of travel.

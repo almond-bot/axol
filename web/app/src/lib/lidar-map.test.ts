@@ -5,6 +5,7 @@ import {
   mapStatusLine,
   navActive,
   parseMapChunk,
+  parseMapObstacles,
   parseMapPose,
   parseMapStatus,
   parseMapTrail,
@@ -112,6 +113,11 @@ describe("lidar map", () => {
       tone: "ok",
     })
     expect(mapStatusLine({ ...status, state: "lost", source: "office" }).tone).toBe("bad")
+    expect(mapStatusLine({ ...status, state: "updating", source: "office" })).toEqual({
+      text: "Updating the map, 12.3 m driven",
+      tone: "ok",
+    })
+    expect(parseMapStatus({ updating: true })!.updating).toBe(true)
     expect(mapStatusLine({ ...status, error: "There is no saved map named x." })).toEqual({
       text: "There is no saved map named x.",
       tone: "bad",
@@ -150,6 +156,7 @@ describe("lidar map", () => {
           ["x", 1],
         ],
         waypoints: [{ name: "bench", x: 3, y: 1, yaw: 1.57 }, { name: "no-pose" }],
+        obstacles: 4,
         driveBlocker: null,
         error: "",
       },
@@ -161,6 +168,7 @@ describe("lidar map", () => {
       remaining: 3.2,
       path: [0, 0, 1.5, 0.5],
       waypoints: [{ name: "bench", x: 3, y: 1, yaw: 1.57 }],
+      obstacles: 4,
       driveBlocker: null,
       error: null,
     })
@@ -176,5 +184,29 @@ describe("lidar map", () => {
     expect(changes).toBe(1)
     map.clear()
     expect(map.nav).toBeNull()
+  })
+
+  it("keeps the obstacles navigation remembers for the map they belong to", () => {
+    expect(parseMapObstacles({ type: "pose" })).toBeNull()
+    const parsed = parseMapObstacles({
+      type: "obstacles",
+      epoch: 2,
+      size: 0.1,
+      cells: [105, -20, 315, 40, "x", 1],
+    })!
+    expect(parsed.size).toBe(0.1)
+    expect(Array.from(parsed.cells)).toEqual([1.05, -0.2, 3.15, 0.4].map(Math.fround))
+
+    const map = new LidarMap()
+    map.apply({ epoch: 2, replace: true, positions: new Float32Array([0, 0, 0]) })
+    map.setObstacles({ ...parsed, epoch: 1 })
+    expect(map.obstacles.length).toBe(0)
+    map.setObstacles(parsed)
+    expect(map.obstacles.length).toBe(4)
+    const revision = map.obstacleRevision
+    // A new map drops them.
+    map.apply({ epoch: 3, replace: true, positions: new Float32Array(0) })
+    expect(map.obstacles.length).toBe(0)
+    expect(map.obstacleRevision).toBeGreaterThan(revision)
   })
 })

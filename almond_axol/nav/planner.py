@@ -43,6 +43,10 @@ class PlannerConfig:
         start_escape: Distance (m) around the start the robot may cross even
                       if it is closer to an obstacle than ``robot_radius``
                       (it is already there).
+        layer_clearance: Extra distance (m) beyond ``robot_radius`` the path
+                      must keep from remembered obstacles (see
+                      :meth:`Planner.set_layer`). They can be people who
+                      stood still, so they get more room than walls.
     """
 
     robot_radius: float = 0.45
@@ -50,6 +54,7 @@ class PlannerConfig:
     clearance_cost: float = 4.0
     resolution: float = 0.1
     start_escape: float = 0.4
+    layer_clearance: float = 0.15
 
 
 _NEIGHBOURS = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
@@ -74,16 +79,81 @@ class Planner:
         self.origin = (grid.origin_x, grid.origin_y)
         self.shape = (H, W)
         self._extra = np.zeros_like(self.occupied)
+        self._layer = np.zeros_like(self.occupied)
+        self.layer_distance = np.full(self.shape, np.inf)
         self._update()
 
     # -- layers ---------------------------------------------------------
 
     def _update(self) -> None:
-        blocked = self.occupied | self._extra
+        blocked = self._blocked()
         self.distance = ndimage.distance_transform_edt(~blocked) * self.res
         self.traversable = (
-            self.known_free & ~blocked & (self.distance > self.config.robot_radius)
+            self.known_free
+            & ~blocked
+            & (self.distance > self.config.robot_radius)
+            & (self.layer_distance > self._layer_radius)
         )
+
+    @property
+    def _layer_radius(self) -> float:
+        return self.config.robot_radius + self.config.layer_clearance
+
+    def _blocked(self) -> np.ndarray:
+        return self.occupied | self._extra | self._layer
+
+    def set_layer(self, mask: np.ndarray | None) -> None:
+        """Replace the remembered obstacles (an :class:`~.obstacles.ObstacleLayer`
+        on this planner's grid)."""
+        if mask is None or not mask.any():
+            self._layer[:] = False
+            self.layer_distance = np.full(self.shape, np.inf)
+        else:
+            self._layer[:] = mask
+            self.layer_distance = (
+                ndimage.distance_transform_edt(~self._layer) * self.res
+            )
+        self._update()
+
+    def near_layer(self, xy: np.ndarray, tolerance: float) -> np.ndarray:
+        """Which map-frame points lie within ``tolerance`` of a remembered obstacle."""
+        out = np.zeros(len(xy), bool)
+        if not len(xy) or not self._layer.any():
+            return out
+        r, c = self.cell(xy[:, 0], xy[:, 1])
+        ok = (r >= 0) & (r < self.shape[0]) & (c >= 0) & (c < self.shape[1])
+        # A point can sit half a cell from its cell's centre.
+        out[ok] = self.layer_distance[r[ok], c[ok]] <= tolerance + 0.5 * self.res
+        return out
+
+    def path_blocked(
+        self, path: list[tuple[float, float]], here: tuple[float, float]
+    ) -> bool:
+        """Whether a remembered obstacle now sits on the path ahead of ``here``.
+
+        The part of the path behind the robot, and the stretch within
+        :attr:`PlannerConfig.start_escape` of it, are not checked.
+        """
+        if len(path) < 2 or not self._layer.any():
+            return False
+        pts = [np.asarray(path[0], float)]
+        for a, b in zip(path, path[1:], strict=False):
+            a, b = np.asarray(a, float), np.asarray(b, float)
+            n = max(1, int(math.ceil(np.linalg.norm(b - a) / (0.5 * self.res))))
+            t = np.arange(1, n + 1)[:, None] / n
+            pts.extend(a + t * (b - a))
+        samples = np.array(pts)
+        d = np.hypot(samples[:, 0] - here[0], samples[:, 1] - here[1])
+        ahead = samples[int(np.argmin(d)) :]
+        ahead = ahead[
+            np.hypot(ahead[:, 0] - here[0], ahead[:, 1] - here[1])
+            > self.config.start_escape
+        ]
+        if not len(ahead):
+            return False
+        r, c = self.cell(ahead[:, 0], ahead[:, 1])
+        ok = (r >= 0) & (r < self.shape[0]) & (c >= 0) & (c < self.shape[1])
+        return bool((self.layer_distance[r[ok], c[ok]] <= self._layer_radius).any())
 
     def set_obstacles(self, xy: np.ndarray | None) -> None:
         """Replace the temporary obstacles (map-frame points seen live)."""
@@ -137,7 +207,7 @@ class Planner:
         esc = int(math.ceil(cfg.start_escape / self.res))
         r0, r1 = max(0, sr - esc), min(self.shape[0], sr + esc + 1)
         c0, c1 = max(0, sc - esc), min(self.shape[1], sc + esc + 1)
-        blocked = self.occupied | self._extra
+        blocked = self._blocked()
         yy, xx = np.mgrid[r0:r1, c0:c1]
         near = (yy - sr) ** 2 + (xx - sc) ** 2 <= esc**2
         ok[r0:r1, c0:c1] |= (

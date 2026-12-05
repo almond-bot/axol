@@ -63,6 +63,11 @@ export function NavControls({
         </p>
       )}
       {nav.driveBlocker && <p className="text-xs text-white/45">{nav.driveBlocker}</p>}
+      {nav.obstacles > 0 && (
+        <p className="text-xs text-white/45">
+          The robot drives around the pink squares. They mark things that aren't on the saved map.
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <Button

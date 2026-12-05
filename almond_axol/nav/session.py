@@ -39,6 +39,7 @@ from .controller import DriveCommand, DriveConfig, PathFollower
 from .geometry import Pose2D, transform_points
 from .localization import LOST, OK, Fix, Localizer, LocalizerConfig, save_last_pose
 from .mapping import Map
+from .obstacles import ObstacleLayer, ObstacleLayerConfig
 from .odometry import OdometryConfig
 from .planner import NoPath, Planner, PlannerConfig, path_length
 from .safety import ObstacleMonitor, SafetyConfig, WallField
@@ -72,6 +73,11 @@ class NavConfig:
     replan_after: float = 3.0
     give_up_after: float = 60.0
     obstacle_radius: float = 3.0
+    obstacles: ObstacleLayerConfig = field(default_factory=ObstacleLayerConfig)
+    # Remember obstacles that aren't on the map, so every plan avoids them.
+    remember_obstacles: bool = True
+    # Seconds between handing changed obstacles to the planner.
+    obstacle_update_period: float = 0.5
     # Drop the goal when the robot gets lost, instead of driving on to it
     # once it is found again.
     stop_when_lost: bool = False
@@ -118,6 +124,14 @@ class NavSession:
         self.planner = Planner(nav_map.grid, self.config.planner)
         self.monitor = ObstacleMonitor(self.config.safety)
         self.walls = WallField(nav_map.grid)
+        self.obstacles = ObstacleLayer(
+            self.planner.shape,
+            self.planner.origin,
+            self.planner.res,
+            self.config.obstacles,
+        )
+        self._layer_pushed = -1
+        self._layer_pushed_at = -math.inf
         self.waypoints = (
             NavWaypoints.load(nav_map.name) if nav_map.name else NavWaypoints("")
         )
@@ -225,19 +239,39 @@ class NavSession:
 
     def _plan(self, pose: Pose2D) -> bool:
         assert self._goal is not None
+        start, end = (pose.x, pose.y), (self._goal.pose.x, self._goal.pose.y)
         try:
-            path = self.planner.plan(
-                (pose.x, pose.y), (self._goal.pose.x, self._goal.pose.y)
-            )
+            path = self.planner.plan(start, end)
         except NoPath as exc:
-            self.path = []
-            self._follower = None
-            self.message = f"Can't reach {self._goal.name}: {exc}"
-            return False
+            path = self._plan_through_remembered(start, end)
+            if path is None:
+                self.path = []
+                self._follower = None
+                self.message = f"Can't reach {self._goal.name}: {exc}"
+                return False
         self.path = path
         self._follower = PathFollower(path, self._goal.pose.yaw, self.config.drive)
         self.message = f"Going to {self._goal.name} ({path_length(path):.1f} m)."
         return True
+
+    def _plan_through_remembered(
+        self, start: tuple[float, float], end: tuple[float, float]
+    ) -> list[tuple[float, float]] | None:
+        """A path that ignores the remembered obstacles, if only they block it.
+
+        A remembered obstacle can be a person who stopped in a doorway. The
+        robot then drives up to it and waits, as it does for anything new in
+        its way, instead of giving up on the goal.
+        """
+        if not self.obstacles.confirmed.any():
+            return None
+        self.planner.set_layer(None)
+        try:
+            return self.planner.plan(start, end)
+        except NoPath:
+            return None
+        finally:
+            self.planner.set_layer(self.obstacles.confirmed)
 
     def step(
         self,
@@ -312,6 +346,9 @@ class NavSession:
                     return None
                 self.state = DRIVING if self._goal else IDLE
                 self.message = "Localized." if not self._goal else self.message
+            known = self.walls.near_wall(points_map, self.config.safety.known_tolerance)
+            if fix.state == OK and self.config.remember_obstacles:
+                self._remember(pose, points_map, known, now)
             if self._goal is None:
                 if self.state == DRIVING:
                     self.state = IDLE
@@ -326,9 +363,20 @@ class NavSession:
 
             # Obstacle check against the motion we're about to command.
             preview = self._follower.command(pose)
-            known = self.walls.near_wall(points_map, self.config.safety.known_tolerance)
+            # Remembered obstacles get the small margin only while the path
+            # goes around them. One on the path (no way around was found)
+            # gets the full stop zone, like anything new.
+            remembered = None
+            if not self.planner.path_blocked(self.path, (pose.x, pose.y)):
+                remembered = self.planner.near_layer(
+                    points_map[:, :2], self.config.safety.known_tolerance
+                )
             verdict = self.monitor.check(
-                fix.odometry.points, preview.vx, preview.vy, known=known
+                fix.odometry.points,
+                preview.vx,
+                preview.vy,
+                known=known,
+                remembered=remembered,
             )
             self._nearest = verdict.nearest
             if verdict.stop and not preview.arrived:
@@ -375,6 +423,40 @@ class NavSession:
             self._set_command(cmd.vx, cmd.vy, cmd.wz, now)
             return cmd
 
+    def _remember(
+        self, pose: Pose2D, points_map: np.ndarray, known: np.ndarray, now: float
+    ) -> None:
+        """Add a scan to the remembered obstacles. Replan if one blocks the path."""
+        cfg = self.config
+        band = (cfg.safety.band_low, cfg.safety.band_high)
+        self.obstacles.update((pose.x, pose.y), points_map, ~known, band, now)
+        version = self.obstacles.version
+        if version == self._layer_pushed:
+            return
+        if now - self._layer_pushed_at < cfg.obstacle_update_period:
+            return
+        self._layer_pushed = version
+        self._layer_pushed_at = now
+        self.planner.set_layer(self.obstacles.confirmed)
+        if (
+            self._goal is not None
+            and self._follower is not None
+            and self.planner.path_blocked(self.path, (pose.x, pose.y))
+        ):
+            if self._plan(pose):
+                self.message = f"Found a way around. Going to {self._goal.name}."
+            else:
+                self._set_command(0.0, 0.0, 0.0, now)
+
+    def obstacle_cells(self) -> np.ndarray:
+        """The remembered obstacles' centres, ``(n, 2)`` map-frame metres."""
+        with self._lock:
+            return self.obstacles.cells()
+
+    @property
+    def obstacle_version(self) -> int:
+        return self.obstacles.version
+
     def _replan_around(self, points_map: np.ndarray, pose: Pose2D) -> None:
         cfg = self.config.safety
         z = points_map[:, 2]
@@ -384,11 +466,14 @@ class NavSession:
         )
         obstacles = points_map[near & (z >= cfg.band_low) & (z <= cfg.band_high), :2]
         self.planner.set_obstacles(obstacles)
+        waiting = self.message
         if self._plan(pose):
             self.message = f"Found a way around. Going to {self._goal.name}."
         else:
+            # No way around yet: keep waiting on the current route.
             self.planner.set_obstacles(None)
             self._follower = None
+            self.message = waiting
 
     # -- driving -----------------------------------------------------------
 

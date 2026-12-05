@@ -16,6 +16,10 @@ A loop is kept only when the registration lines the scans up well
 (:attr:`LoopConfig.min_score`), the correction is plausible, and it still
 agrees with the rest after the graph is solved. A wrong loop would bend the
 whole map, so when in doubt it is left out.
+
+When a saved map is updated, its keyframes come first and are *fixed*: the
+new drive is tied to them by loops and moves to fit them, and they stay
+where they are, so the map's frame and its waypoints don't move.
 """
 
 from __future__ import annotations
@@ -97,39 +101,64 @@ def _rel2(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def find_loops(
-    keyframes: list[Keyframe], config: LoopConfig | None = None
+    keyframes: list[Keyframe],
+    config: LoopConfig | None = None,
+    fixed: int = 0,
+    fixed_neighbours: int | None = None,
 ) -> list[Loop]:
-    """Register later keyframes against earlier ones the drive passed nearby."""
+    """Register later keyframes against earlier ones the drive passed nearby.
+
+    With ``fixed``, the first ``fixed`` keyframes are a saved map's: only
+    the drive after them is registered, against them (wherever the drive
+    passes them) or against its own earlier keyframes. ``fixed_neighbours``
+    overrides :attr:`LoopConfig.neighbours` for the saved map's keyframes.
+    """
     cfg = config or LoopConfig()
     n = len(keyframes)
-    if n < 2 * cfg.neighbours + 2:
+    if n - fixed < 1 or (fixed == 0 and n < 2 * cfg.neighbours + 2):
         return []
     poses = [kf.pose for kf in keyframes]
     xy = np.array([p[:2, 3] for p in poses])
-    travel = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+    travel = np.full(n, -np.inf)
+    new = xy[fixed:]
+    travel[fixed:] = np.concatenate(
+        [[0.0], np.cumsum(np.hypot(*np.diff(new, axis=0).T))]
+    )
     tree = cKDTree(xy)
     sg = _gicp()
     loops: list[Loop] = []
-    for j in range(0, n, max(cfg.stride, 1)):
+    for j in range(fixed, n, max(cfg.stride, 1)):
         near = [
             i
             for i in tree.query_ball_point(xy[j], cfg.radius)
-            if travel[j] - travel[i] >= cfg.min_travel
+            if i != j and travel[j] - travel[i] >= cfg.min_travel
         ]
         if not near:
             continue
         i = min(near, key=lambda k: float(np.hypot(*(xy[k] - xy[j]))))
-        loop = _register(sg, keyframes, i, j, cfg)
+        span = cfg.neighbours
+        if i < fixed and fixed_neighbours is not None:
+            span = fixed_neighbours
+        segment = (0, fixed) if i < fixed else (fixed, n)
+        loop = _register(sg, keyframes, i, j, cfg, span, segment)
         if loop is not None:
             loops.append(loop)
     return loops
 
 
 def _register(
-    sg, keyframes: list[Keyframe], i: int, j: int, cfg: LoopConfig
-) -> Loop | None:  # noqa: ANN001
+    sg,  # noqa: ANN001
+    keyframes: list[Keyframe],
+    i: int,
+    j: int,
+    cfg: LoopConfig,
+    span: int | None = None,
+    segment: tuple[int, int] | None = None,
+) -> Loop | None:
     to_i = inverse(keyframes[i].pose)
-    lo, hi = max(0, i - cfg.neighbours), min(len(keyframes), i + cfg.neighbours + 1)
+    span = cfg.neighbours if span is None else span
+    first, end = segment or (0, len(keyframes))
+    lo, hi = max(first, i - span), min(end, i + span + 1)
     target_pts = np.concatenate(
         [
             transform_points(
@@ -189,11 +218,21 @@ def _register(
 
 
 def _solve(
-    poses: np.ndarray, loops: list[Loop], cfg: LoopConfig, robust: bool
+    poses: np.ndarray,
+    loops: list[Loop],
+    cfg: LoopConfig,
+    robust: bool,
+    fixed: int = 0,
 ) -> np.ndarray:
-    """Optimize keyframe ``(x, y, yaw)`` against odometry steps and loops."""
+    """Optimize keyframe ``(x, y, yaw)`` against odometry steps and loops.
+
+    The first ``fixed`` keyframes don't move. Without any, the first
+    keyframe is held where mapping started; with some, the first free one
+    is held loosely where it was found on the saved map.
+    """
     n = len(poses)
-    odom = [(k, k + 1, _rel2(poses[k], poses[k + 1])) for k in range(n - 1)]
+    start = fixed
+    odom = [(k, k + 1, _rel2(poses[k], poses[k + 1])) for k in range(start, n - 1)]
     meas = [(lp.i, lp.j, _se2(lp.rel)) for lp in loops]
     edges = odom + meas
     w_odom = np.array(
@@ -203,51 +242,62 @@ def _solve(
         [1 / cfg.loop_sigma[0]] * 2 + [1 / math.radians(cfg.loop_sigma[1])]
     )
     weights = [w_odom] * len(odom) + [w_loop] * len(meas)
-    anchor = poses[0].copy()
+    anchor = poses[start].copy()
+    anchor_weight = 1e3 if fixed == 0 else w_loop
+    free = n - start
 
     def residuals(v: np.ndarray) -> np.ndarray:
-        p = v.reshape(n, 3)
+        p = poses.copy()
+        p[start:] = v.reshape(free, 3)
         out = np.empty(3 * len(edges) + 3)
         for k, ((a, b, z), w) in enumerate(zip(edges, weights, strict=True)):
             r = _rel2(p[a], p[b]) - z
             r[2] = math.remainder(r[2], 2 * math.pi)
             out[3 * k : 3 * k + 3] = r * w
-        # Keep the first keyframe where mapping started.
-        first = p[0] - anchor
+        # Keep the first free keyframe where it started.
+        first = p[start] - anchor
         first[2] = math.remainder(first[2], 2 * math.pi)
-        out[-3:] = first * 1e3
+        out[-3:] = first * anchor_weight
         return out
 
-    sparsity = lil_matrix((3 * len(edges) + 3, 3 * n), dtype=int)
+    sparsity = lil_matrix((3 * len(edges) + 3, 3 * free), dtype=int)
     for k, (a, b, _) in enumerate(edges):
-        sparsity[3 * k : 3 * k + 3, 3 * a : 3 * a + 3] = 1
-        sparsity[3 * k : 3 * k + 3, 3 * b : 3 * b + 3] = 1
+        for idx in (a, b):
+            if idx >= start:
+                c = 3 * (idx - start)
+                sparsity[3 * k : 3 * k + 3, c : c + 3] = 1
     sparsity[-3:, 0:3] = 1
     result = least_squares(
         residuals,
-        poses.ravel(),
+        poses[start:].ravel(),
         jac_sparsity=sparsity,
         loss="soft_l1" if robust else "linear",
         f_scale=3.0,
         x_scale="jac",
         max_nfev=200,
     )
-    return result.x.reshape(n, 3)
+    out = poses.copy()
+    out[start:] = result.x.reshape(free, 3)
+    return out
 
 
 def close_loops(
-    keyframes: list[Keyframe], config: LoopConfig | None = None
+    keyframes: list[Keyframe],
+    config: LoopConfig | None = None,
+    fixed: int = 0,
+    fixed_neighbours: int | None = None,
 ) -> tuple[list[np.ndarray], list[Loop]] | None:
     """Corrected keyframe poses and the loops used, or None when no loop held.
 
-    The keyframes themselves aren't changed.
+    The keyframes themselves aren't changed. The first ``fixed`` keyframes
+    (a saved map's) keep their poses; see :func:`find_loops`.
     """
     cfg = config or LoopConfig()
-    loops = find_loops(keyframes, cfg)
+    loops = find_loops(keyframes, cfg, fixed, fixed_neighbours)
     if not loops:
         return None
     poses = np.array([_se2(kf.pose) for kf in keyframes])
-    solved = _solve(poses, loops, cfg, robust=True)
+    solved = _solve(poses, loops, cfg, robust=True, fixed=fixed)
     # Drop loops the solved graph disagrees with, then solve without them.
     w = np.array([cfg.loop_sigma[0]] * 2 + [math.radians(cfg.loop_sigma[1])])
     kept = []
@@ -259,7 +309,7 @@ def close_loops(
     if not kept:
         return None
     if len(kept) < len(loops):
-        solved = _solve(poses, kept, cfg, robust=False)
+        solved = _solve(poses, kept, cfg, robust=False, fixed=fixed)
     _logger.info(
         "closed %d loops (%d rejected) over %d keyframes",
         len(kept),

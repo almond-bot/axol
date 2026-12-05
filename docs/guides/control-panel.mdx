@@ -366,7 +366,7 @@ The controls are in tabs:
 
 To use a game controller, plug it in, click the page and press any button on it. If the page says the controller isn't supported, move the switch on the back of a Logitech controller to the other letter (D on a Mac). Everything stops when you let go or leave the page.
 
-**Lidar map.** With a [lidar](/hardware-setup/lidar), turn on **Show map** under the 3D view to build a map while you drive Jelly. The map draws around the robot, and it is the same map the [Sensors](#sensors) page shows. The **Map**, **Reset map** and **Save map** controls work like they do on Sensors. See [Make a map](/guides/navigation#make-a-map). On a saved map, Jog can also drive the robot to a point you click or to a saved waypoint. See [Drive to waypoints](/guides/navigation#drive-to-waypoints).
+**Lidar map.** With a [lidar](/hardware-setup/lidar), turn on **Show map** under the 3D view to build a map while you drive Jelly. The map draws around the robot, and it is the same map the [Sensors](#sensors) page shows. The **Map**, **Reset map**, **Save map** and **Update map** controls work like they do on Sensors. See [Make a map](/guides/navigation#make-a-map). On a saved map, Jog can also drive the robot to a point you click or to a saved waypoint. See [Drive to waypoints](/guides/navigation#drive-to-waypoints).
 
 Press **Stop** to end the run. The arms move to the rest pose before the motors turn off. See [`jog`](/cli/jog) for the speed settings.
 
@@ -378,6 +378,9 @@ With a [lidar](/hardware-setup/lidar), the page shows a 3D map with the robot mo
 
 - **Live map** builds a map from where the robot is now, and grows it as you drive. Drive the robot with Jog or teleoperation in another tab, or build the map in Jog itself. **Reset map** clears it and starts again from where the robot is.
 - **Saved** maps are the ones made with **Save map** or [`nav.map`](/guides/navigation#make-a-map). The page finds the robot on the map, which takes a few seconds. If it can't, drive back to an area the map covers, or press **Find robot** to search again.
+- **Update map** adds what the robot sees now to a saved map, for example after furniture moved. See [Update a map](/guides/navigation#update-a-map).
+
+On a saved map, pink squares show things the robot sees that aren't on the map. When Jog drives the robot to a goal, it plans around them.
 
 The map you pick shows for everyone with the page open.
 

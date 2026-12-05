@@ -11,9 +11,17 @@ started, +z up, floor at z = 0):
   robot could hit), *free* when a scan ray crossed it or the robot drove
   over it, and *unknown* otherwise.
 
-Maps live in ``~/.almond/maps/<name>/``: ``map.npz`` (both layers),
-``map.json`` (metadata), ``map.png`` (a picture of the grid) and
-``waypoints.json`` (see :mod:`.waypoints`).
+Maps live in ``~/.almond/maps/<name>/``: ``map.npz`` (both layers, the
+drive's trajectory and its keyframes), ``map.json`` (metadata), ``map.png``
+(a picture of the grid) and ``waypoints.json`` (see :mod:`.waypoints`).
+
+A saved map can be *updated*: a :class:`MapBuilder` made with ``base=`` the
+saved map adds a new drive that started on it (see :meth:`MapBuilder.build`).
+The new drive is tied to the saved keyframes by loop closure, and where it
+saw a cell clearly, its view replaces the old one: furniture that moved
+away is cleared, and new furniture is added. The map frame doesn't move, so
+waypoints stay valid. A map saved without keyframes is updated against
+keyframes made from its cloud.
 """
 
 from __future__ import annotations
@@ -40,6 +48,13 @@ FREE = 1
 OCCUPIED = 2
 
 FORMAT_VERSION = 1
+# Saved keyframes keep their points thinned to this (m).
+_KEYFRAME_SAVE_VOXEL = 0.1
+# A map saved without keyframes gets some made from its cloud for an update:
+# one every this far along its drive (m), holding the cloud this close (m).
+_ANCHOR_SPACING = 1.5
+_ANCHOR_RADIUS = 10.0
+_ANCHOR_MAX = 300
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
@@ -84,6 +99,8 @@ class MapConfig:
         loop_closure: When the drive passes a place it saw earlier, correct
                       the drift between the two visits before saving
                       (see :mod:`.loops`).
+        update_min_passes: When updating a map, keyframes that must see
+                      through a cell to clear an obstacle the old map had.
     """
 
     resolution: float = 0.05
@@ -96,6 +113,7 @@ class MapConfig:
     min_hits: int = 1
     keyframe_frames: int = 10
     loop_closure: bool = True
+    update_min_passes: int = 2
 
 
 @dataclass
@@ -184,10 +202,18 @@ def _virtual_scan(
 
 
 class MapBuilder:
-    """Accumulate registered scans into a map (see the module docs)."""
+    """Accumulate registered scans into a map (see the module docs).
 
-    def __init__(self, config: MapConfig | None = None) -> None:
-        self.config = config or MapConfig()
+    Args:
+        config: How to build it. An update defaults to the saved map's.
+        base: A saved map this drive updates. Scans must be in its frame.
+    """
+
+    def __init__(
+        self, config: MapConfig | None = None, base: Map | None = None
+    ) -> None:
+        self.base = base
+        self.config = config or (base.config if base is not None else MapConfig())
         self.keyframes: list[Keyframe] = []
         self.trajectory: list[np.ndarray] = []
         # The keyframe each trajectory point was recorded under.
@@ -258,7 +284,11 @@ class MapBuilder:
         return self._grid(self.keyframes, traj, self.cloud())
 
     def _grid(
-        self, keyframes: list[Keyframe], traj: np.ndarray, cloud: np.ndarray
+        self,
+        keyframes: list[Keyframe],
+        traj: np.ndarray,
+        cloud: np.ndarray,
+        prior: OccupancyGrid | None = None,
     ) -> OccupancyGrid:
         cfg = self.config
         res = cfg.resolution
@@ -277,6 +307,12 @@ class MapBuilder:
         )
         lo = xy.min(axis=0) - 1.0
         hi = xy.max(axis=0) + 1.0
+        if prior is not None:
+            p_lo = np.array([prior.origin_x, prior.origin_y])
+            p_hi = p_lo + np.array(prior.shape[::-1]) * prior.resolution
+            # Line the new cells up with the old ones.
+            lo = p_lo + np.floor((np.minimum(lo, p_lo) - p_lo) / res) * res
+            hi = np.maximum(hi, p_hi)
         w, h = (np.ceil((hi - lo) / res).astype(int) + 1).tolist()
         grid = OccupancyGrid(
             np.zeros((h, w), np.uint8), res, float(lo[0]), float(lo[1])
@@ -322,12 +358,28 @@ class MapBuilder:
         yy, xx = np.mgrid[-rad : rad + 1, -rad : rad + 1]
         disk = (yy**2 + xx**2) <= rad**2
         tr, tc = grid.to_cell(traj[:, 0], traj[:, 1])
+        driven = np.zeros((h, w), bool)
         for dr, dc in zip(yy[disk], xx[disk], strict=True):
             r, c = tr + dr, tc + dc
             ok = grid.inside(r, c)
-            grid.data[r[ok], c[ok]] = FREE
-            occupied[r[ok], c[ok]] = False
+            driven[r[ok], c[ok]] = True
+        grid.data[driven] = FREE
+        occupied &= ~driven
         grid.data[occupied] = OCCUPIED
+        if prior is not None:
+            old = np.full((h, w), UNKNOWN, np.uint8)
+            r0 = int(round((prior.origin_y - grid.origin_y) / res))
+            c0 = int(round((prior.origin_x - grid.origin_x) / res))
+            ph, pw = prior.shape
+            old[r0 : r0 + ph, c0 : c0 + pw] = prior.data
+            # The new drive decides where it saw clearly; the old map elsewhere.
+            decided = (
+                occupied
+                | driven
+                | (passes >= cfg.update_min_passes)
+                | ((old == UNKNOWN) & (passes > 0))
+            )
+            grid.data = np.where(decided, grid.data, old).astype(np.uint8)
         return grid
 
     def build(self, name: str = "", config: MapConfig | None = None) -> Map:
@@ -336,6 +388,8 @@ class MapBuilder:
         The builder keeps its own keyframes as they are, so mapping can go on
         after a save.
         """
+        if self.base is not None:
+            return self._build_update(name)
         traj = np.array(self.trajectory) if self.trajectory else np.zeros((0, 3))
         keyframes, cloud = self.keyframes, None
         if self.config.loop_closure and len(self.keyframes) > 1:
@@ -350,18 +404,78 @@ class MapBuilder:
             grid=self._grid(keyframes, traj, cloud),
             trajectory=traj.astype(np.float32),
             config=config or self.config,
+            keyframes=list(keyframes),
+        )
+
+    def _build_update(self, name: str) -> Map:
+        """The saved map with this drive added (see the module docs)."""
+        base = self.base
+        assert base is not None
+        cfg = self.config
+        traj = np.array(self.trajectory) if self.trajectory else np.zeros((0, 3))
+        keyframes: list[Keyframe] = self.keyframes
+        anchors = base.keyframes or anchor_keyframes(base)
+        if cfg.loop_closure and keyframes and anchors:
+            # Made-up keyframes already hold a wide area each.
+            closed = self._closed(
+                traj, anchors, fixed_neighbours=None if base.keyframes else 0
+            )
+            if closed is not None:
+                keyframes, traj, _ = closed
+        new_cloud = (
+            voxel_downsample(
+                np.concatenate(
+                    [
+                        transform_points(kf.pose, kf.points.astype(np.float64))
+                        for kf in keyframes
+                    ]
+                ),
+                cfg.cloud_voxel,
+            )
+            if keyframes
+            else np.zeros((0, 3), np.float32)
+        )
+        grid = self._grid(keyframes, traj, new_cloud, prior=base.grid)
+        cloud = _merge_clouds(
+            base.cloud, new_cloud, grid, (cfg.band_low, cfg.band_high), cfg.cloud_voxel
+        )
+        trajectory = np.concatenate(
+            [
+                np.asarray(base.trajectory, np.float32).reshape(-1, 3),
+                traj.astype(np.float32),
+            ]
+        )
+        return Map(
+            name=name,
+            cloud=cloud,
+            grid=grid,
+            trajectory=trajectory,
+            config=cfg,
+            keyframes=list(base.keyframes) + list(keyframes),
         )
 
     def _closed(
-        self, traj: np.ndarray
+        self,
+        traj: np.ndarray,
+        anchors: list[Keyframe] | None = None,
+        fixed_neighbours: int | None = None,
     ) -> tuple[list[Keyframe], np.ndarray, np.ndarray] | None:
-        """Keyframes, trajectory and cloud with loops closed, or None."""
+        """Keyframes, trajectory and cloud with loops closed, or None.
+
+        ``anchors`` are a saved map's keyframes the drive is tied to; they
+        don't move, and only this builder's keyframes come back.
+        """
         from .loops import close_loops
 
-        result = close_loops(self.keyframes)
+        anchors = anchors or []
+        result = close_loops(
+            anchors + self.keyframes,
+            fixed=len(anchors),
+            fixed_neighbours=fixed_neighbours,
+        )
         if result is None:
             return None
-        poses, _ = result
+        poses = result[0][len(anchors) :]
         keyframes = [
             Keyframe(pose, kf.points, kf.frames)
             for kf, pose in zip(self.keyframes, poses, strict=True)
@@ -389,6 +503,64 @@ class MapBuilder:
         return keyframes, moved, cloud
 
 
+def _merge_clouds(
+    old: np.ndarray,
+    new: np.ndarray,
+    grid: OccupancyGrid,
+    band: tuple[float, float],
+    voxel: float,
+) -> np.ndarray:
+    """The old cloud without obstacles the update cleared, plus the new one."""
+    old = np.asarray(old, np.float64).reshape(-1, 3)
+    if len(old):
+        z = old[:, 2]
+        r, c = grid.to_cell(old[:, 0], old[:, 1])
+        ok = grid.inside(r, c)
+        cleared = np.zeros(len(old), bool)
+        cleared[ok] = grid.data[r[ok], c[ok]] == FREE
+        old = old[~((z >= band[0]) & (z <= band[1]) & cleared)]
+    parts = [p for p in (old, np.asarray(new, np.float64).reshape(-1, 3)) if len(p)]
+    if not parts:
+        return np.zeros((0, 3), np.float32)
+    return voxel_downsample(np.concatenate(parts), voxel)
+
+
+def anchor_keyframes(base: Map) -> list[Keyframe]:
+    """Keyframes made from a saved map's cloud, along the drive that made it.
+
+    For updating a map saved without keyframes: each holds the cloud around
+    a point on the old drive, so loop closure can tie a new drive to it.
+    """
+    from scipy.spatial import cKDTree
+
+    cloud = np.asarray(base.cloud, np.float64).reshape(-1, 3)
+    if not len(cloud):
+        return []
+    traj = np.asarray(base.trajectory, np.float64).reshape(-1, 3)
+    if not len(traj):
+        traj = np.zeros((1, 3))
+    travel = np.concatenate(
+        [[0.0], np.cumsum(np.hypot(*np.diff(traj[:, :2], axis=0).T))]
+    )
+    spacing = max(_ANCHOR_SPACING, float(travel[-1]) / _ANCHOR_MAX)
+    picks = [0]
+    for k in range(1, len(traj)):
+        if travel[k] - travel[picks[-1]] >= spacing:
+            picks.append(k)
+    tree = cKDTree(cloud[:, :2])
+    out = []
+    for k in picks:
+        x, y, z = traj[k]
+        near = tree.query_ball_point((x, y), _ANCHOR_RADIUS)
+        if len(near) < 500:
+            continue
+        pose = np.eye(4)
+        pose[:3, 3] = (x, y, z)
+        pts = voxel_downsample(cloud[near] - (x, y, z), _KEYFRAME_SAVE_VOXEL)
+        out.append(Keyframe(pose, pts))
+    return out
+
+
 def _level(pose: np.ndarray) -> np.ndarray:
     """Rotation-only part of ``pose`` with yaw removed (levels a base-frame scan)."""
     p2 = pose2d(pose)
@@ -408,6 +580,8 @@ class Map:
     trajectory: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), np.float32))
     config: MapConfig = field(default_factory=MapConfig)
     created: float = field(default_factory=time.time)
+    # The drive's keyframes (map frame), kept so the map can be updated.
+    keyframes: list[Keyframe] = field(default_factory=list)
 
     @property
     def start(self) -> Pose2D:
@@ -425,6 +599,7 @@ class Map:
             cloud=self.cloud.astype(np.float32),
             grid=self.grid.data,
             trajectory=self.trajectory.astype(np.float32),
+            **_pack_keyframes(self.keyframes),
         )
         secure_atomic_write_bytes(d / "map.npz", buf.getvalue())
         meta = {
@@ -454,6 +629,7 @@ class Map:
             )
         with np.load(d / "map.npz") as z:
             cloud, data, traj = z["cloud"], z["grid"], z["trajectory"]
+            keyframes = _unpack_keyframes(z)
         known = MapConfig.__dataclass_fields__
         cfg = MapConfig(
             **{k: v for k, v in meta.get("config", {}).items() if k in known}
@@ -468,7 +644,39 @@ class Map:
             traj,
             cfg,
             float(meta.get("created", 0)),
+            keyframes,
         )
+
+
+def _pack_keyframes(keyframes: list[Keyframe]) -> dict[str, np.ndarray]:
+    """Keyframes as compact arrays: points thinned, in int16 centimetres."""
+    if not keyframes:
+        return {}
+    pts = [
+        voxel_downsample(np.asarray(kf.points, np.float64), _KEYFRAME_SAVE_VOXEL)
+        for kf in keyframes
+    ]
+    cm = np.round(np.concatenate(pts) * 100.0)
+    return {
+        "keyframe_poses": np.array([kf.pose[:3] for kf in keyframes], np.float64),
+        "keyframe_sizes": np.array([len(p) for p in pts], np.int32),
+        "keyframe_frames": np.array([kf.frames for kf in keyframes], np.int32),
+        "keyframe_points": np.clip(cm, -32767, 32767).astype(np.int16),
+    }
+
+
+def _unpack_keyframes(z) -> list[Keyframe]:  # noqa: ANN001 - an NpzFile
+    if "keyframe_poses" not in z.files:
+        return []
+    poses, sizes = z["keyframe_poses"], z["keyframe_sizes"]
+    frames, cm = z["keyframe_frames"], z["keyframe_points"]
+    points = np.split(cm.astype(np.float32) / 100.0, np.cumsum(sizes)[:-1])
+    out = []
+    for pose34, pts, n in zip(poses, points, frames, strict=True):
+        pose = np.eye(4)
+        pose[:3] = pose34
+        out.append(Keyframe(pose, pts.reshape(-1, 3), int(n)))
+    return out
 
 
 def _write_png(path: Path, rgb: np.ndarray) -> None:

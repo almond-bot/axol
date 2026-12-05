@@ -59,9 +59,37 @@ You can make a map from the control panel or from a terminal. Either way, drive 
 
 Drive back through areas you already mapped, and finish at the starting spot. When you save, the map lines up each place you passed more than once. This keeps walls from coming out doubled or bent on a long drive.
 
-Map an empty space if you can. A cell counts as an obstacle when the lidar saw something there at a height the robot could hit. People who walked through while you mapped are mostly removed, but objects that stood still for a while stay in the map. Map again after you move furniture.
+Map an empty space if you can. A cell counts as an obstacle when the lidar saw something there at a height the robot could hit. People who walked through while you mapped are mostly removed, but objects that stood still for a while stay in the map. After you move furniture, [update the map](#update-a-map).
 
 The map is saved in `~/.almond/maps/office/`. `map.png` is a picture of it: white is clear floor, black is an obstacle, and grey is unexplored.
+
+## Update a map
+
+When furniture moves, update the map instead of making a new one. Its waypoints stay where they are.
+
+<Steps>
+  <Step title="Open the map">
+    In [Jog](/guides/control-panel#jog), turn on **Show map** and choose your map in **Map**. Keep the robot still until the status says **On the map**.
+  </Step>
+  <Step title="Start the update">
+    Press **Update map**. The status says **Updating the map**.
+  </Step>
+  <Step title="Drive past what changed">
+    Drive slowly past each place that changed. Start and finish in areas that didn't change, so the update lines up with the map.
+  </Step>
+  <Step title="Save it">
+    Press **Save map**. The map's name is filled in. Press **Save**, then **Replace it**. The robot then finds itself on the updated map.
+  </Step>
+</Steps>
+
+Where the robot saw a place clearly, the update replaces what the map had there. Furniture that moved away is removed, and new furniture is added. The rest of the map stays as it was.
+
+| Control | What it does |
+|---|---|
+| **Start over** | Drop the changes and find the robot on the map again. |
+| **Cancel update** | Drop the changes and go back to the map. |
+
+To keep the old map, save the update under a new name. The new map gets a copy of the waypoints.
 
 ## Drive to waypoints
 
@@ -127,7 +155,9 @@ axol nav.goto office bench dock --loop
 
 - The robot plans the shortest route that keeps it 0.45 m from obstacles, and keeps to the middle of doorways and corridors.
 - It drives at up to 0.3 m/s. Change this with `--speed`, up to 0.7 m/s.
-- It stops for anything in its way that isn't on the map, such as a person or a box. After 3 seconds it looks for a way around. After 60 seconds it gives up.
+- It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Every route then keeps 0.6 m from them. In Jog's map and on the Sensors page, they show as pink squares.
+- It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map or press **Find robot**. The saved map doesn't change.
+- It stops for anything that appears in its way, such as a person. After 3 seconds it looks for a way around. After 60 seconds it gives up.
 - It slows to half speed when something is within 0.7 m of the base.
 - It stops if it can no longer match its scan to the map. The status shows **Not localized**.
 

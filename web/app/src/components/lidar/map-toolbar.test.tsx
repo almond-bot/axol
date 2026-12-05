@@ -30,6 +30,7 @@ afterEach(() => {
 function status(save: MapSave | null = null): LidarMapStatus {
   return {
     source: null,
+    updating: false,
     epoch: 1,
     error: null,
     state: "mapping",
@@ -91,5 +92,57 @@ describe("MapToolbar", () => {
     await render({ ...status(), source: "office", state: "ok", canSave: false })
     expect(button("Save map")).toBeUndefined()
     expect(button("Find robot")).toBeDefined()
+  })
+
+  it("updates a saved map and saves it under its own name", async () => {
+    const send = await render({ ...status(), source: "office", state: "ok", canSave: false })
+    await act(async () => button("Update map")!.click())
+    expect(send).toHaveBeenCalledWith({ type: "update-map", update: true })
+
+    const updating = { ...status(), source: "office", updating: true, state: "updating" as const }
+    await render(updating, send)
+    expect(button("Update map")).toBeUndefined()
+    expect(button("Start over")).toBeDefined()
+    await act(async () => button("Save map")!.click())
+    const input = container.querySelector<HTMLInputElement>('[aria-label="Map name"]')!
+    expect(input.value).toBe("office")
+    expect(container.textContent).toContain("Use the same name to replace the map.")
+    await act(async () => button("Save")!.click())
+    expect(send).toHaveBeenCalledWith({ type: "save-map", name: "office", overwrite: false })
+
+    await render(
+      {
+        ...updating,
+        save: { state: "exists", name: "office", error: "There is already a map named office." },
+      },
+      send
+    )
+    await act(async () => button("Replace it")!.click())
+    expect(send).toHaveBeenCalledWith({ type: "save-map", name: "office", overwrite: true })
+
+    // Saved: back on the saved map, which says so.
+    await render(
+      {
+        ...status({ state: "saved", name: "office", error: null }),
+        source: "office",
+        state: "ok",
+        canSave: false,
+      },
+      send
+    )
+    expect(container.textContent).toContain("Saved as office.")
+    expect(container.textContent).not.toContain("pick it in the map list")
+    expect(button("Update map")).toBeDefined()
+  })
+
+  it("drops an update", async () => {
+    const send = await render({
+      ...status(),
+      source: "office",
+      updating: true,
+      state: "updating",
+    })
+    await act(async () => button("Cancel update")!.click())
+    expect(send).toHaveBeenCalledWith({ type: "update-map", update: false })
   })
 })

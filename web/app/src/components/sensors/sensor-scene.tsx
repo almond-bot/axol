@@ -30,6 +30,7 @@ import {
 import { useUrdfRobot } from "@/components/settings/urdf-robot"
 import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
 import { MapPoints } from "@/components/lidar/map-points"
+import { ObstacleCells } from "@/components/lidar/obstacle-cells"
 import { useJointPose } from "@/components/lidar/joint-push"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
 import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
@@ -279,6 +280,7 @@ export function SensorScene({
       />
       <group rotation={[-Math.PI / 2, 0, 0]}>
         {useMap && showMap && <MapPoints map={map} clip={clip} />}
+        {useMap && showMap && <ObstacleCells map={map} />}
         {useMap && <Trail map={map} />}
         {/* On a map, each scan is drawn where it was taken. */}
         {mapEpoch !== null && <LidarPoints cloud={cloud} settings={settings} mapEpoch={mapEpoch} />}

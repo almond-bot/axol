@@ -7,6 +7,7 @@ import {
   parseMapChunk,
   parseMapPose,
   parseMapStatus,
+  parseMapObstacles,
   parseMapTrail,
   type LidarMapStatus,
 } from "@/lib/lidar-map"
@@ -47,6 +48,7 @@ export function useLidarConfigured(): boolean | null {
 export type LidarMapCommand =
   | { type: "map-source"; source: string | null }
   | { type: "reset-map" }
+  | { type: "update-map"; update: boolean }
   | { type: "save-map"; name: string; overwrite: boolean }
   | { type: "nav-goto"; x: number; y: number }
   | { type: "nav-goto"; waypoint: string }
@@ -113,6 +115,11 @@ export function useLidarStream(
               map.setPose(pose)
               if (pose.seq !== null) cloud.setPose(pose.seq, pose.epoch, pose.m)
             }
+            return
+          }
+          if (raw.type === "obstacles") {
+            const obstacles = parseMapObstacles(raw)
+            if (obstacles) map.setObstacles(obstacles)
             return
           }
           if (raw.type === "trail") {

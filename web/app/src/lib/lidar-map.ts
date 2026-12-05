@@ -7,10 +7,14 @@
 import { type Matrix4 } from "three"
 import { heightColor } from "@/lib/lidar"
 
-/** What the map is doing: building (`mapping`), or finding the robot on a saved map. */
+/**
+ * What the map is doing: building (`mapping`), finding the robot on a saved
+ * map, or adding to a saved map (`updating`).
+ */
 export type LidarMapState =
   | "starting"
   | "mapping"
+  | "updating"
   | "initializing"
   | "ok"
   | "weak"
@@ -20,6 +24,8 @@ export type LidarMapState =
 export interface LidarMapStatus {
   /** The saved map shown, or null for a live map. */
   source: string | null
+  /** Adding what the robot sees now to the saved map. */
+  updating: boolean
   epoch: number
   error: string | null
   state: LidarMapState
@@ -29,7 +35,7 @@ export interface LidarMapStatus {
   distance: number
   /** The map reached its size limit and stopped growing. */
   full: boolean
-  /** A live map with something in it, which Save map can save. */
+  /** A live map or an update with something in it, which Save map can save. */
   canSave: boolean
   /** The last Save map on this map, or null. */
   save: MapSave | null
@@ -60,6 +66,8 @@ export interface NavStatus {
   /** The planned path, x and y per point, in the map frame. */
   path: number[]
   waypoints: NavWaypoint[]
+  /** Obstacles that aren't on the map, which the robot plans around. */
+  obstacles: number
   /** Why the robot can't drive to a goal now, or null when it can. */
   driveBlocker: string | null
   /** The last request's problem, or null. */
@@ -101,6 +109,7 @@ export function parseNavStatus(raw: unknown): NavStatus | null {
     remaining: finite(n.remaining) ? n.remaining : 0,
     path,
     waypoints,
+    obstacles: finite(n.obstacles) ? n.obstacles : 0,
     driveBlocker: text(n.driveBlocker),
     error: text(n.error),
   }
@@ -129,6 +138,7 @@ function parseSave(raw: unknown): MapSave | null {
 const STATES = new Set<LidarMapState>([
   "starting",
   "mapping",
+  "updating",
   "initializing",
   "ok",
   "weak",
@@ -142,6 +152,7 @@ export function parseMapStatus(raw: unknown): LidarMapStatus | null {
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0)
   return {
     source: typeof m.source === "string" && m.source ? m.source : null,
+    updating: m.updating === true,
     epoch: num(m.epoch),
     error: typeof m.error === "string" && m.error ? m.error : null,
     state: STATES.has(m.state as LidarMapState) ? (m.state as LidarMapState) : "starting",
@@ -169,6 +180,11 @@ export function mapStatusLine(status: LidarMapStatus | null): {
     case "mapping":
       return {
         text: `Mapping, ${status.distance.toFixed(1)} m driven, ${size}${status.full ? " (full)" : ""}`,
+        tone: "ok",
+      }
+    case "updating":
+      return {
+        text: `Updating the map, ${status.distance.toFixed(1)} m driven${status.full ? " (full)" : ""}`,
         tone: "ok",
       }
     case "ok":
@@ -257,6 +273,40 @@ export function parseMapTrail(raw: unknown): { epoch: number; points: number[] }
   return { epoch: typeof msg.epoch === "number" ? msg.epoch : 0, points }
 }
 
+/**
+ * Obstacles that aren't on the saved map, which navigation remembers and
+ * plans around (server: `almond_axol/nav/obstacles.py`).
+ */
+export interface MapObstacles {
+  epoch: number
+  /** Cell size, metres. */
+  size: number
+  /** Cell centres, x and y per cell, metres in the map frame. */
+  cells: Float32Array
+}
+
+export function parseMapObstacles(raw: unknown): MapObstacles | null {
+  if (!raw || typeof raw !== "object") return null
+  const msg = raw as Record<string, unknown>
+  if (msg.type !== "obstacles" || !Array.isArray(msg.cells)) return null
+  const flat = msg.cells
+  const n = Math.floor(flat.length / 2)
+  const cells = new Float32Array(n * 2)
+  let k = 0
+  for (let i = 0; i < n; i++) {
+    const x = flat[2 * i]
+    const y = flat[2 * i + 1]
+    if (!finite(x) || !finite(y)) continue
+    cells[k++] = x / 100
+    cells[k++] = y / 100
+  }
+  return {
+    epoch: finite(msg.epoch) ? msg.epoch : 0,
+    size: finite(msg.size) && msg.size > 0 ? msg.size : 0.1,
+    cells: cells.slice(0, k),
+  }
+}
+
 const TRAIL_STEP = 0.1
 
 /**
@@ -277,6 +327,11 @@ export class LidarMap {
   pose: MapPose | null = null
   /** The drive to a goal, for the 3D view's path and waypoints. */
   nav: NavStatus | null = null
+  /** Remembered obstacles' centres, x and y per cell (see {@link MapObstacles}). */
+  obstacles: Float32Array = new Float32Array(0)
+  obstacleSize = 0.1
+  /** Ticks when the obstacles change. */
+  obstacleRevision = 0
   private listeners = new Set<() => void>()
 
   subscribe(fn: () => void): () => void {
@@ -310,6 +365,7 @@ export class LidarMap {
       this.count = 0
       this.trail = []
       this.pose = null
+      this.dropObstacles()
       this.generation++
     } else if (chunk.epoch !== this.epoch) {
       return
@@ -329,6 +385,20 @@ export class LidarMap {
     if (JSON.stringify(nav) === JSON.stringify(this.nav)) return
     this.nav = nav
     this.changed()
+  }
+
+  setObstacles(obstacles: MapObstacles) {
+    if (obstacles.epoch !== this.epoch) return
+    this.obstacles = obstacles.cells
+    this.obstacleSize = obstacles.size
+    this.obstacleRevision++
+    this.changed()
+  }
+
+  private dropObstacles() {
+    if (this.obstacles.length === 0) return
+    this.obstacles = new Float32Array(0)
+    this.obstacleRevision++
   }
 
   setTrail(epoch: number, points: number[]) {
@@ -353,6 +423,7 @@ export class LidarMap {
     this.trail = []
     this.pose = null
     this.nav = null
+    this.dropObstacles()
     this.generation++
     this.changed()
   }

@@ -31,6 +31,7 @@ function nav(overrides: Partial<NavStatus> = {}): NavStatus {
       { name: "bench", x: 3, y: 1, yaw: 0 },
       { name: "dock", x: 0, y: 0, yaw: 0 },
     ],
+    obstacles: 0,
     driveBlocker: null,
     error: null,
     ...overrides,
@@ -114,5 +115,14 @@ describe("NavControls", () => {
     expect(button("Pick goal")!.disabled).toBe(true)
     expect(button("Go")!.disabled).toBe(true)
     expect(button("Delete")!.disabled).toBe(true)
+  })
+
+  it("explains the pink squares only when there are some", async () => {
+    await render(nav())
+    expect(container.textContent).not.toContain("pink squares")
+    await render(nav({ obstacles: 3 }))
+    expect(container.textContent).toContain(
+      "The robot drives around the pink squares. They mark things that aren't on the saved map."
+    )
   })
 })
