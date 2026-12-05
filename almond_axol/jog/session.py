@@ -63,10 +63,11 @@ _logger = logging.getLogger(__name__)
 # Seconds without a hold command before the page counts as gone. The page
 # sends one every 50 ms; this rides out a dropped frame or two.
 HOLD_TIMEOUT_S = 0.25
-# Seconds without the page before navigation gives up its goal. A shorter
-# gap (a garbage collection, a busy server) only pauses the base. Jelly
-# counts its link as lost after the same time.
-NAV_LINK_GRACE_S = 1.0
+# Seconds without the page before navigation gives up its goal. The base
+# stops as soon as the page goes quiet (no command is sent, so Jelly's own
+# timeout stops it), so this only decides whether the drive resumes when a
+# flaky link (Wi-Fi without antennas, a busy server) comes back.
+NAV_LINK_GRACE_S = 5.0
 # A plan is refused at execute time if any arm joint has moved further than
 # this from where the plan starts.
 PLAN_START_TOLERANCE_RAD = 0.02

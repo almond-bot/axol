@@ -1064,8 +1064,10 @@ class JogAutopilotTest(unittest.TestCase):
             # straighten it, navigation's command must arrive as sent.
             pilot = _FakeAutopilot((0.3, 0.05, 0.1))
             session.set_autopilot(pilot)
-            # No page connected: a dead source stops navigation.
-            self.assertTrue(_wait(lambda: not pilot.navigating))
+            # No page connected: a dead source stops navigation (once the
+            # grace for a flaky link is over; shortened here).
+            with patch("almond_axol.jog.session.NAV_LINK_GRACE_S", 0.2):
+                self.assertTrue(_wait(lambda: not pilot.navigating))
             self.assertEqual(
                 pilot.messages, ["Stopped: the page lost its link to Jog."]
             )
