@@ -35,13 +35,14 @@ from almond_axol.nav.mapping import (
     UNKNOWN,
     Map,
     MapBuilder,
+    OccupancyGrid,
     list_maps,
     map_path,
     voxel_downsample,
 )
 from almond_axol.nav.odometry import LidarOdometry, crop_box
 from almond_axol.nav.planner import NoPath, Planner, path_length
-from almond_axol.nav.safety import ObstacleMonitor
+from almond_axol.nav.safety import ObstacleMonitor, WallField
 from almond_axol.nav.session import (
     ARRIVED,
     BLOCKED,
@@ -385,6 +386,31 @@ class SafetyTest(unittest.TestCase):
         self.assertFalse(mon.check(ahead, vx=-0.3).stop)
         self.assertFalse(mon.check(np.array([[0.45, 0, 0.5]] * 3)).stop)  # noise
 
+    def test_mapped_walls_only_stop_at_contact(self) -> None:
+        mon = ObstacleMonitor()
+        known = np.ones(10, bool)
+        beside = np.array([[0.0, 0.5, 0.5]] * 10)  # 20 cm from the side
+        self.assertTrue(mon.check(beside, vx=0.3).stop)
+        # Passing a wall the map has, or driving toward one the path turns
+        # away from, is the planner's business.
+        self.assertFalse(mon.check(beside, vx=0.3, known=known).stop)
+        ahead = np.array([[0.7, 0.0, 0.5]] * 10)
+        verdict = mon.check(ahead, vx=0.3, known=known)
+        self.assertFalse(verdict.stop)
+        self.assertFalse(verdict.slow)
+        self.assertEqual(verdict.nearest, math.inf)
+        touching = np.array([[0.32, 0.0, 0.5]] * 10)
+        self.assertTrue(mon.check(touching, known=known).stop)
+
+    def test_wall_field_marks_points_on_mapped_walls(self) -> None:
+        grid = OccupancyGrid(np.full((40, 40), FREE, np.uint8), 0.05, 0.0, 0.0)
+        grid.data[:, 20] = OCCUPIED  # a wall along x = 1.0..1.05
+        field = WallField(grid)
+        pts = np.array([[1.02, 1.0], [1.18, 1.0], [1.5, 1.0], [5.0, 5.0]])
+        np.testing.assert_array_equal(
+            field.near_wall(pts, 0.15), [True, True, False, False]
+        )
+
 
 class WaypointsTest(_TempHome):
     def test_set_save_load_remove(self) -> None:
@@ -471,6 +497,37 @@ class SessionTest(_TempHome):
         self.assertIn(BLOCKED, states)
         # It stopped short of the box (box face at x=3.35; base half-length 0.3).
         self.assertLess(base.pose.x, 3.35 - 0.3)
+
+    def _squeeze_past_the_shelf(self, config: NavConfig | None = None) -> list[str]:
+        # The shelf and the room's wall leave a 1 m gap, and the base is
+        # 0.6 m wide, so both walls pass within 20 cm of its sides.
+        m = office_map()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=6000, seed=7)
+        start = Pose2D(1.8, 0.55, 0.0)
+        base = SimBase(start)
+        session = NavSession(m, MOUNT, config=config, initial_pose=world_to_map(start))
+        goal = world_to_map(Pose2D(4.2, 0.55, 0.0))
+        states: list[str] = []
+
+        def watch(k: int, s: NavSession) -> None:
+            if k == s.localizer.config.init_frames - 1:
+                s.goto([goal])
+            states.append(s.status().state)
+
+        st = _run(session, base, lidar, 300, on_step=watch)
+        states.append(st.state)
+        return states
+
+    def test_passes_close_to_mapped_walls_without_stopping(self) -> None:
+        states = self._squeeze_past_the_shelf()
+        self.assertEqual(states[-1], ARRIVED)
+        self.assertNotIn(BLOCKED, states)
+
+    def test_treating_mapped_walls_as_obstacles_blocks_the_gap(self) -> None:
+        # The case above, if every point counted as a new obstacle.
+        cfg = NavConfig()
+        cfg.safety.known_tolerance = -1.0
+        self.assertIn(BLOCKED, self._squeeze_past_the_shelf(cfg))
 
     def test_follows_fixes_from_an_outside_localizer(self) -> None:
         # The control panel's live map localizes on its own and hands each

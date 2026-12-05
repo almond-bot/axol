@@ -41,7 +41,7 @@ from .localization import LOST, OK, Fix, Localizer, LocalizerConfig, save_last_p
 from .mapping import Map
 from .odometry import OdometryConfig
 from .planner import NoPath, Planner, PlannerConfig, path_length
-from .safety import ObstacleMonitor, SafetyConfig
+from .safety import ObstacleMonitor, SafetyConfig, WallField
 from .waypoints import NavWaypoints
 
 _logger = logging.getLogger(__name__)
@@ -117,6 +117,7 @@ class NavSession:
         )
         self.planner = Planner(nav_map.grid, self.config.planner)
         self.monitor = ObstacleMonitor(self.config.safety)
+        self.walls = WallField(nav_map.grid)
         self.waypoints = (
             NavWaypoints.load(nav_map.name) if nav_map.name else NavWaypoints("")
         )
@@ -325,7 +326,10 @@ class NavSession:
 
             # Obstacle check against the motion we're about to command.
             preview = self._follower.command(pose)
-            verdict = self.monitor.check(fix.odometry.points, preview.vx, preview.vy)
+            known = self.walls.near_wall(points_map, self.config.safety.known_tolerance)
+            verdict = self.monitor.check(
+                fix.odometry.points, preview.vx, preview.vy, known=known
+            )
             self._nearest = verdict.nearest
             if verdict.stop and not preview.arrived:
                 self._set_command(0.0, 0.0, 0.0, now)
@@ -350,7 +354,7 @@ class NavSession:
                     and now - self._last_replan > self.config.replan_after
                 ):
                     self._last_replan = now
-                    self._replan_around(points_map, pose)
+                    self._replan_around(points_map[~known], pose)
                 return None
             if self._blocked_since is not None:
                 self._blocked_since = None
