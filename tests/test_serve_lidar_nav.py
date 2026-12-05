@@ -32,6 +32,10 @@ class FakeNav:
         self.waypoints.set("bench", Pose2D(3.0, 1.0, 0.0))
         self.waypoints.save = lambda: None  # type: ignore[method-assign]
         self.followed: list[Any] = []
+        self.base_speed: tuple[float, float] | None = None
+
+    def set_base_speed(self, linear: float, angular: float) -> None:
+        self.base_speed = (linear, angular)
 
     @property
     def navigating(self) -> bool:
@@ -72,6 +76,9 @@ class FakeSession:
         self.blocker = blocker
         self.autopilot: Any = None
         self.cleared: list[Any] = []
+
+    def base_speed(self) -> tuple[float, float] | None:
+        return (1.8, 4.2)
 
     def navigation_blocker(self) -> str | None:
         return self.blocker
@@ -144,6 +151,8 @@ def test_a_clicked_point_drives_there_facing_the_way_it_travels(
     assert goal.yaw == pytest.approx(math.pi / 2)
     assert isinstance(session.autopilot, _MapAutopilot)
     assert session.autopilot.nav is nav
+    # Commands are scaled to the Jelly that Jog drives.
+    assert nav.base_speed == (1.8, 4.2)
 
     # Bad coordinates are ignored.
     hub.command({"type": "nav-goto", "x": float("nan"), "y": 0.0})

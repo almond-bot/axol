@@ -122,6 +122,13 @@ def run(args: argparse.Namespace) -> None:
         drive = None if args.no_drive else _open_jelly()
         if drive is None and not args.no_drive:
             print("Jelly isn't connected to this computer, so the robot won't drive.")
+        elif drive is not None:
+            from ...jog.sim import full_speed
+
+            # Commands go out normalized: scale them to this Jelly's top speeds.
+            drive_cfg.base_max_linear, drive_cfg.base_max_angular = full_speed(
+                drive.config
+            )
 
     session = NavSession(
         nav_map,

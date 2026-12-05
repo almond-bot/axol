@@ -204,6 +204,18 @@ class NavSession:
 
     # -- per-frame logic -------------------------------------------------
 
+    def set_base_speed(self, linear: float, angular: float) -> None:
+        """Set the base's speed (m/s) and turn rate (rad/s) at a full command.
+
+        Commands are sent normalized, so these must match the base that
+        drives, or every speed and turn comes out scaled by the mismatch.
+        """
+        if not (linear > 0.0 and angular > 0.0):
+            raise ValueError("base speeds must be positive")
+        with self._lock:
+            self.config.drive.base_max_linear = float(linear)
+            self.config.drive.base_max_angular = float(angular)
+
     def _set_command(
         self, vx: float, vy: float, wz: float, now: float | None = None
     ) -> None:

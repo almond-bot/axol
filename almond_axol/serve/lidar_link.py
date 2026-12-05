@@ -371,6 +371,10 @@ class LidarHub:
         except JogError as exc:
             return str(exc)
         self._autopilot = autopilot
+        # Commands go out normalized: scale them to this Jelly's top speeds.
+        speed = session.base_speed()
+        if speed is not None:
+            nav.set_base_speed(*speed)
         nav.goto([target])
         return None
 

@@ -244,6 +244,12 @@ class FollowerTest(unittest.TestCase):
             math.radians(cfg.yaw_tolerance + 1),
         )
 
+    def test_commands_scale_to_the_base_that_drives(self) -> None:
+        cfg = DriveConfig()
+        self.assertAlmostEqual(cfg.normalize(0.35, 0.0, 0.0)[0], 0.5)
+        cfg.base_max_linear, cfg.base_max_angular = 1.75, 4.0
+        np.testing.assert_allclose(cfg.normalize(0.35, 0.0, 0.8), (0.2, 0.0, 0.2))
+
     def test_normalize_clamps(self) -> None:
         cfg = DriveConfig(base_max_linear=0.5, base_max_angular=1.0)
         self.assertEqual(cfg.normalize(1.0, -0.25, 3.0), (1.0, -0.5, 1.0))
@@ -381,6 +387,12 @@ class SessionTest(_TempHome):
             if session.status().state == ARRIVED:
                 break
         self.assertEqual(session.status().state, ARRIVED, session.status().message)
+        session.set_base_speed(1.75, 4.0)
+        np.testing.assert_allclose(
+            session.config.drive.normalize(0.35, 0.0, 0.8), (0.2, 0.0, 0.2)
+        )
+        with self.assertRaises(ValueError):
+            session.set_base_speed(0.0, 4.0)
         self.assertLess(math.hypot(base.pose.x - 4.5, base.pose.y - 3.5), 0.12)
         self.assertIsNone(session.drive_command(t))
 

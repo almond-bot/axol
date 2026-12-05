@@ -115,6 +115,7 @@ class JogBackend(Protocol):
         ...
 
     def lift_state(self) -> dict[str, Any] | None: ...
+    def base_speed(self) -> tuple[float, float] | None: ...
     def base_state(self) -> dict[str, Any] | None: ...
 
 
@@ -373,6 +374,10 @@ class JogSession:
         if not backend.has_base:
             return "Jelly's wheels aren't connected, so the robot can't drive."
         return None
+
+    def base_speed(self) -> tuple[float, float] | None:
+        """The base's speed (m/s) and turn rate (rad/s) at a full command."""
+        return self._backend.base_speed()
 
     def set_autopilot(self, autopilot: BaseAutopilot) -> None:
         """Let ``autopilot`` steer the base (see the module docs).

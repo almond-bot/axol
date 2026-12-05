@@ -9,7 +9,14 @@ import numpy as np
 
 from ..robot.jelly import JellyConfig
 from ..robot.lift import JOG_SPEED
-from .sim import LIFT_FULL_TRAVEL_S, BaseSim, LiftSim, body_velocity, snap_to_axes
+from .sim import (
+    LIFT_FULL_TRAVEL_S,
+    BaseSim,
+    LiftSim,
+    body_velocity,
+    full_speed,
+    snap_to_axes,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -81,6 +88,9 @@ class SimBackend:
             self.lift.step(0 if command is None else command[3], dt)
         if self.has_base:
             self.base.step(None if command is None else command[:3], dt, exact=exact)
+
+    def base_speed(self) -> tuple[float, float] | None:
+        return full_speed(self.base.config) if self.has_base else None
 
     def lift_state(self) -> dict[str, Any] | None:
         if not self.has_lift:
@@ -226,6 +236,12 @@ class HardwareBackend:
                 y + float(bx * s + by * c) * dt,
                 float(np.remainder(yaw + bw * dt + np.pi, 2 * np.pi) - np.pi),
             ]
+
+    def base_speed(self) -> tuple[float, float] | None:
+        """Speed (m/s) and turn rate (rad/s) at a full command, with Jelly."""
+        if self._jelly is None:
+            return None
+        return full_speed(self._jelly.config)
 
     def lift_state(self) -> dict[str, Any] | None:
         if not self.has_lift:

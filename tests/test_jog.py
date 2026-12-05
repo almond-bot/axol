@@ -1010,6 +1010,17 @@ class _FakeAutopilot:
 
 
 class JogAutopilotTest(unittest.TestCase):
+    def test_base_speed_is_jellys_full_command(self) -> None:
+        # 20 rad/s wheels of 63 mm radius at 45 degrees: about 1.8 m/s.
+        jelly = _FakeJelly()
+        session = JogSession(HardwareBackend(_FakeAxol(), jelly), _FakePlanner)
+        linear, angular = session.base_speed()
+        self.assertAlmostEqual(linear, 1.79, places=2)
+        self.assertAlmostEqual(angular, 4.15, places=2)
+        self.assertEqual(SimBackend("mobile").base_speed(), (linear, angular))
+        self.assertIsNone(SimBackend("classic").base_speed())
+        self.assertIsNone(HardwareBackend(_FakeAxol(), None).base_speed())
+
     def test_sim_jog_refuses_navigation(self) -> None:
         session = JogSession(SimBackend("mobile"), _FakePlanner, rate=200.0)
         self.assertIn("Sim", session.navigation_blocker())

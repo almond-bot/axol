@@ -124,6 +124,11 @@ def body_velocity(
     )
 
 
+def full_speed(cfg: JellyConfig) -> tuple[float, float]:
+    """The base's speed (m/s) and turn rate (rad/s) at a full command."""
+    return body_velocity(1.0, 0.0, 0.0, cfg)[0], body_velocity(0.0, 0.0, 1.0, cfg)[2]
+
+
 @dataclass
 class BaseSim:
     """Kinematic model of the Jelly base in the floor plane.
