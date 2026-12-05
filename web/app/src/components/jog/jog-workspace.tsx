@@ -38,6 +38,7 @@ import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
 import { LidarControls } from "@/components/lidar/lidar-controls"
 import { MapToolbar } from "@/components/lidar/map-toolbar"
+import { NavControls } from "@/components/lidar/nav-controls"
 import { useLidarConfigured, useLidarStream } from "@/lib/lidar-stream"
 import {
   lidarStatusLine,
@@ -535,6 +536,25 @@ export default function JogWorkspace({
     send: sendMap,
   } = useLidarStream(lidarAvailable && lidarOn, 12000, { map: mapOn })
   const lidarMount = lidarStatus.mount
+  // Driving to goals on a saved map: the next click on the map picks one.
+  const nav = lidarAvailable && lidarOn && mapOn ? (mapStatus?.nav ?? null) : null
+  const [pickRequested, setPickRequested] = useState(false)
+  const picking = pickRequested && nav !== null && nav.driveBlocker === null
+  const pickGoal = useCallback(
+    (x: number, y: number) => {
+      sendMap({ type: "nav-goto", x, y })
+      setPickRequested(false)
+    },
+    [sendMap]
+  )
+  useEffect(() => {
+    if (!picking) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPickRequested(false)
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [picking])
   const jogLidar = useMemo(
     () =>
       lidarAvailable && lidarOn
@@ -543,9 +563,21 @@ export default function JogWorkspace({
             settings: lidarSettings,
             mount: lidarMount,
             map: mapOn ? lidarMap : null,
+            picking,
+            onPick: pickGoal,
           }
         : null,
-    [lidarAvailable, lidarOn, lidarCloud, lidarSettings, lidarMount, mapOn, lidarMap]
+    [
+      lidarAvailable,
+      lidarOn,
+      lidarCloud,
+      lidarSettings,
+      lidarMount,
+      mapOn,
+      lidarMap,
+      picking,
+      pickGoal,
+    ]
   )
   const lidarLine = lidarStatusLine(lidarStatus)
   const mapLine = mapStatusLine(mapStatus)
@@ -809,7 +841,8 @@ export default function JogWorkspace({
           <div
             className={cn(
               "relative",
-              running ? "h-[clamp(420px,72vh,1000px)]" : "h-[clamp(420px,64vh,680px)]"
+              running ? "h-[clamp(420px,72vh,1000px)]" : "h-[clamp(420px,64vh,680px)]",
+              picking && "cursor-crosshair"
             )}
           >
             <Suspense
@@ -933,6 +966,17 @@ export default function JogWorkspace({
                   </label>
                   {mapOn && (
                     <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
+                  )}
+                  {nav && (
+                    <NavControls
+                      nav={nav}
+                      send={sendMap}
+                      picking={picking}
+                      onPickingChange={setPickRequested}
+                    />
+                  )}
+                  {mapOn && canDrive && mapStatus && !mapStatus.source && (
+                    <p className="text-xs text-white/45">To drive to goals, pick a saved map.</p>
                   )}
                 </div>
               )}

@@ -33,6 +33,77 @@ export interface LidarMapStatus {
   canSave: boolean
   /** The last Save map on this map, or null. */
   save: MapSave | null
+  /** Driving to goals, on a saved map; null on a live map. */
+  nav: NavStatus | null
+}
+
+/** A named place on a saved map, in metres and radians in the map frame. */
+export interface NavWaypoint {
+  name: string
+  x: number
+  y: number
+  yaw: number
+}
+
+/**
+ * Driving to a goal on a saved map (server: `NavSession`, through
+ * `almond_axol/serve/lidar_link.py`).
+ */
+export interface NavStatus {
+  /** `idle`, `driving`, `blocked`, `arrived`, `failed`, `stopped`, `localizing` or `not localized`. */
+  state: string
+  /** What the robot is doing, for the operator. */
+  message: string
+  goal: string | null
+  /** Metres left to the goal while driving. */
+  remaining: number
+  /** The planned path, x and y per point, in the map frame. */
+  path: number[]
+  waypoints: NavWaypoint[]
+  /** Why the robot can't drive to a goal now, or null when it can. */
+  driveBlocker: string | null
+  /** The last request's problem, or null. */
+  error: string | null
+}
+
+/** A drive in progress, which Stop ends. */
+export function navActive(nav: NavStatus | null): boolean {
+  return nav !== null && (nav.state === "driving" || nav.state === "blocked")
+}
+
+function finite(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v)
+}
+
+export function parseNavStatus(raw: unknown): NavStatus | null {
+  if (!raw || typeof raw !== "object") return null
+  const n = raw as Record<string, unknown>
+  const text = (v: unknown) => (typeof v === "string" && v ? v : null)
+  const path: number[] = []
+  if (Array.isArray(n.path)) {
+    for (const p of n.path) {
+      if (Array.isArray(p) && p.length === 2 && finite(p[0]) && finite(p[1])) path.push(p[0], p[1])
+    }
+  }
+  const waypoints: NavWaypoint[] = []
+  if (Array.isArray(n.waypoints)) {
+    for (const w of n.waypoints) {
+      if (!w || typeof w !== "object") continue
+      const { name, x, y, yaw } = w as Record<string, unknown>
+      if (typeof name === "string" && finite(x) && finite(y))
+        waypoints.push({ name, x, y, yaw: finite(yaw) ? yaw : 0 })
+    }
+  }
+  return {
+    state: typeof n.state === "string" ? n.state : "localizing",
+    message: typeof n.message === "string" ? n.message : "",
+    goal: text(n.goal),
+    remaining: finite(n.remaining) ? n.remaining : 0,
+    path,
+    waypoints,
+    driveBlocker: text(n.driveBlocker),
+    error: text(n.error),
+  }
 }
 
 /** Saving the live map for navigation. `exists`: a map has that name already. */
@@ -79,6 +150,7 @@ export function parseMapStatus(raw: unknown): LidarMapStatus | null {
     full: m.full === true,
     canSave: m.canSave === true,
     save: parseSave(m.save),
+    nav: parseNavStatus(m.nav),
   }
 }
 
@@ -203,6 +275,8 @@ export class LidarMap {
   generation = 0
   trail: number[] = []
   pose: MapPose | null = null
+  /** The drive to a goal, for the 3D view's path and waypoints. */
+  nav: NavStatus | null = null
   private listeners = new Set<() => void>()
 
   subscribe(fn: () => void): () => void {
@@ -251,6 +325,12 @@ export class LidarMap {
     this.changed()
   }
 
+  setNav(nav: NavStatus | null) {
+    if (JSON.stringify(nav) === JSON.stringify(this.nav)) return
+    this.nav = nav
+    this.changed()
+  }
+
   setTrail(epoch: number, points: number[]) {
     if (epoch !== this.epoch) return
     this.trail = points
@@ -272,6 +352,7 @@ export class LidarMap {
     this.count = 0
     this.trail = []
     this.pose = null
+    this.nav = null
     this.generation++
     this.changed()
   }

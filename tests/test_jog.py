@@ -992,6 +992,92 @@ class _FakeJelly:
         self.body_cmd = (vx, vy, wz)
 
 
+class _FakeAutopilot:
+    """Navigation that drives a fixed command until someone takes over."""
+
+    def __init__(self, command: tuple[float, float, float]) -> None:
+        self.command = command
+        self.navigating = True
+        self.messages: list[str] = []
+
+    def base_command(self, now: float) -> tuple[float, float, float] | None:
+        return self.command if self.navigating else None
+
+    def take_over(self, message: str) -> None:
+        if self.navigating:
+            self.messages.append(message)
+        self.navigating = False
+
+
+class JogAutopilotTest(unittest.TestCase):
+    def test_sim_jog_refuses_navigation(self) -> None:
+        session = JogSession(SimBackend("mobile"), _FakePlanner, rate=200.0)
+        self.assertIn("Sim", session.navigation_blocker())
+        with self.assertRaises(JogError):
+            session.set_autopilot(_FakeAutopilot((0.1, 0.0, 0.0)))
+
+    def test_navigation_drives_only_while_the_page_holds_nothing(self) -> None:
+        jelly = _FakeJelly()
+        session = JogSession(
+            HardwareBackend(_FakeAxol(), jelly, snap_deg=15.0),
+            _FakePlanner,
+            rate=200.0,
+        )
+        thread, stop = _start(session)
+        try:
+            self.assertIsNone(session.navigation_blocker())
+            # 9.5 degrees off the x axis: the drive controls' snap would
+            # straighten it, navigation's command must arrive as sent.
+            pilot = _FakeAutopilot((0.3, 0.05, 0.1))
+            session.set_autopilot(pilot)
+            # No page connected: a dead source stops navigation.
+            self.assertTrue(_wait(lambda: not pilot.navigating))
+            self.assertEqual(
+                pilot.messages, ["Stopped: the page lost its link to Jog."]
+            )
+            self.assertEqual(jelly.commands, [])
+
+            pilot = _FakeAutopilot((0.3, 0.05, 0.1))
+            session.hold(0.0, 0.0, 0.0, 0)
+            session.set_autopilot(pilot)
+
+            def idle_page_sees(command: tuple[float, ...]) -> bool:
+                session.hold(0.0, 0.0, 0.0, 0)
+                return bool(jelly.commands) and jelly.commands[-1] == command
+
+            self.assertTrue(_wait(lambda: idle_page_sees((0.3, 0.05, 0.1, 0))))
+            # Touching a control takes over, and the drive controls snap.
+            session.hold(0.3, 0.05, 0.0, 0)
+            self.assertTrue(_wait(lambda: not pilot.navigating))
+            self.assertEqual(pilot.messages, ["Stopped: you took over the controls."])
+            self.assertTrue(_wait(lambda: jelly.commands[-1][1] == 0.0))
+            vx, vy, wz, lift = jelly.commands[-1]
+            self.assertAlmostEqual(vx, math.hypot(0.3, 0.05))
+
+            # Stopping Jog stops a drive in progress.
+            pilot = _FakeAutopilot((0.2, 0.0, 0.0))
+            session.release()
+            session.set_autopilot(pilot)
+        finally:
+            stop.set()
+            thread.join(5)
+        self.assertIn("Stopped: Jog stopped.", pilot.messages)
+
+    def test_a_new_goal_replaces_the_old_driver(self) -> None:
+        session = JogSession(
+            HardwareBackend(_FakeAxol(), _FakeJelly()), _FakePlanner, rate=200.0
+        )
+        session._backend._jelly_open = True
+        first, second = _FakeAutopilot((0.1, 0, 0)), _FakeAutopilot((0.2, 0, 0))
+        session.set_autopilot(first)
+        session.set_autopilot(second)
+        self.assertEqual(first.messages, ["Stopped: another goal took over."])
+        session.clear_autopilot(first)  # not the one steering: no change
+        self.assertIs(session._autopilot, second)
+        session.clear_autopilot(second)
+        self.assertIsNone(session._autopilot)
+
+
 class HardwareBackendTest(unittest.TestCase):
     def test_session_holds_the_measured_pose_and_feeds_jelly(self) -> None:
         axol, jelly = _FakeAxol(), _FakeJelly()

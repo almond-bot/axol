@@ -18,6 +18,11 @@ from other threads, with three kinds of request:
 - **Execution** (:meth:`JogSession.execute` / :meth:`JogSession.cancel`):
   stream a plan's trajectory to the arms. It is refused when the arms have
   moved since planning.
+- **Navigation** (:meth:`JogSession.set_autopilot`): a
+  :class:`BaseAutopilot` (the control panel's map, driving to a goal) steers
+  the base while a page is connected and holding nothing. Holding any
+  control, a page that stops sending, or the session ending stops it: the
+  operator always wins.
 
 The arms are always streamed a command at the loop rate (the hold pose, or
 the jog, when nothing is executing), which keeps the realtime core's
@@ -95,12 +100,34 @@ class JogBackend(Protocol):
         ...
 
     async def send_arms(self, left: np.ndarray, right: np.ndarray) -> None: ...
-    def drive(self, command: tuple[float, float, float, int] | None, dt: float) -> None:
-        """Forward this tick's base and lift command; None is a dead source."""
+    def drive(
+        self,
+        command: tuple[float, float, float, int] | None,
+        dt: float,
+        *,
+        exact: bool = False,
+    ) -> None:
+        """Forward this tick's base and lift command; None is a dead source.
+
+        ``exact`` marks a computed command (navigation) that skips the axis
+        snap meant for the drive controls.
+        """
         ...
 
     def lift_state(self) -> dict[str, Any] | None: ...
     def base_state(self) -> dict[str, Any] | None: ...
+
+
+class BaseAutopilot(Protocol):
+    """Something that steers the base on its own, such as navigation."""
+
+    def base_command(self, now: float) -> tuple[float, float, float] | None:
+        """The normalized ``(vx, vy, wz)`` to send now; None when not driving."""
+        ...
+
+    def take_over(self, message: str) -> None:
+        """Stop driving (the operator took over, or Jog is going away)."""
+        ...
 
 
 _NO_TWIST = (0.0,) * 6
@@ -249,6 +276,7 @@ class JogSession:
         # Per arm: (the arms' pose it was solved from, the last preview's
         # solution), the seed for the next preview and plan of that arm.
         self._preview_seed: dict[Arm, tuple[np.ndarray, np.ndarray]] = {}
+        self._autopilot: BaseAutopilot | None = None
         self._stop = threading.Event()
 
     # -- planner -----------------------------------------------------------
@@ -336,6 +364,53 @@ class JogSession:
                 max(0.0, min(1.0, float(speed))),
             ),
         )
+
+    def navigation_blocker(self) -> str | None:
+        """Why the base can't navigate now, or None when it can."""
+        backend = self._backend
+        if backend.mode != "hardware":
+            return "Navigation drives the real robot. Turn off Sim and start Jog again."
+        if not backend.has_base:
+            return "Jelly's wheels aren't connected, so the robot can't drive."
+        return None
+
+    def set_autopilot(self, autopilot: BaseAutopilot) -> None:
+        """Let ``autopilot`` steer the base (see the module docs).
+
+        Raises :class:`JogError` when the base can't navigate.
+        """
+        blocker = self.navigation_blocker()
+        if blocker is not None:
+            raise JogError(blocker)
+        with self._lock:
+            previous, self._autopilot = self._autopilot, autopilot
+        if previous is not None and previous is not autopilot:
+            previous.take_over("Stopped: another goal took over.")
+
+    def clear_autopilot(self, autopilot: BaseAutopilot) -> None:
+        """Stop listening to ``autopilot``, if it is the one steering."""
+        with self._lock:
+            if self._autopilot is autopilot:
+                self._autopilot = None
+
+    def _base_command(
+        self, hold: HoldCommand | None, now: float
+    ) -> tuple[tuple[float, float, float, int] | None, bool]:
+        """This tick's base and lift command, and whether navigation set it."""
+        with self._lock:
+            autopilot = self._autopilot
+        if autopilot is None:
+            return (None if hold is None else hold.base), False
+        if hold is None:
+            autopilot.take_over("Stopped: the page lost its link to Jog.")
+            return None, False
+        if hold.engaged:
+            autopilot.take_over("Stopped: you took over the controls.")
+            return hold.base, False
+        command = autopilot.base_command(now)
+        if command is None:
+            return hold.base, False
+        return (*command, hold.lift), True
 
     def release(self, source: str = "page") -> None:
         """``source`` let go of every control."""
@@ -653,7 +728,11 @@ class JogSession:
                     hold = self._effective_hold(started)
                 # A late tick moves the arms at most two ticks' worth.
                 await self._step_arms(hold, min(elapsed, 2.0 * dt))
-                backend.drive(None if hold is None else hold.base, elapsed)
+                base, navigating = self._base_command(hold, started)
+                if navigating:
+                    backend.drive(base, elapsed, exact=True)
+                else:
+                    backend.drive(base, elapsed)
                 if tick % max(1, round(self._rate / 15)) == 0:
                     self._refresh_tips()
                 tick += 1
@@ -661,6 +740,10 @@ class JogSession:
                 await asyncio.sleep(max(0.0, dt - spent))
         finally:
             _set_active(None)
+            with self._lock:
+                autopilot, self._autopilot = self._autopilot, None
+            if autopilot is not None:
+                autopilot.take_over("Stopped: Jog stopped.")
             backend.drive(None, 0.0)
             try:
                 await self._park()

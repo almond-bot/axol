@@ -63,6 +63,39 @@ The map is saved in `~/.almond/maps/office/`. `map.png` is a picture of it: whit
 
 ## Drive to waypoints
 
+You can send the robot to a goal from the control panel or from a terminal.
+
+### From the control panel
+
+<Steps>
+  <Step title="Start Jog">
+    Open [Jog](/guides/control-panel#jog) on the **Operations** page, turn off **Sim** and press **Start**. Under the 3D view, turn on **Show map** and choose your map in **Map**.
+  </Step>
+  <Step title="Let the robot find itself">
+    The status says **On the map** once the robot knows where it is. If it says it is lost, press **Find robot**, or drive the robot into an area on the map.
+  </Step>
+  <Step title="Send it somewhere">
+    Press **Pick goal**, then click the map where the robot should go. The planned path shows in green and the robot drives along it. To go to a saved place, choose it in **Waypoint** and press **Go**.
+  </Step>
+</Steps>
+
+| Control | What it does |
+|---|---|
+| **Pick goal** | Drive to the point you click next on the map. The robot faces the way it travels. Press Esc to cancel. |
+| **Stop** | Stop right away. |
+| **Waypoint** and **Go** | Drive to the chosen waypoint. |
+| **Save position** | Save where the robot is now as a waypoint. |
+| **Delete** | Delete the chosen waypoint. |
+
+The drive stops when any of these happen:
+
+- You touch a drive control, a key or the game controller. You then have control.
+- You leave the page or stop Jog.
+- You choose another map or press **Find robot**.
+- The robot gets lost on the map.
+
+### From a terminal
+
 ```bash
 axol nav.run office
 ```

@@ -38,6 +38,7 @@ function status(save: MapSave | null = null): LidarMapStatus {
     full: false,
     canSave: true,
     save,
+    nav: null,
   }
 }
 

@@ -3,6 +3,7 @@ import {
   isMapChunk,
   LidarMap,
   mapStatusLine,
+  navActive,
   parseMapChunk,
   parseMapPose,
   parseMapStatus,
@@ -131,5 +132,49 @@ describe("lidar map", () => {
     })
     expect(parseMapStatus({ save: { state: "odd", name: "x" } })!.save).toBeNull()
     expect(parseMapStatus(null)).toBeNull()
+    expect(status.nav).toBeNull()
+  })
+
+  it("reads the drive to a goal on a saved map", () => {
+    const status = parseMapStatus({
+      source: "office",
+      state: "ok",
+      nav: {
+        state: "driving",
+        message: "Going to bench (3.2 m).",
+        goal: "bench",
+        remaining: 3.2,
+        path: [
+          [0, 0],
+          [1.5, 0.5],
+          ["x", 1],
+        ],
+        waypoints: [{ name: "bench", x: 3, y: 1, yaw: 1.57 }, { name: "no-pose" }],
+        driveBlocker: null,
+        error: "",
+      },
+    })!
+    expect(status.nav).toEqual({
+      state: "driving",
+      message: "Going to bench (3.2 m).",
+      goal: "bench",
+      remaining: 3.2,
+      path: [0, 0, 1.5, 0.5],
+      waypoints: [{ name: "bench", x: 3, y: 1, yaw: 1.57 }],
+      driveBlocker: null,
+      error: null,
+    })
+    expect(navActive(status.nav)).toBe(true)
+    expect(navActive({ ...status.nav!, state: "arrived" })).toBe(false)
+    expect(navActive(null)).toBe(false)
+
+    const map = new LidarMap()
+    let changes = 0
+    map.subscribe(() => changes++)
+    map.setNav(status.nav)
+    map.setNav({ ...status.nav! })
+    expect(changes).toBe(1)
+    map.clear()
+    expect(map.nav).toBeNull()
   })
 })

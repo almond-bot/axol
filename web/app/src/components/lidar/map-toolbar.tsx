@@ -156,7 +156,7 @@ export function MapToolbar({
           {save.state === "saved" && (
             <span className="flex items-center gap-1 text-emerald-300">
               <Check className="size-3.5" />
-              Saved as {save.name}. Navigate on it with <code>axol nav.run {save.name}</code>.
+              Saved as {save.name}. To drive to goals on it, pick it in the map list in Jog.
             </span>
           )}
           {save.state === "exists" && (

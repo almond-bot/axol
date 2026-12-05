@@ -8,7 +8,9 @@ it in, in one of two ways:
   same :class:`~almond_axol.nav.mapping.MapBuilder` as ``axol nav.map``, so
   :meth:`LiveMap.save` can save it as a map ``axol nav.run`` drives on.
 - **saved map** (``source="office"``): localizes on a map made with
-  ``axol nav.map``, like ``axol nav.run``, and draws that map.
+  ``axol nav.map``, like ``axol nav.run``, and draws that map. It also runs
+  a :class:`~almond_axol.nav.session.NavSession` on each fix (:attr:`LiveMap.nav`),
+  so Jog can drive the robot to a goal on the map (see ``lidar_link``).
 
 The map is kept as a set of occupied voxels (:data:`VOXEL` apart), so the
 panel only needs the voxels that are new since the last update. Viewers get
@@ -18,6 +20,7 @@ runs this on its own thread and sends them.
 
 from __future__ import annotations
 
+import logging
 import math
 import struct
 from collections.abc import Callable
@@ -71,6 +74,18 @@ def _yaw(pose: np.ndarray) -> float:
     return math.atan2(pose[1, 0], pose[0, 0])
 
 
+def _navigator(nav_map: Any, t_base_lidar: np.ndarray, localizer: Any) -> Any:
+    """Navigation on a saved map, fed by the live map's own localizer."""
+    from ..nav.session import NavConfig, NavSession
+
+    return NavSession(
+        nav_map,
+        t_base_lidar,
+        localizer=localizer,
+        config=NavConfig(stop_when_lost=True),
+    )
+
+
 class LiveMap:
     """The robot's pose and a voxel map, from lidar frames. See the module docs.
 
@@ -82,6 +97,9 @@ class LiveMap:
         localizer: Builds the localizer from a loaded map (tests swap it).
         load_map: Loads a saved map by name.
         builder: Builds the navigation map a live map can save (tests swap it).
+        navigator: Builds the navigation for a saved map from ``(map, mount,
+            localizer)``. Defaults to a ``NavSession`` when the map and
+            localizer are the real ones, else none.
     """
 
     def __init__(
@@ -95,8 +113,10 @@ class LiveMap:
         localizer: Callable[[Any, np.ndarray], Any] | None = None,
         load_map: Callable[[str], Any] | None = None,
         builder: Callable[[], Any] | None = None,
+        navigator: Callable[[Any, np.ndarray, Any], Any] | None = None,
     ) -> None:
         self.source = source
+        self.nav: Any = None
         self.voxel = voxel
         self.max_voxels = max_voxels
         self.pose: np.ndarray | None = None
@@ -125,6 +145,8 @@ class LiveMap:
             self._odometry = odometry(t_base_lidar)
             self._builder = builder()
         else:
+            if navigator is None and load_map is None and localizer is None:
+                navigator = _navigator
             if load_map is None:
                 from ..nav.mapping import Map
 
@@ -135,6 +157,8 @@ class LiveMap:
                 localizer = Localizer
             nav_map = load_map(source)
             self._localizer = localizer(nav_map, t_base_lidar)
+            if navigator is not None:
+                self.nav = navigator(nav_map, t_base_lidar, self._localizer)
             self._add(np.asarray(nav_map.cloud, np.float64))
 
     # -- voxels ----------------------------------------------------------
@@ -214,6 +238,12 @@ class LiveMap:
             fix = loc.update(frame, imu)
         self.state = fix.state
         self.match = float(fix.match_ratio)
+        if self.nav is not None:
+            try:
+                self.nav.follow(fix)
+            except Exception as exc:  # noqa: BLE001 - keep localizing, stop driving
+                logging.getLogger(__name__).exception("navigation step failed")
+                self.nav.cancel(f"Navigation stopped: {exc}")
         return fix.pose
 
     def _should_insert(self, pose: np.ndarray) -> bool:

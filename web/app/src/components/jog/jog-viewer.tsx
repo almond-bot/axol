@@ -11,6 +11,7 @@
  */
 import {
   memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -19,7 +20,7 @@ import {
   useSyncExternalStore,
 } from "react"
 import { Canvas, invalidate, useFrame, type ThreeEvent } from "@react-three/fiber"
-import { Line, OrbitControls, PivotControls } from "@react-three/drei"
+import { Html, Line, OrbitControls, PivotControls } from "@react-three/drei"
 import {
   Box3,
   Color,
@@ -60,11 +61,15 @@ import {
 import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
 import { MapPoints } from "@/components/lidar/map-points"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
-import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
+import { poseMatrix, type LidarMap, type NavStatus } from "@/lib/lidar-map"
 
 const PLAN_COLOR = "#ff9a3c"
 const PATH_COLOR = "#eff483"
 const EDGE_COLOR = "#0d0f12"
+const NAV_COLOR = "#34d399"
+const WAYPOINT_COLOR = "#7dd3fc"
+// Pointer travel (px) that makes a press an orbit drag rather than a click.
+const CLICK_SLOP = 5
 
 /** What the orange ghost shows: one arm at a solution, and where its tip lands. */
 type Ghost = Pick<JogPreview, "arm" | "joints" | "reached">
@@ -251,6 +256,81 @@ export interface JogLidar {
   settings: LidarSettings
   mount: LidarMount | null
   map: LidarMap | null
+  /** The next click on the map floor picks a goal there. */
+  picking?: boolean
+  /** A goal picked on the map, in metres in the map frame. */
+  onPick?: (x: number, y: number) => void
+}
+
+/**
+ * The drive to a goal, drawn on the map: the planned path, the goal, the
+ * saved waypoints and, while picking, a floor that takes the click. Lives in
+ * the map frame (inside {@link MapLayer}).
+ */
+function NavOverlay({
+  map,
+  picking,
+  onPick,
+}: {
+  map: LidarMap
+  picking: boolean
+  onPick?: (x: number, y: number) => void
+}) {
+  const subscribe = useCallback((listener: () => void) => map.subscribe(listener), [map])
+  const nav: NavStatus | null = useSyncExternalStore(subscribe, () => map.nav)
+  useEffect(() => invalidate(), [nav, picking])
+  const path = useMemo(() => {
+    const flat = nav?.path ?? []
+    const points: Vector3[] = []
+    for (let i = 0; i + 1 < flat.length; i += 2)
+      points.push(new Vector3(flat[i], flat[i + 1], 0.03))
+    return points
+  }, [nav?.path])
+  const goal = path.length > 0 ? path[path.length - 1] : null
+  return (
+    <>
+      {path.length > 1 && (
+        <Line points={path} color={NAV_COLOR} lineWidth={3} depthTest={false} renderOrder={5} />
+      )}
+      {goal && (
+        <mesh position={goal} renderOrder={5}>
+          <ringGeometry args={[0.12, 0.18, 32]} />
+          <meshBasicMaterial color={NAV_COLOR} depthTest={false} transparent opacity={0.9} />
+        </mesh>
+      )}
+      {nav?.waypoints.map((w) => (
+        <group key={w.name} position={[w.x, w.y, 0.02]} rotation={[0, 0, w.yaw]}>
+          <mesh renderOrder={4}>
+            <circleGeometry args={[0.1, 24]} />
+            <meshBasicMaterial color={WAYPOINT_COLOR} depthTest={false} transparent opacity={0.8} />
+          </mesh>
+          {/* Which way the robot faces there. */}
+          <mesh position={[0.16, 0, 0]} rotation={[0, 0, -Math.PI / 2]} renderOrder={4}>
+            <coneGeometry args={[0.05, 0.12, 12]} />
+            <meshBasicMaterial color={WAYPOINT_COLOR} depthTest={false} />
+          </mesh>
+          <Html center position={[0, 0, 0.25]} style={{ pointerEvents: "none" }}>
+            <span className="rounded bg-black/60 px-1.5 py-0.5 font-mono text-[0.6rem] whitespace-nowrap text-sky-200">
+              {w.name}
+            </span>
+          </Html>
+        </group>
+      ))}
+      {picking && onPick && (
+        <mesh
+          onClick={(e: ThreeEvent<MouseEvent>) => {
+            if (e.delta > CLICK_SLOP) return
+            e.stopPropagation()
+            const local = e.object.worldToLocal(e.point.clone())
+            onPick(local.x, local.y)
+          }}
+        >
+          <planeGeometry args={[400, 400]} />
+          <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+        </mesh>
+      )}
+    </>
+  )
 }
 
 const MAP_TAU = 0.08
@@ -260,7 +340,17 @@ const MAP_TAU = 0.08
  * says, so the base stays put in the view and the map moves under it. Points
  * above the lidar's **Hide above** height are clipped, like the live scan.
  */
-function MapLayer({ map, hideAbove }: { map: LidarMap; hideAbove: number }) {
+function MapLayer({
+  map,
+  hideAbove,
+  picking = false,
+  onPick,
+}: {
+  map: LidarMap
+  hideAbove: number
+  picking?: boolean
+  onPick?: (x: number, y: number) => void
+}) {
   const group = useRef<Group>(null)
   const clip = useMemo(() => [new Plane()], [])
   const state = useRef({
@@ -313,6 +403,7 @@ function MapLayer({ map, hideAbove }: { map: LidarMap; hideAbove: number }) {
   return (
     <group ref={group} matrixAutoUpdate={false} visible={false}>
       <MapPoints map={map} clip={clip} />
+      <NavOverlay map={map} picking={picking} onPick={onPick} />
     </group>
   )
 }
@@ -333,7 +424,14 @@ function LidarLayer({ robot, lidar }: { robot: URDFRobot; lidar: JogLidar }) {
   if (!base) return null
   return (
     <group ref={group} matrixAutoUpdate={false}>
-      {lidar.map && <MapLayer map={lidar.map} hideAbove={lidar.settings.hideAbove} />}
+      {lidar.map && (
+        <MapLayer
+          map={lidar.map}
+          hideAbove={lidar.settings.hideAbove}
+          picking={lidar.picking}
+          onPick={lidar.onPick}
+        />
+      )}
       <LidarPoints cloud={lidar.cloud} settings={lidar.settings} />
       {lidar.mount && <LidarMarker mount={lidar.mount} />}
     </group>

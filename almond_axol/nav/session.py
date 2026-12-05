@@ -11,7 +11,9 @@
 
 :meth:`NavSession.step` processes one frame and is what tests drive
 directly. :meth:`NavSession.start` runs it on a thread over a live
-:class:`~almond_axol.lidar.LidarStream`.
+:class:`~almond_axol.lidar.LidarStream`. A caller that localizes on its own
+(the control panel's live map) hands each fix to :meth:`NavSession.follow`
+instead, and reads the command to send with :meth:`NavSession.drive_command`.
 
 The drive thread re-sends the latest command at 25 Hz, but only while it is
 fresh (computed from a fix less than :attr:`NavConfig.command_fresh` s ago).
@@ -70,6 +72,9 @@ class NavConfig:
     replan_after: float = 3.0
     give_up_after: float = 60.0
     obstacle_radius: float = 3.0
+    # Drop the goal when the robot gets lost, instead of driving on to it
+    # once it is found again.
+    stop_when_lost: bool = False
 
 
 @dataclass
@@ -102,11 +107,12 @@ class NavSession:
         drive: Drive | None = None,
         config: NavConfig | None = None,
         initial_pose: Pose2D | None = None,
+        localizer: Localizer | None = None,
     ) -> None:
         self.config = config or NavConfig()
         self.map = nav_map
         self.t_base_lidar = t_base_lidar
-        self.localizer = Localizer(
+        self.localizer = localizer or Localizer(
             nav_map, t_base_lidar, self.config.localizer, self.config.odometry
         )
         self.planner = Planner(nav_map.grid, self.config.planner)
@@ -146,7 +152,8 @@ class NavSession:
         goals = []
         for t in targets:
             if isinstance(t, Pose2D):
-                goals.append(_Goal(f"({t.x:.2f}, {t.y:.2f})", t))
+                # Messages read "Going to the goal (3.2 m)." for a picked point.
+                goals.append(_Goal("the goal", t))
             else:
                 goals.append(_Goal(t, self.waypoints.get(t).pose))
         if not goals:
@@ -197,9 +204,11 @@ class NavSession:
 
     # -- per-frame logic -------------------------------------------------
 
-    def _set_command(self, vx: float, vy: float, wz: float) -> None:
+    def _set_command(
+        self, vx: float, vy: float, wz: float, now: float | None = None
+    ) -> None:
         self._cmd = self.config.drive.normalize(vx, vy, wz)
-        self._cmd_time = time.monotonic()
+        self._cmd_time = time.monotonic() if now is None else now
 
     def _plan(self, pose: Pose2D) -> bool:
         assert self._goal is not None
@@ -243,10 +252,21 @@ class NavSession:
             return None
         if pending is not None:
             self.localizer.set_pose(pending)
-        fix = self.localizer.update(frame, imu)
+        return self.follow(self.localizer.update(frame, imu), now)
+
+    def follow(self, fix: Fix, now: float | None = None) -> DriveCommand | None:
+        """Plan and steer from one fix. Returns the command it set, if driving.
+
+        :meth:`step` calls this after localizing a frame. A caller that runs
+        its own :class:`Localizer` calls it directly with each fix.
+        """
+        now = time.monotonic() if now is None else now
         pose = fix.pose2d
         points_map = transform_points(fix.pose, fix.odometry.points.astype(np.float64))
         with self._lock:
+            if self.state == LOCALIZING:
+                self.state = IDLE if fix.state == OK else NOT_LOCALIZED
+                self.message = "Ready." if fix.state == OK else self.message
             self.fix = fix
             self.last_points = points_map.astype(np.float32)
             if now - self._saved_pose_at > 2.0 and fix.state == OK and self.map.name:
@@ -254,7 +274,14 @@ class NavSession:
                 self._saved_pose_at = now
             if fix.state == LOST:
                 if self._goal is not None or self.state == DRIVING:
-                    self._set_command(0.0, 0.0, 0.0)
+                    self._set_command(0.0, 0.0, 0.0, now)
+                if self.config.stop_when_lost:
+                    self._goal, self._follower, self._queue, self.path = (
+                        None,
+                        None,
+                        [],
+                        [],
+                    )
                 self.state = NOT_LOCALIZED
                 self.message = (
                     "Lost on the map. Stopped. Set the robot's pose to continue."
@@ -264,7 +291,7 @@ class NavSession:
                 if fix.state != OK:
                     # Wait for a clear match before driving again.
                     if self._goal is not None:
-                        self._set_command(0.0, 0.0, 0.0)
+                        self._set_command(0.0, 0.0, 0.0, now)
                     return None
                 self.state = DRIVING if self._goal else IDLE
                 self.message = "Localized." if not self._goal else self.message
@@ -273,7 +300,7 @@ class NavSession:
                     self.state = IDLE
                 return None
             if self._follower is None and not self._plan(pose):
-                self._set_command(0.0, 0.0, 0.0)
+                self._set_command(0.0, 0.0, 0.0, now)
                 self.state = FAILED
                 self._queue = []
                 self._goal = None
@@ -285,7 +312,7 @@ class NavSession:
             verdict = self.monitor.check(fix.odometry.points, preview.vx, preview.vy)
             self._nearest = verdict.nearest
             if verdict.stop and not preview.arrived:
-                self._set_command(0.0, 0.0, 0.0)
+                self._set_command(0.0, 0.0, 0.0, now)
                 if self._blocked_since is None:
                     self._blocked_since = now
                 self.state = BLOCKED
@@ -317,7 +344,7 @@ class NavSession:
             cmd = self._follower.command(pose, speed_limit=limit)
             self._remaining = cmd.remaining
             if cmd.arrived:
-                self._set_command(0.0, 0.0, 0.0)
+                self._set_command(0.0, 0.0, 0.0, now)
                 name = self._goal.name
                 self.planner.set_obstacles(None)
                 self._next_goal()
@@ -325,7 +352,7 @@ class NavSession:
                     self.state = ARRIVED
                     self.message = f"Arrived at {name}."
                 return cmd
-            self._set_command(cmd.vx, cmd.vy, cmd.wz)
+            self._set_command(cmd.vx, cmd.vy, cmd.wz, now)
             return cmd
 
     def _replan_around(self, points_map: np.ndarray, pose: Pose2D) -> None:
@@ -342,6 +369,34 @@ class NavSession:
         else:
             self.planner.set_obstacles(None)
             self._follower = None
+
+    # -- driving -----------------------------------------------------------
+
+    @property
+    def navigating(self) -> bool:
+        """Whether a goal is set (driving, blocked, or waiting for a fix)."""
+        with self._lock:
+            return self._goal is not None
+
+    def drive_command(
+        self, now: float | None = None
+    ) -> tuple[float, float, float] | None:
+        """The normalized base command to send now, or None when not navigating.
+
+        A command older than :attr:`NavConfig.command_fresh` comes back as a
+        stop: the lidar or localization stalled, so the base must not keep
+        going on an old command. The caller's own link to Jelly decides what
+        happens when nothing is sent at all.
+        """
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            cmd, age = self._cmd, now - self._cmd_time
+            active = self._goal is not None or any(abs(v) > 1e-6 for v in cmd)
+        if not active:
+            return None
+        if age > self.config.command_fresh:
+            return (0.0, 0.0, 0.0)
+        return cmd
 
     # -- status ------------------------------------------------------------
 

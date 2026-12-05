@@ -48,6 +48,11 @@ export type LidarMapCommand =
   | { type: "map-source"; source: string | null }
   | { type: "reset-map" }
   | { type: "save-map"; name: string; overwrite: boolean }
+  | { type: "nav-goto"; x: number; y: number }
+  | { type: "nav-goto"; waypoint: string }
+  | { type: "nav-stop" }
+  | { type: "nav-save-waypoint"; name: string }
+  | { type: "nav-delete-waypoint"; name: string }
 
 export interface LidarStreamResult {
   cloud: LidarCloud
@@ -117,6 +122,7 @@ export function useLidarStream(
           }
           if (withMap && raw.type === "status") {
             const next = parseMapStatus(raw.map)
+            map.setNav(next?.nav ?? null)
             setMapStatus((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
           }
           const next = parseLidarStatus(raw)

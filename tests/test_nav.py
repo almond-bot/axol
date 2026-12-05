@@ -15,6 +15,7 @@ from almond_axol.nav.geometry import Pose2D, planar_matrix, pose2d, wrap_angle
 from almond_axol.nav.localization import (
     LOST,
     OK,
+    Fix,
     Localizer,
     load_last_pose,
     save_last_pose,
@@ -32,7 +33,14 @@ from almond_axol.nav.mapping import (
 from almond_axol.nav.odometry import LidarOdometry, crop_box
 from almond_axol.nav.planner import NoPath, Planner, path_length
 from almond_axol.nav.safety import ObstacleMonitor
-from almond_axol.nav.session import ARRIVED, BLOCKED, IDLE, NavSession
+from almond_axol.nav.session import (
+    ARRIVED,
+    BLOCKED,
+    IDLE,
+    NOT_LOCALIZED,
+    NavConfig,
+    NavSession,
+)
 from almond_axol.nav.sim import SimBase, SimLidar, Wall, office_route, office_world
 from almond_axol.nav.waypoints import NavWaypoints
 
@@ -341,6 +349,60 @@ class SessionTest(_TempHome):
         self.assertIn(BLOCKED, states)
         # It stopped short of the box (box face at x=3.35; base half-length 0.3).
         self.assertLess(base.pose.x, 3.35 - 0.3)
+
+    def test_follows_fixes_from_an_outside_localizer(self) -> None:
+        # The control panel's live map localizes on its own and hands each
+        # fix to follow(), then sends drive_command() to Jelly.
+        m = office_map()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=6000, seed=11)
+        base = SimBase(START)
+        localizer = Localizer(m, MOUNT)
+        session = NavSession(m, MOUNT, localizer=localizer)
+        self.assertIs(session.localizer, localizer)
+        goal = world_to_map(Pose2D(4.5, 3.5, 0.0))
+        t = 0.0
+        for k in range(300):
+            scan = lidar.scan(base.pose, t)
+            fix = localizer.initialize(scan) if k == 0 else localizer.update(scan)
+            session.follow(fix, now=t)
+            if k == 0:
+                self.assertEqual(session.status().state, IDLE)
+                self.assertIsNone(session.drive_command(t))
+                session.goto([goal])
+            command = session.drive_command(t)
+            if k > 0 and session.navigating:
+                self.assertIsNotNone(command)
+                # A stalled fix comes back as a stop, not the old command.
+                self.assertEqual(session.drive_command(t + 1.0), (0.0, 0.0, 0.0))
+            base.set_command(*(command or (0.0, 0.0, 0.0)))
+            for _ in range(4):
+                base.step(0.025)
+            t += 0.1
+            if session.status().state == ARRIVED:
+                break
+        self.assertEqual(session.status().state, ARRIVED, session.status().message)
+        self.assertLess(math.hypot(base.pose.x - 4.5, base.pose.y - 3.5), 0.12)
+        self.assertIsNone(session.drive_command(t))
+
+    def test_stop_when_lost_drops_the_goal(self) -> None:
+        m = office_map()
+        session = NavSession(m, MOUNT, config=NavConfig(stop_when_lost=True))
+        odometry = type("Odo", (), {"points": np.zeros((0, 3), np.float32)})()
+
+        def fix(state: str) -> Fix:
+            return Fix(0.0, planar_matrix(0.0, 0.0, 0.0), state, 0.9, odometry)
+
+        session.follow(fix(OK), now=0.0)
+        self.assertEqual(session.status().state, IDLE)
+        session.goto([Pose2D(2.0, 0.0, 0.0)])
+        self.assertTrue(session.navigating)
+        session.follow(fix(LOST), now=0.1)
+        self.assertEqual(session.status().state, NOT_LOCALIZED)
+        self.assertFalse(session.navigating)
+        self.assertIsNone(session.drive_command(0.1))
+        # Found again: it waits for a new goal instead of driving off.
+        session.follow(fix(OK), now=0.2)
+        self.assertEqual(session.status().state, IDLE)
 
     def test_waypoint_from_current_pose(self) -> None:
         m = office_map()

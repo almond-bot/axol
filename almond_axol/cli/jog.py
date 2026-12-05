@@ -18,6 +18,7 @@ which owns the page's connection to it. Run it from the panel.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from dataclasses import dataclass, field
@@ -155,8 +156,18 @@ def build_session(cfg: JogCmdConfig) -> Any:
             if arms
             else None
         )
-        jelly = Jelly(detected) if detected is not None else None
-        backend = HardwareBackend(axol, jelly)
+        # Jelly's axis snap is fixed when it starts. Jog snaps the drive
+        # controls itself, so navigation can steer exact headings.
+        jelly = (
+            Jelly(dataclasses.replace(detected, axis_snap_deg=0.0))
+            if detected is not None
+            else None
+        )
+        backend = HardwareBackend(
+            axol,
+            jelly,
+            snap_deg=detected.axis_snap_deg if detected is not None else 0.0,
+        )
 
     from ..jog.session import JogSession
 

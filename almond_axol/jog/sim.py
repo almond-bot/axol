@@ -86,7 +86,7 @@ class LiftSim:
         self.velocity = velocity if abs(velocity) > 1e-9 else 0.0
 
 
-def _snap(vx: float, vy: float, degrees: float) -> tuple[float, float]:
+def snap_to_axes(vx: float, vy: float, degrees: float) -> tuple[float, float]:
     """Snap a translation within ``degrees`` of an axis onto it (``jelly.rs``)."""
     if degrees > 0.0 and (vx != 0.0 or vy != 0.0):
         heading = math.atan2(vy, vx)
@@ -147,18 +147,26 @@ class BaseSim:
         """Body-frame velocity (m/s, m/s, rad/s) for the current command."""
         return body_velocity(*self.command, self.config)
 
-    def step(self, target: tuple[float, float, float] | None, dt: float) -> None:
+    def step(
+        self,
+        target: tuple[float, float, float] | None,
+        dt: float,
+        *,
+        exact: bool = False,
+    ) -> None:
         """Advance ``dt`` seconds toward ``target``.
 
         ``None`` is a lost command source: like the core, the wheels get a
-        zero-velocity frame at once instead of ramping down.
+        zero-velocity frame at once instead of ramping down. ``exact`` skips
+        the axis snap, for navigation's computed headings.
         """
         if dt <= 0.0:
             return
         if target is None:
             self.command = (0.0, 0.0, 0.0)
             return
-        tx, ty = _snap(target[0], target[1], self.config.axis_snap_deg)
+        snap_deg = 0.0 if exact else self.config.axis_snap_deg
+        tx, ty = snap_to_axes(target[0], target[1], snap_deg)
         goal = (tx, ty, target[2])
         delta = [g - c for g, c in zip(goal, self.command)]
         norm = math.sqrt(sum(d * d for d in delta))
