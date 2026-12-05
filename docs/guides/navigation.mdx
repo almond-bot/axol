@@ -32,7 +32,7 @@ You can make a map from the control panel or from a terminal. Either way, drive 
     Drive with a game controller, the keyboard or the **Drive** tab. Go through every area and doorway the robot should reach. Drive slowly and turn slowly. The map grows around the robot as you go. Come back to the starting spot at the end.
   </Step>
   <Step title="Save it">
-    Press **Save map**, type a name such as `office`, and press **Save**. Saving takes a few seconds. If a map has that name already, press **Replace it** to overwrite it.
+    Press **Save map**, type a name such as `office`, and press **Save**. Saving takes up to about 10 seconds for a large space. If a map has that name already, press **Replace it** to overwrite it.
   </Step>
 </Steps>
 
@@ -56,6 +56,8 @@ You can make a map from the control panel or from a terminal. Either way, drive 
     Press **Save map** in the map view, or Ctrl-C in the terminal.
   </Step>
 </Steps>
+
+Drive back through areas you already mapped, and finish at the starting spot. When you save, the map lines up each place you passed more than once. This keeps walls from coming out doubled or bent on a long drive.
 
 Map an empty space if you can. A cell counts as an obstacle when the lidar saw something there at a height the robot could hit. People who walked through while you mapped are mostly removed, but objects that stood still for a while stay in the map. Map again after you move furniture.
 

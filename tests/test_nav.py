@@ -11,7 +11,13 @@ import numpy as np
 
 from almond_axol.lidar.config import pose_matrix
 from almond_axol.nav.controller import DriveConfig, PathFollower
-from almond_axol.nav.geometry import Pose2D, planar_matrix, pose2d, wrap_angle
+from almond_axol.nav.geometry import (
+    Pose2D,
+    planar_matrix,
+    pose2d,
+    transform_points,
+    wrap_angle,
+)
 from almond_axol.nav.localization import (
     LOST,
     OK,
@@ -22,6 +28,7 @@ from almond_axol.nav.localization import (
     save_last_pose,
     wall_scores,
 )
+from almond_axol.nav.loops import close_loops
 from almond_axol.nav.mapping import (
     FREE,
     OCCUPIED,
@@ -150,6 +157,67 @@ class MappingTest(_TempHome):
             map_path("../etc")
         with self.assertRaises(FileNotFoundError):
             Map.load("missing")
+
+
+def _revisit_error(poses: list[np.ndarray], truth: list[np.ndarray]) -> float:
+    """Worst error between keyframes that see the same place on different
+    passes: how far apart the same wall lands in the map (m)."""
+    xy = np.array([t[:2, 3] for t in truth])
+    travel = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+    worst = 0.0
+    for i in range(len(truth)):
+        for j in range(i + 1, len(truth)):
+            if travel[j] - travel[i] < 5.0 or np.hypot(*(xy[j] - xy[i])) > 2.0:
+                continue
+            got = np.linalg.inv(poses[i]) @ poses[j]
+            want = np.linalg.inv(truth[i]) @ truth[j]
+            worst = max(worst, float(np.hypot(*(got[:2, 3] - want[:2, 3]))))
+    return worst
+
+
+class LoopClosureTest(unittest.TestCase):
+    def test_closing_loops_undoes_odometry_drift(self) -> None:
+        # The office drive with odometry that turns 15 degrees too far by
+        # the end: the corridor seen on the way back lands beside the one
+        # seen on the way out.
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=3)
+        route = office_route(step=0.08)
+        truth = [np.linalg.inv(T0) @ p.matrix() for p in route]
+        bias = planar_matrix(0.0, 0.0, math.radians(15.0) / len(route))
+        drifted = [truth[0]]
+        for a, b in zip(truth, truth[1:], strict=False):
+            drifted.append(drifted[-1] @ (np.linalg.inv(a) @ b) @ bias)
+        builder = MapBuilder()
+        kf_truth = []
+        for k, (p, pose) in enumerate(zip(route, drifted, strict=True)):
+            scan = lidar.scan(p, k * 0.1)
+            pts = transform_points(MOUNT, scan.xyz.astype(np.float64))
+            if builder.add(pose, pts):
+                kf_truth.append(truth[k])
+        before = _revisit_error([kf.pose for kf in builder.keyframes], kf_truth)
+        result = close_loops(builder.keyframes)
+        self.assertIsNotNone(result)
+        poses, loops = result
+        after = _revisit_error(poses, kf_truth)
+        self.assertGreater(before, 0.4)
+        self.assertLess(after, 0.1, f"{before=:.2f} {after=:.2f} {len(loops)} loops")
+        # The saved map uses the corrected drive, and the builder keeps its
+        # own keyframes so mapping can go on.
+        kept = [kf.pose.copy() for kf in builder.keyframes]
+        m = builder.build("")
+        end = m.trajectory[-1]
+        self.assertLess(np.hypot(*(end[:2] - truth[-1][:2, 3])), 0.3)
+        for kf, pose in zip(builder.keyframes, kept, strict=True):
+            np.testing.assert_array_equal(kf.pose, pose)
+
+    def test_no_loop_in_a_one_way_drive(self) -> None:
+        lidar = SimLidar(_corridor_world(), MOUNT, points_per_frame=3000, seed=2)
+        builder = MapBuilder()
+        for k in range(60):
+            p = Pose2D(1.0 + 0.1 * k, 1.0, 0.0)
+            pts = transform_points(MOUNT, lidar.scan(p, k * 0.1).xyz.astype(np.float64))
+            builder.add(p.matrix(), pts)
+        self.assertIsNone(close_loops(builder.keyframes))
 
 
 class LocalizationTest(_TempHome):

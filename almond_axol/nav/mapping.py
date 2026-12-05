@@ -81,6 +81,9 @@ class MapConfig:
         keyframe_frames: Frames merged into a keyframe while the robot stays
                       near it. The Mid-360 fills in its view over about a
                       second, so this makes keyframes denser.
+        loop_closure: When the drive passes a place it saw earlier, correct
+                      the drift between the two visits before saving
+                      (see :mod:`.loops`).
     """
 
     resolution: float = 0.05
@@ -92,6 +95,7 @@ class MapConfig:
     footprint_radius: float = 0.25
     min_hits: int = 1
     keyframe_frames: int = 10
+    loop_closure: bool = True
 
 
 @dataclass
@@ -186,6 +190,8 @@ class MapBuilder:
         self.config = config or MapConfig()
         self.keyframes: list[Keyframe] = []
         self.trajectory: list[np.ndarray] = []
+        # The keyframe each trajectory point was recorded under.
+        self._trajectory_keyframe: list[int] = []
         self._cloud: list[np.ndarray] = []
         self._cloud_points = 0
         self._merged: np.ndarray = np.zeros((0, 3), np.float32)
@@ -193,6 +199,7 @@ class MapBuilder:
     def add(self, pose: np.ndarray, points_base: np.ndarray) -> bool:
         """Offer a registered scan; returns True when it became a keyframe."""
         self.trajectory.append(pose[:3, 3].copy())
+        self._trajectory_keyframe.append(max(len(self.keyframes) - 1, 0))
         if self.keyframes:
             last = self.keyframes[-1]
             moved = np.linalg.norm(pose[:2, 3] - last.pose[:2, 3])
@@ -224,6 +231,7 @@ class MapBuilder:
         pts = voxel_downsample(
             points_base.astype(np.float64), self.config.cloud_voxel / 2
         )
+        self._trajectory_keyframe[-1] = len(self.keyframes)
         self.keyframes.append(Keyframe(pose.copy(), pts))
         self._cloud.append(
             transform_points(pose, pts.astype(np.float64)).astype(np.float32)
@@ -246,10 +254,16 @@ class MapBuilder:
         return self._merged
 
     def grid(self) -> OccupancyGrid:
+        traj = np.array(self.trajectory) if self.trajectory else np.zeros((1, 3))
+        return self._grid(self.keyframes, traj, self.cloud())
+
+    def _grid(
+        self, keyframes: list[Keyframe], traj: np.ndarray, cloud: np.ndarray
+    ) -> OccupancyGrid:
         cfg = self.config
         res = cfg.resolution
-        cloud = self.cloud()
-        traj = np.array(self.trajectory) if self.trajectory else np.zeros((1, 3))
+        if not len(traj):
+            traj = np.zeros((1, 3))
         band = (cfg.band_low, cfg.band_high)
         relevant = (
             cloud[(cloud[:, 2] >= band[0]) & (cloud[:, 2] <= band[1])]
@@ -269,7 +283,7 @@ class MapBuilder:
         )
         hits = np.zeros((h, w), np.int32)
         passes = np.zeros((h, w), np.int32)
-        for kf in self.keyframes:
+        for kf in keyframes:
             pts = kf.points.astype(np.float64)
             # Occupied evidence: cells this keyframe saw something in, at a
             # height the robot could hit. Counted once per keyframe.
@@ -317,14 +331,62 @@ class MapBuilder:
         return grid
 
     def build(self, name: str = "", config: MapConfig | None = None) -> Map:
+        """The map so far. With loop closure on, drift is corrected first.
+
+        The builder keeps its own keyframes as they are, so mapping can go on
+        after a save.
+        """
         traj = np.array(self.trajectory) if self.trajectory else np.zeros((0, 3))
+        keyframes, cloud = self.keyframes, None
+        if self.config.loop_closure and len(self.keyframes) > 1:
+            closed = self._closed(traj)
+            if closed is not None:
+                keyframes, traj, cloud = closed
+        if cloud is None:
+            cloud = self.cloud()
         return Map(
             name=name,
-            cloud=self.cloud(),
-            grid=self.grid(),
+            cloud=cloud,
+            grid=self._grid(keyframes, traj, cloud),
             trajectory=traj.astype(np.float32),
             config=config or self.config,
         )
+
+    def _closed(
+        self, traj: np.ndarray
+    ) -> tuple[list[Keyframe], np.ndarray, np.ndarray] | None:
+        """Keyframes, trajectory and cloud with loops closed, or None."""
+        from .loops import close_loops
+
+        result = close_loops(self.keyframes)
+        if result is None:
+            return None
+        poses, _ = result
+        keyframes = [
+            Keyframe(pose, kf.points, kf.frames)
+            for kf, pose in zip(self.keyframes, poses, strict=True)
+        ]
+        # Move each trajectory point with the keyframe it was recorded under.
+        deltas = np.array(
+            [
+                new.pose @ inverse(old.pose)
+                for old, new in zip(self.keyframes, keyframes, strict=True)
+            ]
+        )
+        d = deltas[np.asarray(self._trajectory_keyframe, int)]
+        moved = (
+            np.einsum("nij,nj->ni", d[:, :3, :3], traj.astype(np.float64)) + d[:, :3, 3]
+        )
+        cloud = voxel_downsample(
+            np.concatenate(
+                [
+                    transform_points(kf.pose, kf.points.astype(np.float64))
+                    for kf in keyframes
+                ]
+            ),
+            self.config.cloud_voxel,
+        )
+        return keyframes, moved, cloud
 
 
 def _level(pose: np.ndarray) -> np.ndarray:
