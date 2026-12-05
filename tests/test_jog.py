@@ -17,7 +17,9 @@ from scipy.spatial.transform import Rotation
 
 from almond_axol.jog.backends import HardwareBackend, SimBackend, rest_q
 from almond_axol.jog.session import (
+    _IDLE,
     HOLD_TIMEOUT_S,
+    NAV_LINK_GRACE_S,
     JogError,
     JogSession,
     active_session,
@@ -1020,6 +1022,27 @@ class JogAutopilotTest(unittest.TestCase):
         self.assertEqual(SimBackend("mobile").base_speed(), (linear, angular))
         self.assertIsNone(SimBackend("classic").base_speed())
         self.assertIsNone(HardwareBackend(_FakeAxol(), None).base_speed())
+
+    def test_a_short_page_gap_pauses_navigation_without_dropping_it(self) -> None:
+        # A garbage collection or a busy server can starve the page's hold
+        # messages for a few hundred ms: stop the wheels, keep the goal.
+        session = JogSession(HardwareBackend(_FakeAxol(), _FakeJelly()), _FakePlanner)
+        pilot = _FakeAutopilot((0.2, 0.0, 0.0))
+        session._autopilot = pilot
+        self.assertEqual(session._base_command(_IDLE, 0.0), ((0.2, 0.0, 0.0, 0), True))
+        self.assertEqual(session._base_command(None, 0.1), (None, False))
+        self.assertEqual(
+            session._base_command(None, 0.1 + NAV_LINK_GRACE_S / 2), (None, False)
+        )
+        self.assertTrue(pilot.navigating)
+        # The page is back: the drive resumes and the gap starts over.
+        self.assertEqual(session._base_command(_IDLE, 0.7)[1], True)
+        self.assertEqual(session._base_command(None, 1.0), (None, False))
+        self.assertTrue(pilot.navigating)
+        # Gone for longer than the grace: navigation gives up its goal.
+        session._base_command(None, 1.0 + NAV_LINK_GRACE_S + 0.01)
+        self.assertFalse(pilot.navigating)
+        self.assertEqual(pilot.messages, ["Stopped: the page lost its link to Jog."])
 
     def test_sim_jog_refuses_navigation(self) -> None:
         session = JogSession(SimBackend("mobile"), _FakePlanner, rate=200.0)

@@ -21,8 +21,15 @@ from other threads, with three kinds of request:
 - **Navigation** (:meth:`JogSession.set_autopilot`): a
   :class:`BaseAutopilot` (the control panel's map, driving to a goal) steers
   the base while a page is connected and holding nothing. Holding any
-  control, a page that stops sending, or the session ending stops it: the
-  operator always wins.
+  control, a page that stops sending for :data:`NAV_LINK_GRACE_S`, or the
+  session ending stops it: the operator always wins. A shorter gap only
+  pauses the base, and the drive resumes when the page is back.
+
+While the loop runs, the process's garbage collector is kept off the hot
+path: everything allocated at startup is frozen out of its reach (a full
+collection over the IK models and the server's heap otherwise pauses every
+thread for a few hundred ms, long enough for Jelly to count its link as
+lost), and any collection still over 50 ms is logged.
 
 The arms are always streamed a command at the loop rate (the hold pose, or
 the jog, when nothing is executing), which keeps the realtime core's
@@ -43,6 +50,11 @@ from typing import Any, Protocol
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from ..utils.stall_diag import (
+    freeze_startup_heap,
+    install_gc_pause_logger,
+    unfreeze_heap,
+)
 from .planner import Arm, JogPlan, JogPlanner, Pose, next_move_id
 from .servo import FRAMES, ArmJog, Frame, JogLimits
 
@@ -51,6 +63,10 @@ _logger = logging.getLogger(__name__)
 # Seconds without a hold command before the page counts as gone. The page
 # sends one every 50 ms; this rides out a dropped frame or two.
 HOLD_TIMEOUT_S = 0.25
+# Seconds without the page before navigation gives up its goal. A shorter
+# gap (a garbage collection, a busy server) only pauses the base. Jelly
+# counts its link as lost after the same time.
+NAV_LINK_GRACE_S = 1.0
 # A plan is refused at execute time if any arm joint has moved further than
 # this from where the plan starts.
 PLAN_START_TOLERANCE_RAD = 0.02
@@ -278,6 +294,8 @@ class JogSession:
         # solution), the seed for the next preview and plan of that arm.
         self._preview_seed: dict[Arm, tuple[np.ndarray, np.ndarray]] = {}
         self._autopilot: BaseAutopilot | None = None
+        # When the page went quiet while navigating (None while it's there).
+        self._nav_gap_since: float | None = None
         self._stop = threading.Event()
 
     # -- planner -----------------------------------------------------------
@@ -405,10 +423,17 @@ class JogSession:
         with self._lock:
             autopilot = self._autopilot
         if autopilot is None:
+            self._nav_gap_since = None
             return (None if hold is None else hold.base), False
         if hold is None:
-            autopilot.take_over("Stopped: the page lost its link to Jog.")
+            # Stop the wheels now, but keep the goal through a short gap.
+            if self._nav_gap_since is None:
+                self._nav_gap_since = now
+            elif now - self._nav_gap_since > NAV_LINK_GRACE_S:
+                self._nav_gap_since = None
+                autopilot.take_over("Stopped: the page lost its link to Jog.")
             return None, False
+        self._nav_gap_since = None
         if hold.engaged:
             autopilot.take_over("Stopped: you took over the controls.")
             return hold.base, False
@@ -439,6 +464,15 @@ class JogSession:
             gone = self._sources.pop(source, None)
             if gone is not None and gone.command.engaged:
                 self._dead_until = time.monotonic() + HOLD_TIMEOUT_S
+
+    def _still(self) -> bool:
+        """Nothing held, executing or navigating: a pause won't be felt."""
+        with self._lock:
+            return (
+                self._execution is None
+                and self._autopilot is None
+                and not any(s.command.engaged for s in self._sources.values())
+            )
 
     def _effective_hold(self, now: float) -> HoldCommand | None:
         """This tick's held controls; None is a dead command source.
@@ -711,6 +745,8 @@ class JogSession:
         _set_active(self)
         progress.step("ik")
         announced = False
+        gc_frozen = False
+        uninstall_gc_log = install_gc_pause_logger(_logger, min_ms=50.0)
         try:
             if backend.has_arms:
                 left, right = await backend.arm_positions()
@@ -729,6 +765,14 @@ class JogSession:
                 if not announced and self._planner_ready.is_set():
                     progress.ready()
                     announced = True
+                    # The IK models are built: freeze the startup heap so a
+                    # full collection doesn't stall the loop later. The
+                    # one-off sweep takes a moment, so only while nothing
+                    # moves.
+                    if not gc_frozen and self._still():
+                        frozen = freeze_startup_heap()
+                        gc_frozen = True
+                        _logger.info("jog: froze %d startup objects", frozen)
                 with self._lock:
                     hold = self._effective_hold(started)
                 # A late tick moves the arms at most two ticks' worth.
@@ -744,6 +788,9 @@ class JogSession:
                 spent = time.monotonic() - started
                 await asyncio.sleep(max(0.0, dt - spent))
         finally:
+            uninstall_gc_log()
+            if gc_frozen:
+                unfreeze_heap()
             _set_active(None)
             with self._lock:
                 autopilot, self._autopilot = self._autopilot, None
