@@ -435,6 +435,17 @@ _ELBOW_CLEAR_SAMPLES = 9
 # manipulability cost and the elbow hint settle against a pose error that
 # size (0.3-0.5° tip-out in the angled grasp); these hold it under 0.05°.
 _BOX_POSE_WEIGHT_SCALE = (2.0, 4.0)
+# Box mode keeps the pair square when one hand can't reach its slot (see
+# _square_pair): how much more (m) one hand must miss its target than the
+# other before the other is held back in full, and the furthest (m) the free
+# hand is held back to match it.
+_PAIR_SQUARE_BLEND_M = 0.008
+_PAIR_SQUARE_MAX_M = 0.03
+# How fast (m/s) the hold-back may change, so a hand that catches up or
+# slips in and out of contact doesn't jerk the other.
+_PAIR_SQUARE_RATE_M_S = 0.3
+# A last tick older than this (s) is not read: the hands may have moved since.
+_PAIR_SQUARE_STALE_S = 0.1
 
 
 def _quat_xyzw_to_matrix(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
@@ -1615,18 +1626,19 @@ class IKWorker:
     ) -> np.ndarray:
         """Per-arm teleop's handling of Jelly's deck after a solve.
 
-        An engaged arm held up by the deck has its clutch anchor raised to
-        the height it is held at (:meth:`_hold_lift_plane`). A frozen arm the
-        deck rises into is moved out of its way (:meth:`clear_lift`), and its
-        hold pose follows it.
+        An engaged arm whose hand is held up by the deck has its clutch
+        anchor raised to the height it is held at (:meth:`_hold_lift_plane`).
+        A frozen arm the deck rises into is moved out of its way
+        (:meth:`clear_lift`), and its hold pose follows it.
         """
-        contact = self._solver.lift_contact(q_new)
         engaged = {side: targets[side] for side in targets if self._active[side]}
-        for side, shift in self._hold_lift_plane(q_new, engaged, contact).items():
+        hand = self._solver.lift_contact(q_new, hand=True)
+        for side, shift in self._hold_lift_plane(q_new, engaged, hand).items():
             pos, rot = self._snap_fk[side]
             self._snap_fk[side] = (pos + shift, rot)
-        if not contact:
+        if all(self._active[side] for side in ("left", "right")):
             return q_new
+        contact = self._solver.lift_contact(q_new)
         frozen = tuple(
             side
             for side in ("left", "right")
@@ -1665,6 +1677,14 @@ class IKWorker:
         solve (clear of the deck, lowered the same way while above it, by no
         more than it was raised), until the hand moves up or down ``_LIFT_PLANE_RELEASE_M`` or
         ``_LIFT_PLANE_HOLD_S`` after the arm last touched the deck.
+
+        ``contact`` is the hand's contact only (``lift_contact(hand=True)``).
+        With the lift low the upper arm and elbow rest in the deck's shell
+        while the hand is well above it, and that contact pushes up on the
+        arm whatever the target: read as the deck holding the hand up, it
+        raised the target (in box mode, the whole box) by 30-40 mm, and
+        gave it back as the arm left the shell, so the pair bobbed with no
+        hand near the deck.
 
         Returns the shifts (world frame, vertical); those under
         ``_LIFT_PLANE_MIN_M`` (raise to the solved height) are left out.
@@ -1892,6 +1912,85 @@ class IKWorker:
     def squeeze_force(self) -> float:
         """Clamp force (N) per arm the last box-mode solve leaned for (0 when not pressing)."""
         return self._lean_force
+
+    def _square_pair(
+        self,
+        box: object,
+        targets: dict[str, Pose],
+        q_current: np.ndarray,
+        rot: np.ndarray,
+        now: float,
+    ) -> dict[str, Pose]:
+        """Hold the free hand back by as much as the other misses its slot.
+
+        The pair carries one rigid box, so both hands must miss their
+        targets the same way: where one can't reach (pinned between Jelly's
+        deck and the shoulder bar with the lift low, or at the edge of its
+        reach), the other tracking on alone skews the pair, and with it the
+        box. Each tick reads how far each hand ended up from the target it
+        was asked for and from the target the solve was fed last tick
+        (``self._pair_square``, ignored once older than
+        ``_PAIR_SQUARE_STALE_S``), across the pair only (the width is the
+        squeeze's). The hand that missed its fed target by less is the free
+        one: its target moves by the other hand's miss less its own, up to
+        ``_PAIR_SQUARE_MAX_M``, in full once the other misses by
+        ``_PAIR_SQUARE_BLEND_M`` more and not at all when both miss by the
+        same amount. So a lag both hands share (behind a fast move) or a
+        mirrored one (both behind a turn of the box) is left alone, and only
+        a hand that can't keep up holds the other back. The hold-back changes
+        by at most ``_PAIR_SQUARE_RATE_M_S``.
+        """
+        rot64 = np.asarray(rot, np.float64)
+        width = rot64[:, 1]
+
+        def across(v: np.ndarray) -> np.ndarray:
+            v = np.asarray(v, np.float64)
+            return v - float(v @ width) * width
+
+        (l_pos, _), (r_pos, _) = self._solver.fk(q_current)
+        pos = {
+            "left": np.asarray(l_pos, np.float64),
+            "right": np.asarray(r_pos, np.float64),
+        }
+        out = dict(targets)
+        shifts = {side: np.zeros(3) for side in ("left", "right")}
+        prev = getattr(self, "_pair_square", None)
+        if (
+            prev is not None
+            and prev[0] is box
+            and now - prev[3] <= _PAIR_SQUARE_STALE_S
+        ):
+            _, asked, fed, then, held = prev
+            step = _PAIR_SQUARE_RATE_M_S * max(now - then, 0.0)
+            lag = {side: across(pos[side] - asked[side]) for side in pos}
+            miss = {side: across(pos[side] - fed[side]) for side in pos}
+            size = {side: float(np.linalg.norm(miss[side])) for side in miss}
+            for side, other in (("left", "right"), ("right", "left")):
+                free = float(
+                    np.clip((size[other] - size[side]) / _PAIR_SQUARE_BLEND_M, 0.0, 1.0)
+                )
+                shift = free * (lag[other] - miss[side])
+                norm = float(np.linalg.norm(shift))
+                if norm > _PAIR_SQUARE_MAX_M:
+                    shift *= _PAIR_SQUARE_MAX_M / norm
+                change = shift - held[side]
+                norm = float(np.linalg.norm(change))
+                if norm > step:
+                    shift = held[side] + change * (step / norm)
+                shifts[side] = shift
+                p, r = targets[side]
+                out[side] = ((np.asarray(p, np.float64) + shift).astype(np.float32), r)
+        self._pair_square = (
+            box,
+            {
+                side: np.asarray(targets[side][0], np.float64)
+                for side in ("left", "right")
+            },
+            {side: np.asarray(out[side][0], np.float64) for side in ("left", "right")},
+            now,
+            shifts,
+        )
+        return out
 
     def _squeeze_lean(
         self,
@@ -2344,6 +2443,10 @@ class IKWorker:
             self._box_rot = rot
         targets = box_targets(box, center, rot, now)
         targets = self._squeeze_lean(box, targets, q_current, now, rot)
+        if stow is None:
+            targets = self._square_pair(box, targets, q_current, rot, now)
+        else:
+            self._pair_square = None
         elbows = (
             self._stow_elbows(stow)
             if stow is not None
@@ -2391,7 +2494,7 @@ class IKWorker:
             # at (see _hold_lift_plane): the box centre rises with the arm
             # held furthest above its target, so the pair stays a pair.
             shifts = self._hold_lift_plane(
-                q_new, targets, self._solver.lift_contact(q_new), shared=True
+                q_new, targets, self._solver.lift_contact(q_new, hand=True), shared=True
             )
             if shifts:
                 shift = max(shifts.values(), key=lambda v: float(np.linalg.norm(v)))

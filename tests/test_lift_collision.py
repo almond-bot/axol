@@ -306,6 +306,28 @@ class LiftBodyDistanceTest(unittest.TestCase):
                 self.assertAlmostEqual(near, model, delta=0.002)
 
 
+class HandLiftContactTest(unittest.TestCase):
+    """The deck hold reads only the hand: with the lift low the upper arm
+    rests in the deck's shell while the hand is well clear of it."""
+
+    def test_upper_arm_on_the_deck_is_not_a_hand_contact(self) -> None:
+        s = KinematicsSolver(
+            KinematicsConfig(
+                robot_model="mobile", gripper="parcel_v1", jelly_design="parcel"
+            )
+        )
+        s.set_lift(0.0)
+        q = np.zeros(14, np.float32)
+        q[:7] = (0.0, 0.2, 0.0, 1.6, 0.0, 0.0, 0.0)
+        q[7:] = -q[:7]
+        self.assertEqual(set(s.lift_contact(q)), {"left", "right"})
+        self.assertEqual(s.lift_contact(q, hand=True), {})
+        # Hands down on the deck count either way.
+        q[:7] = (-0.5, 0.1, 0.0, 1.8, 0.0, 0.0, 0.0)
+        q[7:] = -q[:7]
+        self.assertEqual(set(s.lift_contact(q, hand=True)), {"left", "right"})
+
+
 class SharedDeckHoldTest(unittest.TestCase):
     """Box mode raises the box centre for both hands at once."""
 

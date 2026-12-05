@@ -893,6 +893,9 @@ _PROXIMITY_LEAD = 0.02
 # Narrowest distance (m) over which a pair's proximity cue rises from 0 to 1
 # (see KinematicsSolver.set_proximity_reference).
 _PROXIMITY_SPAN_MIN = 0.01
+# The arm parts lift_contact's ``hand`` counts: the wrist and what it carries.
+_HAND_LINK_SUFFIXES = ("_w1", "_w2", "_gripper", "_fingers")
+
 # Lift clearance (see lift_clear_step): how far (m) past the soft-cost
 # activation shell an arm is moved, and the most the deck may rise (m) per
 # step of lift_clear_pose's replay of the lift lowering.
@@ -1107,6 +1110,9 @@ class KinematicsSolver:
         # stage), and each arm's links.
         self._lift_pairs = np.zeros(len(starts), dtype=bool)
         self._lift_pair_side: dict[str, np.ndarray] = {}
+        # The same, only the pairs whose arm part is the hand (the wrist,
+        # gripper and fingers): see lift_contact's ``hand``.
+        self._lift_hand_side: dict[str, np.ndarray] = {}
         self._lift_starts = np.asarray(starts, dtype=np.float32)
         self._arm_links = jnp.zeros((2, len(self.robot.links.names)), jnp.float32)
         if self.robot_coll is not None and self._lift_travel > 0.0:
@@ -1125,6 +1131,18 @@ class KinematicsSolver:
                     dtype=bool,
                 )
                 self._lift_pair_side[side] = self._lift_pairs & on_side
+                hand = np.array(
+                    [
+                        any(
+                            link_names[int(k)].startswith(f"{side}_")
+                            and link_names[int(k)].endswith(_HAND_LINK_SUFFIXES)
+                            for k in (i, j)
+                        )
+                        for i, j in zip(idx_i, idx_j)
+                    ],
+                    dtype=bool,
+                )
+                self._lift_hand_side[side] = self._lift_pairs & hand
             self._arm_links = jnp.asarray(
                 [
                     [n.startswith(f"{side}_") for n in self.robot.links.names]
@@ -1631,7 +1649,7 @@ class KinematicsSolver:
         q_prev = self._q_prev if self._q_prev is not None else q_current
         self._q_prev = np.asarray(q_current, dtype=np.float32).copy()
 
-        q_result, cost_history = _SOLVE_IK(
+        solve_args = (
             self.robot,
             self.robot_coll,
             target_L,
@@ -1664,14 +1682,39 @@ class KinematicsSolver:
             cfg.manip_damping_boost,
             cfg.limit_damping_margin,
             cfg.max_iterations,
-            cfg.cost_tolerance,
-            cfg.lambda_initial,
-            cfg.lambda_factor,
-            self.robot_coll is not None,
-            self._link_shift,
-            _fingerprint=self._export_fingerprint,
         )
+
+        def solve(cost_tolerance: float) -> tuple[jax.Array, jax.Array]:
+            return _SOLVE_IK(
+                *solve_args,
+                cost_tolerance,
+                cfg.lambda_initial,
+                cfg.lambda_factor,
+                self.robot_coll is not None,
+                self._link_shift,
+                _fingerprint=self._export_fingerprint,
+            )
+
+        q_result, cost_history = solve(cfg.cost_tolerance)
         q_result_np = np.asarray(q_result, dtype=np.float32)
+        # jaxls checks its cost tolerance on every proposal, rejected ones
+        # too. When the first step is rejected and it changed the cost by
+        # less than the tolerance, the solve stops there and returns the seed.
+        # That happens most where the cost is large and bumpy: an arm pressed
+        # against the body, far from its target. One such solve among moving
+        # ones holds the arm for a tick, then the next tick catches up, which
+        # reads as a stutter. So a solve that made no step at all is run again
+        # without the cost tolerance: the damping keeps growing until a step
+        # is accepted or the iterations run out.
+        history = np.asarray(cost_history)
+        if (
+            cfg.cost_tolerance > 0.0
+            and history.size > 1
+            and bool(history[1] > history[0])
+            and np.array_equal(q_result_np, np.asarray(q_current, dtype=np.float32))
+        ):
+            q_result, cost_history = solve(0.0)
+            q_result_np = np.asarray(q_result, dtype=np.float32)
 
         # NaN step proposals are rejected inside the solve, so they never show
         # up in the output — a solve where they happened can only return the
@@ -1791,7 +1834,9 @@ class KinematicsSolver:
         a lift (the mobile Axol) and collision detection on."""
         return bool(self._lift_pairs.any())
 
-    def lift_contact(self, q: np.ndarray) -> dict[str, tuple[float, np.ndarray]]:
+    def lift_contact(
+        self, q: np.ndarray, hand: bool = False
+    ) -> dict[str, tuple[float, np.ndarray]]:
         """How far each arm is inside the parts the lift leaves behind.
 
         Those parts are Jelly's deck, base and lower lift stage, placed by
@@ -1802,6 +1847,10 @@ class KinematicsSolver:
         the deck's top. Arms clear of them are left out, and so is
         everything on a version without a lift or with collision
         detection off.
+
+        ``hand``: count only the pairs of each arm's wrist, gripper and
+        fingers, so an arm reads as clear while only its upper arm, elbow or
+        forearm is inside the shell (resting on the deck with the lift low).
         """
         if not self.has_lift_contact:
             return {}
@@ -1816,7 +1865,7 @@ class KinematicsSolver:
         jac = np.asarray(jac)
         out: dict[str, tuple[float, np.ndarray]] = {}
         for k, side in enumerate(("left", "right")):
-            mask = self._lift_pair_side.get(side)
+            mask = (self._lift_hand_side if hand else self._lift_pair_side).get(side)
             if mask is None or not mask.any():
                 continue
             pairs = np.flatnonzero(mask)
