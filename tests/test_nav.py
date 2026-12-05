@@ -42,8 +42,8 @@ from almond_axol.nav.mapping import (
 )
 from almond_axol.nav.obstacles import ObstacleLayer
 from almond_axol.nav.odometry import LidarOdometry, crop_box
-from almond_axol.nav.planner import NoPath, Planner, path_length
-from almond_axol.nav.safety import ObstacleMonitor, WallField
+from almond_axol.nav.planner import NoPath, Planner, PlannerConfig, path_length
+from almond_axol.nav.safety import ObstacleMonitor, SafetyConfig, WallField
 from almond_axol.nav.session import (
     ARRIVED,
     BLOCKED,
@@ -84,6 +84,63 @@ def office_map() -> Map:
             builder.add(r.pose, r.points)
         _MAP = builder.build("")
     return _MAP
+
+
+DOOR_GAP = 0.8  # the narrowed doorway, between y = 3.1 and 3.9
+
+
+def narrow_world(gap: float = DOOR_GAP):  # noqa: ANN201
+    """The office with its doorway narrowed to ``gap``, centred on y = 3.5."""
+    w = office_world()
+    w.walls.append(Wall(5, 2.8, 5, 3.5 - gap / 2, 3.0))
+    w.walls.append(Wall(5, 3.5 + gap / 2, 5, 4.2, 3.0))
+    return w
+
+
+_NARROW: dict[float, Map] = {}
+
+
+def narrow_map(gap: float = DOOR_GAP) -> Map:
+    """A map of :func:`narrow_world`, built once per gap for the module."""
+    if gap not in _NARROW:
+        lidar = SimLidar(narrow_world(gap), MOUNT, points_per_frame=4000, seed=3)
+        odo = LidarOdometry(MOUNT)
+        builder = MapBuilder()
+        for k, p in enumerate(office_route(step=0.08)):
+            r = odo.update(lidar.scan(p, k * 0.1))
+            builder.add(r.pose, r.points)
+        _NARROW[gap] = builder.build("")
+    return _NARROW[gap]
+
+
+def footprint_hits(world, pose: Pose2D, safety: SafetyConfig) -> int:  # noqa: ANN001
+    """How many points sampled 1 cm apart on the world's walls lie inside
+    the base's footprint at ``pose``."""
+    pts = []
+    for w in world.walls:
+        n = max(2, int(math.hypot(w.x2 - w.x1, w.y2 - w.y1) / 0.01) + 1)
+        t = np.linspace(0.0, 1.0, n)
+        pts.append(np.stack([w.x1 + t * (w.x2 - w.x1), w.y1 + t * (w.y2 - w.y1)], 1))
+    xy = np.concatenate(pts) - (pose.x, pose.y)
+    c, s = math.cos(pose.yaw), math.sin(pose.yaw)
+    bx = c * xy[:, 0] + s * xy[:, 1]
+    by = -s * xy[:, 0] + c * xy[:, 1]
+    return int(
+        ((np.abs(bx) < safety.half_length) & (np.abs(by) < safety.half_width)).sum()
+    )
+
+
+def _wall_grid(gaps: list[tuple[float, float]], height: float = 4.0) -> OccupancyGrid:
+    """A 6 m wide free room with a wall across it at x = 3, open on ``gaps``
+    (``(y_low, y_high)`` edges of the open stretch, on the 5 cm cells)."""
+    res = 0.05
+    rows = int(round(height / res))
+    grid = OccupancyGrid(np.full((rows, 120), FREE, np.uint8), res, 0.0, 0.0)
+    wall = np.ones(rows, bool)
+    for lo, hi in gaps:
+        wall[int(round(lo / res)) : int(round(hi / res))] = False
+    grid.data[wall, 60] = OCCUPIED
+    return grid
 
 
 class _TempHome(unittest.TestCase):
@@ -480,6 +537,188 @@ class PlannerTest(unittest.TestCase):
         planner.plan((0.0, 0.0), (far.x, far.y))
 
 
+class TightPlannerTest(unittest.TestCase):
+    def _crossing(self, path: list[tuple[float, float]]) -> float:
+        for a, b in zip(path, path[1:], strict=False):
+            if (a[0] - 3.025) * (b[0] - 3.025) <= 0 and a[0] != b[0]:
+                return a[1] + (b[1] - a[1]) * (3.025 - a[0]) / (b[0] - a[0])
+        self.fail("the path doesn't cross the wall")
+
+    def test_plans_through_a_gap_the_base_fits_lined_up(self) -> None:
+        planner = Planner(_wall_grid([(1.6, 2.4)]))  # 0.8 m
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertAlmostEqual(self._crossing(path), 2.0, delta=0.06)
+        # Too narrow to turn in: the follower is told to line up there.
+        spans = planner.tight_spans(path)
+        self.assertEqual(len(spans), 1)
+        a, b = spans[0]
+        self.assertLess(a, 2.0)
+        self.assertGreater(b, 2.0)
+        self.assertLess(b - a, 1.0)
+        # Every point keeps the hard limit from the wall.
+        for x, y in path:
+            self.assertGreaterEqual(
+                planner.clearance_at(x, y), planner.config.tight_radius - 1e-6
+            )
+        # Planning with the turning radius alone finds no way through.
+        roomy_only = PlannerConfig(tight_radius=PlannerConfig().robot_radius + 0.01)
+        with self.assertRaises(NoPath):
+            Planner(_wall_grid([(1.6, 2.4)]), roomy_only).plan((1.0, 2.0), (5.0, 2.0))
+
+    def test_rejects_a_gap_narrower_than_the_base(self) -> None:
+        planner = Planner(_wall_grid([(1.75, 2.3)]))  # 0.55 m
+        with self.assertRaises(NoPath):
+            planner.plan((1.0, 2.0), (5.0, 2.0))
+
+    def test_prefers_room_unless_the_way_round_is_much_longer(self) -> None:
+        # A tight gap on the straight line, a roomy one 1 m to the side.
+        planner = Planner(_wall_grid([(1.6, 2.4), (2.6, 3.8)]))
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertGreater(self._crossing(path), 2.6 + 0.3)
+        self.assertEqual(planner.tight_spans(path), [])
+        # The roomy gap 7 m away: the tight one is worth it.
+        far = Planner(_wall_grid([(1.6, 2.4), (8.6, 9.8)], height=11.0))
+        path = far.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertAlmostEqual(self._crossing(path), 2.0, delta=0.06)
+
+    def test_live_and_remembered_obstacles_keep_the_roomy_radius(self) -> None:
+        planner = Planner(_wall_grid([(1.0, 3.0)]))  # 2 m gap
+        cfg = planner.config
+        # Something unmapped, 0.6 m into the gap: the 1.4 m left is roomy,
+        # but a live obstacle can't be passed on the tight radius.
+        blob = np.array([[3.0, 1.0 + 0.05 * i] for i in range(12)])
+        planner.set_obstacles(blob)
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        y = self._crossing(path)
+        self.assertGreater(y - 1.6, cfg.robot_radius)
+        planner.set_obstacles(None)
+        mask = np.zeros(planner.shape, bool)
+        r, c = planner.cell(blob[:, 0], blob[:, 1])
+        mask[r, c] = True
+        planner.set_layer(mask)
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertGreater(
+            self._crossing(path) - 1.6, cfg.robot_radius + cfg.layer_clearance - 0.1
+        )
+
+
+def _follow(
+    follower: PathFollower,
+    start: Pose2D,
+    steps: int = 900,
+    on_step=None,  # noqa: ANN001
+):  # noqa: ANN202
+    cfg = follower.config
+    base = SimBase(start)
+    cmd = None
+    for _ in range(steps):
+        cmd = follower.command(base.pose)
+        if on_step is not None:
+            on_step(base.pose, follower)
+        if cmd.arrived:
+            break
+        base.set_command(*cfg.normalize(cmd.vx, cmd.vy, cmd.wz))
+        for _ in range(4):
+            base.step(0.025)
+    return base.pose, cmd
+
+
+def _off_square(yaw: float, direction: float = 0.0) -> float:
+    """How far ``yaw`` is from lining the square base up with ``direction`` (rad)."""
+    q = math.pi / 2
+    e = wrap_angle(yaw - direction) % q
+    return min(e, q - e)
+
+
+class TightFollowerTest(unittest.TestCase):
+    def test_lines_up_before_a_tight_stretch_and_holds_it(self) -> None:
+        cfg = DriveConfig()
+        follower = PathFollower([(0, 0), (4, 0)], None, cfg, tight=[(2.0, 2.6)])
+        worst = [0.0]
+
+        def watch(pose: Pose2D, f: PathFollower) -> None:
+            if 2.0 <= f.progress <= 2.6:
+                worst[0] = max(worst[0], _off_square(pose.yaw))
+
+        pose, cmd = _follow(follower, Pose2D(0, 0, 0.5), on_step=watch)
+        self.assertTrue(cmd.arrived)
+        self.assertLess(worst[0], math.radians(cfg.align_tolerance + 1))
+        # It turned to the nearest lined-up heading (0), not on to another.
+        self.assertLess(
+            abs(wrap_angle(pose.yaw)), math.radians(cfg.align_tolerance + 1)
+        )
+
+    def test_waits_short_of_the_stretch_until_lined_up(self) -> None:
+        cfg = DriveConfig()
+        # A stretch right ahead and a heading 40 degrees off.
+        follower = PathFollower([(0, 0), (3, 0)], None, cfg, tight=[(0.3, 1.0)])
+        crooked_inside = []
+
+        def watch(pose: Pose2D, f: PathFollower) -> None:
+            if pose.x > 0.3:
+                crooked_inside.append(_off_square(pose.yaw))
+
+        _, cmd = _follow(follower, Pose2D(0, 0, math.radians(40)), on_step=watch)
+        self.assertTrue(cmd.arrived)
+        self.assertLess(max(crooked_inside), math.radians(cfg.align_tolerance + 1))
+
+    def test_turns_to_the_goal_heading_only_where_there_is_room(self) -> None:
+        cfg = DriveConfig()
+        follower = PathFollower([(0, 0), (4, 0)], 1.0, cfg, tight=[(1.5, 2.5)])
+        inside, after = [], []
+
+        def watch(pose: Pose2D, f: PathFollower) -> None:
+            if 1.5 <= f.progress <= 2.5:
+                inside.append(_off_square(pose.yaw))
+            elif f.progress > 3.0:
+                after.append(pose.yaw)
+
+        pose, cmd = _follow(follower, Pose2D(0, 0, 0.0), on_step=watch)
+        self.assertTrue(cmd.arrived)
+        self.assertLess(max(inside), math.radians(cfg.align_tolerance + 1))
+        # Before the stretch it had started toward the goal heading; past it,
+        # it finished the turn.
+        self.assertLess(
+            abs(wrap_angle(pose.yaw - 1.0)), math.radians(cfg.yaw_tolerance + 1)
+        )
+
+    def test_a_tight_goal_ends_lined_up_nearest_the_goal_heading(self) -> None:
+        cfg = DriveConfig()
+        follower = PathFollower([(0, 0), (3, 0)], 1.2, cfg, tight=[(2.0, 3.0)])
+        inside = []
+
+        def watch(pose: Pose2D, f: PathFollower) -> None:
+            if f.progress >= 2.0:
+                inside.append(_off_square(pose.yaw))
+
+        pose, cmd = _follow(follower, Pose2D(0, 0, 0.0), on_step=watch)
+        self.assertTrue(cmd.arrived)
+        self.assertLess(math.hypot(pose.x - 3.0, pose.y), cfg.goal_tolerance + 0.02)
+        # 90 degrees is the lined-up heading nearest 1.2 rad.
+        self.assertLess(
+            abs(wrap_angle(pose.yaw - math.pi / 2)), math.radians(cfg.yaw_tolerance + 1)
+        )
+        self.assertLess(max(inside), math.radians(cfg.align_tolerance + 1))
+
+    def test_keeps_its_heading_round_a_square_corner(self) -> None:
+        # A tight corridor that turns 90 degrees: the square base slides
+        # round it without turning.
+        cfg = DriveConfig()
+        follower = PathFollower([(0, 0), (2, 0), (2, 2)], None, cfg, tight=[(0.0, 4.0)])
+        yaws = []
+        pose, cmd = _follow(
+            follower, Pose2D(0, 0, 0.0), on_step=lambda p, f: yaws.append(p.yaw)
+        )
+        self.assertTrue(cmd.arrived)
+        self.assertLess(max(abs(wrap_angle(y)) for y in yaws), math.radians(3))
+
+    def test_without_tight_stretches_it_turns_as_before(self) -> None:
+        follower = PathFollower([(0, 0), (2, 0)], math.pi / 2)
+        cmd = follower.command(Pose2D(0, 0, 0))
+        self.assertGreater(cmd.wz, 0.0)
+        self.assertGreater(cmd.vx, 0.0)
+
+
 class FollowerTest(unittest.TestCase):
     def test_reaches_goal_with_slew_and_scale_error(self) -> None:
         cfg = DriveConfig()
@@ -515,34 +754,36 @@ class FollowerTest(unittest.TestCase):
 class SafetyTest(unittest.TestCase):
     def test_stop_slow_and_ignore(self) -> None:
         mon = ObstacleMonitor()
+        hl = mon.config.half_length
         clear = np.array([[3.0, 0.0, 0.5], [0.0, 0.0, 0.02], [0.5, 0.0, 2.5]] * 10)
         v = mon.check(clear)
         self.assertFalse(v.stop)
         self.assertFalse(v.slow)
-        near = np.array([[0.45, 0.0, 0.5]] * 10)
+        near = np.array([[hl + 0.15, 0.0, 0.5]] * 10)
         self.assertTrue(mon.check(near).stop)
-        ahead = np.array([[0.9, 0.0, 0.5]] * 10)
+        ahead = np.array([[hl + 0.6, 0.0, 0.5]] * 10)
         self.assertFalse(mon.check(ahead).stop)
         self.assertTrue(mon.check(ahead).slow)
         # Driving toward it at 0.3 m/s stretches the stop zone 0.45 m forward.
         self.assertTrue(mon.check(ahead, vx=0.3).stop)
         self.assertFalse(mon.check(ahead, vx=-0.3).stop)
-        self.assertFalse(mon.check(np.array([[0.45, 0, 0.5]] * 3)).stop)  # noise
+        self.assertFalse(mon.check(np.array([[hl + 0.15, 0, 0.5]] * 3)).stop)  # noise
 
     def test_mapped_walls_only_stop_at_contact(self) -> None:
         mon = ObstacleMonitor()
+        hl, hw = mon.config.half_length, mon.config.half_width
         known = np.ones(10, bool)
-        beside = np.array([[0.0, 0.5, 0.5]] * 10)  # 20 cm from the side
+        beside = np.array([[0.0, hw + 0.15, 0.5]] * 10)  # 15 cm from the side
         self.assertTrue(mon.check(beside, vx=0.3).stop)
         # Passing a wall the map has, or driving toward one the path turns
         # away from, is the planner's business.
         self.assertFalse(mon.check(beside, vx=0.3, known=known).stop)
-        ahead = np.array([[0.7, 0.0, 0.5]] * 10)
+        ahead = np.array([[hl + 0.4, 0.0, 0.5]] * 10)
         verdict = mon.check(ahead, vx=0.3, known=known)
         self.assertFalse(verdict.stop)
         self.assertFalse(verdict.slow)
         self.assertEqual(verdict.nearest, math.inf)
-        touching = np.array([[0.32, 0.0, 0.5]] * 10)
+        touching = np.array([[hl + 0.02, 0.0, 0.5]] * 10)
         self.assertTrue(mon.check(touching, known=known).stop)
 
     def test_wall_field_marks_points_on_mapped_walls(self) -> None:
@@ -741,8 +982,8 @@ class SessionTest(_TempHome):
 
         _run(session, base, lidar, 60, on_step=watch)
         self.assertIn(BLOCKED, states)
-        # It stopped short of the box (box face at x=3.35; base half-length 0.3).
-        self.assertLess(base.pose.x, 3.35 - 0.3)
+        # It stopped short of the box (box face at x=3.35).
+        self.assertLess(base.pose.x, 3.35 - session.config.safety.half_length)
 
     def test_keeps_its_distance_when_a_remembered_obstacle_blocks_the_only_way(
         self,
@@ -767,8 +1008,8 @@ class SessionTest(_TempHome):
         # instead of giving up because the remembered crate blocks the plan.
         self.assertEqual(st.state, BLOCKED, st.message)
         # The crate's face is at x=4.6. The full stop zone (base half-length
-        # 0.3 plus the 0.2 m margin) applies, not the remembered margin.
-        self.assertGreater(closest[0], 0.3 + 0.1)
+        # plus the 0.2 m margin) applies, not the remembered margin.
+        self.assertGreater(closest[0], session.config.safety.half_length + 0.1)
 
     def test_routes_around_a_new_obstacle_and_forgets_it_once_gone(self) -> None:
         m = office_map()
@@ -811,8 +1052,8 @@ class SessionTest(_TempHome):
         self.assertEqual(len(session.obstacle_cells()), 0)
 
     def _squeeze_past_the_shelf(self, config: NavConfig | None = None) -> list[str]:
-        # The shelf and the room's wall leave a 1 m gap, and the base is
-        # 0.6 m wide, so both walls pass within 20 cm of its sides.
+        # The shelf and the room's wall leave a 1 m gap, so both walls pass
+        # within the obstacle monitor's 20 cm stop margin of the base's sides.
         m = office_map()
         lidar = SimLidar(office_world(), MOUNT, points_per_frame=6000, seed=7)
         start = Pose2D(1.8, 0.55, 0.0)
@@ -840,6 +1081,38 @@ class SessionTest(_TempHome):
         cfg = NavConfig(remember_obstacles=False)
         cfg.safety.known_tolerance = -1.0
         self.assertIn(BLOCKED, self._squeeze_past_the_shelf(cfg))
+
+    def test_drives_through_a_doorway_it_cannot_turn_in(self) -> None:
+        # The doorway is 0.8 m: the base fits lined up, but can't turn in it.
+        m = narrow_map()
+        world = narrow_world()
+        lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=13)
+        base = SimBase(START, scale_error=0.05)
+        session = NavSession(m, MOUNT, initial_pose=world_to_map(START))
+        safety = session.config.safety
+        # A goal heading 34 degrees off the way through: it must not hold it
+        # in the doorway.
+        goal = world_to_map(Pose2D(7.0, 3.5, 0.6))
+        states: list[str] = []
+        hits: list[int] = []
+        in_door: list[float] = []
+
+        def watch(k: int, s: NavSession) -> None:
+            if k == s.localizer.config.init_frames - 1:
+                s.goto([goal])
+            states.append(s.status().state)
+            hits.append(footprint_hits(world, base.pose, safety))
+            if abs(base.pose.x - 5.0) < safety.half_length + 0.05:
+                in_door.append(_off_square(base.pose.yaw))
+
+        st = _run(session, base, lidar, 700, on_step=watch)
+        self.assertEqual(st.state, ARRIVED, st.message)
+        self.assertNotIn(BLOCKED, states)
+        self.assertEqual(max(hits), 0)
+        self.assertTrue(in_door)
+        self.assertLess(max(in_door), math.radians(5))
+        self.assertLess(math.hypot(base.pose.x - 7.0, base.pose.y - 3.5), 0.12)
+        self.assertLess(abs(wrap_angle(base.pose.yaw - 0.6)), math.radians(6))
 
     def test_follows_fixes_from_an_outside_localizer(self) -> None:
         # The control panel's live map localizes on its own and hands each

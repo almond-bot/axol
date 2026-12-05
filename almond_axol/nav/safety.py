@@ -35,9 +35,13 @@ from .mapping import OCCUPIED, OccupancyGrid
 class SafetyConfig:
     """Tuning for :class:`ObstacleMonitor`.
 
+    The footprint is the parcel Jelly's (the only Jelly with the lidar),
+    measured from ``axol_parcel_jelly.urdf``: the body is 0.50 x 0.50 m, and
+    Axol's arms at rest reach 0.262 m to each side.
+
     Attributes:
         half_length:  Half the base's length along x (m).
-        half_width:   Half the base's width along y (m).
+        half_width:   Half the base's width along y (m), arms at rest.
         stop_margin:  Clear distance kept around the footprint (m).
         slow_margin:  Beyond the stop zone, slow down within this (m).
         stop_time:    Seconds of travel added ahead of the base in the
@@ -47,20 +51,24 @@ class SafetyConfig:
         min_points:   Points needed in a zone to trigger it (rejects noise).
         known_tolerance: A point this close to a wall on the map is part of
                       that wall (m). Keep it at or below the gap the planner
-                      leaves beside the base (``robot_radius - half_width``).
+                      leaves beside the base where it can turn
+                      (``robot_radius - half_width``). In a tight stretch the
+                      gap is smaller (``tight_radius - half_width``), so an
+                      unmapped object that close to a wall stops the base
+                      only at ``known_margin``.
         known_margin: Clear distance kept from mapped walls (m).
         remembered_margin: Clear distance kept from remembered obstacles (m).
     """
 
-    half_length: float = 0.30
-    half_width: float = 0.30
+    half_length: float = 0.25
+    half_width: float = 0.265
     stop_margin: float = 0.20
     slow_margin: float = 0.50
     stop_time: float = 1.5
     band_low: float = 0.08
     band_high: float = 1.90
     min_points: int = 8
-    known_tolerance: float = 0.15
+    known_tolerance: float = 0.12
     known_margin: float = 0.03
     remembered_margin: float = 0.05
 

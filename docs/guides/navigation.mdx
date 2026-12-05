@@ -153,7 +153,10 @@ axol nav.goto office bench dock --loop
 
 ## How it drives
 
-- The robot plans the shortest route that keeps it 0.45 m from obstacles, and keeps to the middle of doorways and corridors.
+- The robot plans the shortest route that keeps it clear of obstacles, and keeps to the middle of doorways and corridors.
+- It can pass through a doorway or gap too narrow to turn in, if the gap is about 0.8 m wide or more. It takes a wider way instead when that way is not much longer.
+- Before a narrow gap, it turns so the base lines up with the way through. It waits short of the gap until it is lined up, then drives through slowly without turning.
+- It turns to the goal's heading only where it has room to turn. If the goal is in a narrow spot, it stops lined up with the way in, at the heading closest to the goal's.
 - It drives at up to 0.3 m/s. Change this with `--speed`, up to 0.7 m/s.
 - It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Every route then keeps 0.6 m from them. In Jog's map and on the Sensors page, they show as pink squares.
 - It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map or press **Find robot**. The saved map doesn't change.

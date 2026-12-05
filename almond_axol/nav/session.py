@@ -250,7 +250,13 @@ class NavSession:
                 self.message = f"Can't reach {self._goal.name}: {exc}"
                 return False
         self.path = path
-        self._follower = PathFollower(path, self._goal.pose.yaw, self.config.drive)
+        # Where the base has no room to turn, it lines up with the path.
+        self._follower = PathFollower(
+            path,
+            self._goal.pose.yaw,
+            self.config.drive,
+            tight=self.planner.tight_spans(path),
+        )
         self.message = f"Going to {self._goal.name} ({path_length(path):.1f} m)."
         return True
 
