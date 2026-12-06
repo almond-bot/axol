@@ -1839,7 +1839,7 @@ export default function App() {
     side.mapStatus.nav != null &&
     poseSourceKind !== "tracker" &&
     !recordingBusy
-  const vrMap = useVrMap(side.sendNav, side.preview, mapAvailable)
+  const vrMap = useVrMap(side.sendNav, side.navReplies, mapAvailable)
   const [reanchorSeq, setReanchorSeq] = useState(0)
   const handleShortB = useCallback(() => {
     if (vrMap.openRef.current) vrMap.setOpen(false)

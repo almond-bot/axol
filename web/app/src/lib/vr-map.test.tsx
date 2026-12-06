@@ -2,14 +2,12 @@ import { act, createElement, useRef, type RefObject } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { NavWaypoint } from "./lidar-map"
+import { NavReplies, type NavCommand, type NavPreviewReply, type NavWaypoint } from "./nav-protocol"
 import {
-  formatEta,
   MIN_FREEZE_MS,
   gotoMessage,
   headingOnTable,
   mapToTable,
-  nextWaypointName,
   resolvePick,
   stepHold,
   tableToMap,
@@ -17,7 +15,6 @@ import {
   type MapView,
   type VrMap,
 } from "./vr-map"
-import type { NavPreviewReply, VrNavMessage } from "./vr-side-sockets"
 
 // AxolVRClient runs in R3F's frame loop. Drive it by hand: capture its frame
 // callback and hand it a fake XR session.
@@ -97,17 +94,6 @@ describe("picking", () => {
       loop: false,
     })
   })
-
-  it("names a saved position after the first free number", () => {
-    expect(nextWaypointName([])).toBe("Waypoint 1")
-    expect(nextWaypointName([{ name: "Waypoint 1" }, { name: "Waypoint 3" }])).toBe("Waypoint 2")
-  })
-
-  it("says how long a drive takes", () => {
-    expect(formatEta(0)).toBe("")
-    expect(formatEta(20.4)).toBe("about 20 s")
-    expect(formatEta(240)).toBe("about 4 min")
-  })
 })
 
 describe("stepHold", () => {
@@ -126,20 +112,21 @@ describe("stepHold", () => {
 
 describe("useVrMap", () => {
   let root: Root
-  let sent: VrNavMessage[]
+  let sent: NavCommand[]
+  let replies: NavReplies
   const probe: { map: VrMap | null } = { map: null }
 
-  function Probe({ preview, available }: { preview: NavPreviewReply | null; available: boolean }) {
-    probe.map = useVrMap((m) => sent.push(m), preview, available)
+  function Probe({ available }: { available: boolean }) {
+    probe.map = useVrMap((m) => sent.push(m), replies, available)
     return null
   }
-  const render = (preview: NavPreviewReply | null = null, available = true) =>
-    act(async () => root.render(<Probe preview={preview} available={available} />))
+  const render = (available = true) => act(async () => root.render(<Probe available={available} />))
 
   beforeEach(() => {
     ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
     vi.useFakeTimers()
     sent = []
+    replies = new NavReplies()
     probe.map = null
     root = createRoot(document.createElement("div"))
   })
@@ -185,7 +172,7 @@ describe("useVrMap", () => {
   it("closes, and unfreezes, when the map goes away", async () => {
     await render()
     act(() => probe.map!.setOpen(true))
-    await render(null, false)
+    await render(false)
     expect(probe.map!.open).toBe(false)
     vi.advanceTimersByTime(MIN_FREEZE_MS)
     expect(probe.map!.frozenRef.current).toBe(false)
@@ -208,25 +195,32 @@ describe("useVrMap", () => {
     expect(probe.map!.preview).toBe(null)
 
     // A reply to an older pick is ignored, the matching one is shown.
-    const reply = (seq: number): NavPreviewReply => ({
+    const reply = (seq: number | null): NavPreviewReply => ({
       type: "nav-preview",
       seq,
       ok: true,
-      path: [
-        [0, 0],
-        [1.5, -0.5],
-      ],
+      path: [0, 0, 1.5, -0.5],
       length: 1.6,
       eta: 4,
       message: null,
     })
-    await render(reply(0))
+    act(() => replies.push(reply(0)))
     expect(probe.map!.preview).toBe(null)
-    await render(reply(1))
+    act(() => replies.push(reply(null)))
+    expect(probe.map!.preview).toBe(null)
+    act(() => replies.push(reply(1)))
     expect(probe.map!.preview?.length).toBe(1.6)
 
     act(() => probe.map!.go())
     expect(sent[1]).toEqual({ type: "nav-goto", targets: [{ x: 1.5, y: -0.5 }], loop: false })
+  })
+
+  it("shows a nav-error until the next request", async () => {
+    await render()
+    act(() => replies.push({ type: "nav-error", request: "nav-goto", message: "No map loaded." }))
+    expect(probe.map!.error).toBe("No map loaded.")
+    act(() => probe.map!.stop())
+    expect(probe.map!.error).toBe(null)
   })
 
   it("Go on a picked waypoint drives to it by name", async () => {

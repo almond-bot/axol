@@ -11,9 +11,15 @@
  * controller poses (`frozenRef`), so pointing never moves the arms. After
  * closing it, both grips engage the arms again.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
-import type { NavWaypoint } from "@/lib/lidar-map"
-import type { NavPreviewReply, NavTarget, VrNavMessage } from "@/lib/vr-side-sockets"
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
+import type {
+  NavCommand,
+  NavPreviewReply,
+  NavReplies,
+  NavTarget,
+  NavWaypoint,
+} from "@/lib/nav-protocol"
+import { nextWaypointName } from "@/lib/nav-ui"
 
 /** Map metres per table metre at open (1:20). */
 export const MAP_SCALE = 20
@@ -95,24 +101,8 @@ export function pickTarget(pick: MapPick): NavTarget {
   return pick.kind === "waypoint" ? { waypoint: pick.name } : { x: pick.x, y: pick.y }
 }
 
-export function gotoMessage(pick: MapPick): VrNavMessage {
+export function gotoMessage(pick: MapPick): NavCommand {
   return { type: "nav-goto", targets: [pickTarget(pick)], loop: false }
-}
-
-/** The first free "Waypoint N" name. */
-export function nextWaypointName(waypoints: readonly { name: string }[]): string {
-  const taken = new Set(waypoints.map((w) => w.name))
-  for (let i = 1; ; i++) {
-    const name = `Waypoint ${i}`
-    if (!taken.has(name)) return name
-  }
-}
-
-/** "about 20 s" / "about 3 min". */
-export function formatEta(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return ""
-  if (seconds < 90) return `about ${Math.max(1, Math.round(seconds))} s`
-  return `about ${Math.round(seconds / 60)} min`
 }
 
 /**
@@ -174,6 +164,8 @@ export interface VrMap {
   selection: MapPick | null
   /** The preview for `selection`, once the server replies. */
   preview: NavPreviewReply | null
+  /** Why the last request failed (`nav-error`), until the next request. */
+  error: string | null
   /** Show "press both grips" until this time (ms, `Date.now()`), or null. */
   reengageHintUntil: number | null
   setOpen: (open: boolean) => void
@@ -188,53 +180,81 @@ export interface VrMap {
 }
 
 /**
- * The map panel's state. `send` carries `nav-*` requests on the lidar socket.
- * `preview` is the last `nav-preview` reply from the socket. The freeze ref
- * flips in the same call as `setOpen`, so the next XR frame already sends no
- * pose.
+ * The map panel's state. `sendRaw` carries `nav-*` requests on the lidar
+ * socket, and `replies` delivers the `nav-preview` and `nav-error` replies
+ * meant for this headset. The freeze ref flips in the same call as
+ * `setOpen`, so the next XR frame already sends no pose.
  */
 export function useVrMap(
-  send: (msg: VrNavMessage) => void,
-  preview: NavPreviewReply | null,
+  sendRaw: (msg: NavCommand) => void,
+  replies: NavReplies,
   available: boolean
 ): VrMap {
   const [open, setOpenState] = useState(false)
   const [selection, setSelection] = useState<MapPick | null>(null)
   const [reengageHintUntil, setHint] = useState<number | null>(null)
+  const [preview, setPreview] = useState<NavPreviewReply | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const openRef = useRef(false)
   const frozenRef = useRef(false)
   const openedAtRef = useRef(0)
   const releaseRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const seqRef = useRef(0)
-  const [previewSeq, setPreviewSeq] = useState<number | null>(null)
+  // The preview seq the selection waits for; replies to older picks are dropped.
+  const previewSeqRef = useRef<number | null>(null)
 
-  const setOpen = useCallback((next: boolean) => {
-    if (openRef.current === next) return
-    openRef.current = next
-    setOpenState(next)
-    if (releaseRef.current) clearTimeout(releaseRef.current)
-    releaseRef.current = null
-    if (next) {
-      frozenRef.current = true
-      openedAtRef.current = Date.now()
-      setHint(null)
-      return
-    }
-    setSelection(null)
-    setPreviewSeq(null)
-    setHint(Date.now() + REENGAGE_HINT_MS)
-    // Stay paused until the host has surely disengaged the arms, so a quick
-    // open and close can't hand them a controller that moved meanwhile.
-    const wait = openedAtRef.current + MIN_FREEZE_MS - Date.now()
-    if (wait <= 0) {
-      frozenRef.current = false
-    } else {
-      releaseRef.current = setTimeout(() => {
-        releaseRef.current = null
-        if (!openRef.current) frozenRef.current = false
-      }, wait)
-    }
+  useEffect(
+    () =>
+      replies.subscribe((reply) => {
+        if (reply.type === "nav-error") setError(reply.message)
+        else if (reply.seq !== null && reply.seq === previewSeqRef.current) setPreview(reply)
+      }),
+    [replies]
+  )
+
+  const send = useCallback(
+    (msg: NavCommand) => {
+      setError(null)
+      sendRaw(msg)
+    },
+    [sendRaw]
+  )
+
+  const setPreviewSeq = useCallback((seq: number | null) => {
+    previewSeqRef.current = seq
+    setPreview(null)
   }, [])
+
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (openRef.current === next) return
+      openRef.current = next
+      setOpenState(next)
+      if (releaseRef.current) clearTimeout(releaseRef.current)
+      releaseRef.current = null
+      if (next) {
+        frozenRef.current = true
+        openedAtRef.current = Date.now()
+        setHint(null)
+        return
+      }
+      setSelection(null)
+      setPreviewSeq(null)
+      setHint(Date.now() + REENGAGE_HINT_MS)
+      // Stay paused until the host has surely disengaged the arms, so a quick
+      // open and close can't hand them a controller that moved meanwhile.
+      const wait = openedAtRef.current + MIN_FREEZE_MS - Date.now()
+      if (wait <= 0) {
+        frozenRef.current = false
+      } else {
+        releaseRef.current = setTimeout(() => {
+          releaseRef.current = null
+          if (!openRef.current) frozenRef.current = false
+        }, wait)
+      }
+    },
+    [setPreviewSeq]
+  )
 
   // The map can go away while open (lidar socket closed, map unloaded):
   // close it so the arms aren't left frozen with nothing on screen.
@@ -261,13 +281,13 @@ export function useVrMap(
       setPreviewSeq(seq)
       send({ type: "nav-preview", seq, target: pickTarget(p) })
     },
-    [send]
+    [send, setPreviewSeq]
   )
 
   const clearSelection = useCallback(() => {
     setSelection(null)
     setPreviewSeq(null)
-  }, [])
+  }, [setPreviewSeq])
 
   const go = useCallback(() => {
     if (!selection) return
@@ -279,7 +299,10 @@ export function useVrMap(
 
   const savePosition = useCallback(
     (waypoints: readonly { name: string }[]) =>
-      send({ type: "nav-save-waypoint", name: nextWaypointName(waypoints) }),
+      send({
+        type: "nav-save-waypoint",
+        name: nextWaypointName(waypoints.map((w) => w.name)),
+      }),
     [send]
   )
 
@@ -291,17 +314,13 @@ export function useVrMap(
     [send]
   )
 
-  const matched = useMemo(
-    () => (preview && previewSeq !== null && preview.seq === previewSeq ? preview : null),
-    [preview, previewSeq]
-  )
-
   return {
     open,
     openRef,
     frozenRef,
     selection,
-    preview: matched,
+    preview,
+    error,
     reengageHintUntil,
     setOpen,
     toggle,

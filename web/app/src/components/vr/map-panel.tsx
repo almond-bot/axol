@@ -18,9 +18,10 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useFrame, useThree, type ThreeEvent } from "@react-three/fiber"
 import * as THREE from "three"
 import { HudText } from "@/components/vr/hud-text"
-import { mapStatusLine, navActive, type LidarMap } from "@/lib/lidar-map"
+import { mapStatusLine, type LidarMap } from "@/lib/lidar-map"
+import { navActive } from "@/lib/nav-protocol"
+import { localizationView, pathSummary, progressView, type Tone } from "@/lib/nav-ui"
 import {
-  formatEta,
   headingOnTable,
   mapToTable,
   MAP_SCALE,
@@ -216,7 +217,7 @@ export function MapPanel({ side, vrMap }: { side: VrSideSockets; vrMap: VrMap })
   const hoverRef = useRef<THREE.Mesh>(null)
   const placedRef = useRef(false)
   const map: LidarMap = side.map
-  const { mapStatus, navExtras } = side
+  const { mapStatus } = side
   const nav = mapStatus?.nav ?? null
   const waypoints = useMemo(() => nav?.waypoints ?? [], [nav])
 
@@ -354,26 +355,12 @@ export function MapPanel({ side, vrMap }: { side: VrSideSockets; vrMap: VrMap })
     if (t) hover.position.set(t[0], 0.007, t[1])
   }
 
-  // ---- card text
-  const status = mapStatusLine(mapStatus)
+  // ---- card text (words shared with the laptop's navigation controls)
+  const tone = (t: Tone) => (t === "bad" ? "#f87171" : t === "wait" ? "#fbbf24" : "#4ade80")
+  const where = nav ? localizationView(nav) : mapStatusLine(mapStatus)
   const active = navActive(nav)
   const blocked = nav?.state === "blocked"
-  const queue = navExtras?.queue ?? []
-  const progress: string[] = []
-  if (nav && active) {
-    progress.push(nav.goal ? `Going to ${nav.goal}` : "Going to the selected spot")
-    const eta = formatEta(navExtras?.eta ?? 0)
-    progress.push(`${nav.remaining.toFixed(1)} m left${eta ? `, ${eta}` : ""}`)
-    if (queue.length > 1) progress.push(`Stop ${navExtras!.stop + 1} of ${queue.length}`)
-    if (blocked) {
-      const waited = navExtras?.waited
-      progress.push(
-        `${nav.message || "Waiting for the way to clear."}${waited ? ` Waiting ${Math.round(waited)} s.` : ""}`
-      )
-    }
-  } else if (nav?.message && nav.state !== "idle") {
-    progress.push(nav.message)
-  }
+  const progress = nav ? progressView(nav) : null
 
   const sel = vrMap.selection
   const selLines: string[] = []
@@ -381,19 +368,18 @@ export function MapPanel({ side, vrMap }: { side: VrSideSockets; vrMap: VrMap })
     selLines.push(sel.kind === "waypoint" ? `Selected: ${sel.name}` : "Selected: a spot on the map")
     const pv = vrMap.preview
     if (!pv) selLines.push("Planning the path…")
-    else if (pv.ok)
-      selLines.push(`Path ${pv.length.toFixed(1)} m${pv.eta > 0 ? `, ${formatEta(pv.eta)}` : ""}`)
+    else if (pv.ok) selLines.push(`Path ${pathSummary(pv.length, pv.eta)}`)
     else selLines.push(pv.message ?? "The robot can't get there. Pick another spot.")
   } else if (!active) {
     selLines.push("Point at a waypoint or the floor and pull the trigger.")
   }
   const blocker = nav?.driveBlocker ?? null
-  const error = side.navError?.message || nav?.error || null
+  const error = vrMap.error || nav?.error || null
 
   const previewPath = useMemo(() => {
     const pv = vrMap.preview
     if (!pv || !pv.ok) return null
-    return pathOnTable(view, pv.path.flat())
+    return pathOnTable(view, pv.path)
   }, [vrMap.preview, view])
   const navPath = useMemo(
     () => (nav && active ? pathOnTable(view, nav.path) : null),
@@ -401,11 +387,12 @@ export function MapPanel({ side, vrMap }: { side: VrSideSockets; vrMap: VrMap })
   )
 
   const lines: { text: string; color?: string; size?: number }[] = [
-    {
-      text: status.text,
-      color: status.tone === "bad" ? "#f87171" : status.tone === "wait" ? "#fbbf24" : "#4ade80",
-    },
-    ...progress.map((text) => ({ text, color: blocked ? "#fbbf24" : "white" })),
+    { text: where.text, color: tone(where.tone) },
+    ...(progress
+      ? [progress.title, progress.detail, progress.stops]
+          .filter((t): t is string => Boolean(t))
+          .map((text, i) => ({ text, color: i === 0 ? tone(progress.tone) : "white" }))
+      : []),
     ...selLines.map((text) => ({ text, color: "#e5e7eb" })),
     ...(blocker ? [{ text: blocker, color: "#fbbf24" }] : []),
     ...(error ? [{ text: error, color: "#f87171" }] : []),
@@ -501,11 +488,11 @@ export function MapPanel({ side, vrMap }: { side: VrSideSockets; vrMap: VrMap })
           )
         })}
         {sel?.kind === "spot" && <Marker view={view} x={sel.x} y={sel.y} color="#38bdf8" />}
-        {navExtras?.blockedAt && (
+        {nav?.blockedAt && (
           <Marker
             view={view}
-            x={navExtras.blockedAt[0]}
-            y={navExtras.blockedAt[1]}
+            x={nav.blockedAt[0]}
+            y={nav.blockedAt[1]}
             color="#f87171"
             radius={0.018}
           />

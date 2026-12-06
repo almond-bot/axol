@@ -5,8 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { permutationStep } from "./vr-scene-lod"
 import {
   blockKeyOf,
-  parseNavExtras,
-  parseNavPreviewReply,
   parseSceneAnnounce,
   sideSocketUrl,
   useSceneAnnounce,
@@ -77,64 +75,6 @@ describe("announce", () => {
     expect(sideSocketUrl("https://box.ts.net", "/lidar/ws", "map=1")).toBe(
       "wss://box.ts.net:443/lidar/ws?map=1"
     )
-  })
-})
-
-describe("nav protocol (local copy)", () => {
-  it("reads the 3.5 status additions", () => {
-    expect(
-      parseNavExtras({
-        queue: [{ name: "bench", x: 1, y: 2 }, { name: null, x: 3, y: 4 }, { x: "bad" }],
-        loop: true,
-        stop: 1,
-        eta: 12.5,
-        blockedAt: [0.5, 0.25],
-        waited: 3,
-        localization: { state: "ok", match: 0.8 },
-      })
-    ).toEqual({
-      queue: [
-        { name: "bench", x: 1, y: 2 },
-        { name: null, x: 3, y: 4 },
-      ],
-      loop: true,
-      stop: 1,
-      eta: 12.5,
-      blockedAt: [0.5, 0.25],
-      waited: 3,
-      localization: { state: "ok", match: 0.8 },
-    })
-    // An older server's nav status has none of them.
-    expect(parseNavExtras({ state: "idle" })).toEqual({
-      queue: [],
-      loop: false,
-      stop: 0,
-      eta: null,
-      blockedAt: null,
-      waited: null,
-      localization: { state: "searching", match: null },
-    })
-    expect(parseNavExtras(null)).toBe(null)
-  })
-
-  it("reads a preview reply", () => {
-    expect(
-      parseNavPreviewReply({
-        type: "nav-preview",
-        seq: 3,
-        ok: false,
-        message: "No path to that spot.",
-      })
-    ).toEqual({
-      type: "nav-preview",
-      seq: 3,
-      ok: false,
-      path: [],
-      length: 0,
-      eta: 0,
-      message: "No path to that spot.",
-    })
-    expect(parseNavPreviewReply({ type: "nav-preview" })).toBe(null)
   })
 })
 
@@ -292,7 +232,36 @@ describe("useVrSideSockets", () => {
       } as MessageEvent)
     )
     expect(probe.side!.mapStatus?.source).toBe("office")
-    expect(probe.side!.navExtras?.eta).toBe(3)
+    expect(probe.side!.mapStatus?.nav?.eta).toBe(3)
+
+    // Preview and error replies go to navReplies.
+    const got: unknown[] = []
+    const off = probe.side!.navReplies.subscribe((r) => got.push(r))
+    act(() =>
+      lidar.onmessage!({
+        data: JSON.stringify({
+          type: "nav-preview",
+          seq: 2,
+          ok: true,
+          path: [
+            [0, 0],
+            [1, 1],
+          ],
+          length: 1.4,
+          eta: 2,
+        }),
+      } as MessageEvent)
+    )
+    act(() =>
+      lidar.onmessage!({
+        data: JSON.stringify({ type: "nav-error", request: "nav-goto", message: "No map loaded." }),
+      } as MessageEvent)
+    )
+    off()
+    expect(got).toMatchObject([
+      { type: "nav-preview", seq: 2, ok: true, path: [0, 0, 1, 1], length: 1.4, eta: 2 },
+      { type: "nav-error", request: "nav-goto", message: "No map loaded." },
+    ])
 
     // A scene chunk lands in the buffer.
     act(() => scene.onmessage!({ data: chunk({ cells: [1, 2] }) } as MessageEvent))

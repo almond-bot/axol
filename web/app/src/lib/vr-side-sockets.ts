@@ -11,7 +11,8 @@
  *   plus the 1 Hz status and 2 Hz camera poses (`lib/scene-protocol.ts`).
  * - Lidar socket (`/lidar/ws?map=1&points=4000`): the saved or live map into
  *   a {@link LidarMap}, the robot's pose on it and the navigation status.
- *   The headset sends the `nav-*` requests of plan 3.5 on it.
+ *   The headset sends the `nav-*` requests of `lib/nav-protocol.ts` on it,
+ *   and the replies meant for it go to `navReplies`.
  *
  * Both connect on the VR port (8000), so they work over Wi-Fi, a USB tunnel
  * or a Funnel the same way the teleop socket does.
@@ -41,147 +42,7 @@ import {
   type SceneLod,
   type SceneStatus,
 } from "@/lib/scene-protocol"
-
-// ======================================================================
-// LOCAL NAV PROTOCOL (plan section 3.5). WS7 owns the shared copy in
-// `lib/nav-protocol.ts`; integration swaps these definitions for imports
-// from there. Keep this block self-contained.
-// ======================================================================
-
-/** A place to drive to: a saved waypoint, or a spot on the map (metres, rad). */
-export type NavTarget = { waypoint: string } | { x: number; y: number; yaw?: number }
-
-export interface NavGotoMessage {
-  type: "nav-goto"
-  targets: NavTarget[]
-  loop: boolean
-}
-
-export interface NavPreviewMessage {
-  type: "nav-preview"
-  seq: number
-  target: NavTarget
-}
-
-export interface NavSaveWaypointMessage {
-  type: "nav-save-waypoint"
-  name: string
-  x?: number
-  y?: number
-  yaw?: number
-}
-
-export interface NavDeleteWaypointMessage {
-  type: "nav-delete-waypoint"
-  name: string
-}
-
-export type VrNavMessage =
-  | NavGotoMessage
-  | NavPreviewMessage
-  | NavSaveWaypointMessage
-  | NavDeleteWaypointMessage
-  | { type: "nav-stop" }
-  | { type: "nav-retry" }
-
-/** Reply to `nav-preview`: the planned path, or why there is none. */
-export interface NavPreviewReply {
-  type: "nav-preview"
-  seq: number
-  ok: boolean
-  /** Path points, x and y in the map frame. */
-  path: [number, number][]
-  /** Metres. */
-  length: number
-  /** Seconds. */
-  eta: number
-  message: string | null
-}
-
-export interface NavErrorReply {
-  type: "nav-error"
-  request: string
-  message: string
-}
-
-/** The fields plan 3.5 adds to `map.nav` in the lidar status. */
-export interface NavStatusExtras {
-  queue: { name: string | null; x: number; y: number }[]
-  loop: boolean
-  /** Index in `queue` of the stop being driven to. */
-  stop: number
-  /** Seconds left, or null. */
-  eta: number | null
-  /** Where the robot waits for the way to clear, or null. */
-  blockedAt: [number, number] | null
-  /** Seconds it has waited, or null. */
-  waited: number | null
-  localization: { state: "ok" | "searching" | "lost"; match: number | null }
-}
-
-const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v)
-
-export function parseNavPreviewReply(raw: unknown): NavPreviewReply | null {
-  if (!raw || typeof raw !== "object") return null
-  const m = raw as Record<string, unknown>
-  if (m.type !== "nav-preview" || !finite(m.seq)) return null
-  const path: [number, number][] = []
-  if (Array.isArray(m.path)) {
-    for (const p of m.path) {
-      if (Array.isArray(p) && p.length >= 2 && finite(p[0]) && finite(p[1])) path.push([p[0], p[1]])
-    }
-  }
-  return {
-    type: "nav-preview",
-    seq: m.seq,
-    ok: m.ok === true,
-    path,
-    length: finite(m.length) ? m.length : 0,
-    eta: finite(m.eta) ? m.eta : 0,
-    message: typeof m.message === "string" && m.message ? m.message : null,
-  }
-}
-
-export function parseNavError(raw: unknown): NavErrorReply | null {
-  if (!raw || typeof raw !== "object") return null
-  const m = raw as Record<string, unknown>
-  if (m.type !== "nav-error") return null
-  return {
-    type: "nav-error",
-    request: typeof m.request === "string" ? m.request : "",
-    message: typeof m.message === "string" ? m.message : "",
-  }
-}
-
-/** The 3.5 additions from a `map.nav` object, or null without one. */
-export function parseNavExtras(raw: unknown): NavStatusExtras | null {
-  if (!raw || typeof raw !== "object") return null
-  const n = raw as Record<string, unknown>
-  const queue: NavStatusExtras["queue"] = []
-  if (Array.isArray(n.queue)) {
-    for (const q of n.queue) {
-      if (!q || typeof q !== "object") continue
-      const { name, x, y } = q as Record<string, unknown>
-      if (finite(x) && finite(y)) queue.push({ name: typeof name === "string" ? name : null, x, y })
-    }
-  }
-  const b = n.blockedAt
-  const loc = (n.localization ?? {}) as Record<string, unknown>
-  const state = loc.state === "ok" || loc.state === "lost" ? loc.state : "searching"
-  return {
-    queue,
-    loop: n.loop === true,
-    stop: finite(n.stop) ? n.stop : 0,
-    eta: finite(n.eta) ? n.eta : null,
-    blockedAt: Array.isArray(b) && finite(b[0]) && finite(b[1]) ? [b[0], b[1]] : null,
-    waited: finite(n.waited) ? n.waited : null,
-    localization: { state, match: finite(loc.match) ? loc.match : null },
-  }
-}
-
-// ======================================================================
-// END LOCAL NAV PROTOCOL
-// ======================================================================
+import { NavReplies, parseNavReply, type NavCommand } from "@/lib/nav-protocol"
 
 /** The `scene` announce from the teleop socket, or null when `msg` isn't one. */
 export function parseSceneAnnounce(msg: unknown): AxolSceneAnnounce | null {
@@ -509,13 +370,10 @@ export interface VrSideSockets {
   camerasRef: RefObject<SceneCameras | null>
   map: LidarMap
   mapStatus: LidarMapStatus | null
-  navExtras: NavStatusExtras | null
-  /** The last `nav-preview` reply. */
-  preview: NavPreviewReply | null
-  /** The last `nav-error` reply. */
-  navError: NavErrorReply | null
+  /** `nav-preview` and `nav-error` replies sent to this headset. */
+  navReplies: NavReplies
   sendScene: (msg: SceneClientMessage) => void
-  sendNav: (msg: VrNavMessage) => void
+  sendNav: (msg: NavCommand) => void
 }
 
 /**
@@ -539,9 +397,7 @@ export function useVrSideSockets({
   const navSend = useRef<(text: string) => void>(() => {})
   const [sceneStatus, setSceneStatus] = useState<SceneStatus | null>(null)
   const [mapStatus, setMapStatus] = useState<LidarMapStatus | null>(null)
-  const [navExtras, setNavExtras] = useState<NavStatusExtras | null>(null)
-  const [preview, setPreview] = useState<NavPreviewReply | null>(null)
-  const [navError, setNavError] = useState<NavErrorReply | null>(null)
+  const navReplies = useMemo(() => new NavReplies(), [])
 
   const sceneUrl = hostname && scenePath ? sideSocketUrl(hostname, scenePath, VR_SCENE_QUERY) : null
   const lidarUrl = hostname && lidarPath ? sideSocketUrl(hostname, lidarPath, VR_LIDAR_QUERY) : null
@@ -613,14 +469,10 @@ export function useVrSideSockets({
               if (trail) map.setTrail(trail.epoch, trail.points)
               return
             }
-            case "nav-preview": {
-              const reply = parseNavPreviewReply(raw)
-              if (reply) setPreview(reply)
-              return
-            }
+            case "nav-preview":
             case "nav-error": {
-              const err = parseNavError(raw)
-              if (err) setNavError(err)
+              const reply = parseNavReply(raw)
+              if (reply) navReplies.push(reply)
               return
             }
             case "status": {
@@ -628,10 +480,6 @@ export function useVrSideSockets({
               const next = parseMapStatus(map0)
               map.setNav(next?.nav ?? null)
               setMapStatus((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
-              const extras = parseNavExtras(map0?.nav)
-              setNavExtras((prev) =>
-                JSON.stringify(prev) === JSON.stringify(extras) ? prev : extras
-              )
               return
             }
           }
@@ -642,8 +490,6 @@ export function useVrSideSockets({
       () => {
         map.clear()
         setMapStatus(null)
-        setNavExtras(null)
-        setPreview(null)
       }
     )
     navSend.current = socket.send
@@ -651,16 +497,13 @@ export function useVrSideSockets({
       navSend.current = () => {}
       socket.close()
     }
-  }, [lidarUrl, map])
+  }, [lidarUrl, map, navReplies])
 
   const sendScene = useCallback(
     (msg: SceneClientMessage) => sceneSend.current(JSON.stringify(msg)),
     []
   )
-  const sendNav = useCallback((msg: VrNavMessage) => {
-    setNavError(null)
-    navSend.current(JSON.stringify(msg))
-  }, [])
+  const sendNav = useCallback((msg: NavCommand) => navSend.current(JSON.stringify(msg)), [])
 
   return {
     scene,
@@ -668,9 +511,7 @@ export function useVrSideSockets({
     camerasRef,
     map,
     mapStatus,
-    navExtras,
-    preview,
-    navError,
+    navReplies,
     sendScene,
     sendNav,
   }
