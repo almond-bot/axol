@@ -59,7 +59,7 @@ describe("ActiveRunPanel", () => {
 
   const LONG =
     "Head camera: 24 of 24 spots. Tilt it toward the camera from 2 more sides. " +
-    "Hold it farther out on the robot's right."
+    "Hold it higher on your left."
 
   function buttonNamed(name: string): HTMLButtonElement {
     const found = [...container.querySelectorAll("button")].find((b) =>
@@ -121,5 +121,81 @@ describe("ActiveRunPanel", () => {
     )
     act(() => buttonNamed("Close").click())
     expect(closed).toBe(true)
+  })
+
+  const guideLine = (guide: unknown) => `@@live ${JSON.stringify({ guide })}`
+  const GUIDE = {
+    kind: "head",
+    aspect: 1.6,
+    grid: 4,
+    eyes: 2,
+    cells: [
+      [2, 1, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+    ],
+    // The image's top-right quarter: the robot's right, the operator's left.
+    targets: [[1, 0]],
+    board: [
+      [0.0, 0.0],
+      [0.25, 0.0],
+      [0.25, 0.25],
+    ],
+    spots: [3, 14],
+    tilts: [1, 4],
+  }
+
+  function renderWith(lines: string[], outcome: "finished" | null = null) {
+    act(() =>
+      root.render(
+        <ActiveRunPanel
+          label="Calibrate cameras"
+          since={null}
+          lines={lines}
+          prompt={null}
+          busy={false}
+          outcome={outcome}
+          onContinue={() => {}}
+          onStop={() => {}}
+        />
+      )
+    )
+  }
+
+  it("draws the board guide mirrored, as the operator faces the robot", () => {
+    renderWith([guideLine(GUIDE), "Head camera: 3 of 14 spots."])
+    const guide = container.querySelector("[data-testid=board-guide]")
+    expect(guide).toBeTruthy()
+    expect(guide?.textContent).toContain("Spots 3 of 14")
+    expect(guide?.textContent).toContain("Tilted sides 1 of 4")
+    expect(guide?.textContent).toContain("Move the board here")
+    // The image's top-left cell (seen by both eyes) is drawn top right.
+    const covered = container.querySelectorAll("[data-cell=covered]")
+    expect(covered).toHaveLength(1)
+    expect(Number(covered[0].getAttribute("x"))).toBe(120)
+    expect(container.querySelectorAll("[data-cell=partial]")).toHaveLength(1)
+    // The image's right half is the drawing's left half.
+    const target = container.querySelector("[data-target]")
+    expect(target?.getAttribute("x")).toBe("0")
+    expect(target?.getAttribute("y")).toBe("0")
+    // The board at the image's top-left corner is drawn at the top right.
+    expect(container.querySelector("[data-board]")?.getAttribute("points")).toBe(
+      "160,0 120,0 120,25"
+    )
+    // The live lines stay out of the output list.
+    act(() => buttonNamed("Show output").click())
+    expect(container.textContent).not.toContain("@@live")
+  })
+
+  it("says when the board isn't seen, and hides the guide once cleared or ended", () => {
+    renderWith([guideLine({ ...GUIDE, board: null, targets: [] })])
+    expect(container.textContent).toContain("Board not seen")
+    expect(container.textContent).not.toContain("Move the board here")
+    expect(container.querySelector("[data-board]")).toBeNull()
+    renderWith([guideLine(GUIDE), "Enough head camera views.", guideLine(null)])
+    expect(container.querySelector("[data-testid=board-guide]")).toBeNull()
+    renderWith([guideLine(GUIDE)], "finished")
+    expect(container.querySelector("[data-testid=board-guide]")).toBeNull()
   })
 })

@@ -140,7 +140,7 @@ class HeadProgressTest(unittest.TestCase):
         from almond_axol.camera_calibration.robot import head_enough, head_progress
 
         # Everything but the image's top-right quarter (the robot's right,
-        # farther out) and one bottom-left cell.
+        # so the operator's left, and higher) and one bottom-left cell.
         cells = {(u, v) for u in range(4) for v in range(4)}
         cells -= {(2, 0), (3, 0), (2, 1), (3, 1), (0, 3)}
         covs = [self._cov(cells)]
@@ -148,8 +148,7 @@ class HeadProgressTest(unittest.TestCase):
         self.assertEqual(
             text,
             "Head camera: 24 of 24 spots. Tilt it toward the camera from 2 more "
-            "sides. Hold it farther out on the robot's right and closer in on "
-            "the robot's left.",
+            "sides. Hold it higher on your left and lower on your right.",
         )
         self.assertFalse(head_enough(24, 24, 2, covs))
 
@@ -166,6 +165,72 @@ class HeadProgressTest(unittest.TestCase):
         short = self._cov({(0, 0), (3, 3)})
         self.assertFalse(head_enough(24, 24, 4, [full, short]))
         self.assertIn("Hold it", head_progress(24, 24, 4, [full, short]))
+
+    def test_two_quarters_on_one_side_read_as_one_place(self) -> None:
+        from almond_axol.camera_calibration.robot import head_progress
+
+        # Only the image's left half (the operator's right) is seen.
+        covs = [self._cov({(u, v) for u in range(2) for v in range(4)})]
+        self.assertTrue(
+            head_progress(14, 14, 4, covs).endswith(
+                "Hold it higher and lower on your left."
+            )
+        )
+
+    def test_the_spot_count_stops_at_what_is_wanted(self) -> None:
+        from almond_axol.camera_calibration.robot import head_progress
+
+        short = self._cov({(0, 0), (3, 3)})
+        text = head_progress(21, 14, 4, [short])
+        self.assertTrue(text.startswith("Head camera: 14 of 14 spots."), text)
+
+
+class HeadGuideTest(unittest.TestCase):
+    """What the control panel draws for the head camera step."""
+
+    def test_counts_each_cell_by_the_eyes_that_saw_it(self) -> None:
+        from almond_axol.camera_calibration.robot import head_guide
+
+        left, right = Coverage(1920, 1200), Coverage(1920, 1200)
+        left.cells.update({(0, 0), (1, 0), (3, 3)})
+        right.cells.update({(0, 0)})
+        board = [[0.1, 0.1], [0.4, 0.1], [0.4, 0.3]]
+        guide = head_guide(21, 14, 5, [left, right], board)
+        self.assertEqual(guide["kind"], "head")
+        self.assertEqual(guide["aspect"], 1.6)
+        self.assertEqual(guide["eyes"], 2)
+        # Rows top to bottom, columns left to right in the image.
+        self.assertEqual(guide["cells"][0], [2, 1, 0, 0])
+        self.assertEqual(guide["cells"][3], [0, 0, 0, 1])
+        self.assertEqual(guide["board"], board)
+        self.assertEqual(guide["spots"], [14, 14])
+        self.assertEqual(guide["tilts"], [4, 4])
+        # Both eyes are short: the quarters with the most cells missing.
+        self.assertEqual(len(guide["targets"]), 2)
+        for target in guide["targets"]:
+            self.assertIn(target, [[1, 0], [0, 1], [1, 1], [0, 0]])
+
+    def test_no_targets_once_every_eye_is_covered(self) -> None:
+        from almond_axol.camera_calibration.robot import head_guide
+
+        full = Coverage(1920, 1200)
+        full.cells.update({(u, v) for u in range(4) for v in range(4)})
+        guide = head_guide(3, 14, 1, [full], None)
+        self.assertEqual(guide["targets"], [])
+        self.assertIsNone(guide["board"])
+
+    def test_the_board_outline_is_in_image_fractions(self) -> None:
+        from almond_axol.camera_calibration.robot import board_outline
+
+        # A grid of corners: its outline is the four outer corners.
+        u, v = np.meshgrid(np.linspace(480, 960, 9), np.linspace(300, 600, 6))
+        pixels = np.stack([u.ravel(), v.ravel()], axis=1)
+        outline = board_outline(pixels, 1920, 1200)
+        self.assertEqual(
+            sorted(map(tuple, outline)),
+            [(0.25, 0.25), (0.25, 0.5), (0.5, 0.25), (0.5, 0.5)],
+        )
+        self.assertEqual(board_outline(pixels[:2], 1920, 1200), [])
 
 
 class PackageTest(unittest.TestCase):

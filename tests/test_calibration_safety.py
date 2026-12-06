@@ -428,6 +428,63 @@ class LiftTest(unittest.TestCase):
             )
 
 
+class _HeadEye:
+    """A head camera that sees the board, moving it a little each frame."""
+
+    def __init__(self) -> None:
+        self.lens = SimpleNamespace(width=1920, height=1200)
+        u, v = np.meshgrid(np.linspace(480, 960, 9), np.linspace(300, 600, 6))
+        self.last_pixels = np.stack([u.ravel(), v.ravel()], axis=1)
+        self.frames = 0
+
+    def board_pose(self) -> np.ndarray:
+        self.frames += 1
+        pose = np.eye(4)
+        pose[:3, 3] = [0.01 * self.frames, 0.0, 0.6]
+        return pose
+
+
+class HeadGuideTest(unittest.TestCase):
+    def _run(self, web_prompts: bool) -> list[Any]:
+        import contextlib
+        import io
+        import json
+
+        session, _ = _session(_Robot())
+        session.web_prompts = web_prompts
+        session.head = _HeadEye()
+        session.plan.head_timeout_s = 0.6
+
+        async def ask(text: str, button: str = "Continue") -> None:
+            pass
+
+        session.ask = ask
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            asyncio.run(session._head_phase(14, []))
+        return [
+            json.loads(line[len("@@live ") :])["guide"]
+            for line in out.getvalue().splitlines()
+            if line.startswith("@@live ")
+        ]
+
+    def test_the_panel_gets_the_guide_then_it_clears(self) -> None:
+        guides = self._run(web_prompts=True)
+        self.assertGreaterEqual(len(guides), 3)
+        # The empty grid while the step is asked for, then where the board is.
+        self.assertIsNone(guides[0]["board"])
+        self.assertEqual(
+            sorted(map(tuple, guides[1]["board"])),
+            [(0.25, 0.25), (0.25, 0.5), (0.5, 0.25), (0.5, 0.5)],
+        )
+        self.assertEqual(guides[1]["spots"], [0, 14])
+        # Cleared when the step ends.
+        self.assertIsNone(guides[-1])
+
+    def test_a_terminal_run_gets_no_guide(self) -> None:
+        self.assertEqual(self._run(web_prompts=False), [])
+
+
 class FindTableTest(unittest.TestCase):
     def test_the_head_camera_measures_the_table_with_the_stream_open(self) -> None:
         robot = _Robot()

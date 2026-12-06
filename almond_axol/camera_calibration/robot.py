@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import sys
@@ -86,14 +87,15 @@ _SIZE_SAMPLES = 3
 _SIZE_TRIES = 10
 
 
-# The head camera looks forward and down, so the top of its image is farther
-# from the robot and the image's left is the robot's left. Keyed by
-# ``(right half, bottom half)``.
+# Where in the head camera's image the board still needs to go, as the
+# operator holding it sees it: they stand in front of the robot, facing it, so
+# the image's left (the robot's left) is their right, and the top of the image
+# is higher. Keyed by ``(right half, bottom half)`` of the image.
 _HEAD_PLACES = {
-    (False, False): "farther out on the robot's left",
-    (True, False): "farther out on the robot's right",
-    (False, True): "closer in on the robot's left",
-    (True, True): "closer in on the robot's right",
+    (False, False): "higher on your right",
+    (True, False): "higher on your left",
+    (False, True): "lower on your right",
+    (True, True): "lower on your left",
 }
 _HEAD_CELLS = 12
 _HEAD_TILTS = 4
@@ -148,18 +150,10 @@ def head_enough(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> b
     )
 
 
-def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> str:
-    """The head camera's progress and what it still needs, as the operator
-    holding the board would do it."""
-    needs: list[str] = []
-    if spots < wanted:
-        needs.append(f"Hold the board still at {_plural(wanted - spots, 'spot')}.")
-    if tilted < _HEAD_TILTS:
-        needs.append(
-            f"Tilt it toward the camera from {_plural(_HEAD_TILTS - tilted, 'side')}."
-        )
-    # Image cells not seen yet, by quarter of the image, in each eye short
-    # of cells or quarters.
+def head_targets(covs: list[Coverage]) -> list[tuple[bool, bool]]:
+    """The (at most two) quarters of the head camera's image the board still
+    needs to go to, most missing first, as ``(right half, bottom half)``.
+    Only eyes short of cells or quarters count."""
     half = GRID // 2
     missing: dict[tuple[bool, bool], int] = {}
     for cov in covs:
@@ -170,10 +164,72 @@ def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) ->
                 if (cu, cv) not in cov.cells:
                     key = (cu >= half, cv >= half)
                     missing[key] = missing.get(key, 0) + 1
-    worst = sorted(missing, key=lambda k: -missing[k])[:2]
-    if worst:
+    return sorted(missing, key=lambda k: -missing[k])[:2]
+
+
+def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> str:
+    """The head camera's progress and what it still needs, as the operator
+    holding the board would do it."""
+    needs: list[str] = []
+    if spots < wanted:
+        needs.append(f"Hold the board still at {_plural(wanted - spots, 'spot')}.")
+    if tilted < _HEAD_TILTS:
+        needs.append(
+            f"Tilt it toward the camera from {_plural(_HEAD_TILTS - tilted, 'side')}."
+        )
+    worst = head_targets(covs)
+    if len(worst) == 2 and worst[0][0] == worst[1][0]:
+        # Both quarters on one side: "higher and lower on your left".
+        side = _HEAD_PLACES[worst[0]].split(" on ", 1)[1]
+        needs.append(f"Hold it higher and lower on {side}.")
+    elif worst:
         needs.append(f"Hold it {' and '.join(_HEAD_PLACES[k] for k in worst)}.")
-    return " ".join([f"Head camera: {spots} of {wanted} spots.", *needs])
+    # More spots than wanted still count toward coverage and tilts, but the
+    # count stops at what is wanted ("21 of 14" reads as a mistake).
+    return " ".join([f"Head camera: {min(spots, wanted)} of {wanted} spots.", *needs])
+
+
+def board_outline(pixels: np.ndarray, width: int, height: int) -> list[list[float]]:
+    """The outline of the board corners seen in an image, as a few points
+    in image fractions (0 to 1, x right, y down)."""
+    import cv2
+
+    if len(pixels) < 3:
+        return []
+    hull = cv2.convexHull(np.asarray(pixels, dtype=np.float32).reshape(-1, 1, 2))
+    simple = cv2.approxPolyDP(hull, 0.01 * cv2.arcLength(hull, True), True)
+    scale = np.array([width, height], dtype=np.float64)
+    points = np.clip(simple.reshape(-1, 2) / scale, 0.0, 1.0)
+    return [[round(float(u), 3), round(float(v), 3)] for u, v in points]
+
+
+def head_guide(
+    spots: int,
+    wanted: int,
+    tilted: int,
+    covs: list[Coverage],
+    board: list[list[float]] | None,
+) -> dict[str, Any]:
+    """What the control panel draws for the head camera step: the image
+    grid with how many eyes saw each cell (rows top to bottom, columns left
+    to right in the image), the quarters still needed, where the board is
+    now (``board``, image fractions; ``None``: not seen), and the counts."""
+    width, height = covs[0].width, covs[0].height
+    cells = [
+        [sum((cu, cv) in cov.cells for cov in covs) for cu in range(GRID)]
+        for cv in range(GRID)
+    ]
+    return {
+        "kind": "head",
+        "aspect": round(width / height, 4),
+        "grid": GRID,
+        "eyes": len(covs),
+        "cells": cells,
+        "targets": [[int(r), int(b)] for r, b in head_targets(covs)],
+        "board": board,
+        "spots": [min(spots, wanted), wanted],
+        "tilts": [min(tilted, _HEAD_TILTS), _HEAD_TILTS],
+    }
 
 
 class StopRun(RuntimeError):
@@ -855,55 +911,81 @@ class RobotSession:
         q, err = self.kin.solve(side, target, seed, iterations=150)
         return np.array([q[n] for n in names]) if err < 2e-3 else q_now
 
+    def _show_guide(self, guide: dict[str, Any] | None) -> None:
+        """Send the control panel the board guide (``None`` clears it). Only
+        with ``web_prompts``: a terminal run shows the progress lines."""
+        if self.web_prompts:
+            print(f"@@live {json.dumps({'guide': guide})}", flush=True)
+
     async def _head_phase(self, wanted: int, phases: list[Phase]) -> None:
         eyes = [self.head] if self.head_right is None else [self.head, self.head_right]
         poses: list[np.ndarray] = []
         covs = [Coverage(e.lens.width, e.lens.height) for e in eyes]
+        self._show_guide(head_guide(0, wanted, 0, covs, None))
         await self.ask(
-            "Hold the board in front of the head camera, 40 to 80 cm away. Move it "
-            "slowly to every part of the camera's view, near and far, and tilt it "
-            "toward the camera from each side. Pause about a second at each spot.",
+            "Stand in front of the robot and hold the board in front of the head "
+            "camera, 40 to 80 cm away. Move it slowly to every part of the "
+            "camera's view, near and far, and tilt it toward the camera from each "
+            "side. Pause about a second at each spot.",
             button="Start",
         )
         start = time.time_ns()
         deadline = time.monotonic() + self.plan.head_timeout_s
         last_report = 0.0
+        last_guide = 0.0
         held: np.ndarray | None = None
         still_since = 0.0
-        while True:
-            self._check_recording()
-            pose = await asyncio.to_thread(self.head.board_pose)
-            now = time.monotonic()
-            if pose is not None:
-                camera_in_board = np.linalg.inv(pose)
-                moved = (
-                    held is None
-                    or float(np.linalg.norm(held[:3, 3] - pose[:3, 3])) > 0.004
-                )
-                if moved:
-                    held, still_since = pose, now
-                elif now - still_since > 0.4:
-                    if len(distinct([*poses, camera_in_board])) > len(poses):
-                        poses.append(camera_in_board)
-                        covs[0].add(self.head.last_pixels)
-                        if self.head_right is not None:
-                            covs[1].add(
-                                await asyncio.to_thread(self.head_right.board_pixels)
-                            )
-            tilted = tilted_views(poses)
-            if head_enough(len(poses), wanted, tilted, covs):
-                self.say("Enough head camera views.")
-                break
-            if now - last_report > 2.0:
-                last_report = now
-                self.say(head_progress(len(poses), wanted, tilted, covs))
-            if now > deadline:
-                self.say(
-                    "Time is up for the head camera views. The run carries on "
-                    "with what it has, and the checks say if it isn't enough."
-                )
-                break
-            await asyncio.sleep(0.1)
+        try:
+            while True:
+                self._check_recording()
+                pose = await asyncio.to_thread(self.head.board_pose)
+                now = time.monotonic()
+                board = None
+                added = False
+                if pose is not None:
+                    lens = self.head.lens
+                    board = board_outline(
+                        self.head.last_pixels, lens.width, lens.height
+                    )
+                    camera_in_board = np.linalg.inv(pose)
+                    moved = (
+                        held is None
+                        or float(np.linalg.norm(held[:3, 3] - pose[:3, 3])) > 0.004
+                    )
+                    if moved:
+                        held, still_since = pose, now
+                    elif now - still_since > 0.4:
+                        if len(distinct([*poses, camera_in_board])) > len(poses):
+                            poses.append(camera_in_board)
+                            added = True
+                            covs[0].add(self.head.last_pixels)
+                            if self.head_right is not None:
+                                covs[1].add(
+                                    await asyncio.to_thread(
+                                        self.head_right.board_pixels
+                                    )
+                                )
+                tilted = tilted_views(poses)
+                if head_enough(len(poses), wanted, tilted, covs):
+                    self.say("Enough head camera views.")
+                    break
+                if added or now - last_guide > 0.25:
+                    last_guide = now
+                    self._show_guide(
+                        head_guide(len(poses), wanted, tilted, covs, board)
+                    )
+                if now - last_report > 2.0:
+                    last_report = now
+                    self.say(head_progress(len(poses), wanted, tilted, covs))
+                if now > deadline:
+                    self.say(
+                        "Time is up for the head camera views. The run carries on "
+                        "with what it has, and the checks say if it isn't enough."
+                    )
+                    break
+                await asyncio.sleep(0.1)
+        finally:
+            self._show_guide(None)
         phases.append(Phase("head", start, time.time_ns()))
 
     async def _check_size(self) -> bool:
