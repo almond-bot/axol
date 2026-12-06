@@ -80,6 +80,11 @@ _STOP_GRACE_S = 6.0
 _PARK_STOP_GRACE_S = PARK_TIMEOUT_S + PARK_ZERO_TIMEOUT_S + 4.0
 _FORCE_GRACE_S = 5.0
 
+# Subprocesses the serve process itself owns, though one may start while an
+# op runs: the 3D scene worker (``SceneHub``) is shared by every viewer and
+# stops on its own when the op stops streaming depth.
+SERVE_CHILDREN = frozenset({"axol-scene"})
+
 # The dataset recorder subprocess (``record_proc``'s "dataset-recorder") is
 # the one child the fast kill must spare: after Stop it is *finalizing* the
 # dataset — encoding the last episode, closing the parquet writers, writing
@@ -1249,7 +1254,7 @@ class OperationRunner:
             targets = [
                 c
                 for c in multiprocessing.active_children()
-                if c.pid not in self._baseline_children
+                if c.pid not in self._baseline_children and c.name not in SERVE_CHILDREN
             ]
         spared_any = False
         for child in targets:

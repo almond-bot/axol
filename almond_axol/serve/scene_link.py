@@ -64,8 +64,9 @@ serialized with the rest by a lock).
 
 ``start(sources: list[DepthSourceSpec]) -> None``
     Start fusing these cameras. Called again on a running handle when the
-    camera list changes (possibly to an empty list): keep the fused scene and
-    switch cameras.
+    camera list changes: keep the fused scene and switch cameras. When the
+    list empties (the operation stopped) the hub stops the worker instead:
+    the scene belongs to one session.
 ``stop() -> None``
     Stop the worker and free its memory. The handle is not used again.
 ``feed(batch: FeedBatch) -> None``
@@ -330,21 +331,27 @@ class _TorsoPose:
         if self._failed:
             return False
         try:
-            from ..constants import AxolModel, urdf_path
-            from ..settings import (
-                resolve_gripper,
-                resolve_jelly_design,
-                resolve_robot_model,
-            )
+            from pathlib import Path
+
             from .lidar_color import BASE_LINKS, UrdfChain, _travel_from_xml
 
-            model = resolve_robot_model()
-            mobile = model is AxolModel.MOBILE
-            path = urdf_path(
-                model,
-                gripper=resolve_gripper(None) if mobile else "parallel",
-                jelly=resolve_jelly_design(None) if mobile else "standard",
-            )
+            path = source_urdf(scene_feed.current_sources())
+            if path is None:
+                from ..constants import AxolModel, urdf_path
+                from ..settings import (
+                    resolve_gripper,
+                    resolve_jelly_design,
+                    resolve_robot_model,
+                )
+
+                model = resolve_robot_model()
+                mobile = model is AxolModel.MOBILE
+                path = urdf_path(
+                    model,
+                    gripper=resolve_gripper(None) if mobile else "parallel",
+                    jelly=resolve_jelly_design(None) if mobile else "standard",
+                )
+            path = Path(path)
             chain = UrdfChain.load(path)
             # A robot without a floor link (on a fixed mount) uses the
             # URDF's own root frame as its base.
@@ -361,10 +368,9 @@ class _TorsoPose:
 
     def __call__(self, frame: str) -> np.ndarray:
         T_scene_base = np.eye(4)
-        if frame == "map":
-            sample = scene_feed.latest_base()
-            if sample is not None:
-                T_scene_base = sample.T_world_base
+        sample = latest_base_in(frame)
+        if sample is not None:
+            T_scene_base = sample.T_world_base
         T_base_torso = np.eye(4)
         if self._load():
             joints = scene_feed.latest_joints()
@@ -376,6 +382,29 @@ class _TorsoPose:
             else:
                 T_base_torso = self._chain.relative(self.TORSO_LINK, self._base, q)
         return np.linalg.inv(T_scene_base @ T_base_torso)
+
+
+def source_urdf(sources: list[DepthSourceSpec]) -> str | None:
+    """The robot URDF the running operation named in its depth sources, or None."""
+    for spec in sources:
+        urdf = (spec.shm_meta or {}).get("urdf")
+        if urdf:
+            return str(urdf)
+    return None
+
+
+def latest_base_in(frame: str) -> Any:
+    """The newest base sample in the scene ``frame``: a lidar pose for
+    ``"map"``, else an odometry or fixed pose.
+
+    On a robot with a lidar both kinds are published, each in its own world
+    frame, so the newest sample alone may be in the wrong one.
+    """
+    want_lidar = frame == "map"
+    for sample in reversed(scene_feed.base_since(-math.inf)):
+        if (sample.source == "lidar") == want_lidar:
+            return sample
+    return None
 
 
 def _pose12(T: np.ndarray) -> list[float]:
@@ -719,6 +748,8 @@ class SceneHub:
             "memoryMB": round(_number(ws.get("memoryMB"), held / 1e6), 1),
             "pose": pose,
             "cameras": cameras,
+            # The scene's clock, which chunk ``seen`` values count in.
+            "sessionS": _number(ws.get("sessionS"), 0.0) if running else None,
         }
 
     def shutdown(self) -> None:
@@ -925,6 +956,14 @@ class SceneHub:
                 self._start_worker(sources)
             elif not sources:
                 self._error = None
+        elif not sources:
+            # The operation stopped streaming (Teleop stopped): the scene
+            # belongs to that session, so drop it with the worker.
+            self._stop_worker()
+            self._sources = []
+            self._new_epoch()
+            self._broadcast(self.status())
+            return
         elif sources != self._sources:
             self._sources = list(sources)
             try:
