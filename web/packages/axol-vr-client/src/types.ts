@@ -78,6 +78,30 @@ export type AxolPoseData = {
   r_stick_click?: boolean
   /** Right controller A held, in plain teleop only: the stow (box mode's, or tucking the arms with the parcel gripper). */
   stow?: boolean
+  /** What the headset draws (see `AxolViewMode`). Older headsets omit it. */
+  view?: AxolViewMode
+}
+
+/**
+ * What the headset draws while it streams controller poses: "full" (camera
+ * feeds, 3D scene and map) or "controllers" (the **Controllers only** toggle:
+ * poses keep streaming, but the feeds, scene and point clouds are closed, for
+ * a headset that sits on a stand off the operator's head).
+ */
+export type AxolViewMode = "full" | "controllers"
+
+/**
+ * What the teleop server offers next to the teleop socket, announced as
+ * `{"type":"scene","value":AxolSceneAnnounce}` on connect (and replayed on
+ * `session-config-request`). `scene` and `lidar` are socket paths on the VR
+ * port, or null when the robot has no depth cameras or no lidar. `nav` is
+ * true when the headset may drive to waypoints (a lidar and a saved map).
+ * An older server announces nothing: the headset hides these features.
+ */
+export type AxolSceneAnnounce = {
+  scene: string | null
+  lidar: string | null
+  nav: boolean
 }
 
 /** Re-engage behaviour (the `reengage` live setting): "clutch" — a re-engaging
