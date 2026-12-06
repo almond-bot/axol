@@ -117,6 +117,28 @@ class MoveTest(unittest.TestCase):
         # It stopped partway through its 41-step path.
         self.assertLess(len(robot.sent), 20)
 
+    def test_a_contact_logs_where_the_joint_was(self) -> None:
+        def residual(n: int):
+            push = np.zeros(7)
+            if n > 3:
+                push[6] = -6.3  # the right wrist 3 presses on its stop
+            return np.zeros(7), push
+
+        robot = _Robot(residual)
+        session, _ = _session(robot)
+        goal = _raised()["right"]
+        with (
+            self.assertLogs(robot_mod._logger, "WARNING") as logs,
+            self.assertRaises(robot_mod.ArmContact),
+        ):
+            asyncio.run(session.move({"right": goal}))
+        line = logs.output[-1]
+        self.assertIn("contact: right WRIST_3", line)
+        measured = np.degrees(robot.right.positions[6])
+        self.assertIn(f"at {measured:+.1f} deg", line)
+        self.assertIn(f"(move to {np.degrees(goal[6]):+.1f} deg)", line)
+        self.assertIn("residual -6.3", line)
+
     def test_friction_below_the_threshold_doesnt_stop_a_move(self) -> None:
         robot = _Robot(lambda n: (np.full(7, 4.0), np.full(7, -4.0)))
         session, _ = _session(robot)
@@ -493,8 +515,10 @@ class StopMarginTest(unittest.TestCase):
             side: np.degrees(session.kin.limits[side]).round(1)
             for side in ("left", "right")
         }
-        # Wrist 2 and wrist 3: 5 degrees inside +-90.
-        np.testing.assert_allclose(deg["left"][5:], [[-85, 85], [-85, 85]])
+        # Wrist 2 and wrist 3: 15 degrees inside +-90, so a stop that sits
+        # up to 15 degrees short of its nominal place is never reached.
+        np.testing.assert_allclose(deg["left"][5:], [[-75, 75], [-75, 75]])
+        np.testing.assert_allclose(deg["right"][5:], [[-75, 75], [-75, 75]])
         # The elbow: the robot's 0 to 150, not the URDF's -24, 2 degrees in.
         np.testing.assert_allclose(deg["left"][3], [2, 148])
         np.testing.assert_allclose(deg["right"][3], [-148, -2])
@@ -506,7 +530,7 @@ class StopMarginTest(unittest.TestCase):
         # Where the tool is with the last wrist joint at its URDF limit.
         target = _KIN.tcp("left", {**seed, names[6]: _KIN.limits["left"][6, 1]})
         q, _err = session.kin.solve("left", target, seed, iterations=150)
-        self.assertLessEqual(q[names[6]], np.radians(85.0) + 1e-9)
+        self.assertLessEqual(q[names[6]], np.radians(75.0) + 1e-9)
 
 
 class RouteTest(unittest.TestCase):

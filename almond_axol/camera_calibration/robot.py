@@ -98,12 +98,15 @@ _HEAD_PLACES = {
 _HEAD_CELLS = 12
 _HEAD_TILTS = 4
 # How far the calibration's poses keep each joint from its end stops (rad).
-# Wrist 2 and wrist 3 have stops that aren't laser-aligned, so a pose at
-# their nominal limit can drive the motor into a stop a few degrees short of
-# it (the range of motion test keeps them 5 degrees short for the same
-# reason).
+# Wrist 2 and wrist 3 have stops that aren't laser-aligned, and the joint
+# frame assumes the far stop is exactly 180 degrees from the one the joint was
+# zeroed at, so a stop can sit several degrees inside the nominal limit. A
+# 5 degree margin (the range of motion test's) drove one robot's wrist 3 into
+# its stop mid-calibration (6.3 Nm, the contact watchdog tripped); 15 degrees
+# matches the stop placement error the zeroing code allows for
+# (``_STOP_SIDE_RANGE_SLACK_RAD``). The views don't need the wrists' extremes.
 _STOP_MARGIN_RAD = math.radians(2.0)
-_WRIST_STOP_MARGIN_RAD = math.radians(5.0)
+_WRIST_STOP_MARGIN_RAD = math.radians(15.0)
 
 
 def kept_from_stops(kin: Any) -> Any:
@@ -354,6 +357,33 @@ class _Arms:
             goal[idx] = np.asarray(q, dtype=np.float64)
         return smooth_path(start, goal, self.plan.speed, self.plan.rate_hz)
 
+    def _contact_detail(self, joint: str, residuals: Any, goal: np.ndarray) -> str:
+        """Where the tripped joint was when it tripped: its measured angle,
+        the target sent, the move's goal (degrees) and the signed residual.
+        A joint pressed against an end stop reads short of a target near its
+        limit; ``""`` when they can't be read."""
+        from ..constants import ARM_JOINTS
+
+        side, _, name = joint.partition(" ")
+        try:
+            i = [j.name for j in ARM_JOINTS].index(name)
+            idx = (
+                self.solver.left_indices
+                if side == "left"
+                else self.solver.right_indices
+            )
+            measured = float(np.asarray(getattr(self.robot, side).positions)[i])
+            sent = float(np.asarray(self.q_last)[idx][i])
+            final = float(np.asarray(goal)[idx][i])
+            signed = float(np.asarray(residuals[_SIDES.index(side)])[i])
+        except Exception:  # noqa: BLE001 - diagnostics only, never mask the stop
+            return ""
+        return (
+            f": at {math.degrees(measured):+.1f} deg, target "
+            f"{math.degrees(sent):+.1f} deg (move to "
+            f"{math.degrees(final):+.1f} deg), residual {signed:+.1f}"
+        )
+
     async def play(self, trajectory: list[np.ndarray], hold: float | None) -> None:
         """Send ``trajectory``, then hold its end for ``hold`` s, stopping at
         the first sustained contact.
@@ -385,10 +415,11 @@ class _Arms:
                 joint, value = tripped
                 label = _joint_label(joint)
                 _logger.warning(
-                    "contact: %s torque residual %.1f (stops above %.1f)",
+                    "contact: %s torque residual %.1f (stops above %.1f)%s",
                     joint,
                     value,
                     self.plan.contact_threshold,
+                    self._contact_detail(joint, residuals, trajectory[-1]),
                 )
                 raise ArmContact(
                     f"Stopped: the {label} hit something. Nothing was saved. "
