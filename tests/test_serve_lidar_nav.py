@@ -14,7 +14,7 @@ from almond_axol.lidar.config import pose_matrix
 from almond_axol.lidar.stream import LidarFrame
 from almond_axol.nav.geometry import Pose2D, planar_matrix
 from almond_axol.nav.waypoints import NavWaypoints
-from almond_axol.serve import lidar_link
+from almond_axol.serve import lidar_link, nav_api
 from almond_axol.serve.lidar_link import LidarHub, _MapAutopilot
 from almond_axol.serve.lidar_map import LiveMap
 
@@ -64,6 +64,9 @@ class FakeNav:
         self.waypoints.set(name, self.pose)
         return self.pose
 
+    def delete_waypoint(self, name: str) -> None:
+        self.waypoints.remove(name)
+
     def drive_command(self, now: float) -> tuple[float, float, float] | None:
         return (0.1, 0.0, 0.0) if self.goals else None
 
@@ -111,18 +114,18 @@ def test_goals_need_a_saved_map_and_a_jog_session(
     hub: LidarHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hub.command({"type": "nav-goto", "x": 1.0, "y": 2.0})
-    assert hub._nav_error == "Pick a saved map to drive to goals."
+    assert hub._nav.error == "Pick a saved map to drive to goals."
 
     nav = FakeNav()
     _with_nav(hub, nav)
     _session(monkeypatch, None)
     hub.command({"type": "nav-goto", "x": 1.0, "y": 2.0})
-    assert hub._nav_error == "Start Jog to drive to a goal."
+    assert hub._nav.error == "Start Jog to drive to a goal."
     assert nav.goals == []
 
     _session(monkeypatch, FakeSession("Navigation drives the real robot."))
     hub.command({"type": "nav-goto", "x": 1.0, "y": 2.0})
-    assert hub._nav_error == "Navigation drives the real robot."
+    assert hub._nav.error == "Navigation drives the real robot."
     assert nav.goals == []
 
 
@@ -133,7 +136,7 @@ def test_goals_wait_for_the_robot_to_be_on_the_map(
     _with_nav(hub, nav)
     _session(monkeypatch, FakeSession())
     hub.command({"type": "nav-goto", "x": 1.0, "y": 2.0})
-    assert "isn't on the map" in hub._nav_error
+    assert "isn't on the map" in hub._nav.error
     assert nav.goals == []
 
 
@@ -145,7 +148,7 @@ def test_a_clicked_point_drives_there_facing_the_way_it_travels(
     session = FakeSession()
     _session(monkeypatch, session)
     hub.command({"type": "nav-goto", "x": 1.0, "y": 3.0})
-    assert hub._nav_error is None
+    assert hub._nav.error is None
     (goal,) = nav.goals
     assert (goal.x, goal.y) == (1.0, 3.0)
     assert goal.yaw == pytest.approx(math.pi / 2)
@@ -154,8 +157,9 @@ def test_a_clicked_point_drives_there_facing_the_way_it_travels(
     # Commands are scaled to the Jelly that Jog drives.
     assert nav.base_speed == (1.8, 4.2)
 
-    # Bad coordinates are ignored.
+    # Bad coordinates don't drive, and say why.
     hub.command({"type": "nav-goto", "x": float("nan"), "y": 0.0})
+    assert "isn't on the map" in hub._nav.error
     hub.command({"type": "nav-goto", "x": True, "y": 0.0})
     assert len(nav.goals) == 1
 
@@ -169,22 +173,22 @@ def test_waypoints_go_save_and_delete(
     hub.command({"type": "nav-goto", "waypoint": "bench"})
     assert nav.goals == ["bench"]
     hub.command({"type": "nav-goto", "waypoint": "nowhere"})
-    assert "nowhere" in hub._nav_error
+    assert "nowhere" in hub._nav.error
 
     hub.command({"type": "nav-save-waypoint", "name": "  dock "})
-    assert hub._nav_error is None
+    assert hub._nav.error is None
     assert nav.waypoints.names() == ["bench", "dock"]
     hub.command({"type": "nav-save-waypoint", "name": ""})
-    assert hub._nav_error == "Name the waypoint first."
+    assert hub._nav.error == "Name the waypoint first."
 
     hub.command({"type": "nav-delete-waypoint", "name": "bench"})
     assert nav.waypoints.names() == ["dock"]
     hub.command({"type": "nav-delete-waypoint", "name": "bench"})
-    assert "bench" in hub._nav_error
+    assert "bench" in hub._nav.error
 
     hub.command({"type": "nav-stop"})
     assert nav.cancelled == ["Stopped."]
-    assert hub._nav_error is None
+    assert hub._nav.error is None
 
 
 def test_status_carries_the_drive_and_a_thinned_path(
@@ -199,7 +203,7 @@ def test_status_carries_the_drive_and_a_thinned_path(
     assert info["remaining"] == 1.23
     assert info["driveBlocker"] == "Start Jog to drive to a goal."
     assert info["waypoints"] == [{"name": "bench", "x": 3.0, "y": 1.0, "yaw": 0.0}]
-    assert len(info["path"]) <= lidar_link._PATH_POINTS + 1
+    assert len(info["path"]) <= nav_api.PATH_POINTS + 1
     assert info["path"][0] == [0.0, 0.0]
     assert info["path"][-1] == [100.0, 0.0]
     assert hub._nav_status(SimpleNamespace(nav=None)) is None  # type: ignore[arg-type]
@@ -223,7 +227,7 @@ def test_losing_the_map_stops_the_drive_and_frees_jog(
     hub._drop_autopilot("Stopped: the map changed.")
     assert nav.cancelled == ["Stopped: the map changed."]
     assert session.cleared == [autopilot]
-    assert hub._autopilot is None
+    assert hub._nav.autopilot is None
 
 
 def test_autopilot_relays_commands_and_only_cancels_a_drive() -> None:

@@ -11,6 +11,7 @@ import {
   parseMapTrail,
   type LidarMapStatus,
 } from "@/lib/lidar-map"
+import { NavReplies, parseNavReply, type NavCommand } from "@/lib/nav-protocol"
 
 const RECONNECT_MS = 2000
 
@@ -51,11 +52,7 @@ export type LidarMapCommand =
   | { type: "reset-map" }
   | { type: "update-map"; update: boolean }
   | { type: "save-map"; name: string; overwrite: boolean }
-  | { type: "nav-goto"; x: number; y: number }
-  | { type: "nav-goto"; waypoint: string }
-  | { type: "nav-stop" }
-  | { type: "nav-save-waypoint"; name: string }
-  | { type: "nav-delete-waypoint"; name: string }
+  | NavCommand
 
 export interface LidarStreamResult {
   cloud: LidarCloud
@@ -64,6 +61,8 @@ export interface LidarStreamResult {
   map: LidarMap
   mapStatus: LidarMapStatus | null
   send: (command: LidarMapCommand) => void
+  /** Replies to this viewer's navigation requests (previews and errors). */
+  navReplies: NavReplies
 }
 
 /**
@@ -80,6 +79,7 @@ export function useLidarStream(
 ): LidarStreamResult {
   const cloud = useMemo(() => new LidarCloud(), [])
   const map = useMemo(() => new LidarMap(), [])
+  const navReplies = useMemo(() => new NavReplies(), [])
   const [status, setStatus] = useState<LidarStatus>(CONNECTING)
   const [mapStatus, setMapStatus] = useState<LidarMapStatus | null>(null)
   const socket = useRef<WebSocket | null>(null)
@@ -138,6 +138,11 @@ export function useLidarStream(
             if (obstacles) map.setObstacles(obstacles)
             return
           }
+          if (raw.type === "nav-preview" || raw.type === "nav-error") {
+            const reply = parseNavReply(raw)
+            if (reply) navReplies.push(reply)
+            return
+          }
           if (raw.type === "trail") {
             const trail = parseMapTrail(raw)
             if (trail) map.setTrail(trail.epoch, trail.points)
@@ -185,12 +190,12 @@ export function useLidarStream(
       setStatus(CONNECTING)
       setMapStatus(null)
     }
-  }, [enabled, points, withMap, cloud, map])
+  }, [enabled, points, withMap, cloud, map, navReplies])
 
   const send = useCallback((command: LidarMapCommand) => {
     const ws = socket.current
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(command))
   }, [])
 
-  return { cloud, status, map, mapStatus, send }
+  return { cloud, status, map, mapStatus, send, navReplies }
 }

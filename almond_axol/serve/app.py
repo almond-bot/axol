@@ -2207,7 +2207,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             if isinstance(message, dict) and message.get("type") == "color":
                 lidar_hub.set_color(sub, message.get("on") is True)
             elif map:
-                lidar_hub.command(message)
+                lidar_hub.command(message, sub)
 
         try:
             async with contextlib.aclosing(

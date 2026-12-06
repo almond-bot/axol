@@ -171,6 +171,14 @@ describe("lidar map", () => {
       obstacles: 4,
       driveBlocker: null,
       error: null,
+      // An older host sends none of these.
+      queue: [],
+      loop: false,
+      stop: 0,
+      eta: null,
+      blockedAt: null,
+      waited: null,
+      localization: { state: "ok", match: null },
     })
     expect(navActive(status.nav)).toBe(true)
     expect(navActive({ ...status.nav!, state: "arrived" })).toBe(false)
