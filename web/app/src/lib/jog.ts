@@ -8,7 +8,7 @@
  * the gripper tips.
  */
 import { useCallback, useEffect, useRef, useState } from "react"
-import { apiUrl, wsBaseUrl } from "@/lib/supervisor"
+import { apiUrl, wsBaseUrl, type JellyStatus } from "@/lib/supervisor"
 
 export type JogArm = "left" | "right"
 /** Axes a gripper jog moves along: the torso's, or the gripper's own. */
@@ -306,6 +306,50 @@ export function describePlanError(plan: Pick<JogPlan, "positionError" | "orienta
 export function liftJointValue(raised: number | null | undefined, travel: number): number {
   if (raised == null || !Number.isFinite(raised)) return 0
   return (1 - Math.max(0, Math.min(1, raised))) * travel
+}
+
+function finiteOrNull(value: number | null | undefined): number | null {
+  return value != null && Number.isFinite(value) ? value : null
+}
+
+/** The lift height (fraction of travel, 1 = fully raised) Jelly's idle lift
+ *  link reports, or null when the link is down or the lift is not homed. */
+export function jellyLiftRaised(jelly: JellyStatus | null | undefined): number | null {
+  const lift = jelly?.lift
+  const status = lift?.connected ? lift.status : null
+  if (!status?.homed) return null
+  const percent = finiteOrNull(status.heightPercent)
+  return percent == null ? null : percent / 100
+}
+
+/** The lift height the robot reports right now: the running session's, else
+ *  the idle lift link's (no session runs, so the link has the lift). */
+export function reportedLiftRaised(
+  state: JogState | null,
+  jelly: JellyStatus | null | undefined
+): number | null {
+  if (state) return finiteOrNull(state.lift?.raised)
+  return jellyLiftRaised(jelly)
+}
+
+const IDLE_LIFT = { velocity: 0, moving: false }
+
+/**
+ * The state the 3D view draws. The model's lift must stand where the real
+ * lift is, or the live lidar scan of the robot sits off the model: drawn
+ * fully raised over a lift that is down by a quarter, the arms float some
+ * 15 cm above their own scan. So when the session has no lift height (none
+ * runs, or the lift has not reported yet), the view takes `knownRaised`,
+ * the last height the robot reported, from the session or the idle lift
+ * link. With no session the result carries only that lift height.
+ */
+export function viewState(state: JogState | null, knownRaised: number | null): JogState | null {
+  const known = finiteOrNull(knownRaised)
+  if (state) {
+    if (known == null || finiteOrNull(state.lift?.raised) != null) return state
+    return { ...state, lift: { ...IDLE_LIFT, ...state.lift, raised: known } }
+  }
+  return known == null ? null : { running: false, lift: { ...IDLE_LIFT, raised: known } }
 }
 
 const JOINT_SUFFIXES = ["s1_0", "s2_0", "s3_0", "e1_0", "e2_0", "w1_0", "w2_0"]

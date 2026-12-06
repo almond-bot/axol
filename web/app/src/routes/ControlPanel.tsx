@@ -2763,6 +2763,7 @@ export default function ControlPanel() {
                       simRobot={simRobot}
                       hostRobot={hostRobot}
                       video={{ host: viewerHost, vrPort: hostInfo?.vrPort ?? 8000 }}
+                      jellyStatus={jelly}
                     />
                   </Suspense>
                 ) : opId === "sensors" ? (

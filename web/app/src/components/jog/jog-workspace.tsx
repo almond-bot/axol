@@ -65,7 +65,9 @@ import {
   NO_TWIST,
   padCommand,
   planJogMove,
+  reportedLiftRaised,
   useJogLink,
+  viewState,
   withArmJog,
   type JogArm,
   type JogFrame,
@@ -87,6 +89,7 @@ import {
   type AxolModel,
   type GripperType,
   type JellyDesign,
+  type JellyStatus,
   type SessionInfo,
 } from "@/lib/supervisor"
 
@@ -393,6 +396,7 @@ export default function JogWorkspace({
   simRobot,
   hostRobot: hostRobotNow,
   video,
+  jellyStatus = null,
 }: {
   /** The live Jog run, or null while none is. */
   session: SessionInfo | null
@@ -404,6 +408,9 @@ export default function JogWorkspace({
   hostRobot: HostRobot | null
   /** Where the camera video comes from: the Host Computer's VR server. */
   video: { host: string; vrPort: number }
+  /** Jelly's idle links, polled by the control panel: the lift height while
+   *  no run has the lift. */
+  jellyStatus?: JellyStatus | null
 }) {
   const toast = useToast()
   const [busy, setBusy] = useState<string | null>(null)
@@ -515,6 +522,22 @@ export default function JogWorkspace({
         : simRobot.jelly
       : (hostRobot?.jelly ?? "standard")
   const ready = running && Boolean(state?.ready)
+
+  // Where the real lift is, so the model stands at its height even with no
+  // run (the lidar scan shows the real robot either way). A sim run's lift
+  // is its own; the idle link only speaks for the real one.
+  const liftNow = reportedLiftRaised(
+    running ? (state ?? null) : null,
+    viewMode === "hardware" ? jellyStatus : null
+  )
+  const [lastLift, setLastLift] = useState<{ mode: Mode; raised: number } | null>(null)
+  if (liftNow != null && (lastLift?.raised !== liftNow || lastLift.mode !== viewMode))
+    setLastLift({ mode: viewMode, raised: liftNow })
+  const knownLift = liftNow ?? (lastLift?.mode === viewMode ? lastLift.raised : null)
+  const viewerState = useMemo(
+    () => viewState(running ? (state ?? null) : null, knownLift),
+    [running, state, knownLift]
+  )
 
   // The live lidar scan around the base, on a real robot that has one.
   const lidarConfigured = useLidarConfigured()
@@ -868,7 +891,7 @@ export default function JogWorkspace({
                 robotModel={robotModel}
                 gripper={gripper}
                 jelly={jelly}
-                state={running ? (state ?? null) : null}
+                state={viewerState}
                 plan={plan}
                 preview={shownPreview}
                 activeArm={arm}

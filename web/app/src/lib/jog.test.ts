@@ -9,6 +9,7 @@ import {
   executeJogPlan,
   holdMessage,
   IDLE_HOLD,
+  jellyLiftRaised,
   jointValuesFor,
   keyDrive,
   liftJointValue,
@@ -16,12 +17,15 @@ import {
   padCommand,
   planJogMove,
   PreviewQueue,
+  reportedLiftRaised,
   STICK_DEADZONE,
+  viewState,
   withArmJog,
   type JogPose,
   type JogState,
 } from "./jog"
 import { nudgePose, rpyDegrees } from "./jog-pose"
+import type { JellyStatus } from "./supervisor"
 
 describe("padCommand", () => {
   it("maps screen up to forward and screen left to +y", () => {
@@ -279,6 +283,76 @@ describe("jointValuesFor", () => {
 
   it("is empty but safe before the session reports anything", () => {
     expect(jointValuesFor(null, 0.34)).toEqual({ lift: 0, lift_2: 0 })
+  })
+})
+
+describe("the lift height the view draws", () => {
+  const jelly = (
+    heightPercent: number | null,
+    { connected = true, homed = true } = {}
+  ): JellyStatus =>
+    ({
+      wheels: {},
+      lift: {
+        state: connected ? "connected" : "disconnected",
+        connected,
+        error: null,
+        lastPing: null,
+        channel: "can_alm_axol_b",
+        reachable: connected,
+        status: connected
+          ? {
+              homed,
+              heightPercent,
+              moving: false,
+              homing: false,
+              stallFault: false,
+              atLower: false,
+              atUpper: false,
+              driversEnabled: true,
+              vmPresent: true,
+              driverFaultMask: 0,
+            }
+          : null,
+      },
+    }) as unknown as JellyStatus
+  const session = (raised: number | null): JogState => ({
+    running: true,
+    arms: { left: [0, 0, 0, 0, 0, 0, 0], right: [0, 0, 0, 0, 0, 0, 0] },
+    lift: { raised, velocity: 0, moving: false },
+  })
+
+  it("reads the idle lift link's height as a fraction of travel", () => {
+    expect(jellyLiftRaised(jelly(75))).toBeCloseTo(0.75)
+    expect(jellyLiftRaised(jelly(75, { homed: false }))).toBeNull()
+    expect(jellyLiftRaised(jelly(null))).toBeNull()
+    expect(jellyLiftRaised(jelly(75, { connected: false }))).toBeNull()
+    expect(jellyLiftRaised(null)).toBeNull()
+  })
+
+  it("takes a running session's height over the idle link's", () => {
+    expect(reportedLiftRaised(session(0.5), jelly(75))).toBe(0.5)
+    expect(reportedLiftRaised(session(null), jelly(75))).toBeNull()
+    expect(reportedLiftRaised(null, jelly(75))).toBeCloseTo(0.75)
+  })
+
+  it("stands the model at the real lift with no session, not fully raised", () => {
+    // Parcel Jelly's URDF: two stages of 0.34 m. A lift down by a quarter
+    // must lower both, or the arms float above their own lidar scan.
+    const values = jointValuesFor(viewState(null, 0.75), 0.34)
+    expect(values.lift).toBeCloseTo(0.085)
+    expect(values.lift_2).toBeCloseTo(0.085)
+    expect(values.left_s1_0).toBeUndefined()
+    expect(viewState(null, null)).toBeNull()
+  })
+
+  it("keeps the last known height while a session has none yet", () => {
+    const shown = viewState(session(null), 0.75)
+    expect(shown?.lift?.raised).toBe(0.75)
+    expect(shown?.arms?.left).toHaveLength(7)
+    const live = session(0.5)
+    expect(viewState(live, 0.75)).toBe(live)
+    expect(viewState(live, null)).toBe(live)
   })
 })
 
