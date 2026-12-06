@@ -368,3 +368,25 @@ def test_a_static_mount_publishes_a_fixed_base() -> None:
     sample = feed.latest_base()
     assert sample is not None and sample.source == "fixed"
     feed.clear_history()
+
+
+def test_a_connected_headset_with_its_map_open_keeps_navigation_going() -> None:
+    # The headset's map pauses its frames while it is open. With no page
+    # open, the connected headset is what keeps a drive to a goal alive.
+    server = SimpleNamespace(connected=True)
+
+    async def body(arbiter: TeleopArbiter, jelly: SimJelly) -> None:
+        arbiter.bind(None, server)  # type: ignore[arg-type]
+        pilot = _FakeAutopilot((1.0, 0.0, 0.0))
+        arbiter.set_autopilot(pilot)
+        await asyncio.sleep(0.4)  # no frames, no page
+        assert pilot.navigating and pilot.messages == []
+        assert jelly._target[0] == pytest.approx(1.0)
+        # The headset disconnects: the wheels stop and the goal waits out
+        # the grace before it is dropped.
+        server.connected = False
+        await asyncio.sleep(0.8)
+        assert jelly.base.command == (0.0, 0.0, 0.0)
+        assert pilot.navigating
+
+    _run_with_jelly(body)

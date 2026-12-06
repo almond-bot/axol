@@ -521,14 +521,21 @@ class JogController:
             autopilot.take_over(message)
 
     def base_command(
-        self, hold: HoldCommand | None, now: float
+        self, hold: HoldCommand | None, now: float, *, watched: bool = False
     ) -> tuple[tuple[float, float, float, int] | None, bool]:
-        """This tick's base and lift command, and whether navigation set it."""
+        """This tick's base and lift command, and whether navigation set it.
+
+        ``watched``: someone is connected who sends no hold messages right
+        now (a headset with its map open streams nothing). It keeps a drive
+        to a goal going as an idle source would; it never drives by itself.
+        """
         with self._lock:
             autopilot = self._autopilot
         if autopilot is None:
             self._nav_gap_since = None
             return (None if hold is None else hold.base), False
+        if hold is None and watched:
+            hold = _IDLE
         if hold is None:
             # Stop the wheels now, but keep the goal through a short gap.
             if self._nav_gap_since is None:

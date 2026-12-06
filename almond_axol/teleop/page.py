@@ -374,7 +374,9 @@ class TeleopArbiter:
                 elapsed = min(0.1, started - last)
                 last = started
                 hold = controller.effective_hold(started)
-                base, navigating = controller.base_command(hold, started)
+                base, navigating = controller.base_command(
+                    hold, started, watched=self._headset_connected()
+                )
                 self._link.drive(base, elapsed, exact=navigating)
                 if tick % tips_every == 0:
                     controller.refresh_tips()
@@ -398,6 +400,15 @@ class TeleopArbiter:
             _logger.exception("teleop: base pose publish failed")
 
     # -- ownership --------------------------------------------------------------
+
+    def _headset_connected(self) -> bool:
+        """A headset is connected, whether or not it is sending frames.
+
+        The headset's map pauses its frames while it is open, and a drive to
+        a goal started there must keep going with no page open.
+        """
+        server = self._server
+        return bool(server is not None and server.connected)
 
     def _headset_wants(self) -> bool:
         core = self._core
