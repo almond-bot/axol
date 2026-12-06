@@ -323,6 +323,13 @@ class NavSession:
         now = time.monotonic() if now is None else now
         pose = fix.pose2d
         points_map = transform_points(fix.pose, fix.odometry.points.astype(np.float64))
+        # The same points with their height above the floor the base stands
+        # on, as the obstacle monitor sees them. The map frame's heights
+        # carry the fix's height and tilt error: a few centimetres there put
+        # a low obstacle below the band, so it would stop the robot without
+        # ever being remembered or planned around.
+        level = points_map.copy()
+        level[:, 2] = fix.odometry.points[:, 2]
         with self._lock:
             if self.state == LOCALIZING:
                 self.state = IDLE if fix.state == OK else NOT_LOCALIZED
@@ -357,7 +364,7 @@ class NavSession:
                 self.message = "Localized." if not self._goal else self.message
             known = self.walls.near_wall(points_map, self.config.safety.known_tolerance)
             if fix.state == OK and self.config.remember_obstacles:
-                self._remember(pose, fix.pose, points_map, known, now)
+                self._remember(pose, fix.pose, level, known, now)
             if self._goal is None:
                 if self.state == DRIVING:
                     self.state = IDLE
@@ -386,7 +393,7 @@ class NavSession:
                 preview.vy,
                 known=known,
                 remembered=remembered,
-                unseen=self._unseen_obstacles(pose, points_map),
+                unseen=self._unseen_obstacles(pose, level),
             )
             self._nearest = verdict.nearest
             if verdict.stop and not preview.arrived:
@@ -412,7 +419,7 @@ class NavSession:
                     and now - self._last_replan > self.config.replan_after
                 ):
                     self._last_replan = now
-                    self._replan_around(points_map[~known], pose, now)
+                    self._replan_around(level[~known], pose, now)
                 return None
             if self._blocked_since is not None:
                 self._blocked_since = None
@@ -442,10 +449,16 @@ class NavSession:
         known: np.ndarray,
         now: float,
     ) -> None:
-        """Add a scan to the remembered obstacles. Replan if one blocks the path."""
+        """Add a scan to the remembered obstacles. Replan if one blocks the path.
+
+        ``points_map`` is the scan in the map frame with each point's height
+        above the base's floor (see :meth:`follow`).
+        """
         cfg = self.config
         band = (cfg.safety.band_low, cfg.safety.band_high)
         sensor = (np.asarray(t_map_base, np.float64) @ self.t_base_lidar)[:3, 3]
+        # Heights are above the base's floor (see follow), so the lidar's is too.
+        sensor[2] = self.t_base_lidar[2, 3]
         self.obstacles.update(
             (pose.x, pose.y),
             points_map,

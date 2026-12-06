@@ -1233,6 +1233,40 @@ class SessionTest(_TempHome):
         self.assertEqual(st.state, ARRIVED, st.message)
         self.assertEqual(max(hits), 0)
 
+    def test_goes_round_a_low_obstacle_when_the_fix_is_off_in_height(self) -> None:
+        # Parcel Jelly's lidar: 16 cm up, tilted 9.3 degrees down ahead.
+        mount = pose_matrix(0.215, 0.0, 0.159, 0.0, math.radians(9.3), 0.0)
+        world = office_world()
+        # Something 13 cm tall just right of the straight line to the goal:
+        # driving straight would pass 10 cm from it, inside the stop zone.
+        world.add_box(2.7, 3.035, 0.3, 0.2, 0.13)
+        lidar = SimLidar(world, mount, points_per_frame=6000, seed=12)
+        base = SimBase(START)
+        session = NavSession(office_map(), mount)
+        odo_box = session.config.odometry.self_box
+        session.goto([world_to_map(Pose2D(4.0, 3.5, 0.0))])
+        hits: list[int] = []
+        t = 0.0
+        for _ in range(400):
+            frame = lidar.scan(base.pose, t)
+            pts = frame.xyz.astype(np.float64) @ mount[:3, :3].T + mount[:3, 3]
+            odometry = type("Odo", (), {"points": crop_box(pts, odo_box)})()
+            pose = np.linalg.inv(T0) @ base.pose.matrix()
+            # Localization puts the base 8.5 cm below the map's floor, so in
+            # the map frame the obstacle's top is only 4.5 cm up.
+            pose[2, 3] = -0.085
+            session.follow(Fix(t, pose, OK, 0.9, odometry), now=t)
+            hits.append(footprint_hits(world, base.pose, session.config.safety))
+            base.set_command(*session._cmd)
+            for _ in range(4):
+                base.step(0.025)
+            t += 0.1
+            if session.status().state in (ARRIVED, "failed"):
+                break
+        st = session.status()
+        self.assertEqual(st.state, ARRIVED, st.message)
+        self.assertEqual(max(hits), 0)
+
     def test_keeps_its_distance_when_a_remembered_obstacle_blocks_the_only_way(
         self,
     ) -> None:
