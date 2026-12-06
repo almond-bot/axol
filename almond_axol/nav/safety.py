@@ -92,12 +92,48 @@ class ObstacleMonitor:
         vy: float = 0.0,
         known: np.ndarray | None = None,
         remembered: np.ndarray | None = None,
+        unseen: np.ndarray | None = None,
     ) -> SafetyVerdict:
         """Check one scan against the motion about to be commanded.
 
         ``known`` marks the points that lie on walls the map already has,
         and ``remembered`` those on obstacles the planner already avoids.
+        ``unseen`` are base-frame ``(x, y)`` samples of remembered obstacles
+        the scan doesn't show (too low or too close for the lidar): moving
+        toward one stops the base at :attr:`SafetyConfig.remembered_margin`.
         """
+        cfg = self.config
+        blind_stop = 0
+        speed = math.hypot(vx, vy)
+        if unseen is not None and len(unseen) and speed > 1e-3:
+            u = np.asarray(unseen, np.float64)
+            ux, uy = vx / speed, vy / speed
+            along = u[:, 0] * ux + u[:, 1] * uy
+            across = -u[:, 0] * uy + u[:, 1] * ux
+            reach = abs(cfg.half_length * ux) + abs(cfg.half_width * uy)
+            width = abs(cfg.half_length * uy) + abs(cfg.half_width * ux)
+            blind_stop = int(
+                (
+                    (along > 0)
+                    & (along <= reach + cfg.remembered_margin + speed * cfg.stop_time)
+                    & (np.abs(across) <= width + cfg.remembered_margin)
+                ).sum()
+            )
+        verdict = self._check(points_base, vx, vy, known, remembered)
+        if blind_stop >= cfg.min_points:
+            return SafetyVerdict(
+                True, verdict.slow, verdict.nearest, verdict.stop_points + blind_stop
+            )
+        return verdict
+
+    def _check(
+        self,
+        points_base: np.ndarray,
+        vx: float,
+        vy: float,
+        known: np.ndarray | None,
+        remembered: np.ndarray | None,
+    ) -> SafetyVerdict:
         cfg = self.config
         if points_base is None or len(points_base) == 0:
             return SafetyVerdict(False, False, math.inf, 0)

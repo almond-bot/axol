@@ -639,31 +639,43 @@ class TightPlannerTest(unittest.TestCase):
             mask[r, c] = True
             planner.set_layer(mask)
 
-        # 0.85 m left: too little for the usual room, enough for the squeeze.
-        remember(2.15)
-        path = planner.plan((1.0, 2.0), (5.0, 2.0))
-        self.assertGreater(
-            self._crossing(path) - 2.15,
-            cfg.robot_radius + cfg.squeeze_clearance - 0.05,
-        )
-        # The path is checked against the room it was planned with, so the
-        # robot drives it instead of waiting.
-        self.assertFalse(planner.path_blocked(path, (1.0, 2.0)))
-        # With room again, the next plan keeps the usual distance.
+        # Room to spare: the usual distance.
         remember(1.55)
         path = planner.plan((1.0, 2.0), (5.0, 2.0))
         self.assertGreater(
             self._crossing(path) - 1.55, cfg.robot_radius + cfg.layer_clearance - 0.1
         )
         self.assertFalse(planner.path_blocked(path, (1.0, 2.0)))
-        # Too little even for the squeeze: no path, and the usual room again.
-        remember(2.3)
+        # 0.85 m left, then 0.7 m: it passes closer, lined up where it has no
+        # room to turn, and the path counts as clear so the robot drives it.
+        for top in (2.15, 2.3):
+            remember(top)
+            path = planner.plan((1.0, 2.0), (5.0, 2.0))
+            self.assertGreater(
+                self._crossing(path) - top, cfg.layer_tight_radius - 0.06
+            )
+            self.assertFalse(planner.path_blocked(path, (1.0, 2.0)))
+        self.assertEqual(len(planner.tight_spans(path)), 1)
+        # Too little even lined up: no path.
+        remember(2.45)
         with self.assertRaises(NoPath):
             planner.plan((1.0, 2.0), (5.0, 2.0))
         planner.set_layer(None)
         path = planner.plan((1.0, 2.0), (5.0, 2.0))
-        remember(2.3)
+        remember(2.45)
         self.assertTrue(planner.path_blocked(path, (1.0, 2.0)))
+
+    def test_goes_the_roomy_way_round_a_remembered_obstacle(self) -> None:
+        # A remembered obstacle narrows the straight gap to 0.8 m; a roomy
+        # gap is 1 m to the side.
+        planner = Planner(_wall_grid([(1.0, 2.6), (3.0, 4.6)], height=5.0))
+        ys = np.arange(1.0, 1.8, 0.05)
+        r, c = planner.cell(np.full(len(ys), 3.0), ys)
+        mask = np.zeros(planner.shape, bool)
+        mask[r, c] = True
+        planner.set_layer(mask)
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertGreater(self._crossing(path), 3.0 + 0.3)
 
 
 def _follow(
@@ -882,9 +894,14 @@ class SafetyTest(unittest.TestCase):
 
 
 def _layer_scan(
-    box: tuple[float, float] | None, base: tuple[float, float] = (2.0, 5.0)
+    box: tuple[float, float] | None,
+    base: tuple[float, float] = (2.0, 5.0),
+    *,
+    low: bool = False,
+    floor_seen: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """A scan from ``base``: mapped walls 6 m around, floor, and maybe a new box face."""
+    """A scan from ``base``: mapped walls 6 m around, floor, and maybe a new
+    box face (0.2-0.8 m tall, or 0.1-0.2 m with ``low``)."""
     ang = np.radians(np.arange(0.0, 360.0, 0.5))
     wall = np.stack(
         [base[0] + 6 * np.cos(ang), base[1] + 6 * np.sin(ang), np.full_like(ang, 0.5)],
@@ -899,12 +916,15 @@ def _layer_scan(
         ],
         1,
     )
+    if not floor_seen:
+        floor = floor[:0]
     parts, unknown = (
         [wall, floor],
         [np.zeros(len(wall), bool), np.ones(len(floor), bool)],
     )
     if box is not None:
-        yy, zz = np.meshgrid(np.arange(-0.1, 0.1, 0.02), np.arange(0.2, 0.9, 0.1))
+        heights = np.arange(0.1, 0.21, 0.05) if low else np.arange(0.2, 0.9, 0.1)
+        yy, zz = np.meshgrid(np.arange(-0.1, 0.1, 0.02), heights)
         face = np.stack([np.full(yy.size, box[0]), box[1] + yy.ravel(), zz.ravel()], 1)
         parts.append(face)
         unknown.append(np.ones(len(face), bool))
@@ -976,6 +996,78 @@ class ObstacleLayerTest(unittest.TestCase):
         # The robot drove onto that spot: nothing can be there.
         pts, unknown = _layer_scan(None, base=(4.05, 5.05))
         layer.update((4.05, 5.05), pts, unknown, self.BAND, t)
+        self.assertEqual(len(layer), 0)
+
+
+class ObstacleLayerFromTheLidarTest(unittest.TestCase):
+    """The layer given the base's heading and the lidar's position."""
+
+    BAND = (0.08, 1.9)
+    KW = {"yaw": 0.0, "footprint": (0.25, 0.265), "sensor": (2.0, 5.0, 0.5)}
+
+    def _feed(self, layer, t, scans, **scan):  # noqa: ANN001, ANN003
+        for _ in range(scans):
+            pts, unknown = _layer_scan(
+                scan.get("box"),
+                low=scan.get("low", False),
+                floor_seen=scan.get("floor_seen", True),
+            )
+            layer.update((2.0, 5.0), pts, unknown, self.BAND, t, **self.KW)
+            t += 0.1
+        return t
+
+    def test_still_clears_a_tall_obstacle_once_seen_through(self) -> None:
+        layer = ObstacleLayer((100, 100), (0.0, 0.0), 0.1)
+        t = self._feed(layer, 0.0, 15, box=(4.0, 5.0))
+        self.assertGreater(len(layer), 0)
+        self._feed(layer, t, 3, box=None)
+        self.assertEqual(len(layer), 0)
+
+    def test_keeps_a_low_obstacle_it_can_no_longer_see(self) -> None:
+        layer = ObstacleLayer((100, 100), (0.0, 0.0), 0.1)
+        t = self._feed(layer, 0.0, 15, box=(4.0, 5.0), low=True)
+        self.assertGreater(len(layer), 0)
+        # Closer up it is below the beams: they pass over it to the walls,
+        # and the floor around it is out of view.
+        t = self._feed(layer, t, 10, box=None, floor_seen=False)
+        self.assertGreater(len(layer), 0)
+        # The floor just past it shows again: it is gone.
+        self._feed(layer, t, 3, box=None)
+        self.assertEqual(len(layer), 0)
+
+    def test_someone_walking_past_doesnt_count(self) -> None:
+        layer = ObstacleLayer((100, 100), (0.0, 0.0), 0.1)
+        t = 0.0
+        for k in range(40):
+            pts, unknown = _layer_scan((4.0, 3.0 + 0.1 * k))
+            layer.update((2.0, 5.0), pts, unknown, self.BAND, t, **self.KW)
+            t += 0.1
+        self.assertEqual(len(layer), 0)
+
+    def test_counts_points_beside_the_base_and_clears_only_under_it(self) -> None:
+        layer = ObstacleLayer((100, 100), (0.0, 0.0), 0.1)
+        # A post 10 cm off the base's side: closer than the old 0.5 m
+        # range, but not on the robot.
+        post = np.array(
+            [
+                [2.0 + dx, 5.0 - 0.265 - 0.1, z]
+                for dx in (-0.02, 0.0, 0.02)
+                for z in (0.2, 0.4)
+            ]
+        )
+        pts, unknown = _layer_scan(None)
+        pts = np.concatenate([pts, post])
+        unknown = np.concatenate([unknown, np.ones(len(post), bool)])
+        t = 0.0
+        for _ in range(15):
+            layer.update((2.0, 5.0), pts, unknown, self.BAND, t, **self.KW)
+            t += 0.1
+        self.assertGreater(len(layer), 0)
+        # The base moves over it: under the footprint nothing can be.
+        kw = dict(self.KW, sensor=(2.0, 4.65, 0.5))
+        layer.update(
+            (2.0, 4.65), *_layer_scan(None, base=(2.0, 4.65)), self.BAND, t, **kw
+        )
         self.assertEqual(len(layer), 0)
 
 
@@ -1093,6 +1185,51 @@ class SessionTest(_TempHome):
 
         st = _run(session, base, lidar, 400, on_step=watch)
         self.assertIn(BLOCKED, states)
+        self.assertEqual(st.state, ARRIVED, st.message)
+        self.assertEqual(max(hits), 0)
+
+    def test_drives_out_between_obstacles_it_starts_beside(self) -> None:
+        m = office_map()
+        world = office_world()
+        # Two crates nobody mapped, 0.9 m apart, with the robot between
+        # them: too narrow for the room remembered obstacles usually get,
+        # wide enough to drive through lined up.
+        world.add_box(2.75, 4.2, 2.5, 0.5, 1.0)
+        world.add_box(2.75, 2.8, 2.5, 0.5, 1.0)
+        start = Pose2D(2.3, 3.5, 0.0)
+        lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=6)
+        base = SimBase(start)
+        session = NavSession(m, MOUNT, initial_pose=world_to_map(start))
+        goal = world_to_map(Pose2D(6.5, 3.5, 0.0))
+        hits: list[int] = []
+
+        def watch(k: int, s: NavSession) -> None:
+            if k == 0:
+                s.goto([goal])
+            hits.append(footprint_hits(world, base.pose, s.config.safety))
+
+        st = _run(session, base, lidar, 700, on_step=watch)
+        self.assertEqual(st.state, ARRIVED, st.message)
+        self.assertEqual(max(hits), 0)
+
+    def test_keeps_clear_of_a_low_obstacle_once_too_close_to_see_it(self) -> None:
+        m = office_map()
+        world = office_world()
+        # A panel 0.4 m tall: the lidar, 0.9 m up with beams down to -7
+        # degrees, sees it from about 4 m away and farther, then looks over it.
+        world.add_box(7.0, 3.5, 0.06, 0.6, 0.4)
+        lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=8)
+        base = SimBase(START)
+        session = NavSession(m, MOUNT)
+        goal = world_to_map(Pose2D(8.5, 3.5, 0.0))
+        hits: list[int] = []
+
+        def watch(k: int, s: NavSession) -> None:
+            if k == 0:
+                s.goto([goal])
+            hits.append(footprint_hits(world, base.pose, s.config.safety))
+
+        st = _run(session, base, lidar, 700, on_step=watch)
         self.assertEqual(st.state, ARRIVED, st.message)
         self.assertEqual(max(hits), 0)
 

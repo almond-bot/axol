@@ -161,7 +161,8 @@ axol nav.goto office bench dock --loop
 - Where it has room, it drives facing forward. When the route sets off in another direction, it turns on the spot first.
 - It turns to the goal's heading in the last half metre, and only where it has room to turn. If the goal is in a narrow spot, it stops lined up with the way in, at the heading closest to the goal's.
 - It drives at up to 0.3 m/s. Change this with `--speed`, up to 0.7 m/s.
-- It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Every route then leaves about a third of a metre between the robot and them. Where no route has that much room, it leaves about 20 cm. In Jog's map and on the Sensors page, they show as pink squares.
+- It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Routes leave about a third of a metre between the robot and them. Where there isn't that much room, it lines up and passes about 10 cm from them. In Jog's map and on the Sensors page, they show as pink squares.
+- It keeps clear of a low object it saw on the way in, even once the object is too close or too low for the lidar to see.
 - It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map or press **Find robot**. The saved map doesn't change.
 - It stops for anything that appears in its way, such as a person. After 1.5 seconds it drives around it with the same room, if there is space. If there isn't, it waits. After 60 seconds it gives up.
 - It slows to half speed when something is within 0.7 m of the base.
@@ -179,7 +180,7 @@ The robot searches the whole map for itself. This takes a few seconds, so keep i
 
 ## Limits
 
-- The lidar can't see low objects close to the robot, glass, or thin rails. Keep these out of its path.
+- The lidar can't see glass or thin rails, or low objects behind the robot or right beside it. A low object that appears there, such as a bag set down next to it, isn't seen. Keep these out of its path.
 - The map is flat: ramps and stairs aren't supported.
 - Navigation keeps the base clear, not the arms. Keep the arms at rest.
 

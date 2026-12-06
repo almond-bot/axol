@@ -383,7 +383,8 @@ class LiveMap:
         get = getattr(nav, "obstacle_cells", None)
         cells = np.zeros((0, 2)) if get is None else np.asarray(get(), float)
         cells = cells.reshape(-1, 2)[:_OBSTACLES_MAX]
-        size = float(getattr(getattr(nav, "planner", None), "res", 0.1))
+        layer = getattr(nav, "obstacles", None)
+        size = float(getattr(layer, "res", 0.1))
         return {
             "type": "obstacles",
             "epoch": epoch,

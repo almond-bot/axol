@@ -357,7 +357,7 @@ class NavSession:
                 self.message = "Localized." if not self._goal else self.message
             known = self.walls.near_wall(points_map, self.config.safety.known_tolerance)
             if fix.state == OK and self.config.remember_obstacles:
-                self._remember(pose, points_map, known, now)
+                self._remember(pose, fix.pose, points_map, known, now)
             if self._goal is None:
                 if self.state == DRIVING:
                     self.state = IDLE
@@ -386,6 +386,7 @@ class NavSession:
                 preview.vy,
                 known=known,
                 remembered=remembered,
+                unseen=self._unseen_obstacles(pose, points_map),
             )
             self._nearest = verdict.nearest
             if verdict.stop and not preview.arrived:
@@ -434,12 +435,27 @@ class NavSession:
             return cmd
 
     def _remember(
-        self, pose: Pose2D, points_map: np.ndarray, known: np.ndarray, now: float
+        self,
+        pose: Pose2D,
+        t_map_base: np.ndarray,
+        points_map: np.ndarray,
+        known: np.ndarray,
+        now: float,
     ) -> None:
         """Add a scan to the remembered obstacles. Replan if one blocks the path."""
         cfg = self.config
         band = (cfg.safety.band_low, cfg.safety.band_high)
-        self.obstacles.update((pose.x, pose.y), points_map, ~known, band, now)
+        sensor = (np.asarray(t_map_base, np.float64) @ self.t_base_lidar)[:3, 3]
+        self.obstacles.update(
+            (pose.x, pose.y),
+            points_map,
+            ~known,
+            band,
+            now,
+            yaw=pose.yaw,
+            footprint=(cfg.safety.half_length, cfg.safety.half_width),
+            sensor=(float(sensor[0]), float(sensor[1]), float(sensor[2])),
+        )
         version = self.obstacles.version
         if version == self._layer_pushed:
             return
@@ -457,6 +473,40 @@ class NavSession:
                 self.message = f"Found a way around. Going to {self._goal.name}."
             else:
                 self._set_command(0.0, 0.0, 0.0, now)
+
+    def _unseen_obstacles(self, pose: Pose2D, points_map: np.ndarray) -> np.ndarray:
+        """Remembered obstacles near the base that this scan doesn't show,
+        as base-frame ``(x, y)`` samples (nine per cell), for the obstacle
+        monitor: low beside or behind the base the lidar can't see them."""
+        layer = self.obstacles
+        reach = self.config.obstacle_radius
+        r, c = np.nonzero(layer.confirmed)
+        if not len(r):
+            return np.zeros((0, 2))
+        centres = layer._centres(r, c)
+        near = np.hypot(centres[:, 0] - pose.x, centres[:, 1] - pose.y) < reach
+        if not near.any():
+            return np.zeros((0, 2))
+        r, c, centres = r[near], c[near], centres[near]
+        cfg = self.config.safety
+        z = points_map[:, 2]
+        live = points_map[(z >= cfg.band_low) & (z <= cfg.band_high), :2]
+        seen = np.zeros(len(r), bool)
+        if len(live):
+            lr, lc, ok = layer._cells(live)
+            shown = set((lr[ok] * layer.shape[1] + lc[ok]).tolist())
+            seen = np.isin(r * layer.shape[1] + c, list(shown))
+        centres = centres[~seen]
+        if not len(centres):
+            return np.zeros((0, 2))
+        step = layer.res / 3.0
+        offsets = np.array(
+            [(i * step, j * step) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+        )
+        xy = (centres[:, None, :] + offsets[None, :, :]).reshape(-1, 2)
+        dx, dy = xy[:, 0] - pose.x, xy[:, 1] - pose.y
+        cy, sy = math.cos(pose.yaw), math.sin(pose.yaw)
+        return np.stack([cy * dx + sy * dy, -sy * dx + cy * dy], axis=1)
 
     def obstacle_cells(self) -> np.ndarray:
         """The remembered obstacles' centres, ``(n, 2)`` map-frame metres."""
@@ -481,8 +531,8 @@ class NavSession:
             np.hypot(points_map[:, 0] - pose.x, points_map[:, 1] - pose.y)
             < self.config.obstacle_radius
         )
-        obstacles = points_map[near & (z >= cfg.band_low) & (z <= cfg.band_high), :2]
-        if self.obstacles.hold(obstacles, now):
+        held = near & (z >= cfg.band_low) & (z <= cfg.band_high)
+        if self.obstacles.hold(points_map[held, :2], now, z[held]):
             self._layer_pushed = self.obstacles.version
             self._layer_pushed_at = now
             self.planner.set_layer(self.obstacles.confirmed)

@@ -85,15 +85,20 @@ class PlannerConfig:
                       must keep from remembered obstacles (see
                       :meth:`Planner.set_layer`). They can be people who
                       stood still, so they get more room than walls: 0.6 m
-                      from the base's centre in all.
-        squeeze_clearance: The smaller extra distance (m) a path keeps from
-                      remembered obstacles when no path keeps
-                      ``layer_clearance``: 0.49 m from the base's centre, which
-                      keeps the corners about 10 cm clear, outside the
-                      obstacle monitor's remembered margin. Without it, a box
-                      left near a narrow way made the planner ignore the
-                      remembered obstacles, so the robot drove up to the box
-                      and waited for it to move until it gave up.
+                      from the base's centre in all, where there is room
+                      (see ``layer_cost``).
+        layer_tight_radius: Closest the base's centre may come to a
+                      remembered obstacle (m), lined up with the path like a
+                      doorway: half the base's width (0.265), the obstacle
+                      monitor's 5 cm remembered margin, and up to a half cell
+                      the obstacle can reach past its cell's centre.
+        layer_cost:   Extra cost per metre closer than ``layer_clearance``
+                      to a remembered obstacle, rising to twice this at
+                      ``layer_tight_radius``. Like ``tight_cost``, the robot
+                      squeezes past one only if the roomy way is a few metres
+                      longer. Without it, a box left near a narrow way made
+                      the planner drop the remembered obstacles, so the robot
+                      drove up to the box and waited for it to move.
     """
 
     robot_radius: float = 0.39
@@ -105,7 +110,8 @@ class PlannerConfig:
     layer_resolution: float = 0.1
     start_escape: float = 0.4
     layer_clearance: float = 0.21
-    squeeze_clearance: float = 0.10
+    layer_tight_radius: float = 0.38
+    layer_cost: float = 6.0
 
 
 # Slack for comparing distances that land on the grid's lattice.
@@ -142,8 +148,6 @@ class Planner:
         self._extra = np.zeros_like(self.occupied)
         self._layer = np.zeros_like(self.occupied)
         self.layer_distance = np.full(self.shape, np.inf)
-        # The room the current plan keeps from remembered obstacles.
-        self._layer_clearance = self.config.layer_clearance
         self._update()
 
     # -- layers ---------------------------------------------------------
@@ -153,12 +157,18 @@ class Planner:
         blocked = self._blocked()
         dynamic = self._extra | self._layer
         if dynamic.any():
-            # Centre to centre on the planning grid, as before: these get
-            # the roomy radius (or more), so the half cell doesn't matter.
-            centres = ndimage.distance_transform_edt(~dynamic) * self.res
-            near_dynamic = np.maximum(centres - 0.5 * self.res, 0.0)
+            near_dynamic = np.maximum(
+                ndimage.distance_transform_edt(~dynamic) * self.res - 0.5 * self.res,
+                0.0,
+            )
         else:
-            centres = near_dynamic = np.full(self.shape, np.inf)
+            near_dynamic = np.full(self.shape, np.inf)
+        # Live obstacles get the roomy radius, centre to centre on the
+        # planning grid; remembered ones the current layer radius.
+        if self._extra.any():
+            centres = ndimage.distance_transform_edt(~self._extra) * self.res
+        else:
+            centres = np.full(self.shape, np.inf)
         # Clearance from anything: drives the cost and the roomy test.
         self.distance = np.minimum(self.map_distance, near_dynamic)
         self.traversable = (
@@ -173,12 +183,8 @@ class Planner:
 
     @property
     def _layer_radius(self) -> float:
-        return self.config.robot_radius + self._layer_clearance
-
-    def _set_layer_clearance(self, clearance: float) -> None:
-        if clearance != self._layer_clearance:
-            self._layer_clearance = clearance
-            self._update()
+        """Closest a path may come to a remembered obstacle (m)."""
+        return self.config.layer_tight_radius
 
     def _blocked(self) -> np.ndarray:
         return self.occupied | self._extra | self._layer
@@ -334,28 +340,8 @@ class Planner:
     ) -> list[tuple[float, float]]:
         """A path from ``start`` to ``goal`` (map-frame metres).
 
-        It keeps ``layer_clearance`` from remembered obstacles where it can,
-        and ``squeeze_clearance`` where that is the only way.
-        :meth:`path_blocked` then checks the path against the room it was
-        planned with. Raises :class:`NoPath` when neither works.
+        Raises :class:`NoPath` when there is none.
         """
-        cfg = self.config
-        self._set_layer_clearance(cfg.layer_clearance)
-        try:
-            return self._plan(start, goal)
-        except NoPath:
-            if not self._layer.any() or cfg.squeeze_clearance >= cfg.layer_clearance:
-                raise
-        self._set_layer_clearance(cfg.squeeze_clearance)
-        try:
-            return self._plan(start, goal)
-        except NoPath:
-            self._set_layer_clearance(cfg.layer_clearance)
-            raise
-
-    def _plan(
-        self, start: tuple[float, float], goal: tuple[float, float]
-    ) -> list[tuple[float, float]]:
         cfg = self.config
         sr, sc = (int(v) for v in self.cell(*start))
         gr, gc = (int(v) for v in self.cell(*goal))
@@ -397,6 +383,17 @@ class Planner:
         node_cost = (
             1.0 + cfg.clearance_cost * extra + cfg.tight_cost * tight * (1.0 + depth)
         )
+        if self._layer.any():
+            # Closer than the usual room to a remembered obstacle costs
+            # extra, more the closer, like a tight doorway.
+            room = cfg.robot_radius + cfg.layer_clearance
+            close = self.layer_distance < room
+            squeeze = np.clip(
+                (room - self.layer_distance) / max(room - cfg.layer_tight_radius, 1e-6),
+                0,
+                1,
+            )
+            node_cost = node_cost + cfg.layer_cost * close * (1.0 + squeeze)
         rows, cols, weights = [], [], []
         for dr, dc in _NEIGHBOURS:
             src_r = slice(max(0, -dr), H - max(0, dr))
