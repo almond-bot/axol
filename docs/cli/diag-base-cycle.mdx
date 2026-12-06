@@ -1,0 +1,62 @@
+---
+title: "diag.base-cycle"
+description: "Drive Jelly a short way each direction, turn it, and cycle the lift, in a loop."
+---
+
+Runs Jelly Mobile through its normal motions in a loop. Use it as a soak test, or as the normal operation for an emissions test. Each cycle:
+
+1. Drives forward, then back to the start point.
+2. Drives left, then right back to the start point.
+3. Turns left, then right back to the start heading.
+4. Raises the lift, then lowers it.
+
+Jelly never drives more than `--distance` from where it stood when the test started. The most you can set is 0.5 m. The test measures position from the wheels, and stops with an error if Jelly ends up more than 0.1 m past that limit.
+
+The wheels can slip on the floor without the test knowing. Clear the area around Jelly and keep the E-Stop in reach.
+
+The test runs for 1 hour by default. When the time is up, the cycle in progress finishes first. Then Jelly comes to rest and the wheels and lift are disabled. Press Ctrl-C to stop it sooner.
+
+Before Jelly moves, the test asks you to clear the area. Press Enter in the terminal. In the control panel, this test is called **Base cycle**, and it shows a **Start** button instead.
+
+```bash
+axol diag.base-cycle
+axol diag.base-cycle --duration 120                # two hours
+axol diag.base-cycle --duration 0                  # until Ctrl-C
+axol diag.base-cycle --cycles 10
+axol diag.base-cycle --distance 0.3 --angle 45     # a smaller area
+axol diag.base-cycle --no-lift                     # wheels only
+axol diag.base-cycle --no-drive                    # lift only
+```
+
+| Flag | Description |
+|---|---|
+| `--duration MINUTES` | How long to run. Default: `60`. `0` runs until you stop it. |
+| `--cycles N` | Stop after N cycles, even if time is left. Default: `0`, no limit. |
+| `--distance M` | How far to drive in each direction, at most 0.5 m. Default: `0.5`. |
+| `--speed M_S` | Top driving speed, 0.03 to 0.5 m/s. Default: `0.15`. |
+| `--angle DEG` | How far to turn each way, at most 180°. Default: `90`. |
+| `--turn-speed DEG_S` | Top turn rate, 5 to 60°/s. Default: `30`. |
+| `--lift-low PCT` / `--lift-high PCT` | Lift range in percent of travel. Default: `10` to `90`. |
+| `--pause SECONDS` | Pause after each move. Default: `1`. |
+| `--no-drive` | Don't drive or turn. Only run the lift. |
+| `--no-lift` | Don't move the lift. |
+| `--channel IFACE` | Wheel CAN interface. Default: `can_alm_axol_b`. |
+| `--lift-channel IFACE` | Lift CAN interface. Default: the chest bus `can_alm_axol_c` if it exists, otherwise the wheel bus `can_alm_axol_b`. |
+| `--web-prompts` | Show the start check as a **Start** button in the control panel. The control panel sets this for you. |
+
+## Before you start
+
+- Home the lift with [`lift.home`](/cli/lift-home). The test needs to know the lift's height.
+- With Axol on Jelly, make sure the arms clear the base at the `--lift-low` height, or use `--no-lift`.
+- Give Jelly at least 1 m of clear floor on every side.
+
+## When the test stops with an error
+
+The test stops Jelly and disables it when:
+
+- a wheel motor faults, or the wheels stop reporting their positions,
+- Jelly ends up past the distance or turn limit,
+- a move doesn't finish in time, for example because a wheel is stuck,
+- the lift stalls, stops reporting its height, or isn't homed.
+
+The error says what to check. Fix it, then run the test again.

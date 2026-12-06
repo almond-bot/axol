@@ -606,12 +606,12 @@ COMMANDS: dict[str, CommandDef] = {
         ),
     ),
     # -- Diagnostics ----------------------------------------------------------
-    "diag.rom-enable": CommandDef(
-        "diag.rom-enable",
-        "diag.rom-enable",
-        "ROM enable",
-        "Sweep every joint through its full range of motion for two hours, and record "
-        "telemetry for the dashboard.",
+    "diag.arm-cycle": CommandDef(
+        "diag.arm-cycle",
+        "diag.arm-cycle",
+        "Arm cycle",
+        "Sweep every joint through its full range of motion in a loop, for 1 hour by "
+        "default, and record telemetry for the dashboard.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..diagnostics.rom.enable"),
@@ -619,11 +619,11 @@ COMMANDS: dict[str, CommandDef] = {
         drives_motors=True,
         section="test",
     ),
-    "diag.rom-disable": CommandDef(
-        "diag.rom-disable",
-        "diag.rom-disable",
-        "ROM disable",
-        "Open the grippers left clamped by the ROM test and power down.",
+    "diag.arm-cycle-release": CommandDef(
+        "diag.arm-cycle-release",
+        "diag.arm-cycle-release",
+        "Release arm cycle grip",
+        "Open the grippers left closed by the arm cycle, and turn the arms off.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..diagnostics.rom.disable"),
@@ -637,12 +637,25 @@ COMMANDS: dict[str, CommandDef] = {
         "diag.lift-cycle",
         "Lift cycle",
         "Raise each arm's first shoulder joint for clearance, then run the lift down "
-        "and up for the number of cycles you set.",
+        "and up in a loop, for 1 hour by default.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..diagnostics.lift.cycle"),
         requires_hardware=True,
         drives_motors=True,
+        hardware_profiles=("axol",),
+        section="test",
+    ),
+    "diag.base-cycle": CommandDef(
+        "diag.base-cycle",
+        "diag.base-cycle",
+        "Base cycle",
+        "Drive Jelly up to 0.5 m in each direction, turn it both ways and run the "
+        "lift up and down in a loop, for 1 hour by default.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..diagnostics.base.cycle"),
+        requires_hardware=True,
         hardware_profiles=("axol",),
         section="test",
     ),

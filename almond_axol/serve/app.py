@@ -360,7 +360,7 @@ def _lift_cycle_link_error(
     return None
 
 
-_ROM_COMMANDS = frozenset({"diag.rom-enable", "diag.rom-disable"})
+_ROM_COMMANDS = frozenset({"diag.arm-cycle", "diag.arm-cycle-release"})
 
 
 def _survey_timestamp_is_fresh(last_ping: Any, *, now: float | None = None) -> bool:
@@ -528,7 +528,7 @@ def _prepare_motor_launch_args(
             if requested != profile:
                 return (
                     prepared,
-                    f"ROM target {requested!r} does not match the connected "
+                    f"Arm cycle target {requested!r} does not match the connected "
                     f"{profile_label} profile.",
                 )
         prepared["target"] = profile
@@ -545,14 +545,17 @@ def _prepare_motor_launch_args(
         )
         if profile == "mantis":
             if joint_names and joint_names != {"gripper"}:
-                return prepared, "Mantis ROM supports only the gripper joint."
+                return (
+                    prepared,
+                    "On Mantis, the arm cycle supports only the gripper joint.",
+                )
             prepared["joints"] = "gripper"
         elif status.get("hasGripper") is False:
             if "gripper" in joint_names:
                 return (
                     prepared,
                     "The connected Axol survey has no grippers; remove gripper "
-                    "from the ROM joint selection.",
+                    "from the arm cycle joint selection.",
                 )
             if not joint_names:
                 prepared["joints"] = ",".join(joint.value for joint in ARM_JOINTS)
@@ -560,7 +563,7 @@ def _prepare_motor_launch_args(
         error = _prepare_two_side_motor_args(
             prepared,
             active,
-            command_label="ROM",
+            command_label="Arm cycle",
         )
         return prepared, error
 
@@ -2189,7 +2192,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 # absent (a bench wrist assembly on a single adapter) and
                 # must not block it — while any fault on a selected joint, or
                 # an error state on a reachable unselected one, still does.
-                rom_enable = command_id == "diag.rom-enable"
+                rom_enable = command_id == "diag.arm-cycle"
                 if command_id == "diag.lift-cycle":
                     # Lift cycle never touches grippers. Keep its arm/side
                     # scoping, but do not block it on an unrelated gripper

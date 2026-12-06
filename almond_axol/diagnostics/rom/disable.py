@@ -159,10 +159,10 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    """Register the ``diag.rom-disable`` subcommand."""
+    """Register the ``diag.arm-cycle-release`` subcommand."""
     p = subparsers.add_parser(
-        "diag.rom-disable",
-        help="Open the grippers left clamped by the ROM test and power down.",
+        "diag.arm-cycle-release",
+        help="Open the grippers left closed by the arm cycle and power down.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
     )

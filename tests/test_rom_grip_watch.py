@@ -1,6 +1,6 @@
 """ROM soak grip safety: a gentle grasp, a let-go watch, the robot's gripper type.
 
-A full-robot ``diag.rom-enable`` run clamps each gripper on an item for two
+A full-robot ``diag.arm-cycle`` run clamps each gripper on an item for two
 hours. The jaw never reaches its closed target, so the motor sits at the grasp
 torque cap the whole time. These tests pin the three guards around that hold:
 the cap itself, the watch that stops the soak when a gripper cuts out, and the

@@ -6,7 +6,8 @@ range, except wrist_2 and wrist_3, which stop ROM_LIMIT_MARGIN (5°) short of
 each limit so those motors are never driven hard into the ends of travel.
 
 Enables the motors, eases to home, then prompts to close each gripper onto the
-item and loops the sweep for two hours. The item's mass (``--payload-kg``,
+item and loops the sweep for ``--duration`` minutes (default 60; 0 runs until
+Ctrl-C). The item's mass (``--payload-kg``,
 default 2 kg per gripper) is added to the gravity model as each gripper closes
 on it, so the arms carry the load on feedforward instead of sagging behind
 their targets on the position spring. When the soak finishes (or on Ctrl-C)
@@ -15,7 +16,7 @@ the robot returns home but keeps holding the item with the motors left enabled
 and retrieve the item.
 
 Each gripper holds the item with a light force (``GRIPPER_TORQUE_LIMIT``) so
-its motor does not overheat over two hours. The test watches each gripper's
+its motor does not overheat over a long soak. The test watches each gripper's
 torque while it holds. If a gripper lets go, the test stops, returns home with
 the motors still enabled, and exits with an error. The gripper type comes from
 the robot's settings, the same as for ``rom.disable``.
@@ -70,7 +71,7 @@ positions and torques are captured to a CSV under
 ``--no-capture`` disables that.
 
 Run via the CLI or directly:
-    axol diag.rom-enable
+    axol diag.arm-cycle
     uv run -m almond_axol.diagnostics.rom.enable
     uv run -m almond_axol.diagnostics.rom.enable --no-right
     uv run -m almond_axol.diagnostics.rom.enable --joints wrist_1,wrist_2,wrist_3
@@ -130,7 +131,7 @@ AXOL_PRE_POSE_SPEED = 0.3  # rad/s
 # end-of-soak homing feels identical to a teleop return-to-rest.
 AXOL_HOME_SPEED = 0.1 * 2 * math.pi  # rad/s
 AXOL_WAYPOINT_PAUSE = 1.0  # seconds
-SOAK_DURATION = 7200  # seconds (2 hours)
+DEFAULT_DURATION_MIN = 60.0  # minutes; 0 runs until Ctrl-C
 CYCLE_PAUSE = 2.0  # seconds
 
 # wrist_2 and wrist_3 stop this far inside each joint limit. Commanding their
@@ -929,6 +930,7 @@ async def run_axol(
     right_channel: str = CAN_RIGHT,
     target: str = "axol",
     payload_kg: float = DEFAULT_PAYLOAD_KG,
+    duration_min: float = DEFAULT_DURATION_MIN,
 ) -> None:
     run_left = not no_left
     run_right = not no_right
@@ -1117,13 +1119,20 @@ async def run_axol(
 
         async def soak_cycles() -> tuple[np.ndarray, np.ndarray, int]:
             left_q, right_q = home_with_grippers_closed()
-            deadline = time.monotonic() + SOAK_DURATION
+            deadline = (
+                time.monotonic() + duration_min * 60.0 if duration_min > 0 else math.inf
+            )
             cycle = 0
 
             while time.monotonic() < deadline:
                 cycle += 1
                 remaining = deadline - time.monotonic()
-                print(f"\n--- Cycle {cycle}  ({remaining / 60:.1f} min remaining) ---")
+                left = (
+                    f"{remaining / 60:.1f} min remaining"
+                    if math.isfinite(remaining)
+                    else "runs until stopped"
+                )
+                print(f"\n--- Cycle {cycle}  ({left}) ---")
 
                 left_q, right_q = home_with_grippers_closed()
 
@@ -1219,7 +1228,7 @@ async def run_axol(
     if grip_lost is not None:
         raise SystemExit(
             f"Test stopped: the {grip_lost.side} gripper let go. Let the gripper "
-            "cool, then run diag.rom-disable to release the items."
+            "cool, then run diag.arm-cycle-release to release the items."
         )
 
 
@@ -1240,6 +1249,14 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         choices=["axol", "mantis"],
         default="axol",
         help="Test the Axol arms or Mantis grippers (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=DEFAULT_DURATION_MIN,
+        metavar="MINUTES",
+        help="How long to run, in minutes. The cycle in progress finishes first. "
+        "0 runs until you stop it (default: %(default)g).",
     )
     parser.add_argument(
         "--payload-kg",
@@ -1279,10 +1296,10 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    """Register the ``diag.rom-enable`` subcommand."""
+    """Register the ``diag.arm-cycle`` subcommand."""
     p = subparsers.add_parser(
-        "diag.rom-enable",
-        help="Range-of-motion soak test: sweep every joint for two hours.",
+        "diag.arm-cycle",
+        help="Arm cycle: sweep every joint through its range in a loop.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
     )
@@ -1294,6 +1311,8 @@ def run_cli(args: argparse.Namespace) -> None:
     """Run the ROM soak from parsed arguments."""
     if args.no_left and args.no_right:
         raise SystemExit("Cannot skip both arms.")
+    if args.duration < 0:
+        raise SystemExit("--duration can't be negative.")
     present = parse_joints(args.joints)
     if args.target == "mantis":
         if args.joints and present != {Joint.GRIPPER}:
@@ -1315,6 +1334,7 @@ def run_cli(args: argparse.Namespace) -> None:
             right_channel=args.right_channel or defaults[1],
             target=args.target,
             payload_kg=check_payload_kg(args.payload_kg),
+            duration_min=args.duration,
         )
     )
 

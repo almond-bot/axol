@@ -172,8 +172,8 @@ Each operation can be driven from the web control panel or the CLI:
 - [`mantis.update`](https://docs.almond.bot/cli/mantis-update) — Mantis rig firmware over CAN
 - [`motor.info`](https://docs.almond.bot/cli/motor-info)
 - [`motor.health`](https://docs.almond.bot/cli/motor-health)
-- [`diag.rom-enable`](https://docs.almond.bot/cli/diag-rom-enable)
-- [`diag.rom-disable`](https://docs.almond.bot/cli/diag-rom-disable)
+- [`diag.arm-cycle`](https://docs.almond.bot/cli/diag-arm-cycle)
+- [`diag.arm-cycle-release`](https://docs.almond.bot/cli/diag-arm-cycle-release)
 - [`diag.teleop-jitter`](https://docs.almond.bot/cli/diag-teleop-jitter)
 - [`diag.offline`](https://docs.almond.bot/cli/diag-offline)
 - [`diag.lift-cycle`](https://docs.almond.bot/cli/diag-lift-cycle)

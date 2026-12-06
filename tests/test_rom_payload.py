@@ -1,6 +1,6 @@
 """ROM soak payload: the gripped item's mass reaches the gravity model.
 
-A full-robot ``diag.rom-enable`` run clamps an item in each gripper; the
+A full-robot ``diag.arm-cycle`` run clamps an item in each gripper; the
 ``--payload-kg`` mass (default 2 kg) is added to the gravity model as each
 gripper closes. The panel renders the option as a number field from the
 argparse schema, so the default and the emitted flag are part of the contract.
@@ -77,7 +77,7 @@ class PanelFieldTest(unittest.TestCase):
         self.assertEqual(field["label"], "Payload kg per gripper")
 
     def test_panel_value_becomes_the_flag(self) -> None:
-        argv = build_argv("diag.rom-enable", {"payload_kg": 2.5})
+        argv = build_argv("diag.arm-cycle", {"payload_kg": 2.5})
         self.assertEqual(argv[argv.index("--payload-kg") + 1], "2.5")
 
 
