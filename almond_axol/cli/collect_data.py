@@ -2596,6 +2596,11 @@ def _run_session(
     tracking_attempt: list[EpisodeTrackingQuality] = []
     # MCAP: arm commands sent this session; the latest is its command_id.
     mcap_commands_sent = [0]
+    # Jelly stamps wheel samples and commands on time.monotonic(); the tick
+    # ring's clock is perf_counter. Read the offset once: two clock reads per
+    # tick wobble it by tens of ns, so one wheel sample came out with a new
+    # time every tick and was written 2-5 times.
+    perf_minus_monotonic = time.perf_counter() - time.monotonic()
 
     # The hot control loop runs *on the robot's event loop* (see
     # AxolRobot.event_loop) so motion_control is awaited inline — cooperatively
@@ -2885,7 +2890,7 @@ def _run_session(
                         command,
                         teleop.latest_vr_frame(),
                         teleop.jelly,
-                        perf_minus_monotonic=time.perf_counter() - time.monotonic(),
+                        perf_minus_monotonic=perf_minus_monotonic,
                         command_id=mcap_commands_sent[0],
                         issue_t=issued,
                         arm_mode="gravity_compensation" if limp else "impedance",

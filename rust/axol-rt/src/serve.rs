@@ -2544,7 +2544,8 @@ mod tests {
 
     /// Layout contract with `RtLink._parse_feedback`: F-packets are
     /// side u8, mask u8, then 8 x (pos f64, vel f64, tau f64, age_us u32),
-    /// all little-endian.
+    /// the applied trailer and the packet's CLOCK_MONOTONIC time (f64), all
+    /// little-endian.
     #[test]
     fn feedback_packet_layout() {
         let now = Instant::now();
@@ -2555,9 +2556,10 @@ mod tests {
             1,
             &latest,
             now,
+            1234.5,
             Some((0xDEADBEEF, now - Duration::from_micros(700))),
         );
-        assert_eq!(msg.len(), 3 + N_SLOTS * 28 + 9);
+        assert_eq!(msg.len(), 3 + N_SLOTS * 28 + 9 + 8);
         assert_eq!(msg[0], b'F');
         assert_eq!(msg[1], 1);
         assert_eq!(msg[2], 0b1000_0001);
@@ -2574,9 +2576,11 @@ mod tests {
         let seq = u32::from_le_bytes(msg[tail + 1..tail + 5].try_into().unwrap());
         let age = u32::from_le_bytes(msg[tail + 5..tail + 9].try_into().unwrap());
         assert_eq!((seq, age), (0xDEADBEEF, 700));
+        let sent = f64::from_le_bytes(msg[tail + 9..tail + 17].try_into().unwrap());
+        assert_eq!(sent, 1234.5);
         // Before any target has gone out the trailer says so.
-        let none = build_feedback(0, &latest, now, None);
-        assert_eq!(&none[tail..], &[0u8; 9]);
+        let none = build_feedback(0, &latest, now, 1234.5, None);
+        assert_eq!(&none[tail..tail + 9], &[0u8; 9]);
     }
 
     #[test]
@@ -2949,15 +2953,20 @@ type SlotFeedback = Option<(f64, f64, f64, Instant)>;
 /// packet, so the Python side can reconstruct per-slot receive timestamps
 /// on its own clock. Then the applied trailer: valid u8, seq u32 and age_us
 /// u32 of the newest target whose commands have gone out on this bus
-/// (`applied`: its seq and the instant its first frame was sent). Mirrored by
-/// `RtLink._parse_feedback` and `RtLink._parse_applied`.
+/// (`applied`: its seq and the instant its first frame was sent). Last, `now`
+/// on CLOCK_MONOTONIC as f64 seconds (`now_mono`, the clock Python's
+/// `time.monotonic()` reads): the ages are relative to it, so the receive
+/// times survive however long the packet waits in the socket for a busy
+/// Python reader. Mirrored by `RtLink._parse_feedback` and
+/// `RtLink._parse_applied`.
 fn build_feedback(
     side: u8,
     latest: &[SlotFeedback; N_SLOTS],
     now: Instant,
+    now_mono: f64,
     applied: Option<(u32, Instant)>,
 ) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(3 + N_SLOTS * 28 + 9);
+    let mut msg = Vec::with_capacity(3 + N_SLOTS * 28 + 9 + 8);
     msg.push(b'F');
     msg.push(side);
     let mut mask = 0u8;
@@ -2986,6 +2995,7 @@ fn build_feedback(
     msg.push(valid);
     msg.extend_from_slice(&seq.to_le_bytes());
     msg.extend_from_slice(&age_us.to_le_bytes());
+    msg.extend_from_slice(&now_mono.to_le_bytes());
     msg
 }
 
@@ -4725,7 +4735,9 @@ fn bus_loop(
             // writer thread does the socket I/O). Skipped until the first
             // reply so an all-empty packet never races the bring-up reads.
             if latest.iter().any(|s| s.is_some()) {
-                let _ = out_tx.send(build_feedback(side, &latest, Instant::now(), applied));
+                let now = Instant::now();
+                let now_mono = crate::jelly::monotonic_s();
+                let _ = out_tx.send(build_feedback(side, &latest, now, now_mono, applied));
             }
 
             if let Some(t) = bus_last_reply.filter(|_| bus_busy.len() < BUS_BUSY_CAPACITY) {

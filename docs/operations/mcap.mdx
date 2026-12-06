@@ -332,6 +332,16 @@ The `recording` record holds how the arms were controlled.
 | `arm_disengage_timeout_s` | How long the arms wait for the headset before they stop following it. They hold their last target meanwhile. After it, they hold in place until the operator engages again. |
 | `arm_holdover_s` | How long the arm controller keeps moving along a late target's last speed, slowing to a stop. After it, the arms hold the last target. `0` when the **IK solver** is Mink: the arms hold the last target right away. |
 
+The same record counts pauses in the arm data. A pause is a gap of more than three periods with no sample. Nothing is lost in a pause, so the frame counts and gaps don't show it.
+
+| Key | Contents |
+|---|---|
+| `joint_stalls`, `control_stalls` | How many pauses `/joint_states` and `/joint_command` had. |
+| `joint_stalled_s`, `control_stalled_s` | The time those pauses added, in seconds. |
+| `joint_longest_gap_ms`, `control_longest_gap_ms` | The longest gap between two samples, in milliseconds. |
+
+A healthy episode has `0` pauses. If you see pauses, check that nothing else heavy ran on the robot's computer during the episode.
+
 ## Base odometry
 
 On Axol on Jelly, `/base/odom` gives Jelly's position and heading relative to where it was when the episode started. It also places Jelly in `/tf` (`world` to `jelly`). It is worked out from the wheel angles, so it drifts over distance, mostly when the base turns.

@@ -120,6 +120,8 @@ def check_feedback_parse():
         payload += struct.pack("<3dI", pos, vel, tau, age)
     # Applied trailer: valid, seq, age_us of the newest target sent.
     payload += struct.pack("<BII", 1, 0xDEADBEEF, 700)
+    # The packet's CLOCK_MONOTONIC build time: built now, read at once.
+    payload += struct.pack("<d", time.monotonic())
 
     before = time.time()
     side, slots = RtLink._parse_feedback(payload)

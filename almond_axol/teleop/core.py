@@ -3229,6 +3229,24 @@ class VRTeleopCore:
             for side, lp in self._torque_lp.items()
         }
 
+    def prepare_haptics(self) -> None:
+        """Build the kinematics the held-load estimate needs, before control starts.
+
+        Building them compiles the MuJoCo model and reads the robot's
+        calibration, which looks up the arm hub by running ``udevadm`` once
+        per CAN interface: 60-180 ms on the Jetson. :meth:`maybe_broadcast_haptics`
+        runs on the control loop and never builds them, so owners call this
+        once before their control loop starts; otherwise the first grasp of a
+        session froze the loop (commands, feedback and recording) for that
+        long. Idempotent, and a no-op when the held-load estimate is off.
+        """
+        if (
+            self._held_kinematics is None
+            and self.config.haptic_held_load
+            and float(self.config.haptic_torque) > 0.0
+        ):
+            self._held_kinematics = GravityCompensator()
+
     def _held_torque(
         self, robot: object, side: str, residual: np.ndarray, dt: float
     ) -> np.ndarray:
@@ -3267,7 +3285,10 @@ class VRTeleopCore:
         if held is None or held.squeeze != box:
             held = self.held_loads[side] = HeldLoad(squeeze=box)
         if self._held_kinematics is None:
-            self._held_kinematics = GravityCompensator()
+            # Never built here: this runs on the control loop, and building
+            # the model stalls it (see prepare_haptics). Unprepared, the cue
+            # simply doesn't explain held loads.
+            return zero
         _, rot, jac = self._held_kinematics.mount_jacobian(q, is_left=side == "left")
         last_q = self._held_q.get(side)
         self._held_q[side] = q

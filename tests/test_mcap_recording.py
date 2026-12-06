@@ -17,6 +17,7 @@ from scipy.spatial.transform import Rotation
 
 from almond_axol.constants import GRIPPER_TIP_OFFSET, AxolModel, Joint, urdf_path
 from almond_axol.recording.mcap import messages
+from almond_axol.recording.mcap.episode import StreamGaps
 from almond_axol.recording.mcap.odometry import (
     WHEEL_HALF_SPACING_M,
     WHEEL_RADIUS_M,
@@ -892,6 +893,30 @@ class RingTest(unittest.TestCase):
         self.assertEqual(jelly.latest_command[2:], (0.0, 0.0, 0.0, 0))
 
 
+class StreamGapsTest(unittest.TestCase):
+    def test_a_pause_counts_once_with_the_time_it_added(self) -> None:
+        gaps = StreamGaps(0.01)
+        for t in [0.0, 0.01, 0.02, 0.03, 0.25, 0.26, 0.27]:
+            gaps.add(t)
+        self.assertEqual(gaps.stalls, 1)
+        self.assertAlmostEqual(gaps.stalled_s, 0.21)
+        self.assertAlmostEqual(gaps.longest_s, 0.22)
+
+    def test_jitter_under_three_periods_is_not_a_pause(self) -> None:
+        gaps = StreamGaps(0.01)
+        for t in [0.0, 0.02, 0.025, 0.054, 0.06]:
+            gaps.add(t)
+        self.assertEqual(gaps.stalls, 0)
+        self.assertAlmostEqual(gaps.longest_s, 0.029)
+
+    def test_out_of_order_and_missing_times_are_ignored(self) -> None:
+        gaps = StreamGaps(0.01)
+        for t in [1.0, 0.5, float("nan"), 1.01]:
+            gaps.add(t)
+        self.assertEqual(gaps.stalls, 0)
+        self.assertAlmostEqual(gaps.longest_s, 0.01)
+
+
 class NalTest(unittest.TestCase):
     def test_h265_keyframes_and_coded_slices(self) -> None:
         vps = b"\x00\x00\x00\x01\x40\x01\x0c"  # VPS, type 32
@@ -1121,6 +1146,9 @@ class SessionTest(unittest.TestCase):
                     command,
                     frame,
                     jelly,
+                    # Tens of ns of clock-offset wobble per tick, as two clock
+                    # reads give: still one message per wheel sample.
+                    perf_minus_monotonic=(i % 3) * 3e-8,
                     command_id=1000 + i,
                     issue_t=t + 0.0005,
                     arm_mode="impedance",
@@ -1323,6 +1351,8 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(metadata["recording"]["wrist_left.gaps"], "1")
         self.assertEqual(metadata["recording"]["wrist_left.missing_frames"], "1")
         self.assertEqual(metadata["recording"]["joint_samples"], "120")
+        self.assertEqual(metadata["recording"]["joint_stalls"], "0")
+        self.assertEqual(metadata["recording"]["control_stalls"], "0")
         # What the arms do when commands stop.
         self.assertEqual(metadata["recording"]["arm_disengage_timeout_s"], "0.5")
         self.assertEqual(metadata["recording"]["arm_holdover_s"], "0.08")

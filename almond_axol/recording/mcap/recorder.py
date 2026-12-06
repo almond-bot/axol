@@ -318,6 +318,8 @@ class McapSession:
             topic_names=self.topic_names,
             frames=self.frames,
             frame_names=self.frame_names,
+            joint_rate_hz=240.0,
+            command_rate_hz=float(self.config.get("teleop_hz", 120) or 120),
         )
         self.zero = self._joint_zero()
         if self.zero.raw:
@@ -646,6 +648,12 @@ class McapSession:
             "joint_samples_lost": episode.joint_lost,
             "control_ticks": episode.tick_samples,
             "control_ticks_lost": episode.tick_lost,
+            "joint_stalls": episode.joint_gaps.stalls,
+            "joint_stalled_s": f"{episode.joint_gaps.stalled_s:.3f}",
+            "joint_longest_gap_ms": f"{episode.joint_gaps.longest_s * 1e3:.1f}",
+            "control_stalls": episode.tick_gaps.stalls,
+            "control_stalled_s": f"{episode.tick_gaps.stalled_s:.3f}",
+            "control_longest_gap_ms": f"{episode.tick_gaps.longest_s * 1e3:.1f}",
             "commands_applied": episode.commands_applied,
             "commands_without_application_time": episode.commands_unapplied,
             "odometry": (

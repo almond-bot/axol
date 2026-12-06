@@ -56,6 +56,12 @@ _APPLIED_MEMORY = 4096
 # Re-publish an unchanged lift height this often (s), so a reader starting
 # anywhere in the file finds a recent value.
 _LIFT_REFRESH_S = 1.0
+# Two wheel-sample times closer than this are one sample read twice (clock
+# jitter); the wheels report at most every 20 ms.
+_SAME_SAMPLE_S = 1e-3
+#: A gap of more than this many periods in the joint or control stream is a
+#: stall (see StreamGaps).
+STALL_PERIODS = 3.0
 _N = len(JOINT_NAMES)
 
 
@@ -78,6 +84,35 @@ class _CameraStats:
         self.missing = 0
 
 
+class StreamGaps:
+    """Pauses in a stream that should arrive every ``period_s``.
+
+    A gap longer than :data:`STALL_PERIODS` periods is a stall: nothing is
+    lost (the stream simply produced nothing), so the loss counters can't see
+    it. ``stalls`` counts them, ``stalled_s`` adds up the time each one ran
+    past the period, and ``longest_s`` is the longest gap of all.
+    """
+
+    def __init__(self, period_s: float) -> None:
+        self.period_s = float(period_s)
+        self.last: float | None = None
+        self.stalls = 0
+        self.stalled_s = 0.0
+        self.longest_s = 0.0
+
+    def add(self, t: float) -> None:
+        if not math.isfinite(t):
+            return
+        if self.last is not None and t > self.last:
+            gap = t - self.last
+            if gap > STALL_PERIODS * self.period_s:
+                self.stalls += 1
+                self.stalled_s += gap - self.period_s
+            self.longest_s = max(self.longest_s, gap)
+        if self.last is None or t > self.last:
+            self.last = t
+
+
 class EpisodeRecording:
     """Writes one episode; see the module docstring for what goes where."""
 
@@ -92,6 +127,8 @@ class EpisodeRecording:
         topic_names: dict[str, str] | None = None,
         frames: EpisodeFrames | None = None,
         frame_names: dict[str, str] | None = None,
+        joint_rate_hz: float = 240.0,
+        command_rate_hz: float = 120.0,
     ) -> None:
         self.scene = scene
         # Renamed frames (default name -> customer's name), see .topics.
@@ -109,6 +146,10 @@ class EpisodeRecording:
         self.joint_lost = 0
         self.tick_samples = 0
         self.tick_lost = 0
+        # Pauses in the arm feedback (its CAN receive times) and in the
+        # control loop (its tick times).
+        self.joint_gaps = StreamGaps(1.0 / joint_rate_hz)
+        self.tick_gaps = StreamGaps(1.0 / command_rate_hz)
         self.end_perf: float | None = None
 
         self._joint_names = scene.joint_state_names()
@@ -417,6 +458,7 @@ class EpisodeRecording:
                     stamp,
                 )
             self.joint_samples += 1
+            self.joint_gaps.add(float(row[0]))
             self._note_applied(row)
             self._joint_clock = ts
         self._flush_command_info()
@@ -486,6 +528,7 @@ class EpisodeRecording:
         for r, row in enumerate(rows):
             self._tick_row(row, {side: poses[r] for side, poses in targets.items()})
             self.tick_samples += 1
+            self.tick_gaps.add(float(row[0]))
         self._flush_command_info()
 
     def _batch_ee_targets(self, rows: np.ndarray) -> dict[str, list]:
@@ -599,7 +642,13 @@ class EpisodeRecording:
     def _jelly(self, row: np.ndarray, tick_ts: float) -> None:
         scene = self.scene
         t = self._col(row, "jelly.t")
-        if self.odometry is not None and math.isfinite(t) and t != self._wheel_t:
+        # A sample is new when its time moves by more than clock jitter: the
+        # wheels report at most every 20 ms.
+        if (
+            self.odometry is not None
+            and math.isfinite(t)
+            and (self._wheel_t is None or abs(t - self._wheel_t) > _SAME_SAMPLE_S)
+        ):
             positions = np.array([self._col(row, f"jelly.pos{i}") for i in WHEEL_IDS])
             speeds = np.array([self._col(row, f"jelly.vel{i}") for i in WHEEL_IDS])
             if np.isfinite(positions).all() and np.isfinite(speeds).all():
