@@ -111,6 +111,6 @@ test("reads the server status", () => {
 test("keeps saved settings in range", () => {
   assert.deepEqual(
     sanitizeLidarSettings({ history: 99, pointSize: -1, hideAbove: "x", colorBy: "nope" }),
-    { history: 10, pointSize: 0.3, hideAbove: 2.2, colorBy: "height" }
+    { history: 10, pointSize: 0.3, hideAbove: 2.2, colorBy: "height", cameraColor: false }
   )
 })

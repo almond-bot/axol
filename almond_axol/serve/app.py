@@ -2184,25 +2184,34 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     @app.websocket("/api/lidar/ws")
     async def lidar_ws(
-        ws: WebSocket, points: int = DEFAULT_POINTS, map: bool = False
+        ws: WebSocket,
+        points: int = DEFAULT_POINTS,
+        map: bool = False,
+        color: bool = False,
     ) -> None:
         """Live lidar frames in the base frame (see :mod:`.lidar_link`).
 
         ``points`` caps the points per frame (about 10 frames a second).
-        ``map`` adds the live map and the robot's pose on it.
+        ``map`` adds the live map and the robot's pose on it. ``color`` colors
+        the scans with the overhead camera (also switched by a ``color``
+        message).
         """
         await ws.accept()
-        sub = lidar_hub.subscribe(points, map=map)
+        sub = lidar_hub.subscribe(points, map=map, color=color)
 
         def on_text(text: str) -> None:
             try:
-                lidar_hub.command(json.loads(text))
+                message = json.loads(text)
             except ValueError:
-                pass
+                return
+            if isinstance(message, dict) and message.get("type") == "color":
+                lidar_hub.set_color(sub, message.get("on") is True)
+            elif map:
+                lidar_hub.command(message)
 
         try:
             async with contextlib.aclosing(
-                _stream_until_disconnect(ws, sub.queue, on_text if map else None)
+                _stream_until_disconnect(ws, sub.queue, on_text)
             ) as stream:
                 async for message in stream:
                     if isinstance(message, bytes):

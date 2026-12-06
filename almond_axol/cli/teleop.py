@@ -165,7 +165,9 @@ def _stream_eyes_for(cfg: TeleopCmdConfig, name: str) -> tuple[list[str], bool]:
     return _stereo_eyes_for(name)
 
 
-def _start_video_relay(cfg: TeleopCmdConfig, stereo_set: set[int]) -> Any | None:
+def _start_video_relay(
+    cfg: TeleopCmdConfig, stereo_set: set[int], preview: str | None = None
+) -> Any | None:
     """Start the out-of-process video relay for the configured cameras.
 
     The relay subprocess opens the ZED cameras through the GPU-resident gst
@@ -175,6 +177,9 @@ def _start_video_relay(cfg: TeleopCmdConfig, stereo_set: set[int]) -> Any | None
     contend with the teleop control loops (in-process sending measurably halves
     the IK rate). Returns ``None`` when the relay can't be used (no cameras, or
     aiortc isn't installed), in which case the caller uses the in-process path.
+
+    ``preview`` names a stereo camera slot that also gets a live preview (the
+    relay's ``preview`` spec key; Jog colors the lidar scan with it).
     """
     if not cfg.cameras:
         return None
@@ -207,6 +212,8 @@ def _start_video_relay(cfg: TeleopCmdConfig, stereo_set: set[int]) -> Any | None
             # fallback, which can't pack.
             if len(spec["eyes"]) == 2:
                 spec["stream_sbs"] = True
+            if name == preview:
+                spec["preview"] = True
         specs[name] = spec
 
     relay = VideoRelayProcess(specs)

@@ -551,6 +551,9 @@ _DATASET_GATE_TIMEOUT_S = 2.0
 # can find its pad. A sensor-timestamp step of 1.5 periods at the fastest
 # supported capture rate (60 Hz) is already a whole missing exposure.
 _SOURCE_ELEMENT_NAME = "camsrc"
+# How long a camera's preview branch may take to deliver its first frame once
+# the pipeline streams (it runs at a few frames a second).
+_PREVIEW_READY_TIMEOUT_S = 3.0
 _SOURCE_GAP_WARN_MS = 25.0
 _GPU_DEVFREQ_GLOB = "/sys/class/devfreq/*.gpu"
 # The Linux thread name (``comm``) is truncated to this many characters, so
@@ -910,6 +913,112 @@ class _GstPipelineBase:
         # later reader sees only a PTS hole. Values are reset at each episode;
         # callbacks log only active/opening dataset branches.
         self._dataset_queue_overruns: dict[str, int] = {}
+        # Optional live preview branch (see _preview_branch): a small, slow RGB
+        # copy of one view for an in-process consumer, gated by its own valve.
+        self._preview_sink: Any = None
+        self.preview_width = 0
+        self.preview_height = 0
+        self.preview_fps = 0
+        self._preview_first = threading.Event()
+        # True once the branch delivered a frame at startup (it negotiated).
+        self.preview_ready = False
+
+    # -- live preview ------------------------------------------------------
+
+    def _init_preview(
+        self, sink: Any, dims: tuple[int, int] | None, fps: int, capture_fps: int
+    ) -> None:
+        """Configure the optional preview branch (``sink`` None: no branch)."""
+        if sink is None:
+            return
+        if dims is None:
+            raise ValueError("a preview sink needs preview_dims")
+        width, height = int(dims[0]), int(dims[1])
+        if width <= 0 or height <= 0 or width % 2 or height % 2:
+            raise ValueError(f"preview dims must be positive and even, got {dims}")
+        if fps <= 0 or fps > capture_fps:
+            raise ValueError(f"preview fps must be in [1, {capture_fps}], got {fps}")
+        self._preview_sink = sink
+        self.preview_width, self.preview_height = width, height
+        self.preview_fps = int(fps)
+
+    @property
+    def has_preview(self) -> bool:
+        return self._preview_sink is not None
+
+    def _preview_branch(self, capture_fps: int, crop: str = "") -> str:
+        """A small RGBA copy of the capture, ``preview_fps`` times a second.
+
+        The live 3D view colors the lidar scan with it. Built like the policy
+        ring (:func:`_policy_rate_limit`): ``videorate`` drops to the preview
+        rate in the source thread, upstream of the valve, and holds no surface.
+        The valve is born closed: while closed, the branch's VIC passes and its
+        Python copy never run. Once the camera streams, :meth:`connect` opens
+        it briefly to prove the branch negotiates (see :meth:`_check_preview`).
+        ``crop`` is the ``nvvidconv`` that cuts one eye out of a stereo frame
+        (to NVMM NV12), or empty for a mono frame.
+        """
+        rate = _decimate(capture_fps, self.preview_fps, "preview")
+        head = f"{crop} ! " if crop else ""
+        return (
+            f"{rate}valve name=prevvalve drop=true ! "
+            "queue name=prev_q leaky=downstream max-size-buffers=1 "
+            "max-size-bytes=0 max-size-time=0 ! "
+            f"{head}nvvidconv ! video/x-raw,format=RGBA,"
+            f"width={self.preview_width},height={self.preview_height} ! "
+            "appsink name=prev emit-signals=false max-buffers=1 drop=true sync=false"
+        )
+
+    def _make_preview_handler(self) -> Any:
+        """Like :meth:`_make_raw_handler`, tolerant of a missing PTS mapping."""
+        import numpy as np
+
+        w, h = self.preview_width, self.preview_height
+        sink = self._preview_sink
+
+        def handle(buf: Any, recv_perf: float) -> None:
+            ok, mapinfo = buf.map(self._gst.MapFlags.READ)
+            if not ok:
+                return
+            try:
+                arr = np.frombuffer(mapinfo.data, dtype=np.uint8)
+                if arr.size < w * h * 4:
+                    return
+                try:
+                    cap = self._cap_perf_from_pts(buf.pts, recv_perf)
+                except RuntimeError:
+                    cap = recv_perf
+                sink(arr[: w * h * 4].reshape(h, w, 4), cap, recv_perf)
+            finally:
+                buf.unmap(mapinfo)
+            self._preview_first.set()
+
+        return handle
+
+    def _check_preview(self, timeout: float = _PREVIEW_READY_TIMEOUT_S) -> None:
+        """Open the preview valve until a frame arrives, then close it again.
+
+        Runs after the camera streams, so a branch that fails to negotiate
+        can't hold up the headset stream's start. It is reported
+        (``preview_ready`` stays False) rather than raised: such a failure can
+        stop the whole pipeline, so the caller reopens the camera without the
+        branch.
+        """
+        if self._preview_sink is None or self._pipeline is None:
+            return
+        self.set_preview_enabled(True)
+        self.preview_ready = self._preview_first.wait(timeout) and self.alive
+        self.set_preview_enabled(False)
+        if not self.preview_ready:
+            _logger.warning("%r: the preview branch delivered no frame", self)
+
+    def set_preview_enabled(self, enabled: bool) -> None:
+        """Open or close the preview branch (a valve flip, no reconfiguration)."""
+        if self._preview_sink is None or self._pipeline is None:
+            return
+        valve = self._pipeline.get_by_name("prevvalve")
+        if valve is not None:
+            valve.set_property("drop", not enabled)
 
     def _cancel_dataset_disable(self) -> None:
         """Remove any outstanding legacy dataset-close probes (best effort)."""
@@ -1890,6 +1999,10 @@ class ZedGstStereoCamera(_GstPipelineBase):
     (two 1920x1200 decoder sessions measurably drop the Quest's render rate).
     The packed stream is exposed as :attr:`sbs_view`; the raw (dataset) branch
     still crops per eye, so recordings are unchanged.
+
+    ``preview_sink`` adds a small, slow, valve-gated RGBA copy of the left eye
+    (``preview_dims`` at ``preview_fps``) handed to ``preview_sink(rgba, cap,
+    recv)``; :meth:`set_preview_enabled` opens it (see ``_preview_branch``).
     """
 
     def __init__(
@@ -1911,6 +2024,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
         encoded_eyes: "list[str] | tuple[str, ...] | None" = None,
         raw_eyes: "list[str] | tuple[str, ...] | None" = None,
         encoded_sbs: bool = False,
+        preview_sink: Any = None,
+        preview_dims: tuple[int, int] | None = None,
+        preview_fps: int = 10,
     ) -> None:
         _GstPipelineBase.__init__(self)
         if resolution not in _STEREO_RESOLUTION_ENUM:
@@ -1987,6 +2103,8 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 f"policy fps must be in [1, {self.fps}], got {self.policy_fps}"
             )
         self.width, self.height = _RESOLUTION_DIMS[resolution]
+        # A small left-eye preview, off until asked for (see _preview_branch).
+        self._init_preview(preview_sink, preview_dims, preview_fps, fps)
         # Per-eye downscale target for the raw (dataset) branch; encoded eyes keep
         # the full capture resolution. See ZedGstCamera for the rationale.
         self.raw_width, self.raw_height = raw_dims or (self.width, self.height)
@@ -2222,6 +2340,13 @@ class ZedGstStereoCamera(_GstPipelineBase):
         parts = [f"split. ! {self._eye_branch(side, side[0])}" for side in self._sides]
         if self._encoded_sbs:
             parts.append(f"split. ! {self._sbs_branch()}")
+        if self.has_preview:
+            crop = (
+                f"nvvidconv left=0 right={self.width} top=0 bottom={self.height} ! "
+                f"video/x-raw(memory:NVMM),format=NV12,width={self.width},"
+                f"height={self.height},pixel-aspect-ratio=1/1"
+            )
+            parts.append(f"split. ! {self._preview_branch(self.fps, crop)}")
         branches = "  ".join(parts)
         return f"{src}  {branches}"
 
@@ -2270,6 +2395,10 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 "enc_s",
                 self._make_au_handler(self._sbs_enc, f"sn{self.serial}-sbs"),
             )
+        if self.has_preview:
+            self._start_pull(
+                f"zedgst-{self.serial}-prev", "prev", self._make_preview_handler()
+            )
         channels = tuple(
             c for c in (self._left_enc, self._right_enc, self._sbs_enc) if c is not None
         )
@@ -2285,6 +2414,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
             raise RuntimeError(
                 "camera pipeline could not calibrate its sensor-PTS clock"
             )
+        self._check_preview()
         _logger.info(
             "ZedGstStereoCamera connected (sn=%d %dx%d/eye capture=%dfps "
             "stream=%dfps).",

@@ -32,6 +32,16 @@ from .config import LogLevel
 
 _logger = logging.getLogger(__name__)
 
+# The camera slot whose live image colors the lidar scan in Jog's 3D view.
+HEAD_CAMERA = "overhead"
+NO_HEAD_CAMERA = (
+    "Camera color needs the overhead camera. Turn on its Stream switch in Axol "
+    "settings, under Cameras."
+)
+MONO_HEAD_CAMERA = "Camera color needs a stereo overhead camera."
+NO_PREVIEW = "Couldn't read the overhead camera's image. See the Jog log."
+CAMERAS_FAILED = "The cameras didn't start. Restart Jog to try again."
+
 
 @dataclass
 class JogCmdConfig:
@@ -213,13 +223,46 @@ async def _run_with_cameras(
     ``cfg`` needs ``cameras``, ``camera_eyes`` and ``resolution`` (and may
     have ``sim``); the Sensors operation streams through this too, under
     ``name`` in the log.
+
+    Jog on the robot also publishes the overhead camera's live preview
+    (:mod:`almond_axol.video.preview`), which colors the lidar scan in the
+    3D view, or why there is none.
+    """
+    from ..video import preview as camera_preview
+
+    sim = bool(getattr(cfg, "sim", False))
+    owner = object()
+    colors = name == "jog" and not sim
+    head = colors and HEAD_CAMERA in (cfg.cameras or {})
+    if colors:
+        if head:
+            camera_preview.starting(owner)
+        else:
+            camera_preview.failed(owner, NO_HEAD_CAMERA)
+    try:
+        if sim or not cfg.cameras:
+            await session.run(stop_event)
+            return
+        await _stream_cameras(cfg, session, stop_event, name, owner if head else None)
+    finally:
+        camera_preview.clear(owner)
+
+
+async def _stream_cameras(
+    cfg: Any,
+    session: Any,
+    stop_event: threading.Event | None,
+    name: str,
+    preview_owner: object,
+) -> None:
+    """Run ``session`` beside the video relay (see :func:`_run_with_cameras`).
+
+    With ``preview_owner``, the relay also opens the overhead camera's live
+    preview, published under that owner.
     """
     import asyncio
 
-    if getattr(cfg, "sim", False) or not cfg.cameras:
-        await session.run(stop_event)
-        return
-
+    from ..video import preview as camera_preview
     from ..vr import VRServer
     from ..vr.config import VRServerConfig
     from .teleop import _start_video_relay, _stereo_serials_for
@@ -230,15 +273,27 @@ async def _run_with_cameras(
 
     async def start_relay() -> None:
         nonlocal relay
+        stereo: set[int] = set()
         try:
             stereo = await asyncio.to_thread(_stereo_serials_for, cfg)
-            relay = await asyncio.to_thread(_start_video_relay, cfg, stereo)
+            preview = HEAD_CAMERA if preview_owner is not None else None
+            relay = await asyncio.to_thread(_start_video_relay, cfg, stereo, preview)
         except Exception:  # noqa: BLE001 - jogging goes on without video
             _logger.exception("%s: camera streaming unavailable", name)
             relay = None
         server.set_video_manager(relay)
         if relay is not None:
             _logger.info("%s: streaming %s", name, ", ".join(sorted(cfg.cameras)))
+        if preview_owner is not None:
+            source = getattr(relay, "preview", None)
+            if source is not None:
+                camera_preview.ready(preview_owner, source)
+            elif relay is None:
+                camera_preview.failed(preview_owner, CAMERAS_FAILED)
+            elif int(cfg.cameras[HEAD_CAMERA]) not in stereo:
+                camera_preview.failed(preview_owner, MONO_HEAD_CAMERA)
+            else:
+                camera_preview.failed(preview_owner, NO_PREVIEW)
 
     async with server:
         cameras = asyncio.create_task(start_relay())
@@ -248,6 +303,8 @@ async def _run_with_cameras(
             # Opening the cameras can't be interrupted: let it finish, then
             # close them.
             await asyncio.shield(cameras)
+            if preview_owner is not None:
+                camera_preview.clear(preview_owner)
             if relay is not None:
                 await asyncio.to_thread(relay.shutdown)
 

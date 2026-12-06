@@ -370,6 +370,10 @@ To use a game controller, plug it in, click the page and press any button on it.
 
 The view follows the robot as it drives. Pan away and the view stays where you put it. Press **Follow robot** to center the view on the robot and follow it again.
 
+**Camera color.** Turn on **Camera color** under **Show lidar** to color the live scan with what the overhead camera sees. You then see the robot's surroundings in 3D and in color. Points the camera can't see keep their **Color by** color. Camera color shows the live scan only and saves nothing.
+
+Camera color needs the overhead camera (a stereo ZED X Mini) with **Stream** on in Axol settings, under **Cameras**. If colors aren't available, the line beside the switch says why, and the plain scan keeps working.
+
 Press **Stop** to end the run. The arms move to the rest pose before the motors turn off. See [`jog`](/cli/jog) for the speed settings.
 
 ### Sensors

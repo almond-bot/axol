@@ -21,10 +21,24 @@ Messages on the socket:
     {"type": "status", "state": "starting" | "streaming" | "error",
      "error": str | None, "shared": bool, "pointsPerSecond": float,
      "mount": {"x": .., "y": .., "z": .., "roll": .., "pitch": .., "yaw": ..},
+     "color": None | {"state": "waiting" | "live" | "unavailable",
+                      "message": str | None},
      "map": None | {"source": str | None, "updating": bool, "epoch": int,
                     "error": str | None, "state": str, "points": int,
                     "distance": float, "full": bool, "canSave": bool,
                     "save": None | {...}}}
+
+A viewer that connects with ``?color=1``, or sends ``{"type": "color", "on":
+true}``, gets each scan colored by the overhead camera (:mod:`.lidar_color`),
+run while at least one viewer asks for it. Its scans come as::
+
+    b"LDC1" | seq u32 | n u32 | nc u32 | xyz int16[n*3] (mm)
+            | reflectivity u8[n] | rgb u8[nc*3]
+
+where the first ``nc`` points have a camera color (sRGB) and the rest have
+none. Without a camera image the scans keep coming, with ``nc`` = 0, and the
+status's ``color`` says why. ``{"type": "color", "on": false}`` goes back to
+plain ``LDR1`` scans.
 
 A viewer that connects with ``?map=1`` also gets the live map
 (:mod:`.lidar_map`), run while at least one such viewer is connected:
@@ -86,12 +100,15 @@ import numpy as np
 
 from ..lidar.config import LidarConfig, config_path
 from ..lidar.stream import LidarFrame, LidarStream
+from .lidar_color import LidarColorizer
 from .lidar_map import LiveMap, encode_map_chunk
 
 _logger = logging.getLogger(__name__)
 
 MAGIC = b"LDR1"
 _HEADER = struct.Struct("<4sII")
+COLOR_MAGIC = b"LDC1"
+_COLOR_HEADER = struct.Struct("<4sIII")
 DEFAULT_POINTS = 12_000
 MAX_POINTS = 30_000
 MIN_POINTS = 1_000
@@ -106,10 +123,10 @@ STATUS_PERIOD_S = 1.0
 QUEUE_LIMIT = 4
 
 
-def encode_frame(
-    seq: int, xyz_base: np.ndarray, reflectivity: np.ndarray, max_points: int
-) -> bytes:
-    """Pack one base-frame frame into the binary message, thinned to ``max_points``."""
+def thin_frame(
+    xyz_base: np.ndarray, reflectivity: np.ndarray, max_points: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The points a message carries: in int16 range, evenly thinned to ``max_points``."""
     keep = np.all(np.abs(xyz_base) < _LIMIT_M, axis=1)
     xyz = xyz_base[keep]
     refl = reflectivity[keep]
@@ -117,13 +134,63 @@ def encode_frame(
     if n > max_points:
         idx = (np.arange(max_points) * (n / max_points)).astype(np.int64)
         xyz, refl = xyz[idx], refl[idx]
-        n = max_points
+    return xyz, refl
+
+
+def _pack_points(xyz: np.ndarray, refl: np.ndarray) -> bytes:
     mm = np.round(xyz * 1000.0).astype("<i2")
+    return mm.tobytes() + refl.astype(np.uint8).tobytes()
+
+
+def encode_frame(
+    seq: int, xyz_base: np.ndarray, reflectivity: np.ndarray, max_points: int
+) -> bytes:
+    """Pack one base-frame frame into the binary message, thinned to ``max_points``."""
+    xyz, refl = thin_frame(xyz_base, reflectivity, max_points)
+    return _HEADER.pack(MAGIC, seq & 0xFFFFFFFF, len(xyz)) + _pack_points(xyz, refl)
+
+
+def encode_color_frame(
+    seq: int,
+    xyz: np.ndarray,
+    reflectivity: np.ndarray,
+    rgb: np.ndarray | None = None,
+    mask: np.ndarray | None = None,
+) -> bytes:
+    """Pack already-thinned points with camera colors (``LDC1``).
+
+    ``rgb`` is ``(n, 3)`` uint8 and ``mask`` says which points have a color;
+    those go first, so only their colors are sent. None for either: no
+    colors.
+    """
+    if rgb is None or mask is None or not mask.any():
+        order = np.arange(len(xyz))
+        colors = np.zeros((0, 3), np.uint8)
+    else:
+        order = np.concatenate([np.nonzero(mask)[0], np.nonzero(~mask)[0]])
+        colors = rgb[mask]
     return (
-        _HEADER.pack(MAGIC, seq & 0xFFFFFFFF, n)
-        + mm.tobytes()
-        + refl.astype(np.uint8).tobytes()
+        _COLOR_HEADER.pack(COLOR_MAGIC, seq & 0xFFFFFFFF, len(xyz), len(colors))
+        + _pack_points(xyz[order], reflectivity[order])
+        + colors.astype(np.uint8).tobytes()
     )
+
+
+def decode_color_frame(
+    buf: bytes,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    """Inverse of :func:`encode_color_frame`: ``(seq, xyz, refl, rgb)``.
+
+    ``rgb`` holds the colors of the first ``len(rgb)`` points.
+    """
+    magic, seq, n, nc = _COLOR_HEADER.unpack_from(buf)
+    if magic != COLOR_MAGIC:
+        raise ValueError("not a colored lidar frame")
+    off = _COLOR_HEADER.size
+    xyz = np.frombuffer(buf, "<i2", n * 3, off).reshape(n, 3).astype(np.float32) / 1000
+    refl = np.frombuffer(buf, np.uint8, n, off + n * 6)
+    rgb = np.frombuffer(buf, np.uint8, nc * 3, off + n * 7).reshape(nc, 3)
+    return seq, xyz, refl, rgb
 
 
 def decode_frame(buf: bytes) -> tuple[int, np.ndarray, np.ndarray]:
@@ -155,6 +222,8 @@ class LidarSubscriber:
     queue: asyncio.Queue[Any]
     max_points: int
     map: bool = False
+    # Wants scans colored by the overhead camera.
+    color: bool = False
     # Needs the whole map before the next update.
     fresh: bool = True
 
@@ -209,8 +278,12 @@ class LidarHub:
         linger: float = LINGER_S,
         retry: float = RETRY_S,
         map_factory: Callable[..., LiveMap] = LiveMap,
+        colorizer_factory: Callable[[], LidarColorizer] = LidarColorizer,
     ) -> None:
         self._load_config = load_config
+        self._colorizer_factory = colorizer_factory
+        # Colors scans while a viewer asks for them (see .lidar_color).
+        self._colorizer: LidarColorizer | None = None
         self._stream_factory = stream_factory
         self._map_factory = map_factory
         self._linger = linger
@@ -253,13 +326,18 @@ class LidarHub:
     # -- viewers -----------------------------------------------------------
 
     def subscribe(
-        self, max_points: int = DEFAULT_POINTS, *, map: bool = False
+        self,
+        max_points: int = DEFAULT_POINTS,
+        *,
+        map: bool = False,
+        color: bool = False,
     ) -> LidarSubscriber:
         sub = LidarSubscriber(
             asyncio.get_running_loop(),
             asyncio.Queue(),
             int(min(max(max_points, MIN_POINTS), MAX_POINTS)),
             map=map,
+            color=color,
         )
         with self._lock:
             self._subs.append(sub)
@@ -278,7 +356,24 @@ class LidarHub:
         with self._lock:
             if sub in self._subs:
                 self._subs.remove(sub)
+        self._release_colors()
         self._wake.set()
+
+    def set_color(self, sub: LidarSubscriber, on: bool) -> None:
+        """Color this viewer's scans with the overhead camera, or stop."""
+        with self._lock:
+            sub.color = bool(on)
+        self._release_colors()
+        _offer(sub.queue, self.status(), droppable=False)
+
+    def _release_colors(self) -> None:
+        """Close the camera preview once no viewer wants colors."""
+        with self._lock:
+            if any(s.color for s in self._subs):
+                return
+            colorizer, self._colorizer = self._colorizer, None
+        if colorizer is not None:
+            colorizer.release()
 
     def command(self, message: Any) -> None:
         """A viewer's request to change the shared map (see the module docs)."""
@@ -527,8 +622,18 @@ class LidarHub:
             "shared": bool(stream is not None and stream.shared),
             "pointsPerSecond": pps,
             "mount": self._mount_json,
+            "color": self._color_status(),
             "map": self._map_status(),
         }
+
+    def _color_status(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not any(s.color for s in self._subs):
+                return None
+            colorizer = self._colorizer
+        if colorizer is None:
+            return {"state": "waiting", "message": None}
+        return colorizer.status()
 
     def _map_status(self) -> dict[str, Any] | None:
         thread = self._map_thread
@@ -592,10 +697,28 @@ class LidarHub:
                 return
             cap = max(s.max_points for s in self._subs)
             mapping = any(s.map for s in self._subs)
+            plain = [s for s in self._subs if not s.color]
+            colored = [s for s in self._subs if s.color]
+            if colored and self._colorizer is None:
+                self._colorizer = self._colorizer_factory()
+            colorizer = self._colorizer
         rot, trans = self._mount[:3, :3], self._mount[:3, 3]
         xyz = frame.xyz @ rot.T.astype(np.float32) + trans.astype(np.float32)
         self._seq += 1
-        self._broadcast(encode_frame(self._seq, xyz, frame.reflectivity, cap))
+        thin, refl = thin_frame(xyz, frame.reflectivity, cap)
+        if plain:
+            message = _HEADER.pack(MAGIC, self._seq & 0xFFFFFFFF, len(thin))
+            self._broadcast(message + _pack_points(thin, refl), plain)
+        if colored and colorizer is not None:
+            colors = None
+            try:
+                colors = colorizer.color(thin, frame.stamp, frame.duration)
+            except Exception:  # noqa: BLE001 - the plain scan must keep going
+                _logger.exception("coloring the lidar scan failed")
+            rgb, mask = colors if colors is not None else (None, None)
+            self._broadcast(
+                encode_color_frame(self._seq, thin, refl, rgb, mask), colored
+            )
         if mapping:
             self._map_frame = (self._seq, frame)
             with self._lock:
@@ -770,6 +893,10 @@ class LidarHub:
         finally:
             self._close_stream()
             self._state, self._error = "starting", None
+            with self._lock:
+                colorizer, self._colorizer = self._colorizer, None
+            if colorizer is not None:
+                colorizer.release()
 
     def _open(self) -> None:
         self._set_state("starting")

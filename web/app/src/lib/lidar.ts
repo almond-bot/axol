@@ -4,7 +4,8 @@
  * without a renderer.
  *
  * Points arrive in Jelly's base frame: metres, Z up, origin on the floor
- * under the centre of the base, +X forward.
+ * under the centre of the base, +X forward. A viewer that asks for camera
+ * colors gets each point the overhead camera sees with its color.
  */
 
 export type LidarColorMode = "height" | "reflectivity"
@@ -17,6 +18,8 @@ export interface LidarSettings {
   /** Hide points higher than this (m above the floor), to see under a ceiling. */
   hideAbove: number
   colorBy: LidarColorMode
+  /** Color points the overhead camera sees with its image (Jog). */
+  cameraColor: boolean
 }
 
 export const DEFAULT_LIDAR_SETTINGS: LidarSettings = {
@@ -24,6 +27,7 @@ export const DEFAULT_LIDAR_SETTINGS: LidarSettings = {
   pointSize: 1.5,
   hideAbove: 2.2,
   colorBy: "height",
+  cameraColor: false,
 }
 
 export interface LidarMount {
@@ -35,11 +39,20 @@ export interface LidarMount {
   yaw: number
 }
 
+/** How coloring the scan with the overhead camera is going. */
+export interface LidarColorStatus {
+  state: "waiting" | "live" | "unavailable"
+  /** One short line for the operator, or null. */
+  message: string | null
+}
+
 export interface LidarStatus {
   state: "connecting" | "starting" | "streaming" | "error"
   error: string | null
   pointsPerSecond: number
   mount: LidarMount | null
+  /** Only while this viewer asks for camera colors. */
+  color: LidarColorStatus | null
 }
 
 /** One decoded frame: positions in metres and 0..255 reflectivity. */
@@ -48,6 +61,9 @@ export interface LidarFrame {
   count: number
   positions: Float32Array
   reflectivity: Uint8Array
+  /** sRGB camera colors of the first `colored` points (3 bytes each), or null. */
+  colors: Uint8Array | null
+  colored: number
   /** `performance.now()` when it arrived (ms). */
   receivedAt: number
   /** Where the robot was on the live map for this scan (see `LidarCloud.setPose`). */
@@ -55,21 +71,42 @@ export interface LidarFrame {
 }
 
 const MAGIC = 0x3152444c // "LDR1" little-endian
+const COLOR_MAGIC = 0x3143444c // "LDC1": a scan with camera colors
 const HEADER = 12
+const COLOR_HEADER = 16
 
-/** Decode one binary frame message, or null when it isn't one. */
+/**
+ * Decode one binary frame message, or null when it isn't one. "LDR1" is
+ * `seq | n | xyz int16[n*3] mm | reflectivity u8[n]`; "LDC1" adds a count
+ * `nc` after `n` and ends with sRGB `u8[nc*3]` for the first `nc` points.
+ */
 export function parseLidarFrame(buf: ArrayBuffer, receivedAt = 0): LidarFrame | null {
   if (buf.byteLength < HEADER) return null
   const view = new DataView(buf)
-  if (view.getUint32(0, true) !== MAGIC) return null
+  const magic = view.getUint32(0, true)
+  if (magic !== MAGIC && magic !== COLOR_MAGIC) return null
+  const withColor = magic === COLOR_MAGIC
+  const header = withColor ? COLOR_HEADER : HEADER
+  if (buf.byteLength < header) return null
   const seq = view.getUint32(4, true)
   const count = view.getUint32(8, true)
-  if (buf.byteLength < HEADER + count * 7) return null
-  const mm = new Int16Array(buf, HEADER, count * 3)
+  const colored = withColor ? view.getUint32(12, true) : 0
+  if (colored > count || buf.byteLength < header + count * 7 + colored * 3) return null
+  // An Int16Array needs an even offset: both headers are.
+  const mm = new Int16Array(buf, header, count * 3)
   const positions = new Float32Array(count * 3)
   for (let i = 0; i < mm.length; i++) positions[i] = mm[i] / 1000
-  const reflectivity = new Uint8Array(buf, HEADER + count * 6, count)
-  return { seq, count, positions, reflectivity, receivedAt }
+  const reflectivity = new Uint8Array(buf, header + count * 6, count)
+  const colors = withColor ? new Uint8Array(buf, header + count * 7, colored * 3) : null
+  return { seq, count, positions, reflectivity, colors, colored, receivedAt }
+}
+
+/** The camera-color part of a status message, or null when absent. */
+export function parseColorStatus(raw: unknown): LidarColorStatus | null {
+  if (!raw || typeof raw !== "object") return null
+  const c = raw as Record<string, unknown>
+  const state = c.state === "live" || c.state === "unavailable" ? c.state : "waiting"
+  return { state, message: typeof c.message === "string" && c.message ? c.message : null }
 }
 
 /** Status fields from the server's JSON message. */
@@ -83,6 +120,7 @@ export function parseLidarStatus(msg: unknown): LidarStatus | null {
     state: state === "streaming" || state === "error" || state === "starting" ? state : "starting",
     error: typeof m.error === "string" && m.error ? m.error : null,
     pointsPerSecond: typeof m.pointsPerSecond === "number" ? m.pointsPerSecond : 0,
+    color: parseColorStatus(m.color),
     mount:
       mount && typeof mount.z === "number"
         ? {
@@ -111,9 +149,25 @@ export function lidarStatusLine(status: LidarStatus): {
   return { text: "Connecting…", tone: "wait" }
 }
 
+const WAITING_CAMERA = "Waiting for the overhead camera…"
+
+/** The line beside the Camera color switch, and how it should look. */
+export function cameraColorLine(color: LidarColorStatus | null): {
+  text: string
+  tone: "ok" | "wait" | "bad"
+} {
+  if (!color || color.state === "waiting")
+    return { text: color?.message ?? WAITING_CAMERA, tone: "wait" }
+  if (color.state === "live") return { text: "Live", tone: "ok" }
+  return { text: color.message ?? "Camera color isn't available.", tone: "bad" }
+}
+
 // three.js treats vertex colors as linear, so the colors below (sRGB) are
 // converted once here.
 const toLinear = (c: number) => Math.pow(c, 2.2)
+
+/** Linear values for each sRGB byte, for camera colors. */
+const BYTE_TO_LINEAR = Float32Array.from({ length: 256 }, (_, i) => toLinear(i / 255))
 
 // Height colors from the floor (0 m) up to 2.5 m: blue, cyan, green, yellow, red.
 const RAMP: [number, number, number][] = (
@@ -273,7 +327,11 @@ export class LidarCloud {
         positions[o] = x
         positions[o + 1] = y
         positions[o + 2] = z
-        if (settings.colorBy === "height") heightColor(z, colors, o)
+        if (settings.cameraColor && f.colors && i < f.colored) {
+          colors[o] = BYTE_TO_LINEAR[f.colors[i * 3]]
+          colors[o + 1] = BYTE_TO_LINEAR[f.colors[i * 3 + 1]]
+          colors[o + 2] = BYTE_TO_LINEAR[f.colors[i * 3 + 2]]
+        } else if (settings.colorBy === "height") heightColor(z, colors, o)
         else reflectivityColor(f.reflectivity[i], colors, o)
         n++
       }
@@ -314,5 +372,6 @@ export function sanitizeLidarSettings(s: Partial<LidarSettings>): LidarSettings 
     pointSize: clamp(s.pointSize, 0.3, 5, d.pointSize),
     hideAbove: clamp(s.hideAbove, 0.3, 6, d.hideAbove),
     colorBy: s.colorBy === "reflectivity" ? "reflectivity" : "height",
+    cameraColor: s.cameraColor === true,
   }
 }

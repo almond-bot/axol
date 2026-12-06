@@ -398,6 +398,13 @@ class JogSession:
         """The base's speed (m/s) and turn rate (rad/s) at a full command."""
         return self._backend.base_speed()
 
+    def lift_raised(self) -> float | None:
+        """The lift's height as a fraction of travel (1 = fully raised).
+
+        None without a lift, or before it is homed.
+        """
+        return self._lift_raised()
+
     def set_autopilot(self, autopilot: BaseAutopilot) -> None:
         """Let ``autopilot`` steer the base (see the module docs).
 

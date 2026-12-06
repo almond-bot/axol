@@ -36,6 +36,7 @@ import { Card, CardHeader, CardTitle } from "@/components/ui/card"
 import { Select, SelectOption } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
+import { CameraColorSwitch } from "@/components/lidar/camera-color-switch"
 import { LidarControls } from "@/components/lidar/lidar-controls"
 import { MapToolbar } from "@/components/lidar/map-toolbar"
 import { NavControls } from "@/components/lidar/nav-controls"
@@ -560,7 +561,10 @@ export default function JogWorkspace({
     map: lidarMap,
     mapStatus,
     send: sendMap,
-  } = useLidarStream(lidarAvailable && lidarOn, 12000, { map: mapOn })
+  } = useLidarStream(lidarAvailable && lidarOn, 12000, {
+    map: mapOn,
+    color: lidarSettings.cameraColor,
+  })
   const lidarMount = lidarStatus.mount
   // Driving to goals on a saved map: the next click on the map picks one.
   const nav = lidarAvailable && lidarOn && mapOn ? (mapStatus?.nav ?? null) : null
@@ -980,6 +984,15 @@ export default function JogWorkspace({
               </div>
               {lidarOn && (
                 <div className="flex flex-col gap-2">
+                  <CameraColorSwitch
+                    checked={lidarSettings.cameraColor}
+                    onChange={(on) => {
+                      const next = { ...lidarSettings, cameraColor: on }
+                      setLidarSettings(next)
+                      saveLidarSettings(next)
+                    }}
+                    status={lidarStatus.color}
+                  />
                   <label
                     className="flex items-center gap-3 text-xs text-white/55"
                     title="Build a map as you drive, or find the robot on a saved map"

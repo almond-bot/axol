@@ -48,6 +48,20 @@ _REQUEST_TIMEOUT_S = 15.0
 # bound, even when the relay never answers the offer request.
 _REQUEST_CANCEL_POLL_S = 0.05
 
+# The live preview of one camera (``spec["preview"]``): a small, slow RGB copy
+# of its left eye that the control panel colors the lidar scan with. It runs
+# only while the parent keeps asking for it (:meth:`RelayPreview.request`).
+PREVIEW_WIDTH = 640
+PREVIEW_FPS = 10
+# The preview stays open this long after the parent's last request (s).
+_PREVIEW_HOLD_S = 2.0
+_PREVIEW_POLL_S = 0.2
+# A preview open that fails sooner than this never built its pipeline (an
+# element or caps the host lacks), so the camera is worth reopening without
+# the branch. A slower failure is a camera that never streamed, which a second
+# open would only repeat.
+_PREVIEW_FAST_FAIL_S = 5.0
+
 
 # ---------------------------------------------------------------------------
 # Subprocess side
@@ -564,7 +578,9 @@ def _open_gst_camera_raw(
     return None
 
 
-def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] | None:
+def _open_gst_camera(
+    name: str, spec: dict, preview: dict | None = None
+) -> tuple[object, dict[str, object]] | None:
     """Open one camera via the GPU-resident gst pipeline (encoded only).
 
     Returns ``(owned_camera, {track_name: source})`` where each source exposes
@@ -572,6 +588,9 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
     directly. The relay never needs raw frames, so the raw branch is omitted
     (lowest cost). Returns ``None`` when the gst stack or camera is unavailable
     so the caller can fall back to the SDK path.
+
+    ``preview`` (stereo only) adds the camera's live preview branch:
+    ``{"sink", "dims", "fps"}`` as :class:`ZedGstStereoCamera` takes them.
     """
     from .gst_zed import (
         ZedGstCamera,
@@ -588,6 +607,13 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
     if not stereo and not zed_gst_available():
         return None
 
+    preview_kwargs: dict = {}
+    if preview is not None and stereo:
+        preview_kwargs = {
+            "preview_sink": preview["sink"],
+            "preview_dims": preview["dims"],
+            "preview_fps": preview["fps"],
+        }
     for fps in (int(spec.get("fps", 60)), 30):
         try:
             if stereo and _stream_sbs(spec):
@@ -600,6 +626,7 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
                     want_raw=False,
                     encoded_eyes=[],
                     encoded_sbs=True,
+                    **preview_kwargs,
                 )
                 cam.connect()
                 return cam, {f"{name}_sbs": cam.sbs_view}
@@ -613,6 +640,7 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
                     want_encoded=True,
                     want_raw=False,
                     eyes=gst_eyes,
+                    **preview_kwargs,
                 )
                 cam.connect()
                 sources = {
@@ -634,12 +662,93 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
     return None
 
 
+def preview_dims(width: int, height: int) -> tuple[int, int]:
+    """The live preview's size for a ``width`` x ``height`` eye (even, same shape)."""
+    pw = PREVIEW_WIDTH
+    ph = max(2, int(round(pw * height / width / 2)) * 2)
+    return pw, ph
+
+
+def _open_preview_camera(
+    name: str, spec: dict, cond: object
+) -> tuple[object, dict[str, object], object | None, dict | None] | None:
+    """Open the stereo camera that has the live preview, with its preview branch.
+
+    Returns ``(owned_camera, sources, writer, meta)``: ``writer`` is the
+    preview's :class:`RawFrameWriter` and ``meta`` what the parent needs to
+    read it, both None when the camera streams without a preview (its branch
+    never delivered, so the camera was reopened without it, keeping the
+    headset stream safe). Returns ``None`` when gst can't open the camera; the
+    caller falls back as for any camera.
+    """
+    from .gst_zed import _RESOLUTION_DIMS
+    from .shm_frames import RawFrameWriter
+
+    resolution = spec.get("resolution") or "HD1200"
+    if not spec.get("stereo") or resolution not in _RESOLUTION_DIMS:
+        return None
+    pw, ph = preview_dims(*_RESOLUTION_DIMS[resolution])
+    writer = RawFrameWriter.create(pw, ph, cond)
+    started = time.monotonic()
+    opened = _open_gst_camera(
+        name,
+        spec,
+        preview={"sink": writer.publish, "dims": (pw, ph), "fps": PREVIEW_FPS},
+    )
+    if opened is not None and getattr(opened[0], "preview_ready", False):
+        cam, sources = opened
+        meta = {
+            "camera": name,
+            "serial": int(spec["serial"]),
+            "resolution": resolution,
+            "eye": "left",
+            # stream-type=7 hands over the sensor's own (unrectified) image.
+            "rectified": False,
+            "shm_name": writer.name,
+            "width": pw,
+            "height": ph,
+            "fps": PREVIEW_FPS,
+        }
+        return cam, sources, writer, meta
+    writer.close()
+    if opened is not None:
+        # The branch can stop the whole pipeline when it fails to negotiate.
+        _logger.warning(
+            "video relay: %s has no live preview; reopening it without one", name
+        )
+        try:
+            opened[0].disconnect()  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - best-effort before the reopen
+            pass
+    elif time.monotonic() - started >= _PREVIEW_FAST_FAIL_S:
+        return None
+    gst = _open_gst_camera(name, spec)
+    if gst is None:
+        return None
+    return gst[0], gst[1], None, None
+
+
+def _preview_gate(cam: object, alive: object, stop: threading.Event) -> None:
+    """Keep ``cam``'s preview open while the parent's request is fresh."""
+    on = False
+    while not stop.is_set():
+        want = time.monotonic() - float(alive.value) < _PREVIEW_HOLD_S  # type: ignore[attr-defined]
+        if want != on:
+            try:
+                cam.set_preview_enabled(want)  # type: ignore[attr-defined]
+                on = want
+            except Exception as exc:  # noqa: BLE001 - retried next poll
+                _logger.warning("video relay: preview gate failed: %s", exc)
+        stop.wait(_PREVIEW_POLL_S)
+
+
 def _relay_main(
     conn: multiprocessing.connection.Connection,
     cameras: dict[str, dict],
     log_level: int,
     want_raw: bool = False,
     raw_cond: object = None,
+    preview_alive: object = None,
 ) -> None:
     """Relay subprocess entry point: open cameras, serve signaling requests.
 
@@ -650,6 +759,11 @@ def _relay_main(
     provide raw via gst still stream to the headset (encoded only) but are
     omitted from ``raw_meta`` so the parent can fall back to the in-process
     camera path.
+
+    A camera whose spec sets ``preview`` also gets a live preview (see
+    :func:`_open_preview_camera`), written to shared memory under
+    ``raw_cond`` and open only while the parent's ``preview_alive`` timestamp
+    (``time.monotonic``, shared) is recent.
     """
     logging.basicConfig(level=log_level)
     # aiortc logs every RTP packet it sends at DEBUG — several hundred lines a
@@ -696,6 +810,9 @@ def _relay_main(
     writers: list[object] = []
     raw_meta: dict[str, dict] = {}
     policy_meta: dict[str, dict] = {}
+    # The camera with the live preview, and what the parent needs to read it.
+    preview_cam: object = None
+    preview_meta: dict | None = None
     # Prefer the gst-native GDP/shmsink transport for dataset video: it encodes
     # and exports every timestamped AU in C, so the relay does zero Python per
     # dataset frame and the WebRTC send keeps the GIL it needs. Falls back to the
@@ -734,6 +851,21 @@ def _relay_main(
             # collect-data fall back to the in-process camera path.
             if not wants_stream:
                 continue
+        if (
+            spec.get("preview")
+            and preview_alive is not None
+            and raw_cond is not None
+            and preview_cam is None
+        ):
+            opened = _open_preview_camera(name, spec, raw_cond)
+            if opened is not None:
+                cam, gst_sources, writer, meta = opened
+                owned.append(cam)
+                sources.update(gst_sources)
+                if writer is not None:
+                    writers.append(writer)
+                    preview_cam, preview_meta = cam, meta
+                continue
         gst = _open_gst_camera(name, spec)
         if gst is not None:
             cam, gst_sources = gst
@@ -754,7 +886,15 @@ def _relay_main(
             sources[name] = cam
 
     manager = WebRTCManager(sources) if sources else None
-    conn.send(("ready", sorted(sources), raw_meta, policy_meta))
+    conn.send(("ready", sorted(sources), raw_meta, policy_meta, preview_meta))
+    preview_stop = threading.Event()
+    if preview_cam is not None:
+        threading.Thread(
+            target=_preview_gate,
+            args=(preview_cam, preview_alive, preview_stop),
+            name="relay-preview-gate",
+            daemon=True,
+        ).start()
     if manager is None:
         if raw_meta:
             # Record-only: every camera has streaming disabled, so there's no
@@ -874,6 +1014,7 @@ def _relay_main(
     try:
         asyncio.run(serve())
     finally:
+        preview_stop.set()
         if manager is not None:
             manager.shutdown()
         for cam in owned:
@@ -933,6 +1074,69 @@ class _RawCameraStub:
     read = read_at_or_after = read_latest = read_latest_with_ts = _no_read
 
 
+class RelayPreview:
+    """Parent-side handle on the relay's live preview of one camera.
+
+    Implements :class:`almond_axol.video.preview.CameraPreview`. The relay
+    keeps the preview open while :meth:`request` was called within the last
+    couple of seconds; the frames are a :class:`RawFrameReader` over its
+    shared-memory ring (RGB, ``width`` x ``height``, ``fps`` per second).
+    """
+
+    def __init__(self, meta: dict, reader: object, alive: object) -> None:
+        self.camera = str(meta["camera"])
+        self.serial = int(meta["serial"])
+        self.resolution = str(meta["resolution"])
+        self.eye = str(meta.get("eye", "left"))
+        self.rectified = bool(meta.get("rectified", False))
+        self.width = int(meta["width"])
+        self.height = int(meta["height"])
+        self.fps = int(meta["fps"])
+        self._reader = reader
+        self._alive = alive
+        self._lock = threading.Lock()
+
+    def request(self) -> None:
+        """Ask the relay to keep the preview open for a little while."""
+        self._alive.value = time.monotonic()  # type: ignore[attr-defined]
+
+    def release(self) -> None:
+        """Let the relay close the preview now."""
+        self._alive.value = 0.0  # type: ignore[attr-defined]
+
+    def read_nearest(self, target: float, tolerance_s: float) -> tuple[object, float]:
+        """``(rgb, capture_time)`` of the frame exposed nearest ``target``.
+
+        Raises :class:`LookupError` when no kept frame is that close, and
+        :class:`RuntimeError` when there is none yet or the preview closed.
+        """
+        with self._lock:
+            reader = self._reader
+            if reader is None:
+                raise RuntimeError("the camera preview is closed")
+            frame, cap, _recv = reader.read_nearest(target, tolerance_s)  # type: ignore[attr-defined]
+        return frame, cap
+
+    def read_latest(self) -> tuple[object, float]:
+        """``(rgb, capture_time)`` of the newest frame (RuntimeError: none)."""
+        with self._lock:
+            reader = self._reader
+            if reader is None:
+                raise RuntimeError("the camera preview is closed")
+            frame, cap, _recv = reader.read_latest_with_ts()  # type: ignore[attr-defined]
+        return frame, cap
+
+    def close(self) -> None:
+        with self._lock:
+            reader, self._reader = self._reader, None
+        try:
+            self.release()
+        except Exception:  # noqa: BLE001 - shared value already gone
+            pass
+        if reader is not None:
+            reader.disconnect()  # type: ignore[attr-defined]
+
+
 class VideoRelayProcess:
     """Parent-side handle for the video relay subprocess.
 
@@ -968,10 +1172,14 @@ class VideoRelayProcess:
 
         ctx = multiprocessing.get_context("spawn")
         self._conn, child_conn = ctx.Pipe()
+        wants_preview = any(spec.get("preview") for spec in cameras.values())
         # One Condition guards every source's shared-memory metadata; it must be
         # created here and passed at spawn so parent (readers) and child
         # (writers) share the same underlying primitive.
-        self._raw_cond = ctx.Condition() if want_raw else None
+        self._raw_cond = ctx.Condition() if want_raw or wants_preview else None
+        # When the live preview was last asked for (time.monotonic, shared):
+        # the relay opens it while this is recent (see RelayPreview).
+        self._preview_alive = ctx.Value("d", 0.0, lock=False) if wants_preview else None
         self._proc = ctx.Process(
             target=_relay_main,
             args=(
@@ -980,6 +1188,7 @@ class VideoRelayProcess:
                 logging.getLogger().level or logging.INFO,
                 want_raw,
                 self._raw_cond,
+                self._preview_alive,
             ),
             daemon=True,
             name="video-relay",
@@ -990,6 +1199,9 @@ class VideoRelayProcess:
 
         self.sources: list[str] = []
         self.raw_cameras: dict[str, object] = {}
+        # The live preview of the camera whose spec sets ``preview``, when the
+        # relay could open one (see RelayPreview).
+        self.preview: RelayPreview | None = None
         # ``{source: meta}`` describing each raw source's transport (gstshm socket
         # + caps, or pyshm block name) and dims — exposed (with :attr:`raw_cond`)
         # so the recorder subprocess can attach its own consumer per source.
@@ -1022,6 +1234,7 @@ class VideoRelayProcess:
                     self.raw_meta = dict(raw_meta)
                     self.policy_meta = dict(policy_meta)
                     self._attach_raw_readers(raw_meta, policy_meta)
+                    self._attach_preview(msg[4] if len(msg) > 4 else None)
                     break
                 if not self._proc.is_alive():
                     raise RuntimeError(
@@ -1108,6 +1321,25 @@ class VideoRelayProcess:
                     source,
                     exc,
                 )
+
+    def _attach_preview(self, meta: dict | None) -> None:
+        """Read the relay's live preview, when it opened one."""
+        if not meta or self._raw_cond is None or self._preview_alive is None:
+            return
+        from .shm_frames import RawFrameReader
+
+        try:
+            reader = RawFrameReader(
+                meta["shm_name"],
+                meta["width"],
+                meta["height"],
+                meta["fps"],
+                self._raw_cond,
+            )
+        except Exception as exc:  # noqa: BLE001 - streaming goes on without it
+            _logger.warning("video relay: could not read the camera preview: %s", exc)
+            return
+        self.preview = RelayPreview(meta, reader, self._preview_alive)
 
     @property
     def has_sources(self) -> bool:
@@ -1255,6 +1487,12 @@ class VideoRelayProcess:
         # context and shut it down just before VRServer cancels signaling tasks.
         self._shutdown_requested.set()
         failures: list[tuple[str, BaseException]] = []
+        preview, self.preview = getattr(self, "preview", None), None
+        if preview is not None:
+            try:
+                preview.close()
+            except BaseException as error:
+                failures.append(("camera preview", error))
         remaining_readers: dict[str, object] = {}
         for name, reader in self.raw_cameras.items():
             try:
