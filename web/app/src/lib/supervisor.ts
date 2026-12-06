@@ -2180,8 +2180,8 @@ export interface OperationMeta {
 export const OPERATIONS: OperationMeta[] = [
   {
     id: "teleop",
-    label: "Teleoperation",
-    description: "Drive Axol from a VR headset. Mantis works with Quest or Lighthouse tracking.",
+    label: "Teleop",
+    description: "Drive Axol from this page, or connect a VR headset.",
     fields: ["sim"],
     suggestedFields: [],
     strictFields: [],

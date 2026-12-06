@@ -120,7 +120,7 @@ def test_goals_need_a_saved_map_and_a_jog_session(
     _with_nav(hub, nav)
     _session(monkeypatch, None)
     hub.command({"type": "nav-goto", "x": 1.0, "y": 2.0})
-    assert hub._nav.error == "Start Jog to drive to a goal."
+    assert hub._nav.error == "Start Teleop to drive to a goal."
     assert nav.goals == []
 
     _session(monkeypatch, FakeSession("Navigation drives the real robot."))
@@ -201,7 +201,7 @@ def test_status_carries_the_drive_and_a_thinned_path(
     assert info is not None
     assert info["state"] == "idle"
     assert info["remaining"] == 1.23
-    assert info["driveBlocker"] == "Start Jog to drive to a goal."
+    assert info["driveBlocker"] == "Start Teleop to drive to a goal."
     assert info["waypoints"] == [{"name": "bench", "x": 3.0, "y": 1.0, "yaw": 0.0}]
     assert len(info["path"]) <= nav_api.PATH_POINTS + 1
     assert info["path"][0] == [0.0, 0.0]

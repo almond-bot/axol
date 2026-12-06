@@ -1100,7 +1100,7 @@ class JogAutopilotTest(unittest.TestCase):
         finally:
             stop.set()
             thread.join(5)
-        self.assertIn("Stopped: Jog stopped.", pilot.messages)
+        self.assertIn("Stopped: Teleop stopped.", pilot.messages)
 
     def test_a_new_goal_replaces_the_old_driver(self) -> None:
         session = JogSession(
@@ -1498,16 +1498,39 @@ def test_jog_api_routes_to_the_session(tmp_path: Path) -> None:
         assert len(stub.previews) < 3 or stub.previews[-1] == [3, 0, 0]
 
 
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
 def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
     """Start ``jog`` (Teleop) through serve: plan, execute, lift and drive."""
+    import functools
+
     from fastapi.testclient import TestClient
 
-    with TestClient(_app(tmp_path)) as client:
+    from almond_axol import robot as robot_module
+
+    # Free ports for the headset server and the sim viewer: the fixed ones
+    # (8000, 8002) are reclaimed from whatever holds them, which must never
+    # be another test worker or a session running on this machine.
+    sim = functools.partial(robot_module.Sim, port=_free_port())
+    with (
+        patch.object(robot_module, "Sim", sim),
+        TestClient(_app(tmp_path)) as client,
+    ):
         started = client.post(
             "/api/op/start",
             json={
                 "op": "jog",
-                "args": {"sim": True, "kinematics.robot_model": "mobile"},
+                "args": {
+                    "sim": True,
+                    "kinematics.robot_model": "mobile",
+                    "vr_server.port": _free_port(),
+                },
             },
         )
         assert started.status_code == 200, started.text

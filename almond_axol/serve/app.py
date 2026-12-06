@@ -3283,7 +3283,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     def _jog_not_running() -> JSONResponse:
         return JSONResponse(
-            {"error": "Jogging is not running. Start it from the Jog page."},
+            {"error": "Teleop is not running. Start it from the Teleop page."},
             status_code=409,
         )
 

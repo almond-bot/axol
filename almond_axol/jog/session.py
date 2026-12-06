@@ -309,7 +309,7 @@ class JogSession:
             if gc_frozen:
                 unfreeze_heap()
             _clear_active(self)
-            controller.end_autopilot("Stopped: Jog stopped.")
+            controller.end_autopilot("Stopped: Teleop stopped.")
             backend.drive(None, 0.0)
             try:
                 await self._park()

@@ -75,9 +75,9 @@ ZED_SETTINGS_DIR = Path("/usr/local/zed/settings")
 WAITING = "waiting"
 LIVE = "live"
 UNAVAILABLE = "unavailable"
-START_JOG = "Start Jog to see camera colors."
+START_JOG = "Start Teleop to see camera colors."
 WAITING_CAMERA = "Waiting for the overhead camera…"
-CAMERA_STOPPED = "The overhead camera stopped sending images. Restart Jog."
+CAMERA_STOPPED = "The overhead camera stopped sending images. Restart Teleop."
 NO_POSE = "Camera color isn't available on this robot model."
 
 
@@ -128,7 +128,7 @@ def read_zed_intrinsics(
     if not path.exists():
         raise CalibrationError(
             "No calibration file for the overhead camera. Open it once with ZED "
-            "Explorer, then restart Jog."
+            "Explorer, then restart Teleop."
         )
     parser = configparser.ConfigParser()
     try:
@@ -136,7 +136,7 @@ def read_zed_intrinsics(
     except (OSError, configparser.Error) as exc:
         raise CalibrationError(
             "Can't read the overhead camera's calibration file. Run `sudo axol "
-            "provision`, then restart Jog."
+            "provision`, then restart Teleop."
         ) from exc
     side = "RIGHT" if eye == "right" else "LEFT"
     for name in _ZED_SECTIONS.get(resolution, (resolution,)):
