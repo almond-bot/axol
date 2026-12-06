@@ -86,6 +86,14 @@ class PlannerConfig:
                       :meth:`Planner.set_layer`). They can be people who
                       stood still, so they get more room than walls: 0.6 m
                       from the base's centre in all.
+        squeeze_clearance: The smaller extra distance (m) a path keeps from
+                      remembered obstacles when no path keeps
+                      ``layer_clearance``: 0.49 m from the base's centre, which
+                      keeps the corners about 10 cm clear, outside the
+                      obstacle monitor's remembered margin. Without it, a box
+                      left near a narrow way made the planner ignore the
+                      remembered obstacles, so the robot drove up to the box
+                      and waited for it to move until it gave up.
     """
 
     robot_radius: float = 0.39
@@ -97,6 +105,7 @@ class PlannerConfig:
     layer_resolution: float = 0.1
     start_escape: float = 0.4
     layer_clearance: float = 0.21
+    squeeze_clearance: float = 0.10
 
 
 # Slack for comparing distances that land on the grid's lattice.
@@ -133,6 +142,8 @@ class Planner:
         self._extra = np.zeros_like(self.occupied)
         self._layer = np.zeros_like(self.occupied)
         self.layer_distance = np.full(self.shape, np.inf)
+        # The room the current plan keeps from remembered obstacles.
+        self._layer_clearance = self.config.layer_clearance
         self._update()
 
     # -- layers ---------------------------------------------------------
@@ -162,7 +173,12 @@ class Planner:
 
     @property
     def _layer_radius(self) -> float:
-        return self.config.robot_radius + self.config.layer_clearance
+        return self.config.robot_radius + self._layer_clearance
+
+    def _set_layer_clearance(self, clearance: float) -> None:
+        if clearance != self._layer_clearance:
+            self._layer_clearance = clearance
+            self._update()
 
     def _blocked(self) -> np.ndarray:
         return self.occupied | self._extra | self._layer
@@ -314,6 +330,30 @@ class Planner:
     # -- planning ---------------------------------------------------------
 
     def plan(
+        self, start: tuple[float, float], goal: tuple[float, float]
+    ) -> list[tuple[float, float]]:
+        """A path from ``start`` to ``goal`` (map-frame metres).
+
+        It keeps ``layer_clearance`` from remembered obstacles where it can,
+        and ``squeeze_clearance`` where that is the only way.
+        :meth:`path_blocked` then checks the path against the room it was
+        planned with. Raises :class:`NoPath` when neither works.
+        """
+        cfg = self.config
+        self._set_layer_clearance(cfg.layer_clearance)
+        try:
+            return self._plan(start, goal)
+        except NoPath:
+            if not self._layer.any() or cfg.squeeze_clearance >= cfg.layer_clearance:
+                raise
+        self._set_layer_clearance(cfg.squeeze_clearance)
+        try:
+            return self._plan(start, goal)
+        except NoPath:
+            self._set_layer_clearance(cfg.layer_clearance)
+            raise
+
+    def _plan(
         self, start: tuple[float, float], goal: tuple[float, float]
     ) -> list[tuple[float, float]]:
         cfg = self.config

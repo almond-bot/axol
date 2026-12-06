@@ -627,6 +627,44 @@ class TightPlannerTest(unittest.TestCase):
             self._crossing(path) - 1.6, cfg.robot_radius + cfg.layer_clearance - 0.1
         )
 
+    def test_squeezes_past_remembered_obstacles_only_when_it_must(self) -> None:
+        planner = Planner(_wall_grid([(1.0, 3.0)]))  # 2 m gap
+        cfg = planner.config
+
+        def remember(top: float) -> None:
+            # A remembered obstacle filling the gap from y = 1.0 to ``top``.
+            ys = np.arange(1.0, top - 1e-9, 0.05)
+            r, c = planner.cell(np.full(len(ys), 3.0), ys)
+            mask = np.zeros(planner.shape, bool)
+            mask[r, c] = True
+            planner.set_layer(mask)
+
+        # 0.85 m left: too little for the usual room, enough for the squeeze.
+        remember(2.15)
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertGreater(
+            self._crossing(path) - 2.15,
+            cfg.robot_radius + cfg.squeeze_clearance - 0.05,
+        )
+        # The path is checked against the room it was planned with, so the
+        # robot drives it instead of waiting.
+        self.assertFalse(planner.path_blocked(path, (1.0, 2.0)))
+        # With room again, the next plan keeps the usual distance.
+        remember(1.55)
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertGreater(
+            self._crossing(path) - 1.55, cfg.robot_radius + cfg.layer_clearance - 0.1
+        )
+        self.assertFalse(planner.path_blocked(path, (1.0, 2.0)))
+        # Too little even for the squeeze: no path, and the usual room again.
+        remember(2.3)
+        with self.assertRaises(NoPath):
+            planner.plan((1.0, 2.0), (5.0, 2.0))
+        planner.set_layer(None)
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        remember(2.3)
+        self.assertTrue(planner.path_blocked(path, (1.0, 2.0)))
+
 
 def _follow(
     follower: PathFollower,
