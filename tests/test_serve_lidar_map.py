@@ -465,7 +465,7 @@ def test_maps_endpoint_lists_saved_maps(
 def test_sensors_operation_streams_cameras_until_stopped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from almond_axol.cli import jog, sensors
+    from almond_axol.cli import camera_stream, sensors
     from almond_axol.serve.commands import COMMANDS, is_robot_free
 
     cmd = COMMANDS["sensors"]
@@ -483,7 +483,7 @@ def test_sensors_operation_streams_cameras_until_stopped(
         seen["cameras"] = cfg.cameras
         await session.run(stop_event)
 
-    monkeypatch.setattr(jog, "_run_with_cameras", fake_run_with_cameras)
+    monkeypatch.setattr(camera_stream, "run_with_cameras", fake_run_with_cameras)
     stop = threading.Event()
     timer = threading.Timer(0.3, stop.set)
     timer.start()

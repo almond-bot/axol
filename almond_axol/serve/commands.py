@@ -99,6 +99,8 @@ class CommandDef:
         settings_like: str | None = None,
         module: str = "almond_axol",
         section: str | None = None,
+        alias_of: str | None = None,
+        hidden: bool = False,
     ) -> None:
         self.id = id
         self.cli = cli
@@ -227,6 +229,11 @@ class CommandDef:
         # or "tuning" (the tuning workbench's suites). Meaningless outside
         # that category; leave it None there.
         self.section = section
+        # Another command's id this one is an old name for: starting it starts
+        # that command (the runner maps the id and the args, see
+        # ``serve.runner``). ``hidden`` keeps it off the panel's tiles.
+        self.alias_of = alias_of
+        self.hidden = hidden
         self._loader = loader
 
     @property
@@ -316,18 +323,6 @@ def _gravity_comp_run() -> Callable[..., Any]:
 
 def _waypoints_run() -> Callable[..., Any]:
     from ..cli.waypoints import _run
-
-    return _run
-
-
-def _jog() -> type:
-    from ..cli.jog import JogCmdConfig
-
-    return JogCmdConfig
-
-
-def _jog_run() -> Callable[..., Any]:
-    from ..cli.jog import _run
 
     return _run
 
@@ -424,11 +419,11 @@ COMMANDS: dict[str, CommandDef] = {
     "teleop": CommandDef(
         "teleop",
         "teleop",
-        "Teleoperation",
-        "Drive Axol from a VR headset, along with Jelly's wheels and lift when Jelly "
-        "is attached. Turn on sim to preview in the browser without hardware. "
-        "With Mantis, the triggers open and close the grippers, and nothing is "
-        "tracked.",
+        "Teleop",
+        "Drive Axol from the Teleop page or a VR headset, along with Jelly's "
+        "wheels and lift when Jelly is attached. Turn on sim to try it in the "
+        "browser without hardware. With Mantis, the triggers open and close the "
+        "grippers, and nothing is tracked.",
         "Operate",
         "draccus",
         _teleop,
@@ -486,29 +481,28 @@ COMMANDS: dict[str, CommandDef] = {
             "speed_scale": {"widget": "slider", "min": 0.1, "max": 1.0, "step": 0.05}
         },
     ),
+    # Jog's old id: Teleop drives from its page now. Starting ``jog`` starts
+    # ``teleop`` with the same args, so saved commands and older panels work.
     "jog": CommandDef(
         "jog",
         "jog",
-        "Jog",
-        "Move a gripper to a pose you drag in 3D, raise or lower the lift, and "
-        "drive Jelly, all from the Jog page. Turn on sim to jog a simulated Axol.",
+        "Teleop",
+        "Drive Axol from the Teleop page or a VR headset.",
         "Operate",
         "draccus",
-        _jog,
+        _teleop,
         sim_capable=True,
-        entrypoint=_jog_run,
-        sim_flag="sim",
-        # The Jog page shows the cameras' live video, streamed like teleop's
-        # (from the camera settings' stream branch).
+        entrypoint=_teleop_run,
+        execution="async",
         camera_mode="teleop",
         streams_video=True,
-        # Arm gains and channels are the robot's shared settings, the same
-        # ones gravity compensation and waypoints use.
-        settings_like="gravity-comp",
-        # The Robot tab's "Axol arms" switch (settings ``robot.arms``), as for
-        # teleop: off jogs just Jelly, with no Axol connection needed.
+        sim_flag="sim",
+        settings_like="teleop",
         arms_flag="arms",
+        uses_headset=True,
         per_run_fields=("sim",),
+        alias_of="teleop",
+        hidden=True,
     ),
     "sensors": CommandDef(
         "sensors",
@@ -1220,6 +1214,8 @@ def command_specs() -> list[dict[str, Any]]:
             "usesHeadset": cmd.uses_headset,
             "streamsVideo": cmd.streams_video,
             "section": cmd.section,
+            "aliasOf": cmd.alias_of,
+            "hidden": cmd.hidden,
         }
         try:
             schema = get_schema(cmd.id)

@@ -503,12 +503,12 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 label="Axol arms",
                 type="boolean",
                 help=(
-                    "Drive Axol's arms in teleoperation and Jog. Turn off to drive only "
-                    "Jelly, with or without the arms connected. Data collection and "
-                    "policies always use the arms."
+                    "Drive Axol's arms in Teleop. Turn off to drive only Jelly, with "
+                    "or without the arms connected. Data collection and policies "
+                    "always use the arms."
                 ),
-                # Jog inherits gravity-comp's table (settings_like) and adds
-                # this one target of its own (see targets_for).
+                # ``jog`` is Teleop's old id (settings_like="teleop"); its
+                # entry stays for settings files and panels that name it.
                 targets={"teleop": ("arms",), "jog": ("arms",)},
             ),
             SettingDef(
@@ -1338,7 +1338,7 @@ def targets_for(key: str, op: str, own_op: str | None = None) -> tuple[str, ...]
     ``own_op`` is the operation actually starting when ``op`` is the table it
     inherits (``settings_like``). A curated setting that names ``own_op`` in
     its ``targets`` uses that entry, so an aliased op can take a setting its
-    parent doesn't have (jog's ``arms``, under gravity-comp's table).
+    parent doesn't have.
     """
     setting = _SETTINGS_BY_KEY.get(key)
     if setting is not None and setting.targets is not None:
