@@ -192,3 +192,48 @@ describe("Mantis cameras", () => {
     })
   })
 })
+
+describe("Depth cameras", () => {
+  function renderAxol(list: CameraDevice[]) {
+    act(() =>
+      root.render(
+        <CamerasPanel
+          spec={cameras}
+          mantisMode={false}
+          onChange={() => {}}
+          devices={list}
+          detecting={false}
+          onRefresh={() => {}}
+        />
+      )
+    )
+  }
+  const cards = () =>
+    [...container.querySelectorAll<HTMLElement>("span.font-mono")].map((s) => s.parentElement!)
+
+  it("names each camera and marks the ones that measure depth", () => {
+    // What a newer host sends: the product name and whether it measures depth.
+    const named: (CameraDevice & { name: string; depth: boolean })[] = [
+      { serial: 101, model: "ZED_XM", kind: "stereo", name: "ZED X Mini", depth: true },
+      { serial: 202, model: "ZED_XONE_GS", kind: "mono", name: "ZED X One S", depth: false },
+    ]
+    renderAxol(named)
+    const [head, wrist] = cards()
+    expect(head.textContent).toContain("ZED X Mini")
+    expect(head.querySelector('[data-testid="depth-badge"]')).not.toBeNull()
+    expect(wrist.textContent).toContain("ZED X One S")
+    expect(wrist.querySelector('[data-testid="depth-badge"]')).toBeNull()
+    expect(container.textContent).toContain("Teleop builds a 3D scene from them")
+  })
+
+  it("treats a stereo camera from an older host as a depth camera", () => {
+    renderAxol([
+      { serial: 101, model: "MODEL.ZED_XM", kind: "stereo" },
+      { serial: 202, model: "MODEL.ZED_XONE_GS", kind: "mono" },
+    ])
+    const [head, wrist] = cards()
+    expect(head.textContent).toContain("ZED XM")
+    expect(head.querySelector('[data-testid="depth-badge"]')).not.toBeNull()
+    expect(wrist.querySelector('[data-testid="depth-badge"]')).toBeNull()
+  })
+})
