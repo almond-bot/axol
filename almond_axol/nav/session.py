@@ -15,6 +15,11 @@ directly. :meth:`NavSession.start` runs it on a thread over a live
 (the control panel's live map) hands each fix to :meth:`NavSession.follow`
 instead, and reads the command to send with :meth:`NavSession.drive_command`.
 
+For the control panel it also answers without driving: :meth:`NavSession.preview`
+plans a path and estimates the time, and :meth:`NavSession.status` reports
+the whole route, the stop it is on, the time left and, while it waits,
+where it is blocked and for how long.
+
 The drive thread re-sends the latest command at 25 Hz, but only while it is
 fresh (computed from a fix less than :attr:`NavConfig.command_fresh` s ago).
 If localization or the lidar stalls, it sends one stop and then nothing, so
@@ -93,6 +98,14 @@ class NavConfig:
 
 
 @dataclass
+class RouteStop:
+    """One stop of a route: a saved waypoint (``waypoint``) or a picked point."""
+
+    waypoint: str | None
+    pose: Pose2D
+
+
+@dataclass
 class NavStatus:
     state: str
     message: str
@@ -104,13 +117,96 @@ class NavStatus:
     path: list[tuple[float, float]]
     command: tuple[float, float, float]
     nearest_obstacle: float
+    # Names of the stops still to come after this one.
     queue: list[str]
+    # Every stop of the route, and the index of the one it is going to.
+    route: list[RouteStop] = field(default_factory=list)
+    stop: int = 0
+    loop: bool = False
+    # Seconds to the current stop, while going to one.
+    eta: float | None = None
+    # Map-frame point that stopped it, and seconds it has waited, while blocked.
+    blocked_at: tuple[float, float] | None = None
+    waited: float | None = None
+
+
+@dataclass
+class Preview:
+    """A planned path that nobody drives (see :meth:`NavSession.preview`)."""
+
+    ok: bool
+    path: list[tuple[float, float]]
+    length: float
+    eta: float | None
+    message: str | None
 
 
 @dataclass
 class _Goal:
     name: str
     pose: Pose2D
+    # The saved waypoint this goal is, or None for a picked point.
+    waypoint: str | None = None
+
+
+# Driving averages this share of the top speed, with ramps and slow-downs.
+_CRUISE = 0.85
+
+
+def travel_time(
+    path: list[tuple[float, float]],
+    drive: DriveConfig,
+    start_yaw: float | None = None,
+    end_yaw: float | None = None,
+) -> float:
+    """About how long (s) driving ``path`` takes, turns included."""
+    turn = 0.0
+    length = 0.0
+    headings: list[float] = []
+    if len(path) >= 2:
+        steps = np.diff(np.asarray(path, float), axis=0)
+        lengths = np.hypot(steps[:, 0], steps[:, 1])
+        keep = lengths > 1e-6
+        headings = np.arctan2(steps[keep, 1], steps[keep, 0]).tolist()
+        length = float(lengths.sum())
+    if start_yaw is not None:
+        headings.insert(0, start_yaw)
+    if end_yaw is not None:
+        headings.append(end_yaw)
+    for a, b in zip(headings, headings[1:], strict=False):
+        turn += abs(math.remainder(b - a, 2 * math.pi))
+    speed = max(drive.max_speed * _CRUISE, 1e-6)
+    return length / speed + turn / max(drive.max_turn, 1e-6)
+
+
+def _blocker(
+    pose: Pose2D,
+    points_base: np.ndarray,
+    points_map: np.ndarray,
+    known: np.ndarray,
+    unseen: np.ndarray,
+    safety: SafetyConfig,
+) -> tuple[float, float] | None:
+    """Where the robot is blocked: the closest point that isn't a mapped
+    wall, in the map frame. Falls back to the closest remembered obstacle the
+    lidar can't see (``unseen``, base frame)."""
+    z = points_base[:, 2]
+    band = (z >= safety.band_low) & (z <= safety.band_high) & ~known
+    if band.any():
+        pts = points_base[band, :2]
+        dx = np.maximum(np.abs(pts[:, 0]) - safety.half_length, 0.0)
+        dy = np.maximum(np.abs(pts[:, 1]) - safety.half_width, 0.0)
+        i = int(np.argmin(np.hypot(dx, dy)))
+        x, y = points_map[band][i, :2]
+        return (round(float(x), 3), round(float(y), 3))
+    if len(unseen):
+        bx, by = unseen[int(np.argmin(np.hypot(unseen[:, 0], unseen[:, 1])))]
+        c, s = math.cos(pose.yaw), math.sin(pose.yaw)
+        return (
+            round(pose.x + c * bx - s * by, 3),
+            round(pose.y + s * bx + c * by, 3),
+        )
+    return None
 
 
 class NavSession:
@@ -150,8 +246,15 @@ class NavSession:
         self._lock = threading.RLock()
         self.state = LOCALIZING
         self.message = "Finding the robot on the map..."
-        self._queue: list[_Goal] = []
+        # The route, and the index of the stop it is going to.
+        self._route: list[_Goal] = []
+        self._stop = 0
         self._loop = False
+        # A route that failed, which retry() picks up again: (route, stop, loop).
+        self._resume: tuple[list[_Goal], int, bool] | None = None
+        self._blocked_at: tuple[float, float] | None = None
+        self._waited: float | None = None
+        self._unseen_last = np.zeros((0, 2))
         self._goal: _Goal | None = None
         self._follower: PathFollower | None = None
         self.path: list[tuple[float, float]] = []
@@ -171,60 +274,217 @@ class NavSession:
 
     # -- goals (any thread) ---------------------------------------------
 
+    def _resolve(self, target: str | Pose2D) -> _Goal:
+        if isinstance(target, Pose2D):
+            # Messages read "Going to the goal (3.2 m)." for a picked point.
+            return _Goal("the goal", target)
+        return _Goal(target, self.waypoints.get(target).pose, waypoint=target)
+
     def goto(self, targets: list[str | Pose2D], loop: bool = False) -> None:
-        """Drive to each target in turn (waypoint names or poses)."""
-        goals = []
-        for t in targets:
-            if isinstance(t, Pose2D):
-                # Messages read "Going to the goal (3.2 m)." for a picked point.
-                goals.append(_Goal("the goal", t))
-            else:
-                goals.append(_Goal(t, self.waypoints.get(t).pose))
+        """Drive to each target in turn (waypoint names or poses).
+
+        With ``loop``, it starts over at the first after the last.
+        """
+        goals = [self._resolve(t) for t in targets]
         if not goals:
             return
         with self._lock:
-            self._queue = goals
-            self._loop = loop
-            self._next_goal()
+            self._start_route(goals, 0, loop)
+
+    def _start_route(self, goals: list[_Goal], stop: int, loop: bool) -> None:
+        self._route = goals
+        self._loop = loop
+        self._resume = None
+        self._stop = stop
+        self._go_to_stop()
 
     def cancel(self, message: str = "Stopped.") -> None:
         with self._lock:
-            self._queue = []
-            self._goal = None
-            self._follower = None
-            self.path = []
+            self._drop_route()
+            self._resume = None
             self._set_command(0.0, 0.0, 0.0)
             if self.state not in (LOCALIZING, NOT_LOCALIZED):
                 self.state = STOPPED
             self.message = message
+
+    def retry(self) -> bool:
+        """Look for a way again now. Returns False when there is nothing to retry.
+
+        While going somewhere, it plans again from where the robot is and
+        starts the wait over. After a stop it couldn't reach or gave up on,
+        it picks the route up again at that stop.
+        """
+        with self._lock:
+            if self._goal is not None:
+                self._follower = None
+                self._blocked_since = None
+                self._blocked_at = None
+                self._waited = None
+                self.path = []
+                if self.state == BLOCKED:
+                    self.state = DRIVING
+                self.message = f"Looking for a way to {self._goal.name} again."
+                return True
+            if self._resume is None:
+                return False
+            route, stop, loop = self._resume
+            self._start_route(route, stop, loop)
+            return True
+
+    def _drop_route(self) -> None:
+        self._route = []
+        self._stop = 0
+        self._goal = None
+        self._follower = None
+        self.path = []
+        self._blocked_since = None
+        self._blocked_at = None
+        self._waited = None
+
+    def _fail(self) -> None:
+        """Drop the route after a stop it can't reach, so retry() can resume it."""
+        resume = (self._route, self._stop, self._loop) if self._route else None
+        self._drop_route()
+        self._resume = resume
 
     def set_pose(self, pose: Pose2D) -> None:
         """Tell the localizer where the robot is (applied on the next frame)."""
         with self._lock:
             self._pending_pose = pose
 
-    def add_waypoint(self, name: str) -> Pose2D:
-        """Save the robot's current pose as a waypoint."""
-        fix = self.fix
-        if fix is None or fix.state == LOST:
-            raise RuntimeError("The robot isn't localized, so there's no pose to save.")
-        pose = fix.pose2d
+    def add_waypoint(self, name: str, pose: Pose2D | None = None) -> Pose2D:
+        """Save a waypoint at ``pose``, or where the robot is when None.
+
+        A pose given must be on clear floor the map shows.
+        """
+        if pose is None:
+            fix = self.fix
+            if fix is None or fix.state == LOST:
+                raise RuntimeError(
+                    "The robot isn't on the map, so there's no position to save."
+                )
+            pose = fix.pose2d
+        else:
+            self._check_spot(pose)
         self.waypoints.set(name, pose)
         self.waypoints.save()
         return pose
 
-    def _next_goal(self) -> None:
-        if not self._queue:
-            self._goal = None
-            self._follower = None
-            return
-        goal = self._queue.pop(0)
-        if self._loop:
-            self._queue.append(goal)
+    def update_waypoint(
+        self, name: str, new_name: str | None = None, pose: Pose2D | None = None
+    ) -> Pose2D:
+        """Rename a waypoint, move it, or both. A new pose must be on clear floor."""
+        if pose is not None:
+            self._check_spot(pose)
+        wp = self.waypoints.update(name, new_name=new_name, pose=pose)
+        self.waypoints.save()
+        return wp.pose
+
+    def delete_waypoint(self, name: str) -> None:
+        self.waypoints.remove(name)
+        self.waypoints.save()
+
+    def spot_is_clear(self, x: float, y: float) -> bool:
+        """Whether the map shows clear floor at ``(x, y)`` the base fits on.
+
+        Only the saved map counts: remembered obstacles come and go.
+        """
+        p = self.planner
+        r, c = (int(v) for v in p.cell(x, y))
+        if not (0 <= r < p.shape[0] and 0 <= c < p.shape[1]):
+            return False
+        return bool(
+            p.known_free[r, c]
+            and not p.occupied[r, c]
+            and p.map_distance[r, c] >= p.config.tight_radius
+        )
+
+    def _check_spot(self, pose: Pose2D) -> None:
+        if not all(math.isfinite(v) for v in (pose.x, pose.y, pose.yaw)):
+            raise ValueError("Waypoint coordinates must be finite numbers.")
+        if not self.spot_is_clear(pose.x, pose.y):
+            raise ValueError(
+                "That spot is outside the map or too close to something. "
+                "Pick a clear spot on the floor."
+            )
+
+    def clear_obstacles(self) -> None:
+        """Forget the remembered obstacles. A drive plans again without them."""
+        with self._lock:
+            self.obstacles.clear()
+            self.obstacles.version += 1
+            self._layer_pushed = self.obstacles.version
+            self._layer_pushed_at = -math.inf
+            self.planner.set_layer(None)
+            self.planner.set_obstacles(None)
+            if self._goal is not None:
+                self._follower = None
+
+    def preview(
+        self, target: str | Pose2D, start: str | Pose2D | None = None
+    ) -> Preview:
+        """Plan a path to ``target`` without driving or changing the drive.
+
+        From where the robot is, or from ``start`` (to preview a later leg
+        of a route). Raises KeyError for a waypoint that doesn't exist.
+        """
+        goal = self._resolve(target)
+        origin = None if start is None else self._resolve(start).pose
+        with self._lock:
+            if origin is None:
+                fix = self.fix
+                if fix is None or fix.state == LOST or self.state == LOCALIZING:
+                    return Preview(
+                        False,
+                        [],
+                        0.0,
+                        None,
+                        "The robot isn't on the map yet. Press Find robot or "
+                        "Set position.",
+                    )
+                origin = fix.pose2d
+            a, b = (origin.x, origin.y), (goal.pose.x, goal.pose.y)
+            note = None
+            try:
+                path = self.planner.plan(a, b)
+            except NoPath as exc:
+                path = self._plan_through_remembered(a, b)
+                if path is None:
+                    return Preview(
+                        False, [], 0.0, None, f"Can't reach {goal.name}: {exc}"
+                    )
+                note = (
+                    "Remembered obstacles block the way. The robot drives up "
+                    "to them and waits."
+                )
+            drive = self.config.drive
+            return Preview(
+                True,
+                path,
+                path_length(path),
+                travel_time(path, drive, origin.yaw, goal.pose.yaw),
+                note,
+            )
+
+    def _go_to_stop(self) -> None:
+        goal = self._route[self._stop]
         self._goal = goal
         self._follower = None
+        self._blocked_since = None
+        self._blocked_at = None
+        self._waited = None
         self.state = DRIVING
         self.message = f"Going to {goal.name}."
+
+    def _next_goal(self) -> None:
+        nxt = self._stop + 1
+        if nxt >= len(self._route):
+            if not (self._loop and self._route):
+                self._drop_route()
+                return
+            nxt = 0
+        self._stop = nxt
+        self._go_to_stop()
 
     # -- per-frame logic -------------------------------------------------
 
@@ -259,6 +519,7 @@ class NavSession:
                 self.message = f"Can't reach {self._goal.name}: {exc}"
                 return False
         self.path = path
+        self._remaining = path_length(path)
         # Where the base has no room to turn, it lines up with the path.
         self._follower = PathFollower(
             path,
@@ -303,7 +564,7 @@ class NavSession:
                 # Gather about a second of scans before searching the map.
                 self.localizer.observe(frame, imu)
                 return None
-            fix = self.localizer.initialize(frame, imu, self.initial_pose)
+            fix = self.localizer.initialize(frame, imu, pending or self.initial_pose)
             with self._lock:
                 self.fix = fix
                 if fix.state != OK:
@@ -317,8 +578,13 @@ class NavSession:
                     self.message = "Ready."
             return None
         if pending is not None:
-            self.localizer.set_pose(pending)
+            self._apply_pose(pending)
         return self.follow(self.localizer.update(frame, imu), now)
+
+    def _apply_pose(self, pose: Pose2D) -> None:
+        self.localizer.set_pose(pose)
+        with self._lock:
+            self.message = "Position set. Checking it against the map..."
 
     def follow(self, fix: Fix, now: float | None = None) -> DriveCommand | None:
         """Plan and steer from one fix. Returns the command it set, if driving.
@@ -327,6 +593,12 @@ class NavSession:
         its own :class:`Localizer` calls it directly with each fix.
         """
         now = time.monotonic() if now is None else now
+        with self._lock:
+            pending, self._pending_pose = self._pending_pose, None
+        if pending is not None:
+            # Set by the operator while someone else localizes (the panel's
+            # live map, on its thread): the next fix starts from it.
+            self._apply_pose(pending)
         pose = fix.pose2d
         points_base = fix.odometry.points.astype(np.float64)
         points_map = transform_points(fix.pose, points_base)
@@ -358,12 +630,7 @@ class NavSession:
                 if self._goal is not None or self.state == DRIVING:
                     self._set_command(0.0, 0.0, 0.0, now)
                 if self.config.stop_when_lost:
-                    self._goal, self._follower, self._queue, self.path = (
-                        None,
-                        None,
-                        [],
-                        [],
-                    )
+                    self._drop_route()
                 self.state = NOT_LOCALIZED
                 self.message = (
                     "Lost on the map. Stopped. Set the robot's pose to continue."
@@ -387,8 +654,7 @@ class NavSession:
             if self._follower is None and not self._plan(pose):
                 self._set_command(0.0, 0.0, 0.0, now)
                 self.state = FAILED
-                self._queue = []
-                self._goal = None
+                self._fail()
                 return None
             assert self._follower is not None
 
@@ -402,13 +668,14 @@ class NavSession:
                 remembered = self.planner.near_layer(
                     points_map[:, :2], self.config.safety.known_tolerance
                 )
+            self._unseen_last = self._unseen_obstacles(pose, level)
             verdict = self.monitor.check(
                 level_base,
                 preview.vx,
                 preview.vy,
                 known=known,
                 remembered=remembered,
-                unseen=self._unseen_obstacles(pose, level),
+                unseen=self._unseen_last,
             )
             self._nearest = verdict.nearest
             if verdict.stop and not preview.arrived:
@@ -417,18 +684,17 @@ class NavSession:
                     self._blocked_since = now
                 self.state = BLOCKED
                 waited = now - self._blocked_since
+                self._waited = waited
+                self._blocked_at = _blocker(
+                    pose, level_base, points_map, known, self._unseen_last, safety
+                )
                 self.message = f"Something is in the way. Waiting ({waited:.0f} s)."
                 if waited > self.config.give_up_after:
                     self.state = FAILED
                     self.message = (
                         f"Gave up on {self._goal.name}: the way stayed blocked."
                     )
-                    self._goal, self._follower, self._queue, self.path = (
-                        None,
-                        None,
-                        [],
-                        [],
-                    )
+                    self._fail()
                 elif (
                     waited > self.config.replan_after
                     and now - self._last_replan > self.config.replan_after
@@ -438,6 +704,8 @@ class NavSession:
                 return None
             if self._blocked_since is not None:
                 self._blocked_since = None
+                self._blocked_at = None
+                self._waited = None
                 self.state = DRIVING
                 self.message = f"Going to {self._goal.name}."
             limit = self.config.drive.max_speed * (0.5 if verdict.slow else 1.0)
@@ -449,6 +717,7 @@ class NavSession:
                 self.planner.set_obstacles(None)
                 self._next_goal()
                 if self._goal is None:
+                    self._remaining = 0.0
                     self.state = ARRIVED
                     self.message = f"Arrived at {name}."
                     self.path = []
@@ -606,6 +875,15 @@ class NavSession:
     def status(self) -> NavStatus:
         with self._lock:
             fix = self.fix
+            route = self._route
+            going = self._goal is not None
+            later = route[self._stop + 1 :] if going else []
+            if going and self._loop:
+                later = later + route[: self._stop + 1]
+            eta = None
+            if going and self.state != BLOCKED:
+                speed = max(self.config.drive.max_speed * _CRUISE, 1e-6)
+                eta = round(self._remaining / speed, 1)
             return NavStatus(
                 state=self.state,
                 message=self.message,
@@ -617,7 +895,13 @@ class NavSession:
                 path=list(self.path),
                 command=self._cmd,
                 nearest_obstacle=self._nearest,
-                queue=[g.name for g in self._queue],
+                queue=[g.name for g in later],
+                route=[RouteStop(g.waypoint, g.pose) for g in route],
+                stop=self._stop if going else 0,
+                loop=self._loop if going else False,
+                eta=eta,
+                blocked_at=self._blocked_at,
+                waited=self._waited,
             )
 
     # -- threads -------------------------------------------------------------
@@ -660,7 +944,7 @@ class NavSession:
                 self._set_command(0.0, 0.0, 0.0)
                 self.state = FAILED
                 self.message = f"Navigation stopped: {exc}"
-                self._goal, self._follower, self._queue = None, None, []
+                self._drop_route()
 
     def _drive_loop(self) -> None:
         assert self.drive is not None
