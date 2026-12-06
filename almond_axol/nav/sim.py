@@ -155,6 +155,28 @@ def office_world() -> World:
 
 TABLE_HEIGHT = 0.73
 
+# Where a simulated Teleop's robot starts in :func:`teleop_world`, facing +x:
+# clear floor in the office's first room.
+TELEOP_START = (1.5, 3.5, 0.0)
+
+
+def teleop_world() -> World:
+    """The office of :func:`office_world` with a table to work at.
+
+    A simulated Teleop starts the robot at :data:`TELEOP_START`, facing a
+    0.7 x 1.2 m table whose near edge is 0.35 m ahead of the base centre,
+    with a few colored items on it to pick.
+    """
+    w = office_world()
+    x0, y0, _yaw = TELEOP_START
+    tx, top = x0 + 0.7, TABLE_HEIGHT
+    w.add_box(tx, y0, 0.7, 1.2, top, color=(160, 115, 70))
+    w.add_box(tx - 0.15, y0 + 0.25, 0.08, 0.08, 0.08, z0=top, color=(200, 40, 40))
+    w.add_box(tx, y0 - 0.2, 0.16, 0.12, 0.12, z0=top, color=(40, 170, 70))
+    w.add_box(tx + 0.1, y0 + 0.05, 0.06, 0.06, 0.12, z0=top, color=(40, 80, 200))
+    w.add_box(tx - 0.2, y0 - 0.35, 0.24, 0.18, 0.02, z0=top, color=(230, 200, 40))
+    return w
+
 
 def tabletop_world(
     table_x: float = 0.65, table_y: float = 0.0, table_height: float = TABLE_HEIGHT

@@ -766,6 +766,11 @@ class VRTeleop:
     async def __aexit__(self, *_: object) -> None:
         await self.disable()
 
+    @property
+    def vr_server(self) -> VRServer:
+        """The headset's server (extra routes go on it before :meth:`enable`)."""
+        return self._vr_server
+
     def set_video_expected(self, expected: bool) -> None:
         """Declare that camera video will be registered once it finishes starting.
 

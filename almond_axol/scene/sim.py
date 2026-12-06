@@ -28,7 +28,8 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..nav.sim import World, office_world, ray_boxes, tabletop_world
+from ..nav.geometry import planar_matrix
+from ..nav.sim import World, office_world, ray_boxes, tabletop_world, teleop_world
 from .stereo import StereoCalibration, StereoDepth
 from .types import DepthFrame, DepthSourceSpec
 
@@ -36,7 +37,7 @@ SIM_DIMS = (320, 200)
 SIM_HFOV_DEG = 100.0
 SIM_FPS = 3.0
 SIM_BASELINE_M = 0.05
-WORLDS = {"tabletop": tabletop_world, "office": office_world}
+WORLDS = {"tabletop": tabletop_world, "office": office_world, "teleop": teleop_world}
 
 
 class WorldRenderer:
@@ -182,6 +183,9 @@ class SimOptions:
     baseline: float = SIM_BASELINE_M
     link: str | None = None
     noise: float = 0.0
+    origin: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    """Where the scene frame's origin is in the world, ``(x, y, yaw)``: the
+    sim robot's start pose (the scene frame is its odometry or map frame)."""
 
 
 def sim_options(spec: DepthSourceSpec) -> SimOptions:
@@ -189,7 +193,8 @@ def sim_options(spec: DepthSourceSpec) -> SimOptions:
 
     Keys: ``world`` (``"tabletop"`` or ``"office"``), ``dims`` ``[w, h]``,
     ``hfov_deg``, ``fps``, ``stereo`` (bool), ``baseline`` (m), ``link`` (the
-    URDF camera frame, for a sim wrist camera), ``noise`` (depth noise std, m).
+    URDF camera frame, for a sim wrist camera), ``noise`` (depth noise std, m),
+    ``origin`` (``[x, y, yaw]`` of the scene frame in the world).
     """
     meta: dict[str, Any] = dict(spec.shm_meta or {})
     dims = tuple(int(v) for v in meta.get("dims", SIM_DIMS))
@@ -202,6 +207,7 @@ def sim_options(spec: DepthSourceSpec) -> SimOptions:
         baseline=float(meta.get("baseline", SIM_BASELINE_M)),
         link=meta.get("link"),
         noise=float(meta.get("noise", 0.0)),
+        origin=tuple(float(v) for v in meta.get("origin", (0.0, 0.0, 0.0)))[:3],  # type: ignore[arg-type]
     )
 
 
@@ -241,6 +247,7 @@ class SimDepthSource:
         w, h = self.options.dims
         self.K = pinhole(w, h, self.options.hfov_deg)
         self._rng = np.random.default_rng(seed)
+        self._world_from_scene = planar_matrix(*self.options.origin)
         self._stereo: StereoDepth | None = None
         if self.options.stereo:
             calib = StereoCalibration.ideal(w, h, self.K[0], self.options.baseline)
@@ -259,7 +266,9 @@ class SimDepthSource:
         return self._stereo.backend.name if self._stereo is not None else "sim"
 
     def frame(self, t: float, T_world_cam: np.ndarray) -> DepthFrame:
+        """Render the camera at ``T_world_cam`` (scene frame)."""
         w, h = self.options.dims
+        T_world_cam = self._world_from_scene @ np.asarray(T_world_cam, float)
         depth, rgb = self.renderer.render(T_world_cam, self.K, w, h)
         if self._stereo is not None:
             shift = np.eye(4)

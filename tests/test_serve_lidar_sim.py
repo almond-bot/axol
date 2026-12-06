@@ -285,7 +285,7 @@ def test_internal_subscriber_keeps_the_map_and_feeds_the_scene() -> None:
     hub = LidarHub(
         load_config=_real_config,
         stream_factory=_RealStream,
-        map_factory=lambda mount, source, update=False: _FakeLive(),
+        map_factory=lambda mount, source, update=False, **_: _FakeLive(),
         linger=0.1,
         retry=0.05,
     )

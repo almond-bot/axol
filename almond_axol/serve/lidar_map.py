@@ -125,8 +125,15 @@ class LiveMap:
         builder: Callable[[], Any] | None = None,
         navigator: Callable[[Any, np.ndarray, Any], Any] | None = None,
         update: bool = False,
+        start: np.ndarray | None = None,
     ) -> None:
         self.source = source
+        # A new map's frame: where the robot is in it at the first scan
+        # (None: the first scan is the origin). A simulated lidar starts the
+        # map at the sim base's pose, so the map lines up with the sim world.
+        self._start = (
+            np.asarray(start, float) if start is not None and source is None else None
+        )
         self.updating = bool(update and source is not None)
         self.nav: Any = None
         self.voxel = voxel
@@ -264,6 +271,8 @@ class LiveMap:
         """Odometry on one frame, added to the map being built."""
         result = self._odometry.update(frame, imu)
         pose = np.asarray(result.pose, float)
+        if self._start is not None:
+            pose = self._start @ pose
         if self.updating:
             if self._offset is None:
                 base = start if start is not None else np.eye(4)

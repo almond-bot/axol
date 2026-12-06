@@ -33,6 +33,7 @@ flags, so a direct run uses the same values as a panel-launched one.
 
 import asyncio
 import dataclasses
+import functools
 import logging
 import os
 import socket
@@ -175,7 +176,11 @@ def _stream_eyes_for(cfg: TeleopCmdConfig, name: str) -> tuple[list[str], bool]:
 
 
 def _start_video_relay(
-    cfg: TeleopCmdConfig, stereo_set: set[int], preview: str | None = HEAD_CAMERA
+    cfg: TeleopCmdConfig,
+    stereo_set: set[int],
+    preview: str | None = HEAD_CAMERA,
+    *,
+    depth: bool = False,
 ) -> Any | None:
     """Start the out-of-process video relay for the configured cameras.
 
@@ -189,8 +194,9 @@ def _start_video_relay(
 
     ``preview`` names a stereo camera slot that also gets a live preview (the
     relay's ``preview`` spec key; the Teleop page colors the lidar scan with
-    it). Every stereo camera also writes a low-rate stereo pair for the 3D
-    scene (:func:`almond_axol.video.depth_specs.apply_depth_specs`).
+    it). With ``depth`` (Teleop only: nothing else builds a scene), every
+    stereo camera also writes a low-rate stereo pair for the 3D scene
+    (:func:`almond_axol.video.depth_specs.apply_depth_specs`).
     """
     if not cfg.cameras:
         return None
@@ -230,13 +236,10 @@ def _start_video_relay(
     depth_slots = [
         name for name, serial in cfg.cameras.items() if int(serial) in stereo_set
     ]
-    try:
+    if depth:
         from ..video.depth_specs import apply_depth_specs
 
         apply_depth_specs(specs, depth_slots)
-    except NotImplementedError:
-        # The depth branch is not built yet: stream video only.
-        pass
 
     relay = VideoRelayProcess(specs)
     if not relay.has_sources:
@@ -600,6 +603,7 @@ async def _run_jelly_only(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> Non
     arbiter = _make_arbiter(cfg, jelly, snap, has_arms=False)
     server = VRServer(cfg.vr_server)
     server.set_mode("teleop")
+    _install_vr_routes(server)
     arbiter.bind(None, server)
     # headset_frame is thread-safe, and a frame.reset stops the base; with no
     # arms there is no reset trajectory to wait out (resetting stays False).
@@ -621,6 +625,92 @@ async def _run_jelly_only(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> Non
             await asyncio.to_thread(imu_src.close)
         await jelly.disable()
         feed.clear_history()
+
+
+def _install_vr_routes(server: Any) -> None:
+    """Serve the 3D scene and the lidar (map, navigation) on the VR port too.
+
+    The headset reaches the VR port over USB and Funnel as well as the LAN.
+    Best-effort: without the serve stack the headset just shows no scene.
+    """
+    try:
+        from ..serve.sockets import install_vr_routes
+
+        install_vr_routes(server)
+    except Exception as exc:  # noqa: BLE001 - the headset still drives the arms
+        _logger.warning("teleop: the headset won't get the 3D scene (%s)", exc)
+
+
+def _session_urdf(cfg: TeleopCmdConfig) -> str | None:
+    """This session's robot URDF, for the 3D scene (None when unknown)."""
+    from ..constants import AxolModel, urdf_path
+
+    model = cfg.kinematics.robot_model
+    if model is None:
+        return None
+    try:
+        mobile = AxolModel(model) is AxolModel.MOBILE
+        return str(
+            urdf_path(
+                model,
+                gripper=(cfg.kinematics.gripper or cfg.axol.gripper)
+                if mobile
+                else "parallel",
+                jelly=(cfg.kinematics.jelly_design or cfg.jelly.design)
+                if mobile
+                else "standard",
+            )
+        )
+    except (ValueError, KeyError):
+        return None
+
+
+def _with_urdf(sources: list[Any], urdf: str | None) -> list[Any]:
+    """Name the session's URDF in each depth source (the scene poses with it)."""
+    if urdf is None:
+        return list(sources)
+    return [
+        dataclasses.replace(s, shm_meta={**(s.shm_meta or {}), "urdf": urdf})
+        for s in sources
+    ]
+
+
+def _start_sim_scene(
+    cfg: TeleopCmdConfig, arbiter: "TeleopArbiter", owner: object
+) -> None:
+    """Simulated depth (and on the parcel Jelly, a simulated lidar) for ``--sim``.
+
+    The sim robot starts at :data:`~almond_axol.nav.sim.TELEOP_START` in
+    :func:`~almond_axol.nav.sim.teleop_world`, facing a table. The head
+    camera renders that room into the 3D scene; on the parcel Jelly (the one
+    Jelly with a lidar) the lidar scans the same room, so the scene and the
+    lidar map line up. Undo with :func:`_stop_sim_scene`.
+    """
+    from ..constants import AxolModel, normalize_jelly_design
+    from ..nav.sim import TELEOP_START, teleop_world
+    from ..scene import feed
+    from ..scene.sim import sim_spec
+
+    mobile = (
+        cfg.kinematics.robot_model is not None
+        and AxolModel(cfg.kinematics.robot_model) is AxolModel.MOBILE
+    )
+    design = normalize_jelly_design(cfg.kinematics.jelly_design or cfg.jelly.design)
+    if mobile and design == "parcel" and arbiter.sim_jelly is not None:
+        from ..serve.lidar_link import set_sim_lidar
+
+        set_sim_lidar(
+            owner, arbiter.base_pose, world=teleop_world(), origin=TELEOP_START
+        )
+        _logger.info("teleop: simulated lidar on the parcel Jelly")
+    spec = sim_spec("overhead", world="teleop", origin=list(TELEOP_START))
+    feed.set_depth_sources(owner, _with_urdf([spec], _session_urdf(cfg)))
+
+
+def _stop_sim_scene(owner: object) -> None:
+    from ..serve.lidar_link import clear_sim_lidar
+
+    clear_sim_lidar(owner)
 
 
 async def _run(cfg: TeleopCmdConfig) -> None:
@@ -766,6 +856,7 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         jelly=jelly,
         arbiter=arbiter,
     )
+    _install_vr_routes(teleop.vr_server)
     progress.plan(
         ["headset", "arms"]
         + (["jelly"] if jelly is not None else [])
@@ -787,8 +878,12 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
     owner = object()
     head = start_preview(owner, cfg) if not cfg.sim else False
     try:
+        if cfg.sim:
+            _start_sim_scene(cfg, arbiter, owner)
         await _run_teleop(cfg, teleop, jelly, arbiter, owner, head)
     finally:
+        if cfg.sim:
+            _stop_sim_scene(owner)
         camera_preview.clear(owner)
         feed.clear(owner)
         feed.clear_history()
@@ -814,7 +909,9 @@ async def _run_teleop(
         stereo_set = await asyncio.to_thread(_stereo_serials_for, cfg)
         relay = None
         try:
-            relay = await asyncio.to_thread(_start_video_relay, cfg, stereo_set)
+            relay = await asyncio.to_thread(
+                functools.partial(_start_video_relay, cfg, stereo_set, depth=True)
+            )
         finally:
             if head:
                 report_preview(owner, cfg, relay, stereo_set)
@@ -827,7 +924,11 @@ async def _run_teleop(
             )
             depth = getattr(relay, "depth_sources", None)
             if depth:
-                feed.set_depth_sources(owner, depth)
+                feed.set_depth_sources(owner, _with_urdf(depth, _session_urdf(cfg)))
+                _logger.info(
+                    "teleop: 3D scene from %s",
+                    ", ".join(f"{d.slot} ({d.model_name})" for d in depth),
+                )
         else:
             cameras = await asyncio.to_thread(_connect_zed_cameras, cfg, stereo_set)
             _register_zed_video(teleop, cameras)

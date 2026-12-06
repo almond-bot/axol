@@ -253,17 +253,23 @@ class SimLidarSource:
     origin: tuple[float, float, float]
     mount: LidarMount
 
+    def local_pose(self) -> np.ndarray:
+        """``T_start_base``: the base's 4x4 pose from its start."""
+        from ..nav.geometry import planar_matrix
+
+        raw = self.pose()
+        if raw is None:
+            return np.eye(4)
+        if hasattr(raw, "yaw"):
+            return planar_matrix(float(raw.x), float(raw.y), float(raw.yaw))
+        arr = np.asarray(raw, float)
+        return arr if arr.shape == (4, 4) else planar_matrix(*arr.reshape(3))
+
     def world_pose(self) -> Any:
         """The base's ``Pose2D`` in the simulated room."""
         from ..nav.geometry import planar_matrix, pose2d
 
-        raw = self.pose()
-        if hasattr(raw, "yaw"):
-            local = planar_matrix(float(raw.x), float(raw.y), float(raw.yaw))
-        else:
-            arr = np.asarray(raw, float)
-            local = arr if arr.shape == (4, 4) else planar_matrix(*arr.reshape(3))
-        return pose2d(planar_matrix(*self.origin) @ local)
+        return pose2d(planar_matrix(*self.origin) @ self.local_pose())
 
 
 _sim_lock = threading.Lock()
@@ -881,6 +887,12 @@ class LidarHub:
         try:
             if self._map_update and source is not None:
                 self._map = self._map_factory(self._mount.copy(), source, update=True)
+            elif source is None and self._stream_source is not None:
+                # A simulated lidar: start the new map where the sim base is,
+                # so the map frame is the sim's odometry frame (and lines up
+                # with the simulated depth cameras).
+                start = self._stream_source.local_pose()
+                self._map = self._map_factory(self._mount.copy(), source, start=start)
             else:
                 self._map = self._map_factory(self._mount.copy(), source)
         except Exception as exc:  # noqa: BLE001 - surfaced to the viewer

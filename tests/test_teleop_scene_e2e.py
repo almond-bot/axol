@@ -1,0 +1,303 @@
+"""Sim Teleop on the parcel Jelly, end to end: scene, lidar map, pick, navigation.
+
+What ``axol teleop --sim`` sets up for the 3D scene (``cli/teleop.py``'s
+``_start_sim_scene``: a simulated lidar plus a simulated head depth camera in
+one room) is served through the real lidar and scene hubs and their sockets,
+with the scene worker in a thread. The checks are the ones an operator relies
+on: the fused scene lands on the room's real surfaces, so it lines up with the
+lidar map; a pick on the table hits it; a path preview plans on a saved map;
+and stopping Teleop drops the scene and the simulated lidar.
+
+No sockets are bound (the app runs in a TestClient), so this can run in
+parallel with anything.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+pytest.importorskip("small_gicp")
+
+from fastapi import FastAPI, WebSocket  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from almond_axol.cli import teleop as teleop_cli  # noqa: E402
+from almond_axol.cli.config import TeleopCmdConfig  # noqa: E402
+from almond_axol.lidar.config import LidarConfig  # noqa: E402
+from almond_axol.nav.geometry import planar_matrix  # noqa: E402
+from almond_axol.nav.sim import TABLE_HEIGHT, TELEOP_START, teleop_world  # noqa: E402
+from almond_axol.scene import feed  # noqa: E402
+from almond_axol.scene import protocol as scn  # noqa: E402
+from almond_axol.scene.posing import RobotPoser  # noqa: E402
+from almond_axol.scene.worker import SceneWorkerHandle  # noqa: E402
+from almond_axol.serve import lidar_link  # noqa: E402
+from almond_axol.serve.lidar_link import LidarHub  # noqa: E402
+from almond_axol.serve.scene_link import SceneHub  # noqa: E402
+from almond_axol.serve.sockets import lidar_socket, scene_socket  # noqa: E402
+
+# The table in teleop_world(), in the world frame: centre, half sizes.
+_TABLE_X = TELEOP_START[0] + 0.7
+_TABLE_Y = TELEOP_START[1]
+_TABLE_HALF = (0.35, 0.6)
+_WORLD_FROM_START = planar_matrix(*TELEOP_START)
+
+
+def _sim_cfg() -> TeleopCmdConfig:
+    cfg = TeleopCmdConfig(sim=True)
+    cfg.kinematics.robot_model = "mobile"
+    cfg.kinematics.jelly_design = "parcel"
+    return cfg
+
+
+_CFG = _sim_cfg()
+
+
+class _SimArbiter:
+    """The bits of the Teleop arbiter the sim scene reads: the sim base pose."""
+
+    def __init__(self) -> None:
+        self.pose = (0.0, 0.0, 0.0)
+        self.sim_jelly = object()
+
+    def base_pose(self) -> tuple[float, float, float]:
+        return self.pose
+
+
+def _to_world(points: np.ndarray) -> np.ndarray:
+    return points @ _WORLD_FROM_START[:3, :3].T + _WORLD_FROM_START[:3, 3]
+
+
+def _on_table(xy: np.ndarray, margin: float = 0.06) -> np.ndarray:
+    return (np.abs(xy[:, 0] - _TABLE_X) <= _TABLE_HALF[0] + margin) & (
+        np.abs(xy[:, 1] - _TABLE_Y) <= _TABLE_HALF[1] + margin
+    )
+
+
+def _wall_distance(xy: np.ndarray) -> np.ndarray:
+    """Each point's distance to the nearest wall or box side of the room (m)."""
+    walls = np.array([[w.x1, w.y1, w.x2, w.y2] for w in teleop_world().walls])
+    a, b = walls[:, :2], walls[:, 2:]
+    ab = b - a
+    t = np.einsum("pk,wk->pw", xy, ab) - np.einsum("wk,wk->w", a, ab)
+    t = np.clip(t / np.maximum(np.einsum("wk,wk->w", ab, ab), 1e-12), 0.0, 1.0)
+    closest = a[None] + t[..., None] * ab[None]
+    return np.min(np.linalg.norm(xy[:, None, :] - closest, axis=2), axis=1)
+
+
+def _publish_robot(stop: threading.Event) -> None:
+    """What Teleop publishes while it runs: arm joints every tick, the base
+    pose from odometry (the sim Jelly stands still at its start)."""
+    q = np.zeros(8)
+    tick = 0
+    while not stop.is_set():
+        now = feed.now()
+        feed.publish_joints(now, q, q, 1.0)
+        if tick % 5 == 0:
+            feed.publish_base(now, np.eye(4), "odometry", 0)
+        tick += 1
+        stop.wait(0.01)
+
+
+@pytest.fixture
+def sim_teleop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[TestClient, SceneHub, LidarHub]]:
+    monkeypatch.setenv("ALMOND_HOME", str(tmp_path))
+    cfg = _sim_cfg()
+    owner = object()
+    feed.clear_history()
+    teleop_cli._start_sim_scene(cfg, _SimArbiter(), owner)  # noqa: SLF001
+    stop = threading.Event()
+    publisher = threading.Thread(target=_publish_robot, args=(stop,), daemon=True)
+    publisher.start()
+
+    lidar = LidarHub(load_config=LidarConfig, linger=0.2, retry=0.1)
+    scene = SceneHub(
+        lidar=lidar,
+        worker_factory=lambda: SceneWorkerHandle(mode="thread"),
+        tick=0.05,
+        linger=0.2,
+    )
+    app = FastAPI()
+
+    @app.websocket("/api/scene/ws")
+    async def scene_route(ws: WebSocket) -> None:
+        await scene_socket(ws, scene, dict(ws.query_params))
+
+    @app.websocket("/api/lidar/ws")
+    async def lidar_route(ws: WebSocket) -> None:
+        await lidar_socket(ws, lidar, dict(ws.query_params))
+
+    try:
+        with TestClient(app) as client:
+            yield client, scene, lidar
+    finally:
+        stop.set()
+        publisher.join(2.0)
+        teleop_cli._stop_sim_scene(owner)  # noqa: SLF001
+        feed.clear(owner)
+        feed.clear_history()
+        scene.shutdown()
+        lidar.shutdown()
+
+
+def _read(ws: Any, until: Callable[[Any], bool], timeout: float) -> Any:
+    """Read messages (bytes or parsed JSON) until ``until(message)``."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        msg = ws.receive()
+        data = msg.get("bytes")
+        item = data if data is not None else json.loads(msg.get("text") or "null")
+        if until(item):
+            return item
+    raise AssertionError("timed out waiting for a message")
+
+
+def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
+    sim_teleop: tuple[TestClient, SceneHub, LidarHub],
+) -> None:
+    client, scene, _lidar = sim_teleop
+    chunks: dict[tuple[int, int, int], np.ndarray] = {}
+    status: dict[str, Any] = {}
+    cameras: list[dict[str, Any]] = []
+
+    def collect(item: Any) -> bool:
+        if isinstance(item, bytes):
+            c = scn.decode_chunk(item)
+            if c.flags & scn.FLAG_REPLACE_ALL:
+                chunks.clear()
+            key = (c.cx, c.cy, c.cz)
+            if c.flags & scn.FLAG_DELETE_CHUNK or not len(c.idx):
+                chunks.pop(key, None)
+            else:
+                chunks[key] = scn.chunk_points(c)
+        elif isinstance(item, dict):
+            if item.get("type") == "status":
+                status.update(item)
+            elif item.get("type") == "cameras":
+                cameras[:] = item["items"]
+        if status.get("frame") != "map" or not cameras or not chunks:
+            return False
+        pts = np.concatenate(list(chunks.values()))
+        top = pts[np.abs(pts[:, 2] - TABLE_HEIGHT) < 0.03]
+        return len(top) > 200
+
+    with client.websocket_connect("/api/scene/ws") as ws:
+        _read(ws, collect, 40.0)
+        assert status["state"] == "live" and status["mapEpoch"] is not None
+        assert status["pose"]["source"] == "lidar"
+        assert status["sessionS"] > 0
+        (camera,) = status["cameras"]
+        assert camera["slot"] == "overhead" and camera["state"] == "live"
+
+        # The fused table top lands on the simulated table: the scene's map
+        # frame is the room's frame moved to the robot's start.
+        world = _to_world(np.concatenate(list(chunks.values())))
+        top = world[np.abs(world[:, 2] - TABLE_HEIGHT) < 0.03]
+        assert _on_table(top[:, :2]).mean() > 0.95
+        items = world[world[:, 2] > TABLE_HEIGHT + 0.04]
+        assert len(items) and _on_table(items[:, :2]).mean() > 0.95
+
+        # Pick straight down the head camera's view: it hits the table or an
+        # item on it, facing back up at the camera.
+        m = np.asarray(cameras[0]["m"], float).reshape(3, 4)
+        origin, direction = m[:, 3], m[:, 2]
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "pick",
+                    "seq": 5,
+                    "origin": origin.tolist(),
+                    "dir": direction.tolist(),
+                }
+            )
+        )
+        reply = _read(
+            ws, lambda d: isinstance(d, dict) and d.get("type") == "pick", 10.0
+        )
+        assert reply["seq"] == 5 and reply["hit"] is not None
+        hit = _to_world(np.asarray([reply["hit"]["point"]], float))[0]
+        assert _on_table(hit[None, :2])[0]
+        assert TABLE_HEIGHT - 0.03 < hit[2] < TABLE_HEIGHT + 0.2
+        assert np.dot(reply["hit"]["normal"], direction) < 0
+        # T_torso_scene places the torso (the URDF's root) where the robot is:
+        # at its start, lift raised.
+        T = np.eye(4)
+        T[:3] = np.asarray(reply["T_torso_scene"], float).reshape(3, 4)
+        poser = RobotPoser.from_urdf(teleop_cli._session_urdf(_CFG))  # noqa: SLF001
+        expected = poser.base_from("root", lift_raised=1.0)
+        assert np.allclose(np.linalg.inv(T), expected, atol=0.02)
+
+    # The lidar map is in the same frame: its walls are the room's walls.
+    with client.websocket_connect("/api/lidar/ws?map=1&points=2000") as ws:
+        maps: list[np.ndarray] = []
+
+        def map_points(item: Any) -> bool:
+            if isinstance(item, bytes) and item[:4] == b"LDM1":
+                n = int.from_bytes(item[12:16], "little")
+                xyz = np.frombuffer(item, np.int16, n * 3, 16).reshape(-1, 3) / 100.0
+                maps.append(xyz)
+            return sum(len(p) for p in maps) > 2000
+
+        _read(ws, map_points, 20.0)
+        world = _to_world(np.concatenate(maps))
+        tall = world[(world[:, 2] > 1.0) & (world[:, 2] < 2.5)]
+        assert len(tall) > 200
+        assert np.median(_wall_distance(tall[:, :2])) < 0.06
+
+        # Save the map, drive on it, and preview a path (no motion).
+        ws.send_text(json.dumps({"type": "save-map", "name": "e2e", "overwrite": True}))
+        _read(
+            ws,
+            lambda d: isinstance(d, dict)
+            and d.get("type") == "status"
+            and ((d.get("map") or {}).get("save") or {}).get("state") == "saved",
+            20.0,
+        )
+        ws.send_text(json.dumps({"type": "map-source", "source": "e2e"}))
+        located = _read(
+            ws,
+            lambda d: isinstance(d, dict)
+            and d.get("type") == "pose"
+            and d.get("state") == "ok",
+            30.0,
+        )
+        assert math.hypot(located["m"][3], located["m"][7]) < 0.1
+        ws.send_text(
+            json.dumps(
+                {"type": "nav-preview", "seq": 2, "target": {"x": -0.6, "y": 0.0}}
+            )
+        )
+        preview = _read(
+            ws,
+            lambda d: isinstance(d, dict) and d.get("type") == "nav-preview",
+            10.0,
+        )
+        assert preview["ok"] and preview["seq"] == 2, preview
+        assert np.allclose(preview["path"][-1], [-0.6, 0.0], atol=0.05)
+        assert preview["length"] > 0.5
+
+    # Stopping Teleop drops the scene worker and the simulated lidar.
+    sources_owner = feed._sources_owner  # noqa: SLF001
+    teleop_cli._stop_sim_scene(sources_owner)  # noqa: SLF001
+    feed.clear(sources_owner)
+    assert lidar_link.sim_lidar() is None
+    with client.websocket_connect("/api/scene/ws") as ws:
+        off = _read(
+            ws,
+            lambda d: isinstance(d, dict)
+            and d.get("type") == "status"
+            and d.get("state") == "off",
+            10.0,
+        )
+        assert off["sessionS"] is None
+    assert scene._worker is None  # noqa: SLF001
