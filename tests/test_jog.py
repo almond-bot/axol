@@ -806,8 +806,8 @@ class JogSessionTest(unittest.TestCase):
 
     def test_execute_refuses_a_plan_the_arm_has_moved_away_from(self) -> None:
         stale = self.session.plan("left", [0.3, 0.2, 0.1], QUAT)
-        with self.session._lock:
-            self.session._command[0] += 0.1
+        with self.session.controller._lock:
+            self.session.controller._command[0] += 0.1
         with self.assertRaisesRegex(JogError, "moved after this plan"):
             self.session.execute(stale["id"])
 
@@ -1028,19 +1028,22 @@ class JogAutopilotTest(unittest.TestCase):
         # messages for a few hundred ms: stop the wheels, keep the goal.
         session = JogSession(HardwareBackend(_FakeAxol(), _FakeJelly()), _FakePlanner)
         pilot = _FakeAutopilot((0.2, 0.0, 0.0))
-        session._autopilot = pilot
-        self.assertEqual(session._base_command(_IDLE, 0.0), ((0.2, 0.0, 0.0, 0), True))
-        self.assertEqual(session._base_command(None, 0.1), (None, False))
+        session.controller._autopilot = pilot
         self.assertEqual(
-            session._base_command(None, 0.1 + NAV_LINK_GRACE_S / 2), (None, False)
+            session.controller.base_command(_IDLE, 0.0), ((0.2, 0.0, 0.0, 0), True)
+        )
+        self.assertEqual(session.controller.base_command(None, 0.1), (None, False))
+        self.assertEqual(
+            session.controller.base_command(None, 0.1 + NAV_LINK_GRACE_S / 2),
+            (None, False),
         )
         self.assertTrue(pilot.navigating)
         # The page is back: the drive resumes and the gap starts over.
-        self.assertEqual(session._base_command(_IDLE, 0.7)[1], True)
-        self.assertEqual(session._base_command(None, 1.0), (None, False))
+        self.assertEqual(session.controller.base_command(_IDLE, 0.7)[1], True)
+        self.assertEqual(session.controller.base_command(None, 1.0), (None, False))
         self.assertTrue(pilot.navigating)
         # Gone for longer than the grace: navigation gives up its goal.
-        session._base_command(None, 1.0 + NAV_LINK_GRACE_S + 0.01)
+        session.controller.base_command(None, 1.0 + NAV_LINK_GRACE_S + 0.01)
         self.assertFalse(pilot.navigating)
         self.assertEqual(pilot.messages, ["Stopped: the page lost its link to Jog."])
 
@@ -1066,7 +1069,7 @@ class JogAutopilotTest(unittest.TestCase):
             session.set_autopilot(pilot)
             # No page connected: a dead source stops navigation (once the
             # grace for a flaky link is over; shortened here).
-            with patch("almond_axol.jog.session.NAV_LINK_GRACE_S", 0.2):
+            with patch("almond_axol.jog.controller.NAV_LINK_GRACE_S", 0.2):
                 self.assertTrue(_wait(lambda: not pilot.navigating))
             self.assertEqual(
                 pilot.messages, ["Stopped: the page lost its link to Jog."]
@@ -1109,9 +1112,9 @@ class JogAutopilotTest(unittest.TestCase):
         session.set_autopilot(second)
         self.assertEqual(first.messages, ["Stopped: another goal took over."])
         session.clear_autopilot(first)  # not the one steering: no change
-        self.assertIs(session._autopilot, second)
+        self.assertIs(session.controller._autopilot, second)
         session.clear_autopilot(second)
-        self.assertIsNone(session._autopilot)
+        self.assertIsNone(session.controller._autopilot)
 
 
 class HardwareBackendTest(unittest.TestCase):

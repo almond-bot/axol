@@ -264,6 +264,23 @@ class RightStickLock:
         self.axis = None if centred else "blocked"
 
 
+def snap_to_axes(vx: float, vy: float, degrees: float) -> tuple[float, float]:
+    """Snap a translation within ``degrees`` of an axis onto it (``jelly.rs``).
+
+    The same snap the Rust core applies with ``axis_snap_deg``, for a caller
+    that opens Jelly with the core's snap off and snaps some commands itself.
+    """
+    if degrees > 0.0 and (vx != 0.0 or vy != 0.0):
+        heading = math.atan2(vy, vx)
+        quarter = math.pi / 2.0
+        near = round(heading / quarter) * quarter
+        if abs(heading - near) <= math.radians(degrees):
+            magnitude = math.hypot(vx, vy)
+            vx = magnitude * math.cos(near)
+            vy = magnitude * math.sin(near)
+    return vx, vy
+
+
 def mix(
     vx: float, vy: float, wz: float, max_speed: float, turn_scale: float
 ) -> list[float]:
@@ -968,9 +985,30 @@ class Jelly:
         self._target_time = time.monotonic()
 
     def apply_vr_frame(  # noqa: ANN001
-        self, frame, resetting: bool = False, box_mode: bool = False
+        self,
+        frame,
+        resetting: bool = False,
+        box_mode: bool = False,
+        *,
+        snap_deg: float = 0.0,
     ) -> None:
         """Map a headset :class:`~almond_axol.vr.models.VRFrame` to a command.
+
+        Latches what :meth:`vr_command` maps the frame to. ``snap_deg`` snaps
+        the translation onto an axis here (:func:`snap_to_axes`), for a Jelly
+        opened with the core's own snap off.
+        """
+        command = self.vr_command(frame, resetting=resetting, box_mode=box_mode)
+        if command is None:
+            return
+        vx, vy, wz, lift = command
+        vx, vy = snap_to_axes(vx, vy, snap_deg)
+        self.set_command(vx, vy, wz, lift)
+
+    def vr_command(  # noqa: ANN001
+        self, frame, *, resetting: bool = False, box_mode: bool = False
+    ) -> tuple[float, float, float, int] | None:
+        """The ``(vx, vy, wz, lift)`` a headset frame asks for, or None.
 
         The single source of truth for the VR control mapping, shared by
         plain teleop (``VRTeleop``) and data collection (``AxolVRTeleop``) so
@@ -997,24 +1035,24 @@ class Jelly:
                        base doesn't creep during the return to rest.
             box_mode:  True while the teleop session is in box mode.
 
-        Thread-safe (only latches the target); staleness is handled by the
-        command task, so a dead frame stream times out to a full stop. Only a
-        *new* frame counts as a live source: call this from the server's
-        on-frame callback, once per received frame. The same frame object
-        handed over again (a poller re-reading the latest frame after the
-        headset went quiet) is ignored rather than refreshing the deadline —
-        that would be a stale command dressed up as a fresh one.
+        Returns None for a frame already mapped. Call it from the VR thread
+        only (the right-stick lock is not locked). Only a *new* frame counts
+        as a live source: call this from the server's on-frame callback, once
+        per received frame. The same frame object handed over again (a poller
+        re-reading the latest frame after the headset went quiet) is ignored
+        rather than refreshing the deadline — that would be a stale command
+        dressed up as a fresh one. Staleness is the latching side's job: a
+        dead frame stream times out to a full stop.
         """
         if frame is self._last_vr_frame:
-            return
+            return None
         self._last_vr_frame = frame
         dz = self._config.deadzone
         rx = float(getattr(frame, "r_stick_x", 0.0))
         ry = float(getattr(frame, "r_stick_y", 0.0))
         if resetting or frame.reset:
             self._right_stick.block(rx, ry, dz)
-            self.set_command(0.0, 0.0, 0.0, STOP)
-            return
+            return (0.0, 0.0, 0.0, STOP)
         if box_mode:
             # A push begun on the width stick must not carry over into the
             # lift when box mode ends: wait for the stick to centre first.
@@ -1043,7 +1081,7 @@ class Jelly:
             dz,
             self._config.stick_expo,
         )
-        self.set_command(vx, vy, wz, lift)
+        return (vx, vy, wz, lift)
 
     def feed_yaw_rate(self, rate: float) -> None:
         """Latch an external yaw-rate sample (rad/s, CCW positive from above).
