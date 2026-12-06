@@ -94,7 +94,7 @@ import {
   type SessionInfo,
 } from "@/lib/supervisor"
 
-const JogViewer = lazy(() => import("@/components/jog/jog-viewer"))
+const JogViewer = lazy(() => import("@/components/teleop/teleop-viewer"))
 
 const JOINT_LABELS = [
   "Shoulder 1",

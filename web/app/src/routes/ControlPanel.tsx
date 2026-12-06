@@ -209,7 +209,7 @@ function parseControlPath(pathname: string): { view: ControlView | null; rest: s
 const SIM_ROBOT_KEY = "axolSimRobot"
 
 // Jog's 3D view and controls, loaded only when Jog is open.
-const JogWorkspace = lazy(() => import("@/components/jog/jog-workspace"))
+const JogWorkspace = lazy(() => import("@/components/teleop/teleop-workspace"))
 // The Sensors page's map, scan and cameras, loaded only when it is open.
 const SensorsWorkspace = lazy(() => import("@/components/sensors/sensors-workspace"))
 
