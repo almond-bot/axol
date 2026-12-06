@@ -289,7 +289,12 @@ Log in to HuggingFace on the robot first. Run this as the user who installed Axo
 /opt/axol/uv/tools/almond-axol/bin/hf auth login
 ```
 
-If `hf` is on your `PATH`, `hf auth login` works too. The session checks the login when it starts. If the login is missing, rejected or read-only, the session stops and the error says what to fix.
+If `hf` is on your `PATH`, `hf auth login` works too. When the session starts, it checks the login and the **Repo ID**. The session stops, and the error says what to fix, if:
+
+- the login is missing, rejected or read-only.
+- the HuggingFace Hub doesn't accept the **Repo ID**. A Hub repo ID uses letters, numbers, `-`, `_` and `.`, with no spaces and at most one `/` (for example `my-team/task_1`).
+
+A **Repo ID** with spaces works for a dataset you keep on the robot.
 
 ## Mix Axol and Mantis episodes
 
