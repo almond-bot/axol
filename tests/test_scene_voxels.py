@@ -1,0 +1,212 @@
+"""The fused voxel scene: insertion, projective carving, versions, LOD, picking."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from almond_axol.scene.protocol import (
+    FLAG_DELETE_CHUNK,
+    FLAG_REPLACE_ALL,
+    chunk_points,
+    decode_chunk,
+)
+from almond_axol.scene.voxels import ChunkedScene, downsample
+
+W, H = 160, 100
+K = (80.0, 80.0, (W - 1) / 2, (H - 1) / 2)
+
+# A camera at the origin looking along world +x: optical x = world -y,
+# optical y = world -z, optical z = world +x.
+LOOK_X = np.array(
+    [[0, 0, 1, 0], [-1, 0, 0, 0], [0, -1, 0, 0], [0, 0, 0, 1]], dtype=float
+)
+
+
+def _wall(depth: float = 2.0) -> np.ndarray:
+    return np.full((H, W), depth, np.float32)
+
+
+def _rgb(color: tuple[int, int, int] = (200, 100, 50)) -> np.ndarray:
+    img = np.zeros((H, W, 3), np.uint8)
+    img[:] = color
+    return img
+
+
+def _points(scene: ChunkedScene) -> np.ndarray:
+    pts = [chunk_points(decode_chunk(m)) for m in scene.snapshot() if decode_chunk(m).n]
+    return np.concatenate(pts) if pts else np.zeros((0, 3))
+
+
+def test_a_wall_lands_at_its_depth_with_its_color() -> None:
+    scene = ChunkedScene()
+    stats = scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 1.0)
+    assert stats.inserted == W * H
+    assert scene.voxel_count > 1000
+    pts = _points(scene)
+    assert np.all(np.abs(pts[:, 0] - 2.0) <= 0.02)
+    msgs = [decode_chunk(m) for m in scene.snapshot()]
+    colors = np.concatenate([m.rgb for m in msgs])
+    assert np.all(colors == (200, 100, 50))
+    assert all((m.seen == 1).all() for m in msgs)
+
+
+def test_depth_outside_the_range_or_missing_adds_nothing() -> None:
+    scene = ChunkedScene()
+    depth = _wall(2.0)
+    depth[:, :80] = 0.0
+    depth[:10] = np.nan
+    depth[-10:] = 9.0
+    stats = scene.integrate(depth, _rgb(), K, LOOK_X, 0.0, max_range=4.0)
+    assert stats.inserted == 80 * 80
+    pts = _points(scene)
+    # Only the image's right half (world -y) was valid.
+    assert pts[:, 1].max() < 0.05
+
+
+def test_colors_average_up_to_the_weight_cap() -> None:
+    scene = ChunkedScene()
+    scene.integrate(_wall(), _rgb((0, 0, 0)), K, LOOK_X, 0.0)
+    scene.integrate(_wall(), _rgb((200, 200, 200)), K, LOOK_X, 1.0)
+    rgb = np.concatenate([decode_chunk(m).rgb for m in scene.snapshot()])
+    assert abs(float(rgb.mean()) - 100) < 2
+    for i in range(20):
+        scene.integrate(_wall(), _rgb((200, 200, 200)), K, LOOK_X, 2.0 + i)
+    rgb = np.concatenate([decode_chunk(m).rgb for m in scene.snapshot()])
+    assert rgb.mean() > 190
+
+
+def test_new_data_carves_away_an_object_that_moved() -> None:
+    scene = ChunkedScene()
+    depth = _wall(2.0)
+    depth[30:70, 50:110] = 1.0  # a box 1 m away in front of the wall
+    for i in range(4):
+        scene.integrate(depth, _rgb(), K, LOOK_X, float(i))
+    pts = _points(scene)
+    assert (np.abs(pts[:, 0] - 1.0) < 0.03).sum() > 500
+    # The box is gone: the camera now sees the wall through where it was.
+    removed = 0
+    for i in range(4, 12):
+        removed += scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, float(i)).removed
+    pts = _points(scene)
+    assert (np.abs(pts[:, 0] - 1.0) < 0.03).sum() == 0
+    assert removed > 500
+    assert (np.abs(pts[:, 0] - 2.0) <= 0.02).sum() > 1000
+
+
+def test_missing_depth_and_space_behind_the_surface_are_not_carved() -> None:
+    scene = ChunkedScene()
+    depth = _wall(2.0)
+    depth[30:70, 50:110] = 1.0
+    for i in range(4):
+        scene.integrate(depth, _rgb(), K, LOOK_X, float(i))
+    before = scene.voxel_count
+    # No depth at all where the box is: nothing about it is known.
+    holes = _wall(2.0)
+    holes[25:75, 45:115] = 0.0
+    for i in range(6):
+        scene.integrate(holes, _rgb(), K, LOOK_X, 10.0 + i)
+    assert scene.voxel_count == before
+    # A nearer surface in front of everything doesn't clear what's behind it.
+    for i in range(6):
+        scene.integrate(_wall(0.5), _rgb(), K, LOOK_X, 20.0 + i)
+    pts = _points(scene)
+    assert (np.abs(pts[:, 0] - 1.0) < 0.03).sum() > 500
+
+
+def test_changed_chunks_get_new_versions_and_emptied_ones_are_deleted() -> None:
+    scene = ChunkedScene()
+    depth = _wall(2.0)
+    depth[30:70, 50:110] = 1.0
+    scene.integrate(depth, _rgb(), K, LOOK_X, 0.0)
+    changed, deleted = scene.take_dirty()
+    assert changed and not deleted
+    versions = {k: scene.version_of(k) for k in changed}
+    assert len(set(versions.values())) == len(versions)
+    assert scene.take_dirty() == ([], [])
+    scene.integrate(depth, _rgb(), K, LOOK_X, 1.0)
+    changed2, _ = scene.take_dirty()
+    assert set(changed2) == set(changed)
+    assert all(scene.version_of(k) > versions[k] for k in changed2)
+    # Clear the box: its chunks (which held only the box) are deleted.
+    box_keys = {k for k in changed if k[0] == 1}
+    for i in range(6):
+        scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 2.0 + i)
+    _changed, deleted = scene.take_dirty()
+    assert box_keys and box_keys <= set(deleted)
+    msg = decode_chunk(scene.encode(next(iter(box_keys))))
+    assert msg.delete_chunk and msg.n == 0
+
+
+def test_snapshot_starts_with_replace_all_and_holds_every_cell() -> None:
+    scene = ChunkedScene()
+    assert (
+        decode_chunk(scene.snapshot()[0]).flags == FLAG_REPLACE_ALL | FLAG_DELETE_CHUNK
+    )
+    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 0.0)
+    msgs = [decode_chunk(m) for m in scene.snapshot()]
+    assert msgs[0].replace_all and not any(m.replace_all for m in msgs[1:])
+    assert sum(m.n for m in msgs) == scene.voxel_count
+    assert all(m.epoch == scene.epoch for m in msgs)
+    scene.clear()
+    assert scene.voxel_count == 0 and scene.epoch == 2
+
+
+def test_lod1_averages_two_by_two_by_two_cells() -> None:
+    idx = np.array([0, 1, 32, 33, 1024, 1025, 1056, 1057, 2], np.uint16)
+    rgb = np.array([[0, 0, 0]] * 4 + [[200, 100, 40]] * 4 + [[9, 9, 9]], np.uint8)
+    seen = np.array([1, 2, 3, 4, 5, 6, 7, 8, 30], np.uint16)
+    i1, c1, s1 = downsample(idx, rgb, seen)
+    assert list(i1) == [0, 1]
+    assert list(c1[0]) == [100, 50, 20]
+    assert list(s1) == [8, 30]
+    scene = ChunkedScene()
+    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 3.0)
+    lod0 = [decode_chunk(m) for m in scene.snapshot(0)]
+    lod1 = [decode_chunk(m) for m in scene.snapshot(1)]
+    assert all(m.lod == 1 for m in lod1)
+    assert 0 < sum(m.n for m in lod1) < sum(m.n for m in lod0)
+    assert {m.key for m in lod0} == {m.key for m in lod1}
+
+
+def test_the_voxel_budget_evicts_the_oldest_chunks() -> None:
+    scene = ChunkedScene(max_voxels=12_000)
+    first = scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 0.0)
+    assert first.inserted
+    first_keys = set(scene.keys())
+    turned = LOOK_X.copy()
+    turned[:3, 3] = [0.0, 10.0, 0.0]
+    scene.integrate(_wall(2.0), _rgb(), K, turned, 5.0)
+    assert scene.voxel_count <= 12_000
+    _changed, deleted = scene.take_dirty()
+    assert first_keys & set(deleted)
+
+
+def test_pick_hits_the_surface_with_a_normal_toward_the_viewer() -> None:
+    scene = ChunkedScene()
+    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 0.0)
+    hit = scene.pick(np.array([0.0, 0.0, 0.0]), np.array([1.0, 0.05, 0.05]))
+    assert hit is not None
+    assert hit.point[0] == pytest.approx(2.0, abs=0.03)
+    np.testing.assert_allclose(hit.normal, [-1, 0, 0], atol=0.1)
+    assert scene.pick(np.zeros(3), np.array([-1.0, 0, 0])) is None
+    assert scene.pick(np.zeros(3), np.zeros(3)) is None
+
+
+def test_saved_arrays_load_back_as_old_cells() -> None:
+    scene = ChunkedScene()
+    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 40.0)
+    data = scene.to_arrays()
+    other = ChunkedScene()
+    other.from_arrays(data)
+    assert other.voxel_count == scene.voxel_count
+    msgs = [decode_chunk(m) for m in other.snapshot()]
+    assert all((m.seen == 0).all() for m in msgs)
+    with pytest.raises(ValueError):
+        ChunkedScene(voxel=0.04).from_arrays(data)
+
+
+def test_seen_saturates() -> None:
+    scene = ChunkedScene()
+    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 1e9)
+    assert all((decode_chunk(m).seen == 65535).all() for m in scene.snapshot())

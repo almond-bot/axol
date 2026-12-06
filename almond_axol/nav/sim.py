@@ -1,10 +1,15 @@
 """A simulated room, Mid-360 and Jelly base for testing navigation without hardware.
 
-The world is a floor, a ceiling and vertical wall segments (each with its own
-height, so a 0.8 m box is a short "wall" loop). :class:`SimLidar` casts a
+The world is a floor, a ceiling, vertical wall segments (each with its own
+height) and colored boxes. A box standing on the floor is also a short
+"wall" loop, which is what :class:`SimLidar` sees of it; a box raised off the
+floor (an item on a table) is cast as a solid box. :class:`SimLidar` casts a
 Mid-360-like ray pattern (360° around, -7° to +52° up) into it.
 :class:`SimBase` integrates normalised Jelly commands with the same slew
 limit and speed scale the real base uses, so the controller sees realistic lag.
+
+The depth-camera simulator (:mod:`almond_axol.scene.sim`) renders the same
+world, with every box solid (tops included) and colored.
 """
 
 from __future__ import annotations
@@ -17,6 +22,13 @@ import numpy as np
 from ..lidar.stream import LidarFrame
 from .geometry import Pose2D, inverse, planar_matrix, transform_points
 
+Color = tuple[int, int, int]
+
+WALL_COLOR: Color = (214, 210, 200)
+FLOOR_COLOR: Color = (150, 140, 128)
+CEILING_COLOR: Color = (235, 235, 235)
+BOX_COLOR: Color = (170, 120, 70)
+
 
 @dataclass
 class Wall:
@@ -25,25 +37,100 @@ class Wall:
     x2: float
     y2: float
     height: float = 2.5
+    color: Color = WALL_COLOR
+    box_side: bool = False
+    """One side of a :class:`Box` (the camera renders the box instead)."""
+
+
+@dataclass
+class Box:
+    """An axis-aligned solid box: ``sx`` x ``sy`` footprint centred on
+    ``(cx, cy)``, from ``z0`` up to ``z0 + h``."""
+
+    cx: float
+    cy: float
+    sx: float
+    sy: float
+    h: float
+    z0: float = 0.0
+    color: Color = BOX_COLOR
+
+    def bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        """``(lo, hi)`` corners."""
+        lo = np.array([self.cx - self.sx / 2, self.cy - self.sy / 2, self.z0])
+        hi = np.array([self.cx + self.sx / 2, self.cy + self.sy / 2, self.z0 + self.h])
+        return lo, hi
 
 
 @dataclass
 class World:
     walls: list[Wall] = field(default_factory=list)
     ceiling: float = 3.0
+    boxes: list[Box] = field(default_factory=list)
+    floor_color: Color = FLOOR_COLOR
+    ceiling_color: Color = CEILING_COLOR
 
-    def add_box(self, cx: float, cy: float, sx: float, sy: float, h: float) -> None:
-        x0, x1, y0, y1 = cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2
-        for a, b in (
-            ((x0, y0), (x1, y0)),
-            ((x1, y0), (x1, y1)),
-            ((x1, y1), (x0, y1)),
-            ((x0, y1), (x0, y0)),
-        ):
-            self.walls.append(Wall(a[0], a[1], b[0], b[1], h))
+    def add_box(
+        self,
+        cx: float,
+        cy: float,
+        sx: float,
+        sy: float,
+        h: float,
+        *,
+        z0: float = 0.0,
+        color: Color = BOX_COLOR,
+    ) -> Box:
+        """Add a solid box. On the floor (``z0 == 0``) it is also four walls."""
+        box = Box(cx, cy, sx, sy, h, z0, color)
+        self.boxes.append(box)
+        if z0 == 0.0:
+            x0, x1, y0, y1 = cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2
+            for a, b in (
+                ((x0, y0), (x1, y0)),
+                ((x1, y0), (x1, y1)),
+                ((x1, y1), (x0, y1)),
+                ((x0, y1), (x0, y0)),
+            ):
+                self.walls.append(Wall(a[0], a[1], b[0], b[1], h, color, True))
+        return box
 
     def segments(self) -> np.ndarray:
         return np.array([[w.x1, w.y1, w.x2, w.y2, w.height] for w in self.walls], float)
+
+    def raised_boxes(self) -> list[Box]:
+        """Boxes off the floor (the lidar casts these as solids, not walls)."""
+        return [b for b in self.boxes if b.z0 != 0.0]
+
+
+def ray_boxes(
+    o: np.ndarray, d: np.ndarray, boxes: list[Box]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Nearest entry range along rays into solid boxes (slab test).
+
+    ``o`` is ``(3,)`` or ``(n, 3)``, ``d`` is ``(n, 3)``. Returns ``(range,
+    box index)``: ``inf`` and ``-1`` where a ray misses every box. A ray that
+    starts inside a box doesn't hit it.
+    """
+    n = len(d)
+    best = np.full(n, np.inf)
+    which = np.full(n, -1, np.int64)
+    if not boxes:
+        return best, which
+    o = np.broadcast_to(np.asarray(o, float), (n, 3))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv = 1.0 / d
+    for k, box in enumerate(boxes):
+        lo, hi = box.bounds()
+        with np.errstate(invalid="ignore"):
+            t0 = (lo - o) * inv
+            t1 = (hi - o) * inv
+        near = np.nanmax(np.minimum(t0, t1), axis=1)
+        far = np.nanmin(np.maximum(t0, t1), axis=1)
+        hit = (near <= far) & (near > 1e-3) & (near < best)
+        best = np.where(hit, near, best)
+        which = np.where(hit, k, which)
+    return best, which
 
 
 def office_world() -> World:
@@ -59,10 +146,49 @@ def office_world() -> World:
     # Inner wall at x=5 with a 1.4 m doorway between y=2.8 and y=4.2.
     w.walls.append(Wall(5, 0, 5, 2.8, 3.0))
     w.walls.append(Wall(5, 4.2, 5, 7, 3.0))
-    w.add_box(2.0, 5.5, 1.2, 0.8, 0.75)  # table
-    w.add_box(7.5, 1.5, 0.6, 0.6, 1.2)  # cabinet
-    w.add_box(8.0, 5.0, 1.6, 0.5, 0.9)  # bench
-    w.add_box(3.0, 1.2, 0.4, 0.4, 1.8)  # pillar-ish shelf
+    w.add_box(2.0, 5.5, 1.2, 0.8, 0.75, color=(150, 105, 60))  # table
+    w.add_box(7.5, 1.5, 0.6, 0.6, 1.2, color=(90, 110, 140))  # cabinet
+    w.add_box(8.0, 5.0, 1.6, 0.5, 0.9, color=(120, 130, 90))  # bench
+    w.add_box(3.0, 1.2, 0.4, 0.4, 1.8, color=(200, 190, 160))  # pillar-ish shelf
+    return w
+
+
+TABLE_HEIGHT = 0.73
+
+
+def tabletop_world(
+    table_x: float = 0.65, table_y: float = 0.0, table_height: float = TABLE_HEIGHT
+) -> World:
+    """A 4 x 4 m room with a table in front of a robot at the origin facing +x.
+
+    The table (0.7 x 1.2 m, top at ``table_height``) has its near edge
+    ``table_x - 0.35`` m ahead of the origin, with a few colored items on it:
+    a red block, a green box, a blue can-sized block and a yellow tray.
+    """
+    w = World(ceiling=2.8)
+    x0, x1, y0, y1 = -1.5, 2.5, -2.0, 2.0
+    for a, b in (
+        ((x0, y0), (x1, y0)),
+        ((x1, y0), (x1, y1)),
+        ((x1, y1), (x0, y1)),
+        ((x0, y1), (x0, y0)),
+    ):
+        w.walls.append(Wall(a[0], a[1], b[0], b[1], 2.8))
+    top = table_height
+    w.add_box(table_x, table_y, 0.7, 1.2, top, color=(160, 115, 70))
+    w.add_box(
+        table_x - 0.1, table_y + 0.25, 0.08, 0.08, 0.08, z0=top, color=(200, 40, 40)
+    )
+    w.add_box(
+        table_x + 0.05, table_y - 0.2, 0.16, 0.12, 0.12, z0=top, color=(40, 170, 70)
+    )
+    w.add_box(
+        table_x + 0.15, table_y + 0.05, 0.06, 0.06, 0.12, z0=top, color=(40, 80, 200)
+    )
+    w.add_box(
+        table_x - 0.15, table_y - 0.35, 0.24, 0.18, 0.02, z0=top, color=(230, 200, 40)
+    )
+    w.add_box(2.2, 1.4, 0.5, 0.5, 1.0, color=(110, 110, 120))  # cabinet in the corner
     return w
 
 
@@ -127,6 +253,9 @@ class SimLidar:
             )
             r = np.where(ok, r, np.inf)
             best = np.minimum(best, r.min(axis=1))
+        raised = self.world.raised_boxes()
+        if raised:
+            best = np.minimum(best, ray_boxes(o, d, raised)[0])
         return best
 
     def scan(self, base: Pose2D, stamp: float, max_range: float = 40.0) -> LidarFrame:
@@ -311,6 +440,7 @@ def sim_frames_along(
 
 
 __all__ = [
+    "Box",
     "SimBase",
     "SimLidar",
     "SimRobot",
@@ -320,6 +450,8 @@ __all__ = [
     "inverse",
     "office_world",
     "planar_matrix",
+    "ray_boxes",
     "sim_frames_along",
+    "tabletop_world",
     "transform_points",
 ]

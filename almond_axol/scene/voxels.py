@@ -1,0 +1,651 @@
+"""The fused scene: a sparse voxel grid in chunks, updated by projective carving.
+
+Cells are ``VOXEL`` (2 cm) cubes grouped into ``CHUNK``^3 (32^3, 0.64 m)
+chunks keyed by integer chunk coordinates, the same keys the SCN1 protocol
+uses at both LODs (:mod:`almond_axol.scene.protocol`). Each chunk keeps only
+its occupied cells, as parallel arrays sorted by cell index:
+
+``idx``  u16  cell index ``x + 32y + 1024z``
+``rgb``  u8x3 running-average color (weight capped at ``RGB_WEIGHT_CAP``)
+``hits`` u8   confidence: +1 per observation, capped at ``HITS_MAX``
+``seen`` u16  whole seconds since the session started, last observed
+
+:meth:`ChunkedScene.integrate` fuses one depth frame:
+
+1. **Carve.** Occupied cells inside the camera's view that lie more than
+   ``max(CARVE_MARGIN_M, CARVE_MARGIN_FRAC * depth)`` in front of the measured
+   surface lose ``CARVE_STEP`` hits; a cell at 0 is removed. The comparison
+   uses the nearest depth in each block of a ~160 x 100 grid, so only space
+   the camera saw through is cleared. Pixels without depth clear nothing.
+   This is how new data replaces old: a moved object's old cells fade within
+   a few frames of looking at where it was.
+2. **Insert.** Depth pixels in ``[min_range, max_range]`` add a hit and their
+   color to their cell. A depth image larger than ``INSERT_RAYS`` (320 x 200)
+   is sampled down to about that by striding, which bounds the cost.
+
+Each changed chunk takes a new version (a scene-wide counter) and goes into
+the dirty set that :meth:`ChunkedScene.take_dirty` drains. Past
+``max_voxels``, the least recently changed chunks are evicted (reported as
+deleted). Picking (:meth:`ChunkedScene.pick`) marches a ray through the
+occupied cells and fits a normal to the cells around the hit.
+
+Everything is vectorized NumPy; Python loops run over touched chunks only.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from .protocol import (
+    CHUNK,
+    FLAG_REPLACE_ALL,
+    SEEN_MAX,
+    VOXEL,
+    encode_chunk,
+    encode_clear,
+    encode_delete,
+)
+from .types import PickHit
+
+HITS_MAX = 8
+RGB_WEIGHT_CAP = 8
+CARVE_STEP = 2
+CARVE_MARGIN_M = 0.03
+CARVE_MARGIN_FRAC = 0.02
+MAX_VOXELS = 2_000_000
+CARVE_RAYS = (160, 100)
+INSERT_RAYS = (320, 200)
+
+_S = CHUNK
+_S3 = CHUNK**3
+_BYTES_PER_CELL = 8  # idx 2 + rgb 3 + hits 1 + seen 2
+_CHUNK_OVERHEAD = 400  # dict entry, object, array headers
+
+
+class _Chunk:
+    __slots__ = ("hits", "idx", "rgb", "seen", "touched", "version")
+
+    def __init__(self) -> None:
+        self.idx = np.zeros(0, np.uint16)
+        self.rgb = np.zeros((0, 3), np.uint8)
+        self.hits = np.zeros(0, np.uint8)
+        self.seen = np.zeros(0, np.uint16)
+        self.version = 0
+        self.touched = 0.0
+
+    @property
+    def n(self) -> int:
+        return int(self.idx.shape[0])
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrateStats:
+    inserted: int
+    """Depth samples that landed in a cell."""
+    carved: int
+    """Cells that lost hits."""
+    removed: int
+    """Cells removed (hits reached 0)."""
+    chunks: int
+    """Chunks changed."""
+
+
+_CBITS = 16
+_COFF = 1 << (_CBITS - 1)
+_CMASK = (1 << _CBITS) - 1
+
+
+def _cell_key(v: np.ndarray) -> np.ndarray:
+    """``(n, 3)`` int64 cell coordinates to ``chunk << 15 | cell index`` keys.
+
+    Sorting these groups cells by chunk, cell indices ascending within each.
+    Chunk coordinates take 16 bits each (+-21 km of 0.64 m chunks).
+    """
+    c = (v >> 5) + _COFF
+    loc = v & (_S - 1)
+    lidx = loc[:, 0] + _S * loc[:, 1] + _S * _S * loc[:, 2]
+    return (((c[:, 0] << (2 * _CBITS)) | (c[:, 1] << _CBITS) | c[:, 2]) << 15) | lidx
+
+
+def _chunk_unkey(cp: np.ndarray) -> np.ndarray:
+    """Chunk parts of :func:`_cell_key` (``key >> 15``) back to ``(n, 3)``."""
+    return np.stack(
+        [
+            ((cp >> (2 * _CBITS)) & _CMASK) - _COFF,
+            ((cp >> _CBITS) & _CMASK) - _COFF,
+            (cp & _CMASK) - _COFF,
+        ],
+        axis=1,
+    )
+
+
+def _mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """``a @ b`` without the spurious FP flags macOS Accelerate's matmul raises."""
+    with np.errstate(all="ignore"):
+        return a @ b
+
+
+def _local_xyz(idx: np.ndarray) -> np.ndarray:
+    i = idx.astype(np.int64)
+    return np.stack([i % _S, (i // _S) % _S, i // (_S * _S)], axis=1)
+
+
+class ChunkedScene:
+    """A session's fused voxel scene (see the module docstring)."""
+
+    def __init__(
+        self,
+        *,
+        voxel: float = VOXEL,
+        max_voxels: int = MAX_VOXELS,
+        hits_max: int = HITS_MAX,
+        carve_step: int = CARVE_STEP,
+        carve_rays: tuple[int, int] = CARVE_RAYS,
+        insert_rays: tuple[int, int] = INSERT_RAYS,
+        epoch: int = 1,
+    ) -> None:
+        self.voxel = float(voxel)
+        self.max_voxels = int(max_voxels)
+        self.hits_max = int(hits_max)
+        self.carve_step = int(carve_step)
+        self.carve_rays = carve_rays
+        self.insert_rays = insert_rays
+        self.epoch = int(epoch)
+        self._chunks: dict[tuple[int, int, int], _Chunk] = {}
+        self._version = 0
+        self._dirty: set[tuple[int, int, int]] = set()
+        self._deleted: set[tuple[int, int, int]] = set()
+        self._voxels = 0
+        self._cache: dict[tuple[tuple[int, int, int], int], tuple[int, bytes]] = {}
+
+    # -- bookkeeping -----------------------------------------------------------
+
+    @property
+    def voxel_count(self) -> int:
+        return self._voxels
+
+    @property
+    def chunk_count(self) -> int:
+        return len(self._chunks)
+
+    @property
+    def memory_bytes(self) -> int:
+        return self._voxels * _BYTES_PER_CELL + len(self._chunks) * _CHUNK_OVERHEAD
+
+    def keys(self) -> list[tuple[int, int, int]]:
+        return list(self._chunks)
+
+    def version_of(self, key: tuple[int, int, int]) -> int:
+        c = self._chunks.get(key)
+        return c.version if c is not None else 0
+
+    def clear(self, *, new_epoch: bool = True) -> None:
+        """Drop every cell. A new epoch tells clients to drop theirs too."""
+        self._chunks.clear()
+        self._dirty.clear()
+        self._deleted.clear()
+        self._cache.clear()
+        self._voxels = 0
+        if new_epoch:
+            self.epoch += 1
+
+    def _bump(self, key: tuple[int, int, int], chunk: _Chunk, now_s: float) -> None:
+        self._version += 1
+        chunk.version = self._version
+        chunk.touched = now_s
+        self._dirty.add(key)
+        self._deleted.discard(key)
+
+    def _drop(self, key: tuple[int, int, int]) -> None:
+        chunk = self._chunks.pop(key, None)
+        if chunk is None:
+            return
+        self._voxels -= chunk.n
+        self._version += 1
+        self._dirty.discard(key)
+        self._deleted.add(key)
+
+    def _drop_empty(self, key: tuple[int, int, int]) -> None:
+        """Drop a chunk whose cells were already taken off the count."""
+        if self._chunks.pop(key, None) is not None:
+            self._version += 1
+            self._dirty.discard(key)
+            self._deleted.add(key)
+
+    def take_dirty(
+        self,
+    ) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
+        """``(changed, deleted)`` chunk keys since the last call."""
+        changed = [k for k in self._dirty if k in self._chunks]
+        deleted = list(self._deleted)
+        self._dirty.clear()
+        self._deleted.clear()
+        return changed, deleted
+
+    # -- fusion ------------------------------------------------------------------
+
+    def integrate(
+        self,
+        depth: np.ndarray,
+        rgb: np.ndarray,
+        K: tuple[float, float, float, float],
+        T_world_cam: np.ndarray,
+        seen_s: float,
+        *,
+        min_range: float = 0.3,
+        max_range: float = 4.0,
+    ) -> IntegrateStats:
+        """Fuse one depth frame (metres, optical frame) taken at ``T_world_cam``.
+
+        ``seen_s`` is the frame's time in seconds since the session started.
+        """
+        h, w = depth.shape
+        fx, fy, cx, cy = (float(v) for v in K)
+        R = np.asarray(T_world_cam[:3, :3], np.float64)
+        t = np.asarray(T_world_cam[:3, 3], np.float64)
+        d = np.nan_to_num(np.asarray(depth, np.float32), nan=0.0, posinf=0.0)
+        seen = int(min(max(seen_s, 0.0), SEEN_MAX))
+
+        carved, removed, touched = self._carve(
+            d, (fx, fy, cx, cy), R, t, seen_s, min_range, max_range
+        )
+
+        step = max(1, min(w // self.insert_rays[0], h // self.insert_rays[1]))
+        sub = d[::step, ::step]
+        vv, uu = np.nonzero((sub >= min_range) & (sub <= max_range))
+        z = sub[vv, uu].astype(np.float64)
+        vv, uu = vv * step, uu * step
+        if z.size == 0:
+            if self._voxels > self.max_voxels:
+                self._evict()
+            return IntegrateStats(0, carved, removed, len(touched))
+        x = (uu - cx) / fx * z
+        y = (vv - cy) / fy * z
+        pw = _mul(np.stack([x, y, z], axis=1), R.T) + t
+        colors = np.asarray(rgb)[vv, uu, :3]
+        vox = np.floor(pw / self.voxel).astype(np.int64)
+        # One sort groups cells by chunk with cell indices ascending inside.
+        raw = _cell_key(vox)
+        order = np.argsort(raw)  # introsort: much faster than unique()'s stable sort
+        raw = raw[order]
+        starts = np.flatnonzero(np.r_[True, raw[1:] != raw[:-1]])
+        keys = raw[starts]
+        counts = np.diff(np.r_[starts, len(raw)]).astype(np.float64)
+        mean = (
+            np.add.reduceat(colors[order].astype(np.float64), starts, axis=0)
+            / counts[:, None]
+        )
+        cpack = keys >> 15
+        lidx = (keys & (_S3 - 1)).astype(np.uint16)
+        first = np.r_[True, cpack[1:] != cpack[:-1]]
+        rank = np.cumsum(first) - 1
+        ckeys = [tuple(int(v) for v in k) for k in _chunk_unkey(cpack[first])]
+        self._merge(ckeys, rank, lidx, mean, seen, seen_s)
+        touched.update(ckeys)
+        if self._voxels > self.max_voxels:
+            self._evict()
+        return IntegrateStats(int(z.size), carved, removed, len(touched))
+
+    def _merge(
+        self,
+        keys: list[tuple[int, int, int]],
+        rank: np.ndarray,
+        lidx: np.ndarray,
+        color: np.ndarray,
+        seen: int,
+        now_s: float,
+    ) -> None:
+        """Add one frame's cells to their chunks, all chunks at once.
+
+        ``rank[i]`` is the position in ``keys`` of cell ``i``'s chunk; cells
+        are sorted by ``(rank, lidx)`` and unique. The touched chunks' arrays
+        are concatenated, merged with one ``searchsorted``, and split back.
+        """
+        chunks = []
+        for key in keys:
+            chunk = self._chunks.get(key)
+            if chunk is None:
+                chunk = self._chunks[key] = _Chunk()
+            chunks.append(chunk)
+        old_n = np.array([c.n for c in chunks], np.int64)
+        e_idx = np.concatenate([c.idx for c in chunks])
+        e_rgb = np.concatenate([c.rgb for c in chunks])
+        e_hits = np.concatenate([c.hits for c in chunks])
+        e_seen = np.concatenate([c.seen for c in chunks])
+        e_comp = (
+            np.repeat(np.arange(len(chunks), dtype=np.int64), old_n) << 15
+        ) | e_idx
+        n_comp = (rank.astype(np.int64) << 15) | lidx
+        pos = np.searchsorted(e_comp, n_comp)
+        found = np.zeros(len(n_comp), bool)
+        if len(e_comp):
+            inside = pos < len(e_comp)
+            found[inside] = e_comp[pos[inside]] == n_comp[inside]
+        if found.any():
+            p = pos[found]
+            wgt = np.minimum(e_hits[p], RGB_WEIGHT_CAP).astype(np.float64)[:, None]
+            e_rgb[p] = np.clip(
+                np.rint((e_rgb[p] * wgt + color[found]) / (wgt + 1.0)), 0, 255
+            ).astype(np.uint8)
+            e_hits[p] = np.minimum(e_hits[p].astype(np.int16) + 1, self.hits_max)
+            e_seen[p] = seen
+        new = ~found
+        added = np.bincount(rank[new], minlength=len(chunks))
+        if new.any():
+            p = pos[new]
+            e_idx = np.insert(e_idx, p, lidx[new])
+            e_rgb = np.insert(
+                e_rgb, p, np.clip(np.rint(color[new]), 0, 255).astype(np.uint8), axis=0
+            )
+            e_hits = np.insert(e_hits, p, np.uint8(1))
+            e_seen = np.insert(e_seen, p, np.uint16(seen))
+            self._voxels += int(new.sum())
+        offs = np.r_[0, np.cumsum(old_n + added)]
+        for j, (key, chunk) in enumerate(zip(keys, chunks, strict=True)):
+            a, b = offs[j], offs[j + 1]
+            # Copies, so no chunk keeps the whole frame's buffer alive.
+            chunk.idx = e_idx[a:b].copy()
+            chunk.rgb = e_rgb[a:b].copy()
+            chunk.hits = e_hits[a:b].copy()
+            chunk.seen = e_seen[a:b].copy()
+            self._bump(key, chunk, now_s)
+
+    def _carve(
+        self,
+        d: np.ndarray,
+        K: tuple[float, float, float, float],
+        R: np.ndarray,
+        t: np.ndarray,
+        now_s: float,
+        min_range: float,
+        max_range: float,
+    ) -> tuple[int, int, set[tuple[int, int, int]]]:
+        touched: set[tuple[int, int, int]] = set()
+        if not self._chunks:
+            return 0, 0, touched
+        h, w = d.shape
+        fx, fy, cx, cy = K
+        # Nearest valid depth per block of a ~carve_rays grid.
+        bw = max(1, w // self.carve_rays[0])
+        bh = max(1, h // self.carve_rays[1])
+        gw, gh = w // bw, h // bh
+        blk = d[: gh * bh, : gw * bw].reshape(gh, bh, gw, bw)
+        blk = np.where(blk > 0, np.minimum(blk, max_range), np.inf)
+        near = blk.min(axis=(1, 3))
+        if not np.isfinite(near).any():
+            return 0, 0, touched
+        # Candidate chunks: centre inside the view cone, padded by the chunk's
+        # half-diagonal.
+        keys = np.array(list(self._chunks), dtype=np.int64)
+        size = _S * self.voxel
+        centres = (keys + 0.5) * size
+        pc = _mul(centres - t, R)  # world to camera: R^T (p - t)
+        rad = size * math.sqrt(3) / 2
+        zc = pc[:, 2]
+        cand = (zc > -rad) & (zc < max_range + rad)
+        zs = np.maximum(zc, 1e-3)
+        half_u = max(cx + 0.5, w - cx - 0.5) / fx
+        half_v = max(cy + 0.5, h - cy - 0.5) / fy
+        cand &= np.abs(pc[:, 0]) <= half_u * zs + rad * math.sqrt(1 + half_u**2)
+        cand &= np.abs(pc[:, 1]) <= half_v * zs + rad * math.sqrt(1 + half_v**2)
+        sel = np.flatnonzero(cand)
+        if sel.size == 0:
+            return 0, 0, touched
+        cks = [tuple(int(v) for v in keys[i]) for i in sel]
+        chunks = [self._chunks[k] for k in cks]
+        counts = np.array([c.n for c in chunks])
+        total = int(counts.sum())
+        if total == 0:
+            return 0, 0, touched
+        local = _local_xyz(np.concatenate([c.idx for c in chunks]))
+        base = np.repeat(keys[sel] * _S, counts, axis=0)
+        pw = (base + local + 0.5) * self.voxel
+        p = _mul(pw - t, R)
+        z = p[:, 2]
+        front = z > 0.05
+        zf = np.where(front, z, 1.0)
+        u = fx * p[:, 0] / zf + cx
+        v = fy * p[:, 1] / zf + cy
+        bu = np.floor((u + 0.5) / bw).astype(np.int64)
+        bv = np.floor((v + 0.5) / bh).astype(np.int64)
+        inside = front & (bu >= 0) & (bu < gw) & (bv >= 0) & (bv < gh)
+        meas = np.full(total, np.inf)
+        meas[inside] = near[bv[inside], bu[inside]]
+        finite = np.isfinite(meas)
+        meas = np.where(finite, meas, 0.0)
+        margin = np.maximum(CARVE_MARGIN_M, CARVE_MARGIN_FRAC * meas)
+        carve = inside & finite & (z < meas - margin)
+        n_carved = int(carve.sum())
+        if not n_carved:
+            return 0, 0, touched
+        # Write back only the chunks that lost hits, all at once: concatenate
+        # them, decrement, drop the dead cells, split the survivors back.
+        cid = np.repeat(np.arange(len(chunks)), counts)
+        hit_chunks = np.flatnonzero(np.bincount(cid[carve], minlength=len(chunks)))
+        sub = [chunks[j] for j in hit_chunks]
+        offs = np.r_[0, np.cumsum(counts)]
+        mask = np.concatenate([carve[offs[j] : offs[j + 1]] for j in hit_chunks])
+        hits = np.concatenate([c.hits for c in sub]).astype(np.int16)
+        hits[mask] -= self.carve_step
+        alive = hits > 0
+        sub_n = counts[hit_chunks]
+        kept_n = np.add.reduceat(
+            alive.astype(np.int64), np.r_[0, np.cumsum(sub_n)[:-1]]
+        )
+        removed = int(len(alive) - alive.sum())
+        idx = np.concatenate([c.idx for c in sub])
+        rgb = np.concatenate([c.rgb for c in sub])
+        seen = np.concatenate([c.seen for c in sub])
+        if removed:
+            idx, rgb, seen, hits = idx[alive], rgb[alive], seen[alive], hits[alive]
+        hits = hits.astype(np.uint8)
+        self._voxels -= removed
+        out = np.r_[0, np.cumsum(kept_n)]
+        for k, j in enumerate(hit_chunks):
+            key, chunk = cks[j], chunks[j]
+            lo, hi = out[k], out[k + 1]
+            if hi == lo:
+                self._drop_empty(key)
+                continue
+            # Copies, so no chunk keeps the whole frame's buffer alive.
+            chunk.idx = idx[lo:hi].copy()
+            chunk.rgb = rgb[lo:hi].copy()
+            chunk.hits = hits[lo:hi].copy()
+            chunk.seen = seen[lo:hi].copy()
+            self._bump(key, chunk, now_s)
+            touched.add(key)
+        return n_carved, removed, touched
+
+    def _evict(self) -> None:
+        target = int(self.max_voxels * 0.9)
+        by_age = sorted(self._chunks.items(), key=lambda kv: kv[1].touched)
+        for key, _chunk in by_age:
+            if self._voxels <= target:
+                break
+            self._drop(key)
+
+    # -- output ------------------------------------------------------------------
+
+    def chunk_arrays(
+        self, key: tuple[int, int, int], lod: int = 0
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """``(idx, rgb, seen)`` of a chunk at ``lod``, or None if it is empty."""
+        chunk = self._chunks.get(key)
+        if chunk is None or chunk.n == 0:
+            return None
+        if lod == 0:
+            return chunk.idx, chunk.rgb, chunk.seen
+        return downsample(chunk.idx, chunk.rgb, chunk.seen)
+
+    def encode(self, key: tuple[int, int, int], lod: int = 0, flags: int = 0) -> bytes:
+        """The SCN1 message for one chunk (a delete if it no longer exists)."""
+        chunk = self._chunks.get(key)
+        if chunk is None or chunk.n == 0:
+            return encode_delete(self.epoch, key, lod, self._version)
+        if not flags:
+            hit = self._cache.get((key, lod))
+            if hit is not None and hit[0] == chunk.version:
+                return hit[1]
+        arrays = self.chunk_arrays(key, lod)
+        assert arrays is not None
+        idx, rgb, seen = arrays
+        msg = encode_chunk(
+            self.epoch, key, lod, chunk.version, idx, rgb, seen, flags=flags
+        )
+        if not flags:
+            self._cache[(key, lod)] = (chunk.version, msg)
+        return msg
+
+    def snapshot(self, lod: int = 0) -> list[bytes]:
+        """Every chunk, the first flagged replace-all (a clear when empty)."""
+        keys = [k for k, c in self._chunks.items() if c.n]
+        if not keys:
+            return [encode_clear(self.epoch, lod)]
+        out = [self.encode(keys[0], lod, FLAG_REPLACE_ALL)]
+        out.extend(self.encode(k, lod) for k in keys[1:])
+        return out
+
+    # -- picking -----------------------------------------------------------------
+
+    def occupied(self, cells: np.ndarray) -> np.ndarray:
+        """Which ``(n, 3)`` integer cell coordinates hold a cell."""
+        cells = np.asarray(cells, np.int64).reshape(-1, 3)
+        out = np.zeros(len(cells), bool)
+        if not len(cells) or not self._chunks:
+            return out
+        keys = _cell_key(cells)
+        cp = keys >> 15
+        lidx = keys & (_S3 - 1)
+        for c in np.unique(cp):
+            k = _chunk_unkey(np.array([c]))[0]
+            chunk = self._chunks.get((int(k[0]), int(k[1]), int(k[2])))
+            if chunk is None or chunk.n == 0:
+                continue
+            m = cp == c
+            pos = np.minimum(np.searchsorted(chunk.idx, lidx[m]), chunk.n - 1)
+            out[m] = chunk.idx[pos] == lidx[m]
+        return out
+
+    def pick(
+        self, origin: np.ndarray, direction: np.ndarray, max_range: float = 10.0
+    ) -> PickHit | None:
+        """Where a ray first meets an occupied cell, with a fitted normal."""
+        o = np.asarray(origin, np.float64).reshape(3)
+        d = np.asarray(direction, np.float64).reshape(3)
+        norm = np.linalg.norm(d)
+        if norm < 1e-9 or not self._chunks:
+            return None
+        d = d / norm
+        step = self.voxel * 0.25
+        n = int(max_range / step)
+        batch = 1024
+        for start in range(0, n, batch):
+            s = (np.arange(start, min(n, start + batch)) + 0.5) * step
+            cells = np.floor((o + s[:, None] * d) / self.voxel).astype(np.int64)
+            keep = np.r_[True, np.any(cells[1:] != cells[:-1], axis=1)]
+            cells, s = cells[keep], s[keep]
+            occ = self.occupied(cells)
+            if occ.any():
+                cell = cells[int(np.argmax(occ))]
+                point, face = self._entry(o, d, cell)
+                return PickHit(point=point, normal=self._normal(cell, d, face))
+        return None
+
+    def _entry(
+        self, o: np.ndarray, d: np.ndarray, cell: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        lo = cell * self.voxel
+        hi = lo + self.voxel
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t0 = (lo - o) / d
+            t1 = (hi - o) / d
+        tn = np.where(np.isfinite(t0), np.minimum(t0, t1), -np.inf)
+        axis = int(np.argmax(tn))
+        tnear = max(float(tn[axis]), 0.0)
+        face = np.zeros(3)
+        face[axis] = -np.sign(d[axis]) or 1.0
+        return o + d * tnear, face
+
+    def _normal(self, cell: np.ndarray, d: np.ndarray, face: np.ndarray) -> np.ndarray:
+        r = 2
+        g = np.arange(-r, r + 1)
+        offs = np.stack(np.meshgrid(g, g, g, indexing="ij"), axis=-1).reshape(-1, 3)
+        nb = cell + offs
+        pts = nb[self.occupied(nb)].astype(np.float64)
+        normal = face
+        if len(pts) >= 6:
+            c = pts - pts.mean(axis=0)
+            _w, vecs = np.linalg.eigh(c.T @ c)
+            cand = vecs[:, 0]
+            if np.linalg.norm(cand) > 0.5:
+                normal = cand
+        if float(np.dot(normal, d)) > 0:
+            normal = -normal
+        return normal / (np.linalg.norm(normal) or 1.0)
+
+    # -- persistence ---------------------------------------------------------------
+
+    def to_arrays(self) -> dict[str, np.ndarray]:
+        """The scene as flat arrays (for :func:`numpy.savez`)."""
+        keys = [k for k, c in self._chunks.items() if c.n]
+        chunks = [self._chunks[k] for k in keys]
+        return {
+            "voxel": np.array([self.voxel]),
+            "keys": np.array(keys, np.int32).reshape(-1, 3),
+            "counts": np.array([c.n for c in chunks], np.int64),
+            "idx": np.concatenate([c.idx for c in chunks])
+            if chunks
+            else np.zeros(0, np.uint16),
+            "rgb": np.concatenate([c.rgb for c in chunks])
+            if chunks
+            else np.zeros((0, 3), np.uint8),
+            "hits": np.concatenate([c.hits for c in chunks])
+            if chunks
+            else np.zeros(0, np.uint8),
+        }
+
+    def from_arrays(self, data: dict[str, np.ndarray]) -> None:
+        """Replace the scene with saved arrays. Loaded cells count as seen at
+        the session's start (``seen`` 0), and every chunk is dirty."""
+        if abs(float(data["voxel"][0]) - self.voxel) > 1e-9:
+            raise ValueError("saved scene uses a different voxel size")
+        self.clear(new_epoch=True)
+        offs = np.r_[0, np.cumsum(data["counts"])]
+        for j, key in enumerate(data["keys"]):
+            s, e = offs[j], offs[j + 1]
+            if e <= s:
+                continue
+            chunk = _Chunk()
+            chunk.idx = data["idx"][s:e].astype(np.uint16)
+            chunk.rgb = data["rgb"][s:e].astype(np.uint8).reshape(-1, 3)
+            chunk.hits = data["hits"][s:e].astype(np.uint8)
+            chunk.seen = np.zeros(e - s, np.uint16)
+            k = (int(key[0]), int(key[1]), int(key[2]))
+            self._chunks[k] = chunk
+            self._voxels += chunk.n
+            self._bump(k, chunk, 0.0)
+
+
+def downsample(
+    idx: np.ndarray, rgb: np.ndarray, seen: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """LOD-0 cells of one chunk to LOD 1 (2x2x2 averaged: mean color, newest
+    ``seen``)."""
+    xyz = _local_xyz(np.asarray(idx)) >> 1
+    h = _S >> 1
+    i1 = xyz[:, 0] + h * xyz[:, 1] + h * h * xyz[:, 2]
+    order = np.argsort(i1, kind="stable")
+    i1 = i1[order]
+    starts = np.flatnonzero(np.r_[True, i1[1:] != i1[:-1]])
+    counts = np.diff(np.r_[starts, len(i1)]).astype(np.float64)
+    c = np.asarray(rgb)[order].astype(np.float64)
+    mean = np.add.reduceat(c, starts, axis=0) / counts[:, None]
+    newest = np.maximum.reduceat(np.asarray(seen)[order], starts)
+    return (
+        i1[starts].astype(np.uint16),
+        np.clip(np.rint(mean), 0, 255).astype(np.uint8),
+        newest.astype(np.uint16),
+    )

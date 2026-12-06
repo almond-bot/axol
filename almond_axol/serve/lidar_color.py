@@ -27,6 +27,7 @@ from __future__ import annotations
 import configparser
 import functools
 import logging
+import math
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -279,11 +280,12 @@ def _floats(text: str | None, default: str) -> list[float]:
 
 
 class UrdfChain:
-    """Forward kinematics of a URDF's fixed and prismatic joints, in NumPy.
+    """Forward kinematics of a URDF's fixed, prismatic and revolute joints, in NumPy.
 
-    Enough to place a link (here a camera) that hangs from a lift: revolute
-    and continuous joints are taken at zero. Mimic joints follow the joint
-    they mimic.
+    Enough to place a link (a camera) that hangs from a lift or rides an arm.
+    Revolute and continuous joints turn about their axis by the angle in
+    ``q`` (radians); a joint missing from ``q`` is taken at zero. Mimic joints
+    follow the joint they mimic.
     """
 
     def __init__(self, xml: str) -> None:
@@ -323,6 +325,17 @@ class UrdfChain:
     def load(cls, path: Path) -> UrdfChain:
         return cls(Path(path).read_text())
 
+    @staticmethod
+    def _rotation(axis: np.ndarray, angle: float) -> np.ndarray:
+        """4x4 rotation by ``angle`` (rad) about the unit ``axis`` (Rodrigues)."""
+        x, y, z = axis
+        k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+        out = np.eye(4)
+        out[:3, :3] = (
+            np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+        )
+        return out
+
     def _value(self, joint: _Joint, q: dict[str, float]) -> float:
         if joint.mimic is not None:
             source, mult, offset = joint.mimic
@@ -344,6 +357,10 @@ class UrdfChain:
                 shift = np.eye(4)
                 shift[:3, 3] = joint.axis * self._value(joint, q)
                 local = local @ shift
+            elif joint.kind in ("revolute", "continuous"):
+                angle = self._value(joint, q)
+                if angle:
+                    local = local @ self._rotation(joint.axis, angle)
             out = local @ out
             link = joint.parent
         return out
