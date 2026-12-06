@@ -1,0 +1,1036 @@
+"""The fused 3D scene for the control panel and the VR headset.
+
+:class:`SceneHub` runs the scene worker (:mod:`almond_axol.scene.worker`)
+while at least one viewer watches and the running operation streams a camera
+with depth (:func:`almond_axol.scene.feed.current_sources`). It forwards the
+operation's joint and base samples to the worker, keeps the newest copy of
+every chunk the worker sends, and streams them to each viewer within that
+viewer's level of detail, point budget and byte rate.
+
+Sockets: ``/api/scene/ws`` on the panel port and ``/scene/ws`` on the VR port
+(:func:`almond_axol.serve.sockets.scene_socket`). The query may set the
+starting view: ``?lod=1&budget=300000&focus=x,y,z``.
+
+Server to client
+────────────────
+* Binary SCN1 chunks (:mod:`almond_axol.scene.protocol`). On connect: the
+  status, a clear message (:func:`~almond_axol.scene.protocol.encode_clear`)
+  at the current epoch, then the snapshot, nearest the focus first. After
+  that, each chunk again whenever it changes, and a delete when it empties or
+  leaves the viewer's budget. A reset or a new map sends a clear at the new
+  epoch first.
+* ``status`` once a second and when the state changes, ``cameras`` twice a
+  second while the worker reports camera poses, and ``pick`` replies. Their
+  fields are in the plan's section 3.3 and ``web/app/src/lib/scene-protocol.ts``.
+
+Client to server
+────────────────
+* ``{"type": "view", "lod": 0|1, "budget": points, "focus": [x, y, z]}``.
+  Any field may be left out to keep its value. A new LOD resends each chunk
+  at that LOD (each chunk message replaces the chunk, so there is no gap).
+* ``{"type": "pick", "seq", "origin": [3], "dir": [3]}``. One pick runs at a
+  time per viewer; a newer pick waiting behind it replaces an older waiting
+  one, which gets no reply.
+* ``{"type": "reset"}`` clears the scene for every viewer.
+* ``{"type": "pause", "on": bool}`` pauses fusion (panel socket only; the VR
+  socket ignores it).
+
+Anything else (bad JSON, unknown types, wrong field types, binary) is ignored
+and the socket stays open.
+
+Backpressure
+────────────
+Chunks are never queued per viewer. Each viewer has a list of chunk keys it
+still needs, and its socket takes the newest bytes for the next key only when
+the previous send has finished and its byte-rate allowance (panel 2 MB/s,
+VR 1 MB/s) has room. A chunk that changed five times while a slow viewer was
+busy is sent once. JSON messages go ahead of chunks; a newer status or camera
+message replaces one still waiting.
+
+Epoch
+─────
+The hub owns the scene epoch (it restamps every chunk). It starts at 1 and
+goes up on a reset, when the lidar map's epoch changes (including the map
+starting), and when the worker restarts. ``mapEpoch`` in the status is the
+lidar map's epoch, or null without a running map.
+
+The worker handle
+─────────────────
+The hub drives the worker through this interface (:class:`SceneWorker`). WS3's
+:class:`almond_axol.scene.worker.SceneWorkerHandle` is expected to provide it;
+an adapter fits the two if they differ. The hub calls every method from its
+own thread, one call at a time (``pick`` comes from a pool thread but is
+serialized with the rest by a lock).
+
+``start(sources: list[DepthSourceSpec]) -> None``
+    Start fusing these cameras. Called again on a running handle when the
+    camera list changes (possibly to an empty list): keep the fused scene and
+    switch cameras.
+``stop() -> None``
+    Stop the worker and free its memory. The handle is not used again.
+``feed(batch: FeedBatch) -> None``
+    Joint and base samples published since the last call (about 10 Hz), as
+    :func:`almond_axol.scene.feed.read_batch` returns them.
+``take_updates() -> list[bytes]``
+    SCN1 messages at LOD 0 for chunks that changed since the last call,
+    oldest first. Must not block. A message with
+    ``FLAG_DELETE_CHUNK`` drops its chunk, and
+    :func:`~almond_axol.scene.protocol.encode_clear` drops all. The epoch
+    field is ignored (the hub restamps it); ``version`` is passed on.
+``snapshot() -> list[bytes]``
+    Every chunk now, LOD 0. Called once after ``start``.
+``pick(origin, direction) -> PickHit | None``
+    Cast a ray (scene frame, unit ``direction``) into the full-resolution
+    scene.
+``reset() -> None``
+    Drop every voxel. After it returns, ``take_updates`` must not return
+    chunks fused before the reset.
+``set_paused(paused: bool) -> None``
+    Stop or resume fusing (the scene stays).
+``status() -> dict``
+    Polled twice a second. Any of these keys, all optional: ``state``
+    (``"starting"|"live"|"paused"|"error"``), ``message``, ``frame``
+    (``"map"|"base"``), ``voxels``, ``memoryMB``, ``pose`` (``{"source",
+    "quality"}``), ``cameras`` (the status's per-camera list) and
+    ``cameraPoses`` (the ``items`` of the ``cameras`` message:
+    ``[{"slot", "m": [12], "fov": [h, v]}]``).
+
+The pick reply's ``T_torso_scene`` comes from ``torso_from_scene`` (a hub
+argument): by default the latest base pose in the feed (for the ``map``
+frame) and the lift height through the robot's URDF.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import logging
+import math
+import struct
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+import numpy as np
+
+from ..scene import feed as scene_feed
+from ..scene import protocol as scn
+from .lidar_color import LIFT_JOINT
+
+if TYPE_CHECKING:
+    from ..scene.feed import FeedBatch
+    from ..scene.types import DepthSourceSpec, PickHit
+    from .lidar_link import LidarHub, LidarSubscriber
+
+_logger = logging.getLogger(__name__)
+
+Client = Literal["panel", "vr"]
+
+TICK_S = 0.1
+STATUS_PERIOD_S = 1.0
+CAMERAS_PERIOD_S = 0.5
+WORKER_STATUS_PERIOD_S = 0.5
+# Seconds to keep the worker (and the fused scene) after the last viewer
+# leaves, so a page reload or a headset taking a break keeps the scene.
+LINGER_S = 30.0
+# How often to check whether a lidar appeared or went away.
+LIDAR_CHECK_S = 5.0
+
+# Byte rate each viewer may use, and the burst it may run ahead.
+BYTE_RATE = {"panel": 2_000_000, "vr": 1_000_000}
+BURST_S = 0.5
+# Default point budget and LOD by client (Quest 3: about 300 k scene points).
+DEFAULT_BUDGET = {"panel": 2_000_000, "vr": 300_000}
+DEFAULT_LOD = {"panel": 0, "vr": 1}
+MIN_BUDGET = 1_000
+MAX_BUDGET = 4_000_000
+# JSON messages waiting for a viewer beyond which more are dropped.
+CONTROL_LIMIT = 64
+# Chunks updated this recently go ahead of older ones at the same distance.
+RECENT_S = 2.0
+# Distance bands (m) for ordering chunks: nearer bands first, newer first
+# within a band.
+_BAND_M = scn.CHUNK * scn.VOXEL * 2
+
+_HEADER = struct.Struct("<4sIIhhhBBII")
+_EPOCH = struct.Struct("<I")
+_EPOCH_AT = 4
+
+OFF_MESSAGE = (
+    "The scene needs a camera with depth, such as the ZED X Mini head camera. "
+    "Start Teleop to stream it."
+)
+NO_ENGINE_MESSAGE = "The scene engine isn't installed. Update Axol."
+PAUSED_MESSAGE = "Scene paused."
+RETRY_HINT = "Restart Teleop to try again."
+
+
+class SceneWorker(Protocol):
+    """What the hub needs from the scene worker (see the module docstring)."""
+
+    def start(self, sources: list[DepthSourceSpec]) -> None: ...
+    def stop(self) -> None: ...
+    def feed(self, batch: FeedBatch) -> None: ...
+    def take_updates(self) -> list[bytes]: ...
+    def snapshot(self) -> list[bytes]: ...
+    def pick(self, origin: np.ndarray, direction: np.ndarray) -> PickHit | None: ...
+    def reset(self) -> None: ...
+    def set_paused(self, paused: bool) -> None: ...
+    def status(self) -> dict[str, Any]: ...
+
+
+def default_worker_factory() -> SceneWorker:
+    """WS3's worker handle. Raises ImportError until it is installed."""
+    from ..scene.worker import SceneWorkerHandle  # type: ignore[attr-defined]
+
+    return SceneWorkerHandle()
+
+
+# -- chunks -------------------------------------------------------------------
+
+
+@dataclasses.dataclass(eq=False, slots=True)
+class _Chunk:
+    """The newest copy of one chunk."""
+
+    rev: int
+    """Hub-wide revision; bumped each time the chunk changes."""
+    updated: float
+    lod0: bytes
+    n0: int
+    lod1: bytes | None = None
+    n1: int = 0
+
+    def message(self, lod: int) -> bytes:
+        return self.lod0 if lod == 0 else (self.lod1 or self.lod0)
+
+    def count(self, lod: int) -> int:
+        return self.n0 if lod == 0 or self.lod1 is None else self.n1
+
+
+def restamp(msg: bytes, epoch: int) -> bytes:
+    """``msg`` with its epoch field set to ``epoch``."""
+    return msg[:_EPOCH_AT] + _EPOCH.pack(epoch & 0xFFFFFFFF) + msg[_EPOCH_AT + 4 :]
+
+
+def downsample(msg: bytes) -> tuple[bytes, int]:
+    """An LOD-1 copy of an LOD-0 chunk message and its cell count.
+
+    Each 2x2x2 block of cells becomes one: the mean color and the newest
+    ``seen``.
+    """
+    chunk = scn.decode_chunk(msg)
+    if chunk.lod != 0:
+        raise ValueError("downsample needs an LOD-0 chunk")
+    if chunk.n == 0:
+        return (
+            scn.encode_chunk(
+                chunk.epoch,
+                chunk.key,
+                1,
+                chunk.version,
+                chunk.idx,
+                chunk.rgb,
+                chunk.seen,
+                flags=chunk.flags,
+            ),
+            0,
+        )
+    xyz = scn.idx_to_xyz(chunk.idx, 0) // 2
+    fine = xyz[:, 0] + 16 * xyz[:, 1] + 256 * xyz[:, 2]
+    cells, inverse, counts = np.unique(fine, return_inverse=True, return_counts=True)
+    rgb = np.empty((len(cells), 3), np.uint8)
+    for c in range(3):
+        total = np.bincount(inverse, weights=chunk.rgb[:, c], minlength=len(cells))
+        rgb[:, c] = np.round(total / counts).astype(np.uint8)
+    seen = np.zeros(len(cells), np.int64)
+    np.maximum.at(seen, inverse, chunk.seen.astype(np.int64))
+    out = scn.encode_chunk(
+        chunk.epoch,
+        chunk.key,
+        1,
+        chunk.version,
+        cells.astype(np.uint16),
+        rgb,
+        seen,
+        flags=chunk.flags & ~scn.FLAG_REPLACE_ALL,
+    )
+    return out, len(cells)
+
+
+def _header(msg: bytes) -> tuple[int, tuple[int, int, int], int, int] | None:
+    """``(flags, key, lod, n)`` of an SCN1 message, or None if malformed."""
+    if len(msg) < scn.HEADER_SIZE:
+        return None
+    magic, _epoch, flags, cx, cy, cz, lod, _pad, _ver, n = _HEADER.unpack_from(msg)
+    if magic != scn.MAGIC or len(msg) != scn.HEADER_SIZE + 7 * n:
+        return None
+    return flags, (cx, cy, cz), lod, n
+
+
+# -- viewers ------------------------------------------------------------------
+
+
+@dataclasses.dataclass(eq=False)
+class SceneSubscriber:
+    """One viewer of the scene. Fields are guarded by the hub's lock."""
+
+    loop: asyncio.AbstractEventLoop
+    wake: asyncio.Event
+    client: Client
+    lod: int
+    budget: int
+    focus: np.ndarray
+    byte_rate: float
+    # JSON dicts and control bytes (clears) to send before any chunk.
+    control: deque[Any] = dataclasses.field(default_factory=deque)
+    # What the viewer holds: chunk key -> (revision, lod).
+    sent: dict[tuple[int, int, int], tuple[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    # Chunks it should hold, best first, and the deletes it is owed.
+    order: list[tuple[int, int, int]] = dataclasses.field(default_factory=list)
+    want: set[tuple[int, int, int]] = dataclasses.field(default_factory=set)
+    deletes: deque[tuple[int, int, int]] = dataclasses.field(default_factory=deque)
+    cursor: int = 0
+    replan: bool = True
+    # A pick waiting behind the one running: (seq, origin, direction).
+    pick_next: tuple[int, np.ndarray, np.ndarray] | None = None
+    picking: bool = False
+    # Byte allowance (token bucket).
+    tokens: float = 0.0
+    tokens_at: float = 0.0
+    bytes_sent: int = 0
+    chunks_sent: int = 0
+
+
+def _clamp_budget(value: int) -> int:
+    return int(min(max(int(value), MIN_BUDGET), MAX_BUDGET))
+
+
+# -- T_torso_scene ------------------------------------------------------------
+
+
+class _TorsoPose:
+    """``T_torso_scene`` from the feed's latest base pose and lift height."""
+
+    TORSO_LINK = "root"
+
+    def __init__(self) -> None:
+        self._chain: Any = None
+        self._base: str | None = None
+        self._travel = 0.0
+        self._failed = False
+
+    def _load(self) -> bool:
+        if self._chain is not None:
+            return True
+        if self._failed:
+            return False
+        try:
+            from ..constants import AxolModel, urdf_path
+            from ..settings import (
+                resolve_gripper,
+                resolve_jelly_design,
+                resolve_robot_model,
+            )
+            from .lidar_color import BASE_LINKS, UrdfChain, _travel_from_xml
+
+            model = resolve_robot_model()
+            mobile = model is AxolModel.MOBILE
+            path = urdf_path(
+                model,
+                gripper=resolve_gripper(None) if mobile else "parallel",
+                jelly=resolve_jelly_design(None) if mobile else "standard",
+            )
+            chain = UrdfChain.load(path)
+            # A robot without a floor link (on a fixed mount) uses the
+            # URDF's own root frame as its base.
+            base = next((b for b in BASE_LINKS if b in chain.links), None)
+            if self.TORSO_LINK not in chain.links:
+                raise LookupError("the URDF has no torso link")
+            self._chain, self._base = chain, base
+            self._travel = _travel_from_xml(path)
+            return True
+        except Exception:  # noqa: BLE001 - fall back to the base frame
+            _logger.exception("scene: can't place the torso; picks use the base frame")
+            self._failed = True
+            return False
+
+    def __call__(self, frame: str) -> np.ndarray:
+        T_scene_base = np.eye(4)
+        if frame == "map":
+            sample = scene_feed.latest_base()
+            if sample is not None:
+                T_scene_base = sample.T_world_base
+        T_base_torso = np.eye(4)
+        if self._load():
+            joints = scene_feed.latest_joints()
+            raised = joints.lift_raised if joints is not None else None
+            r = 1.0 if raised is None else min(max(float(raised), 0.0), 1.0)
+            q = {LIFT_JOINT: (1.0 - r) * self._travel}
+            if self._base is None:
+                T_base_torso = self._chain.world(self.TORSO_LINK, q)
+            else:
+                T_base_torso = self._chain.relative(self.TORSO_LINK, self._base, q)
+        return np.linalg.inv(T_scene_base @ T_base_torso)
+
+
+def _pose12(T: np.ndarray) -> list[float]:
+    return [round(float(v), 5) for v in np.asarray(T, float)[:3].ravel()]
+
+
+def _vec3(value: Any) -> np.ndarray | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        return None
+    if not all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        for v in value
+    ):
+        return None
+    return np.asarray(value, np.float64)
+
+
+def _number(value: Any, fallback: float) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if math.isfinite(value):
+            return float(value)
+    return float(fallback)
+
+
+def _int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+# -- the hub ------------------------------------------------------------------
+
+
+class SceneHub:
+    """Runs the scene worker on demand and fans its chunks out to viewers.
+
+    Args:
+        lidar: The panel's lidar hub. While the scene runs and a lidar is set
+            up, the scene holds an internal map subscriber on it so the map
+            pose keeps reaching the feed, and its map epoch drives the scene
+            epoch.
+        worker_factory: Builds a :class:`SceneWorker`.
+        lidar_present: Whether a lidar is set up (real or simulated).
+        torso_from_scene: ``frame -> T_torso_scene`` (4x4) for pick replies.
+        linger: Seconds to keep the worker after the last viewer leaves.
+        tick: Seconds between pump steps.
+    """
+
+    def __init__(
+        self,
+        *,
+        lidar: LidarHub | None = None,
+        worker_factory: Callable[[], SceneWorker] = default_worker_factory,
+        lidar_present: Callable[[], bool] | None = None,
+        torso_from_scene: Callable[[str], np.ndarray] | None = None,
+        linger: float = LINGER_S,
+        tick: float = TICK_S,
+    ) -> None:
+        self._lidar = lidar
+        self._worker_factory = worker_factory
+        if lidar_present is None:
+            from .lidar_link import lidar_configured
+
+            lidar_present = lidar_configured
+        self._lidar_present = lidar_present
+        self._torso = torso_from_scene or _TorsoPose()
+        self._linger = linger
+        self._tick = tick
+        self._lock = threading.Lock()
+        # Serializes calls into the worker (the pump thread and picks).
+        self._worker_lock = threading.Lock()
+        self._subs: list[SceneSubscriber] = []
+        self._thread: threading.Thread | None = None
+        self._wake = threading.Event()
+        self._closed = False
+        self._chunks: dict[tuple[int, int, int], _Chunk] = {}
+        self._rev = 0
+        self._epoch = 1
+        self._map_epoch: int | None = None
+        self._worker: SceneWorker | None = None
+        self._sources: list[DepthSourceSpec] = []
+        self._worker_status: dict[str, Any] = {}
+        self._error: str | None = None
+        self._paused = False
+        self._pause_request: bool | None = None
+        self._reset_request = False
+        self._lidar_sub: LidarSubscriber | None = None
+        # Feed cursor for the running worker (0: everything still in the rings).
+        self._cursor = 0
+        self._worker_polled = 0.0
+
+    # -- viewers -----------------------------------------------------------
+
+    def subscribe(
+        self,
+        client: Client = "panel",
+        *,
+        lod: int | None = None,
+        budget: int | None = None,
+        focus: Any = None,
+    ) -> SceneSubscriber:
+        """A new viewer on the running event loop. Sends the status, a clear
+        and then the snapshot."""
+        if client not in BYTE_RATE:
+            raise ValueError(f"unknown scene client {client!r}")
+        loop = asyncio.get_running_loop()
+        f = _vec3(focus)
+        sub = SceneSubscriber(
+            loop=loop,
+            wake=asyncio.Event(),
+            client=client,
+            lod=DEFAULT_LOD[client] if lod not in (0, 1) else int(lod),
+            budget=_clamp_budget(DEFAULT_BUDGET[client] if budget is None else budget),
+            focus=f if f is not None else np.zeros(3),
+            byte_rate=float(BYTE_RATE[client]),
+        )
+        sub.tokens = sub.byte_rate * BURST_S
+        sub.tokens_at = time.monotonic()
+        status = self.status()
+        with self._lock:
+            sub.control.append(status)
+            sub.control.append(scn.encode_clear(self._epoch))
+            self._subs.append(sub)
+            self._plan(sub)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._pump, name="scene-hub", daemon=True
+                )
+                self._thread.start()
+        sub.wake.set()
+        self._wake.set()
+        return sub
+
+    def unsubscribe(self, sub: SceneSubscriber) -> None:
+        with self._lock:
+            if sub in self._subs:
+                self._subs.remove(sub)
+        self._wake.set()
+
+    def viewers(self) -> int:
+        with self._lock:
+            return len(self._subs)
+
+    def set_view(
+        self,
+        sub: SceneSubscriber,
+        *,
+        lod: int | None = None,
+        budget: int | None = None,
+        focus: np.ndarray | None = None,
+    ) -> None:
+        """Change a viewer's LOD, point budget or focus."""
+        with self._lock:
+            if lod in (0, 1) and lod != sub.lod:
+                sub.lod = int(lod)
+            if budget is not None:
+                sub.budget = _clamp_budget(budget)
+            if focus is not None:
+                sub.focus = np.asarray(focus, np.float64)
+            self._plan(sub)
+        self._notify([sub])
+
+    def next_message(self, sub: SceneSubscriber, *, chunks: bool = True) -> Any:
+        """The next message for ``sub``, or None when there is nothing to send.
+
+        JSON (dicts) and clears come first. With ``chunks``, then the deletes
+        it is owed and the newest copy of the next chunk it needs.
+        """
+        with self._lock:
+            if sub.control:
+                return sub.control.popleft()
+            if not chunks:
+                return None
+            while sub.deletes:
+                key = sub.deletes.popleft()
+                if key in sub.sent and key not in sub.want:
+                    del sub.sent[key]
+                    return scn.encode_delete(self._epoch, key, sub.lod)
+            while sub.cursor < len(sub.order):
+                key = sub.order[sub.cursor]
+                sub.cursor += 1
+                entry = self._chunks.get(key)
+                if entry is None:
+                    if sub.sent.pop(key, None) is not None:
+                        return scn.encode_delete(self._epoch, key, sub.lod)
+                    continue
+                if sub.sent.get(key) == (entry.rev, sub.lod):
+                    continue
+                if sub.lod == 1 and entry.lod1 is None:
+                    self._fill_lod1(entry)
+                sub.sent[key] = (entry.rev, sub.lod)
+                return entry.message(sub.lod)
+            return None
+
+    def charge(self, sub: SceneSubscriber, nbytes: int) -> float:
+        """Spend ``nbytes`` of the viewer's allowance. Returns how long to
+        wait before the next chunk (0 when there is room)."""
+        now = time.monotonic()
+        with self._lock:
+            sub.tokens = min(
+                sub.byte_rate * BURST_S,
+                sub.tokens + (now - sub.tokens_at) * sub.byte_rate,
+            )
+            sub.tokens_at = now
+            sub.tokens -= nbytes
+            sub.bytes_sent += nbytes
+            sub.chunks_sent += 1
+            return 0.0 if sub.tokens > 0 else -sub.tokens / sub.byte_rate
+
+    def post(self, sub: SceneSubscriber, message: Any) -> None:
+        """Queue a JSON message for one viewer (from any thread)."""
+        with self._lock:
+            self._enqueue(sub, message)
+        self._notify([sub])
+
+    # -- requests ------------------------------------------------------------
+
+    def request_pick(
+        self, sub: SceneSubscriber, seq: int, origin: np.ndarray, direction: np.ndarray
+    ) -> bool:
+        """Queue a pick for ``sub``. Returns True when the caller should start
+        running picks (none is running for it yet)."""
+        with self._lock:
+            sub.pick_next = (seq, origin, direction)
+            if sub.picking:
+                return False
+            sub.picking = True
+            return True
+
+    def run_picks(self, sub: SceneSubscriber) -> None:
+        """Run ``sub``'s waiting picks until none is left (blocking; call from
+        a worker thread). Each reply goes to the viewer."""
+        while True:
+            with self._lock:
+                job, sub.pick_next = sub.pick_next, None
+                if job is None:
+                    sub.picking = False
+                    return
+            seq, origin, direction = job
+            reply = self.pick(origin, direction)
+            reply["seq"] = seq
+            self.post(sub, reply)
+
+    def pick(self, origin: np.ndarray, direction: np.ndarray) -> dict[str, Any]:
+        """A pick reply (without ``seq``) for a ray in the scene frame."""
+        norm = float(np.linalg.norm(direction))
+        hit = None
+        worker = self._worker
+        if worker is not None and norm > 1e-9:
+            try:
+                with self._worker_lock:
+                    hit = worker.pick(
+                        np.asarray(origin, np.float64),
+                        np.asarray(direction, np.float64) / norm,
+                    )
+            except Exception:  # noqa: BLE001 - a failed pick is a miss
+                _logger.exception("scene pick failed")
+                hit = None
+        frame = self._frame()
+        try:
+            T = self._torso(frame)
+        except Exception:  # noqa: BLE001
+            _logger.exception("scene: placing the torso failed")
+            T = np.eye(4)
+        hit_json = None
+        if hit is not None:
+            hit_json = {
+                "point": [round(float(v), 5) for v in np.asarray(hit.point)[:3]],
+                "normal": [round(float(v), 5) for v in np.asarray(hit.normal)[:3]],
+            }
+        return {"type": "pick", "hit": hit_json, "T_torso_scene": _pose12(T)}
+
+    def reset(self) -> None:
+        """Clear the scene for every viewer."""
+        self._reset_request = True
+        self._wake.set()
+
+    def set_paused(self, paused: bool) -> None:
+        """Pause or resume fusion."""
+        self._pause_request = bool(paused)
+        self._wake.set()
+
+    # -- status --------------------------------------------------------------
+
+    def _frame(self) -> str:
+        frame = self._worker_status.get("frame")
+        if frame in ("map", "base"):
+            return frame
+        sample = scene_feed.latest_base()
+        return "map" if sample is not None and sample.source == "lidar" else "base"
+
+    def status(self) -> dict[str, Any]:
+        ws = self._worker_status
+        running = self._worker is not None
+        if self._error is not None:
+            state, message = "error", self._error
+        elif not running:
+            state, message = "off", OFF_MESSAGE
+        elif self._paused:
+            state, message = "paused", PAUSED_MESSAGE
+        else:
+            state = ws.get("state", "starting")
+            if state not in ("starting", "live", "paused", "error"):
+                state = "starting"
+            message = ws.get("message")
+        with self._lock:
+            voxels = sum(c.n0 for c in self._chunks.values())
+            held = sum(len(c.lod0) + len(c.lod1 or b"") for c in self._chunks.values())
+        pose = ws.get("pose")
+        if not isinstance(pose, dict):
+            sample = scene_feed.latest_base()
+            pose = {"source": sample.source if sample else "", "quality": "ok"}
+        cameras = ws.get("cameras")
+        if not isinstance(cameras, list):
+            cameras = [
+                {
+                    "slot": s.slot,
+                    "name": s.model_name,
+                    "depth": True,
+                    "state": "unavailable" if not running else "live",
+                    "message": None,
+                    "fps": 0.0,
+                    "skipped": {"moving": 0, "stale": 0},
+                }
+                for s in self._sources
+            ]
+        return {
+            "type": "status",
+            "state": state,
+            "message": message,
+            "frame": self._frame(),
+            "epoch": self._epoch,
+            "mapEpoch": self._map_epoch,
+            "voxel": scn.VOXEL,
+            "chunk": scn.CHUNK,
+            "voxels": int(_number(ws.get("voxels"), voxels)),
+            "memoryMB": round(_number(ws.get("memoryMB"), held / 1e6), 1),
+            "pose": pose,
+            "cameras": cameras,
+        }
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self._wake.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(3.0)
+
+    # -- internals -----------------------------------------------------------
+
+    def _enqueue(self, sub: SceneSubscriber, message: Any) -> None:
+        """Add to ``sub``'s control queue (lock held). A newer status or
+        camera message replaces a waiting one."""
+        kind = message.get("type") if isinstance(message, dict) else None
+        if kind in ("status", "cameras"):
+            for i, old in enumerate(sub.control):
+                if isinstance(old, dict) and old.get("type") == kind:
+                    sub.control[i] = message
+                    return
+        if len(sub.control) >= CONTROL_LIMIT and kind in ("status", "cameras"):
+            return
+        sub.control.append(message)
+
+    def _notify(self, subs: list[SceneSubscriber]) -> None:
+        for sub in subs:
+            try:
+                sub.loop.call_soon_threadsafe(sub.wake.set)
+            except RuntimeError:
+                pass  # the viewer's loop has closed
+
+    def _broadcast(self, message: Any) -> None:
+        with self._lock:
+            subs = list(self._subs)
+            for sub in subs:
+                self._enqueue(sub, message)
+        self._notify(subs)
+
+    def _plan(self, sub: SceneSubscriber) -> None:
+        """Pick the chunks ``sub`` should hold, best first (lock held)."""
+        chunks = self._chunks
+        now = time.monotonic()
+        if chunks:
+            keys = list(chunks)
+            centres = (np.asarray(keys, np.float64) + 0.5) * (scn.CHUNK * scn.VOXEL)
+            dist = np.linalg.norm(centres - sub.focus, axis=1)
+            band = np.floor(dist / _BAND_M)
+            recent = np.array(
+                [now - chunks[k].updated < RECENT_S for k in keys], dtype=bool
+            )
+            ranked = [keys[i] for i in np.lexsort((dist, ~recent, band))]
+        else:
+            ranked = []
+        order: list[tuple[int, int, int]] = []
+        total = 0
+        for key in ranked:
+            entry = chunks[key]
+            if sub.lod == 1 and entry.lod1 is None:
+                self._fill_lod1(entry)
+            n = entry.count(sub.lod)
+            if order and total + n > sub.budget:
+                break
+            order.append(key)
+            total += n
+        sub.order = order
+        sub.want = set(order)
+        sub.deletes = deque(k for k in sub.sent if k not in sub.want)
+        sub.cursor = 0
+        sub.replan = False
+
+    def _fill_lod1(self, entry: _Chunk) -> None:
+        try:
+            entry.lod1, entry.n1 = downsample(entry.lod0)
+        except ValueError:
+            _logger.exception("scene: downsampling a chunk failed")
+            entry.lod1, entry.n1 = entry.lod0, entry.n0
+
+    def _apply(self, messages: list[bytes]) -> bool:
+        """Merge worker messages into the chunk cache. True if anything changed."""
+        changed = False
+        now = time.monotonic()
+        with self._lock:
+            need_lod1 = any(s.lod == 1 for s in self._subs)
+            for msg in messages:
+                head = _header(msg)
+                if head is None:
+                    _logger.warning("scene: dropping a malformed chunk from the worker")
+                    continue
+                flags, key, lod, n = head
+                if lod != 0:
+                    _logger.warning("scene: the worker sent an LOD-%d chunk", lod)
+                    continue
+                if flags & scn.FLAG_REPLACE_ALL:
+                    self._chunks.clear()
+                    changed = True
+                if flags & scn.FLAG_DELETE_CHUNK or n == 0:
+                    if self._chunks.pop(key, None) is not None:
+                        changed = True
+                    continue
+                self._rev += 1
+                entry = _Chunk(self._rev, now, restamp(msg, self._epoch), n)
+                if need_lod1:
+                    self._fill_lod1(entry)
+                self._chunks[key] = entry
+                changed = True
+            if changed:
+                for sub in self._subs:
+                    sub.replan = True
+        return changed
+
+    def _new_epoch(self) -> None:
+        """Wipe the cache and tell every viewer to drop what it holds."""
+        with self._lock:
+            self._epoch += 1
+            self._chunks.clear()
+            clear = scn.encode_clear(self._epoch)
+            for sub in self._subs:
+                sub.sent.clear()
+                sub.control.append(clear)
+                self._plan(sub)
+            subs = list(self._subs)
+        self._notify(subs)
+
+    def _call(self, name: str, *args: Any) -> Any:
+        worker = self._worker
+        if worker is None:
+            return None
+        with self._worker_lock:
+            return getattr(worker, name)(*args)
+
+    def _start_worker(self, sources: list[DepthSourceSpec]) -> None:
+        try:
+            worker = self._worker_factory()
+        except ImportError:
+            self._error = NO_ENGINE_MESSAGE
+            return
+        except Exception as exc:  # noqa: BLE001 - surfaced to the viewer
+            _logger.exception("scene worker failed to build")
+            self._error = f"The scene didn't start ({exc}). {RETRY_HINT}"
+            return
+        try:
+            with self._worker_lock:
+                worker.start(list(sources))
+                snapshot = worker.snapshot()
+                if self._paused:
+                    worker.set_paused(True)
+        except Exception as exc:  # noqa: BLE001
+            _logger.exception("scene worker failed to start")
+            self._error = f"The scene didn't start ({exc}). {RETRY_HINT}"
+            try:
+                worker.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self._error = None
+        self._worker = worker
+        self._sources = list(sources)
+        # Hand the new worker the history still in the feed (a fixed mount
+        # publishes its base pose once).
+        self._cursor = 0
+        self._worker_polled = 0.0
+        self._new_epoch()
+        self._apply(list(snapshot))
+
+    def _stop_worker(self) -> None:
+        worker, self._worker = self._worker, None
+        self._worker_status = {}
+        if worker is not None:
+            try:
+                with self._worker_lock:
+                    worker.stop()
+            except Exception:  # noqa: BLE001
+                _logger.exception("stopping the scene worker failed")
+        with self._lock:
+            self._chunks.clear()
+
+    def _check_lidar(self) -> None:
+        lidar = self._lidar
+        if lidar is None:
+            return
+        try:
+            present = bool(self._lidar_present())
+        except Exception:  # noqa: BLE001
+            present = False
+        if present and self._lidar_sub is None:
+            self._lidar_sub = lidar.subscribe_internal(map=True)
+        elif not present and self._lidar_sub is not None:
+            lidar.unsubscribe(self._lidar_sub)
+            self._lidar_sub = None
+
+    def _release_lidar(self) -> None:
+        sub, self._lidar_sub = self._lidar_sub, None
+        if sub is not None and self._lidar is not None:
+            self._lidar.unsubscribe(sub)
+
+    def _step(self) -> None:
+        """One pump step: sources, requests, samples, updates, plans."""
+        if self._reset_request and self._worker is None:
+            # A reset also retries a worker that failed.
+            self._error = None
+        sources = scene_feed.current_sources()
+        if self._worker is None:
+            if sources and self._error is None:
+                self._start_worker(sources)
+            elif not sources:
+                self._error = None
+        elif sources != self._sources:
+            self._sources = list(sources)
+            try:
+                self._call("start", list(sources))
+            except Exception:  # noqa: BLE001
+                _logger.exception("scene worker: switching cameras failed")
+
+        map_epoch = self._lidar.map_epoch if self._lidar is not None else None
+        if map_epoch != self._map_epoch:
+            had = self._map_epoch
+            self._map_epoch = map_epoch
+            # A new map (or the first one) puts poses in a new frame. A map
+            # going away leaves the scene where it was.
+            if map_epoch is not None:
+                self._reset_worker()
+                self._broadcast(self.status())
+            elif had is not None:
+                self._broadcast(self.status())
+
+        if self._reset_request:
+            self._reset_request = False
+            self._reset_worker()
+            self._broadcast(self.status())
+
+        pause, self._pause_request = self._pause_request, None
+        if pause is not None and pause != self._paused:
+            self._paused = pause
+            try:
+                self._call("set_paused", pause)
+            except Exception:  # noqa: BLE001
+                _logger.exception("scene worker: pausing failed")
+            self._broadcast(self.status())
+
+        if self._worker is not None:
+            batch, self._cursor = scene_feed.read_batch(self._cursor)
+            try:
+                if batch:
+                    self._call("feed", batch)
+                updates = self._call("take_updates") or []
+            except Exception as exc:  # noqa: BLE001
+                _logger.exception("scene worker failed")
+                self._error = f"The scene stopped ({exc}). {RETRY_HINT}"
+                self._stop_worker()
+                self._new_epoch()
+                self._broadcast(self.status())
+                return
+            self._apply(list(updates))
+            now = time.monotonic()
+            if now - self._worker_polled >= WORKER_STATUS_PERIOD_S:
+                self._worker_polled = now
+                try:
+                    status = self._call("status")
+                    self._worker_status = status if isinstance(status, dict) else {}
+                except Exception:  # noqa: BLE001
+                    _logger.exception("scene worker: status failed")
+
+        with self._lock:
+            replan = [s for s in self._subs if s.replan]
+            for sub in replan:
+                self._plan(sub)
+        if replan:
+            self._notify(replan)
+
+    def _reset_worker(self) -> None:
+        try:
+            self._call("reset")
+        except Exception:  # noqa: BLE001
+            _logger.exception("scene worker: reset failed")
+        self._new_epoch()
+
+    def _pump(self) -> None:
+        idle_since: float | None = None
+        last_status = last_cameras = last_lidar = 0.0
+        try:
+            while not self._closed:
+                now = time.monotonic()
+                if self.viewers():
+                    idle_since = None
+                elif idle_since is None:
+                    idle_since = now
+                elif now - idle_since >= self._linger:
+                    break
+                if now - last_lidar >= LIDAR_CHECK_S:
+                    last_lidar = now
+                    self._check_lidar()
+                self._step()
+                if now - last_status >= STATUS_PERIOD_S:
+                    last_status = now
+                    self._broadcast(self.status())
+                poses = self._worker_status.get("cameraPoses")
+                if isinstance(poses, list) and now - last_cameras >= CAMERAS_PERIOD_S:
+                    last_cameras = now
+                    self._broadcast({"type": "cameras", "items": poses})
+                self._wake.wait(self._tick)
+                self._wake.clear()
+        finally:
+            self._stop_worker()
+            self._release_lidar()
+            self._error = None
+            self._map_epoch = None
+            with self._lock:
+                self._epoch += 1
+                self._thread = None
+                if self._subs and not self._closed:
+                    # A viewer arrived while this pump was stopping.
+                    self._thread = threading.Thread(
+                        target=self._pump, name="scene-hub", daemon=True
+                    )
+                    self._thread.start()

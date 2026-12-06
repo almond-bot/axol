@@ -25,7 +25,10 @@ is the in-process primitive that subprocess runs.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import TYPE_CHECKING, TypedDict
+
+from .models import camera_info
 
 if TYPE_CHECKING:
     import multiprocessing.connection
@@ -42,8 +45,43 @@ class ZedDevice(TypedDict):
     """One detected ZED camera."""
 
     serial: int
-    model: str
+    model: str  # raw SDK model string
     kind: str  # "mono" (ZED-X One) | "stereo" (ZED X)
+    name: str  # product name ("ZED X Mini"), see zed.models.camera_info
+    depth: bool  # stereo, so it can feed the 3D scene
+
+
+# The last successful enumeration in this process, by serial. Lets the capture
+# side name a camera (``known_device``) without a second enumeration.
+_known: dict[int, ZedDevice] = {}
+_known_lock = threading.Lock()
+
+
+def _device(serial: int, model: str, kind: str) -> ZedDevice:
+    info = camera_info(model, kind)
+    return {
+        "serial": serial,
+        "model": model,
+        "kind": kind,
+        "name": info.name,
+        "depth": info.depth,
+    }
+
+
+def known_device(serial: int) -> ZedDevice | None:
+    """The camera with ``serial`` from this process's last enumeration, if any.
+
+    Filled by :func:`list_zed_devices` (and so by :func:`stereo_serials`).
+    Never enumerates itself.
+    """
+    with _known_lock:
+        return _known.get(int(serial))
+
+
+def _remember(devices: list[ZedDevice]) -> None:
+    with _known_lock:
+        _known.clear()
+        _known.update({int(d["serial"]): d for d in devices})
 
 
 def list_zed_devices_inproc() -> list[ZedDevice]:
@@ -62,19 +100,11 @@ def list_zed_devices_inproc() -> list[ZedDevice]:
     devices: dict[int, ZedDevice] = {}
     for d in sl.CameraOne.get_device_list():
         serial = int(d.serial_number)
-        devices[serial] = {
-            "serial": serial,
-            "model": str(d.camera_model),
-            "kind": "mono",
-        }
+        devices[serial] = _device(serial, str(d.camera_model), "mono")
     for d in sl.Camera.get_device_list():
         serial = int(d.serial_number)
         # A camera present in both lists is a stereo-capable ZED X.
-        devices[serial] = {
-            "serial": serial,
-            "model": str(d.camera_model),
-            "kind": "stereo",
-        }
+        devices[serial] = _device(serial, str(d.camera_model), "stereo")
     out = sorted(devices.values(), key=lambda d: d["serial"])
     _logger.debug(
         "Detected %d ZED camera(s): %s",
@@ -164,13 +194,22 @@ def list_zed_devices(timeout_s: float = _ENUMERATE_TIMEOUT_S) -> list[ZedDevice]
             proc.join(timeout=2.0)
 
     if status == "ok":
-        return payload[0]
+        devices = [_with_info(d) for d in payload[0]]
+        _remember(devices)
+        return devices
     error_type, message = payload
     # ModuleNotFoundError (raised when pyzed is absent) is an ImportError
     # subclass; preserve it so callers' ``except ImportError`` paths still fire.
     if error_type in ("ImportError", "ModuleNotFoundError"):
         raise ImportError(message)
     raise RuntimeError(f"{error_type}: {message}")
+
+
+def _with_info(device: ZedDevice) -> ZedDevice:
+    """``device`` with ``name`` / ``depth`` filled in if the worker left them out."""
+    if "name" in device and "depth" in device:
+        return device
+    return _device(int(device["serial"]), str(device["model"]), str(device["kind"]))
 
 
 def stereo_serials() -> set[int]:

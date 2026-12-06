@@ -95,12 +95,8 @@ class NavWaypoints:
         raise KeyError(f"No waypoint named {name!r} on map {self.map_name!r}.")
 
     def set(self, name: str, pose: Pose2D) -> NavWaypoint:
-        if not _NAME_RE.match(name):
-            raise ValueError(
-                "A waypoint name can't be empty, start with a space or contain '/'."
-            )
-        if not all(math.isfinite(v) for v in (pose.x, pose.y, pose.yaw)):
-            raise ValueError("Waypoint coordinates must be finite numbers.")
+        _check_name(name)
+        _check_pose(pose)
         wp = NavWaypoint(name, pose.x, pose.y, pose.yaw)
         for i, w in enumerate(self.items):
             if w.name == name:
@@ -114,3 +110,41 @@ class NavWaypoints:
         self.items = [w for w in self.items if w.name != name]
         if len(self.items) == before:
             raise KeyError(f"No waypoint named {name!r} on map {self.map_name!r}.")
+
+    def update(
+        self,
+        name: str,
+        *,
+        new_name: str | None = None,
+        pose: Pose2D | None = None,
+    ) -> NavWaypoint:
+        """Rename a waypoint, move it, or both. It keeps its place in the list.
+
+        Raises KeyError when there is no such waypoint, and ValueError for a
+        bad name, a name another waypoint has, or bad coordinates.
+        """
+        old = self.get(name)
+        target = name if new_name is None else new_name
+        if target != name:
+            _check_name(target)
+            if target in self.names():
+                raise ValueError(
+                    f"There is already a waypoint named {target}. Pick another name."
+                )
+        where = old.pose if pose is None else pose
+        _check_pose(where)
+        wp = NavWaypoint(target, where.x, where.y, where.yaw)
+        self.items[self.items.index(old)] = wp
+        return wp
+
+
+def _check_name(name: str) -> None:
+    if not _NAME_RE.match(name):
+        raise ValueError(
+            "A waypoint name can't be empty, start with a space or contain '/'."
+        )
+
+
+def _check_pose(pose: Pose2D) -> None:
+    if not all(math.isfinite(v) for v in (pose.x, pose.y, pose.yaw)):
+        raise ValueError("Waypoint coordinates must be finite numbers.")

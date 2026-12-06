@@ -922,6 +922,15 @@ class _GstPipelineBase:
         self._preview_first = threading.Event()
         # True once the branch delivered a frame at startup (it negotiated).
         self.preview_ready = False
+        # Optional stereo-pair branch for the scene's depth (see _depth_branch):
+        # both eyes, small and slow, gated by its own valve. Stereo only.
+        self._depth_sink: Any = None
+        self.depth_width = 0
+        self.depth_height = 0
+        self.depth_fps = 0
+        self.depth_color_left = True
+        self._depth_first = threading.Event()
+        self.depth_ready = False
 
     # -- live preview ------------------------------------------------------
 
@@ -1021,6 +1030,115 @@ class _GstPipelineBase:
         if self._preview_sink is None or self._pipeline is None:
             return
         valve = self._pipeline.get_by_name("prevvalve")
+        if valve is not None:
+            valve.set_property("drop", not enabled)
+
+    # -- stereo pair for depth ---------------------------------------------
+
+    def _init_depth(
+        self,
+        sink: Any,
+        dims: tuple[int, int] | None,
+        fps: int,
+        capture_fps: int,
+        color_left: bool = True,
+    ) -> None:
+        """Configure the optional stereo-pair branch (``sink`` None: no branch).
+
+        ``dims`` is the size of each eye; ``sink(left, right, cap_ts)`` gets
+        the left eye as an RGB view (GRAY8 without ``color_left``) and the
+        right eye as GRAY8, both unrectified.
+        """
+        if sink is None:
+            return
+        if dims is None:
+            raise ValueError("a depth sink needs depth_dims")
+        width, height = int(dims[0]), int(dims[1])
+        if width <= 0 or height <= 0 or width % 2 or height % 2:
+            raise ValueError(f"depth dims must be positive and even, got {dims}")
+        if fps <= 0 or fps > capture_fps:
+            raise ValueError(f"depth fps must be in [1, {capture_fps}], got {fps}")
+        self._depth_sink = sink
+        self.depth_width, self.depth_height = width, height
+        self.depth_fps = int(fps)
+        self.depth_color_left = bool(color_left)
+
+    @property
+    def has_depth(self) -> bool:
+        return self._depth_sink is not None
+
+    def _depth_branch(self, capture_fps: int) -> str:
+        """Both eyes of the side-by-side capture, small, ``depth_fps`` a second.
+
+        Built like :meth:`_preview_branch`: ``videorate`` drops to the depth
+        rate in the source thread, ahead of a valve born closed, so while the
+        valve is shut the VIC pass and the Python split never run. One
+        ``nvvidconv`` scales the whole double-width frame, so both eyes come
+        from the same exposure and buffer. Python then splits it (see
+        :func:`almond_axol.video.depth_frames.split_sbs`).
+        """
+        rate = _decimate(capture_fps, self.depth_fps, "depth")
+        return (
+            f"{rate}valve name=depthvalve drop=true ! "
+            "queue name=depth_q leaky=downstream max-size-buffers=1 "
+            "max-size-bytes=0 max-size-time=0 ! "
+            "nvvidconv ! video/x-raw,format=RGBA,"
+            f"width={2 * self.depth_width},height={self.depth_height} ! "
+            "appsink name=depth emit-signals=false max-buffers=1 drop=true "
+            "sync=false async=false"
+        )
+
+    def _make_depth_handler(self) -> Any:
+        """Split each scaled side-by-side RGBA frame into a stereo pair."""
+        import numpy as np
+
+        from .depth_frames import split_sbs
+
+        w, h = self.depth_width, self.depth_height
+        sink = self._depth_sink
+        color_left = self.depth_color_left
+
+        def handle(buf: Any, recv_perf: float) -> None:
+            ok, mapinfo = buf.map(self._gst.MapFlags.READ)
+            if not ok:
+                return
+            try:
+                arr = np.frombuffer(mapinfo.data, dtype=np.uint8)
+                if arr.size < 2 * w * h * 4:
+                    return
+                try:
+                    cap = self._cap_perf_from_pts(buf.pts, recv_perf)
+                except RuntimeError:
+                    cap = recv_perf
+                sbs = arr[: 2 * w * h * 4].reshape(h, 2 * w, 4)
+                left, right = split_sbs(sbs, w, color_left=color_left)
+                sink(left, right, cap)
+            finally:
+                buf.unmap(mapinfo)
+            self._depth_first.set()
+
+        return handle
+
+    def _check_depth(self, timeout: float = _PREVIEW_READY_TIMEOUT_S) -> None:
+        """Open the depth valve until a pair arrives, then close it again.
+
+        Like :meth:`_check_preview`: a branch that fails to negotiate is
+        reported (``depth_ready`` stays False) so the caller can reopen the
+        camera without it, rather than raised.
+        """
+        if self._depth_sink is None or self._pipeline is None:
+            return
+        self.set_depth_enabled(True)
+        self.depth_ready = self._depth_first.wait(timeout) and self.alive
+        self.set_depth_enabled(False)
+        if not self.depth_ready:
+            _logger.warning("%r: the depth branch delivered no stereo pair", self)
+
+    def set_depth_enabled(self, enabled: bool) -> None:
+        """Open or close the stereo-pair branch (a valve flip)."""
+        if self._depth_sink is None or self._pipeline is None:
+            return
+        valve = self._pipeline.get_by_name("depthvalve")
         if valve is not None:
             valve.set_property("drop", not enabled)
 
@@ -2007,6 +2125,14 @@ class ZedGstStereoCamera(_GstPipelineBase):
     ``preview_sink`` adds a small, slow, valve-gated RGBA copy of the left eye
     (``preview_dims`` at ``preview_fps``) handed to ``preview_sink(rgba, cap,
     recv)``; :meth:`set_preview_enabled` opens it (see ``_preview_branch``).
+
+    ``depth_sink`` adds the scene's stereo pair: both eyes of the full
+    side-by-side capture, scaled to ``depth_dims`` per eye at ``depth_fps``,
+    handed to ``depth_sink(left_rgb, right_gray, cap)`` (a
+    :class:`~almond_axol.video.depth_frames.StereoPairWriter`'s ``publish``).
+    It taps the capture before any eye crop, so a wrist that streams only its
+    left eye still gives both. Valve-gated like the preview:
+    :meth:`set_depth_enabled` opens it (see ``_depth_branch``).
     """
 
     def __init__(
@@ -2031,6 +2157,10 @@ class ZedGstStereoCamera(_GstPipelineBase):
         preview_sink: Any = None,
         preview_dims: tuple[int, int] | None = None,
         preview_fps: int = 10,
+        depth_sink: Any = None,
+        depth_dims: tuple[int, int] | None = None,
+        depth_fps: int = 3,
+        depth_color_left: bool = True,
     ) -> None:
         _GstPipelineBase.__init__(self)
         if resolution not in _STEREO_RESOLUTION_ENUM:
@@ -2109,6 +2239,8 @@ class ZedGstStereoCamera(_GstPipelineBase):
         self.width, self.height = _RESOLUTION_DIMS[resolution]
         # A small left-eye preview, off until asked for (see _preview_branch).
         self._init_preview(preview_sink, preview_dims, preview_fps, fps)
+        # Both eyes, small and slow, for the scene (see _depth_branch).
+        self._init_depth(depth_sink, depth_dims, depth_fps, fps, depth_color_left)
         # Per-eye downscale target for the raw (dataset) branch; encoded eyes keep
         # the full capture resolution. See ZedGstCamera for the rationale.
         self.raw_width, self.raw_height = raw_dims or (self.width, self.height)
@@ -2351,6 +2483,8 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 f"height={self.height},pixel-aspect-ratio=1/1"
             )
             parts.append(f"split. ! {self._preview_branch(self.fps, crop)}")
+        if self.has_depth:
+            parts.append(f"split. ! {self._depth_branch(self.fps)}")
         branches = "  ".join(parts)
         return f"{src}  {branches}"
 
@@ -2403,6 +2537,10 @@ class ZedGstStereoCamera(_GstPipelineBase):
             self._start_pull(
                 f"zedgst-{self.serial}-prev", "prev", self._make_preview_handler()
             )
+        if self.has_depth:
+            self._start_pull(
+                f"zedgst-{self.serial}-depth", "depth", self._make_depth_handler()
+            )
         channels = tuple(
             c for c in (self._left_enc, self._right_enc, self._sbs_enc) if c is not None
         )
@@ -2419,6 +2557,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 "camera pipeline could not calibrate its sensor-PTS clock"
             )
         self._check_preview()
+        self._check_depth()
         _logger.info(
             "ZedGstStereoCamera connected (sn=%d %dx%d/eye capture=%dfps "
             "stream=%dfps).",

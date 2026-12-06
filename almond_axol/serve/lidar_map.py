@@ -53,6 +53,9 @@ _TRAIL_MAX = 20_000
 _RELOCALIZE_EVERY = 50
 # Most remembered obstacles sent to the panel.
 _OBSTACLES_MAX = 20_000
+# Map states whose pose is good enough to place other sensors' data (the 3D
+# scene) on the map.
+POSE_GOOD_STATES = ("ok", "mapping", "updating")
 _BIAS = 1 << 20
 _MASK = (1 << 21) - 1
 
@@ -129,6 +132,8 @@ class LiveMap:
         self.voxel = voxel
         self.max_voxels = max_voxels
         self.pose: np.ndarray | None = None
+        # Host time.monotonic() at the middle of the scan ``pose`` is for.
+        self.stamp: float | None = None
         self.state = "starting"
         self.match: float | None = None
         self.frames = 0
@@ -235,6 +240,7 @@ class LiveMap:
     def update(self, frame: LidarFrame, imu: list[ImuSample] | None = None) -> None:
         """Track the robot through one frame and grow the map."""
         self.frames += 1
+        self.stamp = float(frame.stamp) + float(frame.duration) / 2.0
         if self._localizer is not None and self._odometry is None:
             pose = self._localize(frame, imu)
             if self.updating and self.state == "ok":
@@ -369,7 +375,14 @@ class LiveMap:
             "m": [round(float(v), 4) for v in self.pose[:3].ravel()],
             "state": self.state,
             "match": None if self.match is None else round(self.match, 3),
+            # Host monotonic time of the scan the pose is for (s).
+            "t": None if self.stamp is None else round(self.stamp, 4),
         }
+
+    @property
+    def pose_good(self) -> bool:
+        """Whether :attr:`pose` is good enough to place other sensors' data on."""
+        return self.pose is not None and self.state in POSE_GOOD_STATES
 
     @property
     def obstacle_version(self) -> int | None:

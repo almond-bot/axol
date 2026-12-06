@@ -8,6 +8,19 @@ program on this computer is reading the lidar through it (see
 :mod:`almond_axol.lidar.stream`, which also lets this hub read a copy while
 ``nav.*`` or ``lidar.view`` has the lidar).
 
+Two more things feed on it in this process:
+
+- The 3D scene (:mod:`.scene_link`) holds an internal map subscriber
+  (:meth:`LidarHub.subscribe_internal`) so the map keeps running while only
+  the scene watches. Each good map pose is published to
+  :mod:`almond_axol.scene.feed` as the base pose (``source="lidar"``, the map
+  epoch), at the scan's time on the feed's clock.
+- A simulated Teleop on a robot with a lidar registers a simulated lidar
+  (:func:`set_sim_lidar`). While one is registered the hub reads
+  :class:`SimLidarStream` (scans of a simulated room, cast from the sim
+  base's pose) instead of the real lidar, and :func:`lidar_configured` says
+  yes.
+
 Messages on the socket:
 
 - binary, one per lidar frame (~10 per second)::
@@ -66,22 +79,14 @@ the updated saved map, for ``axol nav.run``). Saving an update switches back
 to driving on the saved map. The map is shared, so these change it for every
 viewer.
 
-On a saved map, a running Jog session can drive the robot to a goal
+On a saved map, a running Jog session can drive the robot to goals
 (:attr:`LiveMap.nav <.lidar_map.LiveMap.nav>`, steering through
-:meth:`JogSession.set_autopilot <almond_axol.jog.session.JogSession.set_autopilot>`):
-
-- ``{"type": "nav-goto", "x": .., "y": ..}`` drives to a point on the map,
-  facing the way it travels; ``{"type": "nav-goto", "waypoint": "bench"}``
-  drives to a saved waypoint.
-- ``{"type": "nav-stop"}`` stops.
-- ``{"type": "nav-save-waypoint", "name": ..}`` saves where the robot is;
-  ``{"type": "nav-delete-waypoint", "name": ..}`` deletes one.
-
-The map status then carries ``"nav": {"state", "message", "goal",
-"remaining", "path": [[x, y], ...], "waypoints": [{"name", "x", "y",
-"yaw"}], "obstacles": int, "driveBlocker": str | None, "error": str | None}``,
-sent again whenever the drive's state, message, path or remembered obstacles
-change.
+:meth:`JogSession.set_autopilot <almond_axol.jog.session.JogSession.set_autopilot>`).
+Every ``nav-*`` message (go to waypoints or points, preview a path, edit
+waypoints, set the robot's position, stop, retry) goes to
+:class:`~.nav_api.NavApi`, which documents them. The map status then carries
+its ``"nav"`` part, sent again whenever the drive's state, message, path,
+stop or remembered obstacles change.
 """
 
 from __future__ import annotations
@@ -89,7 +94,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-import math
 import struct
 import threading
 import time
@@ -98,10 +102,12 @@ from typing import Any
 
 import numpy as np
 
-from ..lidar.config import LidarConfig, config_path
-from ..lidar.stream import LidarFrame, LidarStream
+from ..lidar.config import LidarConfig, LidarMount, config_path
+from ..lidar.stream import LidarFrame, LidarStream, StreamStats
+from ..scene import feed as scene_feed
 from .lidar_color import LidarColorizer
 from .lidar_map import LiveMap, encode_map_chunk
+from .nav_api import NavApi, _MapAutopilot  # noqa: F401 - imported from here too
 
 _logger = logging.getLogger(__name__)
 
@@ -205,7 +211,13 @@ def decode_frame(buf: bytes) -> tuple[int, np.ndarray, np.ndarray]:
 
 
 def lidar_configured(path: Any = None) -> bool:
-    """Whether ``axol lidar.setup`` has run on this computer."""
+    """Whether ``axol lidar.setup`` has run on this computer.
+
+    Also true while a simulated lidar is registered (:func:`set_sim_lidar`),
+    unless ``path`` names a config file to check.
+    """
+    if path is None and sim_lidar() is not None:
+        return True
     p = path or config_path()
     if not p.exists():
         return False
@@ -216,10 +228,161 @@ def lidar_configured(path: Any = None) -> bool:
     return bool(cfg.lidar_ip and cfg.host_ip)
 
 
+# -- simulated lidar ----------------------------------------------------------
+
+# Where the simulated lidar sits on the base: on a mast at the front, as
+# ``axol nav.* --sim`` has it.
+SIM_MOUNT = LidarMount(x=0.2, z=0.9)
+# Where the sim base's start pose (0, 0, 0) is in the simulated room: clear
+# floor in the first room of :func:`almond_axol.nav.sim.office_world`.
+SIM_ORIGIN = (1.5, 3.5, 0.0)
+SIM_PERIOD_S = 0.1
+SIM_POINTS = 6000
+
+
+@dataclasses.dataclass(eq=False)
+class SimLidarSource:
+    """A registered simulated lidar (see :func:`set_sim_lidar`)."""
+
+    owner: object
+    pose: Callable[[], Any]
+    """The sim base's pose from its start: ``(x, y, yaw)``, a ``Pose2D`` or a
+    4x4 ``T_start_base``."""
+    world: Any
+    """The :class:`almond_axol.nav.sim.World` to scan, or None for the default."""
+    origin: tuple[float, float, float]
+    mount: LidarMount
+
+    def world_pose(self) -> Any:
+        """The base's ``Pose2D`` in the simulated room."""
+        from ..nav.geometry import planar_matrix, pose2d
+
+        raw = self.pose()
+        if hasattr(raw, "yaw"):
+            local = planar_matrix(float(raw.x), float(raw.y), float(raw.yaw))
+        else:
+            arr = np.asarray(raw, float)
+            local = arr if arr.shape == (4, 4) else planar_matrix(*arr.reshape(3))
+        return pose2d(planar_matrix(*self.origin) @ local)
+
+
+_sim_lock = threading.Lock()
+_sim_source: SimLidarSource | None = None
+
+
+def set_sim_lidar(
+    owner: object,
+    pose: Callable[[], Any],
+    *,
+    world: Any = None,
+    origin: tuple[float, float, float] = SIM_ORIGIN,
+    mount: LidarMount | None = None,
+) -> None:
+    """Read a simulated lidar posed by ``pose()`` instead of the real one.
+
+    For a simulated Teleop on a robot with a lidar (the parcel Jelly design);
+    the caller decides that. ``pose`` is called on the lidar thread about ten
+    times a second. A later call from any owner replaces the source.
+    """
+    global _sim_source
+    source = SimLidarSource(
+        owner, pose, world, tuple(origin), mount or dataclasses.replace(SIM_MOUNT)
+    )
+    with _sim_lock:
+        _sim_source = source
+
+
+def clear_sim_lidar(owner: object) -> None:
+    """``owner``'s simulation ended. A newer owner's source is left alone."""
+    global _sim_source
+    with _sim_lock:
+        if _sim_source is not None and _sim_source.owner is owner:
+            _sim_source = None
+
+
+def sim_lidar() -> SimLidarSource | None:
+    """The registered simulated lidar, or None."""
+    return _sim_source
+
+
+class SimLidarStream:
+    """A simulated Mid-360 that quacks like :class:`LidarStream` for the hub.
+
+    Casts a scan of the simulated room from the source's pose every
+    ``period`` seconds on its own thread and hands it to ``on_frame``.
+    """
+
+    def __init__(
+        self,
+        config: LidarConfig,
+        *,
+        on_frame: Callable[[LidarFrame], None],
+        source: SimLidarSource,
+        period: float = SIM_PERIOD_S,
+        points_per_frame: int = SIM_POINTS,
+        **_: Any,
+    ) -> None:
+        from ..nav.sim import SimLidar, office_world
+
+        self.config = config
+        self.shared = False
+        self.error: str | None = None
+        self._on_frame = on_frame
+        self._source = source
+        self._period = period
+        world = source.world if source.world is not None else office_world()
+        self._lidar = SimLidar(
+            world, source.mount.matrix(), points_per_frame=points_per_frame
+        )
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last: float | None = None
+        self._points = 0
+
+    def start(self) -> SimLidarStream:
+        self._thread = threading.Thread(target=self._run, name="sim-lidar", daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        next_t = time.monotonic()
+        while not self._stop.is_set():
+            try:
+                frame = self._lidar.scan(self._source.world_pose(), time.monotonic())
+            except Exception as exc:  # noqa: BLE001 - surfaced through the hub
+                _logger.exception("simulated lidar failed")
+                self.error = str(exc) or type(exc).__name__
+                return
+            self._last = time.monotonic()
+            self._points = len(frame)
+            self._on_frame(frame)
+            next_t += self._period
+            self._stop.wait(max(0.0, next_t - time.monotonic()))
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(1.0)
+
+    def tap_readers(self) -> int:
+        return 0
+
+    def imu_between(self, t0: float, t1: float) -> list:
+        return []
+
+    def stats(self) -> StreamStats:
+        age = None if self._last is None else time.monotonic() - self._last
+        rate = 1.0 / self._period
+        return StreamStats(0.0, self._points * rate, 0.0, rate, 0, 0, age)
+
+
 @dataclasses.dataclass(eq=False)
 class LidarSubscriber:
-    loop: asyncio.AbstractEventLoop
-    queue: asyncio.Queue[Any]
+    # None for an internal subscriber (see LidarHub.subscribe_internal),
+    # which keeps the map running but gets no messages.
+    loop: asyncio.AbstractEventLoop | None
+    queue: asyncio.Queue[Any] | None
     max_points: int
     map: bool = False
     # Wants scans colored by the overhead camera.
@@ -227,30 +390,16 @@ class LidarSubscriber:
     # Needs the whole map before the next update.
     fresh: bool = True
 
+    @property
+    def internal(self) -> bool:
+        return self.loop is None
+
 
 def _offer(queue: asyncio.Queue[Any], message: Any, droppable: bool = True) -> None:
     """Queue a message. A slow viewer skips scans and poses, never map updates."""
     if droppable and queue.qsize() >= QUEUE_LIMIT:
         return
     queue.put_nowait(message)
-
-
-# Most path points a nav status carries.
-_PATH_POINTS = 400
-
-
-class _MapAutopilot:
-    """Jog's handle on the map's navigation (a ``BaseAutopilot``)."""
-
-    def __init__(self, nav: Any) -> None:
-        self.nav = nav
-
-    def base_command(self, now: float) -> tuple[float, float, float] | None:
-        return self.nav.drive_command(now)
-
-    def take_over(self, message: str) -> None:
-        if self.nav.navigating:
-            self.nav.cancel(message)
 
 
 def _jog_session() -> Any:
@@ -279,8 +428,14 @@ class LidarHub:
         retry: float = RETRY_S,
         map_factory: Callable[..., LiveMap] = LiveMap,
         colorizer_factory: Callable[[], LidarColorizer] = LidarColorizer,
+        sim_stream_factory: Callable[..., Any] = SimLidarStream,
     ) -> None:
         self._load_config = load_config
+        self._sim_stream_factory = sim_stream_factory
+        # The simulated lidar the open stream reads, or None for the real one.
+        self._stream_source: SimLidarSource | None = None
+        # The scan seq of the last map pose published to the scene feed.
+        self._fed_seq: int | None = None
         self._colorizer_factory = colorizer_factory
         # Colors scans while a viewer asks for them (see .lidar_color).
         self._colorizer: LidarColorizer | None = None
@@ -318,9 +473,7 @@ class LidarHub:
         self._map_save_request: tuple[str, bool] | None = None
         self._map_save: dict[str, Any] | None = None
         # Driving to goals on a saved map (see the module docs).
-        self._autopilot: _MapAutopilot | None = None
-        self._nav_error: str | None = None
-        self._nav_seen: tuple[Any, ...] | None = None
+        self._nav = NavApi(lambda: _jog_session())
         self._obstacles_sent: int | None = None
 
     # -- viewers -----------------------------------------------------------
@@ -352,6 +505,31 @@ class LidarHub:
             self._map_wake.set()
         return sub
 
+    def subscribe_internal(self, *, map: bool = True) -> LidarSubscriber:
+        """Keep the lidar (and with ``map``, the live map) running for a user
+        in this process that reads no messages, such as the 3D scene, which
+        needs the map pose. Thread-safe; undo with :meth:`unsubscribe`."""
+        sub = LidarSubscriber(None, None, MIN_POINTS, map=map, fresh=False)
+        with self._lock:
+            self._subs.append(sub)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._supervise, name="lidar-hub", daemon=True
+                )
+                self._thread.start()
+        self._wake.set()
+        if map:
+            self._map_wake.set()
+        return sub
+
+    @property
+    def map_epoch(self) -> int | None:
+        """The live map's epoch while it runs, else None."""
+        thread = self._map_thread
+        if thread is None or not thread.is_alive():
+            return None
+        return self._map_epoch
+
     def unsubscribe(self, sub: LidarSubscriber) -> None:
         with self._lock:
             if sub in self._subs:
@@ -361,6 +539,8 @@ class LidarHub:
 
     def set_color(self, sub: LidarSubscriber, on: bool) -> None:
         """Color this viewer's scans with the overhead camera, or stop."""
+        if sub.internal:
+            return
         with self._lock:
             sub.color = bool(on)
         self._release_colors()
@@ -375,8 +555,11 @@ class LidarHub:
         if colorizer is not None:
             colorizer.release()
 
-    def command(self, message: Any) -> None:
-        """A viewer's request to change the shared map (see the module docs)."""
+    def command(self, message: Any, sub: LidarSubscriber | None = None) -> None:
+        """A viewer's request to change the shared map (see the module docs).
+
+        ``sub`` is the viewer that sent it, for replies meant only for it.
+        """
         if not isinstance(message, dict):
             return
         kind = message.get("type")
@@ -408,8 +591,8 @@ class LidarHub:
             self._request_save(message.get("name"), message.get("overwrite") is True)
             return
         elif isinstance(kind, str) and kind.startswith("nav-"):
-            self._nav_error = self._nav_command(kind, message)
-            self._broadcast(self.status(), droppable=False)
+            if self._nav_command(kind, message, sub):
+                self._broadcast(self.status(), droppable=False)
             return
         elif kind != "reset-map":
             return
@@ -418,142 +601,29 @@ class LidarHub:
 
     # -- navigation --------------------------------------------------------
 
-    def _nav_command(self, kind: str, message: dict[str, Any]) -> str | None:
-        """Run one nav request. Returns the problem to show, or None."""
-        live = self._map
-        nav = getattr(live, "nav", None)
-        if nav is None:
-            return "Pick a saved map to drive to goals."
-        if kind == "nav-stop":
-            nav.cancel("Stopped.")
-            return None
-        if kind == "nav-goto":
-            return self._nav_goto(nav, message)
-        name = message.get("name")
-        name = name.strip() if isinstance(name, str) else ""
-        if kind == "nav-save-waypoint":
-            if not name:
-                return "Name the waypoint first."
-            try:
-                nav.add_waypoint(name)
-            except (RuntimeError, ValueError, OSError) as exc:
-                return str(exc)
-            return None
-        if kind == "nav-delete-waypoint":
-            try:
-                nav.waypoints.remove(name)
-                nav.waypoints.save()
-            except (KeyError, OSError) as exc:
-                return str(exc.args[0] if exc.args else exc)
-            return None
-        return None
+    def _nav_command(
+        self, kind: str, message: dict[str, Any], sub: LidarSubscriber | None = None
+    ) -> bool:
+        """Run one nav request (see :mod:`.nav_api`). Returns whether the
+        status should go out again."""
+        reply = None
+        if sub is not None:
 
-    def _nav_goto(self, nav: Any, message: dict[str, Any]) -> str | None:
-        from ..jog.session import JogError
-        from ..nav.geometry import Pose2D
-        from ..nav.session import LOCALIZING, NOT_LOCALIZED
+            def reply(answer: dict[str, Any]) -> None:
+                self._broadcast(answer, [sub], droppable=False)
 
-        session = _jog_session()
-        if session is None:
-            return "Start Jog to drive to a goal."
-        status = nav.status()
-        if status.state in (LOCALIZING, NOT_LOCALIZED) or status.pose is None:
-            return (
-                "The robot isn't on the map yet. Press Find robot, or drive it to "
-                "a mapped area."
-            )
-        waypoint = message.get("waypoint")
-        if isinstance(waypoint, str):
-            try:
-                nav.waypoints.get(waypoint)
-            except KeyError as exc:
-                return str(exc.args[0])
-            target: Any = waypoint
-        else:
-            x, y = message.get("x"), message.get("y")
-            if not all(
-                isinstance(v, (int, float))
-                and not isinstance(v, bool)
-                and math.isfinite(v)
-                for v in (x, y)
-            ):
-                return None
-            here = status.pose
-            yaw = math.atan2(float(y) - here.y, float(x) - here.x)
-            target = Pose2D(float(x), float(y), yaw)
-        autopilot = self._autopilot
-        if autopilot is None or autopilot.nav is not nav:
-            autopilot = _MapAutopilot(nav)
-        try:
-            session.set_autopilot(autopilot)
-        except JogError as exc:
-            return str(exc)
-        self._autopilot = autopilot
-        # Commands go out normalized: scale them to this Jelly's top speeds.
-        speed = session.base_speed()
-        if speed is not None:
-            nav.set_base_speed(*speed)
-        nav.goto([target])
-        return None
+        return self._nav.handle(self._map, message, reply)
 
     def _drop_autopilot(self, message: str) -> None:
         """Stop driving and let go of Jog's base (the map is going away)."""
-        autopilot, self._autopilot = self._autopilot, None
-        self._nav_error = None
-        self._nav_seen = None
-        if autopilot is None:
-            return
-        autopilot.take_over(message)
-        session = _jog_session()
-        if session is not None:
-            session.clear_autopilot(autopilot)
+        self._nav.drop(message)
 
     def _nav_status(self, live: LiveMap | None) -> dict[str, Any] | None:
-        nav = getattr(live, "nav", None)
-        if nav is None:
-            return None
-        st = nav.status()
-        session = _jog_session()
-        blocker = (
-            "Start Jog to drive to a goal."
-            if session is None
-            else session.navigation_blocker()
-        )
-        path = st.path
-        step = max(1, -(-len(path) // _PATH_POINTS))
-        shown = path[::step]
-        if path and shown[-1] != path[-1]:
-            shown.append(path[-1])
-        return {
-            "state": st.state,
-            "message": st.message,
-            "goal": st.goal,
-            "remaining": round(float(st.remaining), 2),
-            "path": [[round(float(x), 3), round(float(y), 3)] for x, y in shown],
-            "waypoints": [w.to_json() for w in list(nav.waypoints.items)],
-            "obstacles": len(getattr(nav, "obstacles", ())),
-            "driveBlocker": blocker,
-            "error": self._nav_error,
-        }
+        return self._nav.status(live)
 
     def _nav_changed(self, live: LiveMap) -> bool:
         """Whether the drive's state, message or path changed since last asked."""
-        nav = getattr(live, "nav", None)
-        if nav is None:
-            return False
-        st = nav.status()
-        seen = (
-            st.state,
-            st.message,
-            st.goal,
-            len(st.path),
-            tuple(st.path[-1:]),
-            getattr(nav, "obstacle_version", None),
-        )
-        if seen == self._nav_seen:
-            return False
-        self._nav_seen = seen
-        return True
+        return self._nav.changed(live)
 
     def _request_save(self, name: Any, overwrite: bool) -> None:
         from ..nav.mapping import list_maps, map_path
@@ -680,6 +750,8 @@ class LidarHub:
             with self._lock:
                 subs = list(self._subs)
         for sub in subs:
+            if sub.loop is None:
+                continue  # internal: reads no messages
             try:
                 sub.loop.call_soon_threadsafe(_offer, sub.queue, message, droppable)
             except RuntimeError:
@@ -697,7 +769,7 @@ class LidarHub:
                 return
             cap = max(s.max_points for s in self._subs)
             mapping = any(s.map for s in self._subs)
-            plain = [s for s in self._subs if not s.color]
+            plain = [s for s in self._subs if not s.color and not s.internal]
             colored = [s for s in self._subs if s.color]
             if colored and self._colorizer is None:
                 self._colorizer = self._colorizer_factory()
@@ -842,6 +914,22 @@ class LidarHub:
             # The scan it is for, so viewers draw each scan where it was taken.
             pose["seq"] = self._map_seq
             self._broadcast(pose, subs)
+        self._feed_scene(live, epoch)
+
+    def _feed_scene(self, live: LiveMap, epoch: int) -> None:
+        """Publish a new good map pose as the base pose for the 3D scene."""
+        seq = self._map_seq
+        if seq is None or seq == self._fed_seq or not getattr(live, "pose_good", False):
+            return
+        self._fed_seq = seq
+        stamp = getattr(live, "stamp", None)
+        # The scan's time is on time.monotonic(); the feed's clock is its own.
+        now_mono = time.monotonic()
+        t = scene_feed.now() - (now_mono - (stamp if stamp is not None else now_mono))
+        try:
+            scene_feed.publish_base(t, live.pose, "lidar", epoch)
+        except ValueError:
+            _logger.exception("publishing the map pose to the scene failed")
 
     def _wanted(self) -> bool:
         with self._lock:
@@ -868,6 +956,14 @@ class LidarHub:
                     if self._stream is None:
                         next_try = time.monotonic() + self._retry
                 stream = self._stream
+                if stream is not None and self._stream_source is not sim_lidar():
+                    # A simulated lidar came or went: read the other one.
+                    self._close_stream()
+                    self._set_state("starting")
+                    self._map_rebuild = True
+                    self._map_wake.set()
+                    next_try = 0.0
+                    stream = None
                 if stream is not None:
                     if stream.error is not None:
                         self._close_stream()
@@ -900,6 +996,10 @@ class LidarHub:
 
     def _open(self) -> None:
         self._set_state("starting")
+        source = sim_lidar()
+        if source is not None:
+            self._open_sim(source)
+            return
         try:
             config = self._load_config()
             if not (config.lidar_ip and config.host_ip):
@@ -916,10 +1016,31 @@ class LidarHub:
             self._set_state("error", _friendly(exc))
             return
         self._stream = stream
+        self._stream_source = None
+        self._opened_at = time.monotonic()
+
+    def _open_sim(self, source: SimLidarSource) -> None:
+        config = LidarConfig(lidar_ip="sim", host_ip="sim", mount=source.mount)
+        self._mount = config.mount.matrix()
+        self._mount_json = {
+            k: round(float(v), 4) for k, v in dataclasses.asdict(config.mount).items()
+        }
+        try:
+            stream = self._sim_stream_factory(
+                config, on_frame=self._on_frame, source=source
+            )
+            stream.start()
+        except Exception as exc:  # noqa: BLE001 - surfaced to the viewer
+            _logger.exception("simulated lidar failed to start")
+            self._set_state("error", _friendly(exc))
+            return
+        self._stream = stream
+        self._stream_source = source
         self._opened_at = time.monotonic()
 
     def _close_stream(self) -> None:
         stream, self._stream = self._stream, None
+        self._stream_source = None
         if stream is not None:
             try:
                 stream.stop()

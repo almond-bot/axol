@@ -1520,5 +1520,260 @@ class SessionTest(_TempHome):
         self.assertNotEqual(session.status().localization, LOST)
 
 
+# -- the control panel's navigation additions ---------------------------------
+#
+# These run on fixes from the true pose, with a map built from true poses, so
+# they need no scan matching (small_gicp).
+
+_TRUTH: Map | None = None
+
+
+def _base_scan(lidar: SimLidar, pose: Pose2D, t: float) -> np.ndarray:
+    from almond_axol.nav.odometry import OdometryConfig
+
+    frame = lidar.scan(pose, t)
+    pts = transform_points(MOUNT, frame.xyz.astype(np.float64))
+    return crop_box(pts, OdometryConfig().self_box).astype(np.float32)
+
+
+def truth_map() -> Map:
+    """The office, mapped from the true poses (world frame = map frame)."""
+    global _TRUTH
+    if _TRUTH is None:
+        from almond_axol.nav.mapping import MapConfig
+
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=3)
+        builder = MapBuilder(MapConfig(loop_closure=False))
+        for k, p in enumerate(office_route(step=0.08)):
+            builder.add(p.matrix(), _base_scan(lidar, p, k * 0.1))
+        _TRUTH = builder.build("")
+    return _TRUTH
+
+
+class _PoseLocalizer:
+    """Stands in for the live map's localizer: records the poses it is told."""
+
+    def __init__(self) -> None:
+        self.poses: list[Pose2D] = []
+
+    def set_pose(self, pose: Pose2D) -> None:
+        self.poses.append(pose)
+
+
+def _truth_fix(lidar: SimLidar, pose: Pose2D, t: float, state: str = OK) -> Fix:
+    odometry = type("Odo", (), {"points": _base_scan(lidar, pose, t)})()
+    return Fix(t, pose.matrix(), state, 0.9, odometry)
+
+
+def _truth_session(config: NavConfig | None = None, nav_map: Map | None = None):  # noqa: ANN202
+    localizer = _PoseLocalizer()
+    session = NavSession(
+        nav_map or truth_map(), MOUNT, config=config, localizer=localizer
+    )
+    return session, localizer
+
+
+def _truth_run(
+    session: NavSession,
+    base: SimBase,
+    lidar: SimLidar,
+    steps: int,
+    *,
+    on_step=None,  # noqa: ANN001
+    until=(ARRIVED, "failed"),  # noqa: ANN001
+):  # noqa: ANN202
+    t = 0.0
+    for k in range(steps):
+        session.follow(_truth_fix(lidar, base.pose, t), now=t)
+        if on_step is not None and on_step(k, session) is False:
+            break
+        base.set_command(*session._cmd)
+        for _ in range(4):
+            base.step(0.025)
+        t += 0.1
+        if session.status().state in until:
+            break
+    return session.status()
+
+
+class NavPanelSessionTest(_TempHome):
+    def test_preview_plans_without_moving(self) -> None:
+        session, _ = _truth_session()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=21)
+        start = Pose2D(2.0, 3.5, 0.0)
+        # Not on the map yet: no preview, and it says what to do.
+        early = session.preview(Pose2D(3.0, 3.5, 0.0))
+        self.assertFalse(early.ok)
+        self.assertIn("Find robot", early.message)
+
+        session.follow(_truth_fix(lidar, start, 0.0), now=0.0)
+        self.assertEqual(session.status().state, IDLE)
+        result = session.preview(Pose2D(7.0, 3.5, 0.0))
+        self.assertTrue(result.ok, result.message)
+        self.assertGreater(result.length, 4.5)
+        self.assertAlmostEqual(result.length, path_length(result.path), places=6)
+        self.assertGreater(result.eta, result.length / 0.3)
+        self.assertEqual(result.path[0], (start.x, start.y))
+        # Nothing drives: no goal, no path, no command.
+        st = session.status()
+        self.assertEqual(st.state, IDLE)
+        self.assertEqual(st.path, [])
+        self.assertFalse(session.navigating)
+        self.assertIsNone(session.drive_command(0.0))
+
+        # A later leg of a route, from another place.
+        leg = session.preview(Pose2D(8.0, 3.0, 0.0), start=Pose2D(7.0, 3.5, 0.0))
+        self.assertTrue(leg.ok)
+        self.assertEqual(leg.path[0], (7.0, 3.5))
+        # On a wall: it says why it can't.
+        bad = session.preview(Pose2D(5.0, 1.5, 0.0))
+        self.assertFalse(bad.ok)
+        self.assertIn("Can't reach the goal", bad.message)
+        with self.assertRaises(KeyError):
+            session.preview("nowhere")
+
+    def test_route_goes_stop_by_stop_and_starts_over(self) -> None:
+        session, _ = _truth_session()
+        session.waypoints.set("a", Pose2D(3.2, 3.5, 0.0))
+        session.waypoints.set("b", Pose2D(2.0, 3.5, math.pi))
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=22)
+        base = SimBase(Pose2D(2.0, 3.5, 0.0))
+        stops: list[int] = []
+        etas: list[float] = []
+
+        def watch(k: int, s: NavSession) -> bool:
+            if k == 0:
+                s.goto(["a", "b"], loop=True)
+                st = s.status()
+                self.assertEqual([r.waypoint for r in st.route], ["a", "b"])
+                self.assertEqual((st.stop, st.loop), (0, True))
+                self.assertEqual(st.queue, ["b", "a"])
+            st = s.status()
+            if st.state == "driving" and st.eta is not None:
+                etas.append(st.eta)
+            if not stops or stops[-1] != st.stop:
+                stops.append(st.stop)
+            # Back at the first stop after the last: it loops.
+            return stops != [0, 1, 0]
+
+        st = _truth_run(session, base, lidar, 600, on_step=watch)
+        self.assertEqual(stops, [0, 1, 0], st.message)
+        self.assertEqual(st.goal, "a")
+        self.assertTrue(etas and max(etas) > 1.0)
+        session.cancel()
+        st = session.status()
+        self.assertEqual((st.route, st.stop, st.loop, st.eta), ([], 0, False, None))
+
+        # Without loop it arrives at the last stop and the route ends.
+        session.goto([Pose2D(2.6, 3.5, 0.0)])
+        st = session.status()
+        self.assertEqual([r.waypoint for r in st.route], [None])
+        st = _truth_run(session, base, lidar, 300)
+        self.assertEqual(st.state, ARRIVED, st.message)
+        self.assertEqual(st.route, [])
+
+    def test_blocked_says_where_and_how_long_and_retries(self) -> None:
+        world = office_world()
+        world.add_box(3.6, 3.5, 0.5, 0.5, 1.0)
+        lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=5)
+        base = SimBase(Pose2D(1.5, 3.5, 0.0))
+        session, _ = _truth_session(
+            NavConfig(remember_obstacles=False, replan_after=60.0, give_up_after=3.0)
+        )
+        seen: list = []
+
+        def watch(k: int, s: NavSession) -> bool:
+            if k == 0:
+                s.goto([Pose2D(4.5, 3.5, 0.0)])
+            st = s.status()
+            if st.state == BLOCKED:
+                seen.append(st)
+            return len(seen) < 12
+
+        _truth_run(session, base, lidar, 200, on_step=watch)
+        self.assertGreaterEqual(len(seen), 12)
+        first, last = seen[0], seen[-1]
+        # Where: the box's near face (x = 3.35), on the corridor.
+        bx, by = last.blocked_at
+        self.assertAlmostEqual(bx, 3.35, delta=0.15)
+        self.assertAlmostEqual(by, 3.5, delta=0.3)
+        self.assertLess(first.waited, last.waited)
+        self.assertGreater(last.waited, 1.0)
+        self.assertIsNone(last.eta)
+
+        # Retry plans again and starts the wait over.
+        self.assertTrue(session.retry())
+        st = session.status()
+        self.assertEqual(st.state, "driving")
+        self.assertIsNone(st.blocked_at)
+        self.assertIsNone(st.waited)
+
+        # It gives up after give_up_after, and retry picks the goal up again.
+        st = _truth_run(session, base, lidar, 200, until=("failed",))
+        self.assertEqual(st.state, "failed", st.message)
+        self.assertIsNone(st.goal)
+        self.assertTrue(session.retry())
+        self.assertEqual(session.status().goal, "the goal")
+        session.cancel()
+        self.assertFalse(session.retry())
+
+    def test_clears_remembered_obstacles(self) -> None:
+        session, _ = _truth_session()
+        layer = session.obstacles
+        r, c, _ = layer._cells(np.array([[3.0, 3.5]]))
+        layer.confirmed[r, c] = True
+        session.planner.set_layer(layer.confirmed)
+        self.assertEqual(len(session.obstacle_cells()), 1)
+        self.assertFalse(session.planner.is_clear(3.0, 3.5))
+        before = session.obstacle_version
+        session.clear_obstacles()
+        self.assertEqual(len(session.obstacle_cells()), 0)
+        self.assertGreater(session.obstacle_version, before)
+        self.assertTrue(session.planner.is_clear(3.0, 3.5))
+
+    def test_waypoints_at_a_pose_renamed_moved_and_deleted(self) -> None:
+        nav_map = truth_map()
+        saved = Map("office", nav_map.cloud, nav_map.grid, config=nav_map.config)
+        saved.save()
+        session, _ = _truth_session(nav_map=Map.load("office"))
+        pose = session.add_waypoint("bench", Pose2D(7.0, 3.5, 1.0))
+        self.assertEqual(pose, Pose2D(7.0, 3.5, 1.0))
+        # Not on clear floor: on the inner wall, or off the map.
+        for x, y in ((5.0, 1.5), (40.0, 40.0)):
+            with self.assertRaisesRegex(ValueError, "clear spot"):
+                session.add_waypoint("table", Pose2D(x, y, 0.0))
+        session.add_waypoint("dock", Pose2D(2.0, 3.5, 0.0))
+
+        session.update_waypoint("bench", new_name="workbench")
+        session.update_waypoint("workbench", pose=Pose2D(7.5, 3.0, -1.0))
+        back = NavWaypoints.load("office")
+        self.assertEqual(back.names(), ["workbench", "dock"])
+        self.assertEqual(back.get("workbench").pose, Pose2D(7.5, 3.0, -1.0))
+        with self.assertRaisesRegex(ValueError, "already a waypoint named dock"):
+            session.update_waypoint("workbench", new_name="dock")
+        with self.assertRaises(ValueError):
+            session.update_waypoint("workbench", pose=Pose2D(5.0, 1.5, 0.0))
+        with self.assertRaises(KeyError):
+            session.update_waypoint("bench", new_name="x")
+        session.delete_waypoint("dock")
+        self.assertEqual(NavWaypoints.load("office").names(), ["workbench"])
+
+    def test_set_pose_reaches_an_outside_localizer(self) -> None:
+        session, localizer = _truth_session()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=2000, seed=23)
+        here = Pose2D(2.0, 3.5, 0.0)
+        session.follow(_truth_fix(lidar, here, 0.0, LOST), now=0.0)
+        self.assertEqual(session.status().state, NOT_LOCALIZED)
+        session.set_pose(Pose2D(2.0, 3.5, 0.1))
+        self.assertEqual(localizer.poses, [])
+        # The next fix (on the live map's thread) hands it to the localizer.
+        session.follow(_truth_fix(lidar, here, 0.1, "weak"), now=0.1)
+        self.assertEqual(localizer.poses, [Pose2D(2.0, 3.5, 0.1)])
+        self.assertIn("Position set", session.status().message)
+        session.follow(_truth_fix(lidar, here, 0.2), now=0.2)
+        self.assertEqual(session.status().state, IDLE)
+        self.assertEqual(len(localizer.poses), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
