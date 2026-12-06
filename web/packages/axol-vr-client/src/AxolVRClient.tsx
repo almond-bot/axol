@@ -12,7 +12,13 @@ import { initialPoseSequence, nextPoseSequence } from "./poseSequence"
 import type { PoseSequence } from "./poseSequence"
 import { webxrCanControlPose, webxrCanControlRecording } from "./sessionAuthority"
 import { AxolState } from "./types"
-import type { AxolMode, AxolPoseMode, AxolPoseSourceKind, ConfirmAction } from "./types"
+import type {
+  AxolMode,
+  AxolPoseMode,
+  AxolPoseSourceKind,
+  AxolViewMode,
+  ConfirmAction,
+} from "./types"
 
 const L_ELBOW_JOINT = "left-arm-lower" as XRBodyJoint
 const R_ELBOW_JOINT = "right-arm-lower" as XRBodyJoint
@@ -78,6 +84,8 @@ export function AxolVRClient({
   onEpisode,
   onBothStickClick,
   onExit,
+  pausedRef,
+  viewRef,
 }: {
   wsRef: RefObject<WebSocket | null>
   // Dedicated pose WebSocket — the Quest-over-USB `adb reverse` tunnel. When
@@ -110,6 +118,14 @@ export function AxolVRClient({
   // useAxolSettings). Only fires while presenting with both controllers.
   onBothStickClick?: () => void
   onExit?: () => void
+  // While true, no pose frames are sent: the arms hold where they are and
+  // the host disengages them after its stale-stream timeout, so both grips
+  // are needed to drive them again. Buttons pressed meanwhile are consumed
+  // (no reset, no recording), except Y, which still exits. The headset's map
+  // panel sets it so pointing at the map never moves the arms.
+  pausedRef?: RefObject<boolean>
+  // Sent in each frame as `view` (see AxolViewMode).
+  viewRef?: RefObject<AxolViewMode>
 }) {
   const { gl } = useThree()
 
@@ -325,6 +341,11 @@ export function AxolVRClient({
         onPendingRecording?.(null)
       }
       onStateChange?.(next)
+    }
+
+    if (pausedRef?.current) {
+      if (yEdge) onExit?.()
+      return
     }
 
     const state = stateRef.current
@@ -596,6 +617,7 @@ export function AxolVRClient({
       // A held: in box mode, stows the box against the chest. Data collection
       // keeps A for recording, so it is sent only in plain teleop.
       stow: aPressed && !canRecord,
+      ...(viewRef ? { view: viewRef.current } : {}),
       seq: nextPoseSequence(seqRef.current!),
       // One logical identity across USB, WebRTC, and network WebSocket. The
       // server de-dupes the shared sequence globally and can keep this Quest
