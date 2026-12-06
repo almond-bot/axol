@@ -806,8 +806,8 @@ class JogSessionTest(unittest.TestCase):
 
     def test_execute_refuses_a_plan_the_arm_has_moved_away_from(self) -> None:
         stale = self.session.plan("left", [0.3, 0.2, 0.1], QUAT)
-        with self.session._lock:
-            self.session._command[0] += 0.1
+        with self.session.controller._lock:
+            self.session.controller._command[0] += 0.1
         with self.assertRaisesRegex(JogError, "moved after this plan"):
             self.session.execute(stale["id"])
 
@@ -1028,19 +1028,22 @@ class JogAutopilotTest(unittest.TestCase):
         # messages for a few hundred ms: stop the wheels, keep the goal.
         session = JogSession(HardwareBackend(_FakeAxol(), _FakeJelly()), _FakePlanner)
         pilot = _FakeAutopilot((0.2, 0.0, 0.0))
-        session._autopilot = pilot
-        self.assertEqual(session._base_command(_IDLE, 0.0), ((0.2, 0.0, 0.0, 0), True))
-        self.assertEqual(session._base_command(None, 0.1), (None, False))
+        session.controller._autopilot = pilot
         self.assertEqual(
-            session._base_command(None, 0.1 + NAV_LINK_GRACE_S / 2), (None, False)
+            session.controller.base_command(_IDLE, 0.0), ((0.2, 0.0, 0.0, 0), True)
+        )
+        self.assertEqual(session.controller.base_command(None, 0.1), (None, False))
+        self.assertEqual(
+            session.controller.base_command(None, 0.1 + NAV_LINK_GRACE_S / 2),
+            (None, False),
         )
         self.assertTrue(pilot.navigating)
         # The page is back: the drive resumes and the gap starts over.
-        self.assertEqual(session._base_command(_IDLE, 0.7)[1], True)
-        self.assertEqual(session._base_command(None, 1.0), (None, False))
+        self.assertEqual(session.controller.base_command(_IDLE, 0.7)[1], True)
+        self.assertEqual(session.controller.base_command(None, 1.0), (None, False))
         self.assertTrue(pilot.navigating)
         # Gone for longer than the grace: navigation gives up its goal.
-        session._base_command(None, 1.0 + NAV_LINK_GRACE_S + 0.01)
+        session.controller.base_command(None, 1.0 + NAV_LINK_GRACE_S + 0.01)
         self.assertFalse(pilot.navigating)
         self.assertEqual(pilot.messages, ["Stopped: the page lost its link to Jog."])
 
@@ -1066,7 +1069,7 @@ class JogAutopilotTest(unittest.TestCase):
             session.set_autopilot(pilot)
             # No page connected: a dead source stops navigation (once the
             # grace for a flaky link is over; shortened here).
-            with patch("almond_axol.jog.session.NAV_LINK_GRACE_S", 0.2):
+            with patch("almond_axol.jog.controller.NAV_LINK_GRACE_S", 0.2):
                 self.assertTrue(_wait(lambda: not pilot.navigating))
             self.assertEqual(
                 pilot.messages, ["Stopped: the page lost its link to Jog."]
@@ -1109,9 +1112,9 @@ class JogAutopilotTest(unittest.TestCase):
         session.set_autopilot(second)
         self.assertEqual(first.messages, ["Stopped: another goal took over."])
         session.clear_autopilot(first)  # not the one steering: no change
-        self.assertIs(session._autopilot, second)
+        self.assertIs(session.controller._autopilot, second)
         session.clear_autopilot(second)
-        self.assertIsNone(session._autopilot)
+        self.assertIsNone(session.controller._autopilot)
 
 
 class HardwareBackendTest(unittest.TestCase):
@@ -1181,35 +1184,55 @@ class HardwareBackendTest(unittest.TestCase):
 # -- the jog operation and API ---------------------------------------------
 
 
-def test_jog_is_a_sim_capable_operation_using_gravity_comp_settings() -> None:
-    from almond_axol.cli.config import parse
-    from almond_axol.cli.jog import JogCmdConfig
-    from almond_axol.serve.commands import COMMANDS, build_argv
+def test_jog_is_a_hidden_alias_of_teleop() -> None:
+    from almond_axol.cli.config import TeleopCmdConfig, parse
+    from almond_axol.cli.jog import teleop_args
+    from almond_axol.serve.commands import COMMANDS, build_argv, command_specs
 
     cmd = COMMANDS["jog"]
+    assert cmd.alias_of == "teleop" and cmd.hidden
     assert cmd.is_operation and cmd.sim_capable and cmd.sim_flag == "sim"
-    argv = build_argv(
-        "jog",
-        {
-            "sim": True,
-            "kinematics.robot_model": "mobile",
-            "kd": 0.4,
-            "rate_hz": 100,
-            "left_channel": "can_alm_axol_l",
-        },
+    assert cmd.camera_mode == "teleop" and cmd.streams_video
+    assert COMMANDS["teleop"].label == "Teleop"
+    spec = {s["id"]: s for s in command_specs()}["jog"]
+    assert spec["aliasOf"] == "teleop" and spec["hidden"] is True
+    # Saved Jog args become Teleop's: the speeds move under page.
+    args = teleop_args(
+        {"sim": True, "kinematics.robot_model": "mobile", "arm_speed": 0.4, "kd": 1}
     )
-    cfg = parse(JogCmdConfig, argv)
+    assert args == {
+        "sim": True,
+        "kinematics.robot_model": "mobile",
+        "page.arm_speed": 0.4,
+    }
+    cfg = parse(TeleopCmdConfig, build_argv("jog", args))
     assert cfg.sim is True
     assert cfg.kinematics.robot_model == "mobile"
-    assert cfg.rate_hz == 100
+    assert cfg.page.arm_speed == 0.4
 
 
-def test_jog_streams_cameras_like_teleop() -> None:
-    from almond_axol.serve.commands import COMMANDS
+def test_axol_jog_runs_teleop_with_the_page_flags(caplog) -> None:
+    from almond_axol.cli import jog
 
-    cmd = COMMANDS["jog"]
-    assert cmd.camera_mode == "teleop" and cmd.streams_video
-    assert not cmd.uses_headset
+    with (
+        patch("almond_axol.cli.teleop.main") as teleop_main,
+        caplog.at_level("WARNING", logger="almond_axol.cli.jog"),
+    ):
+        jog.main(["--sim", "true", "--arm_speed", "0.4", "--rate_hz", "100"])
+    teleop_main.assert_called_once_with(["--sim", "true", "--page.arm_speed", "0.4"])
+    assert jog.JOG_RUNS_TELEOP in caplog.text
+
+
+def test_starting_jog_starts_teleop() -> None:
+    from almond_axol.serve.runner import OperationRunner
+
+    runner = OperationRunner()
+    with patch.object(runner, "_build_config", side_effect=ValueError("stop")) as build:
+        session = runner.start("jog", {"sim": True, "arm_speed": 0.4})
+    assert session.command_id == "teleop"
+    op_id, args = build.call_args.args
+    assert op_id == "teleop"
+    assert args["page.arm_speed"] == 0.4 and "arm_speed" not in args
 
 
 def test_jog_reports_its_startup_and_becomes_ready() -> None:
@@ -1274,13 +1297,13 @@ class _OneTickSession:
 
 
 def _camera_cfg(**kw: Any) -> Any:
-    from almond_axol.cli.jog import JogCmdConfig
+    from almond_axol.cli.config import TeleopCmdConfig
 
-    return JogCmdConfig(cameras={"overhead": 123}, **kw)
+    return TeleopCmdConfig(cameras={"overhead": 123}, **kw)
 
 
-def test_jog_streams_the_cameras_and_closes_them_after_the_session() -> None:
-    from almond_axol.cli import jog
+def test_streaming_cameras_closes_them_after_the_session() -> None:
+    from almond_axol.cli import camera_stream
 
     _FakeVRServer.instances = []
     relay = _FakeRelay()
@@ -1290,15 +1313,15 @@ def test_jog_streams_the_cameras_and_closes_them_after_the_session() -> None:
         patch("almond_axol.cli.teleop._stereo_serials_for", return_value=set()),
         patch("almond_axol.cli.teleop._start_video_relay", return_value=relay),
     ):
-        asyncio.run(jog._run_with_cameras(_camera_cfg(), session, None))
+        asyncio.run(camera_stream.run_with_cameras(_camera_cfg(), session, None))
     (server,) = _FakeVRServer.instances
     assert server.expected and server.manager is relay
     assert session.ran_open and not server.open
     assert relay.closed
 
 
-def test_a_camera_failure_never_stops_jogging() -> None:
-    from almond_axol.cli import jog
+def test_a_camera_failure_never_stops_the_session() -> None:
+    from almond_axol.cli import camera_stream
 
     _FakeVRServer.instances = []
     session = _OneTickSession(_FakeVRServer.instances)
@@ -1310,20 +1333,22 @@ def test_a_camera_failure_never_stops_jogging() -> None:
             side_effect=RuntimeError("no ZED"),
         ),
     ):
-        asyncio.run(jog._run_with_cameras(_camera_cfg(), session, None))
+        asyncio.run(camera_stream.run_with_cameras(_camera_cfg(), session, None))
     (server,) = _FakeVRServer.instances
     # Parked viewers hear there is no video, and the session still ran.
     assert server.manager is None and session.ran_open
 
 
-def test_sim_jogging_streams_no_cameras() -> None:
-    from almond_axol.cli import jog
+def test_a_sim_session_streams_no_cameras() -> None:
+    from almond_axol.cli import camera_stream
+    from almond_axol.cli.config import TeleopCmdConfig
 
     _FakeVRServer.instances = []
     session = _OneTickSession([])
+    run = camera_stream.run_with_cameras
     with patch("almond_axol.vr.VRServer", _FakeVRServer):
-        asyncio.run(jog._run_with_cameras(_camera_cfg(sim=True), session, None))
-        asyncio.run(jog._run_with_cameras(jog.JogCmdConfig(), session, None))
+        asyncio.run(run(_camera_cfg(sim=True), session, None))
+        asyncio.run(run(TeleopCmdConfig(), session, None))
     assert _FakeVRServer.instances == []
 
 
@@ -1474,7 +1499,7 @@ def test_jog_api_routes_to_the_session(tmp_path: Path) -> None:
 
 
 def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
-    """Start the real jog op through serve, plan, execute, lift and drive."""
+    """Start ``jog`` (Teleop) through serve: plan, execute, lift and drive."""
     from fastapi.testclient import TestClient
 
     with TestClient(_app(tmp_path)) as client:
@@ -1486,17 +1511,28 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
             },
         )
         assert started.status_code == 200, started.text
+        status = client.get("/api/op/status").json()
+        assert status["session"]["command"] == "teleop"
         try:
             assert _wait(lambda: client.get("/api/jog/state").json().get("ready"), 240)
-            assert _wait(lambda: client.get("/api/jog/state").json().get("tips"), 10)
+            assert _wait(lambda: client.get("/api/jog/state").json().get("tips"), 60)
             state = client.get("/api/jog/state").json()
             assert state["mode"] == "sim" and state["lift"]["raised"] == 1.0
+            assert state["headset"]["connected"] is False
             tip = state["tips"]["left"]
             goal = [p + d for p, d in zip(tip["position"], (0.08, -0.04, 0.1))]
-            plan = client.post(
-                "/api/jog/plan",
-                json={"arm": "left", "position": goal, "quaternion": tip["quaternion"]},
-            ).json()
+            body = {"arm": "left", "position": goal, "quaternion": tip["quaternion"]}
+            # The arms play their startup move to rest first.
+            replies: list[Any] = []
+
+            def planned() -> bool:
+                reply = client.post("/api/jog/plan", json=body)
+                replies.append(reply.json())
+                return reply.status_code == 200
+
+            assert _wait(planned, 60), replies[-1]
+            plan = replies[-1]
+            assert client.get("/api/jog/state").json()["owner"] == "none"
             assert plan["reachable"], plan
             assert plan["positionError"] < 2e-3
             assert len(plan["path"]) > 2
@@ -1570,90 +1606,22 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
         )
 
 
-def test_a_sim_run_simulates_the_picked_gripper() -> None:
-    # The control panel sends a sim run's gripper as axol.gripper, the same
-    # way it does for teleop; it picks the mobile Axol's URDF.
-    from almond_axol.cli import jog
+def test_the_page_planner_uses_the_picked_gripper() -> None:
+    # The control panel sends a sim run's gripper as axol.gripper; it picks
+    # the mobile Axol's URDF for the Teleop page's planner too.
+    from almond_axol.cli.config import TeleopCmdConfig
+    from almond_axol.cli.teleop import _page_planner
 
-    cfg = jog.JogCmdConfig(sim=True)
+    cfg = TeleopCmdConfig(sim=True)
     cfg.kinematics.robot_model = "mobile"
     cfg.axol.gripper = "parcel"
-    with patch("almond_axol.jog.session.JogSession"):
-        jog.build_session(cfg)
-    assert cfg.kinematics.gripper == "parcel"
-
-
-# -- which hardware a jog run drives ----------------------------------------
-
-
-def _build_hardware(
-    tmp_path: Path, present: tuple[str, ...], jelly_attached: bool, **kw: Any
-) -> HardwareBackend:
-    """The backend ``build_session`` picks with these CAN interfaces attached."""
-    from almond_axol.cli import jog
-    from almond_axol.robot import jelly as jelly_module
-
-    for name in present:
-        (tmp_path / name).mkdir()
-    detected = JellyConfig() if jelly_attached else None
     with (
-        patch.object(jelly_module, "_SYS_NET", tmp_path),
-        patch.object(jelly_module, "detect_jelly", return_value=detected),
-        patch.object(jelly_module, "Jelly", side_effect=lambda cfg: ("jelly", cfg)),
-        patch("almond_axol.robot.Axol", side_effect=lambda **_: "axol"),
-        patch("almond_axol.jog.session.JogSession") as session_cls,
+        patch("almond_axol.kinematics.arm_ik.ArmKinematics") as kinematics,
+        patch("almond_axol.jog.planner.JogPlanner"),
     ):
-        jog.build_session(jog.JogCmdConfig(**kw))
-    return session_cls.call_args.args[0]
-
-
-def test_jog_drives_the_arms_and_jelly_when_both_are_attached(tmp_path: Path) -> None:
-    from almond_axol.constants import CAN_LEFT, CAN_RIGHT
-
-    backend = _build_hardware(tmp_path, (CAN_LEFT, CAN_RIGHT), jelly_attached=True)
-    assert backend.connects_arms
-    assert backend._jelly is not None
-
-
-def test_jog_drives_just_jelly_without_the_arm_hub(tmp_path: Path, caplog) -> None:
-    with caplog.at_level("WARNING", logger="almond_axol.cli.jog"):
-        backend = _build_hardware(tmp_path, (), jelly_attached=True)
-    assert not backend.connects_arms
-    assert backend._jelly is not None
-    assert "jogging Jelly only" in caplog.text
-
-
-def test_axol_arms_off_jogs_just_jelly_with_the_hub_attached(tmp_path: Path) -> None:
-    from almond_axol.constants import CAN_LEFT, CAN_RIGHT
-
-    backend = _build_hardware(
-        tmp_path, (CAN_LEFT, CAN_RIGHT), jelly_attached=True, arms=False
-    )
-    assert not backend.connects_arms
-    assert backend._jelly is not None
-
-
-def test_without_jelly_the_arms_stay_requested(tmp_path: Path) -> None:
-    # No hub and no Jelly: the Axol connection reports the missing hub.
-    backend = _build_hardware(tmp_path, (), jelly_attached=False)
-    assert backend.connects_arms
-    assert backend._jelly is None
-
-
-def test_arms_off_without_jelly_is_refused(tmp_path: Path) -> None:
-    from almond_axol.constants import CAN_LEFT, CAN_RIGHT
-
-    with pytest.raises(ValueError, match="Nothing to jog. Axol arms is off"):
-        _build_hardware(
-            tmp_path, (CAN_LEFT, CAN_RIGHT), jelly_attached=False, arms=False
-        )
-
-
-def test_sim_needs_the_arms() -> None:
-    from almond_axol.cli import jog
-
-    with pytest.raises(ValueError, match="Sim needs the arms"):
-        jog.build_session(jog.JogCmdConfig(sim=True, arms=False))
+        _page_planner(cfg)()
+    assert kinematics.call_args.args == ("mobile",)
+    assert kinematics.call_args.kwargs["gripper"] == "parcel"
 
 
 def test_jelly_only_startup_connects_to_jelly() -> None:
@@ -1684,6 +1652,6 @@ def test_jog_follows_the_axol_arms_setting(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / "settings.json")
     store.update(values={"robot.arms": False})
     assert store.merged_args("jog", {})["arms"] is False
-    # Jog shares gravity compensation's settings, which has no arms switch.
+    # Gravity compensation and waypoints have no arms switch.
     assert "arms" not in store.merged_args("gravity-comp", {})
     assert "arms" not in store.merged_args("waypoints", {})

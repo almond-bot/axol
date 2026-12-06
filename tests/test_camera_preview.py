@@ -291,7 +291,10 @@ class _Session:
 
 
 def _jog(cameras: dict[str, int], relay: object, stereo: set[int], **kw: Any):
-    from almond_axol.cli import jog
+    from almond_axol.cli import camera_stream
+    from almond_axol.cli.config import TeleopCmdConfig
+
+    kw.setdefault("preview", kw.get("name") != "sensors")
 
     session = _Session()
     started: list[Any] = []
@@ -308,8 +311,8 @@ def _jog(cameras: dict[str, int], relay: object, stereo: set[int], **kw: Any):
         patch("almond_axol.cli.teleop._start_video_relay", start),
     ):
         asyncio.run(
-            jog._run_with_cameras(
-                jog.JogCmdConfig(cameras=cameras), session, None, **kw
+            camera_stream.run_with_cameras(
+                TeleopCmdConfig(cameras=cameras), session, None, **kw
             )
         )
     return session, started
@@ -328,7 +331,7 @@ def test_jog_publishes_the_overhead_preview_while_it_runs() -> None:
 
 
 def test_jog_says_why_there_is_no_preview() -> None:
-    from almond_axol.cli import jog
+    from almond_axol.cli import camera_stream as jog
 
     session, started = _jog({"left_arm": 5}, _Relay(), set())
     assert started == [None]

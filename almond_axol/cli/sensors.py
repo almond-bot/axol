@@ -3,7 +3,7 @@ Stream the cameras to the control panel's Sensors page.
 
 The Sensors page shows the lidar and the live map on its own. The cameras
 can only be opened by one program, so the page starts this operation to
-stream them when no other operation (teleop, Jog, data collection) is
+stream them when no other operation (Teleop, data collection) is
 streaming them already. Nothing moves: it opens no motors, Jelly or lift.
 
 The session is started and stopped by the control panel (``axol serve``),
@@ -46,13 +46,13 @@ class _Idle:
 
 def _run(cfg: SensorsCmdConfig, stop_event: threading.Event | None = None) -> None:
     """Stream the configured cameras until the panel stops the operation."""
-    from .jog import _run_with_cameras
+    from .camera_stream import run_with_cameras
 
     if not cfg.cameras:
         raise SystemExit(
             "No cameras are set to stream. Assign them in Settings > Cameras."
         )
-    asyncio.run(_run_with_cameras(cfg, _Idle(), stop_event, "sensors"))
+    asyncio.run(run_with_cameras(cfg, _Idle(), stop_event, "sensors"))
 
 
 def main(argv: list[str]) -> None:

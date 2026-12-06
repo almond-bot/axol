@@ -63,6 +63,7 @@ from ..kinematics.config import KinematicsConfig
 from ..robot.config import AxolConfig
 from ..robot.jelly import JellyConfig
 from ..teleop.config import ReengageMode, VRTeleopConfig
+from ..teleop.page import PagePlanConfig
 from ..vr.config import VRServerConfig
 
 T = TypeVar("T")
@@ -645,6 +646,12 @@ class TeleopCmdConfig:
     present) the session drives *just* Jelly: the arms are never constructed
     and the Axol hub CAN channels are never touched — only the VR server
     (thumbstick stream) and the Jelly run.
+
+    The control panel's Teleop page drives the same session (planned moves,
+    gripper jogs, the drive pad and navigation): see
+    :class:`~almond_axol.teleop.page.TeleopArbiter`. Its planning and jog
+    speeds live on the nested ``page`` config, e.g. ``--page.arm_speed 0.4``.
+    In sim a mobile Axol gets a simulated Jelly (lift and base).
     """
 
     sim: bool = False
@@ -661,13 +668,14 @@ class TeleopCmdConfig:
     mantis_right_trigger_full_scale: float = 1.0
     arms: bool = True
     """Drive the Axol arms. Off leaves the arms and their CAN channels
-    untouched (no Axol hub needed) and drives only Jelly from the headset
-    thumbsticks. Sim always models the arms, so it needs this on."""
+    untouched (no Axol hub needed) and drives only Jelly. Sim always models
+    the arms, so it needs this on."""
     axol: AxolConfig = field(default_factory=AxolConfig)
     teleop: VRTeleopConfig = field(default_factory=VRTeleopConfig)
     kinematics: KinematicsConfig = field(default_factory=KinematicsConfig)
     vr_server: VRServerConfig = field(default_factory=VRServerConfig)
     jelly: JellyConfig = field(default_factory=JellyConfig)
+    page: PagePlanConfig = field(default_factory=PagePlanConfig)
     left_channel: str | None = CAN_LEFT
     right_channel: str | None = CAN_RIGHT
     cameras: dict[str, int] = field(default_factory=dict)

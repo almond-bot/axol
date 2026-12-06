@@ -1,0 +1,370 @@
+"""The Teleop page and the headset sharing one session (TeleopArbiter)."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+
+from almond_axol.jog.backends import rest_q
+from almond_axol.jog.controller import JogError
+from almond_axol.jog.sim import SimJelly
+from almond_axol.robot.jelly import JellyConfig
+from almond_axol.teleop.page import (
+    ARMS_LIMP,
+    ARMS_RESETTING,
+    HEADSET_DRIVING,
+    PagePlanConfig,
+    TeleopArbiter,
+)
+from tests.safety_isolation import setUpModule, tearDownModule  # noqa: F401
+
+QUAT = [0.0, 0.0, 0.0, 1.0]
+RATE = 200.0
+
+
+class _FakePlanner:
+    """Planner stand-in: solves exactly, with a straight joint-space path."""
+
+    def __init__(self) -> None:
+        from almond_axol.jog.planner import IkSolution, JogPlan
+
+        self._solution = IkSolution
+        self._plan = JogPlan
+
+    def indices(self, arm: str) -> list[int]:
+        return list(range(7)) if arm == "left" else list(range(7, 14))
+
+    def tips(self, q: np.ndarray, *, blocking: bool = True) -> Any:
+        pose = (np.zeros(3, np.float32), np.eye(3, dtype=np.float32))
+        return pose, pose
+
+    def joint_trajectory(self, q_from: np.ndarray, q_to: np.ndarray, **kw: Any) -> list:
+        steps = 20
+        return [q_from + (q_to - q_from) * (i + 1) / steps for i in range(steps)]
+
+    def plan(self, q_now: np.ndarray, arm: str, target: Any, **kw: Any) -> Any:
+        q_to = q_now.copy()
+        q_to[self.indices(arm)[0]] += 0.2
+        solution = self._solution(q_to, target, 0.0, 0.0)
+        steps = 20
+        trajectory = [q_now + (q_to - q_now) * (i + 1) / steps for i in range(steps)]
+        return self._plan(
+            arm, target, solution, q_now.copy(), trajectory, kw["rate"], []
+        )
+
+    def preview(self, *args: Any, **kw: Any) -> Any:
+        raise AssertionError("not used")
+
+
+class _FakeCore:
+    """The headset side's flags the arbiter reads."""
+
+    def __init__(self) -> None:
+        self.teleop_enabled = False
+        self.left_enabled = False
+        self.right_enabled = False
+        self.is_resetting = False
+        self.is_parking = False
+        self.ik_paused = False
+        self.seeded_seq = 0
+        self.at_rest = True
+        self.reset_requests = 0
+        self.handover: Any = None
+
+    def note_arms_moved(self) -> None:
+        self.at_rest = False
+
+    def request_reset(self) -> None:
+        self.reset_requests += 1
+
+
+def _vr_pose() -> tuple[np.ndarray, np.ndarray]:
+    q = rest_q()
+    left = np.append(q[:7], 0.0).astype(np.float32)
+    right = np.append(q[7:], 0.0).astype(np.float32)
+    return left, right
+
+
+def _arbiter(**kw: Any) -> tuple[TeleopArbiter, _FakeCore]:
+    planner = _FakePlanner()
+    arbiter = TeleopArbiter(lambda: planner, mode="sim", rate=RATE, **kw)
+    core = _FakeCore()
+    arbiter.bind(core, None)  # type: ignore[arg-type]
+    arbiter.controller.start_planner()
+    deadline = time.monotonic() + 5
+    while not arbiter.controller.planner_ready and time.monotonic() < deadline:
+        time.sleep(0.01)
+    # The first tick seeds the page at the headset side's command.
+    arbiter.arm_output(*_vr_pose())
+    return arbiter, core
+
+
+def _tick(arbiter: TeleopArbiter, n: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    out = None
+    for _ in range(n):
+        out = arbiter.arm_output(*_vr_pose())
+        time.sleep(1.0 / RATE)
+    assert out is not None
+    return out
+
+
+def _start_move(arbiter: TeleopArbiter) -> dict[str, Any]:
+    plan = arbiter.plan("left", [0.3, 0.2, 0.3], QUAT)
+    return arbiter.execute(plan["id"])
+
+
+def test_nobody_drives_until_the_page_moves_the_arms() -> None:
+    arbiter, core = _arbiter()
+    assert arbiter.owner() == "none"
+    left, right = _tick(arbiter)
+    np.testing.assert_allclose(left, _vr_pose()[0])
+    np.testing.assert_allclose(right, _vr_pose()[1])
+    assert core.at_rest
+
+
+def test_a_page_move_takes_the_arms_and_keeps_them_when_done() -> None:
+    arbiter, core = _arbiter()
+    _start_move(arbiter)
+    left, _ = _tick(arbiter)
+    assert arbiter.owner() == "page"
+    assert not core.at_rest  # a stop now parks the arms
+    assert left[0] > _vr_pose()[0][0]
+    _tick(arbiter, 40)
+    state = arbiter.state()
+    assert state["lastExecution"]["status"] == "done"
+    # Sticky: the page goes on holding its pose, not the headset's old one.
+    left, _ = _tick(arbiter)
+    assert left[0] == pytest.approx(_vr_pose()[0][0] + 0.2, abs=1e-5)
+    assert arbiter.owner() == "page"
+    assert state["owner"] == "page"
+
+
+def test_the_headset_driving_refuses_page_moves_but_not_previews() -> None:
+    arbiter, core = _arbiter()
+    core.teleop_enabled = core.left_enabled = True
+    with pytest.raises(JogError, match=HEADSET_DRIVING):
+        arbiter.plan("left", [0.3, 0.2, 0.3], QUAT)
+    with pytest.raises(JogError, match=HEADSET_DRIVING):
+        arbiter.go_to_rest()
+    with pytest.raises(JogError, match=HEADSET_DRIVING):
+        arbiter.hold(0.5, 0, 0, 0, arms={"left": [0, 0, 1, 0, 0, 0]})
+    # The drive pad in that same hold still drives.
+    assert arbiter.state()["hold"]["drive"] == [0.5, 0.0, 0.0]
+    assert arbiter.owner() == "headset"
+    headset = arbiter.state()["headset"]
+    assert headset["engaged"] == {"left": True, "right": False}
+    assert headset["owner"] == "headset"
+
+
+def test_a_return_to_rest_or_a_contact_stop_refuses_page_moves() -> None:
+    arbiter, core = _arbiter()
+    core.is_resetting = True
+    with pytest.raises(JogError, match=ARMS_RESETTING):
+        arbiter.plan("left", [0.3, 0.2, 0.3], QUAT)
+    core.is_resetting = False
+    core.ik_paused = True
+    with pytest.raises(JogError, match=ARMS_LIMP):
+        arbiter.plan("left", [0.3, 0.2, 0.3], QUAT)
+    # Go to rest after a contact plays the headset's guarded return.
+    assert arbiter.go_to_rest() == {"id": None, "duration": 0.0}
+    assert core.reset_requests == 1
+
+
+def test_engaging_stops_a_page_move_and_hands_over_after_the_sync() -> None:
+    arbiter, core = _arbiter()
+    _start_move(arbiter)
+    _tick(arbiter, 5)
+    core.teleop_enabled = core.right_enabled = True
+    held = _tick(arbiter)
+    # The page holds still where the move stopped until the headset syncs.
+    again = _tick(arbiter, 3)
+    np.testing.assert_array_equal(held[0], again[0])
+    assert arbiter.state()["lastExecution"]["status"] == "stopped"
+    assert arbiter.sync_needed()
+    # The IK thread asks where to take over from: the page's pose.
+    pose = arbiter.handover_pose()
+    assert pose is not None
+    np.testing.assert_array_equal(pose[0], held[0])
+    assert arbiter.handover_pose() is None  # one handover at a time
+    arbiter.handover_synced(3)
+    # Until the core's output is at that pose, the page keeps the arms.
+    np.testing.assert_array_equal(_tick(arbiter)[0], held[0])
+    core.seeded_seq = 3
+    left, _ = _tick(arbiter)
+    np.testing.assert_allclose(left, _vr_pose()[0])
+    assert arbiter.owner() == "headset"
+    assert not arbiter.sync_needed()
+
+
+def test_a_failed_sync_leaves_the_arms_with_the_page() -> None:
+    arbiter, core = _arbiter()
+    _start_move(arbiter)
+    _tick(arbiter, 5)
+    assert arbiter.handover_pose() is not None
+    arbiter.handover_failed()
+    assert arbiter.owner() == "page"
+    # The next engage tries again.
+    assert arbiter.handover_pose() is not None
+
+
+def test_a_reset_with_nothing_on_the_page_passes_straight_through() -> None:
+    arbiter, core = _arbiter()
+    assert arbiter.handover_pose() is None
+    core.is_resetting = True
+    left, _ = _tick(arbiter)
+    np.testing.assert_allclose(left, _vr_pose()[0])
+
+
+def test_a_contact_stop_takes_the_arms_from_the_page() -> None:
+    arbiter, core = _arbiter()
+    _start_move(arbiter)
+    _tick(arbiter, 5)
+    arbiter.release_page_arms()
+    assert arbiter.owner() == "none"
+    left, _ = _tick(arbiter)
+    np.testing.assert_allclose(left, _vr_pose()[0])
+
+
+def test_page_speeds_reach_the_planner() -> None:
+    arbiter, _ = _arbiter(page=PagePlanConfig(arm_speed=0.3, gripper_speed=0.02))
+    assert arbiter.controller._arm_speed == 0.3
+    assert arbiter.controller._jog_limits.linear_speed == 0.02
+    with pytest.raises(ValueError):
+        PagePlanConfig(arm_speed=0).validate()
+
+
+# -- the base and lift ---------------------------------------------------------
+
+
+def _frame(**kw: Any) -> SimpleNamespace:
+    fields = dict(
+        l_stick_x=0.0,
+        l_stick_y=0.0,
+        r_stick_x=0.0,
+        r_stick_y=0.0,
+        l_stick_click=False,
+        r_stick_click=False,
+        reset=False,
+        view="controllers",
+    )
+    fields.update(kw)
+    return SimpleNamespace(**fields)
+
+
+class _FakeAutopilot:
+    def __init__(self, command: tuple[float, float, float]) -> None:
+        self.command = command
+        self.navigating = True
+        self.messages: list[str] = []
+
+    def base_command(self, now: float) -> tuple[float, float, float] | None:
+        return self.command if self.navigating else None
+
+    def take_over(self, message: str) -> None:
+        if self.navigating:
+            self.messages.append(message)
+        self.navigating = False
+
+
+def _run_with_jelly(body: Any, *, snap_deg: float = 0.0) -> Any:
+    """Run ``body(arbiter, jelly)`` with the base loop and a simulated Jelly."""
+    from almond_axol.jog.session import active_session
+
+    config = JellyConfig(axis_snap_deg=0.0)
+    jelly = SimJelly(config)
+    arbiter = TeleopArbiter(
+        _FakePlanner, jelly=jelly, mode="sim", has_arms=False, snap_deg=snap_deg
+    )
+
+    async def main() -> Any:
+        await jelly.enable()
+        try:
+            async with arbiter.running():
+                assert active_session() is arbiter
+                return await body(arbiter, jelly)
+        finally:
+            await jelly.disable()
+
+    result = asyncio.run(main())
+    assert active_session() is None
+    return result
+
+
+async def _stream(arbiter: TeleopArbiter, seconds: float, **kw: Any) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        arbiter.headset_frame(_frame(**kw))
+        await asyncio.sleep(0.02)
+
+
+def test_headset_sticks_drive_a_simulated_jelly() -> None:
+    async def body(arbiter: TeleopArbiter, jelly: SimJelly) -> None:
+        await _stream(arbiter, 0.6, l_stick_y=1.0)
+        assert abs(jelly.pose[0]) + abs(jelly.pose[1]) > 0.01
+        state = arbiter.state()
+        assert state["base"]["moving"]
+        assert state["headset"]["view"] == "controllers"
+        assert state["headset"]["poseAgeMs"] is not None
+        # The headset goes quiet while driving: Jelly stops on its timeout.
+        await asyncio.sleep(0.8)
+        assert jelly.base.command == (0.0, 0.0, 0.0)
+
+    _run_with_jelly(body)
+
+
+def test_the_page_drive_pad_snaps_onto_an_axis_but_navigation_does_not() -> None:
+    async def body(arbiter: TeleopArbiter, jelly: SimJelly) -> None:
+        end = time.monotonic() + 0.3
+        while time.monotonic() < end:
+            arbiter.hold(1.0, 0.05, 0.0, 0)
+            await asyncio.sleep(0.02)
+        assert jelly._target[1] == 0.0  # snapped
+        arbiter.release()
+        assert arbiter.navigation_blocker() is None  # sim navigation works
+        pilot = _FakeAutopilot((1.0, 0.05, 0.0))
+        arbiter.set_autopilot(pilot)
+        # A connected headset holding nothing keeps navigation live.
+        await _stream(arbiter, 0.3)
+        assert jelly._target[1] == pytest.approx(0.05)
+        # A stick push takes over from navigation.
+        await _stream(arbiter, 0.1, l_stick_x=1.0)
+        assert pilot.messages == ["Stopped: you took over the controls."]
+
+    _run_with_jelly(body, snap_deg=10.0)
+
+
+def test_the_base_pose_reaches_the_scene_feed() -> None:
+    from almond_axol.scene import feed
+
+    feed.clear_history()
+
+    async def body(arbiter: TeleopArbiter, jelly: SimJelly) -> None:
+        jelly.set_pose(1.0, 2.0, 0.5)
+        await asyncio.sleep(0.2)
+
+    _run_with_jelly(body)
+    sample = feed.latest_base()
+    assert sample is not None and sample.source == "odometry"
+    np.testing.assert_allclose(np.asarray(sample.T_world_base)[:2, 3], [1.0, 2.0])
+    feed.clear_history()
+
+
+def test_a_static_mount_publishes_a_fixed_base() -> None:
+    from almond_axol.scene import feed
+
+    feed.clear_history()
+    arbiter = TeleopArbiter(_FakePlanner, mode="sim", has_arms=True)
+
+    async def main() -> None:
+        async with arbiter.running():
+            await asyncio.sleep(0.15)
+
+    asyncio.run(main())
+    sample = feed.latest_base()
+    assert sample is not None and sample.source == "fixed"
+    feed.clear_history()

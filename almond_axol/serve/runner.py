@@ -762,6 +762,15 @@ class OperationRunner:
         cmd = COMMANDS.get(op_id)
         if cmd is None or not cmd.is_operation:
             raise KeyError(op_id)
+        if cmd.alias_of is not None:
+            # An old name (``jog`` runs Teleop): start the operation it names,
+            # with its args renamed to match.
+            if op_id == "jog":
+                from ..cli.jog import teleop_args
+
+                args = teleop_args(args)
+            op_id = cmd.alias_of
+            cmd = COMMANDS[op_id]
         with self._lock:
             if self.is_running():
                 raise RuntimeError("an operation is already running")
@@ -1184,7 +1193,7 @@ class OperationRunner:
             return
         grace = (
             _PARK_STOP_GRACE_S
-            if session.command_id in ("teleop", "collect-data", "jog")
+            if session.command_id in ("teleop", "collect-data")
             else _STOP_GRACE_S
         )
         thread.join(timeout=grace)
@@ -1561,9 +1570,10 @@ class OperationRunner:
         stereo_slots = sorted(s for s in cam_map if cam_map[s] in detected)
         stereo_note = f" (stereo: {', '.join(stereo_slots)})" if stereo_slots else ""
         resolution_note = f" @ {stream_res}" if stream_res else ""
-        viewer = {"jog": "the Jog page", "sensors": "the Sensors page"}.get(
-            op_id, "the headset"
-        )
+        viewer = {
+            "teleop": "the Teleop page and the headset",
+            "sensors": "the Sensors page",
+        }.get(op_id, "the headset")
         session.emit(
             f"[serve] {op_id}: streaming cameras to {viewer} "
             f"({', '.join(sorted(cam_map))}){stereo_note}{resolution_note}"
