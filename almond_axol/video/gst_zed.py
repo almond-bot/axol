@@ -960,13 +960,17 @@ class _GstPipelineBase:
         """
         rate = _decimate(capture_fps, self.preview_fps, "preview")
         head = f"{crop} ! " if crop else ""
+        # The appsink must not hold preroll: with the valve closed it gets no
+        # buffer, and an async sink would keep the whole pipeline (headset
+        # stream included) from reaching PLAYING.
         return (
             f"{rate}valve name=prevvalve drop=true ! "
             "queue name=prev_q leaky=downstream max-size-buffers=1 "
             "max-size-bytes=0 max-size-time=0 ! "
             f"{head}nvvidconv ! video/x-raw,format=RGBA,"
             f"width={self.preview_width},height={self.preview_height} ! "
-            "appsink name=prev emit-signals=false max-buffers=1 drop=true sync=false"
+            "appsink name=prev emit-signals=false max-buffers=1 drop=true "
+            "sync=false async=false"
         )
 
     def _make_preview_handler(self) -> Any:

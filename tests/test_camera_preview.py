@@ -44,6 +44,9 @@ def test_preview_branch_is_decimated_gated_and_crops_the_left_eye() -> None:
     # The VIC work (left-eye crop, then RGBA at the preview size) sits after it.
     assert "nvvidconv left=0 right=1920 top=0 bottom=1200" in branch
     assert "video/x-raw,format=RGBA,width=640,height=400 ! appsink name=prev " in branch
+    # Born closed, the sink gets no buffer: it must not hold the pipeline's
+    # preroll, or the camera never starts streaming.
+    assert branch.endswith("sync=false async=false")
     assert branch.index("valve") < branch.index("nvvidconv")
     # The headset's packed stream is untouched.
     assert "appsink name=enc_s" in pipeline
