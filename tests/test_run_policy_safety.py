@@ -306,7 +306,7 @@ class RunPolicySafetyTest(unittest.TestCase):
         # The write is counted for recovery, so a successful finalization may
         # push it; only the live operator acknowledgement remains suppressed.
         dataset.push_to_hub.assert_called_once_with()
-        hub_login.assert_called_once_with()
+        hub_login.assert_called_once_with("local/rollout")
         control.note_saved.assert_not_called()
         self.assertFalse(
             any(

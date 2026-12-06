@@ -14,7 +14,11 @@ from almond_axol.video.gst_zed import (
     _task_thread_comm,
     exposure_critical_thread_comms,
 )
-from almond_axol.video.hw_video import dataset_intra_vbr_bitrate, dataset_vbr_bitrate
+from almond_axol.video.hw_video import (
+    dataset_intra_vbr_bitrate,
+    dataset_vbr_bitrate,
+    recording_vbr_bitrate,
+)
 from almond_axol.video.video_proc import _set_dataset_branches_enabled
 
 
@@ -221,6 +225,55 @@ class GstDatasetTransportTest(unittest.TestCase):
             pipeline, "rawvalve", "dsenc", "/tmp/mono-dataset.sock"
         )
         self.assertEqual(camera._raw_gates(), (("rawvalve", "dsenc"),))
+
+    def test_an_mcap_keyframe_interval_reaches_both_encoders(self) -> None:
+        mono = ZedGstCamera(
+            serial=1,
+            resolution="SVGA",
+            raw_socket_path="/tmp/mono-dataset.sock",
+            dataset_codec="h265",
+            dataset_keyframe_interval=60,
+        )
+        stereo = ZedGstStereoCamera(
+            serial=2,
+            resolution="SVGA",
+            left_raw_socket_path="/tmp/left-dataset.sock",
+            right_raw_socket_path="/tmp/right-dataset.sock",
+            dataset_codec="h265",
+            dataset_keyframe_interval=60,
+        )
+        # Smaller files: the predictive budget, a quarter off for H.265.
+        target, peak = recording_vbr_bitrate(960, 600, 60, "h265", 60)
+        self.assertLess(target, dataset_intra_vbr_bitrate(960, 600, 60, "h265")[0] / 3)
+        for pipeline, encoders in (
+            (mono._pipeline_str(), 1),
+            (stereo._pipeline_str(), 2),
+        ):
+            self.assertEqual(
+                pipeline.count("iframeinterval=60 idrinterval=60"), encoders
+            )
+            self.assertEqual(
+                pipeline.count(f"bitrate={target} peak-bitrate={peak} "), encoders
+            )
+            self.assertNotIn("iframeinterval=1 ", pipeline)
+
+    def test_the_recording_budget_is_all_intra_at_interval_one(self) -> None:
+        for codec in ("h264", "h265"):
+            self.assertEqual(
+                recording_vbr_bitrate(1920, 1200, 60, codec, 1),
+                dataset_intra_vbr_bitrate(1920, 1200, 60, codec),
+            )
+        self.assertEqual(
+            recording_vbr_bitrate(960, 600, 60, "h264", 30),
+            dataset_vbr_bitrate(960, 600, 60),
+        )
+        with self.assertRaises(ValueError):
+            ZedGstCamera(
+                serial=1,
+                resolution="SVGA",
+                raw_socket_path="/tmp/mono-dataset.sock",
+                dataset_keyframe_interval=0,
+            )._pipeline_str()
 
     def test_both_stereo_dataset_encoders_drain_before_recorder_connects(
         self,

@@ -607,7 +607,7 @@ struct Odometer {
 
 /// `CLOCK_MONOTONIC` in seconds: the clock Python's `time.monotonic()` reads,
 /// so the status packet can say when its wheel sample was taken.
-fn monotonic_s() -> f64 {
+pub(crate) fn monotonic_s() -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

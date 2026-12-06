@@ -27,6 +27,13 @@ Every sample is stored at its own time, on one clock. Nothing is resampled and n
 
 **MCAP video codec**, under **Settings**, then **Recording**, picks the codec: `h264` (the default) plays in a web browser on any computer, and `h265` makes smaller files. On the command line, use `--mcap_video_codec`.
 
+**MCAP keyframe interval**, in the same place, sets how many frames apart the video keyframes are, from 1 to 600:
+
+- `1` (the default) makes every frame a keyframe, so you can decode any frame on its own.
+- A longer interval, such as `60`, makes files about a third the size. To read a frame, decode from the keyframe before it. Each camera's video starts at its first keyframe, so it can start up to one interval after the episode. After a lost frame, the video picks up again at the next keyframe.
+
+On the command line, use `--mcap_keyframe_interval`.
+
 MCAP recording works with Collect data on Axol. Mantis, Collect DAgger data and Run policy save LeRobot datasets. **Push to HuggingFace Hub** doesn't apply to MCAP episodes.
 
 ## Where the files go
@@ -35,7 +42,7 @@ Episodes are saved in the **Dataset root** folder, in a subfolder named after th
 
 A file appears only when you save the episode. A discarded take leaves nothing behind.
 
-Plan for storage. Every frame is a keyframe, so each 1920x1200 camera at 60 fps records about 50 Mbit/s with H.264, or 40 Mbit/s with H.265. With four cameras and H.264 that is about 25 MB/s, or 90 GB per hour of recording (72 GB with H.265). Collect data won't start an episode with less than 2 GB free.
+Plan for storage. With every frame a keyframe, each 1920x1200 camera at 60 fps records about 50 Mbit/s with H.264, or 40 Mbit/s with H.265. With four cameras and H.264 that is about 25 MB/s, or 90 GB per hour of recording (72 GB with H.265). With a longer **MCAP keyframe interval**, each camera records about 16 Mbit/s with H.264 or 12 Mbit/s with H.265: about 29 GB per hour with four cameras and H.264 (22 GB with H.265). Collect data won't start an episode with less than 2 GB free.
 
 ## Topics
 
@@ -153,7 +160,7 @@ The IMU needs the ZED camera plugins that come with this version of Axol. If the
 
 ## Video
 
-Each frame is one H.264 or H.265 access unit, encoded on the Jetson as the camera captured it. It is stamped with the time the sensor exposed it. Every frame is a keyframe and carries its own parameter sets, so you can decode from any frame.
+Each frame is one H.264 or H.265 access unit, encoded on the Jetson as the camera captured it. It is stamped with the time the sensor exposed it. Every keyframe carries its own parameter sets. With the default **MCAP keyframe interval** every frame is a keyframe, so you can decode from any frame. The `recording` metadata gives the interval as `keyframe_interval`.
 
 The images are the cameras' raw images, without rectification. Undistort them with the `camera_info` on the same topic.
 
@@ -298,7 +305,8 @@ On Axol on Jelly, the `jelly` record holds the stick and drive settings the epis
 | `command_timeout_s` | How long Jelly waits for the headset before it stops. |
 | `wheel_motor_timeout_s` | How long a wheel motor waits for a command before it turns off its torque. |
 | `lift_controller_timeout_s` | How long the lift waits for a command before its controller stops it. |
-| `lift_speed_counts_s` | The lift's speed, in encoder counts per second. The lift runs at this one speed. The default, `650`, is full speed: about 40 mm/s at the arms. |
+| `lift_speed_counts_s` | The lift's speed, in encoder counts per second. The lift runs at this one speed. The default, `650`, is full speed: about 33 mm/s at the arms. |
+| `lift_speed_m_s` | How fast the arms rise or lower while the lift runs, in m/s. `/base/lift` changes at half this speed, because it holds one stage's travel. This is the speed once the lift is moving. A move starts and stops slower, and a heavy load can slow the lift. |
 | `lift_stick_threshold` | How far the right stick moves forward or back before the lift runs. |
 | `stick_decide_radius` | How far the right stick moves before a push picks its job: turn or lift. |
 | `lift_stick_max_angle_deg` | How close to straight forward or back a push must be to run the lift. |
@@ -330,6 +338,16 @@ The `recording` record holds how the arms were controlled.
 | `command_rate_hz` | How often new joint targets are sent to the arm controller. `/joint_command` runs at this rate. |
 | `arm_disengage_timeout_s` | How long the arms wait for the headset before they stop following it. They hold their last target meanwhile. After it, they hold in place until the operator engages again. |
 | `arm_holdover_s` | How long the arm controller keeps moving along a late target's last speed, slowing to a stop. After it, the arms hold the last target. `0` when the **IK solver** is Mink: the arms hold the last target right away. |
+
+The same record counts pauses in the arm data. A pause is a gap of more than three periods with no sample. Nothing is lost in a pause, so the frame counts and gaps don't show it.
+
+| Key | Contents |
+|---|---|
+| `joint_stalls`, `control_stalls` | How many pauses `/joint_states` and `/joint_command` had. |
+| `joint_stalled_s`, `control_stalled_s` | The time those pauses added, in seconds. |
+| `joint_longest_gap_ms`, `control_longest_gap_ms` | The longest gap between two samples, in milliseconds. |
+
+A healthy episode has `0` pauses. If you see pauses, check that nothing else heavy ran on the robot's computer during the episode.
 
 ## Base odometry
 

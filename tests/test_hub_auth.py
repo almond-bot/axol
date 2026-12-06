@@ -77,7 +77,9 @@ class UseOperatorHubLoginTest(unittest.TestCase):
 
 
 class RequireHubLoginTest(unittest.TestCase):
-    def _check(self, *, token: str | None = "hf_x", whoami=None) -> None:
+    def _check(
+        self, *, token: str | None = "hf_x", whoami=None, repo_id: str | None = None
+    ) -> None:
         api = mock.Mock()
         if isinstance(whoami, BaseException):
             api.whoami.side_effect = whoami
@@ -88,7 +90,7 @@ class RequireHubLoginTest(unittest.TestCase):
             mock.patch("huggingface_hub.HfApi", return_value=api),
             mock.patch.object(hub_auth, "_hf_command", return_value="hf"),
         ):
-            hub_auth.require_hub_login()
+            hub_auth.require_hub_login(repo_id)
 
     def test_missing_login_fails_before_recording(self) -> None:
         with self.assertRaisesRegex(RuntimeError, r"Not logged in.*hf auth login"):
@@ -106,6 +108,23 @@ class RequireHubLoginTest(unittest.TestCase):
 
     def test_write_token_passes(self) -> None:
         self._check(whoami={"name": "op", "auth": {"accessToken": {"role": "write"}}})
+
+    def test_repo_id_the_hub_rejects_fails_before_recording(self) -> None:
+        for repo_id in ("Task 1", "a/b/c"):
+            with (
+                self.subTest(repo_id=repo_id),
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    rf"doesn't accept the repo ID \"{repo_id}\".*--push_to_hub false",
+                ),
+            ):
+                self._check(repo_id=repo_id)
+
+    def test_hub_repo_ids_pass(self) -> None:
+        write = {"name": "op", "auth": {"accessToken": {"role": "write"}}}
+        for repo_id in ("task_1", "my-team/task-1.v2"):
+            with self.subTest(repo_id=repo_id):
+                self._check(repo_id=repo_id, whoami=write)
 
     def test_offline_only_warns(self) -> None:
         with self.assertLogs(hub_auth._logger, "WARNING"):  # noqa: SLF001

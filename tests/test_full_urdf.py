@@ -118,8 +118,9 @@ class JellyFullUrdfTest(unittest.TestCase):
                     )
 
     def test_the_lift_lowers_the_torso(self) -> None:
-        # Two equal stages: 610 mm of travel at 40 mm/s at the torso, the
-        # product spec, so 305 mm at 20 mm/s each.
+        # Two equal stages: 610 mm of travel, so 305 mm each. The velocity
+        # limit is the desk legs' 20 mm/s rating per stage (the firmware runs
+        # them at ~16.7 mm/s).
         for name in ("lift", "lift_2"):
             limit = self.sim.joint_map[name].limit
             self.assertEqual((limit.lower, limit.upper), (0.0, 0.305))

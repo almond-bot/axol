@@ -123,6 +123,19 @@ HOME_MODE_INDEPENDENT = 1
 
 # Default jog speed in encoder counts/s (650 ≈ the firmware's full speed).
 JOG_SPEED = 650
+# The homed travel in encoder counts (jelly_legs firmware: ~11900, measured
+# at the homing speed) and the height it spans at the arms: two 305 mm stages.
+TRAVEL_COUNTS = 11900
+TRAVEL_ARMS_M = 0.610
+# How fast the arms rise or lower once the legs cruise at JOG_SPEED (m/s):
+# ~33 mm/s, the full 610 mm in ~18 s. The desk legs are rated 40 mm/s, but the
+# firmware's velocity loop caps them at 650 counts/s. Each stage moves at half
+# this. Measured on an Axol on Jelly (2026-12-05, full-travel jogs with the
+# arms out): the legs cruised at 646-649 counts/s and covered 5.52 %/s both up
+# and down (full travel 18.1 s, 33.7 mm/s at the arms), so the arms' weight
+# doesn't slow them. Averaged over a whole move, ramps included, it was 15.9
+# mm/s per stage.
+JOG_SPEED_ARMS_M_S = TRAVEL_ARMS_M * JOG_SPEED / TRAVEL_COUNTS
 
 # The firmware's jog deadman (s): a JOG not refreshed within it stops the legs.
 JOG_DEADMAN_S = 0.3

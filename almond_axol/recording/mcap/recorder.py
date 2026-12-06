@@ -49,6 +49,7 @@ import numpy as np
 
 from ...camera_calibration.file import DEFAULT_PATH as DEFAULT_CALIBRATION_PATH
 from ...robot import hardware_ids, joint_zero
+from ...robot.lift import JOG_SPEED, JOG_SPEED_ARMS_M_S
 from ...video.shm_frames import SnapshotReader, SnapshotWriter
 from .episode import FORMAT_VERSION, EpisodeRecording, iso_utc
 from .imu import ImuReceiver
@@ -231,6 +232,7 @@ class McapSession:
                     pts_perf_offset_s=meta["pts_perf_offset_s"],
                     capture_fps=meta.get("capture_fps", meta["fps"]),
                     codec=str(meta.get("codec", "h264")),
+                    keyframe_interval=max(1, int(meta.get("keyframe_interval") or 1)),
                 )
                 readers[src] = reader
                 reader.connect()
@@ -317,6 +319,8 @@ class McapSession:
             topic_names=self.topic_names,
             frames=self.frames,
             frame_names=self.frame_names,
+            joint_rate_hz=240.0,
+            command_rate_hz=float(self.config.get("teleop_hz", 120) or 120),
         )
         self.zero = self._joint_zero()
         if self.zero.raw:
@@ -632,7 +636,10 @@ class McapSession:
             "clock": "host monotonic clock (perf_counter), as Unix time",
             "clock_offset_ns": episode.file.clock_offset_ns,
             "video_codec": ",".join(sorted({c.codec for c in scene.cameras.values()})),
-            "video_keyframes": "every frame",
+            "video_keyframes": _keyframes_text(scene),
+            "keyframe_interval": max(
+                (c.keyframe_interval for c in scene.cameras.values()), default=1
+            ),
             "images": "unrectified sensor images",
             "joint_rate_hz": 240,
             "command_rate_hz": config.get("teleop_hz", 120),
@@ -645,6 +652,12 @@ class McapSession:
             "joint_samples_lost": episode.joint_lost,
             "control_ticks": episode.tick_samples,
             "control_ticks_lost": episode.tick_lost,
+            "joint_stalls": episode.joint_gaps.stalls,
+            "joint_stalled_s": f"{episode.joint_gaps.stalled_s:.3f}",
+            "joint_longest_gap_ms": f"{episode.joint_gaps.longest_s * 1e3:.1f}",
+            "control_stalls": episode.tick_gaps.stalls,
+            "control_stalled_s": f"{episode.tick_gaps.stalled_s:.3f}",
+            "control_longest_gap_ms": f"{episode.tick_gaps.longest_s * 1e3:.1f}",
             "commands_applied": episode.commands_applied,
             "commands_without_application_time": episode.commands_unapplied,
             "odometry": (
@@ -712,6 +725,12 @@ class McapSession:
         }
 
 
+def _keyframes_text(scene: Any) -> str:
+    """``every frame``, or ``every N frames`` with the MCAP keyframe interval."""
+    interval = max((c.keyframe_interval for c in scene.cameras.values()), default=1)
+    return "every frame" if interval <= 1 else f"every {interval} frames"
+
+
 def finger_metadata(finger: tuple[float, float] | None) -> dict[str, str]:
     """The finger joint's position at gripper opening 0 and 1, in metres.
 
@@ -739,13 +758,20 @@ def jelly_metadata(drive: dict[str, Any]) -> dict[str, Any]:
     s``, with ``s = max(1, |vx| + |vy| + turn_scale * |wz|)``: the wheel mix
     scales the command down so no wheel passes its top speed. The speeds use
     the wheel geometry the odometry uses (:mod:`.odometry`).
+
+    ``lift_speed_m_s`` is how fast the arms rise or lower while the lift
+    cruises: ``lift_speed_counts_s`` over the firmware's counts per metre of
+    travel, capped at full jog speed (the firmware runs no faster). ``/base/lift`` holds
+    one stage's travel, so it changes at half this.
     """
     rim = float(drive.get("max_wheel_speed_rad_s", 0.0)) * WHEEL_RADIUS_M
     turn = min(max(float(drive.get("turn_scale", 1.0)), 0.0), 1.0)
+    lift = min(max(float(drive.get("lift_speed_counts_s", 0.0)), 0.0), JOG_SPEED)
     return {
         **drive,
         "full_speed_m_s": f"{rim * math.sqrt(2.0):.4f}",
         "full_turn_rad_s": f"{rim * turn / (math.sqrt(2.0) * WHEEL_HALF_SPACING_M):.4f}",
+        "lift_speed_m_s": f"{JOG_SPEED_ARMS_M_S * lift / JOG_SPEED:.4f}",
         "wheel_radius_m": WHEEL_RADIUS_M,
         "wheel_half_spacing_m": WHEEL_HALF_SPACING_M,
     }

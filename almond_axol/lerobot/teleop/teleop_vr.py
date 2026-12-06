@@ -449,6 +449,8 @@ class AxolVRTeleop(Teleoperator):
         # Seed filters from current arm positions so the first step has no
         # transient (the core also seeds gripper from the grips set above).
         self._core.seed_filters(q_start_left, q_start_right)
+        # Built here, not on the first grasp mid-take (see prepare_haptics).
+        self._core.prepare_haptics()
 
         # Prime _q_out from the seeded filters so get_action() returns correct
         # starting positions immediately rather than the all-zeros default.

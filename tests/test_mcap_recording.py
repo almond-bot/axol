@@ -17,6 +17,7 @@ from scipy.spatial.transform import Rotation
 
 from almond_axol.constants import GRIPPER_TIP_OFFSET, AxolModel, Joint, urdf_path
 from almond_axol.recording.mcap import messages
+from almond_axol.recording.mcap.episode import StreamGaps
 from almond_axol.recording.mcap.odometry import (
     WHEEL_HALF_SPACING_M,
     WHEEL_RADIUS_M,
@@ -169,6 +170,10 @@ class _FakeReader:
 
     def disconnect(self) -> None:
         self.closed = True
+
+
+# An H.265 TRAIL_R (predictive) picture's start code and NAL header.
+_TRAIL = b"\x00\x00\x00\x01\x02\x01"
 
 
 def _au(i: int) -> bytes:
@@ -688,6 +693,22 @@ class OdometryTest(unittest.TestCase):
             self.assertAlmostEqual(got[1], full * vy / s, delta=1e-3)
             self.assertAlmostEqual(got[2], turn * wz / s, delta=1e-3)
 
+    def test_lift_speed_in_metres_per_second(self) -> None:
+        # Full jog speed (650 counts/s over ~11900 counts of 610 mm travel)
+        # is ~33 mm/s at the arms; slower jogs scale with the counts, and the
+        # firmware runs no faster than full speed.
+        def lift(counts: int) -> str:
+            cfg = JellyConfig(lift_speed=counts)
+            return jelly_metadata(drive_settings(cfg))["lift_speed_m_s"]
+
+        self.assertEqual(lift(650), "0.0333")
+        self.assertEqual(lift(325), "0.0167")
+        self.assertEqual(lift(2000), "0.0333")
+        self.assertEqual(lift(0), "0.0000")
+        self.assertEqual(
+            jelly_metadata(drive_settings(JellyConfig()))["lift_speed_m_s"], "0.0333"
+        )
+
     def _drive(
         self,
         odom: XDriveOdometry,
@@ -874,6 +895,30 @@ class RingTest(unittest.TestCase):
         # A rejected command still counts, as the stop it became.
         self.assertEqual(jelly.latest_command[0], 2)
         self.assertEqual(jelly.latest_command[2:], (0.0, 0.0, 0.0, 0))
+
+
+class StreamGapsTest(unittest.TestCase):
+    def test_a_pause_counts_once_with_the_time_it_added(self) -> None:
+        gaps = StreamGaps(0.01)
+        for t in [0.0, 0.01, 0.02, 0.03, 0.25, 0.26, 0.27]:
+            gaps.add(t)
+        self.assertEqual(gaps.stalls, 1)
+        self.assertAlmostEqual(gaps.stalled_s, 0.21)
+        self.assertAlmostEqual(gaps.longest_s, 0.22)
+
+    def test_jitter_under_three_periods_is_not_a_pause(self) -> None:
+        gaps = StreamGaps(0.01)
+        for t in [0.0, 0.02, 0.025, 0.054, 0.06]:
+            gaps.add(t)
+        self.assertEqual(gaps.stalls, 0)
+        self.assertAlmostEqual(gaps.longest_s, 0.029)
+
+    def test_out_of_order_and_missing_times_are_ignored(self) -> None:
+        gaps = StreamGaps(0.01)
+        for t in [1.0, 0.5, float("nan"), 1.01]:
+            gaps.add(t)
+        self.assertEqual(gaps.stalls, 0)
+        self.assertAlmostEqual(gaps.longest_s, 0.01)
 
 
 class NalTest(unittest.TestCase):
@@ -1105,6 +1150,9 @@ class SessionTest(unittest.TestCase):
                     command,
                     frame,
                     jelly,
+                    # Tens of ns of clock-offset wobble per tick, as two clock
+                    # reads give: still one message per wheel sample.
+                    perf_minus_monotonic=(i % 3) * 3e-8,
                     command_id=1000 + i,
                     issue_t=t + 0.0005,
                     arm_mode="impedance",
@@ -1307,6 +1355,8 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(metadata["recording"]["wrist_left.gaps"], "1")
         self.assertEqual(metadata["recording"]["wrist_left.missing_frames"], "1")
         self.assertEqual(metadata["recording"]["joint_samples"], "120")
+        self.assertEqual(metadata["recording"]["joint_stalls"], "0")
+        self.assertEqual(metadata["recording"]["control_stalls"], "0")
         # What the arms do when commands stop.
         self.assertEqual(metadata["recording"]["arm_disengage_timeout_s"], "0.5")
         self.assertEqual(metadata["recording"]["arm_holdover_s"], "0.08")
@@ -1363,7 +1413,10 @@ class SessionTest(unittest.TestCase):
         self.assertFalse([r for r in results.values() if r.status == "FAIL"])
 
     def _record_and_check(
-        self, keep: set[str], extra: tuple[str, bytes] | None = None
+        self,
+        keep: set[str],
+        extra: tuple[str, bytes] | None = None,
+        keyframe_every: int = 1,
     ) -> dict:
         from almond_axol.recording.mcap.check import check
 
@@ -1373,6 +1426,12 @@ class SessionTest(unittest.TestCase):
         for src, reader in self.readers.items():
             if src not in keep:
                 reader.queue.clear()
+            elif keyframe_every > 1:
+                # Predictive frames between keyframes, as with a longer MCAP
+                # keyframe interval.
+                for k, (au, t, recv) in enumerate(list(reader.queue)):
+                    if k % keyframe_every:
+                        reader.queue[k] = (_TRAIL + au[6:], t, recv)
         if extra is not None:
             self.readers[extra[0]].queue.append((extra[1], start + 5.0, 0.0))
         time.sleep(0.05)
@@ -1448,6 +1507,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(jelly["lift_controller_timeout_s"], "0.3")
         self.assertEqual(jelly["full_speed_m_s"], "0.8980")
         self.assertEqual(jelly["full_turn_rad_s"], "2.0807")
+        self.assertEqual(jelly["lift_speed_m_s"], "0.0333")
 
     def test_renamed_topics_are_written_and_checked(self) -> None:
         self.session.topic_names = {
@@ -1484,6 +1544,27 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(results["cameras"].detail, "/wrist/left")
         self.assertFalse([r for r in results.values() if r.status == "FAIL"])
         self.assertNotIn("head stereo", results)
+
+    def test_a_keyframe_interval_is_recorded_and_checked(self) -> None:
+        for camera in self.scene.cameras.values():
+            camera.keyframe_interval = 4
+        results = self._record_and_check(set(self.readers), keyframe_every=4)
+        self.assertEqual(results["/wrist/right/video keyframes"].status, "PASS")
+        self.assertIn(
+            "every 4 expected", results["/wrist/right/video keyframes"].detail
+        )
+        self.assertFalse([r for r in results.values() if r.status == "FAIL"])
+        path = self.root / "episode_000000.mcap"
+        with path.open("rb") as f:
+            metadata = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+        self.assertEqual(metadata["recording"]["keyframe_interval"], "4")
+        self.assertEqual(metadata["recording"]["video_keyframes"], "every 4 frames")
+
+    def test_keyframes_further_apart_than_the_interval_fail(self) -> None:
+        for camera in self.scene.cameras.values():
+            camera.keyframe_interval = 2
+        results = self._record_and_check({"right_arm"}, keyframe_every=4)
+        self.assertEqual(results["/wrist/right/video keyframes"].status, "FAIL")
 
     def test_checker_fails_a_predictive_frame(self) -> None:
         trail = b"\x00\x00\x01\x02\x01\xbb"  # an H.265 TRAIL_R picture
@@ -1679,6 +1760,55 @@ class CollectDataSetupTest(unittest.TestCase):
             )
         self.assertIn("default=new", problem or "")
 
+    def test_refuses_a_keyframe_interval_out_of_range(self) -> None:
+        from almond_axol.cli.collect_data import mcap_setup_problem
+
+        with tempfile.TemporaryDirectory() as directory:
+            for bad in (0, 601):
+                problem = mcap_setup_problem(
+                    self._cfg(mcap_keyframe_interval=bad),
+                    dataset_root=Path(directory),
+                    dataset_resolution="SVGA",
+                )
+                self.assertIn("from 1 to 600", problem or "")
+            self.assertIsNone(
+                mcap_setup_problem(
+                    self._cfg(
+                        mcap_keyframe_interval=60,
+                        robot_config=SimpleNamespace(cameras={}),
+                    ),
+                    dataset_root=Path(directory),
+                    dataset_resolution="SVGA",
+                )
+            )
+
+    def test_the_keyframe_interval_reaches_the_relay_for_mcap_only(self) -> None:
+        from almond_axol.cli import collect_data
+
+        camera = SimpleNamespace(
+            serial=7, fps=60, record=True, stream=False, stereo=False
+        )
+        cfg = self._cfg(robot_config=SimpleNamespace(cameras={"left_arm": camera}))
+        seen = []
+
+        class _Relay:
+            has_sources = True
+            raw_cameras = ("left_arm",)
+
+            def __init__(self, specs, want_raw):
+                seen.append(specs)
+
+        with (
+            mock.patch("almond_axol.video.video.webrtc_available", return_value=True),
+            mock.patch("almond_axol.video.video_proc.VideoRelayProcess", _Relay),
+        ):
+            collect_data._start_video_relay(
+                cfg, "SVGA", dataset_codec="h265", dataset_keyframe_interval=60
+            )
+            collect_data._start_video_relay(cfg, "SVGA")
+        self.assertEqual(seen[0]["left_arm"]["dataset_keyframe_interval"], 60)
+        self.assertNotIn("dataset_keyframe_interval", seen[1]["left_arm"])
+
     def test_refuses_a_capture_smaller_than_the_recording(self) -> None:
         from almond_axol.cli.collect_data import mcap_setup_problem
 
@@ -1708,9 +1838,11 @@ class CollectDataSetupTest(unittest.TestCase):
                     "recording.format": "mcap",
                     "recording.mcap_topics": "/joint_states=/robot/joints",
                     "recording.mcap_video_codec": "h265",
+                    "recording.mcap_keyframe_interval": 60,
                 }
             )
             args = store.merged_args("collect-data", {})
+            self.assertEqual(args["mcap_keyframe_interval"], 60)
             self.assertEqual(args["format"], "mcap")
             self.assertEqual(args["mcap_video_codec"], "h265")
             self.assertEqual(args["mcap_topics"], "/joint_states=/robot/joints")
@@ -1737,6 +1869,9 @@ class CollectDataSetupTest(unittest.TestCase):
 
         self.assertEqual(
             CollectDataConfig(repo_id="a/b", task="t").mcap_video_codec, "h264"
+        )
+        self.assertEqual(
+            CollectDataConfig(repo_id="a/b", task="t").mcap_keyframe_interval, 1
         )
 
 

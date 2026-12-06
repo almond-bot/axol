@@ -129,6 +129,8 @@ class CameraSource:
     serial: int | None
     resolution: str | None
     stereo: bool
+    # Frames between keyframes in the encoded stream (1: every frame).
+    keyframe_interval: int = 1
     intrinsics: Intrinsics | None = None
     calibration: CalibrationFile | None = None
     # The socket this camera's IMU samples arrive on (stereo cameras whose
@@ -151,6 +153,7 @@ class CameraSource:
             height=int(meta["height"]),
             fps=int(meta["fps"]),
             codec=str(meta.get("codec", "h264")),
+            keyframe_interval=max(1, int(meta.get("keyframe_interval") or 1)),
             serial=int(serial) if serial is not None else None,
             resolution=str(meta["resolution"]) if meta.get("resolution") else None,
             stereo=bool(meta.get("stereo", False)),

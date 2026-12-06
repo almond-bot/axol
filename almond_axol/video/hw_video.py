@@ -126,6 +126,36 @@ def dataset_intra_vbr_bitrate(
     return target, int(target * _DATASET_INTRA_PEAK_MULT)
 
 
+def recording_vbr_bitrate(
+    width: int, height: int, fps: int, codec: str = "h264", keyframe_interval: int = 1
+) -> tuple[int, int]:
+    """(target, peak) VBR bitrate (bits/s) for the relay's recording encode.
+
+    With every frame a keyframe this is the all-intra budget. With a longer
+    keyframe interval (an MCAP setting), the frames between keyframes borrow
+    from their neighbours, so the predictive budget holds the same detail at
+    about a third of the size; H.265 gets the same quarter off as its
+    all-intra budget.
+    """
+    if keyframe_interval <= 1:
+        return dataset_intra_vbr_bitrate(width, height, fps, codec)
+    target, peak = dataset_vbr_bitrate(width, height, fps)
+    if codec == "h265":
+        scale = _DATASET_INTRA_BPP_H265 / _DATASET_INTRA_BPP
+        target, peak = int(target * scale), int(peak * scale)
+    return target, peak
+
+
+def gst_quote(value: str) -> str:
+    """``value`` as one quoted property value for ``Gst.parse_launch``.
+
+    An unquoted value ends at the first space, so a file path with a space in
+    it (a dataset folder named after a repo ID like ``Task 1``) fails with
+    ``no element "1"``.
+    """
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _gst_argv(width: int, height: int, fps: int, bitrate: int) -> list[str]:
     """``gst-launch-1.0`` argv: BGRA on stdin -> H.264 byte stream on stdout.
 

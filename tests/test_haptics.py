@@ -27,12 +27,14 @@ from almond_axol.teleop.live import LiveSettings
 
 def _core(sent: list | None = None, **config) -> VRTeleopCore:
     """A core with both cues on (the body ticks are off by default)."""
-    return VRTeleopCore(
+    core = VRTeleopCore(
         VRTeleopConfig(**{"haptic_near": True, **config}),
         logging.getLogger("test"),
         broadcast_tracking=lambda _enabled: None,
         broadcast_json=(sent.append if sent is not None else None),
     )
+    core.prepare_haptics()
+    return core
 
 
 class _Robot:
@@ -316,6 +318,35 @@ class HeldLoadHapticsTest(unittest.TestCase):
         self.assertGreater(self._force(heavy, grip=1.0), 0.0)
         self.assertEqual(self._force(heavy, grip=0.2), 0.0)
         self.assertGreater(self._force(heavy, grip=0.2, haptic_held_load=False), 0.0)
+
+    def test_the_first_grasp_never_builds_the_model_on_the_control_loop(self) -> None:
+        # Building the gravity model runs udevadm and compiles MuJoCo: a
+        # 180 ms freeze when the first grasp of a take did it mid-loop.
+        core = VRTeleopCore(
+            VRTeleopConfig(haptic_near=True, haptic_torque=4.0),
+            logging.getLogger("test"),
+            broadcast_tracking=lambda _enabled: None,
+        )
+        core.left_enabled = True
+        core.l_grip = 0.2
+        with patch.object(core_module, "GravityCompensator") as build:
+            _feed(core, _HoldingRobot(mass=2.0), 0.2)
+            build.assert_not_called()
+            core.prepare_haptics()
+            core.prepare_haptics()
+            build.assert_called_once()
+
+    def test_prepare_haptics_skips_the_model_when_held_load_is_off(self) -> None:
+        for config in ({"haptic_held_load": False}, {"haptic_torque": 0.0}):
+            with self.subTest(**config):
+                core = VRTeleopCore(
+                    VRTeleopConfig(**config),
+                    logging.getLogger("test"),
+                    broadcast_tracking=lambda _enabled: None,
+                )
+                with patch.object(core_module, "GravityCompensator") as build:
+                    core.prepare_haptics()
+                build.assert_not_called()
 
     def test_pushing_while_holding_still_rumbles(self) -> None:
         core = _core(haptic_torque=4.0)
