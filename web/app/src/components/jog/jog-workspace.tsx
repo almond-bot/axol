@@ -78,6 +78,7 @@ import {
   type OtherDrive,
   type Vec3,
 } from "@/lib/jog"
+import { useHeldRobot, type HostRobot } from "@/lib/held-robot"
 import { nudgePose, rpyDegrees } from "@/lib/jog-pose"
 import {
   parseAxolModel,
@@ -390,7 +391,7 @@ export default function JogWorkspace({
   session: jogSession,
   sim,
   simRobot,
-  hostRobot,
+  hostRobot: hostRobotNow,
   video,
 }: {
   /** The live Jog run, or null while none is. */
@@ -400,7 +401,7 @@ export default function JogWorkspace({
   /** The robot a sim run simulates. */
   simRobot: SimRobot
   /** The robot this host is, once its settings have loaded. */
-  hostRobot: { model: AxolModel; gripper: GripperType; jelly: JellyDesign } | null
+  hostRobot: HostRobot | null
   /** Where the camera video comes from: the Host Computer's VR server. */
   video: { host: string; vrPort: number }
 }) {
@@ -490,6 +491,8 @@ export default function JogWorkspace({
   const sessionMode: Mode | null = running ? (state?.mode ?? null) : null
   // The robot drawn is what the session runs, or what Start would run.
   const viewMode: Mode = sessionMode ?? (sim ? "sim" : "hardware")
+  // Through a reconnect, so the view isn't rebuilt (and reframed) on a blip.
+  const hostRobot = useHeldRobot(hostRobotNow)
   const sessionModel = parseAxolModel(String(jogSession?.args?.["kinematics.robot_model"] ?? ""))
   const sessionGripper = jogSession?.args?.["axol.gripper"]
   const sessionJelly = jogSession?.args?.["kinematics.jelly_design"]

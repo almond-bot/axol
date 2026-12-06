@@ -20,7 +20,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react"
-import { Canvas, invalidate, useFrame, type ThreeEvent } from "@react-three/fiber"
+import { Canvas, invalidate, useFrame, useThree, type ThreeEvent } from "@react-three/fiber"
 import { Html, Line, OrbitControls, PivotControls } from "@react-three/drei"
 import {
   Box3,
@@ -35,6 +35,7 @@ import {
   MeshBasicMaterial,
   MeshStandardMaterial,
   Object3D,
+  PerspectiveCamera,
   Plane,
   Quaternion,
   Sphere,
@@ -804,7 +805,24 @@ function FollowBase({
   return null
 }
 
-function CameraRig({ target, radius }: { target: Vector3; radius: number }) {
+// How far (m) the camera may pull back while the lidar map is shown, and
+// how far it then draws, so a whole floor fits on screen.
+const MAP_MAX_DISTANCE = 60
+const MAP_FAR = 250
+
+/**
+ * Orbit controls around the robot. Zooming out stops a few robot sizes away,
+ * or much farther while the lidar map is shown.
+ */
+function CameraRig({ target, radius, wide }: { target: Vector3; radius: number; wide: boolean }) {
+  const get = useThree((three) => three.get)
+  useEffect(() => {
+    const camera = get().camera
+    if (!(camera instanceof PerspectiveCamera)) return
+    camera.far = wide ? Math.max(radius * 60, MAP_FAR) : radius * 60
+    camera.updateProjectionMatrix()
+    invalidate()
+  }, [get, radius, wide])
   return (
     <OrbitControls
       makeDefault
@@ -812,7 +830,7 @@ function CameraRig({ target, radius }: { target: Vector3; radius: number }) {
       enableDamping
       dampingFactor={0.12}
       minDistance={radius * 0.2}
-      maxDistance={radius * 8}
+      maxDistance={wide ? Math.max(radius * 8, MAP_MAX_DISTANCE) : radius * 8}
     />
   )
 }
@@ -949,7 +967,7 @@ const SceneCanvas = memo(function SceneCanvas({
         args={[12, 48, "#3a3d44", "#24262b"]}
         position={[view.target.x, view.floor, view.target.z]}
       />
-      <CameraRig target={view.target} radius={view.radius} />
+      <CameraRig target={view.target} radius={view.radius} wide={Boolean(lidar?.map)} />
       <FollowBase robot={live.robot} following={following} onStop={onStopFollowing} snap={snap} />
     </Canvas>
   )
