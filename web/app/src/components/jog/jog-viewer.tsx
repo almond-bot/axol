@@ -65,6 +65,7 @@ import { MapGrid } from "@/components/lidar/map-grid"
 import { MapPoints } from "@/components/lidar/map-points"
 import { ObstacleCells } from "@/components/lidar/obstacle-cells"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
+import { carryWithBase, planarPose, type PlanarPose } from "@/lib/follow-base"
 import { poseMatrix, type LidarMap, type NavStatus } from "@/lib/lidar-map"
 
 const PLAN_COLOR = "#ff9a3c"
@@ -742,67 +743,90 @@ function Overlay({
 // the operator panning away, which stops the follow.
 const PAN_SLOP = 0.01
 
+/** Finish any orbit or pan the controls are still easing out of, at once. */
+function settleControls(controls: { enableDamping?: boolean; update?: () => boolean }) {
+  if (!controls.update) return
+  const damping = controls.enableDamping
+  controls.enableDamping = false
+  controls.update()
+  controls.enableDamping = damping
+}
+
 /**
- * Keep the camera on the robot as the base drives, like a maps app: shift
- * it by the torso's move across the floor, leaving height and orbit angle
- * alone. Panning the view off the robot stops the follow (orbit and zoom
- * keep it). Bumping ``snap`` brings the view back to the robot and follows
- * again.
+ * Keep the camera on the robot as the base drives, like a chase camera: it
+ * moves and turns with the base, so the robot stays at the angle the operator
+ * picked. Orbit and zoom keep the follow and set a new angle; panning the
+ * view off the robot stops it. Bumping ``snap`` brings the view back to the
+ * robot, at the current angle and distance, and follows again.
  */
 function FollowBase({
   robot,
+  home,
   following,
   onStop,
   snap,
 }: {
   robot: URDFRobot
+  /** The view's centre in the base's frame: where a snap aims. */
+  home: Vector3
   following: boolean
   onStop: () => void
   snap: MutableRefObject<number>
 }) {
-  const last = useRef<Vector3 | null>(null)
-  // Where the follow last left the view's centre, and that centre's offset
-  // from the torso when the view was first framed.
-  const expected = useRef<Vector3 | null>(null)
-  const offset = useRef<Vector3 | null>(null)
-  const snapped = useRef(snap.current)
+  const s = useRef({
+    last: null as PlanarPose | null,
+    now: { x: 0, z: 0, yaw: 0 } as PlanarPose,
+    // Where the follow last left the view's centre.
+    expected: null as Vector3 | null,
+    snapped: snap.current,
+    centre: new Vector3(),
+    rel: new Vector3(),
+  })
   useFrame((three) => {
-    const root = robot.links.root
-    const controls = three.controls as unknown as { target?: Vector3 } | null
+    const base = robot.links.jelly ?? robot.links.cart ?? robot.links.root
+    const controls = three.controls as unknown as {
+      target?: Vector3
+      enableDamping?: boolean
+      update?: () => boolean
+    } | null
     const target = controls?.target
-    if (!root || !target) return
-    const now = root.getWorldPosition(new Vector3())
-    if (!offset.current) offset.current = target.clone().sub(now)
-    const previous = last.current
-    last.current = now
-    if (snap.current !== snapped.current) {
-      snapped.current = snap.current
-      const centre = now.clone().add(offset.current)
-      three.camera.position.add(centre.clone().sub(target))
-      target.copy(centre)
-      expected.current = centre
+    if (!base || !controls || !target) return
+    const st = s.current
+    base.updateWorldMatrix(true, false)
+    const prev = st.last
+    const now = planarPose(base.matrixWorld, st.now)
+    st.last = { ...now }
+    if (snap.current !== st.snapped) {
+      st.snapped = snap.current
+      // Drop what is left of the last pan first, or it drags the view off
+      // the robot again (and reads as a new pan).
+      settleControls(controls)
+      st.centre.copy(home).applyMatrix4(base.matrixWorld)
+      three.camera.position.add(st.rel.copy(st.centre).sub(target))
+      target.copy(st.centre)
+      three.camera.lookAt(target)
+      st.expected = target.clone()
       three.invalidate()
       return
     }
     if (!following) {
-      expected.current = null
+      st.expected = null
       return
     }
-    if (expected.current && target.distanceTo(expected.current) > PAN_SLOP) {
-      expected.current = null
+    if (st.expected && target.distanceTo(st.expected) > PAN_SLOP) {
+      st.expected = null
       onStop()
       return
     }
-    if (previous) {
-      const shift = new Vector3(now.x - previous.x, 0, now.z - previous.z)
-      if (shift.lengthSq() > 0) {
-        three.camera.position.add(shift)
-        // OrbitControls updates itself each frame. Calling update() here
-        // too would run its damping twice on frames the base moved.
-        target.add(shift)
-      }
+    if (prev && (prev.x !== now.x || prev.z !== now.z || prev.yaw !== now.yaw)) {
+      carryWithBase(three.camera.position, prev, now)
+      carryWithBase(target, prev, now)
+      // OrbitControls aims the camera in its own update, which ran before
+      // this: aim it now, so the frame drawn next isn't a step behind.
+      three.camera.lookAt(target)
+      three.invalidate()
     }
-    expected.current = target.clone()
+    st.expected = target.clone()
   })
   return null
 }
@@ -952,7 +976,14 @@ const SceneCanvas = memo(function SceneCanvas({
   snap: MutableRefObject<number>
 }) {
   // Frame the whole robot once per model.
-  const view = useMemo(() => framing(live.scene, FOV), [live])
+  const view = useMemo(() => {
+    const framed = framing(live.scene, FOV)
+    // The framed centre in the base's frame, so Follow robot can find it again.
+    const base = live.robot.links.jelly ?? live.robot.links.cart ?? live.robot.links.root
+    const home = framed.target.clone()
+    if (base) home.applyMatrix4(base.matrixWorld.clone().invert())
+    return { ...framed, home }
+  }, [live])
   return (
     <Canvas
       data-testid="jog-canvas"
@@ -985,7 +1016,13 @@ const SceneCanvas = memo(function SceneCanvas({
         />
       )}
       <CameraRig target={view.target} radius={view.radius} wide={Boolean(lidar?.map)} />
-      <FollowBase robot={live.robot} following={following} onStop={onStopFollowing} snap={snap} />
+      <FollowBase
+        robot={live.robot}
+        home={view.home}
+        following={following}
+        onStop={onStopFollowing}
+        snap={snap}
+      />
     </Canvas>
   )
 })
