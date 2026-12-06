@@ -126,8 +126,12 @@ import {
   type AttentionItem,
 } from "@/components/control-home"
 import {
+  canonicalOperation,
   catalogEntry,
   catalogMeta,
+  hasScene,
+  hasTeleopPage,
+  isHiddenCommand,
   launcherEntries,
   operationStatus,
   quickStartOperations,
@@ -208,8 +212,8 @@ function parseControlPath(pathname: string): { view: ControlView | null; rest: s
 
 const SIM_ROBOT_KEY = "axolSimRobot"
 
-// Jog's 3D view and controls, loaded only when Jog is open.
-const JogWorkspace = lazy(() => import("@/components/teleop/teleop-workspace"))
+// Teleop's 3D view and controls (Jog's, on an older host), loaded only when open.
+const TeleopWorkspace = lazy(() => import("@/components/teleop/teleop-workspace"))
 // The Sensors page's map, scan and cameras, loaded only when it is open.
 const SensorsWorkspace = lazy(() => import("@/components/sensors/sensors-workspace"))
 
@@ -1058,19 +1062,37 @@ export default function ControlPanel() {
   const liveCommand = [status, session].find(
     (s) => s && (s.status === "running" || s.status === "starting" || s.status === "stopping")
   )?.command
+  // A host that runs the one Teleop page says so; until its info arrives,
+  // assume it does, so the launcher doesn't flash the old tiles.
+  const teleopPage = hasTeleopPage(hostInfo, conn.state === "ok" && hostInfo !== null)
+  const sceneAvailable = hasScene(hostInfo)
   const operations = useMemo(() => {
-    const all = operationsFromCommands(commands)
+    // Old names the host keeps for one release (`jog`) don't get a tile.
+    const all = operationsFromCommands(commands.filter((c) => !isHiddenCommand(c)))
     return hardwareProfile === "mantis"
       ? all.filter((o) => o.supportsMantis || o.id === liveCommand)
       : all
   }, [commands, hardwareProfile, liveCommand])
   // An operation's own screen (/control/operations/<id>) decides which
   // operation is selected; the launcher and other pages keep the last one.
+  // Jog's old address opens Teleop.
   const routeOp = view === "operations" ? pathRest : null
-  const currentOp = routeOp ?? selectedOp
+  const currentOp = canonicalOperation(routeOp ?? selectedOp, teleopPage)
+  useEffect(() => {
+    if (routeOp && canonicalOperation(routeOp, teleopPage) !== routeOp)
+      navigate(
+        `/control/operations/${encodeURIComponent(canonicalOperation(routeOp, teleopPage))}`,
+        {
+          replace: true,
+        }
+      )
+  }, [routeOp, teleopPage, navigate])
   const meta = useMemo(
-    () => operations.find((o) => o.id === currentOp) ?? catalogMeta(currentOp) ?? operations[0],
-    [operations, currentOp]
+    () =>
+      operations.find((o) => o.id === currentOp) ??
+      catalogMeta(currentOp, teleopPage) ??
+      operations[0],
+    [operations, currentOp, teleopPage]
   )
   const opId = meta.id
   // The host's own description of this operation, when it has one: the app's
@@ -1078,9 +1100,10 @@ export default function ControlPanel() {
   const hostOffersOp = operations.some((o) => o.id === opId)
   useEffect(() => {
     if (!routeOp) return
-    localStorage.setItem("axolOp", routeOp)
-    rememberOperation(routeOp)
-  }, [routeOp])
+    const op = canonicalOperation(routeOp, teleopPage)
+    localStorage.setItem("axolOp", op)
+    rememberOperation(op)
+  }, [routeOp, teleopPage])
 
   // The newest datasets on the host, for Home; read again on each visit.
   const [recentDatasets, setRecentDatasets] = useState<DatasetInfo[] | null>(null)
@@ -2331,6 +2354,7 @@ export default function ControlPanel() {
     hostOperations: operations,
     connected,
     mantis: hardwareProfile === "mantis",
+    teleopPage,
   }).map((entry) => {
     const hostMeta = operations.find((o) => o.id === entry.id) ?? null
     // The same robot check as the operation's checklist, for its next run:
@@ -2369,13 +2393,17 @@ export default function ControlPanel() {
     launcherItems.map((i) => i.entry),
     recentOperations()
   )
-  const currentEntry = catalogEntry(opId, meta)
+  const currentEntry = catalogEntry(opId, meta, teleopPage)
   // The app's own one-line summary leads the operation's screen; the host's
   // wording only for an operation the app doesn't know.
   const displayMeta =
     currentEntry.summary && currentEntry.summary !== meta.description
       ? { ...meta, description: currentEntry.summary }
       : meta
+  // Teleop's own screen (the Jog page on an older host). Mantis teleop
+  // drives only the grippers, so it keeps the plain operation screen.
+  const teleopWorkspace =
+    (opId === "teleop" && teleopPage && hardwareProfile !== "mantis") || opId === "jog"
   // The robot the host drives, for the 3D views.
   const hostRobot = settingsSnap
     ? {
@@ -2387,7 +2415,8 @@ export default function ControlPanel() {
   const runningEntry = runningOp
     ? catalogEntry(
         runningOp,
-        operations.find((o) => o.id === runningOp)
+        operations.find((o) => o.id === runningOp),
+        teleopPage
       )
     : null
 
@@ -2576,9 +2605,9 @@ export default function ControlPanel() {
       <AppShell
         title={page[view].title}
         back={routeOp ? "/control/operations" : undefined}
-        wide={routeOp === "jog" || routeOp === "sensors"}
-        // A live Jog run uses the whole window for the 3D view and cameras.
-        full={routeOp === "jog" && isLive && runningOp === "jog"}
+        wide={teleopWorkspace || opId === "sensors"}
+        // A live Teleop run uses the whole window for the 3D view and cameras.
+        full={teleopWorkspace && isLive && runningOp === opId}
         description={page[view].description}
         actions={runningChip}
         notices={view === "request-data" || view === "request-teleoperator" ? undefined : notices}
@@ -2745,15 +2774,17 @@ export default function ControlPanel() {
               onEpisode={handleEpisode}
               hostRobot={hostRobot}
               workspace={
-                opId === "jog" ? (
+                teleopWorkspace ? (
                   <Suspense
                     fallback={
                       <div className="flex items-center justify-center gap-2 py-16 text-sm text-white/45">
-                        <Loader2 className="size-4 animate-spin" /> Loading Jog…
+                        <Loader2 className="size-4 animate-spin" /> Loading {currentEntry.label}…
                       </div>
                     }
                   >
-                    <JogWorkspace
+                    <TeleopWorkspace
+                      headsetSupported={opId === "teleop"}
+                      sceneAvailable={sceneAvailable}
                       session={selectedLive ? effectiveStatus : null}
                       sim={
                         selectedLive
