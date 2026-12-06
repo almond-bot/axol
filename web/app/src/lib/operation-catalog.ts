@@ -32,6 +32,8 @@ export interface CatalogEntry {
   needs: string[]
   /** Runs without the Axol arms connected. */
   robotFree?: boolean
+  /** Works with a VR headset, though it doesn't need one. */
+  headsetOptional?: boolean
 }
 
 export type OperationGroup = "drive" | "record" | "playback" | "more"
@@ -43,15 +45,40 @@ export const OPERATION_GROUPS: { key: OperationGroup; label: string }[] = [
   { key: "more", label: "More" },
 ]
 
+/** Teleop: one page that drives Axol, with or without a VR headset. */
+export const TELEOP_ENTRY: CatalogEntry = {
+  id: "teleop",
+  label: "Teleop",
+  summary: "Drive Axol from this page, or connect a VR headset.",
+  icon: Gamepad2,
+  group: "drive",
+  needs: [],
+  headsetOptional: true,
+}
+
+/** The old name Teleop answers to: links and saved choices that say `jog`. */
+export const JOG_ALIAS = "jog"
+
+// An older host runs Teleop (VR only) and Jog (this page) as two operations.
+const LEGACY_TELEOP: CatalogEntry = {
+  id: "teleop",
+  label: "Teleoperation",
+  summary: "Drive Axol from a VR headset.",
+  icon: Gamepad2,
+  group: "drive",
+  needs: ["VR headset"],
+}
+const LEGACY_JOG: CatalogEntry = {
+  id: JOG_ALIAS,
+  label: "Jog",
+  summary: "Drag a gripper to a pose in 3D, and drive the lift and Jelly.",
+  icon: Move3d,
+  group: "drive",
+  needs: [],
+}
+
 export const OPERATION_CATALOG: CatalogEntry[] = [
-  {
-    id: "teleop",
-    label: "Teleoperation",
-    summary: "Drive Axol from a VR headset.",
-    icon: Gamepad2,
-    group: "drive",
-    needs: ["VR headset"],
-  },
+  TELEOP_ENTRY,
   {
     id: "gravity-comp",
     label: "Gravity compensation",
@@ -65,14 +92,6 @@ export const OPERATION_CATALOG: CatalogEntry[] = [
     label: "Waypoints",
     summary: "Record poses by hand, then replay them as a path.",
     icon: Route,
-    group: "drive",
-    needs: [],
-  },
-  {
-    id: "jog",
-    label: "Jog",
-    summary: "Drag a gripper to a pose in 3D, and drive the lift and Jelly.",
-    icon: Move3d,
     group: "drive",
     needs: [],
   },
@@ -119,13 +138,62 @@ export const OPERATION_CATALOG: CatalogEntry[] = [
   },
 ]
 
+/** The catalog as an older host (no Teleop page) runs it: Teleoperation and Jog. */
+export const LEGACY_CATALOG: CatalogEntry[] = OPERATION_CATALOG.flatMap((e) =>
+  e.id === "teleop" ? [LEGACY_TELEOP] : e.id === "waypoints" ? [e, LEGACY_JOG] : [e]
+)
+
 const BY_ID = new Map(OPERATION_CATALOG.map((e) => [e.id, e]))
+const LEGACY_BY_ID = new Map(LEGACY_CATALOG.map((e) => [e.id, e]))
+
+/** The catalog for a host with (true) or without the Teleop page. */
+export function operationCatalog(teleopPage = true): CatalogEntry[] {
+  return teleopPage ? OPERATION_CATALOG : LEGACY_CATALOG
+}
+
+/** What the host says it can do (`/api/info` `features`), or null for an older host. */
+export function hostFeatures(info: unknown): string[] | null {
+  const features = (info as { features?: unknown } | null | undefined)?.features
+  return Array.isArray(features) ? features.filter((f): f is string => typeof f === "string") : null
+}
+
+/**
+ * Whether the host runs the one Teleop page. Before a host is connected the
+ * app shows the current catalog; a connected host without the `teleop-page`
+ * feature keeps Teleoperation and Jog apart.
+ */
+export function hasTeleopPage(info: unknown, connected: boolean): boolean {
+  if (!connected) return true
+  return hostFeatures(info)?.includes("teleop-page") ?? false
+}
+
+/** Whether the host streams the 3D scene (`scene` feature). */
+export function hasScene(info: unknown): boolean {
+  return hostFeatures(info)?.includes("scene") ?? false
+}
+
+/** The operation to open for an id: Jog's old id opens Teleop where Teleop has the page. */
+export function canonicalOperation(id: OperationId, teleopPage: boolean): OperationId {
+  return teleopPage && id === JOG_ALIAS ? "teleop" : id
+}
+
+/** A host command the launcher leaves out: an old name kept for one release. */
+export function isHiddenCommand(spec: unknown): boolean {
+  const s = spec as { hidden?: unknown; aliasOf?: unknown; alias_of?: unknown } | null
+  return Boolean(
+    s && (s.hidden === true || typeof s.aliasOf === "string" || typeof s.alias_of === "string")
+  )
+}
 
 /** The catalog entry for an operation, or a generic one built from what the
  *  host says about an operation the app doesn't know yet. */
-export function catalogEntry(id: OperationId, hostMeta?: OperationMeta | null): CatalogEntry {
+export function catalogEntry(
+  id: OperationId,
+  hostMeta?: OperationMeta | null,
+  teleopPage = true
+): CatalogEntry {
   return (
-    BY_ID.get(id) ?? {
+    (teleopPage ? BY_ID : LEGACY_BY_ID).get(id) ?? {
       id,
       label: hostMeta?.label ?? id,
       summary: hostMeta?.description ?? "",
@@ -141,8 +209,8 @@ export function catalogEntry(id: OperationId, hostMeta?: OperationMeta | null): 
  * screen: before a host is connected, or on a host without it. Start stays
  * off, since there is no host spec to run.
  */
-export function catalogMeta(id: OperationId): OperationMeta | null {
-  const entry = BY_ID.get(id)
+export function catalogMeta(id: OperationId, teleopPage = true): OperationMeta | null {
+  const entry = (teleopPage ? BY_ID : LEGACY_BY_ID).get(id)
   if (!entry) return null
   return {
     id,
@@ -159,7 +227,7 @@ export function catalogMeta(id: OperationId): OperationMeta | null {
     armsFlag: null,
     supportsMantis: false,
     episodeControl: false,
-    usesHeadset: entry.needs.includes("VR headset"),
+    usesHeadset: entry.needs.includes("VR headset") || Boolean(entry.headsetOptional),
     streamsVideo: false,
   }
 }
@@ -174,14 +242,21 @@ export function launcherEntries({
   hostOperations,
   connected,
   mantis,
+  teleopPage = true,
 }: {
   hostOperations: OperationMeta[]
   connected: boolean
   mantis: boolean
+  /** The host runs the one Teleop page (see {@link hasTeleopPage}). */
+  teleopPage?: boolean
 }): CatalogEntry[] {
+  const catalog = operationCatalog(teleopPage)
+  const byId = teleopPage ? BY_ID : LEGACY_BY_ID
   const hostIds = new Set(hostOperations.map((o) => o.id))
-  const known = OPERATION_CATALOG.filter((e) => !connected || !mantis || hostIds.has(e.id))
-  const extra = hostOperations.filter((o) => !BY_ID.has(o.id)).map((o) => catalogEntry(o.id, o))
+  const known = catalog.filter((e) => !connected || !mantis || hostIds.has(e.id))
+  const extra = hostOperations
+    .filter((o) => !byId.has(o.id) && !(teleopPage && o.id === JOG_ALIAS))
+    .map((o) => catalogEntry(o.id, o, teleopPage))
   return [...known, ...extra]
 }
 
