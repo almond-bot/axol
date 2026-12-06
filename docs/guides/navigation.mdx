@@ -161,9 +161,9 @@ axol nav.goto office bench dock --loop
 - Where it has room, it drives facing forward. When the route sets off in another direction, it turns on the spot first.
 - It turns to the goal's heading in the last half metre, and only where it has room to turn. If the goal is in a narrow spot, it stops lined up with the way in, at the heading closest to the goal's.
 - It drives at up to 0.3 m/s. Change this with `--speed`, up to 0.7 m/s.
-- It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Every route then keeps 0.6 m from them. In Jog's map and on the Sensors page, they show as pink squares.
+- It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Every route then leaves about a third of a metre between the robot and them. In Jog's map and on the Sensors page, they show as pink squares.
 - It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map or press **Find robot**. The saved map doesn't change.
-- It stops for anything that appears in its way, such as a person. After 1.5 seconds it drives around it, keeping 0.6 m away, if there is room. If there isn't, it waits. After 60 seconds it gives up.
+- It stops for anything that appears in its way, such as a person. After 1.5 seconds it drives around it with the same room, if there is space. If there isn't, it waits. After 60 seconds it gives up.
 - It slows to half speed when something is within 0.7 m of the base.
 - It stops if it can no longer match its scan to the map. The status shows **Not localized**.
 
