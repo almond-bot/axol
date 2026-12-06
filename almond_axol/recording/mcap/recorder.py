@@ -232,6 +232,7 @@ class McapSession:
                     pts_perf_offset_s=meta["pts_perf_offset_s"],
                     capture_fps=meta.get("capture_fps", meta["fps"]),
                     codec=str(meta.get("codec", "h264")),
+                    keyframe_interval=max(1, int(meta.get("keyframe_interval") or 1)),
                 )
                 readers[src] = reader
                 reader.connect()
@@ -635,7 +636,10 @@ class McapSession:
             "clock": "host monotonic clock (perf_counter), as Unix time",
             "clock_offset_ns": episode.file.clock_offset_ns,
             "video_codec": ",".join(sorted({c.codec for c in scene.cameras.values()})),
-            "video_keyframes": "every frame",
+            "video_keyframes": _keyframes_text(scene),
+            "keyframe_interval": max(
+                (c.keyframe_interval for c in scene.cameras.values()), default=1
+            ),
             "images": "unrectified sensor images",
             "joint_rate_hz": 240,
             "command_rate_hz": config.get("teleop_hz", 120),
@@ -719,6 +723,12 @@ class McapSession:
             ),
             **({"custom": custom} if custom else {}),
         }
+
+
+def _keyframes_text(scene: Any) -> str:
+    """``every frame``, or ``every N frames`` with the MCAP keyframe interval."""
+    interval = max((c.keyframe_interval for c in scene.cameras.values()), default=1)
+    return "every frame" if interval <= 1 else f"every {interval} frames"
 
 
 def finger_metadata(finger: tuple[float, float] | None) -> dict[str, str]:

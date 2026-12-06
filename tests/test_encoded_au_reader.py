@@ -63,7 +63,7 @@ class _FakeSink:
         return sample
 
 
-def _reader() -> EncodedAuReader:
+def _reader(keyframe_interval: int | None = None) -> EncodedAuReader:
     gst = _FakeGst()
     with patch("almond_axol.video.gst_zed._require_gst", return_value=(gst, None)):
         return EncodedAuReader(
@@ -73,6 +73,7 @@ def _reader() -> EncodedAuReader:
             fps=60,
             name="test-camera",
             pts_perf_offset_s=0.0,
+            keyframe_interval=keyframe_interval,
         )
 
 
@@ -185,3 +186,85 @@ class EncodedAuReaderDiscontinuityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EncodedAuReaderKeyframeIntervalTest(unittest.TestCase):
+    """An MCAP take with a longer keyframe interval: predictive frames pass,
+    and after a lost frame the reader resumes at the next keyframe."""
+
+    def _armed(self) -> EncodedAuReader:
+        reader = _reader(keyframe_interval=4)
+        reader._flush_requested.set()
+        reader._complete_flush()
+        return reader
+
+    def _pts(self, i: int) -> int:
+        return 1_000_000_000 + i * 16_666_667
+
+    def test_all_intra_is_the_default(self) -> None:
+        self.assertTrue(_reader().frames_are_independent)
+        self.assertFalse(_reader(keyframe_interval=4).frames_are_independent)
+
+    def test_the_episode_starts_on_a_keyframe_and_keeps_predictive_frames(
+        self,
+    ) -> None:
+        reader = self._armed()
+        frames = [_P_FRAME, _P_FRAME, _IDR, _P_FRAME, _P_FRAME, _P_FRAME, _IDR]
+        _pull(reader, [_FakeBuffer(au, self._pts(i)) for i, au in enumerate(frames)])
+
+        self.assertIsNone(reader._error)
+        self.assertEqual([au for au, *_ in reader.drain_aus()], frames[2:])
+
+    def test_a_lost_frame_skips_to_the_next_keyframe(self) -> None:
+        reader = self._armed()
+        buffers = [
+            _FakeBuffer(_IDR, self._pts(0)),
+            _FakeBuffer(_P_FRAME, self._pts(1)),
+            # Frame 2 was dropped upstream: frame 3 decodes against it.
+            _FakeBuffer(_P_FRAME, self._pts(3), discont=True),
+            _FakeBuffer(_IDR, self._pts(4)),
+            _FakeBuffer(_P_FRAME, self._pts(5)),
+        ]
+        _pull(reader, buffers)
+
+        self.assertIsNone(reader._error)
+        self.assertEqual(reader.lost_exposures, 1)
+        delivered = [round(t, 3) for _, t, _ in reader.drain_aus()]
+        expected = [round(self._pts(i) / 1e9, 3) for i in (0, 1, 4, 5)]
+        self.assertEqual(delivered, expected)
+
+    def test_a_lost_timestamp_also_skips_to_the_next_keyframe(self) -> None:
+        reader = self._armed()
+        buffers = [
+            _FakeBuffer(_IDR, self._pts(0)),
+            _FakeBuffer(_P_FRAME, 0),  # timestamp lost
+            _FakeBuffer(_P_FRAME, self._pts(2)),
+            _FakeBuffer(_IDR, self._pts(4)),
+        ]
+        _pull(reader, buffers)
+
+        self.assertEqual(reader.lost_exposures, 1)
+        self.assertEqual(len(reader.drain_aus()), 2)
+
+    def test_a_drop_that_lands_on_a_keyframe_loses_nothing_more(self) -> None:
+        reader = self._armed()
+        buffers = [
+            _FakeBuffer(_IDR, self._pts(0)),
+            _FakeBuffer(_IDR, self._pts(4), discont=True),
+            _FakeBuffer(_P_FRAME, self._pts(5)),
+        ]
+        _pull(reader, buffers)
+
+        self.assertEqual(reader.lost_exposures, 1)
+        self.assertEqual(len(reader.drain_aus()), 3)
+
+    def test_the_all_intra_contract_still_rejects_a_predictive_frame(self) -> None:
+        reader = _reader()
+        reader._flush_requested.set()
+        reader._complete_flush()
+        _pull(
+            reader,
+            [_FakeBuffer(_IDR, self._pts(0)), _FakeBuffer(_P_FRAME, self._pts(1))],
+        )
+
+        self.assertIn("predictive", reader._error or "")

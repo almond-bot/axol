@@ -1128,6 +1128,17 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 targets={"collect-data": ("mcap_video_codec",)},
             ),
             SettingDef(
+                key="recording.mcap_keyframe_interval",
+                label="MCAP keyframe interval",
+                type="number",
+                help=(
+                    "Frames between video keyframes in MCAP episodes, from 1 to "
+                    "600. 1 makes every frame a keyframe, so any frame decodes on "
+                    "its own. A longer interval makes files about a third the size."
+                ),
+                targets={"collect-data": ("mcap_keyframe_interval",)},
+            ),
+            SettingDef(
                 key="recording.allow_failed_camera_calibration",
                 label="Allow failed camera calibration",
                 type="boolean",

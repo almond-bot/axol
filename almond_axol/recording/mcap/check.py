@@ -10,12 +10,12 @@ The checks follow what the file says was recorded (its cameras, its video
 codec, whether Axol was on Jelly), so any camera setup can pass. Each line is
 ``PASS``, ``WARN`` or ``FAIL``:
 
-- ``FAIL``: the file is broken or contradicts itself (no video, a frame that
-  is not a keyframe, timestamps out of order, a repeated frame, calibration
-  for the wrong image size, a camera the transform tree can't reach, a broken
-  transform tree, camera mounts that differ from the attached calibration
-  file, missing joint states or metadata), or it used a camera calibration
-  that failed its checks.
+- ``FAIL``: the file is broken or contradicts itself (no video, keyframes
+  further apart than its ``keyframe_interval``, timestamps out of order, a
+  repeated frame, calibration for the wrong image size, a camera the
+  transform tree can't reach, a broken transform tree, camera mounts that
+  differ from the attached calibration file, missing joint states or
+  metadata), or it used a camera calibration that failed its checks.
 - ``WARN``: something optional is absent, such as a camera with no factory
   calibration file, camera mounts from CAD, or no headset input.
 
@@ -63,6 +63,12 @@ class EpisodeSummary:
     video_formats: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     video_frames: dict[str, str] = field(default_factory=dict)
     non_keyframes: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    # Per video topic: whether its first frame is a keyframe, and the longest
+    # run of frames that are not.
+    first_is_keyframe: dict[str, bool] = field(default_factory=dict)
+    longest_between_keyframes: dict[str, int] = field(
+        default_factory=lambda: defaultdict(int)
+    )
     repeated_frames: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     attachments: dict[str, bytes] = field(default_factory=dict)
 
@@ -111,6 +117,7 @@ def summarize(path: Path) -> EpisodeSummary:
     factory = DecoderFactory()
     decoders: dict[int, Any] = {}
     last_payload: dict[str, bytes] = {}
+    run: dict[str, int] = {}
     with open(path, "rb") as f:
         reader = make_reader(f)
         for record in reader.iter_metadata():
@@ -131,8 +138,16 @@ def summarize(path: Path) -> EpisodeSummary:
                 frame_id, payload, fmt = _video_parts(bytes(message.data))
                 out.video_formats[topic].add(fmt)
                 out.video_frames.setdefault(topic, frame_id)
-                if not _is_keyframe(payload, fmt):
+                is_key = _is_keyframe(payload, fmt)
+                out.first_is_keyframe.setdefault(topic, is_key)
+                if is_key:
+                    run[topic] = 0
+                else:
                     out.non_keyframes[topic] += 1
+                    run[topic] = run.get(topic, 0) + 1
+                    out.longest_between_keyframes[topic] = max(
+                        out.longest_between_keyframes[topic], run[topic]
+                    )
                 if last_payload.get(topic) == payload:
                     out.repeated_frames[topic] += 1
                 last_payload[topic] = payload
@@ -243,6 +258,10 @@ def check(path: Path) -> list[Result]:
     robot = meta.get("robot", {})
     calibration = meta.get("calibration", {})
     codec = recording.get("video_codec", "")
+    try:
+        keyframe_interval = max(1, int(recording.get("keyframe_interval") or 1))
+    except ValueError:
+        keyframe_interval = 1
 
     # Transform tree: each child's parent, from /tf_static and /tf.
     static = [t for m in s.decoded.get("/tf_static", []) for t in m.transforms]
@@ -279,11 +298,28 @@ def check(path: Path) -> list[Result]:
         formats = s.video_formats[topic]
         fmt = ",".join(sorted(formats))
         add(len(formats) == 1 and fmt == (codec or fmt), f"{topic} codec", fmt)
-        add(
-            s.non_keyframes[topic] == 0,
-            f"{topic} keyframes",
-            f"{len(times) - s.non_keyframes[topic]} of {len(times)} frames are keyframes",
-        )
+        keyframes = len(times) - s.non_keyframes[topic]
+        if keyframe_interval <= 1:
+            add(
+                s.non_keyframes[topic] == 0,
+                f"{topic} keyframes",
+                f"{keyframes} of {len(times)} frames are keyframes",
+            )
+        else:
+            # The frames between keyframes need the one before them, so the
+            # video must start on a keyframe and never go longer without one.
+            longest = s.longest_between_keyframes[topic]
+            add(
+                s.first_is_keyframe.get(topic, False) and longest < keyframe_interval,
+                f"{topic} keyframes",
+                f"{keyframes} of {len(times)} frames are keyframes, at most "
+                f"{longest + 1} frames apart (every {keyframe_interval} expected)"
+                + (
+                    ""
+                    if s.first_is_keyframe.get(topic, False)
+                    else ", first frame is not one"
+                ),
+            )
         add(_increasing(times), f"{topic} timestamps", "each frame at its own time")
         add(
             s.repeated_frames[topic] == 0,

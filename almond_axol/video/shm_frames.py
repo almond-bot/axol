@@ -768,6 +768,7 @@ class EncodedAuReader:
         pts_perf_offset_s: float,
         capture_fps: int | None = None,
         codec: str = "h264",
+        keyframe_interval: int | None = None,
     ) -> None:
         from .gst_zed import _DATASET_GOP_FRAMES, _require_gst
 
@@ -816,7 +817,15 @@ class EncodedAuReader:
         # The relay promises an all-intra dataset stream. Verify that contract in
         # the reader too: accepting one predictive picture would make startup
         # realignment unsafe and reintroduce the hidden encoder-GOP phase race.
-        self._expected_gop = max(1, int(_DATASET_GOP_FRAMES))
+        # An MCAP take may ask for a longer ``keyframe_interval``: the reader
+        # then starts each episode on a keyframe and, after a lost frame, skips
+        # to the next one, since the frames between depend on it.
+        self._expected_gop = max(
+            1,
+            int(
+                _DATASET_GOP_FRAMES if keyframe_interval is None else keyframe_interval
+            ),
+        )
         self._gop_warn_at = self._expected_gop + max(2, self._expected_gop // 2)
         self._since_keyframe = 0
         self._delivered = 0
@@ -1022,6 +1031,7 @@ class EncodedAuReader:
             if not ok:
                 if self._episode_cutoff_active and self._seen_first_au:
                     self._note_lost_exposure("an AU could not be mapped")
+                    self._resync_on_keyframe()
                 continue
             try:
                 au = bytes(mapinfo.data)
@@ -1060,6 +1070,7 @@ class EncodedAuReader:
                     self._note_lost_exposure(
                         "an AU arrived with PTS 0 (timestamp lost)"
                     )
+                    self._resync_on_keyframe()
                 continue
             capture_perf = buf.pts / 1e9 + self._pts_perf_offset_s
             if not np.isfinite(capture_perf):
@@ -1093,6 +1104,21 @@ class EncodedAuReader:
                 # and timestamp validation above remains fail-closed.
                 if not self._episode_cutoff_active:
                     continue
+                # A shmsrc DISCONT after the first AU means an upstream buffer was
+                # dropped between the relay and here. On the all-intra contract
+                # this AU is intact and the exposure(s) before it are simply
+                # absent: the capture loop sees the PTS gap and repeats the prior
+                # IDR into it. With a longer keyframe interval a predictive AU
+                # here would decode against the lost frame, so the reader waits
+                # for the next keyframe. Count it so the loss is attributed to the
+                # transport rather than the source (the first AU legitimately
+                # carries the startup discontinuity).
+                if discont and self._seen_first_au and not self._await_keyframe:
+                    self._note_lost_exposure(
+                        "shmsrc marked a discontinuity (an upstream frame was dropped)"
+                    )
+                    if not self.frames_are_independent:
+                        self._await_keyframe = True
                 if self._await_keyframe:
                     if not is_idr:
                         continue  # wait for the episode's first IDR
@@ -1105,17 +1131,6 @@ class EncodedAuReader:
                     if self._since_keyframe == self._gop_warn_at:
                         self._fail_keyframe_gap()
                         continue
-                # A shmsrc DISCONT after the first AU means an upstream buffer was
-                # dropped between the relay and here. This AU itself is intact
-                # (all-intra), and the exposure(s) before it are simply absent:
-                # the capture loop sees the PTS gap and repeats the prior IDR
-                # into it. Count it so the loss is attributed to the transport
-                # rather than the source (the first AU legitimately carries the
-                # startup discontinuity).
-                if discont and self._seen_first_au:
-                    self._note_lost_exposure(
-                        "shmsrc marked a discontinuity (an upstream frame was dropped)"
-                    )
                 if len(self._queue) >= self._queue_limit:
                     self._error = (
                         f"encoded-AU backlog on {self._name} exceeded "
@@ -1129,6 +1144,17 @@ class EncodedAuReader:
                 self._queue.append((au, capture_perf, recv_perf))
                 self._delivered += 1
                 self._cond.notify()
+
+    def _resync_on_keyframe(self) -> None:
+        """After a lost frame, drop predictive AUs until the next keyframe.
+
+        Only with a keyframe interval longer than 1: on the all-intra contract
+        every later AU still decodes on its own.
+        """
+        if self.frames_are_independent:
+            return
+        with self._cond:
+            self._await_keyframe = True
 
     def _fail_keyframe_gap(self) -> None:
         """Reject a stream that lost a periodic IDR upstream."""

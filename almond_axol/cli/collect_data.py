@@ -131,6 +131,11 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# Longest MCAP keyframe interval, in frames (10 s at 60 fps). Each camera's
+# video in an episode starts at its first keyframe, and a lost frame drops
+# the rest of its interval, so a longer one would lose too much.
+MAX_MCAP_KEYFRAME_INTERVAL = 600
+
 
 def _apply_mantis_profile(cfg: "CollectDataConfig") -> None:
     """Rewrite the parsed config for Mantis collection (``--mantis``).
@@ -608,6 +613,7 @@ def _start_video_relay(
     policy_fps: int | None = None,
     dataset_codec: str | None = None,
     record_imu: bool = False,
+    dataset_keyframe_interval: int = 1,
 ) -> Any | None:
     """Start the out-of-process video relay for data collection.
 
@@ -640,6 +646,9 @@ def _start_video_relay(
 
     ``dataset_codec`` picks the recording encoder: ``None`` keeps the relay's
     H.264 (LeRobot datasets); MCAP recording passes its chosen codec.
+    ``dataset_keyframe_interval`` is how many frames apart that encoder's
+    keyframes are: 1 (every frame, which LeRobot and calibration need) unless
+    MCAP recording passes its **MCAP keyframe interval**.
     ``record_imu`` (MCAP) asks each stereo camera to send its IMU samples to a
     socket the recorder reads (see :mod:`almond_axol.recording.mcap.imu`).
 
@@ -695,6 +704,8 @@ def _start_video_relay(
             spec["policy_fps"] = int(policy_fps)
         if dataset_codec:
             spec["dataset_codec"] = dataset_codec
+        if dataset_keyframe_interval > 1:
+            spec["dataset_keyframe_interval"] = int(dataset_keyframe_interval)
         # The recorded eyes (``eyes``) must match observation_cameras() so the
         # relay's raw branch exports exactly the keys the recorder expects; the
         # streamed eyes (``stream_eyes``) drive the headset feed independently, so
@@ -772,6 +783,17 @@ def mcap_setup_problem(
         parse_episode_metadata(getattr(cfg, "episode_metadata", ""))
     except ValueError as exc:
         return str(exc)
+    keyframes = getattr(cfg, "mcap_keyframe_interval", 1)
+    if (
+        isinstance(keyframes, bool)
+        or not isinstance(keyframes, int)
+        or not 1 <= keyframes <= MAX_MCAP_KEYFRAME_INTERVAL
+    ):
+        return (
+            f"MCAP keyframe interval must be a whole number from 1 to "
+            f"{MAX_MCAP_KEYFRAME_INTERVAL}, not {keyframes}. Change it under "
+            "Settings, then Recording."
+        )
     rec_w, rec_h = ZED_RESOLUTION_DIMS[dataset_resolution]
     for name, camcfg in getattr(cfg.robot_config, "cameras", {}).items():
         if not bool(getattr(camcfg, "record", True)):
@@ -1037,6 +1059,9 @@ class CollectDataConfig:
     """Rename MCAP transform frames, as default=new pairs separated by commas."""
     mcap_video_codec: McapVideoCodec = "h264"
     """Video codec of MCAP episodes: h264, or h265 for smaller files."""
+    mcap_keyframe_interval: int = 1
+    """Frames between video keyframes in MCAP episodes. 1 makes every frame a
+    keyframe. A longer interval makes smaller files."""
     allow_failed_camera_calibration: bool = False
     """Record MCAP episodes with a camera calibration that failed its checks.
     Each episode says the calibration failed. Use it for test recordings only."""
@@ -2039,6 +2064,7 @@ def _run_session(
     )
     progress.step("cameras")
     mcap_codec = getattr(cfg, "mcap_video_codec", "h264")
+    mcap_keyframes = int(getattr(cfg, "mcap_keyframe_interval", 1) or 1)
     if mcap_mode:
         from ..video.gst_zed import _element_available
 
@@ -2052,6 +2078,7 @@ def _run_session(
         dataset_resolution,
         dataset_codec=mcap_codec if mcap_mode else None,
         record_imu=mcap_mode,
+        dataset_keyframe_interval=mcap_keyframes if mcap_mode else 1,
     )
     expected = set(cfg.robot_config.observation_cameras().keys())
     use_relay = relay is not None and expected <= set(relay.raw_cameras)

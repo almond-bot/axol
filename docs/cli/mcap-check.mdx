@@ -21,7 +21,7 @@ The command exits with status 1 if any line is `FAIL`.
 
 The checks follow what the file says it recorded, so any set of cameras can pass. It checks:
 
-- each recorded camera's video: one codec, a keyframe on every frame, increasing timestamps, no repeated frames, the average frame rate, and no missing frames;
+- each recorded camera's video: one codec, keyframes as often as the episode's `keyframe_interval` (every frame by default) with the first frame a keyframe, increasing timestamps, no repeated frames, the average frame rate, and no missing frames;
 - a transform path from the root of the tree to each recorded camera;
 - one `/tf_static` message before the first camera frame, with unit quaternions, one root, and each frame placed once;
 - the camera mounts: measured or from CAD, and, with a camera calibration, that it passed and that each measured mount matches the file attached to the episode to within 1e-6;

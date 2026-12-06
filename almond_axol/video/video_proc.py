@@ -200,12 +200,15 @@ def _gsth264_meta(
     capture_fps: int,
     pts_perf_offset_s: float,
     codec: str = "h264",
+    keyframe_interval: int = 1,
     **identity: object,
 ) -> dict:
     """Describe the encoded shared-memory transport for one dataset source.
 
     ``codec`` names the stream (``"h264"`` for LeRobot datasets, ``"h265"``
     for MCAP episodes) and selects the transport name, ``gstshm-<codec>``.
+    ``keyframe_interval`` is how many frames apart the stream's keyframes
+    are (1: every frame).
     ``identity`` carries which physical camera this is (``camera``, ``eye``,
     ``serial``, ``resolution``, ``stereo``), which the MCAP recorder uses to
     find its calibration.
@@ -221,6 +224,7 @@ def _gsth264_meta(
     return {
         "transport": f"gstshm-{codec}",
         "codec": codec,
+        "keyframe_interval": int(keyframe_interval),
         "socket_path": socket_path,
         "width": width,
         "height": height,
@@ -389,6 +393,9 @@ def _open_gst_camera_raw(
     # episodes (``dataset_codec`` in the spec). Only the shm transport encodes
     # in the relay; the pyshm fallback ships raw frames.
     dataset_codec = str(spec.get("dataset_codec") or "h264")
+    # Frames between the recording encoder's keyframes: 1 (all-intra) unless
+    # an MCAP take asks for longer (``dataset_keyframe_interval``).
+    dataset_keyframe_interval = int(spec.get("dataset_keyframe_interval") or 1)
     # The headset's size when it is smaller than the capture (the Streaming
     # resolution, with the camera capturing at a larger Recording resolution):
     # the encoded branch scales down on the VIC.
@@ -462,6 +469,7 @@ def _open_gst_camera_raw(
                     dataset_fps=dataset_fps,
                     policy_fps=policy_fps,
                     dataset_codec=dataset_codec,
+                    dataset_keyframe_interval=dataset_keyframe_interval,
                     imu_socket=imu_socket,
                     encoded_eyes=enc_sides,
                     raw_eyes=raw_sides,
@@ -485,6 +493,7 @@ def _open_gst_camera_raw(
                         fps,
                         pts_perf_offset_s,
                         dataset_codec,
+                        dataset_keyframe_interval,
                         camera=name,
                         eye=side,
                         serial=serial,
@@ -561,6 +570,7 @@ def _open_gst_camera_raw(
                     dataset_fps=dataset_fps,
                     policy_fps=policy_fps,
                     dataset_codec=dataset_codec,
+                    dataset_keyframe_interval=dataset_keyframe_interval,
                 )
                 cam.connect()
                 meta = {
@@ -572,6 +582,7 @@ def _open_gst_camera_raw(
                         fps,
                         cam.pts_perf_offset_s,
                         dataset_codec,
+                        dataset_keyframe_interval,
                         camera=name,
                         eye=None,
                         serial=serial,

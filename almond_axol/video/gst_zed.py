@@ -60,9 +60,9 @@ from ..zed.calibration import calibration_hint
 from .constants import HEADSET_STREAM_FPS
 from .hw_video import (
     _bitrate_for,
-    dataset_intra_vbr_bitrate,
     hw_h264_available,
     nvenc_maxperf_prop,
+    recording_vbr_bitrate,
 )
 
 if TYPE_CHECKING:
@@ -766,6 +766,7 @@ def _dataset_enc_shmsink(
     dataset_fps: int,
     name: str,
     codec: str = "h264",
+    keyframe_interval: int = _DATASET_GOP_FRAMES,
 ) -> str:
     """Encode on the GPU and ship timestamped H.264 AUs over ``shmsink``.
 
@@ -799,7 +800,7 @@ def _dataset_enc_shmsink(
 
     Encoding runs in VBR with a peak cap so the recorded dataset stays bounded
     and uniformly sized across cameras even when one sensor is very noisy. The
-    budget is the all-intra one (``dataset_intra_vbr_bitrate``): every frame is
+    budget is the all-intra one (``recording_vbr_bitrate``): every frame is
     an IDR here, so the predictive-GOP budget would leave each frame visibly
     blocky.
 
@@ -808,10 +809,23 @@ def _dataset_enc_shmsink(
     transport and the same valve; only the encoder element, its caps and its
     bitrate budget differ. Each H.265 frame carries its VPS/SPS/PPS
     (``insert-sps-pps``), so an MCAP file decodes from any frame.
+
+    ``keyframe_interval`` is 1 (all-intra) except for MCAP episodes recorded
+    with a longer **MCAP keyframe interval**. Then the encoder emits an IDR
+    every that many frames and the predictive budget applies. The recorder's
+    reader starts each episode, and resumes after a lost frame, on a
+    keyframe; this L4T can't force one, so each camera's video starts at its
+    own first keyframe. LeRobot datasets and calibration recordings stay
+    all-intra.
     """
     if codec not in ("h264", "h265"):
         raise ValueError(f"dataset codec must be h264 or h265, got {codec!r}")
-    target, peak = dataset_intra_vbr_bitrate(w, h, dataset_fps, codec)
+    keyframe_interval = int(keyframe_interval)
+    if keyframe_interval < 1:
+        raise ValueError(
+            f"keyframe interval must be at least 1, got {keyframe_interval}"
+        )
+    target, peak = recording_vbr_bitrate(w, h, dataset_fps, codec, keyframe_interval)
     input_buffers = _dataset_active_input_buffers(dataset_fps)
     converter_buffers = input_buffers + _DATASET_VIC_INFLIGHT_SURFACES
     return (
@@ -821,8 +835,8 @@ def _dataset_enc_shmsink(
         f"! nvv4l2{codec}enc name={name} control-rate=0 "
         f"bitrate={target} peak-bitrate={peak} preset-level=1 "
         f"insert-sps-pps=true insert-aud=true "
-        f"iframeinterval={_DATASET_GOP_FRAMES} "
-        f"idrinterval={_DATASET_GOP_FRAMES} {nvenc_maxperf_prop()} "
+        f"iframeinterval={keyframe_interval} "
+        f"idrinterval={keyframe_interval} {nvenc_maxperf_prop()} "
         f"! video/x-{codec},stream-format=byte-stream,alignment=au "
         f"! queue name={name}_outq leaky=downstream "
         f"max-size-buffers={_DATASET_STARTUP_QUEUE_BUFFERS} "
@@ -1617,6 +1631,7 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
         policy_fps: int | None = None,
         dataset_codec: str = "h264",
         stream_dims: tuple[int, int] | None = None,
+        dataset_keyframe_interval: int = _DATASET_GOP_FRAMES,
     ) -> None:
         _GstPipelineBase.__init__(self)
         if resolution not in _RESOLUTION_ENUM:
@@ -1642,6 +1657,7 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
         self.stream_fps = HEADSET_STREAM_FPS
         self.dataset_fps = fps if dataset_fps is None else int(dataset_fps)
         self.dataset_codec = dataset_codec
+        self.dataset_keyframe_interval = int(dataset_keyframe_interval)
         if self.dataset_fps <= 0 or self.dataset_fps > self.fps:
             raise ValueError(
                 f"dataset fps must be in [1, {self.fps}], got {self.dataset_fps}"
@@ -1723,6 +1739,7 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
                     self.dataset_fps,
                     "dsenc",
                     self.dataset_codec,
+                    self.dataset_keyframe_interval,
                 )
             )
         if self._raw_appsink_wanted():
@@ -1932,6 +1949,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
         encoded_sbs: bool = False,
         imu_socket: str | None = None,
         stream_dims: tuple[int, int] | None = None,
+        dataset_keyframe_interval: int = _DATASET_GOP_FRAMES,
     ) -> None:
         _GstPipelineBase.__init__(self)
         if resolution not in _STEREO_RESOLUTION_ENUM:
@@ -2002,6 +2020,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
         self.stream_fps = HEADSET_STREAM_FPS
         self.dataset_fps = fps if dataset_fps is None else int(dataset_fps)
         self.dataset_codec = dataset_codec
+        self.dataset_keyframe_interval = int(dataset_keyframe_interval)
         if self.dataset_fps <= 0 or self.dataset_fps > self.fps:
             raise ValueError(
                 f"dataset fps must be in [1, {self.fps}], got {self.dataset_fps}"
@@ -2119,6 +2138,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
                     self.dataset_fps,
                     "dsenc_" + sink_suffix,
                     self.dataset_codec,
+                    self.dataset_keyframe_interval,
                 )
             )
         if want_raw and self._eye_appsink_wanted(side):
