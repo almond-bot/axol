@@ -8,6 +8,14 @@ needs to stop) and a wider *slow zone*. Points must sit between
 floor to count, so the floor and the ceiling don't trigger it. Points on the
 robot itself were removed earlier, by the odometry's ``self_box``.
 
+Heights are measured from the floor seen in the same scan
+(:func:`floor_plane`), not from the base frame's z = 0. The base sits only
+about 2 cm off the floor, so low things matter. A degree of error in the
+lidar's tilt, or a floor that isn't level, puts the floor several
+centimetres off zero a couple of metres out: measured from z = 0, a low
+object there reads as floor. When the scan shows too little floor to fit,
+heights fall back to z less :attr:`SafetyConfig.unfit_margin`.
+
 Points on walls the map already has (``known``) only stop the base when they
 are within :attr:`SafetyConfig.known_margin` of the footprint. The planner
 already keeps the path clear of them, and a path past a wall or through a
@@ -47,6 +55,7 @@ class SafetyConfig:
         stop_time:    Seconds of travel added ahead of the base in the
                       direction of motion (the base needs time to stop).
         band_low:     Ignore points lower than this above the floor (m).
+                      The deck clears the floor by about 2 cm.
         band_high:    Ignore points higher than this (m).
         min_points:   Points needed in a zone to trigger it (rejects noise).
         known_tolerance: A point this close to a wall on the map is part of
@@ -58,6 +67,12 @@ class SafetyConfig:
                       only at ``known_margin``.
         known_margin: Clear distance kept from mapped walls (m).
         remembered_margin: Clear distance kept from remembered obstacles (m).
+        floor_range:  Fit the floor to points this close to the base (m).
+        floor_window: ...and within this of z = 0 (m).
+        floor_points: Floor points needed to fit it.
+        floor_slope:  Largest floor tilt the fit accepts (rad).
+        unfit_margin: Without a fitted floor, heights are z less this (m),
+                      for the error in z = 0 as the floor.
     """
 
     half_length: float = 0.25
@@ -65,12 +80,66 @@ class SafetyConfig:
     stop_margin: float = 0.20
     slow_margin: float = 0.50
     stop_time: float = 1.5
-    band_low: float = 0.08
+    band_low: float = 0.03
     band_high: float = 1.90
     min_points: int = 8
     known_tolerance: float = 0.12
     known_margin: float = 0.03
     remembered_margin: float = 0.05
+    floor_range: float = 4.0
+    floor_window: float = 0.10
+    floor_points: int = 200
+    floor_slope: float = 0.09
+    unfit_margin: float = 0.05
+
+
+def floor_plane(
+    points_base: np.ndarray, config: SafetyConfig | None = None
+) -> tuple[float, float, float] | None:
+    """The floor in one base-frame scan, as ``z = a*x + b*y + c``.
+
+    A least-squares plane through the lower points near z = 0, refit a few
+    times keeping points close to it (more room below, for noise, than
+    above, where the bottoms of objects sit). None when the scan shows too
+    little floor or the fit is steeper than :attr:`SafetyConfig.floor_slope`.
+    """
+    cfg = config or SafetyConfig()
+    pts = np.asarray(points_base, np.float64).reshape(-1, 3)
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    rng = np.hypot(pts[:, 0], pts[:, 1])
+    near = pts[(rng <= cfg.floor_range) & (np.abs(pts[:, 2]) <= cfg.floor_window)]
+    if len(near) < cfg.floor_points:
+        return None
+    x, y, z = near[:, 0], near[:, 1], near[:, 2]
+    a = np.c_[x, y, np.ones(len(near))]
+    keep = z <= np.percentile(z, 60)
+    coef = np.zeros(3)
+    for _ in range(5):
+        if keep.sum() < cfg.floor_points:
+            return None
+        coef = np.linalg.lstsq(a[keep], z[keep], rcond=None)[0]
+        res = z - (coef[0] * x + coef[1] * y + coef[2])
+        spread = max(1.4826 * float(np.median(np.abs(res[keep]))), 0.003)
+        keep = (res < 2.0 * spread) & (res > -4.0 * spread)
+    if math.hypot(coef[0], coef[1]) > math.tan(cfg.floor_slope):
+        return None
+    return float(coef[0]), float(coef[1]), float(coef[2])
+
+
+def floor_heights(
+    points_base: np.ndarray,
+    plane: tuple[float, float, float] | None,
+    config: SafetyConfig | None = None,
+) -> np.ndarray:
+    """Each base-frame point's height above ``plane`` (see
+    :func:`floor_plane`), or above z = 0 less
+    :attr:`SafetyConfig.unfit_margin` without one."""
+    pts = np.asarray(points_base, np.float64).reshape(-1, 3)
+    if plane is None:
+        cfg = config or SafetyConfig()
+        return pts[:, 2] - cfg.unfit_margin
+    a, b, c = plane
+    return pts[:, 2] - (a * pts[:, 0] + b * pts[:, 1] + c)
 
 
 @dataclass

@@ -1233,39 +1233,87 @@ class SessionTest(_TempHome):
         self.assertEqual(st.state, ARRIVED, st.message)
         self.assertEqual(max(hits), 0)
 
-    def test_goes_round_a_low_obstacle_when_the_fix_is_off_in_height(self) -> None:
+    def _drive_parcel_jelly(
+        self,
+        world,  # noqa: ANN001
+        goal: Pose2D,
+        *,
+        tilt_error: float = 0.0,
+        fix_z: float = 0.0,
+        steps: int = 400,
+        seed: int = 12,
+    ) -> tuple[NavSession, list[int], list[str]]:
+        """Drive to ``goal`` (world frame) with parcel Jelly's lidar, from
+        fixes at the base's true pose (no localizer).
+
+        ``tilt_error`` (rad) tilts the real lidar further down than the
+        mount the session is given, so the floor reads lower with distance.
+        ``fix_z`` (m) is the fix's height error.
+        """
         # Parcel Jelly's lidar: 16 cm up, tilted 9.3 degrees down ahead.
         mount = pose_matrix(0.215, 0.0, 0.159, 0.0, math.radians(9.3), 0.0)
-        world = office_world()
-        # Something 13 cm tall just right of the straight line to the goal:
-        # driving straight would pass 10 cm from it, inside the stop zone.
-        world.add_box(2.7, 3.035, 0.3, 0.2, 0.13)
-        lidar = SimLidar(world, mount, points_per_frame=6000, seed=12)
+        real = pose_matrix(0.215, 0.0, 0.159, 0.0, math.radians(9.3) + tilt_error, 0.0)
+        lidar = SimLidar(world, real, points_per_frame=6000, seed=seed)
         base = SimBase(START)
         session = NavSession(office_map(), mount)
         odo_box = session.config.odometry.self_box
-        session.goto([world_to_map(Pose2D(4.0, 3.5, 0.0))])
+        session.goto([world_to_map(goal)])
         hits: list[int] = []
+        states: list[str] = []
         t = 0.0
-        for _ in range(400):
+        for _ in range(steps):
             frame = lidar.scan(base.pose, t)
             pts = frame.xyz.astype(np.float64) @ mount[:3, :3].T + mount[:3, 3]
             odometry = type("Odo", (), {"points": crop_box(pts, odo_box)})()
             pose = np.linalg.inv(T0) @ base.pose.matrix()
-            # Localization puts the base 8.5 cm below the map's floor, so in
-            # the map frame the obstacle's top is only 4.5 cm up.
-            pose[2, 3] = -0.085
+            pose[2, 3] = fix_z
             session.follow(Fix(t, pose, OK, 0.9, odometry), now=t)
             hits.append(footprint_hits(world, base.pose, session.config.safety))
+            states.append(session.status().state)
             base.set_command(*session._cmd)
             for _ in range(4):
                 base.step(0.025)
             t += 0.1
-            if session.status().state in (ARRIVED, "failed"):
+            if states[-1] in (ARRIVED, "failed"):
                 break
+        return session, hits, states
+
+    def test_goes_round_a_low_obstacle_when_the_fix_is_off_in_height(self) -> None:
+        world = office_world()
+        # Something 13 cm tall just right of the straight line to the goal:
+        # driving straight would pass 10 cm from it, inside the stop zone.
+        world.add_box(2.7, 3.035, 0.3, 0.2, 0.13)
+        # Localization puts the base 8.5 cm below the map's floor, so in the
+        # map frame the obstacle's top is only 4.5 cm up.
+        session, hits, _ = self._drive_parcel_jelly(
+            world, Pose2D(4.0, 3.5, 0.0), fix_z=-0.085
+        )
         st = session.status()
         self.assertEqual(st.state, ARRIVED, st.message)
         self.assertEqual(max(hits), 0)
+
+    def test_misses_low_things_on_the_floor_with_the_lidar_tilted_off(self) -> None:
+        # The lidar points 1.5 degrees lower than its mount says, so the
+        # floor reads 5 cm low 2 m out. The base clears the floor by 2 cm.
+        for height in (0.05, 0.10):
+            for name, y in (("on the path", 3.5), ("beside it", 3.035)):
+                with self.subTest(height=height, where=name):
+                    world = office_world()
+                    world.add_box(2.8, y, 0.3, 0.2, height)
+                    session, hits, _ = self._drive_parcel_jelly(
+                        world, Pose2D(4.0, 3.5, 0.0), tilt_error=math.radians(1.5)
+                    )
+                    st = session.status()
+                    self.assertEqual(st.state, ARRIVED, st.message)
+                    self.assertEqual(max(hits), 0)
+
+    def test_bare_floor_never_stops_it_with_the_lidar_tilted_off(self) -> None:
+        session, _, states = self._drive_parcel_jelly(
+            office_world(), Pose2D(4.0, 3.5, 0.0), tilt_error=math.radians(1.5)
+        )
+        self.assertEqual(states[-1], ARRIVED, session.status().message)
+        self.assertNotIn(BLOCKED, states)
+        self.assertEqual(session.obstacles.confirmed.sum(), 0)
 
     def test_keeps_its_distance_when_a_remembered_obstacle_blocks_the_only_way(
         self,

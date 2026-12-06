@@ -180,6 +180,7 @@ The robot searches the whole map for itself. This takes a few seconds, so keep i
 
 ## Limits
 
+- The base clears the floor by about 2 cm. The robot avoids anything 3 cm or taller, but it can't see lower things such as cables. Keep these out of its path.
 - The lidar can't see glass or thin rails, or low objects behind the robot or right beside it. A low object that appears there, such as a bag set down next to it, isn't seen. Keep these out of its path.
 - The map is flat: ramps and stairs aren't supported.
 - Navigation keeps the base clear, not the arms. Keep the arms at rest.
