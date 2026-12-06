@@ -4,7 +4,7 @@
  * A pick gives a surface point and its normal in the scene frame (from the
  * server's full-resolution hit, or the page's own estimate). The gripper
  * comes in along the normal: its fingers (the tip frame's -Z, as the Jog
- * gripper tab says) point into the surface, so the tip's +Z is the normal.
+ * tab says) point into the surface, so the tip's +Z is the normal.
  * The turn about that axis stays as close as it can to how the gripper is
  * turned now, so a pick never spins the wrist further than it must.
  *

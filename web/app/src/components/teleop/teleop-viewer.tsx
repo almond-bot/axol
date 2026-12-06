@@ -1,8 +1,10 @@
 /**
- * 3D view for the Jog page: the robot's URDF at its live pose, a combined
+ * 3D view for the Teleop page: the robot's URDF at its live pose, a combined
  * move-and-turn gizmo on the target gripper pose, and an orange ghost of the arm: the
  * planned move's solution with a dashed path from the gripper, or, before a
- * plan, the live IK preview of the target being dragged.
+ * plan, the live IK preview of the target being dragged. Around it, the
+ * lidar scan and map when the robot has a lidar, and the fused RGB-D scene
+ * (see `scene-layer.tsx`) when the host builds one.
  *
  * Every pose the page exchanges with the jog session is in Axol's torso frame
  * (the URDF's `root` link). The overlay group below follows that link, so
@@ -44,7 +46,8 @@ import {
   type Material,
 } from "three"
 import URDFLoader, { type URDFRobot } from "urdf-loader"
-import { Loader2, LocateFixed } from "lucide-react"
+import { Crosshair, Loader2, LocateFixed } from "lucide-react"
+import { cn } from "@/lib/utils"
 import {
   apiUrl,
   urdfUrl,
@@ -67,6 +70,10 @@ import { ObstacleCells } from "@/components/lidar/obstacle-cells"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
 import { carryWithBase, planarPose, type PlanarPose } from "@/lib/follow-base"
 import { poseMatrix, type LidarMap, type NavStatus } from "@/lib/lidar-map"
+import type { SceneAge, SceneCloud } from "@/lib/scene-cloud"
+import type { SceneStream } from "@/lib/scene-stream"
+import type { SceneFrame } from "@/lib/scene-protocol"
+import { SceneLayer, type ScenePick } from "@/components/teleop/scene-layer"
 
 const PLAN_COLOR = "#ff9a3c"
 const PATH_COLOR = "#eff483"
@@ -337,6 +344,25 @@ export interface JogLidar {
   onPick?: (x: number, y: number) => void
   /** The picked goal waiting for Start driving, in the map frame. */
   draftGoal?: { x: number; y: number } | null
+  /** Draw the map's points (false keeps only its pose, for the scene). */
+  showMap?: boolean
+  /** Draw the live scan. */
+  showScan?: boolean
+}
+
+/** What the view needs to draw the fused RGB-D scene. */
+export interface TeleopScene {
+  cloud: SceneCloud
+  stream: SceneStream
+  /** The frame the scene is in: the lidar map, or the base's odometry frame. */
+  frame: SceneFrame
+  age: SceneAge
+  /** Draw the depth cameras' view cones. */
+  frusta: boolean
+  /** A click on the view picks a point on the scene. */
+  picking: boolean
+  marker: ScenePick | null
+  onPick: (pick: ScenePick) => void
 }
 
 /**
@@ -447,6 +473,8 @@ function MapLayer({
   picking = false,
   onPick,
   draftGoal = null,
+  showPoints = true,
+  children,
 }: {
   map: LidarMap
   base: Object3D
@@ -454,6 +482,10 @@ function MapLayer({
   picking?: boolean
   onPick?: (x: number, y: number) => void
   draftGoal?: { x: number; y: number } | null
+  /** Draw the map's points, grid and obstacles. */
+  showPoints?: boolean
+  /** More to draw in the map frame (the scene). */
+  children?: React.ReactNode
 }) {
   const group = useRef<Group>(null)
   const clip = useMemo(() => [new Plane()], [])
@@ -513,10 +545,15 @@ function MapLayer({
   })
   return (
     <group ref={group} matrixAutoUpdate={false} visible={false}>
-      <MapGrid map={map} />
-      <MapPoints map={map} clip={clip} />
-      <ObstacleCells map={map} />
+      {showPoints && (
+        <>
+          <MapGrid map={map} />
+          <MapPoints map={map} clip={clip} />
+          <ObstacleCells map={map} />
+        </>
+      )}
       <NavOverlay map={map} picking={picking} onPick={onPick} draftGoal={draftGoal} />
+      {children}
     </group>
   )
 }
@@ -525,7 +562,16 @@ function MapLayer({
  * The lidar scan, in the frame of the base it is mounted on (Jelly, or the
  * Ox Cart), so it moves and turns with the base. Hidden on a model without one.
  */
-function LidarLayer({ robot, lidar }: { robot: URDFRobot; lidar: JogLidar }) {
+function LidarLayer({
+  robot,
+  lidar,
+  mapChildren,
+}: {
+  robot: URDFRobot
+  lidar: JogLidar
+  /** More to draw in the map frame. */
+  mapChildren?: React.ReactNode
+}) {
   const group = useRef<Group>(null)
   const base = robot.links.jelly ?? robot.links.cart
   useFrame(() => {
@@ -545,9 +591,12 @@ function LidarLayer({ robot, lidar }: { robot: URDFRobot; lidar: JogLidar }) {
           picking={lidar.picking}
           onPick={lidar.onPick}
           draftGoal={lidar.draftGoal}
-        />
+          showPoints={lidar.showMap !== false}
+        >
+          {mapChildren}
+        </MapLayer>
       )}
-      <group ref={group} matrixAutoUpdate={false}>
+      <group ref={group} matrixAutoUpdate={false} visible={lidar.showScan !== false}>
         <LidarPoints cloud={lidar.cloud} settings={lidar.settings} />
         {lidar.mount && <LidarMarker mount={lidar.mount} />}
       </group>
@@ -908,6 +957,10 @@ interface SceneInput {
   onSelectArm: (arm: JogArm) => void
   onDragging: (dragging: boolean) => void
   armControls: boolean
+  /** The fused RGB-D scene, or null for none. */
+  scene: TeleopScene | null
+  /** The gripper the camera follows (the headset is driving it), or null. */
+  followArm: JogArm | null
 }
 
 /**
@@ -935,6 +988,99 @@ function createSceneStore(initial: SceneInput) {
 }
 type SceneStore = ReturnType<typeof createSceneStore>
 
+/**
+ * A group in the base's odometry frame: where Jelly's base frame was when
+ * its odometry started (the base joints at zero), or the base itself on a
+ * robot that doesn't drive. The scene is in this frame when there is no
+ * lidar map to put it on.
+ */
+function OdometryFrame({ robot, children }: { robot: URDFRobot; children: React.ReactNode }) {
+  const group = useRef<Group>(null)
+  const s = useMemo(() => ({ origin: new Matrix4(), one: new Vector3(1, 1, 1) }), [])
+  useFrame(() => {
+    const g = group.current
+    if (!g) return
+    const joint = robot.joints.base_x as
+      | (Object3D & { origPosition?: Vector3 | null; origQuaternion?: Quaternion | null })
+      | undefined
+    const parent = joint?.parent
+    if (joint && parent) {
+      parent.updateWorldMatrix(true, false)
+      s.origin.compose(
+        joint.origPosition ?? joint.position,
+        joint.origQuaternion ?? joint.quaternion,
+        s.one
+      )
+      g.matrix.multiplyMatrices(parent.matrixWorld, s.origin)
+    } else {
+      const base = robot.links.cart ?? robot.links.root
+      if (!base) return
+      base.updateWorldMatrix(true, false)
+      g.matrix.copy(base.matrixWorld)
+    }
+    g.matrixWorldNeedsUpdate = true
+  })
+  return (
+    <group ref={group} matrixAutoUpdate={false}>
+      {children}
+    </group>
+  )
+}
+
+/** The fused scene, when it is in `frame`. Reads the page's input from the store. */
+function SceneOverlay({
+  store,
+  robot,
+  frame,
+}: {
+  store: SceneStore
+  robot: URDFRobot
+  frame: SceneFrame
+}) {
+  const { scene } = useSyncExternalStore(store.subscribe, store.get)
+  if (!scene || scene.frame !== frame) return null
+  return (
+    <SceneLayer
+      cloud={scene.cloud}
+      stream={scene.stream}
+      robot={robot}
+      age={scene.age}
+      frusta={scene.frusta}
+      picking={scene.picking}
+      marker={scene.marker}
+      onPick={scene.onPick}
+    />
+  )
+}
+
+// How the view eases onto the followed gripper (s).
+const FOLLOW_TAU = 0.15
+
+/**
+ * Keeps the view centred on one gripper while the headset drives it: the
+ * orbit centre and the camera glide along with the gripper, so the angle
+ * and distance the operator chose stay.
+ */
+function FollowGripper({ robot, tip }: { robot: URDFRobot; tip: JogPose | null }) {
+  const s = useMemo(() => ({ world: new Vector3(), step: new Vector3() }), [])
+  useFrame((three, delta) => {
+    const controls = three.controls as unknown as { target?: Vector3 } | null
+    const root = robot.links.root
+    if (!tip || !root || !controls?.target) return
+    root.updateWorldMatrix(true, false)
+    s.world.set(...tip.position).applyMatrix4(root.matrixWorld)
+    const a = 1 - Math.exp(-Math.min(delta, 0.1) / FOLLOW_TAU)
+    s.step.subVectors(s.world, controls.target)
+    if (s.step.lengthSq() < 1e-8) return
+    s.step.multiplyScalar(a)
+    controls.target.add(s.step)
+    three.camera.position.add(s.step)
+    three.camera.lookAt(controls.target)
+    three.invalidate()
+  })
+  return null
+}
+
 function LiveScene({
   live,
   planned,
@@ -957,6 +1103,7 @@ function LiveScene({
     onSelectArm,
     onDragging,
     armControls,
+    followArm,
   } = useSyncExternalStore(store.subscribe, store.get)
   const liftTravel = Number(live.robot.joints.lift?.limit?.upper ?? 0)
   const values = useMemo(() => jointValuesFor(state, liftTravel), [state, liftTravel])
@@ -979,6 +1126,7 @@ function LiveScene({
   return (
     <>
       <BaseEase robots={[live.robot, planned.robot]} target={baseTarget} />
+      {followArm && <FollowGripper robot={live.robot} tip={state?.tips?.[followArm] ?? null} />}
       <primitive object={live.scene} />
       <primitive object={planned.scene} visible={Boolean(shown)} />
       {armControls && (
@@ -1055,9 +1203,18 @@ const SceneCanvas = memo(function SceneCanvas({
       <directionalLight position={[3, 5, 2]} intensity={1.5} />
       <directionalLight position={[-3, 2.5, -2]} intensity={0.45} />
       <LiveScene live={live} planned={planned} store={store} onPlaced={onPlaced} />
-      {lidar && <LidarLayer robot={live.robot} lidar={lidar} />}
+      {lidar && (
+        <LidarLayer
+          robot={live.robot}
+          lidar={lidar}
+          mapChildren={<SceneOverlay store={store} robot={live.robot} frame="map" />}
+        />
+      )}
+      <OdometryFrame robot={live.robot}>
+        <SceneOverlay store={store} robot={live.robot} frame="base" />
+      </OdometryFrame>
       {/* With the lidar map on, its own grid covers the whole map. */}
-      {!lidar?.map && (
+      {!(lidar?.map && lidar.showMap !== false) && (
         <gridHelper
           args={[12, 48, "#3a3d44", "#24262b"]}
           position={[view.target.x, view.floor, view.target.z]}
@@ -1090,6 +1247,8 @@ export default function JogViewer({
   onDragging = () => undefined,
   lidar = null,
   armControls = true,
+  scene = null,
+  followArm = null,
 }: {
   robotModel: AxolModel
   gripper: GripperType
@@ -1108,8 +1267,14 @@ export default function JogViewer({
   lidar?: JogLidar | null
   /** Show the arm target gizmo, gripper markers and planned move. */
   armControls?: boolean
+  /** The fused RGB-D scene to draw, or null for none. */
+  scene?: TeleopScene | null
+  /** The gripper the headset is driving, which the view can follow. */
+  followArm?: JogArm | null
 }) {
   const [following, setFollowing] = useState(true)
+  const [followGripper, setFollowGripper] = useState(true)
+  const gripperFollowed = followArm && followGripper ? followArm : null
   const snap = useRef(0)
   const stopFollowing = useCallback(() => setFollowing(false), [])
   const [live, setLive] = useState<LoadedRobot | null>(null)
@@ -1125,6 +1290,8 @@ export default function JogViewer({
     onSelectArm,
     onDragging,
     armControls,
+    scene,
+    followArm: gripperFollowed,
   }
   const [store] = useState(() => createSceneStore(input))
   useLayoutEffect(() => store.set(input))
@@ -1172,11 +1339,31 @@ export default function JogViewer({
         planned={planned}
         store={store}
         lidar={lidar}
-        following={following}
+        following={following && !gripperFollowed}
         onStopFollowing={stopFollowing}
         snap={snap}
       />
-      {drives && !following && (
+      {followArm && (
+        <button
+          type="button"
+          aria-pressed={followGripper}
+          onClick={() => {
+            setFollowGripper((on) => !on)
+            invalidate()
+          }}
+          title="Keep the view on the gripper the headset is driving"
+          className={cn(
+            "absolute top-3 left-3 flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs backdrop-blur transition-colors",
+            followGripper
+              ? "border-[#eff483]/50 bg-[#eff483]/15 text-[#eff483]"
+              : "border-white/15 bg-black/60 text-white/80 hover:bg-black/80 hover:text-white"
+          )}
+        >
+          <Crosshair className="size-3.5" />
+          Follow gripper
+        </button>
+      )}
+      {drives && !following && !gripperFollowed && (
         <button
           type="button"
           onClick={() => {
