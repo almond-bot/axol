@@ -120,8 +120,25 @@ export class SceneCloud {
     }
   }
 
-  /** Seconds since the session started, as far as the scene can tell. */
+  /** The server's session clock (`sessionS` in its status), and when (ms) it arrived. */
+  private serverSession = 0
+  private serverSessionAt = 0
+
+  /** Follow the server's session clock (the status's `sessionS`; null: unknown). */
+  syncSession(sessionS: number | null) {
+    if (sessionS === null || !Number.isFinite(sessionS)) return
+    this.serverSession = sessionS
+    this.serverSessionAt = this.now()
+  }
+
+  /**
+   * Seconds since the session started: the server's clock when it reports
+   * one, else the newest `seen` in the scene (which stops when nothing new
+   * is fused, so old points would look fresh).
+   */
   sessionNow(): number {
+    if (this.serverSessionAt)
+      return this.serverSession + Math.max(0, this.now() - this.serverSessionAt) / 1000
     if (!this.latestSeenAt) return this.latestSeen
     return this.latestSeen + Math.max(0, this.now() - this.latestSeenAt) / 1000
   }
@@ -143,6 +160,8 @@ export class SceneCloud {
     this.full = true
     this.latestSeen = 0
     this.latestSeenAt = 0
+    this.serverSession = 0
+    this.serverSessionAt = 0
   }
 
   /**

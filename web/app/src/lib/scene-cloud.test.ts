@@ -234,6 +234,20 @@ describe("SceneCloud", () => {
     now += 2500
     expect(cloud.sessionNow()).toBeCloseTo(42.5)
   })
+
+  it("follows the server's session clock once it reports one", () => {
+    let now = 1000
+    const cloud = new SceneCloud(100, () => now)
+    cloud.apply(mk({ n: 3, seen: 40 }))
+    // Nothing new is fused for a while: the server's clock keeps going.
+    cloud.syncSession(100)
+    now += 1500
+    expect(cloud.sessionNow()).toBeCloseTo(101.5)
+    cloud.syncSession(null)
+    expect(cloud.sessionNow()).toBeCloseTo(101.5)
+    cloud.clear()
+    expect(cloud.sessionNow()).toBe(0)
+  })
 })
 
 describe("mergeRanges", () => {

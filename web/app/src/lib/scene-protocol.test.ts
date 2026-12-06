@@ -171,8 +171,11 @@ describe("scene JSON", () => {
         },
         { name: "no slot" },
       ],
+      sessionS: 61.5,
     })!
     expect(s.state).toBe("live")
+    expect(s.sessionS).toBe(61.5)
+    expect(parseSceneStatus({ type: "status" })!.sessionS).toBeNull()
     expect(s.message).toBeNull()
     expect(s.frame).toBe("map")
     expect(s.pose).toEqual({ source: "lidar", quality: "moving" })

@@ -295,6 +295,7 @@ export class SceneStream {
     const message = parseSceneMessage(raw)
     if (!message) return
     if (message.type === "status") {
+      this.cloud.syncSession(message.sessionS)
       this.publish({ link: "open", status: message })
     } else if (message.type === "cameras") {
       this.cameras = message.items

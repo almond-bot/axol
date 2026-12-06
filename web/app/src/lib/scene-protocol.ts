@@ -192,6 +192,9 @@ export interface SceneStatus {
   memoryMB: number
   pose: { source: string; quality: ScenePoseQuality }
   cameras: SceneCameraStatus[]
+  /** Seconds since the scene's session started (the clock chunk `seen` counts
+   *  in), or null while the scene is off or from an older host. */
+  sessionS: number | null
 }
 
 /**
@@ -327,6 +330,7 @@ export function parseSceneStatus(msg: unknown): SceneStatus | null {
       quality: oneOf(pose.quality, QUALITIES, "ok"),
     },
     cameras: cameras.map(parseCameraStatus).filter((c): c is SceneCameraStatus => c !== null),
+    sessionS: typeof m.sessionS === "number" && Number.isFinite(m.sessionS) ? m.sessionS : null,
   }
 }
 

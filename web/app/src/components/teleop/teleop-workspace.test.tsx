@@ -182,6 +182,7 @@ describe("TeleopWorkspace", () => {
         memoryMB: 1,
         pose: { source: "fixed", quality: "ok" },
         cameras: [],
+        sessionS: 12,
       },
     }
     await render({ sceneAvailable: true })
