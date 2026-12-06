@@ -290,12 +290,12 @@ describe("NavControls", () => {
   it("can't send the robot anywhere while it can't drive, and shows errors", async () => {
     await render(
       nav({
-        driveBlocker: "Start Jog to drive to a goal.",
+        driveBlocker: "Start Teleop to drive to a goal.",
         error: "The robot isn't on the map yet.",
         waypoints: [],
       })
     )
-    expect(container.textContent).toContain("Start Jog to drive to a goal.")
+    expect(container.textContent).toContain("Start Teleop to drive to a goal.")
     expect(container.textContent).toContain("No waypoints yet.")
     expect(button("Go here")!.disabled).toBe(true)
     expect(container.textContent).toContain("The robot isn't on the map yet.")

@@ -1,5 +1,6 @@
 /**
- * Client for the jog session (`axol serve`'s `jog` operation).
+ * Client for the Teleop page's session (`axol serve`'s `teleop` operation,
+ * `jog` on an older host). The paths keep their `/api/jog` names.
  *
  * The page plans and executes arm moves over REST. Over `/api/jog/ws` it
  * streams hold commands (base velocity, lift direction, gripper jogs), asks
@@ -62,6 +63,100 @@ export interface JogState {
   /** The move running: a plan of one arm, or both arms going to rest. */
   execution?: { id: number; arm: JogArm | "both"; progress: number } | null
   lastExecution?: { id: number; arm: JogArm | "both"; status: "done" | "stopped" } | null
+  /** The VR headset, on a host whose Teleop runs both (absent on an older one). */
+  headset?: HeadsetState | null
+  /** Who drives the arms now. */
+  owner?: ArmOwner
+}
+
+/** Who drives the arms: nobody yet, this page, or the VR headset. */
+export type ArmOwner = "none" | "page" | "headset"
+/** What the headset shows: the full view, or only the controllers. */
+export type HeadsetView = "full" | "controllers"
+
+export interface HeadsetState {
+  connected: boolean
+  /** Arms whose grip is held (the controllers drive them). */
+  engaged: Record<JogArm, boolean>
+  owner: ArmOwner
+  /** How old the newest controller pose is (ms), or null without one. */
+  poseAgeMs: number | null
+  view: HeadsetView
+}
+
+/** The headset error the session sends when the page tries to move the arms. */
+export const HEADSET_DRIVING_ERROR =
+  "The headset is driving the arms. Release both grips to use this page."
+
+/** A connected headset whose poses are this old (ms) has stopped sending (asleep). */
+export const HEADSET_STALE_MS = 2000
+
+const OWNERS: readonly ArmOwner[] = ["none", "page", "headset"]
+
+/** The headset part of a state message, or null when there is none. */
+export function parseHeadsetState(raw: unknown): HeadsetState | null {
+  if (!raw || typeof raw !== "object") return null
+  const h = raw as Record<string, unknown>
+  const engaged = (h.engaged ?? {}) as Record<string, unknown>
+  const age = h.poseAgeMs
+  return {
+    connected: h.connected === true,
+    engaged: { left: engaged.left === true, right: engaged.right === true },
+    owner: OWNERS.includes(h.owner as ArmOwner) ? (h.owner as ArmOwner) : "none",
+    poseAgeMs: typeof age === "number" && Number.isFinite(age) ? age : null,
+    view: h.view === "controllers" ? "controllers" : "full",
+  }
+}
+
+/** Who drives the arms, from a state message (an older host has no owner). */
+export function armOwner(state: JogState | null | undefined): ArmOwner {
+  const owner = state?.owner ?? state?.headset?.owner
+  return OWNERS.includes(owner as ArmOwner) ? (owner as ArmOwner) : "none"
+}
+
+export type HeadsetTone = "off" | "idle" | "driving" | "stale"
+
+export interface HeadsetSummary {
+  tone: HeadsetTone
+  /** One to three words for the badge. */
+  label: string
+  /** What the operator does next, in one sentence. */
+  next: string
+}
+
+/** The headset's state in words: a badge label and the next step. */
+export function headsetSummary(headset: HeadsetState | null | undefined): HeadsetSummary {
+  if (!headset?.connected)
+    return {
+      tone: "off",
+      label: "Not connected",
+      next: "To drive with the controllers, open axol.almond.bot on the headset and connect.",
+    }
+  if (headset.poseAgeMs != null && headset.poseAgeMs > HEADSET_STALE_MS)
+    return {
+      tone: "stale",
+      label: "Not sending",
+      next: "The headset went to sleep. Press Keep awake, or put it on for a moment.",
+    }
+  const { left, right } = headset.engaged
+  if (left || right)
+    return {
+      tone: "driving",
+      label: left && right ? "Driving both arms" : left ? "Driving left arm" : "Driving right arm",
+      next: "To use this page, release both grips.",
+    }
+  return {
+    tone: "idle",
+    label: headset.view === "controllers" ? "Controllers only" : "Connected",
+    next: "To drive the arms, hold both grips.",
+  }
+}
+
+/** Who drives one arm, in a word or two, for the ownership row. */
+export function armOwnerLabel(arm: JogArm, owner: ArmOwner, headset: HeadsetState | null): string {
+  if (owner === "headset") return headset?.engaged[arm] ? "Headset" : "Held by headset"
+  if (owner === "page") return "This page"
+  return "Free"
 }
 
 export interface JogPlan {
@@ -509,8 +604,11 @@ export function useJogLink(enabled: boolean, holdRef: { current: JogHold }) {
       }
       ws.onmessage = (event) => {
         const message = JSON.parse(event.data)
-        if (message.type === "state") setState(message as JogState)
-        else if (message.type === "error") setError(message.error)
+        if (message.type === "state") {
+          const next = message as JogState
+          if (next.headset !== undefined) next.headset = parseHeadsetState(next.headset)
+          setState(next)
+        } else if (message.type === "error") setError(message.error)
         else if (message.type === "preview") {
           if (queue().answer(message.seq, Boolean(message.error))) setPreview(message as JogPreview)
           flushPreview()

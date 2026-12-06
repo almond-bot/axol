@@ -4,8 +4,8 @@
  *
  * The map and the scan come from `axol serve` itself, so they show whether
  * or not an operation runs. The cameras come from the running operation's
- * VR server: this page's own (Start streams just the cameras), or teleop's,
- * Jog's or data collection's when one of those runs.
+ * VR server: this page's own (Start streams just the cameras), or Teleop's
+ * or data collection's when one of those runs.
  */
 import { useEffect, useRef, useState } from "react"
 import {
@@ -215,8 +215,7 @@ export default function SensorsWorkspace({
       ) : (
         <div className="flex items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] p-4 text-sm text-white/55">
           <VideoOff className="size-4 shrink-0 text-white/35" />
-          Press Start to stream the cameras. They also show here while teleop, Jog or data
-          collection runs.
+          Press Start to stream the cameras. They also show here while Teleop or Collect data runs.
         </div>
       )}
     </div>

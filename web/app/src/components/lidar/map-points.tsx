@@ -1,5 +1,5 @@
 /**
- * The lidar map's points, shared by the Sensors page and Jog. They draw in
+ * The lidar map's points, shared by the Sensors page and Teleop. They draw in
  * the map frame (Z up, floor at z = 0); the caller places that frame.
  */
 import { useEffect, useMemo, useRef } from "react"

@@ -116,8 +116,9 @@ describe("camera color status", () => {
     const base = { type: "status", state: "streaming", pointsPerSecond: 1000 }
     expect(parseLidarStatus(base)!.color).toBeNull()
     expect(
-      parseLidarStatus({ ...base, color: { state: "unavailable", message: "Start Jog." } })!.color
-    ).toEqual({ state: "unavailable", message: "Start Jog." })
+      parseLidarStatus({ ...base, color: { state: "unavailable", message: "Start Teleop." } })!
+        .color
+    ).toEqual({ state: "unavailable", message: "Start Teleop." })
     expect(parseLidarStatus({ ...base, color: { state: "odd" } })!.color).toEqual({
       state: "waiting",
       message: null,

@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import json
 import logging
 import math
 import os
@@ -18,7 +17,7 @@ import secrets
 import socket
 import subprocess
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -71,7 +70,15 @@ from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
 from .runner import OperationRunner, prove_motors_torque_free
 from .safety_link import SafetyLink
+from .scene_link import SceneHub
 from .settings import SettingsStore, advanced_schema, settings_schema
+from .sockets import (
+    _stream_until_disconnect,
+    clear_process_hubs,
+    lidar_socket,
+    scene_socket,
+    set_process_hubs,
+)
 from .telemetry import DiagnosticsRunStore, TelemetryHub
 from .update import SelfUpdater
 
@@ -286,6 +293,9 @@ class SessionInputRequest(BaseModel):
 # Ports the launched commands expose on the serve host.
 _VIEWER_PORT = 8002  # viser sim 3D viewer
 _VR_PORT = ports.VR_PORT  # VR teleop WebSocket server (shared with the adb tunnel)
+# What this host supports, for a newer web bundle talking to an older host:
+# the merged Teleop page and the fused 3D scene (``/api/scene/ws``).
+FEATURES = ("teleop-page", "scene")
 
 
 def _lan_ip() -> str:
@@ -940,57 +950,6 @@ def _usb_status_dict(status: adb.AdbStatus) -> dict[str, Any]:
     }
 
 
-async def _wait_for_disconnect(
-    ws: WebSocket, on_text: Callable[[str], None] | None = None
-) -> None:
-    """Return once the client's close frame arrives.
-
-    Text messages before it go to ``on_text`` when given.
-    """
-    try:
-        while (message := await ws.receive())["type"] != "websocket.disconnect":
-            text = message.get("text")
-            if on_text is not None and text is not None:
-                on_text(text)
-    except (WebSocketDisconnect, RuntimeError):
-        # Starlette reports the close as a disconnect message on a live socket,
-        # but raises once the connection has already gone: WebSocketDisconnect
-        # from its own helpers, RuntimeError from receiving on a socket whose
-        # disconnect it has already delivered. Every case means the same thing.
-        pass
-
-
-async def _stream_until_disconnect(
-    ws: WebSocket,
-    queue: asyncio.Queue[Any],
-    on_text: Callable[[str], None] | None = None,
-) -> AsyncIterator[Any]:
-    """Yield queued messages until the client disconnects.
-
-    The streaming endpoints only send, so nothing else reads the socket. Without
-    this race the close frame -- including the one uvicorn sends while draining
-    on SIGTERM -- is never observed, and an idle stream holds its handler task
-    (and the server shutdown) open indefinitely.
-    """
-    disconnect = asyncio.ensure_future(_wait_for_disconnect(ws, on_text))
-    try:
-        while True:
-            pending = asyncio.ensure_future(queue.get())
-            done, _ = await asyncio.wait(
-                (pending, disconnect), return_when=asyncio.FIRST_COMPLETED
-            )
-            # Check the disconnect first: both can finish in the same wait, and
-            # once ``receive()`` has consumed the close frame uvicorn rejects any
-            # further send with a RuntimeError (not a WebSocketDisconnect), so a
-            # message that raced the close is dropped rather than yielded.
-            if disconnect in done:
-                pending.cancel()
-                return
-            yield pending.result()
-    finally:
-        disconnect.cancel()
-
-
 def create_app(static_dir: Path | None = None) -> FastAPI:
     # ``create_app`` is the public embedding surface as well as the factory
     # used by ``axol serve``. Mark a root embedding before constructing any
@@ -1014,6 +973,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     manager = SessionManager()
     hub = TelemetryHub()
     lidar_hub = LidarHub()
+    # The fused 3D scene, on demand; shares the lidar's map pose (see
+    # .scene_link). An operation run in-process mounts both on the VR port
+    # through the process hubs (see .sockets).
+    scene_hub = SceneHub(lidar=lidar_hub)
+    set_process_hubs(lidar_hub, scene_hub)
     settings = SettingsStore()
     # The link opens the interfaces configured in the shared settings (the
     # Axol hub's persistent names unless the operator picked others).
@@ -1522,6 +1486,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             # differs between releases.
             "commit": updater.commit,
             "releaseInstall": updater.release_install,
+            "features": list(FEATURES),
         }
 
     @app.get("/api/update/status")
@@ -2196,32 +2161,32 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         the scans with the overhead camera (also switched by a ``color``
         message).
         """
-        await ws.accept()
-        sub = lidar_hub.subscribe(points, map=map, color=color)
+        await lidar_socket(
+            ws, lidar_hub, {"points": points, "map": map, "color": color}
+        )
 
-        def on_text(text: str) -> None:
-            try:
-                message = json.loads(text)
-            except ValueError:
-                return
-            if isinstance(message, dict) and message.get("type") == "color":
-                lidar_hub.set_color(sub, message.get("on") is True)
-            elif map:
-                lidar_hub.command(message, sub)
+    # -- the fused 3D scene (see .scene_link) ---------------------------------
 
-        try:
-            async with contextlib.aclosing(
-                _stream_until_disconnect(ws, sub.queue, on_text)
-            ) as stream:
-                async for message in stream:
-                    if isinstance(message, bytes):
-                        await ws.send_bytes(message)
-                    else:
-                        await ws.send_json(message)
-        except WebSocketDisconnect:
-            pass
-        finally:
-            lidar_hub.unsubscribe(sub)
+    @app.get("/api/scene/status")
+    async def scene_status() -> dict[str, Any]:
+        """The scene's state, cameras and size (the socket's status message)."""
+        return await asyncio.to_thread(scene_hub.status)
+
+    @app.websocket("/api/scene/ws")
+    async def scene_ws(
+        ws: WebSocket,
+        lod: int | None = None,
+        budget: int | None = None,
+        focus: str | None = None,
+    ) -> None:
+        """Voxel chunks of the fused scene, its status, camera poses and pick
+        replies (see :mod:`.scene_link`)."""
+        await scene_socket(
+            ws,
+            scene_hub,
+            {"lod": lod, "budget": budget, "focus": focus},
+            client="panel",
+        )
 
     # -- diagnostics runs (script launches with telemetry capture) -----------
 
@@ -3933,7 +3898,9 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         await asyncio.to_thread(robot.shutdown)
         await asyncio.to_thread(jelly.shutdown)
         await asyncio.to_thread(safety.shutdown)
+        await asyncio.to_thread(scene_hub.shutdown)
         await asyncio.to_thread(lidar_hub.shutdown)
+        clear_process_hubs(lidar_hub, scene_hub)
 
     if static_dir is not None:
         _mount_spa(app, static_dir)

@@ -1,7 +1,7 @@
 /**
  * Obstacles that aren't on the saved map, which navigation remembers and
  * plans around, drawn as flat squares on the floor. Shared by the Sensors
- * page and Jog. They draw in the map frame (Z up, floor at z = 0).
+ * page and Teleop. They draw in the map frame (Z up, floor at z = 0).
  */
 import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import { useThree } from "@react-three/fiber"
