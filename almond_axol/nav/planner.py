@@ -72,7 +72,12 @@ class PlannerConfig:
                       ``robot_radius``), rising to twice this at
                       ``tight_radius``. With 6, a doorway too narrow to turn
                       in is used only if the roomy way is a few metres longer.
-        resolution:   Planning cell size (m).
+        resolution:   Planning cell size (m). The map's own 5 cm: on
+                      coarser cells only the centre's distance counts, which
+                      loses up to half a cell each side of a doorway.
+        layer_resolution: Cell size (m) of the remembered obstacles (see
+                      :attr:`Planner.layer_shape`). Coarser than the plan,
+                      so a cell collects enough lidar returns to confirm.
         start_escape: Distance (m) around the start the robot may cross even
                       if it is closer to an obstacle than ``robot_radius``
                       (it is already there).
@@ -88,7 +93,8 @@ class PlannerConfig:
     clearance: float = 0.30
     clearance_cost: float = 4.0
     tight_cost: float = 6.0
-    resolution: float = 0.1
+    resolution: float = 0.05
+    layer_resolution: float = 0.1
     start_escape: float = 0.4
     layer_clearance: float = 0.21
 
@@ -119,6 +125,11 @@ class Planner:
         self.origin = (grid.origin_x, grid.origin_y)
         self.shape = (H, W)
         self.map_distance = _wall_distance(grid, k, (H, W))
+        # The remembered obstacles' grid: same origin, cells layer_k times
+        # the planning cell.
+        self.layer_k = max(1, int(round(self.config.layer_resolution / self.res)))
+        self.layer_shape = (-(-H // self.layer_k), -(-W // self.layer_k))
+        self.layer_res = self.res * self.layer_k
         self._extra = np.zeros_like(self.occupied)
         self._layer = np.zeros_like(self.occupied)
         self.layer_distance = np.full(self.shape, np.inf)
@@ -158,7 +169,12 @@ class Planner:
 
     def set_layer(self, mask: np.ndarray | None) -> None:
         """Replace the remembered obstacles (an :class:`~.obstacles.ObstacleLayer`
-        on this planner's grid)."""
+        on :attr:`layer_shape` cells, or on this planner's grid)."""
+        if mask is not None and mask.shape == self.layer_shape != self.shape:
+            k = self.layer_k
+            mask = np.kron(mask, np.ones((k, k), bool))[
+                : self.shape[0], : self.shape[1]
+            ]
         if mask is None or not mask.any():
             self._layer[:] = False
             self.layer_distance = np.full(self.shape, np.inf)
@@ -375,34 +391,60 @@ class Planner:
         cells.append((sr, sc))
         cells.reverse()
         # Shortcuts must keep half the preferred clearance, so a shortened path
-        # still keeps to the middle of a corridor. Tight stretches are never
-        # shortened: they stay on the centred cell path.
+        # still keeps to the middle of a corridor. Through a tight stretch a
+        # shortcut may not come closer to a wall than the cell path did, so
+        # it straightens the cells' steps but stays centred.
         strict = ok & (self.distance > cfg.robot_radius + 0.5 * cfg.clearance)
-        path = self._shortcut(cells, strict)
+        path = self._shortcut(cells, ok, strict)
         pts = [tuple(map(float, self.world(r, c))) for r, c in path]
         pts[0] = (float(start[0]), float(start[1]))
         pts[-1] = (float(goal[0]), float(goal[1]))
         return pts
 
-    def _line_ok(self, a: tuple[int, int], b: tuple[int, int], ok: np.ndarray) -> bool:
+    def _line_ok(
+        self,
+        a: tuple[int, int],
+        b: tuple[int, int],
+        ok: np.ndarray,
+        strict: np.ndarray,
+        floor: float,
+    ) -> bool:
+        """Whether the straight line from cell ``a`` to ``b`` is all ``strict``,
+        or all ``ok`` and at least ``floor`` from obstacles."""
         n = int(max(abs(b[0] - a[0]), abs(b[1] - a[1])) * 2) + 1
         rr = np.round(np.linspace(a[0], b[0], n)).astype(int)
         cc = np.round(np.linspace(a[1], b[1], n)).astype(int)
-        return bool(ok[rr, cc].all())
+        if strict[rr, cc].all():
+            return True
+        return bool(ok[rr, cc].all() and self.distance[rr, cc].min() >= floor - _EPS)
 
     def _shortcut(
-        self, cells: list[tuple[int, int]], ok: np.ndarray
+        self, cells: list[tuple[int, int]], ok: np.ndarray, strict: np.ndarray
     ) -> list[tuple[int, int]]:
+        """Join each cell to the farthest one it sees along the path.
+
+        A line sees a cell if it stays on ``strict`` cells, or on ``ok``
+        cells no closer to an obstacle than the path between them. The
+        search runs forward and stops a metre of path past the last cell in
+        sight, so a long path costs a few line checks per cell.
+        """
         if len(cells) <= 2:
             return cells
+        give_up = max(2, int(math.ceil(1.0 / self.res)))
         out = [cells[0]]
         i = 0
-        while i < len(cells) - 1:
-            j = len(cells) - 1
-            while j > i + 1 and not self._line_ok(cells[i], cells[j], ok):
-                j -= 1
-            out.append(cells[j])
-            i = j
+        n = len(cells)
+        while i < n - 1:
+            best = i + 1
+            j = i + 1
+            floor = min(self.distance[cells[i]], self.distance[cells[j]])
+            while j + 1 < n and j - best < give_up:
+                j += 1
+                floor = min(floor, self.distance[cells[j]])
+                if self._line_ok(cells[i], cells[j], ok, strict, floor):
+                    best = j
+            out.append(cells[best])
+            i = best
         return out
 
 

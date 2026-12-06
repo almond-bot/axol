@@ -195,6 +195,33 @@ class ObstacleLayer:
         self._forget(now)
         return self.version != before
 
+    def hold(self, xy: np.ndarray, now: float) -> bool:
+        """Confirm the cells under ``xy`` (map frame) now, without waiting
+        for more scans. Returns True when the obstacles changed.
+
+        For points that stopped the robot: it plans around them at once.
+        They clear like any other obstacle once the lidar sees through them.
+        """
+        xy = np.asarray(xy, np.float64).reshape(-1, 2)
+        if not len(xy):
+            return False
+        r, c, ok = self._cells(xy)
+        flat = np.unique(r[ok] * self.shape[1] + c[ok])
+        hr, hc = np.divmod(flat, self.shape[1])
+        if not len(flat):
+            return False
+        cfg = self.config
+        self.seen[hr, hc] = np.maximum(self.seen[hr, hc], cfg.confirm_scans)
+        self.first[hr, hc] = now - cfg.confirm_time
+        self.last[hr, hc] = now
+        self.passes[hr, hc] = 0
+        new = ~self.confirmed[hr, hc]
+        if not new.any():
+            return False
+        self.confirmed[hr, hc] = True
+        self.version += 1
+        return True
+
     def _drop(self, r: np.ndarray, c: np.ndarray) -> None:
         if not len(r):
             return

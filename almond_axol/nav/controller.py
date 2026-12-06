@@ -11,7 +11,9 @@ The heading depends on the room around the path. The planner marks *tight*
 stretches (see :meth:`~.planner.Planner.tight_spans`), where the base fits
 only lined up with the path and has no room to turn on the spot:
 
-- Where there is room, it turns toward the goal heading.
+- Where there is room, it faces the way it drives, like a car, and turns
+  on the spot first when the path sets off in another direction. Within
+  :attr:`DriveConfig.face_until` of the goal it turns to the goal heading.
 - Within :attr:`DriveConfig.prepare_distance` of a tight stretch, it turns
   so the square base is lined up with the path into it. Any multiple of 90°
   to the travel direction works; it takes the one closest to its heading
@@ -62,6 +64,16 @@ class DriveConfig:
                       up instead of turning toward the goal heading (m).
         hold_short:   Where it waits to line up, this far before the
                       tight stretch (m).
+        face_travel:  Face the way it drives where there is room, instead
+                      of sliding sideways at the goal heading.
+        face_until:   How far from the goal it stops facing the way it
+                      drives and turns to the goal heading (m).
+        slow_turn:    Heading error (deg) from the way it drives above
+                      which it slows down, and...
+        turn_first:   ...at which it stops and turns on the spot. Lining up
+                      for a tight stretch, it slows above
+                      ``align_tolerance`` and turns on the spot from
+                      ``slow_turn``.
     """
 
     max_speed: float = 0.3
@@ -80,6 +92,10 @@ class DriveConfig:
     align_tolerance: float = 3.0
     prepare_distance: float = 0.8
     hold_short: float = 0.05
+    face_travel: bool = True
+    face_until: float = 0.5
+    slow_turn: float = 15.0
+    turn_first: float = 45.0
 
     def normalize(self, vx: float, vy: float, wz: float) -> tuple[float, float, float]:
         clip = lambda v: max(-1.0, min(1.0, v))  # noqa: E731
@@ -240,6 +256,18 @@ class PathFollower:
         to_next = math.inf if ahead is None else self.tight[ahead][0] - s
         preparing = inside is None and to_next <= cfg.prepare_distance
 
+        # Where there is room, face the way the path goes.
+        travel = None
+        if (
+            cfg.face_travel
+            and inside is None
+            and not preparing
+            and remaining > cfg.face_until
+        ):
+            way = self._point_at(s + cfg.lookahead) - p
+            if float(np.hypot(*way)) > 0.05:
+                travel = math.atan2(way[1], way[0])
+
         # Which heading to hold now, and how closely.
         if inside is not None:
             a, b = self.tight[inside]
@@ -248,6 +276,8 @@ class PathFollower:
             final = self.goal_tight and ahead == len(self.tight) - 1
             ref = self.goal_yaw if final and self.goal_yaw is not None else pose.yaw
             target, tol = lined_up(self._entry[ahead], ref), tol_align
+        elif travel is not None:
+            target, tol = travel, tol_yaw
         else:
             target, tol = self.goal_yaw, tol_yaw
         err = 0.0 if target is None else wrap_angle(target - pose.yaw)
@@ -288,6 +318,18 @@ class PathFollower:
                     math.sqrt(2 * cfg.accel * max(remaining - cfg.goal_tolerance, 0.0)),
                 )
             speed = max(speed, min(cfg.min_speed, top))
+            if travel is not None or preparing:
+                # Slow down to turn toward the way it drives, and turn on the
+                # spot when that is well off its heading. Lining up for a
+                # tight stretch, it turns on the spot sooner, so a turn that
+                # overshoots settles before it gets there. There is room to
+                # turn: it isn't in one yet.
+                if preparing:
+                    slow, stop = tol, math.radians(cfg.slow_turn)
+                else:
+                    slow = math.radians(cfg.slow_turn)
+                    stop = math.radians(cfg.turn_first)
+                speed *= float(np.clip((stop - abs(err)) / (stop - slow), 0.0, 1.0))
             if preparing and abs(err) > tol:
                 # Line up where there is room: stop short of the stretch.
                 room = max(to_next - cfg.hold_short, 0.0)

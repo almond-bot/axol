@@ -70,9 +70,12 @@ class NavConfig:
     odometry: OdometryConfig = field(default_factory=OdometryConfig)
     command_fresh: float = 0.25
     drive_rate: float = 25.0
-    replan_after: float = 3.0
+    # Seconds stopped for something before planning around it.
+    replan_after: float = 1.5
     give_up_after: float = 60.0
-    obstacle_radius: float = 3.0
+    # What stopped the robot: new points this close (m) to the base. They
+    # join the remembered obstacles, so the plan gives them the same room.
+    obstacle_radius: float = 1.5
     obstacles: ObstacleLayerConfig = field(default_factory=ObstacleLayerConfig)
     # Remember obstacles that aren't on the map, so every plan avoids them.
     remember_obstacles: bool = True
@@ -125,9 +128,9 @@ class NavSession:
         self.monitor = ObstacleMonitor(self.config.safety)
         self.walls = WallField(nav_map.grid)
         self.obstacles = ObstacleLayer(
-            self.planner.shape,
+            self.planner.layer_shape,
             self.planner.origin,
-            self.planner.res,
+            self.planner.layer_res,
             self.config.obstacles,
         )
         self._layer_pushed = -1
@@ -408,7 +411,7 @@ class NavSession:
                     and now - self._last_replan > self.config.replan_after
                 ):
                     self._last_replan = now
-                    self._replan_around(points_map[~known], pose)
+                    self._replan_around(points_map[~known], pose, now)
                 return None
             if self._blocked_since is not None:
                 self._blocked_since = None
@@ -464,7 +467,14 @@ class NavSession:
     def obstacle_version(self) -> int:
         return self.obstacles.version
 
-    def _replan_around(self, points_map: np.ndarray, pose: Pose2D) -> None:
+    def _replan_around(self, points_map: np.ndarray, pose: Pose2D, now: float) -> None:
+        """Plan around what stopped the robot.
+
+        The new points near the base become remembered obstacles straight
+        away. The path then keeps the room remembered obstacles get, which
+        is outside the obstacle monitor's stop zone, so the robot can drive
+        it.
+        """
         cfg = self.config.safety
         z = points_map[:, 2]
         near = (
@@ -472,14 +482,17 @@ class NavSession:
             < self.config.obstacle_radius
         )
         obstacles = points_map[near & (z >= cfg.band_low) & (z <= cfg.band_high), :2]
-        self.planner.set_obstacles(obstacles)
+        if self.obstacles.hold(obstacles, now):
+            self._layer_pushed = self.obstacles.version
+            self._layer_pushed_at = now
+            self.planner.set_layer(self.obstacles.confirmed)
         waiting = self.message
-        if self._plan(pose):
+        if self._plan(pose) and not self.planner.path_blocked(
+            self.path, (pose.x, pose.y)
+        ):
             self.message = f"Found a way around. Going to {self._goal.name}."
         else:
             # No way around yet: keep waiting on the current route.
-            self.planner.set_obstacles(None)
-            self._follower = None
             self.message = waiting
 
     # -- driving -----------------------------------------------------------

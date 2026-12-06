@@ -565,6 +565,32 @@ class TightPlannerTest(unittest.TestCase):
         with self.assertRaises(NoPath):
             Planner(_wall_grid([(1.6, 2.4)]), roomy_only).plan((1.0, 2.0), (5.0, 2.0))
 
+    def test_plans_through_a_gap_off_the_coarse_cells(self) -> None:
+        # 0.70 m, edges on odd 5 cm cells: no 10 cm cell centre is 0.315 m
+        # from both edges, but the 5 cm cells on the middle are.
+        gap = [(1.65, 2.35)]
+        planner = Planner(_wall_grid(gap))
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertAlmostEqual(self._crossing(path), 2.0, delta=0.05)
+        for x, y in path:
+            self.assertGreaterEqual(
+                planner.clearance_at(x, y), planner.config.tight_radius - 1e-6
+            )
+        with self.assertRaises(NoPath):
+            Planner(_wall_grid(gap), PlannerConfig(resolution=0.1)).plan(
+                (1.0, 2.0), (5.0, 2.0)
+            )
+
+    def test_remembered_obstacles_take_the_layer_grid(self) -> None:
+        planner = Planner(_wall_grid([(1.0, 3.0)]))
+        self.assertEqual(planner.layer_res, 0.1)
+        mask = np.zeros(planner.layer_shape, bool)
+        mask[20, 40] = True  # the 10 cm cell at (4.0..4.1, 2.0..2.1)
+        planner.set_layer(mask)
+        self.assertTrue(planner.near_layer(np.array([[4.05, 2.05]]), 0.0)[0])
+        self.assertFalse(planner.near_layer(np.array([[4.05, 2.35]]), 0.1)[0])
+        self.assertTrue(planner.near_layer(np.array([[4.05, 2.15]]), 0.1)[0])
+
     def test_rejects_a_gap_narrower_than_the_base(self) -> None:
         planner = Planner(_wall_grid([(1.75, 2.3)]))  # 0.55 m
         with self.assertRaises(NoPath):
@@ -712,11 +738,32 @@ class TightFollowerTest(unittest.TestCase):
         self.assertTrue(cmd.arrived)
         self.assertLess(max(abs(wrap_angle(y)) for y in yaws), math.radians(3))
 
-    def test_without_tight_stretches_it_turns_as_before(self) -> None:
-        follower = PathFollower([(0, 0), (2, 0)], math.pi / 2)
-        cmd = follower.command(Pose2D(0, 0, 0))
-        self.assertGreater(cmd.wz, 0.0)
+    def test_faces_the_way_it_drives_where_there_is_room(self) -> None:
+        # The goal heading is 90 degrees off the path. It drives forward,
+        # not sideways, and turns to the goal heading at the end.
+        cfg = DriveConfig()
+        cmd = PathFollower([(0, 0), (2, 0)], math.pi / 2).command(Pose2D(0, 0, 0))
         self.assertGreater(cmd.vx, 0.0)
+        self.assertAlmostEqual(cmd.vy, 0.0)
+        self.assertAlmostEqual(cmd.wz, 0.0)
+        # Facing across the path, it turns on the spot before it drives.
+        follower = PathFollower([(0, 0), (2, 0)], math.pi / 2)
+        cmd = follower.command(Pose2D(0, 0, math.pi / 2))
+        self.assertLess(cmd.wz, 0.0)
+        self.assertAlmostEqual(math.hypot(cmd.vx, cmd.vy), 0.0)
+        seen: list[tuple[float, float]] = []
+        follower = PathFollower([(0, 0), (2, 0)], math.pi / 2)
+        pose, cmd = _follow(
+            follower,
+            Pose2D(0, 0, 0.0),
+            on_step=lambda p, f: seen.append((f.progress, p.yaw)),
+        )
+        self.assertTrue(cmd.arrived)
+        self.assertLess(
+            abs(wrap_angle(pose.yaw - math.pi / 2)), math.radians(cfg.yaw_tolerance + 1)
+        )
+        early = [abs(yaw) for s, yaw in seen if s < 2.0 - cfg.face_until - 0.1]
+        self.assertLess(max(early), math.radians(cfg.yaw_tolerance + 1))
 
 
 class FollowerTest(unittest.TestCase):
@@ -970,8 +1017,10 @@ class SessionTest(_TempHome):
         lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=5)
         base = SimBase(START)
         # The obstacle monitor on its own: the remembered obstacles would
-        # route around the box before it gets close.
-        session = NavSession(m, MOUNT, config=NavConfig(remember_obstacles=False))
+        # route around the box before it gets close, and so would a replan.
+        session = NavSession(
+            m, MOUNT, config=NavConfig(remember_obstacles=False, replan_after=60.0)
+        )
         goal = world_to_map(Pose2D(4.5, 3.5, 0.0))
         states = []
 
@@ -984,6 +1033,30 @@ class SessionTest(_TempHome):
         self.assertIn(BLOCKED, states)
         # It stopped short of the box (box face at x=3.35).
         self.assertLess(base.pose.x, 3.35 - session.config.safety.half_length)
+
+    def test_drives_around_an_obstacle_it_stopped_for(self) -> None:
+        m = office_map()
+        world = office_world()
+        world.add_box(3.6, 3.5, 0.5, 0.5, 1.0)
+        lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=5)
+        base = SimBase(START)
+        # Without remembering the box from afar, the robot first notices it
+        # in its stop zone.
+        session = NavSession(m, MOUNT, config=NavConfig(remember_obstacles=False))
+        goal = world_to_map(Pose2D(4.5, 3.5, 0.0))
+        states: list[str] = []
+        hits: list[int] = []
+
+        def watch(k: int, s: NavSession) -> None:
+            if k == 0:
+                s.goto([goal])
+            states.append(s.status().state)
+            hits.append(footprint_hits(world, base.pose, s.config.safety))
+
+        st = _run(session, base, lidar, 400, on_step=watch)
+        self.assertIn(BLOCKED, states)
+        self.assertEqual(st.state, ARRIVED, st.message)
+        self.assertEqual(max(hits), 0)
 
     def test_keeps_its_distance_when_a_remembered_obstacle_blocks_the_only_way(
         self,
