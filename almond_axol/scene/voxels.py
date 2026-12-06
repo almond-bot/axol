@@ -80,12 +80,6 @@ class _Chunk:
     def n(self) -> int:
         return int(self.idx.shape[0])
 
-    def keep(self, mask: np.ndarray) -> None:
-        self.idx = self.idx[mask]
-        self.rgb = self.rgb[mask]
-        self.hits = self.hits[mask]
-        self.seen = self.seen[mask]
-
 
 @dataclass(frozen=True, slots=True)
 class IntegrateStats:
@@ -213,6 +207,13 @@ class ChunkedScene:
         self._version += 1
         self._dirty.discard(key)
         self._deleted.add(key)
+
+    def _drop_empty(self, key: tuple[int, int, int]) -> None:
+        """Drop a chunk whose cells were already taken off the count."""
+        if self._chunks.pop(key, None) is not None:
+            self._version += 1
+            self._dirty.discard(key)
+            self._deleted.add(key)
 
     def take_dirty(
         self,
@@ -345,10 +346,11 @@ class ChunkedScene:
         offs = np.r_[0, np.cumsum(old_n + added)]
         for j, (key, chunk) in enumerate(zip(keys, chunks, strict=True)):
             a, b = offs[j], offs[j + 1]
-            chunk.idx = e_idx[a:b]
-            chunk.rgb = e_rgb[a:b]
-            chunk.hits = e_hits[a:b]
-            chunk.seen = e_seen[a:b]
+            # Copies, so no chunk keeps the whole frame's buffer alive.
+            chunk.idx = e_idx[a:b].copy()
+            chunk.rgb = e_rgb[a:b].copy()
+            chunk.hits = e_hits[a:b].copy()
+            chunk.seen = e_seen[a:b].copy()
             self._bump(key, chunk, now_s)
 
     def _carve(
@@ -419,26 +421,42 @@ class ChunkedScene:
         n_carved = int(carve.sum())
         if not n_carved:
             return 0, 0, touched
-        removed = 0
+        # Write back only the chunks that lost hits, all at once: concatenate
+        # them, decrement, drop the dead cells, split the survivors back.
+        cid = np.repeat(np.arange(len(chunks)), counts)
+        hit_chunks = np.flatnonzero(np.bincount(cid[carve], minlength=len(chunks)))
+        sub = [chunks[j] for j in hit_chunks]
         offs = np.r_[0, np.cumsum(counts)]
-        for j, (key, chunk) in enumerate(zip(cks, chunks, strict=True)):
-            m = carve[offs[j] : offs[j + 1]]
-            if not m.any():
+        mask = np.concatenate([carve[offs[j] : offs[j + 1]] for j in hit_chunks])
+        hits = np.concatenate([c.hits for c in sub]).astype(np.int16)
+        hits[mask] -= self.carve_step
+        alive = hits > 0
+        sub_n = counts[hit_chunks]
+        kept_n = np.add.reduceat(
+            alive.astype(np.int64), np.r_[0, np.cumsum(sub_n)[:-1]]
+        )
+        removed = int(len(alive) - alive.sum())
+        idx = np.concatenate([c.idx for c in sub])
+        rgb = np.concatenate([c.rgb for c in sub])
+        seen = np.concatenate([c.seen for c in sub])
+        if removed:
+            idx, rgb, seen, hits = idx[alive], rgb[alive], seen[alive], hits[alive]
+        hits = hits.astype(np.uint8)
+        self._voxels -= removed
+        out = np.r_[0, np.cumsum(kept_n)]
+        for k, j in enumerate(hit_chunks):
+            key, chunk = cks[j], chunks[j]
+            lo, hi = out[k], out[k + 1]
+            if hi == lo:
+                self._drop_empty(key)
                 continue
-            hits = chunk.hits.astype(np.int16)
-            hits[m] -= self.carve_step
-            alive = hits > 0
-            chunk.hits = np.maximum(hits, 0).astype(np.uint8)
-            gone = int((~alive).sum())
-            if gone:
-                chunk.keep(alive)
-                self._voxels -= gone
-                removed += gone
-            if chunk.n == 0:
-                self._drop(key)
-            else:
-                self._bump(key, chunk, now_s)
-                touched.add(key)
+            # Copies, so no chunk keeps the whole frame's buffer alive.
+            chunk.idx = idx[lo:hi].copy()
+            chunk.rgb = rgb[lo:hi].copy()
+            chunk.hits = hits[lo:hi].copy()
+            chunk.seen = seen[lo:hi].copy()
+            self._bump(key, chunk, now_s)
+            touched.add(key)
         return n_carved, removed, touched
 
     def _evict(self) -> None:
