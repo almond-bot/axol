@@ -40,6 +40,9 @@ import { CameraColorSwitch } from "@/components/lidar/camera-color-switch"
 import { LidarControls } from "@/components/lidar/lidar-controls"
 import { MapToolbar } from "@/components/lidar/map-toolbar"
 import { NavControls } from "@/components/lidar/nav-controls"
+import { MapGuide } from "@/components/nav/map-guide"
+import { useNavController } from "@/components/nav/use-nav-controller"
+import { IDLE_NAV } from "@/lib/nav-ui"
 import { useLidarConfigured, useLidarStream } from "@/lib/lidar-stream"
 import {
   lidarStatusLine,
@@ -561,36 +564,22 @@ export default function JogWorkspace({
     map: lidarMap,
     mapStatus,
     send: sendMap,
+    navReplies,
   } = useLidarStream(lidarAvailable && lidarOn, 12000, {
     map: mapOn,
     color: lidarSettings.cameraColor,
   })
   const lidarMount = lidarStatus.mount
-  // Driving to goals on a saved map: the next click on the map picks one.
+  // Driving to places on a saved map: pins, tools and the panel share one controller.
   const nav = lidarAvailable && lidarOn && mapOn ? (mapStatus?.nav ?? null) : null
-  const [pickRequested, setPickRequested] = useState(false)
-  const picking = pickRequested && nav !== null && nav.driveBlocker === null
-  // A picked goal waits for Start driving; until then each click moves it.
-  const [draftGoal, setDraftGoal] = useState<{ x: number; y: number } | null>(null)
-  const pickGoal = useCallback((x: number, y: number) => setDraftGoal({ x, y }), [])
-  const cancelGoal = useCallback(() => {
-    setDraftGoal(null)
-    setPickRequested(false)
-  }, [])
-  const startGoal = useCallback(() => {
-    if (draftGoal) sendMap({ type: "nav-goto", x: draftGoal.x, y: draftGoal.y })
-    setDraftGoal(null)
-    setPickRequested(false)
-  }, [draftGoal, sendMap])
-  const shownDraft = picking ? draftGoal : null
-  useEffect(() => {
-    if (!picking) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") cancelGoal()
-    }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [picking, cancelGoal])
+  const navCtl = useNavController({
+    nav: nav ?? IDLE_NAV,
+    send: sendMap,
+    replies: navReplies,
+    robotYaw: () => (lidarMap.pose ? Math.atan2(lidarMap.pose.m[4], lidarMap.pose.m[0]) : null),
+  })
+  const navLayer = nav ? navCtl.layer : null
+  const placing = navLayer !== null && navLayer.tool !== "select"
   const jogLidar = useMemo(
     () =>
       lidarAvailable && lidarOn
@@ -599,23 +588,10 @@ export default function JogWorkspace({
             settings: lidarSettings,
             mount: lidarMount,
             map: mapOn ? lidarMap : null,
-            picking,
-            onPick: pickGoal,
-            draftGoal: shownDraft,
+            nav: navLayer,
           }
         : null,
-    [
-      lidarAvailable,
-      lidarOn,
-      lidarCloud,
-      lidarSettings,
-      lidarMount,
-      mapOn,
-      lidarMap,
-      picking,
-      pickGoal,
-      shownDraft,
-    ]
+    [lidarAvailable, lidarOn, lidarCloud, lidarSettings, lidarMount, mapOn, lidarMap, navLayer]
   )
   const lidarLine = lidarStatusLine(lidarStatus)
   const mapLine = mapStatusLine(mapStatus)
@@ -882,7 +858,7 @@ export default function JogWorkspace({
             className={cn(
               "relative",
               running ? "h-[clamp(420px,72vh,1000px)]" : "h-[clamp(420px,64vh,680px)]",
-              picking && "cursor-crosshair"
+              placing && "cursor-crosshair"
             )}
           >
             <Suspense
@@ -1018,19 +994,8 @@ export default function JogWorkspace({
                   {mapOn && (
                     <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
                   )}
-                  {nav && (
-                    <NavControls
-                      nav={nav}
-                      send={sendMap}
-                      picking={picking}
-                      onPickingChange={(on) => (on ? setPickRequested(true) : cancelGoal())}
-                      draftGoal={shownDraft}
-                      onStartGoal={startGoal}
-                    />
-                  )}
-                  {mapOn && canDrive && mapStatus && !mapStatus.source && (
-                    <p className="text-xs text-white/45">To drive to goals, pick a saved map.</p>
-                  )}
+                  {nav && <NavControls ctl={navCtl} />}
+                  {mapOn && canDrive && !nav && <MapGuide mapStatus={mapStatus} />}
                 </div>
               )}
               {lidarOn && (
