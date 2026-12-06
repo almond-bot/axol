@@ -340,9 +340,13 @@ def read(
             still_corners[key].append(
                 _corner_record(key, stamp, detection, kind, placement)
             )
-            if board.usable(detection):
+            joints = joints_at(stamp)
+            # A view without a finite reading of every joint can't be placed
+            # through the arm: leave it out rather than carry NaNs into the
+            # fit and the checks.
+            if board.usable(detection) and all(map(math.isfinite, joints.values())):
                 still_frames[key].append(
-                    Frame(key, stamp, detection, joints_at(stamp), kind, placement)
+                    Frame(key, stamp, detection, joints, kind, placement)
                 )
         if in_head:
             if head_phase[i] != current:

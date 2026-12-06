@@ -548,6 +548,28 @@ class ProcedureTest(unittest.TestCase):
         self.assertLess(cross["cross_p95_px"], 0.05)
         self.assertLess(cross["epipolar_p95_px"], 0.05)
 
+    def test_a_view_without_joint_readings_doesnt_break_the_placements(
+        self,
+    ) -> None:
+        import dataclasses
+
+        from almond_axol.camera_calibration.checks import Rig, placements
+
+        rig = Rig(self.tree, self.truth, self.stereo)
+        want = placements(rig, self.recording, self.board)
+        frames = {k: list(v) for k, v in self.recording.frames.items()}
+        good = frames["right_wrist"][0]
+        frames["right_wrist"].append(
+            dataclasses.replace(
+                good, joints={n: float("nan") for n in good.joints}, stamp_ns=10_000
+            )
+        )
+        recording = dataclasses.replace(self.recording, frames=frames)
+        got = placements(rig, recording, self.board)
+        self.assertEqual(set(got), set(want))
+        for placement, pose in got.items():
+            np.testing.assert_allclose(pose, want[placement], atol=1e-6)
+
     def test_a_wrong_mount_shows_in_the_errors(self) -> None:
         from almond_axol.camera_calibration.checks import Rig, camera_errors, placements
 

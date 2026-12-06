@@ -217,7 +217,13 @@ def placements(
         for frame in recording.frames.get(key, []):
             if frame.phase == "table":
                 groups.setdefault(frame.placement, []).append(frame)
-    for placement, frames in groups.items():
+    for placement, seen in groups.items():
+        # A view whose camera pose isn't finite (a joint reading missing)
+        # places the board nowhere: it would turn the average and the fit
+        # into NaNs.
+        frames = [
+            f for f in seen if np.all(np.isfinite(rig.camera(f.camera, f.joints)))
+        ]
         guesses = []
         for frame in frames:
             pose = board_pose(recording.lenses[frame.camera], board, frame)
