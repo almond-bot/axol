@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Euler, Quaternion, Vector3 } from "three"
 import {
+  armOwner,
+  armOwnerLabel,
+  headsetSummary,
+  parseHeadsetState,
   cancelJogMove,
   combineHold,
   describePlanError,
@@ -436,5 +440,60 @@ describe("jog API client", () => {
     })
     await expect(executeJogPlan(4)).rejects.toThrow("That plan is out of date")
     expect((await cancelJogMove()).stopped).toBe(true)
+  })
+})
+
+describe("headset state", () => {
+  const headset = (patch: Record<string, unknown> = {}) =>
+    parseHeadsetState({
+      connected: true,
+      engaged: { left: false, right: false },
+      owner: "none",
+      poseAgeMs: 20,
+      view: "full",
+      ...patch,
+    })!
+
+  it("parses what the session sends, with safe defaults", () => {
+    expect(parseHeadsetState(null)).toBeNull()
+    expect(parseHeadsetState({ owner: "robot", view: "odd" })).toEqual({
+      connected: false,
+      engaged: { left: false, right: false },
+      owner: "none",
+      poseAgeMs: null,
+      view: "full",
+    })
+  })
+
+  it("reads the arm owner from the state or its headset part", () => {
+    expect(armOwner(null)).toBe("none")
+    expect(armOwner({ running: true, owner: "page" })).toBe("page")
+    expect(armOwner({ running: true, headset: headset({ owner: "headset" }) })).toBe("headset")
+  })
+
+  it("puts each headset state in words with a next step", () => {
+    expect(headsetSummary(null)).toMatchObject({ tone: "off", label: "Not connected" })
+    expect(headsetSummary(headset({ view: "controllers" }))).toMatchObject({
+      tone: "idle",
+      label: "Controllers only",
+      next: "To drive the arms, hold both grips.",
+    })
+    expect(headsetSummary(headset({ engaged: { left: true, right: true } }))).toMatchObject({
+      tone: "driving",
+      label: "Driving both arms",
+      next: "To use this page, release both grips.",
+    })
+    expect(headsetSummary(headset({ engaged: { left: false, right: true } })).label).toBe(
+      "Driving right arm"
+    )
+    expect(headsetSummary(headset({ poseAgeMs: 5000 })).tone).toBe("stale")
+  })
+
+  it("names who drives each arm", () => {
+    const driving = headset({ owner: "headset", engaged: { left: true, right: false } })
+    expect(armOwnerLabel("left", "headset", driving)).toBe("Headset")
+    expect(armOwnerLabel("right", "headset", driving)).toBe("Held by headset")
+    expect(armOwnerLabel("left", "page", null)).toBe("This page")
+    expect(armOwnerLabel("left", "none", null)).toBe("Free")
   })
 })

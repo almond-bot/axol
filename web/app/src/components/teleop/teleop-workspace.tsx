@@ -1,7 +1,10 @@
 /**
- * Jog's workspace: the 3D view, the telemetry and the controls. The control
- * panel's operation screen wraps it in the same header, checklist and run
- * details as every other operation, and starts and stops the run.
+ * Teleop's workspace: the headset card, the 3D view (robot, lidar map and
+ * scan, fused RGB-D scene), the camera feeds, the telemetry and the
+ * controls. The control panel's operation screen wraps it in the same
+ * header, checklist and run details as every other operation, and starts
+ * and stops the run. On an older host it is the Jog page: no headset card
+ * and no scene.
  */
 
 import {
@@ -9,6 +12,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -19,11 +23,15 @@ import {
   ArrowUp,
   ChevronDown,
   CircleQuestionMark,
+  Crosshair,
+  Eraser,
   Gamepad2,
   Hand,
   House,
   Loader2,
   Move3d,
+  OctagonX,
+  Pause,
   Play,
   RotateCcw,
   RotateCw,
@@ -35,7 +43,6 @@ import { Button } from "@/components/ui/button"
 import { Card, CardHeader, CardTitle } from "@/components/ui/card"
 import { Select, SelectOption } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
-import { Switch } from "@/components/ui/switch"
 import { CameraColorSwitch } from "@/components/lidar/camera-color-switch"
 import { LidarControls } from "@/components/lidar/lidar-controls"
 import { MapToolbar } from "@/components/lidar/map-toolbar"
@@ -43,7 +50,7 @@ import { NavControls } from "@/components/lidar/nav-controls"
 import { MapGuide } from "@/components/nav/map-guide"
 import { useNavController } from "@/components/nav/use-nav-controller"
 import { IDLE_NAV } from "@/lib/nav-ui"
-import { useLidarConfigured, useLidarStream } from "@/lib/lidar-stream"
+import { useLidarStream } from "@/lib/lidar-stream"
 import {
   lidarStatusLine,
   loadLidarSettings,
@@ -52,10 +59,16 @@ import {
 } from "@/lib/lidar"
 import { mapStatusLine } from "@/lib/lidar-map"
 import { CameraFeeds } from "@/components/camera-feeds"
+import { HeadsetCard } from "@/components/teleop/headset-card"
+import type { ScenePick } from "@/components/teleop/scene-layer"
+import { sceneStatusLine, useSceneStream } from "@/lib/scene-stream"
+import type { SceneAge } from "@/lib/scene-cloud"
+import { graspFromHit, type GraspApproach } from "@/lib/grasp"
 import type { SimRobot } from "@/components/sim-robot-picker"
 import { useToast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
 import {
+  armOwner,
   cancelJogMove,
   combineHold,
   describePlanError,
@@ -87,6 +100,7 @@ import {
 import { useHeldRobot, type HostRobot } from "@/lib/held-robot"
 import { nudgePose, rpyDegrees } from "@/lib/jog-pose"
 import {
+  apiUrl,
   parseAxolModel,
   parseGripper,
   parseJellyDesign,
@@ -97,7 +111,7 @@ import {
   type SessionInfo,
 } from "@/lib/supervisor"
 
-const JogViewer = lazy(() => import("@/components/jog/jog-viewer"))
+const TeleopViewer = lazy(() => import("@/components/teleop/teleop-viewer"))
 
 const JOINT_LABELS = [
   "Shoulder 1",
@@ -117,14 +131,107 @@ const JOG_AXES = [
 
 type Mode = "sim" | "hardware"
 
-const JOG_MAP_KEY = "axolJogShowMap"
-
-function loadJogMap(): boolean {
+/**
+ * A remembered choice, read once from its Teleop key, or moved over from
+ * the key the Jog page used.
+ */
+function loadSetting(key: string, oldKey?: string): string | null {
   try {
-    return localStorage.getItem(JOG_MAP_KEY) === "1"
+    const value = localStorage.getItem(key)
+    if (value !== null || !oldKey) return value
+    const old = localStorage.getItem(oldKey)
+    if (old !== null) {
+      localStorage.setItem(key, old)
+      localStorage.removeItem(oldKey)
+    }
+    return old
   } catch {
-    return false
+    // Storage can be blocked: the choice lasts until reload.
+    return null
   }
+}
+
+function saveSetting(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // A remembered choice is a convenience.
+  }
+}
+
+const MAP_KEY = "axolTeleopShowMap"
+const SCAN_KEY = "axolTeleopShowScan"
+const SCENE_KEY = "axolTeleopShowScene"
+const SCENE_AGE_KEY = "axolTeleopSceneAge"
+const FRUSTA_KEY = "axolTeleopShowFrusta"
+
+const loadFlag = (key: string, fallback: boolean, oldKey?: string) => {
+  const v = loadSetting(key, oldKey)
+  return v === null ? fallback : v === "1"
+}
+
+function loadSceneAge(): SceneAge {
+  const v = loadSetting(SCENE_AGE_KEY)
+  return v === "live" || v === "minute" || v === "all" ? v : "all"
+}
+
+const SCENE_AGES: { value: SceneAge; label: string }[] = [
+  { value: "live", label: "Live" },
+  { value: "minute", label: "Last minute" },
+  { value: "all", label: "All" },
+]
+
+/**
+ * Whether the host has a lidar set up. Asked again when a run starts or
+ * stops: a sim run brings its own simulated lidar.
+ */
+function useLidarConfiguredNow(running: boolean): boolean | null {
+  const [configured, setConfigured] = useState<{ running: boolean; value: boolean } | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    fetch(apiUrl("/api/lidar/status"))
+      .then((r) => (r.ok ? r.json() : { configured: false }))
+      .then((body: { configured?: unknown }) => {
+        if (!cancelled) setConfigured({ running, value: body.configured === true })
+      })
+      .catch(() => {
+        if (!cancelled) setConfigured({ running, value: false })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [running])
+  return configured?.value ?? null
+}
+
+/** A toggle for one layer of the 3D view. */
+function LayerChip({
+  label,
+  on,
+  onChange,
+  title,
+}: {
+  label: string
+  on: boolean
+  onChange: (on: boolean) => void
+  title?: string
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={on}
+      title={title}
+      onClick={() => onChange(!on)}
+      className={cn(
+        "rounded-full border px-2.5 py-1 text-xs transition-colors",
+        on
+          ? "border-[#eff483]/50 bg-[#eff483]/15 text-[#eff483]"
+          : "border-white/15 text-white/55 hover:border-white/30 hover:text-white/80"
+      )}
+    >
+      {label}
+    </button>
+  )
 }
 
 type Edits = { epoch: string; poses: Partial<Record<JogArm, JogPose>> }
@@ -394,15 +501,17 @@ function RobotStatus({
   )
 }
 
-export default function JogWorkspace({
+export default function TeleopWorkspace({
   session: jogSession,
   sim,
   simRobot,
   hostRobot: hostRobotNow,
   video,
   jellyStatus = null,
+  headsetSupported = true,
+  sceneAvailable = false,
 }: {
-  /** The live Jog run, or null while none is. */
+  /** The live Teleop run (Jog on an older host), or null while none is. */
   session: SessionInfo | null
   /** Whether the live run, or the next one, is in sim. */
   sim: boolean
@@ -415,6 +524,10 @@ export default function JogWorkspace({
   /** Jelly's idle links, polled by the control panel: the lift height while
    *  no run has the lift. */
   jellyStatus?: JellyStatus | null
+  /** The host's Teleop runs the headset too (false: the Jog page of an older host). */
+  headsetSupported?: boolean
+  /** The host builds the 3D scene from its depth cameras. */
+  sceneAvailable?: boolean
 }) {
   const toast = useToast()
   const [busy, setBusy] = useState<string | null>(null)
@@ -474,7 +587,13 @@ export default function JogWorkspace({
   }, [driveSpeed, arm, jogFrame, jogSpeed])
   useEffect(() => pushHold(), [pushHold])
 
-  const { state, error: linkError, preview, requestPreview } = useJogLink(true, holdRef)
+  const {
+    state,
+    connected: linkConnected,
+    error: linkError,
+    preview,
+    requestPreview,
+  } = useJogLink(true, holdRef)
 
   // Let go of everything when the window loses focus: a missed pointer-up
   // must never leave the base, lift or an arm running.
@@ -543,21 +662,35 @@ export default function JogWorkspace({
     [running, state, knownLift]
   )
 
-  // The live lidar scan around the base, on a real robot that has one.
-  const lidarConfigured = useLidarConfigured()
-  const lidarAvailable = viewMode === "hardware" && lidarConfigured === true
-  const [lidarOn, setLidarOn] = useState(true)
+  // The live lidar scan around the base, on a robot that has one (a sim
+  // run on the parcel Jelly simulates one).
+  const lidarConfigured = useLidarConfiguredNow(running)
+  const lidarAvailable =
+    lidarConfigured === true && (viewMode === "hardware" || sessionMode === "sim")
+  const [scanOn, setScanOn] = useState(() => loadFlag(SCAN_KEY, true))
   const [lidarSettings, setLidarSettings] = useState<LidarSettings>(loadLidarSettings)
   // The lidar map around the robot, to build one while you drive.
-  const [mapOn, setMapOn] = useState(loadJogMap)
+  const [mapOn, setMapOn] = useState(() => loadFlag(MAP_KEY, false, "axolJogShowMap"))
   const toggleMap = (on: boolean) => {
     setMapOn(on)
-    try {
-      localStorage.setItem(JOG_MAP_KEY, on ? "1" : "0")
-    } catch {
-      // Private mode or blocked storage: the choice lasts until reload.
-    }
+    saveSetting(MAP_KEY, on ? "1" : "0")
   }
+  const toggleScan = (on: boolean) => {
+    setScanOn(on)
+    saveSetting(SCAN_KEY, on ? "1" : "0")
+  }
+
+  // The fused RGB-D scene from the depth cameras, on a host that builds one.
+  const [sceneOn, setSceneOn] = useState(() => loadFlag(SCENE_KEY, true))
+  const [sceneAge, setSceneAge] = useState<SceneAge>(loadSceneAge)
+  const [frustaOn, setFrustaOn] = useState(() => loadFlag(FRUSTA_KEY, true))
+  const sceneWanted = headsetSupported && sceneAvailable && sceneOn
+  const scene = useSceneStream(sceneWanted)
+  const sceneFrame = scene.status?.frame ?? "base"
+  const sceneLine = sceneStatusLine(scene)
+  // On the lidar map, the scene needs the map's pose even with the map hidden.
+  const sceneNeedsMap = sceneWanted && sceneFrame === "map"
+  const lidarOn = scanOn || mapOn || sceneNeedsMap
   const {
     cloud: lidarCloud,
     status: lidarStatus,
@@ -566,12 +699,12 @@ export default function JogWorkspace({
     send: sendMap,
     navReplies,
   } = useLidarStream(lidarAvailable && lidarOn, 12000, {
-    map: mapOn,
+    map: mapOn || sceneNeedsMap,
     color: lidarSettings.cameraColor,
   })
   const lidarMount = lidarStatus.mount
   // Driving to places on a saved map: pins, tools and the panel share one controller.
-  const nav = lidarAvailable && lidarOn && mapOn ? (mapStatus?.nav ?? null) : null
+  const nav = lidarAvailable && mapOn ? (mapStatus?.nav ?? null) : null
   const navCtl = useNavController({
     nav: nav ?? IDLE_NAV,
     send: sendMap,
@@ -587,11 +720,24 @@ export default function JogWorkspace({
             cloud: lidarCloud,
             settings: lidarSettings,
             mount: lidarMount,
-            map: mapOn ? lidarMap : null,
+            map: mapOn || sceneNeedsMap ? lidarMap : null,
             nav: navLayer,
+            showMap: mapOn,
+            showScan: scanOn,
           }
         : null,
-    [lidarAvailable, lidarOn, lidarCloud, lidarSettings, lidarMount, mapOn, lidarMap, navLayer]
+    [
+      lidarAvailable,
+      lidarOn,
+      lidarCloud,
+      lidarSettings,
+      lidarMount,
+      mapOn,
+      sceneNeedsMap,
+      scanOn,
+      lidarMap,
+      navLayer,
+    ]
   )
   const lidarLine = lidarStatusLine(lidarStatus)
   const mapLine = mapStatusLine(mapStatus)
@@ -698,7 +844,23 @@ export default function JogWorkspace({
   const previewError = shownPreview ? describePlanError(shownPreview) : null
   const liftState = state?.lift ?? null
   const baseState = state?.base ?? null
-  const canMoveArm = ready && Boolean(state?.hasArms) && !executing
+  // The headset drives the arms while either grip is held: the page's arm
+  // controls wait until both are released.
+  const owner = running ? armOwner(state) : "none"
+  const headset = running ? (state?.headset ?? null) : null
+  const headsetDriving = owner === "headset"
+  const canMoveArm = ready && Boolean(state?.hasArms) && !executing && !headsetDriving
+  // The gripper the view follows while the headset drives: the selected
+  // arm's if it is engaged, else the other.
+  const followArm: JogArm | null = !headsetDriving
+    ? null
+    : headset?.engaged[arm]
+      ? arm
+      : headset?.engaged.left
+        ? "left"
+        : headset?.engaged.right
+          ? "right"
+          : null
   const armLimited = Boolean(state?.armJog?.[arm]?.limited)
   const canDrive = running && Boolean(baseState)
   const canLift = running && Boolean(liftState)
@@ -710,27 +872,104 @@ export default function JogWorkspace({
   // The controls, one tab at a time. The keyboard and a controller work on
   // every tab. The lift and the base only exist on Axol on Jelly.
   const controlTabs: { key: ControlTab; label: string }[] = [
-    { key: "arm", label: "Arm move" },
-    { key: "jog", label: "Jog gripper" },
+    { key: "arm", label: "Arm" },
+    { key: "jog", label: "Jog" },
     ...(robotModel === "mobile"
       ? [
           { key: "lift" as const, label: "Lift" },
           { key: "drive" as const, label: "Drive" },
         ]
       : []),
+    // Driving to places needs the lidar and a saved map.
+    ...(nav ? [{ key: "navigate" as const, label: "Navigate" }] : []),
   ]
   const [tab, setTab] = useState<ControlTab>(loadControlTab)
   const shownTab = controlTabs.some((t) => t.key === tab) ? tab : "arm"
   // Driving the base: the arms can't be moved, so the 3D view drops their controls.
-  const driving = shownTab === "drive"
+  const driving = shownTab === "drive" || shownTab === "navigate"
   const selectTab = (next: ControlTab) => {
+    // A map tool (Go here, Add waypoint, Set position) belongs to the Navigate tab.
+    if (next !== "navigate") navCtl.cancel()
     setTab(next)
-    try {
-      localStorage.setItem(CONTROL_TAB_KEY, next)
-    } catch {
-      // A remembered tab is a convenience.
-    }
+    saveSetting(CONTROL_TAB_KEY, next)
   }
+
+  // Picking on the scene (Arm tab): click a point, and the target moves to
+  // a gripper pose that comes in along the surface or from above.
+  const [pickOn, setPickOn] = useState(false)
+  const [picked, setPicked] = useState<{ epoch: string; arm: JogArm; hit: ScenePick } | null>(null)
+  const [approach, setApproach] = useState<GraspApproach>("above")
+  const [reach, setReach] = useState<"approach" | "grasp">("approach")
+  const sceneShown = sceneWanted && scene.link === "open"
+  const scenePicking = pickOn && sceneShown && shownTab === "arm" && canMoveArm
+  const shownPick = picked?.epoch === epoch && picked.arm === arm ? picked.hit : null
+  const aimAtPick = (
+    hit: ScenePick,
+    how: GraspApproach = approach,
+    where: "approach" | "grasp" = reach
+  ) => {
+    const tip = tips?.[arm]?.quaternion ?? [0, 0, 0, 1]
+    const grasp = graspFromHit(hit.point, hit.normal, tip, hit.T_torso_scene, { approach: how })
+    changeTarget(where === "grasp" ? grasp.grasp : grasp.approach)
+  }
+  const onScenePick = (hit: ScenePick) => {
+    setPicked({ epoch, arm, hit })
+    aimAtPick(hit)
+  }
+  const teleopScene = sceneShown
+    ? {
+        cloud: scene.cloud,
+        stream: scene.stream,
+        frame: sceneFrame,
+        age: sceneAge,
+        frusta: frustaOn,
+        picking: scenePicking,
+        marker: shownPick,
+        onPick: onScenePick,
+      }
+    : null
+
+  // Stop everything that moves on its own: an arm move and a drive to a goal.
+  // Held controls stop when they are let go.
+  const stopMotion = () => {
+    if (executing) cancel()
+    if (navCtl.driving) navCtl.stop()
+    navCtl.cancel()
+    setPickOn(false)
+  }
+  const keyActions = useRef({ stopMotion, execute: () => {}, canExecute: false })
+  useLayoutEffect(() => {
+    keyActions.current = {
+      stopMotion,
+      execute,
+      canExecute: Boolean(plan) && canMoveArm && !busy && shownTab === "arm",
+    }
+  })
+  // Esc stops, Space executes the planned move. A focused field, button or
+  // menu keeps its own keys.
+  useEffect(() => {
+    if (!running) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return
+      if (event.key === "Escape") {
+        keyActions.current.stopMotion()
+        return
+      }
+      const target = event.target
+      const owned =
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.closest(
+            "input, textarea, select, button, a, [role=slider], [role=listbox], [role=menu], [role=combobox], [role=tab]"
+          ) !== null)
+      if (event.code === "Space" && !owned && keyActions.current.canExecute) {
+        event.preventDefault()
+        keyActions.current.execute()
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [running])
   const [helpOpen, setHelpOpen] = useState(false)
 
   // Drive the base and the lift from the keyboard: W A S D move, the left
@@ -823,6 +1062,7 @@ export default function JogWorkspace({
   // Problems with a live run: the page lost its link to Jog, or the IK
   // solver failed. Start and stop errors show like any operation's.
   const runProblem = jogSession ? (state?.solverError ?? linkError) : null
+  const lostLink = Boolean(jogSession) && running && !linkConnected
   // Live camera feeds, shown beside the 3D view while jogging the robot.
   const showCameras = running && sessionMode === "hardware"
 
@@ -838,10 +1078,32 @@ export default function JogWorkspace({
       )}
       {!jogSession && !sim && (
         <p className="text-sm text-white/50">
-          On the robot, the arms hold their pose when jogging starts and move only when you press{" "}
-          <strong className="text-white/80">Execute</strong>. The lift and base move only while you
-          hold their controls.
+          On the robot, the arms hold their pose when {headsetSupported ? "Teleop" : "Jog"} starts.
+          They move when you press <strong className="text-white/80">Execute move</strong> or hold a
+          jog button{headsetSupported ? ", or hold both grips on the headset controllers" : ""}. The
+          lift and base move only while you hold their controls.
         </p>
+      )}
+
+      {(headsetSupported || running) && (
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-stretch">
+          {headsetSupported && (
+            <div className="min-w-0 flex-1">
+              <HeadsetCard headset={headset} owner={owner} running={running} />
+            </div>
+          )}
+          {running && (
+            <Button
+              variant="destructive"
+              size="lg"
+              onClick={stopMotion}
+              className="h-auto min-h-11 lg:w-44"
+              title="Stop an arm move or a drive to a goal. Held controls stop when you let go."
+            >
+              <OctagonX /> Stop motion <Kbd>Esc</Kbd>
+            </Button>
+          )}
+        </div>
       )}
 
       {/* One grid in every layout, so the 3D view keeps its state when the
@@ -858,7 +1120,7 @@ export default function JogWorkspace({
             className={cn(
               "relative",
               running ? "h-[clamp(420px,72vh,1000px)]" : "h-[clamp(420px,64vh,680px)]",
-              placing && "cursor-crosshair"
+              (placing || scenePicking) && "cursor-crosshair"
             )}
           >
             <Suspense
@@ -868,7 +1130,7 @@ export default function JogWorkspace({
                 </div>
               }
             >
-              <JogViewer
+              <TeleopViewer
                 key={`${robotModel}:${gripper}:${jelly}`}
                 robotModel={robotModel}
                 gripper={gripper}
@@ -882,8 +1144,25 @@ export default function JogWorkspace({
                 onSelectArm={selectArm}
                 lidar={jogLidar}
                 armControls={!driving}
+                scene={teleopScene}
+                followArm={followArm}
               />
             </Suspense>
+            {scenePicking && (
+              <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
+                <span className="flex items-center gap-2 rounded-full border border-[#eff483]/40 bg-black/70 px-3 py-1.5 text-xs text-[#eff483]">
+                  <Crosshair className="size-3.5" /> Click a point on the scene to aim the {arm}{" "}
+                  gripper there.
+                </span>
+              </div>
+            )}
+            {lostLink && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+                <span className="flex items-center gap-2 rounded-full border border-amber-400/30 bg-black/70 px-3 py-1.5 text-xs text-amber-200">
+                  <Loader2 className="size-3.5 animate-spin" /> Reconnecting to the robot…
+                </span>
+              </div>
+            )}
             {running && !ready && (
               <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
                 <span className="flex items-center gap-2 rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
@@ -894,7 +1173,7 @@ export default function JogWorkspace({
             {!running && (
               <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
                 <span className="rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
-                  Press Start to jog.
+                  Press Start to drive Axol.
                 </span>
               </div>
             )}
@@ -944,26 +1223,134 @@ export default function JogWorkspace({
               </span>
             )}
           </div>
-          {lidarAvailable && (
+          {(lidarAvailable || (headsetSupported && sceneAvailable)) && (
             <div className="flex flex-col gap-3 border-t border-white/10 px-4 py-3">
-              <div className="flex items-center gap-3 text-xs text-white/55">
-                <Switch checked={lidarOn} onChange={setLidarOn} aria-label="Show lidar" />
-                <span>Show lidar</span>
-                {lidarOn && (
-                  <span
-                    className={cn(
-                      "ml-auto text-right",
-                      lidarLine.tone === "bad"
-                        ? "text-amber-300"
-                        : "font-mono text-[0.65rem] text-white/40"
+              <div
+                role="group"
+                aria-label="Layers"
+                className="flex flex-wrap items-center gap-2 text-xs text-white/55"
+              >
+                <span className="text-[11px] tracking-wide text-white/40 uppercase">Layers</span>
+                {lidarAvailable && (
+                  <>
+                    <LayerChip
+                      label="Scan"
+                      on={scanOn}
+                      onChange={toggleScan}
+                      title="What the lidar sees now"
+                    />
+                    <LayerChip
+                      label="Map"
+                      on={mapOn}
+                      onChange={toggleMap}
+                      title="Build a map as you drive, or find the robot on a saved map"
+                    />
+                  </>
+                )}
+                {headsetSupported && sceneAvailable && (
+                  <>
+                    <LayerChip
+                      label="Scene"
+                      on={sceneOn}
+                      onChange={(on) => {
+                        setSceneOn(on)
+                        saveSetting(SCENE_KEY, on ? "1" : "0")
+                        if (!on) setPickOn(false)
+                      }}
+                      title="The 3D scene built from the depth cameras"
+                    />
+                    {sceneOn && (
+                      <>
+                        <LayerChip
+                          label="Cameras"
+                          on={frustaOn}
+                          onChange={(on) => {
+                            setFrustaOn(on)
+                            saveSetting(FRUSTA_KEY, on ? "1" : "0")
+                          }}
+                          title="Where each depth camera looks"
+                        />
+                        <label className="ml-auto flex items-center gap-2">
+                          Scene age
+                          <Select
+                            aria-label="Scene age"
+                            className="h-7 w-32 text-xs"
+                            value={sceneAge}
+                            onChange={(event) => {
+                              const next = event.target.value as SceneAge
+                              setSceneAge(next)
+                              saveSetting(SCENE_AGE_KEY, next)
+                            }}
+                          >
+                            {SCENE_AGES.map((a) => (
+                              <SelectOption key={a.value} value={a.value} label={a.label} />
+                            ))}
+                          </Select>
+                        </label>
+                      </>
                     )}
-                  >
-                    {lidarLine.text}
-                  </span>
+                  </>
                 )}
               </div>
-              {lidarOn && (
+              {headsetSupported && sceneAvailable && sceneOn && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span
+                    data-testid="scene-status"
+                    className={cn(
+                      "flex items-center gap-1.5",
+                      sceneLine.tone === "bad"
+                        ? "text-amber-300"
+                        : sceneLine.tone === "ok"
+                          ? "text-white/55"
+                          : "text-white/45"
+                    )}
+                  >
+                    {sceneLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
+                    {sceneLine.text}
+                  </span>
+                  {sceneShown && scene.status && scene.status.state !== "off" && (
+                    <span className="ml-auto flex gap-1.5">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => scene.stream.pause(scene.status?.state !== "paused")}
+                        title="Stop adding to the scene, or start again"
+                      >
+                        {scene.status.state === "paused" ? <Play /> : <Pause />}
+                        {scene.status.state === "paused" ? "Resume scene" : "Pause scene"}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => {
+                          scene.stream.reset()
+                          setPicked(null)
+                        }}
+                        title="Forget the scene and build it again from what the cameras see now"
+                      >
+                        <Eraser /> Clear scene
+                      </Button>
+                    </span>
+                  )}
+                </div>
+              )}
+              {lidarAvailable && scanOn && (
                 <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-3 text-xs text-white/55">
+                    <span>Scan</span>
+                    <span
+                      className={cn(
+                        "ml-auto text-right",
+                        lidarLine.tone === "bad"
+                          ? "text-amber-300"
+                          : "font-mono text-[0.65rem] text-white/40"
+                      )}
+                    >
+                      {lidarLine.text}
+                    </span>
+                  </div>
                   <CameraColorSwitch
                     checked={lidarSettings.cameraColor}
                     onChange={(on) => {
@@ -973,32 +1360,27 @@ export default function JogWorkspace({
                     }}
                     status={lidarStatus.color}
                   />
-                  <label
-                    className="flex items-center gap-3 text-xs text-white/55"
-                    title="Build a map as you drive, or find the robot on a saved map"
-                  >
-                    <Switch checked={mapOn} onChange={toggleMap} aria-label="Show map" />
-                    Show map
-                    {mapOn && (
-                      <span
-                        className={cn(
-                          "ml-auto flex items-center gap-1 text-right",
-                          mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
-                        )}
-                      >
-                        {mapLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
-                        {mapLine.text}
-                      </span>
-                    )}
-                  </label>
-                  {mapOn && (
-                    <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
-                  )}
-                  {nav && <NavControls ctl={navCtl} />}
-                  {mapOn && canDrive && !nav && <MapGuide mapStatus={mapStatus} />}
                 </div>
               )}
-              {lidarOn && (
+              {lidarAvailable && mapOn && (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-3 text-xs text-white/55">
+                    <span>Map</span>
+                    <span
+                      className={cn(
+                        "ml-auto flex items-center gap-1 text-right",
+                        mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
+                      )}
+                    >
+                      {mapLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
+                      {mapLine.text}
+                    </span>
+                  </div>
+                  <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
+                  {canDrive && !nav && <MapGuide mapStatus={mapStatus} />}
+                </div>
+              )}
+              {lidarAvailable && (scanOn || mapOn) && (
                 <LidarControls
                   settings={lidarSettings}
                   onChange={(next) => {
@@ -1077,11 +1459,75 @@ export default function JogWorkspace({
             )}
             {helpOpen && <ControlsHelp gamepad={gamepad} />}
 
-            {shownTab === "arm" && (
-              <div role="tabpanel" aria-label="Arm move" className="flex flex-col gap-4">
+            {headsetDriving && (shownTab === "arm" || shownTab === "jog") && (
+              <p
+                role="status"
+                data-testid="headset-driving"
+                className="rounded-lg border border-[#eff483]/30 bg-[#eff483]/[0.06] px-3 py-2 text-xs text-[#eff483]"
+              >
+                The headset is driving the arms. Release both grips to use this page.
+              </p>
+            )}
+
+            {shownTab === "arm" && !headsetDriving && (
+              <div role="tabpanel" aria-label="Arm" className="flex flex-col gap-4">
                 <p className="text-xs text-white/50">
                   Plan a move of one gripper to the target, then execute it.
                 </p>
+                {sceneShown && (
+                  <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant={pickOn ? "default" : "outline"}
+                        size="sm"
+                        aria-pressed={pickOn}
+                        onClick={() => setPickOn((on) => !on)}
+                        disabled={!canMoveArm}
+                      >
+                        <Crosshair /> {pickOn ? "Stop picking" : "Pick on scene"}
+                      </Button>
+                      <span className="text-[11px] text-white/45">
+                        {shownPick
+                          ? shownPick.source === "server"
+                            ? "Point picked. Check the preview, then plan the move."
+                            : "Point picked from the view. Check the preview, then plan the move."
+                          : "Click an object in the 3D view to aim the gripper at it."}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="flex flex-col gap-1 text-xs text-white/55">
+                        Approach
+                        <Select
+                          aria-label="Approach"
+                          value={approach}
+                          onChange={(event) => {
+                            const next = event.target.value as GraspApproach
+                            setApproach(next)
+                            if (shownPick) aimAtPick(shownPick, next, reach)
+                          }}
+                        >
+                          <SelectOption value="above" label="From above" />
+                          <SelectOption value="surface" label="Along surface" />
+                        </Select>
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs text-white/55">
+                        Stop at
+                        <Select
+                          aria-label="Stop at"
+                          value={reach}
+                          onChange={(event) => {
+                            const next = event.target.value as "approach" | "grasp"
+                            setReach(next)
+                            if (shownPick) aimAtPick(shownPick, approach, next)
+                          }}
+                        >
+                          <SelectOption value="approach" label="10 cm before" />
+                          <SelectOption value="grasp" label="The point" />
+                        </Select>
+                      </label>
+                    </div>
+                  </div>
+                )}
                 <label className="flex flex-col gap-1 text-xs text-white/55">
                   Arm
                   <Select
@@ -1112,6 +1558,7 @@ export default function JogWorkspace({
                       disabled={!plan || !canMoveArm || Boolean(busy)}
                     >
                       {busy === "execute" ? <Loader2 className="animate-spin" /> : <Play />} Execute
+                      move
                     </Button>
                   )}
                 </div>
@@ -1130,7 +1577,10 @@ export default function JogWorkspace({
                   <Button
                     variant="outline"
                     className="flex-1"
-                    onClick={resetTarget}
+                    onClick={() => {
+                      resetTarget()
+                      setPicked(null)
+                    }}
                     disabled={!canMoveArm}
                   >
                     <RotateCcw /> Reset target
@@ -1209,8 +1659,8 @@ export default function JogWorkspace({
               </div>
             )}
 
-            {shownTab === "jog" && (
-              <div role="tabpanel" aria-label="Jog gripper" className="flex flex-col gap-4">
+            {shownTab === "jog" && !headsetDriving && (
+              <div role="tabpanel" aria-label="Jog" className="flex flex-col gap-4">
                 <p className="text-xs text-white/50">
                   Hold a button to move the {arm} gripper. It stops when you let go.
                 </p>
@@ -1299,7 +1749,7 @@ export default function JogWorkspace({
             {shownTab === "drive" && (
               <div role="tabpanel" aria-label="Drive" className="flex flex-col gap-4">
                 <p className="text-xs text-white/50">
-                  Hold the pad to drive Jelly. It ramps up and down like it does in teleop.
+                  Hold the pad to drive Jelly. It speeds up and slows down smoothly.
                 </p>
                 <div className="flex flex-col items-center gap-4">
                   <DrivePad
@@ -1350,6 +1800,12 @@ export default function JogWorkspace({
                 </div>
               </div>
             )}
+
+            {shownTab === "navigate" && nav && (
+              <div role="tabpanel" aria-label="Navigate" className="flex flex-col gap-4">
+                <NavControls ctl={navCtl} />
+              </div>
+            )}
           </Card>
         </div>
       </div>
@@ -1357,17 +1813,13 @@ export default function JogWorkspace({
   )
 }
 
-type ControlTab = "arm" | "jog" | "lift" | "drive"
-const CONTROL_TAB_KEY = "axolJogTab"
+type ControlTab = "arm" | "jog" | "lift" | "drive" | "navigate"
+const CONTROL_TAB_KEY = "axolTeleopTab"
+const CONTROL_TABS: readonly string[] = ["arm", "jog", "lift", "drive", "navigate"]
 
 function loadControlTab(): ControlTab {
-  try {
-    const saved = localStorage.getItem(CONTROL_TAB_KEY)
-    if (saved === "arm" || saved === "jog" || saved === "lift" || saved === "drive") return saved
-  } catch {
-    // Storage can be blocked; start on the first tab.
-  }
-  return "arm"
+  const saved = loadSetting(CONTROL_TAB_KEY, "axolJogTab")
+  return saved && CONTROL_TABS.includes(saved) ? (saved as ControlTab) : "arm"
 }
 
 /** The keyboard and controller guide, opened from the controls' help button. */
@@ -1398,7 +1850,7 @@ function ControlsHelp({ gamepad }: { gamepad: string | null }) {
           ? "The browser can't read this controller's buttons. On a Logitech controller, move the switch on the back to the other letter (D on a Mac), then press a button."
           : gamepad === null
             ? "To use a game controller, plug it in, click this page and press any button on it."
-            : "The gripper moves along the axes and at the speed set on the Jog gripper tab."}{" "}
+            : "The gripper moves along the axes and at the speed set on the Jog tab."}{" "}
         Everything stops when you let go or leave this page.
       </p>
     </div>

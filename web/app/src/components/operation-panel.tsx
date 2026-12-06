@@ -591,11 +591,12 @@ export function OperationPanel({
               Mantis teleop is grippers-only (no cameras). Mantis collection
               still relays its configured camera feeds even when
               Lighthouse makes the headset unnecessary. */}
-          {live && (meta.episodeControl || showFeeds || showSettings) && (
+          {live && (meta.episodeControl || (showFeeds && !workspace) || showSettings) && (
             <OperatorDeck
               label={meta.label}
               episodeControl={meta.episodeControl}
-              showFeeds={showFeeds}
+              // A workspace (Teleop's) shows the feeds itself.
+              showFeeds={showFeeds && !workspace}
               showSettings={showSettings}
               policy={policy}
               onEpisode={onEpisode}
@@ -607,7 +608,8 @@ export function OperationPanel({
           )}
 
           <RunningHints
-            usesHeadset={meta.usesHeadset}
+            // Teleop's workspace has its own headset card.
+            usesHeadset={meta.usesHeadset && !workspace}
             mantisMode={mantisMode}
             mantisSource={mantisSource}
             dataCollection={meta.id === "collect-data"}
