@@ -202,7 +202,8 @@ async def lidar_socket(
         if isinstance(message, dict) and message.get("type") == "color":
             hub.set_color(sub, message.get("on") is True)
         elif want_map:
-            hub.command(message)
+            # Nav replies go only to the client that asked.
+            hub.command(message, sub)
 
     try:
         async with contextlib.aclosing(

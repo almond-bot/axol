@@ -79,22 +79,14 @@ the updated saved map, for ``axol nav.run``). Saving an update switches back
 to driving on the saved map. The map is shared, so these change it for every
 viewer.
 
-On a saved map, a running Jog session can drive the robot to a goal
+On a saved map, a running Jog session can drive the robot to goals
 (:attr:`LiveMap.nav <.lidar_map.LiveMap.nav>`, steering through
-:meth:`JogSession.set_autopilot <almond_axol.jog.session.JogSession.set_autopilot>`):
-
-- ``{"type": "nav-goto", "x": .., "y": ..}`` drives to a point on the map,
-  facing the way it travels; ``{"type": "nav-goto", "waypoint": "bench"}``
-  drives to a saved waypoint.
-- ``{"type": "nav-stop"}`` stops.
-- ``{"type": "nav-save-waypoint", "name": ..}`` saves where the robot is;
-  ``{"type": "nav-delete-waypoint", "name": ..}`` deletes one.
-
-The map status then carries ``"nav": {"state", "message", "goal",
-"remaining", "path": [[x, y], ...], "waypoints": [{"name", "x", "y",
-"yaw"}], "obstacles": int, "driveBlocker": str | None, "error": str | None}``,
-sent again whenever the drive's state, message, path or remembered obstacles
-change.
+:meth:`JogSession.set_autopilot <almond_axol.jog.session.JogSession.set_autopilot>`).
+Every ``nav-*`` message (go to waypoints or points, preview a path, edit
+waypoints, set the robot's position, stop, retry) goes to
+:class:`~.nav_api.NavApi`, which documents them. The map status then carries
+its ``"nav"`` part, sent again whenever the drive's state, message, path,
+stop or remembered obstacles change.
 """
 
 from __future__ import annotations
@@ -102,7 +94,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-import math
 import struct
 import threading
 import time
@@ -116,6 +107,7 @@ from ..lidar.stream import LidarFrame, LidarStream, StreamStats
 from ..scene import feed as scene_feed
 from .lidar_color import LidarColorizer
 from .lidar_map import LiveMap, encode_map_chunk
+from .nav_api import NavApi, _MapAutopilot  # noqa: F401 - imported from here too
 
 _logger = logging.getLogger(__name__)
 
@@ -410,24 +402,6 @@ def _offer(queue: asyncio.Queue[Any], message: Any, droppable: bool = True) -> N
     queue.put_nowait(message)
 
 
-# Most path points a nav status carries.
-_PATH_POINTS = 400
-
-
-class _MapAutopilot:
-    """Jog's handle on the map's navigation (a ``BaseAutopilot``)."""
-
-    def __init__(self, nav: Any) -> None:
-        self.nav = nav
-
-    def base_command(self, now: float) -> tuple[float, float, float] | None:
-        return self.nav.drive_command(now)
-
-    def take_over(self, message: str) -> None:
-        if self.nav.navigating:
-            self.nav.cancel(message)
-
-
 def _jog_session() -> Any:
     from ..jog.session import active_session
 
@@ -499,9 +473,7 @@ class LidarHub:
         self._map_save_request: tuple[str, bool] | None = None
         self._map_save: dict[str, Any] | None = None
         # Driving to goals on a saved map (see the module docs).
-        self._autopilot: _MapAutopilot | None = None
-        self._nav_error: str | None = None
-        self._nav_seen: tuple[Any, ...] | None = None
+        self._nav = NavApi(lambda: _jog_session())
         self._obstacles_sent: int | None = None
 
     # -- viewers -----------------------------------------------------------
@@ -583,8 +555,11 @@ class LidarHub:
         if colorizer is not None:
             colorizer.release()
 
-    def command(self, message: Any) -> None:
-        """A viewer's request to change the shared map (see the module docs)."""
+    def command(self, message: Any, sub: LidarSubscriber | None = None) -> None:
+        """A viewer's request to change the shared map (see the module docs).
+
+        ``sub`` is the viewer that sent it, for replies meant only for it.
+        """
         if not isinstance(message, dict):
             return
         kind = message.get("type")
@@ -616,8 +591,8 @@ class LidarHub:
             self._request_save(message.get("name"), message.get("overwrite") is True)
             return
         elif isinstance(kind, str) and kind.startswith("nav-"):
-            self._nav_error = self._nav_command(kind, message)
-            self._broadcast(self.status(), droppable=False)
+            if self._nav_command(kind, message, sub):
+                self._broadcast(self.status(), droppable=False)
             return
         elif kind != "reset-map":
             return
@@ -626,142 +601,29 @@ class LidarHub:
 
     # -- navigation --------------------------------------------------------
 
-    def _nav_command(self, kind: str, message: dict[str, Any]) -> str | None:
-        """Run one nav request. Returns the problem to show, or None."""
-        live = self._map
-        nav = getattr(live, "nav", None)
-        if nav is None:
-            return "Pick a saved map to drive to goals."
-        if kind == "nav-stop":
-            nav.cancel("Stopped.")
-            return None
-        if kind == "nav-goto":
-            return self._nav_goto(nav, message)
-        name = message.get("name")
-        name = name.strip() if isinstance(name, str) else ""
-        if kind == "nav-save-waypoint":
-            if not name:
-                return "Name the waypoint first."
-            try:
-                nav.add_waypoint(name)
-            except (RuntimeError, ValueError, OSError) as exc:
-                return str(exc)
-            return None
-        if kind == "nav-delete-waypoint":
-            try:
-                nav.waypoints.remove(name)
-                nav.waypoints.save()
-            except (KeyError, OSError) as exc:
-                return str(exc.args[0] if exc.args else exc)
-            return None
-        return None
+    def _nav_command(
+        self, kind: str, message: dict[str, Any], sub: LidarSubscriber | None = None
+    ) -> bool:
+        """Run one nav request (see :mod:`.nav_api`). Returns whether the
+        status should go out again."""
+        reply = None
+        if sub is not None:
 
-    def _nav_goto(self, nav: Any, message: dict[str, Any]) -> str | None:
-        from ..jog.session import JogError
-        from ..nav.geometry import Pose2D
-        from ..nav.session import LOCALIZING, NOT_LOCALIZED
+            def reply(answer: dict[str, Any]) -> None:
+                self._broadcast(answer, [sub], droppable=False)
 
-        session = _jog_session()
-        if session is None:
-            return "Start Jog to drive to a goal."
-        status = nav.status()
-        if status.state in (LOCALIZING, NOT_LOCALIZED) or status.pose is None:
-            return (
-                "The robot isn't on the map yet. Press Find robot, or drive it to "
-                "a mapped area."
-            )
-        waypoint = message.get("waypoint")
-        if isinstance(waypoint, str):
-            try:
-                nav.waypoints.get(waypoint)
-            except KeyError as exc:
-                return str(exc.args[0])
-            target: Any = waypoint
-        else:
-            x, y = message.get("x"), message.get("y")
-            if not all(
-                isinstance(v, (int, float))
-                and not isinstance(v, bool)
-                and math.isfinite(v)
-                for v in (x, y)
-            ):
-                return None
-            here = status.pose
-            yaw = math.atan2(float(y) - here.y, float(x) - here.x)
-            target = Pose2D(float(x), float(y), yaw)
-        autopilot = self._autopilot
-        if autopilot is None or autopilot.nav is not nav:
-            autopilot = _MapAutopilot(nav)
-        try:
-            session.set_autopilot(autopilot)
-        except JogError as exc:
-            return str(exc)
-        self._autopilot = autopilot
-        # Commands go out normalized: scale them to this Jelly's top speeds.
-        speed = session.base_speed()
-        if speed is not None:
-            nav.set_base_speed(*speed)
-        nav.goto([target])
-        return None
+        return self._nav.handle(self._map, message, reply)
 
     def _drop_autopilot(self, message: str) -> None:
         """Stop driving and let go of Jog's base (the map is going away)."""
-        autopilot, self._autopilot = self._autopilot, None
-        self._nav_error = None
-        self._nav_seen = None
-        if autopilot is None:
-            return
-        autopilot.take_over(message)
-        session = _jog_session()
-        if session is not None:
-            session.clear_autopilot(autopilot)
+        self._nav.drop(message)
 
     def _nav_status(self, live: LiveMap | None) -> dict[str, Any] | None:
-        nav = getattr(live, "nav", None)
-        if nav is None:
-            return None
-        st = nav.status()
-        session = _jog_session()
-        blocker = (
-            "Start Jog to drive to a goal."
-            if session is None
-            else session.navigation_blocker()
-        )
-        path = st.path
-        step = max(1, -(-len(path) // _PATH_POINTS))
-        shown = path[::step]
-        if path and shown[-1] != path[-1]:
-            shown.append(path[-1])
-        return {
-            "state": st.state,
-            "message": st.message,
-            "goal": st.goal,
-            "remaining": round(float(st.remaining), 2),
-            "path": [[round(float(x), 3), round(float(y), 3)] for x, y in shown],
-            "waypoints": [w.to_json() for w in list(nav.waypoints.items)],
-            "obstacles": len(getattr(nav, "obstacles", ())),
-            "driveBlocker": blocker,
-            "error": self._nav_error,
-        }
+        return self._nav.status(live)
 
     def _nav_changed(self, live: LiveMap) -> bool:
         """Whether the drive's state, message or path changed since last asked."""
-        nav = getattr(live, "nav", None)
-        if nav is None:
-            return False
-        st = nav.status()
-        seen = (
-            st.state,
-            st.message,
-            st.goal,
-            len(st.path),
-            tuple(st.path[-1:]),
-            getattr(nav, "obstacle_version", None),
-        )
-        if seen == self._nav_seen:
-            return False
-        self._nav_seen = seen
-        return True
+        return self._nav.changed(live)
 
     def _request_save(self, name: Any, overwrite: bool) -> None:
         from ..nav.mapping import list_maps, map_path
