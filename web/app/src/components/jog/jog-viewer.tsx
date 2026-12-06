@@ -293,6 +293,14 @@ function framing(scene: Group, fov: number) {
   }
 }
 
+const UP = new Vector3(0, 1, 0)
+
+/** The centre of the robot's bounding sphere, as it stands now. */
+function robotCentre(scene: Group, out: Vector3) {
+  scene.updateMatrixWorld(true)
+  return out.copy(new Box3().setFromObject(scene).getBoundingSphere(new Sphere()).center)
+}
+
 function poseFrom(matrix: Matrix4): JogPose {
   const p = new Vector3()
   const q = new Quaternion()
@@ -760,20 +768,26 @@ function settleControls(controls: { enableDamping?: boolean; update?: () => bool
  * robot, at the current angle and distance, and follows again.
  */
 function FollowBase({
-  robot,
-  home,
+  live,
+  placed,
+  start,
   following,
   onStop,
   snap,
 }: {
-  robot: URDFRobot
-  /** The view's centre in the base's frame: where a snap aims. */
-  home: Vector3
+  live: LoadedRobot
+  /** The model that last showed the robot's reported pose. */
+  placed: MutableRefObject<LoadedRobot | null>
+  /** The first view: camera offset from the robot's centre, at the base heading ``yaw``. */
+  start: { offset: Vector3; yaw: number }
   following: boolean
   onStop: () => void
   snap: MutableRefObject<number>
 }) {
+  const robot = live.robot
   const s = useRef({
+    // The model the first view was framed on.
+    framed: null as LoadedRobot | null,
     last: null as PlanarPose | null,
     now: { x: 0, z: 0, yaw: 0 } as PlanarPose,
     // Where the follow last left the view's centre.
@@ -790,18 +804,38 @@ function FollowBase({
       update?: () => boolean
     } | null
     const target = controls?.target
-    if (!base || !controls || !target) return
+    if (!base) return
     const st = s.current
     base.updateWorldMatrix(true, false)
     const prev = st.last
     const now = planarPose(base.matrixWorld, st.now)
+    // Track the base even before the controls exist, so no move is missed.
     st.last = { ...now }
+    if (!controls || !target) {
+      // The orbit controls register after the first frame: try again.
+      three.invalidate()
+      return
+    }
+    if (st.framed !== live && placed.current === live) {
+      // The first view, once the robot shows where it really is: the
+      // framed angle, turned with the base, around the robot's centre.
+      st.framed = live
+      st.snapped = snap.current
+      settleControls(controls)
+      target.copy(robotCentre(live.scene, st.centre))
+      st.rel.copy(start.offset).applyAxisAngle(UP, now.yaw - start.yaw)
+      three.camera.position.copy(target).add(st.rel)
+      three.camera.lookAt(target)
+      st.expected = target.clone()
+      three.invalidate()
+      return
+    }
     if (snap.current !== st.snapped) {
       st.snapped = snap.current
       // Drop what is left of the last pan first, or it drags the view off
       // the robot again (and reads as a new pan).
       settleControls(controls)
-      st.centre.copy(home).applyMatrix4(base.matrixWorld)
+      robotCentre(live.scene, st.centre)
       three.camera.position.add(st.rel.copy(st.centre).sub(target))
       target.copy(st.centre)
       three.camera.lookAt(target)
@@ -905,10 +939,13 @@ function LiveScene({
   live,
   planned,
   store,
+  onPlaced,
 }: {
   live: LoadedRobot
   planned: LoadedRobot
   store: SceneStore
+  /** Called once the model shows the robot's reported pose. */
+  onPlaced: (live: LoadedRobot) => void
 }) {
   const {
     state,
@@ -929,7 +966,10 @@ function LiveScene({
     applyJoints(live.robot, joints)
     baseTarget.current = base
     if (base) invalidate()
-  }, [live, values])
+    // The base itself moves there in BaseEase's next frame, which runs
+    // before FollowBase's, so the first framing sees it in place.
+    if (state) onPlaced(live)
+  }, [live, values, state, onPlaced])
   const shown: Ghost | null = armControls ? (plan ?? preview) : null
   useEffect(() => {
     if (!shown) return
@@ -975,15 +1015,23 @@ const SceneCanvas = memo(function SceneCanvas({
   onStopFollowing: () => void
   snap: MutableRefObject<number>
 }) {
-  // Frame the whole robot once per model.
+  // Frame the whole robot once per model. FollowBase frames it again, at
+  // the same angle to the base, once the robot's reported pose is shown.
   const view = useMemo(() => {
     const framed = framing(live.scene, FOV)
-    // The framed centre in the base's frame, so Follow robot can find it again.
     const base = live.robot.links.jelly ?? live.robot.links.cart ?? live.robot.links.root
-    const home = framed.target.clone()
-    if (base) home.applyMatrix4(base.matrixWorld.clone().invert())
-    return { ...framed, home }
+    const start = {
+      offset: framed.camera.clone().sub(framed.target),
+      yaw: base ? planarPose(base.matrixWorld).yaw : 0,
+    }
+    return { ...framed, start }
   }, [live])
+  const placed = useRef<LoadedRobot | null>(null)
+  const onPlaced = useCallback((robot: LoadedRobot) => {
+    if (placed.current === robot) return
+    placed.current = robot
+    invalidate()
+  }, [])
   return (
     <Canvas
       data-testid="jog-canvas"
@@ -1006,7 +1054,7 @@ const SceneCanvas = memo(function SceneCanvas({
       <hemisphereLight args={["#f4f6f8", "#2a2d33", 1.15]} />
       <directionalLight position={[3, 5, 2]} intensity={1.5} />
       <directionalLight position={[-3, 2.5, -2]} intensity={0.45} />
-      <LiveScene live={live} planned={planned} store={store} />
+      <LiveScene live={live} planned={planned} store={store} onPlaced={onPlaced} />
       {lidar && <LidarLayer robot={live.robot} lidar={lidar} />}
       {/* With the lidar map on, its own grid covers the whole map. */}
       {!lidar?.map && (
@@ -1017,8 +1065,9 @@ const SceneCanvas = memo(function SceneCanvas({
       )}
       <CameraRig target={view.target} radius={view.radius} wide={Boolean(lidar?.map)} />
       <FollowBase
-        robot={live.robot}
-        home={view.home}
+        live={live}
+        placed={placed}
+        start={view.start}
         following={following}
         onStop={onStopFollowing}
         snap={snap}
