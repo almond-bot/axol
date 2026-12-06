@@ -9,14 +9,19 @@ Handle API
 ──────────
 All methods are thread-safe and none blocks for long unless noted.
 
-``SceneWorkerHandle(*, urdf=None, mode="process", lods=(0, 1), options=None)``
+It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link`
+(the hub builds it with no arguments) and adds a few extras.
+
+``SceneWorkerHandle(*, urdf=None, mode="process", lods=(0,), options=None)``
     ``urdf``: the robot's URDF path (None: this host's model from the
-    settings). ``lods``: the levels of detail produced for every change.
+    settings). ``lods``: the levels of detail produced for every change
+    (the hub wants LOD 0 only and builds LOD 1 itself).
     ``options``: :class:`EngineOptions` fields as a dict (voxel size, voxel
     budget, stereo backend, ``calib_dir``, ``autosave``...).
 ``start(sources: list[DepthSourceSpec]) -> None``
-    Start the worker if needed and use these depth cameras (call again to
-    change the list; an empty list keeps the worker and its scene, idle).
+    Start the worker if needed and use these depth cameras. Called again on
+    a running handle it switches cameras and keeps the fused scene (an empty
+    list keeps the worker and its scene, idle).
 ``stop() -> None``
     Stop the worker. The scene is dropped (and autosaved first, if set).
 ``running -> bool``
@@ -35,7 +40,8 @@ All methods are thread-safe and none blocks for long unless noted.
     Ray from ``origin`` along ``direction`` (scene frame) against the full-
     resolution scene. None for a miss or a timeout. Blocks for a round trip.
 ``reset() -> None``
-    Clear the scene and bump its epoch (a clear message follows).
+    Clear the scene and bump its epoch (a clear message follows). Once it
+    returns, ``take_updates`` returns nothing fused before the reset.
 ``set_paused(on: bool) -> None``
     Stop or resume fusing; the scene is kept.
 ``set_pose_lost(lost: bool) -> None``
@@ -45,8 +51,10 @@ All methods are thread-safe and none blocks for long unless noted.
     The latest status, ready for the scene socket's ``status`` message (add
     ``"type": "status"``): ``state``, ``message``, ``frame``, ``epoch``,
     ``mapEpoch``, ``voxel``, ``chunk``, ``voxels``, ``memoryMB``, ``pose``,
-    ``cameras`` (section 3.3 of the plan), plus ``sessionS`` (seconds since the
-    scene's session started, the clock ``seen`` counts in) and ``backend``.
+    ``cameras`` (section 3.3 of the plan), plus ``cameraPoses`` (as
+    :meth:`camera_poses`), ``sessionS`` (seconds since the scene's session
+    started, the clock ``seen`` counts in), ``backend`` and ``frameMs`` (the
+    last frame's fusion time).
 ``camera_poses() -> list[dict]``
     ``[{"slot", "m": [12], "fov": [h, v]}]`` for the ``cameras`` message:
     each depth camera's latest pose in the scene frame (top 3 rows of the 4x4,
@@ -188,7 +196,7 @@ class SceneEngine:
         poser: RobotPoser,
         options: EngineOptions | None = None,
         *,
-        lods: Iterable[int] = (0, 1),
+        lods: Iterable[int] = (0,),
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         self.poser = poser
@@ -204,6 +212,7 @@ class SceneEngine:
         self.paused = False
         self.pose_lost = False
         self._out: list[bytes] = []
+        self.reset_gen = 0
         self._odom_anchor: np.ndarray | None = None
         self._frames = 0
         self._last_frame_ms = 0.0
@@ -266,6 +275,7 @@ class SceneEngine:
             self.reset()
 
     def reset(self) -> None:
+        self._out.clear()  # nothing fused before the reset may come out
         self.scene.clear(new_epoch=True)
         self._odom_anchor = None
         self._emit_clear()
@@ -713,7 +723,7 @@ def _worker_main(
             engine.step()
             updates = engine.take_updates()
             if updates:
-                conn.send(("updates", updates))
+                conn.send(("updates", engine.reset_gen, updates))
             now = time.perf_counter()
             if now - last_status >= STATUS_S:
                 last_status = now
@@ -743,6 +753,8 @@ def _apply(
         engine.set_sources(msg[1])
     elif kind == "reset":
         engine.reset()
+        if len(msg) > 1:
+            engine.reset_gen = msg[1]
     elif kind == "pause":
         engine.set_paused(msg[1])
     elif kind == "lost":
@@ -774,7 +786,7 @@ class SceneWorkerHandle:
         *,
         urdf: str | Path | None = None,
         mode: Mode = "process",
-        lods: Iterable[int] = (0, 1),
+        lods: Iterable[int] = (0,),
         options: dict[str, Any] | None = None,
     ) -> None:
         self.urdf = str(urdf) if urdf is not None else None
@@ -787,6 +799,7 @@ class SceneWorkerHandle:
         self._poses: list[dict[str, Any]] = []
         self._torso: list[float] | None = None
         self._seq = 0
+        self._gen = 0  # reset generation: updates from before a reset are dropped
         self._replies: dict[int, list[Any]] = {}
         self._reply_cv = threading.Condition(self._lock)
         self._sources: list[DepthSourceSpec] = []
@@ -902,7 +915,8 @@ class SceneWorkerHandle:
             kind = msg[0]
             with self._lock:
                 if kind == "updates":
-                    self._updates.extend(msg[1])
+                    if msg[1] == self._gen:
+                        self._updates.extend(msg[2])
                 elif kind == "status":
                     self._status, self._poses, self._torso = msg[1], msg[2], msg[3]
                 elif kind == "reply":
@@ -984,7 +998,12 @@ class SceneWorkerHandle:
         return self._request("pick", o, d, timeout=timeout)
 
     def reset(self) -> None:
-        self._send(("reset",))
+        """Clear the scene. Once this returns, :meth:`take_updates` gives
+        nothing fused before the reset (in-flight updates are dropped)."""
+        with self._lock:
+            self._gen += 1
+            self._updates.clear()
+            self._send(("reset", self._gen))
 
     def set_paused(self, on: bool) -> None:
         self._send(("pause", bool(on)))
@@ -994,7 +1013,7 @@ class SceneWorkerHandle:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._status)
+            return {**self._status, "cameraPoses": list(self._poses)}
 
     def camera_poses(self) -> list[dict[str, Any]]:
         with self._lock:

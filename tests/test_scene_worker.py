@@ -46,7 +46,7 @@ class Rig:
         self.seq = 0
         self.poser = RobotPoser.from_urdf(JELLY)
         self.engine = SceneEngine(
-            self.poser, EngineOptions(**options), clock=lambda: self.now
+            self.poser, EngineOptions(**options), lods=(0, 1), clock=lambda: self.now
         )
         self.engine.set_sources(sources)
         self.lift = 1.0
@@ -425,16 +425,27 @@ def test_the_handle_runs_the_worker(mode: str) -> None:
         hit = handle.pick(origin, target - origin, timeout=5.0)
         assert hit is not None and hit.point[2] == pytest.approx(TABLE_HEIGHT, abs=0.03)
         assert handle.camera_poses() and handle.torso_from_scene() is not None
-        handle.take_updates()
-        handle.reset()
-        assert _wait(
-            lambda: any(
-                decode_chunk(m).flags == FLAG_REPLACE_ALL | FLAG_DELETE_CHUNK
-                and decode_chunk(m).epoch == 2
-                for m in handle.take_updates()
-            ),
-            10.0,
+        assert handle.status()["cameraPoses"][0]["slot"] == "overhead"
+        # A new camera list keeps the fused scene.
+        voxels = sum(decode_chunk(m).n for m in handle.snapshot())
+        handle.start(
+            [
+                sim_spec("overhead", world="tabletop"),
+                DepthSourceSpec("left_arm", 7, "ZED X Nano", "stereo-shm", {}, "SVGA"),
+            ]
         )
+        assert sum(decode_chunk(m).n for m in handle.snapshot()) >= voxels * 0.9
+        assert _wait(lambda: len(handle.status()["cameras"]) == 2, 10.0)
+        # Nothing fused before a reset comes out after it returns.
+        handle.reset()
+        after: list[bytes] = []
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end:
+            after.extend(handle.take_updates())
+            time.sleep(0.05)
+        decoded = [decode_chunk(m) for m in after]
+        assert decoded and all(c.epoch >= 2 for c in decoded)
+        assert decoded[0].flags == FLAG_REPLACE_ALL | FLAG_DELETE_CHUNK
         handle.set_paused(True)
         assert _wait(lambda: handle.status()["state"] == "paused", 10.0)
     finally:
@@ -445,3 +456,68 @@ def test_the_handle_runs_the_worker(mode: str) -> None:
     assert handle.status()["state"] == "off"
     assert handle.pick([0, 0, 1], [1, 0, 0]) is None
     assert handle.snapshot() == []
+
+
+def test_scene_hub_streams_the_real_worker_in_sim() -> None:
+    """The serve side's SceneHub drives this worker (process mode) end to end."""
+    import asyncio
+
+    from almond_axol.scene import feed
+    from almond_axol.serve import scene_link
+    from almond_axol.serve.scene_link import SceneHub
+
+    assert isinstance(scene_link.default_worker_factory(), SceneWorkerHandle)
+    owner = object()
+    stop = threading.Event()
+
+    def publish() -> None:
+        while not stop.is_set():
+            feed.publish_joints(feed.now(), np.zeros(8), np.zeros(8), 1.0)
+            time.sleep(0.01)
+
+    feed.publish_base(feed.now(), np.eye(4), "fixed", 0)
+    feed.set_depth_sources(owner, [sim_spec("overhead", world="tabletop")])
+    publisher = threading.Thread(target=publish, daemon=True)
+    publisher.start()
+    hub = SceneHub(
+        worker_factory=lambda: SceneWorkerHandle(urdf=JELLY),
+        lidar_present=lambda: False,
+        torso_from_scene=lambda frame: np.eye(4),
+    )
+
+    async def main() -> None:
+        sub = hub.subscribe("panel")
+        cells: dict[tuple[int, int, int], int] = {}
+        end = time.monotonic() + 40.0
+        while time.monotonic() < end:
+            while (msg := hub.next_message(sub)) is not None:
+                if isinstance(msg, bytes):
+                    c = decode_chunk(msg)
+                    if c.replace_all:
+                        cells.clear()
+                    if c.delete_chunk:
+                        cells.pop(c.key, None)
+                    else:
+                        cells[c.key] = c.n
+            if sum(cells.values()) > 5000 and hub.status()["state"] == "live":
+                break
+            await asyncio.sleep(0.1)
+        assert sum(cells.values()) > 5000
+        status = hub.status()
+        assert status["state"] == "live" and status["cameras"][0]["slot"] == "overhead"
+        poser = RobotPoser.from_urdf(JELLY)
+        origin = poser.base_from(HEAD, lift_raised=1.0)[:3, 3]
+        d = np.array([*BARE_TABLE, TABLE_HEIGHT]) - origin
+        reply = await asyncio.to_thread(hub.pick, origin, d)
+        assert reply["hit"] is not None
+        assert reply["hit"]["point"][2] == pytest.approx(TABLE_HEIGHT, abs=0.03)
+        hub.unsubscribe(sub)
+
+    try:
+        asyncio.run(main())
+    finally:
+        hub.shutdown()
+        stop.set()
+        publisher.join(timeout=2.0)
+        feed.clear(owner)
+        feed.clear_history()
