@@ -153,7 +153,7 @@ def office_world() -> World:
     return w
 
 
-TABLE_HEIGHT = 0.72
+TABLE_HEIGHT = 0.73
 
 
 def tabletop_world(

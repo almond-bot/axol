@@ -25,6 +25,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+import cv2
 import numpy as np
 
 from ..nav.sim import World, office_world, ray_boxes, tabletop_world
@@ -264,9 +265,7 @@ class SimDepthSource:
             shift = np.eye(4)
             shift[0, 3] = self.options.baseline
             _d, rgb_r = self.renderer.render(T_world_cam @ shift, self.K, w, h)
-            gray_r = (
-                rgb_r.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
-            ).astype(np.uint8)
+            gray_r = cv2.cvtColor(rgb_r, cv2.COLOR_RGB2GRAY)
             depth, rgb = self._stereo.compute(rgb, gray_r)
         elif self.options.noise > 0:
             noisy = depth + self._rng.normal(
