@@ -849,6 +849,7 @@ interface SceneInput {
   onTargetChange: (pose: JogPose) => void
   onSelectArm: (arm: JogArm) => void
   onDragging: (dragging: boolean) => void
+  armControls: boolean
 }
 
 /**
@@ -885,8 +886,17 @@ function LiveScene({
   planned: LoadedRobot
   store: SceneStore
 }) {
-  const { state, plan, preview, activeArm, target, onTargetChange, onSelectArm, onDragging } =
-    useSyncExternalStore(store.subscribe, store.get)
+  const {
+    state,
+    plan,
+    preview,
+    activeArm,
+    target,
+    onTargetChange,
+    onSelectArm,
+    onDragging,
+    armControls,
+  } = useSyncExternalStore(store.subscribe, store.get)
   const liftTravel = Number(live.robot.joints.lift?.limit?.upper ?? 0)
   const values = useMemo(() => jointValuesFor(state, liftTravel), [state, liftTravel])
   const baseTarget = useRef<BasePose | null>(null)
@@ -896,7 +906,7 @@ function LiveScene({
     baseTarget.current = base
     if (base) invalidate()
   }, [live, values])
-  const shown: Ghost | null = plan ?? preview
+  const shown: Ghost | null = armControls ? (plan ?? preview) : null
   useEffect(() => {
     if (!shown) return
     if (showArmOnly(planned.robot, shown.arm)) invalidate()
@@ -907,17 +917,19 @@ function LiveScene({
       <BaseEase robots={[live.robot, planned.robot]} target={baseTarget} />
       <primitive object={live.scene} />
       <primitive object={planned.scene} visible={Boolean(shown)} />
-      <Overlay
-        robot={live.robot}
-        tips={state?.tips}
-        plan={plan}
-        ghost={shown}
-        activeArm={activeArm}
-        target={target}
-        onTargetChange={onTargetChange}
-        onSelectArm={onSelectArm}
-        onDragging={onDragging}
-      />
+      {armControls && (
+        <Overlay
+          robot={live.robot}
+          tips={state?.tips}
+          plan={plan}
+          ghost={shown}
+          activeArm={activeArm}
+          target={target}
+          onTargetChange={onTargetChange}
+          onSelectArm={onSelectArm}
+          onDragging={onDragging}
+        />
+      )}
     </>
   )
 }
@@ -991,6 +1003,7 @@ export default function JogViewer({
   onSelectArm,
   onDragging = () => undefined,
   lidar = null,
+  armControls = true,
 }: {
   robotModel: AxolModel
   gripper: GripperType
@@ -1007,6 +1020,8 @@ export default function JogViewer({
   onDragging?: (dragging: boolean) => void
   /** The live lidar scan to draw around the base, or null for none. */
   lidar?: JogLidar | null
+  /** Show the arm target gizmo, gripper markers and planned move. */
+  armControls?: boolean
 }) {
   const [following, setFollowing] = useState(true)
   const snap = useRef(0)
@@ -1023,6 +1038,7 @@ export default function JogViewer({
     onTargetChange,
     onSelectArm,
     onDragging,
+    armControls,
   }
   const [store] = useState(() => createSceneStore(input))
   useLayoutEffect(() => store.set(input))

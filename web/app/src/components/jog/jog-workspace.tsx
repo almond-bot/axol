@@ -745,6 +745,8 @@ export default function JogWorkspace({
   ]
   const [tab, setTab] = useState<ControlTab>(loadControlTab)
   const shownTab = controlTabs.some((t) => t.key === tab) ? tab : "arm"
+  // Driving the base: the arms can't be moved, so the 3D view drops their controls.
+  const driving = shownTab === "drive"
   const selectTab = (next: ControlTab) => {
     setTab(next)
     try {
@@ -903,6 +905,7 @@ export default function JogWorkspace({
                 onTargetChange={changeTarget}
                 onSelectArm={selectArm}
                 lidar={jogLidar}
+                armControls={!driving}
               />
             </Suspense>
             {running && !ready && (
@@ -922,9 +925,10 @@ export default function JogWorkspace({
           </div>
           <div className="flex flex-wrap items-center gap-2 border-t border-white/10 px-4 py-3 text-xs text-white/50">
             <Move3d className="size-4" />
-            Drag the gizmo arrows to move the target and its rings to turn it. Drag empty space to
-            orbit, scroll to zoom.
-            {target && (
+            {driving
+              ? "Drag to orbit, scroll to zoom."
+              : "Drag the gizmo arrows to move the target and its rings to turn it. Drag empty space to orbit, scroll to zoom."}
+            {target && !driving && (
               <>
                 <span data-testid="jog-target" className="font-mono text-white/70 tabular-nums">
                   Target {target.position.map((v) => (v * 1000).toFixed(0)).join(", ")} mm
