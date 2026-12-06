@@ -43,14 +43,27 @@ const button = (name: string) =>
 
 async function render(
   status: NavStatus,
-  { picking = false, send = vi.fn(), onPickingChange = vi.fn() } = {}
+  {
+    picking = false,
+    send = vi.fn(),
+    onPickingChange = vi.fn(),
+    draftGoal = null as { x: number; y: number } | null,
+    onStartGoal = vi.fn(),
+  } = {}
 ) {
   await act(async () =>
     root.render(
-      <NavControls nav={status} send={send} picking={picking} onPickingChange={onPickingChange} />
+      <NavControls
+        nav={status}
+        send={send}
+        picking={picking}
+        onPickingChange={onPickingChange}
+        draftGoal={draftGoal}
+        onStartGoal={onStartGoal}
+      />
     )
   )
-  return { send, onPickingChange }
+  return { send, onPickingChange, onStartGoal }
 }
 
 async function type(label: string, value: string) {
@@ -89,6 +102,21 @@ describe("NavControls", () => {
     await act(async () => button("Stop")!.click())
     expect(send).toHaveBeenCalledWith({ type: "nav-stop" })
     expect(onPickingChange).toHaveBeenCalledWith(false)
+  })
+
+  it("waits for Start driving after a goal is picked", async () => {
+    const { send, onPickingChange, onStartGoal } = await render(nav(), {
+      picking: true,
+      draftGoal: { x: 1, y: 2 },
+    })
+    expect(container.textContent).toContain("Click the map to move the goal.")
+    expect(container.textContent).not.toContain("Click the map where the robot should go.")
+    // Picking alone sends nothing.
+    expect(send).not.toHaveBeenCalled()
+    await act(async () => button("Start driving")!.click())
+    expect(onStartGoal).toHaveBeenCalledTimes(1)
+    await act(async () => button("Cancel")!.click())
+    expect(onPickingChange).toHaveBeenLastCalledWith(false)
   })
 
   it("saves and deletes waypoints", async () => {

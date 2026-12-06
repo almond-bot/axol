@@ -5,7 +5,7 @@
  * touching any drive control takes over from it.
  */
 import { useState } from "react"
-import { AlertTriangle, Crosshair, Loader2, MapPin, Square } from "lucide-react"
+import { AlertTriangle, Crosshair, Loader2, MapPin, Play, Square } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectOption } from "@/components/ui/select"
@@ -26,12 +26,18 @@ export function NavControls({
   send,
   picking,
   onPickingChange,
+  draftGoal = null,
+  onStartGoal,
 }: {
   nav: NavStatus
   send: (command: LidarMapCommand) => void
-  /** The next click on the map sets the goal. */
+  /** Clicks on the map set the goal. */
   picking: boolean
   onPickingChange: (picking: boolean) => void
+  /** The goal picked on the map, waiting for Start driving. */
+  draftGoal?: { x: number; y: number } | null
+  /** Drive to the picked goal. */
+  onStartGoal?: () => void
 }) {
   const [chosen, setChosen] = useState("")
   const [naming, setNaming] = useState(false)
@@ -93,10 +99,22 @@ export function NavControls({
           <Square />
           Stop
         </Button>
-        {picking && (
+        {picking && !draftGoal && (
           <span className="text-xs text-white/55">Click the map where the robot should go.</span>
         )}
       </div>
+      {picking && draftGoal && (
+        <div className="flex flex-wrap items-center gap-2" data-testid="nav-draft">
+          <Button size="sm" disabled={!canGo} onClick={onStartGoal}>
+            <Play />
+            Start driving
+          </Button>
+          <Button variant="ghost" size="sm" onClick={() => onPickingChange(false)}>
+            Cancel
+          </Button>
+          <span className="text-xs text-white/55">Click the map to move the goal.</span>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <Select

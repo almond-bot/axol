@@ -540,21 +540,27 @@ export default function JogWorkspace({
   const nav = lidarAvailable && lidarOn && mapOn ? (mapStatus?.nav ?? null) : null
   const [pickRequested, setPickRequested] = useState(false)
   const picking = pickRequested && nav !== null && nav.driveBlocker === null
-  const pickGoal = useCallback(
-    (x: number, y: number) => {
-      sendMap({ type: "nav-goto", x, y })
-      setPickRequested(false)
-    },
-    [sendMap]
-  )
+  // A picked goal waits for Start driving; until then each click moves it.
+  const [draftGoal, setDraftGoal] = useState<{ x: number; y: number } | null>(null)
+  const pickGoal = useCallback((x: number, y: number) => setDraftGoal({ x, y }), [])
+  const cancelGoal = useCallback(() => {
+    setDraftGoal(null)
+    setPickRequested(false)
+  }, [])
+  const startGoal = useCallback(() => {
+    if (draftGoal) sendMap({ type: "nav-goto", x: draftGoal.x, y: draftGoal.y })
+    setDraftGoal(null)
+    setPickRequested(false)
+  }, [draftGoal, sendMap])
+  const shownDraft = picking ? draftGoal : null
   useEffect(() => {
     if (!picking) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPickRequested(false)
+      if (e.key === "Escape") cancelGoal()
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [picking])
+  }, [picking, cancelGoal])
   const jogLidar = useMemo(
     () =>
       lidarAvailable && lidarOn
@@ -565,6 +571,7 @@ export default function JogWorkspace({
             map: mapOn ? lidarMap : null,
             picking,
             onPick: pickGoal,
+            draftGoal: shownDraft,
           }
         : null,
     [
@@ -577,6 +584,7 @@ export default function JogWorkspace({
       lidarMap,
       picking,
       pickGoal,
+      shownDraft,
     ]
   )
   const lidarLine = lidarStatusLine(lidarStatus)
@@ -972,7 +980,9 @@ export default function JogWorkspace({
                       nav={nav}
                       send={sendMap}
                       picking={picking}
-                      onPickingChange={setPickRequested}
+                      onPickingChange={(on) => (on ? setPickRequested(true) : cancelGoal())}
+                      draftGoal={shownDraft}
+                      onStartGoal={startGoal}
                     />
                   )}
                   {mapOn && canDrive && mapStatus && !mapStatus.source && (

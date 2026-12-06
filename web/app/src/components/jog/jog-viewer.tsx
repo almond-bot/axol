@@ -70,6 +70,8 @@ const PATH_COLOR = "#eff483"
 const EDGE_COLOR = "#0d0f12"
 const NAV_COLOR = "#34d399"
 const WAYPOINT_COLOR = "#7dd3fc"
+// A picked goal that is waiting for Start driving.
+const DRAFT_COLOR = "#fbbf24"
 // Pointer travel (px) that makes a press an orbit drag rather than a click.
 const CLICK_SLOP = 5
 
@@ -322,6 +324,8 @@ export interface JogLidar {
   picking?: boolean
   /** A goal picked on the map, in metres in the map frame. */
   onPick?: (x: number, y: number) => void
+  /** The picked goal waiting for Start driving, in the map frame. */
+  draftGoal?: { x: number; y: number } | null
 }
 
 /**
@@ -333,14 +337,16 @@ function NavOverlay({
   map,
   picking,
   onPick,
+  draftGoal = null,
 }: {
   map: LidarMap
   picking: boolean
   onPick?: (x: number, y: number) => void
+  draftGoal?: { x: number; y: number } | null
 }) {
   const subscribe = useCallback((listener: () => void) => map.subscribe(listener), [map])
   const nav: NavStatus | null = useSyncExternalStore(subscribe, () => map.nav)
-  useEffect(() => invalidate(), [nav, picking])
+  useEffect(() => invalidate(), [nav, picking, draftGoal])
   // Only while there is a goal: the path and its ring go once the robot
   // arrives, gives up or is stopped.
   const active = Boolean(nav?.goal)
@@ -362,6 +368,18 @@ function NavOverlay({
           <ringGeometry args={[0.12, 0.18, 32]} />
           <meshBasicMaterial color={NAV_COLOR} depthTest={false} transparent opacity={0.9} />
         </mesh>
+      )}
+      {draftGoal && (
+        <group position={[draftGoal.x, draftGoal.y, 0.03]}>
+          <mesh renderOrder={6}>
+            <ringGeometry args={[0.12, 0.18, 32]} />
+            <meshBasicMaterial color={DRAFT_COLOR} depthTest={false} transparent opacity={0.95} />
+          </mesh>
+          <mesh renderOrder={6}>
+            <circleGeometry args={[0.04, 16]} />
+            <meshBasicMaterial color={DRAFT_COLOR} depthTest={false} />
+          </mesh>
+        </group>
       )}
       {nav?.waypoints.map((w) => (
         <group key={w.name} position={[w.x, w.y, 0.02]} rotation={[0, 0, w.yaw]}>
@@ -417,12 +435,14 @@ function MapLayer({
   hideAbove,
   picking = false,
   onPick,
+  draftGoal = null,
 }: {
   map: LidarMap
   base: Object3D
   hideAbove: number
   picking?: boolean
   onPick?: (x: number, y: number) => void
+  draftGoal?: { x: number; y: number } | null
 }) {
   const group = useRef<Group>(null)
   const clip = useMemo(() => [new Plane()], [])
@@ -484,7 +504,7 @@ function MapLayer({
     <group ref={group} matrixAutoUpdate={false} visible={false}>
       <MapPoints map={map} clip={clip} />
       <ObstacleCells map={map} />
-      <NavOverlay map={map} picking={picking} onPick={onPick} />
+      <NavOverlay map={map} picking={picking} onPick={onPick} draftGoal={draftGoal} />
     </group>
   )
 }
@@ -512,6 +532,7 @@ function LidarLayer({ robot, lidar }: { robot: URDFRobot; lidar: JogLidar }) {
           hideAbove={lidar.settings.hideAbove}
           picking={lidar.picking}
           onPick={lidar.onPick}
+          draftGoal={lidar.draftGoal}
         />
       )}
       <group ref={group} matrixAutoUpdate={false}>
