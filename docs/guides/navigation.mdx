@@ -102,22 +102,59 @@ You can send the robot to a goal from the control panel or from a terminal.
     Open [Jog](/guides/control-panel#jog) on the **Operations** page, turn off **Sim** and press **Start**. Under the 3D view, turn on **Show map** and choose your map in **Map**.
   </Step>
   <Step title="Let the robot find itself">
-    Keep the robot still for a few seconds while it searches the map. The status says **On the map** once the robot knows where it is. If it says it is lost, drive the robot into an area the map covers and press **Find robot**.
+    Keep the robot still for a few seconds while it searches the map. The panel says **Finding the robot on the map** while it looks, then **On the map** with how well the scan matches. If it says **Lost: set its position**, see [When the robot can't find itself](#when-the-robot-cant-find-itself).
+  </Step>
+  <Step title="Add waypoints">
+    Press **Add waypoint**, then click the map where the waypoint goes. Hold the button and drag to set the way the robot should face there. Type a name, or keep the one filled in, and press **Save**. To save where the robot is now, press **Save position** instead.
   </Step>
   <Step title="Send it somewhere">
-    Press **Pick goal**, then click the map where the robot should go. A yellow ring marks the goal. Click again to move it. Press **Start driving** when it is right. The planned path shows in green and the robot drives along it. To go to a saved place, choose it in **Waypoint** and press **Go**.
+    Click a waypoint in the list. The map shows the path to it in a dashed line, with its length and about how long it takes. Press **Go** to drive there. To go to a spot that isn't a waypoint, press **Go here**, click the map, and press **Go**.
   </Step>
 </Steps>
 
+Nothing drives until you press **Go** or **Start route**. If there is no way to a spot, the panel says why in place of the path, and **Go** stays off.
+
+#### Waypoints
+
+Each waypoint shows on the map as a pin, with an arrow for the way the robot faces there. Click a pin or its name in the list to select it.
+
+| To | Do this |
+|---|---|
+| Rename it | Type the new name in the selected waypoint's name field, then press Enter. |
+| Move it | Drag its pin on the map. |
+| Turn it | Drag the white dot beside its pin. |
+| Delete it | Press **Delete**. |
+| Take back a change | Press **Undo**, or Ctrl+Z (Cmd+Z on a Mac). |
+
+You can't place a waypoint on a wall or off the map. The panel asks you to pick a clear spot on the floor.
+
+#### Routes
+
+A route visits several waypoints in order.
+
+1. Select a waypoint and press **Add to route**. Do the same for each stop.
+2. Drag a stop in the **Route** list to reorder it, or use its arrows.
+3. Turn on **Repeat** to start over after the last stop.
+4. Press **Start route**.
+
+The **Route** list shows the whole route's length and time before you start. Pins on the map show each stop's number.
+
+#### While it drives
+
+The panel shows where the robot is going, how far it has left and about how long that takes. On a route, it also shows which stop it is on. Press **Stop** to stop right away.
+
+When something is in the way, the robot waits, and a red marker on the map shows where. The panel says how long it has waited.
+
 | Control | What it does |
 |---|---|
-| **Pick goal** | Click the map to place a goal, and click again to move it. The robot faces the way it travels. |
-| **Start driving** | Drive to the picked goal. |
-| **Cancel** | Drop the picked goal. Esc does the same. |
-| **Stop** | Stop right away. |
-| **Waypoint** and **Go** | Drive to the chosen waypoint. |
-| **Save position** | Save where the robot is now as a waypoint. |
-| **Delete** | Delete the chosen waypoint. |
+| **Retry** | Look for another way now. |
+| **Cancel** | Stop and drop the drive. |
+
+If the robot can't reach a stop, the panel says why. Press **Retry** to try the same stop again.
+
+#### Remembered obstacles
+
+The robot drives around the pink squares on the map. They mark things it saw that aren't on the saved map. Once they are gone, press **Clear remembered obstacles** so the robot plans through those spots again.
 
 The drive stops when any of these happen:
 
@@ -163,20 +200,21 @@ axol nav.goto office bench dock --loop
 - It drives at up to 0.3 m/s. Change this with `--speed`, up to 0.7 m/s.
 - It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Routes leave about a third of a metre between the robot and them. Where there isn't that much room, it lines up and passes about 10 cm from them. In Jog's map and on the Sensors page, they show as pink squares.
 - It keeps clear of a low object it saw on the way in, even once the object is too close or too low for the lidar to see.
-- It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map or press **Find robot**. The saved map doesn't change.
+- It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map, press **Find robot** or press **Clear remembered obstacles**. The saved map doesn't change.
 - It stops for anything that appears in its way, such as a person. After 1.5 seconds it drives around it with the same room, if there is space. If there isn't, it waits. After 60 seconds it gives up.
 - It slows to half speed when something is within 0.7 m of the base.
-- It stops if it can no longer match its scan to the map. The status shows **Not localized**.
+- It stops if it can no longer match its scan to the map.
 
 To see where the robot is on a saved map without driving it, pick the map on the [Sensors](/guides/control-panel#sensors) page.
 
 ## When the robot can't find itself
 
-The robot searches the whole map for itself. This takes a few seconds, so keep it still while it looks. It prefers the place it was last. If it can't find a clear match, the status shows **Not localized** and it won't drive.
+The robot searches the whole map for itself. This takes a few seconds, so keep it still while it looks. It prefers the place it was last. If it can't find a clear match, the control panel says **Lost: set its position**, `nav.run` shows **Not localized**, and it won't drive.
 
-- Drive the robot into an area the map covers, then press **Find robot** in the control panel, or
-- press **Set robot pose by clicking** in `nav.run` and click where the robot is, then a point it faces, or
-- start `nav.run` with `--start X Y HEADING`, in metres and degrees on the map.
+- In the control panel, press **Set position**. Click where the robot stands on the map, and drag the way it faces. The robot then checks that spot against its scan.
+- Or drive the robot into an area the map covers, then press **Find robot**.
+- In `nav.run`, press **Set robot pose by clicking** and click where the robot is, then a point it faces.
+- Or start `nav.run` with `--start X Y HEADING`, in metres and degrees on the map.
 
 ## Limits
 

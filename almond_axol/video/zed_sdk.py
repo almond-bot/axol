@@ -714,6 +714,13 @@ def _convert_bgra(raw: NDArray[Any], rgb: bool) -> NDArray[Any]:
     return cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
 
 
+def _fit(bgra: NDArray[Any], width: int, height: int) -> NDArray[Any]:
+    """``bgra`` at ``width`` x ``height`` (the SDK may hand back another size)."""
+    if bgra.shape[1] == width and bgra.shape[0] == height:
+        return bgra
+    return cv2.resize(bgra, (width, height), interpolation=cv2.INTER_AREA)
+
+
 def _live_param_mismatches(
     config: ZedConfigLike, live_fps: int, live_width: int, live_height: int
 ) -> list[str]:
@@ -773,14 +780,47 @@ class ZedSdkStereoCamera:
     run-policy / teleop can treat the two eyes as ordinary cameras while only
     grabbing the sensor once.
 
+    ``depth_sink`` adds the scene's stereo pair, like the gst pipeline's
+    depth branch: every ``1 / depth_fps`` seconds, while
+    :meth:`set_depth_enabled` is on, the grab thread also retrieves both
+    *unrectified* eyes scaled to ``depth_dims`` and hands them to
+    ``depth_sink(left_rgb, right_gray, cap_perf)`` (a
+    :class:`~almond_axol.video.depth_frames.StereoPairWriter`'s ``publish``).
+
     Args:
         config: Serial, resolution, fps, color mode, and warmup duration
             (``stereo`` set).
     """
 
-    def __init__(self, config: ZedConfigLike) -> None:
+    def __init__(
+        self,
+        config: ZedConfigLike,
+        *,
+        depth_sink: Any = None,
+        depth_dims: tuple[int, int] | None = None,
+        depth_fps: int = 3,
+        depth_color_left: bool = True,
+    ) -> None:
         self.config = config
         self._rgb = color_mode_is_rgb(config.color_mode)
+        self._depth_sink = depth_sink
+        self.depth_width, self.depth_height = 0, 0
+        self.depth_fps = int(depth_fps)
+        self.depth_color_left = bool(depth_color_left)
+        if depth_sink is not None:
+            if depth_dims is None:
+                raise ValueError("a depth sink needs depth_dims")
+            w, h = int(depth_dims[0]), int(depth_dims[1])
+            if w <= 0 or h <= 0:
+                raise ValueError(f"depth dims must be positive, got {depth_dims}")
+            if self.depth_fps <= 0:
+                raise ValueError(f"depth fps must be positive, got {depth_fps}")
+            self.depth_width, self.depth_height = w, h
+        self._depth_enabled = False
+        self._depth_last = float("-inf")
+        self._depth_warned = 0.0
+        # Nothing to negotiate on the SDK path: a configured branch is ready.
+        self.depth_ready = depth_sink is not None
         self.zed: sl.Camera | None = None
         self.thread: Thread | None = None
         self.stop_event: Event | None = None
@@ -895,6 +935,49 @@ class ZedSdkStereoCamera:
         )
         self.thread.start()
 
+    @property
+    def has_depth(self) -> bool:
+        return self._depth_sink is not None
+
+    def set_depth_enabled(self, enabled: bool) -> None:
+        """Start or stop retrieving the scene's stereo pair (see class doc)."""
+        self._depth_enabled = bool(enabled) and self._depth_sink is not None
+
+    def _depth_due(self, cap_perf: float) -> bool:
+        if not self._depth_enabled:
+            return False
+        # Half a capture frame of slack so 60 fps / 3 Hz lands on every 20th.
+        slack = 0.5 / max(1, self.fps)
+        return cap_perf - self._depth_last >= 1.0 / self.depth_fps - slack
+
+    def _publish_depth(self, mats: tuple[Any, Any], cap_perf: float) -> None:
+        """Retrieve both unrectified eyes at the pair size and hand them over."""
+        try:
+            w, h = self.depth_width, self.depth_height
+            size = sl.Resolution(w, h)
+            left_mat, right_mat = mats
+            self.zed.retrieve_image(
+                left_mat, sl.VIEW.LEFT_UNRECTIFIED, sl.MEM.CPU, size
+            )
+            self.zed.retrieve_image(
+                right_mat, sl.VIEW.RIGHT_UNRECTIFIED, sl.MEM.CPU, size
+            )
+            left_bgra = _fit(left_mat.get_data(), w, h)
+            right_bgra = _fit(right_mat.get_data(), w, h)
+            left = cv2.cvtColor(
+                left_bgra,
+                cv2.COLOR_BGRA2RGB if self.depth_color_left else cv2.COLOR_BGRA2GRAY,
+            )
+            right = cv2.cvtColor(right_bgra, cv2.COLOR_BGRA2GRAY)
+            self._depth_sink(left, right, cap_perf)
+            self._depth_last = cap_perf
+        except Exception as exc:  # noqa: BLE001 - never cost the eyes a frame
+            self._depth_last = cap_perf
+            now = time.perf_counter()
+            if now - self._depth_warned >= 5.0:
+                self._depth_warned = now
+                _logger.warning("%s stereo pair for depth failed: %s", self, exc)
+
     def _stop_read_thread(self) -> bool:
         """Stop the read loop; return True if the thread actually exited.
 
@@ -919,6 +1002,7 @@ class ZedSdkStereoCamera:
 
         left_mat = sl.Mat()
         right_mat = sl.Mat()
+        depth_mats = (sl.Mat(), sl.Mat()) if self._depth_sink is not None else None
         grab_failure_streak = 0
         last_grab_warning_perf = 0.0
 
@@ -967,6 +1051,9 @@ class ZedSdkStereoCamera:
                     # Mat buffer; the relay feeds it to NVENC without a convert.
                     bgra = np.array(raw, dtype=np.uint8, order="C")
                     buf.set(_convert_bgra(raw, self._rgb), bgra, cap_perf, recv_perf)
+
+                if depth_mats is not None and self._depth_due(cap_perf):
+                    self._publish_depth(depth_mats, cap_perf)
 
             except Exception as exc:  # noqa: BLE001 - keep the loop alive
                 _logger.warning(f"{self} read loop error: {exc}")

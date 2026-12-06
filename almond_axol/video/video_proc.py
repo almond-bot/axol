@@ -34,6 +34,10 @@ import multiprocessing.connection
 import os
 import threading
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..scene.types import DepthSourceSpec
 
 _logger = logging.getLogger(__name__)
 
@@ -62,19 +66,29 @@ _PREVIEW_POLL_S = 0.2
 # open would only repeat.
 _PREVIEW_FAST_FAIL_S = 5.0
 
+# The scene's stereo pair of a depth camera (``spec["depth"]``, see
+# :mod:`almond_axol.video.depth_specs`): both eyes, small and slow, in shared
+# memory (:class:`~almond_axol.video.depth_frames.StereoPairWriter`). The
+# branch runs only while a reader keeps reading it.
+_DEPTH_HOLD_S = 2.0
+_DEPTH_POLL_S = 0.2
+
 
 # ---------------------------------------------------------------------------
 # Subprocess side
 # ---------------------------------------------------------------------------
 
 
-def _open_sdk_camera(name: str, spec: dict) -> object | None:
+def _open_sdk_camera(name: str, spec: dict, depth: dict | None = None) -> object | None:
     """Open one ZED camera with the Python SDK, preferring 60 fps capture.
 
     Returns the connected ``ZedSdkCamera`` / ``ZedSdkStereoCamera`` (or ``None``
     if the camera is absent or the SDK isn't installed). 60 fps halves frame
     staleness vs the GMSL 30 fps default; cameras that reject it fall back to
     their default rate.
+
+    ``depth`` (stereo only) adds the scene's stereo pair: ``{"sink", "dims",
+    "fps", "color_left"}`` as :class:`ZedSdkStereoCamera` takes them.
     """
     from . import zed_sdk
 
@@ -95,6 +109,7 @@ def _open_sdk_camera(name: str, spec: dict) -> object | None:
     dims = zed_sdk.ZED_RESOLUTION_DIMS.get(resolution)
     width, height = dims if dims is not None else (None, None)
     cls = zed_sdk.ZedSdkStereoCamera if stereo else zed_sdk.ZedSdkCamera
+    depth_kwargs = _depth_kwargs(depth) if stereo and depth is not None else {}
     for fps in (spec.get("fps", 60), None):
         cam = cls(
             zed_sdk.ZedSdkCameraConfig(
@@ -103,7 +118,8 @@ def _open_sdk_camera(name: str, spec: dict) -> object | None:
                 width=width,
                 height=height,
                 stereo=stereo,
-            )
+            ),
+            **depth_kwargs,
         )
         try:
             cam.connect(warmup=False)
@@ -578,8 +594,18 @@ def _open_gst_camera_raw(
     return None
 
 
+def _depth_kwargs(depth: dict) -> dict:
+    """Camera constructor kwargs for a ``{"sink", "dims", "fps"}`` depth request."""
+    return {
+        "depth_sink": depth["sink"],
+        "depth_dims": depth["dims"],
+        "depth_fps": depth["fps"],
+        "depth_color_left": depth.get("color_left", True),
+    }
+
+
 def _open_gst_camera(
-    name: str, spec: dict, preview: dict | None = None
+    name: str, spec: dict, preview: dict | None = None, depth: dict | None = None
 ) -> tuple[object, dict[str, object]] | None:
     """Open one camera via the GPU-resident gst pipeline (encoded only).
 
@@ -591,6 +617,8 @@ def _open_gst_camera(
 
     ``preview`` (stereo only) adds the camera's live preview branch:
     ``{"sink", "dims", "fps"}`` as :class:`ZedGstStereoCamera` takes them.
+    ``depth`` (stereo only) adds the scene's stereo-pair branch:
+    ``{"sink", "dims", "fps", "color_left"}``.
     """
     from .gst_zed import (
         ZedGstCamera,
@@ -614,6 +642,8 @@ def _open_gst_camera(
             "preview_dims": preview["dims"],
             "preview_fps": preview["fps"],
         }
+    if depth is not None and stereo:
+        preview_kwargs.update(_depth_kwargs(depth))
     for fps in (int(spec.get("fps", 60)), 30):
         try:
             if stereo and _stream_sbs(spec):
@@ -681,51 +711,160 @@ def _open_preview_camera(
     headset stream safe). Returns ``None`` when gst can't open the camera; the
     caller falls back as for any camera.
     """
+    opened = _open_camera_with_branches(name, spec, preview_cond=cond)
+    if opened is None:
+        return None
+    return opened.cam, opened.sources, opened.preview_writer, opened.preview_meta
+
+
+class _Opened:
+    """A camera the relay opened with its optional preview and depth branches."""
+
+    __slots__ = (
+        "cam",
+        "sources",
+        "preview_writer",
+        "preview_meta",
+        "depth_writer",
+        "depth_meta",
+    )
+
+    def __init__(self, cam: object, sources: dict[str, object]) -> None:
+        self.cam = cam
+        self.sources = sources
+        self.preview_writer: object | None = None
+        self.preview_meta: dict | None = None
+        self.depth_writer: object | None = None
+        self.depth_meta: dict | None = None
+
+
+def _depth_writer_for(name: str, spec: dict) -> tuple[object, dict] | None:
+    """A stereo-pair writer and the depth request for a spec with ``depth``."""
+    from .depth_frames import StereoPairWriter
+    from .depth_specs import DEPTH_DIMS, DEPTH_FPS, pair_dims
+    from .gst_zed import _RESOLUTION_DIMS
+
+    resolution = spec.get("resolution") or "HD1200"
+    request = spec.get("depth") or {}
+    eye = _RESOLUTION_DIMS.get(resolution)
+    if eye is None:
+        return None
+    dims = pair_dims(eye[0], eye[1], tuple(request.get("dims") or DEPTH_DIMS))
+    fps = int(request.get("fps") or DEPTH_FPS)
+    writer = StereoPairWriter(name, dims[0], dims[1], color_left=True)
+    return writer, {"sink": writer.publish, "dims": dims, "fps": fps}
+
+
+def _depth_meta(name: str, spec: dict, writer: object, backend: str) -> dict:
+    """The ready-message entry for one camera's stereo pair."""
+    from .depth_specs import DEPTH_FPS
+
+    meta = dict(writer.meta)  # type: ignore[attr-defined]
+    meta.update(
+        {
+            "slot": name,
+            "serial": int(spec["serial"]),
+            "resolution": spec.get("resolution") or "HD1200",
+            "fps": int((spec.get("depth") or {}).get("fps") or DEPTH_FPS),
+            # stream-type=7 and the SDK's *_UNRECTIFIED views both hand over
+            # the sensor's own image: the scene worker rectifies.
+            "rectified": False,
+            "backend": backend,
+        }
+    )
+    if spec.get("model") is not None:
+        meta["model"] = str(spec["model"])
+    return meta
+
+
+def _open_camera_with_branches(
+    name: str, spec: dict, *, preview_cond: object = None, want_depth: bool = False
+) -> _Opened | None:
+    """Open a stereo camera on gst with its preview and/or depth branch.
+
+    ``preview_cond`` (the relay's shared Condition) asks for the live preview,
+    ``want_depth`` for the scene's stereo pair. A branch that never delivers
+    is dropped and the camera reopened without it, so neither can cost the
+    headset its stream. Returns ``None`` when gst can't open the camera; the
+    caller falls back as for any camera.
+    """
     from .gst_zed import _RESOLUTION_DIMS
     from .shm_frames import RawFrameWriter
 
     resolution = spec.get("resolution") or "HD1200"
     if not spec.get("stereo") or resolution not in _RESOLUTION_DIMS:
         return None
-    pw, ph = preview_dims(*_RESOLUTION_DIMS[resolution])
-    writer = RawFrameWriter.create(pw, ph, cond)
-    started = time.monotonic()
-    opened = _open_gst_camera(
-        name,
-        spec,
-        preview={"sink": writer.publish, "dims": (pw, ph), "fps": PREVIEW_FPS},
-    )
-    if opened is not None and getattr(opened[0], "preview_ready", False):
-        cam, sources = opened
-        meta = {
-            "camera": name,
-            "serial": int(spec["serial"]),
-            "resolution": resolution,
-            "eye": "left",
-            # stream-type=7 hands over the sensor's own (unrectified) image.
-            "rectified": False,
-            "shm_name": writer.name,
-            "width": pw,
-            "height": ph,
-            "fps": PREVIEW_FPS,
-        }
-        return cam, sources, writer, meta
-    writer.close()
-    if opened is not None:
-        # The branch can stop the whole pipeline when it fails to negotiate.
-        _logger.warning(
-            "video relay: %s has no live preview; reopening it without one", name
-        )
-        try:
-            opened[0].disconnect()  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001 - best-effort before the reopen
-            pass
-    elif time.monotonic() - started >= _PREVIEW_FAST_FAIL_S:
-        return None
-    gst = _open_gst_camera(name, spec)
-    if gst is None:
-        return None
-    return gst[0], gst[1], None, None
+    want = {"preview": preview_cond is not None, "depth": bool(want_depth)}
+    while True:
+        kwargs: dict[str, dict] = {}
+        writers: dict[str, object] = {}
+        if want["preview"]:
+            pw, ph = preview_dims(*_RESOLUTION_DIMS[resolution])
+            writers["preview"] = RawFrameWriter.create(pw, ph, preview_cond)
+            kwargs["preview"] = {
+                "sink": writers["preview"].publish,  # type: ignore[attr-defined]
+                "dims": (pw, ph),
+                "fps": PREVIEW_FPS,
+            }
+        if want["depth"]:
+            made = _depth_writer_for(name, spec)
+            if made is None:
+                want["depth"] = False
+            else:
+                writers["depth"], kwargs["depth"] = made
+        started = time.monotonic()
+        opened = _open_gst_camera(name, spec, **kwargs)
+        if opened is None:
+            failed = list(writers)
+        else:
+            failed = [k for k in writers if not getattr(opened[0], f"{k}_ready", False)]
+        for key in failed:
+            writers.pop(key).close()  # type: ignore[attr-defined]
+            want[key] = False
+        if opened is None:
+            if not failed or time.monotonic() - started >= _PREVIEW_FAST_FAIL_S:
+                # Nothing to drop, or a camera that never streamed: a second
+                # open would only repeat it.
+                return None
+            continue
+        if failed:
+            # A branch can stop the whole pipeline when it fails to negotiate.
+            what = " or ".join(
+                "live preview" if k == "preview" else "stereo pair" for k in failed
+            )
+            _logger.warning(
+                "video relay: %s has no %s; reopening it without", name, what
+            )
+            try:
+                opened[0].disconnect()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - best-effort before the reopen
+                pass
+            # The reopen makes fresh writers for the branches that worked.
+            for writer in writers.values():
+                writer.close()  # type: ignore[attr-defined]
+            continue
+        result = _Opened(opened[0], opened[1])
+        preview_writer = writers.get("preview")
+        if preview_writer is not None:
+            pw, ph = preview_dims(*_RESOLUTION_DIMS[resolution])
+            result.preview_writer = preview_writer
+            result.preview_meta = {
+                "camera": name,
+                "serial": int(spec["serial"]),
+                "resolution": resolution,
+                "eye": "left",
+                # stream-type=7 hands over the sensor's own (unrectified) image.
+                "rectified": False,
+                "shm_name": preview_writer.name,  # type: ignore[attr-defined]
+                "width": pw,
+                "height": ph,
+                "fps": PREVIEW_FPS,
+            }
+        depth_writer = writers.get("depth")
+        if depth_writer is not None:
+            result.depth_writer = depth_writer
+            result.depth_meta = _depth_meta(name, spec, depth_writer, "gst")
+        return result
 
 
 def _preview_gate(cam: object, alive: object, stop: threading.Event) -> None:
@@ -740,6 +879,26 @@ def _preview_gate(cam: object, alive: object, stop: threading.Event) -> None:
             except Exception as exc:  # noqa: BLE001 - retried next poll
                 _logger.warning("video relay: preview gate failed: %s", exc)
         stop.wait(_PREVIEW_POLL_S)
+
+
+def _depth_gate(entries: list[tuple[object, object]], stop: threading.Event) -> None:
+    """Keep each camera's stereo-pair branch open while its reader reads.
+
+    ``entries`` is ``[(camera, StereoPairWriter)]``; a camera's branch is
+    open while its writer's ``demand_age()`` is under :data:`_DEPTH_HOLD_S`.
+    """
+    on = [False] * len(entries)
+    while not stop.is_set():
+        for i, (cam, writer) in enumerate(entries):
+            want = writer.demand_age() < _DEPTH_HOLD_S  # type: ignore[attr-defined]
+            if want == on[i]:
+                continue
+            try:
+                cam.set_depth_enabled(want)  # type: ignore[attr-defined]
+                on[i] = want
+            except Exception as exc:  # noqa: BLE001 - retried next poll
+                _logger.warning("video relay: depth gate failed: %s", exc)
+        stop.wait(_DEPTH_POLL_S)
 
 
 def _relay_main(
@@ -764,6 +923,12 @@ def _relay_main(
     :func:`_open_preview_camera`), written to shared memory under
     ``raw_cond`` and open only while the parent's ``preview_alive`` timestamp
     (``time.monotonic``, shared) is recent.
+
+    A stereo camera whose spec sets ``depth`` (see
+    :func:`almond_axol.video.depth_specs.apply_depth_specs`) also writes the
+    scene's stereo pair to shared memory, open only while a reader reads it.
+    The ready message lists those pairs (``depth_meta``). A camera the relay
+    records from (``want_raw``) gets no depth branch.
     """
     logging.basicConfig(level=log_level)
     # aiortc logs every RTP packet it sends at DEBUG — several hundred lines a
@@ -813,6 +978,9 @@ def _relay_main(
     # The camera with the live preview, and what the parent needs to read it.
     preview_cam: object = None
     preview_meta: dict | None = None
+    # Each depth camera and its stereo-pair writer, and their ready entries.
+    depth_entries: list[tuple[object, object]] = []
+    depth_meta: list[dict] = []
     # Prefer the gst-native GDP/shmsink transport for dataset video: it encodes
     # and exports every timestamped AU in C, so the relay does zero Python per
     # dataset frame and the WebRTC send keeps the GIL it needs. Falls back to the
@@ -851,20 +1019,30 @@ def _relay_main(
             # collect-data fall back to the in-process camera path.
             if not wants_stream:
                 continue
-        if (
+        wants_preview = bool(
             spec.get("preview")
             and preview_alive is not None
             and raw_cond is not None
             and preview_cam is None
-        ):
-            opened = _open_preview_camera(name, spec, raw_cond)
+        )
+        wants_depth = bool(spec.get("depth") and spec.get("stereo"))
+        if wants_preview or wants_depth:
+            opened = _open_camera_with_branches(
+                name,
+                spec,
+                preview_cond=raw_cond if wants_preview else None,
+                want_depth=wants_depth,
+            )
             if opened is not None:
-                cam, gst_sources, writer, meta = opened
-                owned.append(cam)
-                sources.update(gst_sources)
-                if writer is not None:
-                    writers.append(writer)
-                    preview_cam, preview_meta = cam, meta
+                owned.append(opened.cam)
+                sources.update(opened.sources)
+                if opened.preview_writer is not None:
+                    writers.append(opened.preview_writer)
+                    preview_cam, preview_meta = opened.cam, opened.preview_meta
+                if opened.depth_writer is not None and opened.depth_meta:
+                    writers.append(opened.depth_writer)
+                    depth_entries.append((opened.cam, opened.depth_writer))
+                    depth_meta.append(opened.depth_meta)
                 continue
         gst = _open_gst_camera(name, spec)
         if gst is not None:
@@ -872,10 +1050,19 @@ def _relay_main(
             owned.append(cam)
             sources.update(gst_sources)
             continue
-        cam = _open_sdk_camera(name, spec)
+        sdk_depth = _depth_writer_for(name, spec) if wants_depth else None
+        cam = _open_sdk_camera(
+            name, spec, depth=sdk_depth[1] if sdk_depth is not None else None
+        )
         if cam is None:
+            if sdk_depth is not None:
+                sdk_depth[0].close()  # type: ignore[attr-defined]
             continue
         owned.append(cam)
+        if sdk_depth is not None:
+            writers.append(sdk_depth[0])
+            depth_entries.append((cam, sdk_depth[0]))
+            depth_meta.append(_depth_meta(name, spec, sdk_depth[0], "sdk"))
         if spec.get("stereo"):
             # One grab, per-eye views. The head camera maps both eyes
             # (overhead_left / overhead_right); a wrist stereo camera maps only
@@ -886,13 +1073,22 @@ def _relay_main(
             sources[name] = cam
 
     manager = WebRTCManager(sources) if sources else None
-    conn.send(("ready", sorted(sources), raw_meta, policy_meta, preview_meta))
+    conn.send(
+        ("ready", sorted(sources), raw_meta, policy_meta, preview_meta, depth_meta)
+    )
     preview_stop = threading.Event()
     if preview_cam is not None:
         threading.Thread(
             target=_preview_gate,
             args=(preview_cam, preview_alive, preview_stop),
             name="relay-preview-gate",
+            daemon=True,
+        ).start()
+    if depth_entries:
+        threading.Thread(
+            target=_depth_gate,
+            args=(depth_entries, preview_stop),
+            name="relay-depth-gate",
             daemon=True,
         ).start()
     if manager is None:
@@ -1202,6 +1398,11 @@ class VideoRelayProcess:
         # The live preview of the camera whose spec sets ``preview``, when the
         # relay could open one (see RelayPreview).
         self.preview: RelayPreview | None = None
+        # The scene's stereo pairs the relay writes (one per depth camera, see
+        # almond_axol.video.depth_specs): the raw ready entries, and the
+        # DepthSourceSpec list built from them for scene.feed.set_depth_sources.
+        self.depth_meta: list[dict] = []
+        self.depth_sources: list[DepthSourceSpec] = []
         # ``{source: meta}`` describing each raw source's transport (gstshm socket
         # + caps, or pyshm block name) and dims — exposed (with :attr:`raw_cond`)
         # so the recorder subprocess can attach its own consumer per source.
@@ -1235,6 +1436,7 @@ class VideoRelayProcess:
                     self.policy_meta = dict(policy_meta)
                     self._attach_raw_readers(raw_meta, policy_meta)
                     self._attach_preview(msg[4] if len(msg) > 4 else None)
+                    self._attach_depth(msg[5] if len(msg) > 5 else None)
                     break
                 if not self._proc.is_alive():
                     raise RuntimeError(
@@ -1340,6 +1542,19 @@ class VideoRelayProcess:
             _logger.warning("video relay: could not read the camera preview: %s", exc)
             return
         self.preview = RelayPreview(meta, reader, self._preview_alive)
+
+    def _attach_depth(self, depth_meta: list[dict] | None) -> None:
+        """Describe the relay's stereo pairs as depth sources for the scene."""
+        if not depth_meta:
+            return
+        from .depth_specs import depth_sources_from_meta
+
+        self.depth_meta = [dict(m) for m in depth_meta]
+        try:
+            self.depth_sources = depth_sources_from_meta(self.depth_meta)
+        except Exception as exc:  # noqa: BLE001 - streaming goes on without it
+            _logger.warning("video relay: could not describe depth sources: %s", exc)
+            self.depth_sources = []
 
     @property
     def has_sources(self) -> bool:
