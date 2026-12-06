@@ -31,6 +31,7 @@ simulator, which renders from those frames, passes them explicitly.
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -38,6 +39,7 @@ from typing import Literal
 import numpy as np
 
 from ..constants import urdf_arm_joint_names
+from ..lidar.config import pose_matrix
 from ..serve.lidar_color import BASE_LINKS, LIFT_JOINT, UrdfChain, _travel_from_xml
 from .history import RobotHistory, pose_distance
 
@@ -65,13 +67,67 @@ _LEFT = urdf_arm_joint_names(is_left=True)
 _RIGHT = urdf_arm_joint_names(is_left=False)
 
 
+# Extra room around the robot's collision shapes when masking it out of depth
+# (m): covers the fingers, cables and stereo edge noise around the arm.
+MASK_MARGIN_M = 0.03
+
+
+@dataclass(frozen=True, slots=True)
+class Shape:
+    """One collision shape on a link: a box or a capsule (URDF ``<ik_collision>``)."""
+
+    link: str
+    T_link_shape: np.ndarray
+    kind: Literal["box", "capsule"]
+    half: np.ndarray
+    """Box half-extents ``(3,)``; for a capsule ``(radius, half_length, 0)``
+    with the straight section along the shape's z."""
+
+
+def collision_shapes(xml: str) -> list[Shape]:
+    """The ``<ik_collision>`` boxes and cylinders (capsules) of every link."""
+    root = ET.fromstring(xml)
+    out: list[Shape] = []
+    for link in root.findall("link"):
+        name = str(link.get("name"))
+        for el in link.findall("ik_collision"):
+            origin = el.find("origin")
+            xyz = [
+                float(v)
+                for v in (origin.get("xyz") if origin is not None else "0 0 0").split()
+            ]
+            rpy = [
+                float(v)
+                for v in (origin.get("rpy") if origin is not None else "0 0 0").split()
+            ]
+            T = pose_matrix(*xyz, *rpy)
+            geom = el.find("geometry")
+            if geom is None:
+                continue
+            box = geom.find("box")
+            cyl = geom.find("cylinder")
+            if box is not None:
+                size = np.array([float(v) for v in str(box.get("size")).split()])
+                out.append(Shape(name, T, "box", size / 2.0))
+            elif cyl is not None:
+                r = float(cyl.get("radius", "0"))
+                length = float(cyl.get("length", "0"))
+                out.append(Shape(name, T, "capsule", np.array([r, length / 2.0, 0.0])))
+    return out
+
+
 class RobotPoser:
     """Link poses in the robot's base frame for given joints and lift height."""
 
     def __init__(
-        self, chain: UrdfChain, travel: float, base: str | None = None
+        self,
+        chain: UrdfChain,
+        travel: float,
+        base: str | None = None,
+        shapes: list[Shape] | None = None,
     ) -> None:
         self.chain = chain
+        self.shapes = [s for s in (shapes or []) if s.link in chain.links]
         self.travel = travel if LIFT_JOINT in chain.joints else 0.0
         self.base = base or next((b for b in BASE_LINKS if b in chain.links), None)
         if self.base is None:
@@ -85,7 +141,8 @@ class RobotPoser:
     @classmethod
     def from_urdf(cls, path: Path | str) -> RobotPoser:
         path = Path(path)
-        return cls(UrdfChain.load(path), _travel_from_xml(path))
+        xml = path.read_text()
+        return cls(UrdfChain(xml), _travel_from_xml(path), shapes=collision_shapes(xml))
 
     @classmethod
     def for_robot(cls) -> RobotPoser:
@@ -140,6 +197,58 @@ class RobotPoser:
         return self.chain.relative(
             link, self.base, self.q(q_left, q_right, lift_raised)
         )
+
+    def robot_mask(
+        self,
+        depth: np.ndarray,
+        K: tuple[float, float, float, float],
+        T_base_cam: np.ndarray,
+        q_left: np.ndarray | None,
+        q_right: np.ndarray | None,
+        lift_raised: float | None,
+        *,
+        margin: float = MASK_MARGIN_M,
+    ) -> np.ndarray:
+        """Pixels of ``depth`` that land on the robot itself (arms, body).
+
+        Each valid pixel is lifted to 3D in the camera frame and tested
+        against the collision shapes posed at these joints, grown by
+        ``margin``. Returns a bool array shaped like ``depth``.
+        """
+        mask = np.zeros(depth.shape, dtype=bool)
+        if not self.shapes:
+            return mask
+        h, w = depth.shape
+        d = np.nan_to_num(np.asarray(depth, np.float64), nan=0.0, posinf=0.0)
+        vv, uu = np.nonzero(d > 0)
+        if not vv.size:
+            return mask
+        fx, fy, cx, cy = (float(v) for v in K)
+        z = d[vv, uu]
+        pts = np.stack([(uu - cx) / fx * z, (vv - cy) / fy * z, z], axis=1)
+        q = self.q(q_left, q_right, lift_raised)
+        T_cam_base = np.linalg.inv(np.asarray(T_base_cam, float))
+        link_poses: dict[str, np.ndarray] = {}
+        hit = np.zeros(len(pts), dtype=bool)
+        for shape in self.shapes:
+            T_base_link = link_poses.get(shape.link)
+            if T_base_link is None:
+                T_base_link = self.chain.relative(shape.link, self.base, q)
+                link_poses[shape.link] = T_base_link
+            # Camera points in the shape's frame.
+            T = np.linalg.inv(T_cam_base @ T_base_link @ shape.T_link_shape)
+            with np.errstate(all="ignore"):
+                p = pts @ T[:3, :3].T + T[:3, 3]
+            if shape.kind == "box":
+                inside = np.all(np.abs(p) <= shape.half + margin, axis=1)
+            else:
+                r, half_len = float(shape.half[0]), float(shape.half[1])
+                zc = np.clip(p[:, 2], -half_len, half_len)
+                dist2 = p[:, 0] ** 2 + p[:, 1] ** 2 + (p[:, 2] - zc) ** 2
+                inside = dist2 <= (r + margin) ** 2
+            hit |= inside
+        mask[vv[hit], uu[hit]] = True
+        return mask
 
     def is_static(self, link: str) -> bool:
         """Whether ``link`` never moves relative to the base (no moving joint

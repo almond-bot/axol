@@ -13,8 +13,9 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
 (the hub builds it with no arguments) and adds a few extras.
 
 ``SceneWorkerHandle(*, urdf=None, mode="process", lods=(0,), options=None)``
-    ``urdf``: the robot's URDF path (None: this host's model from the
-    settings). ``lods``: the levels of detail produced for every change
+    ``urdf``: the robot's URDF path (None: the ``"urdf"`` a depth source's
+    ``shm_meta`` names at the first ``start``, else this host's model from
+    the settings). ``lods``: the levels of detail produced for every change
     (the hub wants LOD 0 only and builds LOD 1 itself).
     ``options``: :class:`EngineOptions` fields as a dict (voxel size, voxel
     budget, stereo backend, ``calib_dir``, ``autosave``...).
@@ -216,6 +217,8 @@ class SceneEngine:
         self._odom_anchor: np.ndarray | None = None
         self._frames = 0
         self._last_frame_ms = 0.0
+        # Depth pixels cut out because they landed on the robot.
+        self.masked_px = 0
         if self.options.autosave:
             if load_scene(Path(self.options.autosave), self.scene):
                 _logger.info("scene: loaded %s", self.options.autosave)
@@ -457,8 +460,9 @@ class SceneEngine:
         self, cam: _Cam, frame: DepthFrame, T_world_cam: np.ndarray, now: float
     ) -> int:
         start = time.perf_counter()
+        depth = self._mask_robot(frame, T_world_cam)
         self.scene.integrate(
-            frame.depth,
+            depth,
             frame.rgb,
             frame.K,
             T_world_cam,
@@ -474,6 +478,35 @@ class SceneEngine:
         self._frames += 1
         self._collect()
         return 1
+
+    def _mask_robot(self, frame: DepthFrame, T_world_cam: np.ndarray) -> np.ndarray:
+        """``frame.depth`` with the robot's own arms and body cut out.
+
+        The head camera sees the arms; fused, they would leave a ghost arm in
+        the scene that picks could land on.
+        """
+        if not self.poser.shapes:
+            return frame.depth
+        _status, joints = self.history.joints_at(frame.t)
+        if joints is None:
+            joints = self.history.latest_joints()
+        _s, base = self.history.base_at(frame.t)
+        T_world_base = base.T_world_base if base is not None else np.eye(4)
+        T_base_cam = np.linalg.inv(T_world_base) @ np.asarray(T_world_cam, float)
+        mask = self.poser.robot_mask(
+            frame.depth,
+            frame.K,
+            T_base_cam,
+            joints.q_left if joints is not None else None,
+            joints.q_right if joints is not None else None,
+            joints.lift_raised if joints is not None else None,
+        )
+        if not mask.any():
+            return frame.depth
+        depth = np.array(frame.depth, dtype=np.float32, copy=True)
+        depth[mask] = 0.0
+        self.masked_px += int(mask.sum())
+        return depth
 
     def _collect(self) -> None:
         changed, deleted = self.scene.take_dirty()
@@ -825,6 +858,17 @@ class SceneWorkerHandle:
         sources = list(sources)
         with self._lock:
             self._sources = sources
+            if self.urdf is None:
+                # The operation names its robot model in the sources (a run's
+                # flags can differ from the saved settings).
+                self.urdf = next(
+                    (
+                        str(s.shm_meta["urdf"])
+                        for s in sources
+                        if s.shm_meta and s.shm_meta.get("urdf")
+                    ),
+                    None,
+                )
             if not self.running:
                 self._launch()
             self._send(("sources", sources))

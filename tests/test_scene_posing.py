@@ -294,3 +294,61 @@ def test_autosave_round_trip(tmp_path: Path) -> None:
     (tmp_path / "bad.npz").write_bytes(b"nope")
     assert not load_scene(tmp_path / "bad.npz", loaded)
     assert loaded.voxel_count == scene.voxel_count
+
+
+# -- masking the robot out of depth ----------------------------------------------
+
+
+def test_robot_mask_cuts_the_arms_out_of_head_depth() -> None:
+    """The head camera sees the arms: those pixels are cut, the room is kept."""
+    path = urdf_path(AxolModel.MOBILE, jelly="parcel")
+    poser = RobotPoser.from_urdf(path)
+    assert poser.shapes, "the parcel URDF has ik_collision shapes"
+    T_base_cam = poser.base_from("head_camera_left_optical")
+    w, h = 160, 120
+    K = (50.0, 50.0, (w - 1) / 2, (h - 1) / 2)
+    depth = np.full((h, w), 3.0, np.float32)  # a wall 3 m away
+    # Put one pixel on each gripper at rest: project its shape's centre.
+    T_cam_base = np.linalg.inv(T_base_cam)
+    hits = []
+    for shape in poser.shapes:
+        if shape.link not in ("left_gripper", "right_gripper"):
+            continue
+        p_base = (poser.base_from(shape.link) @ shape.T_link_shape)[:3, 3]
+        p = T_cam_base[:3, :3] @ p_base + T_cam_base[:3, 3]
+        if p[2] <= 0.05:
+            continue
+        u = int(round(K[0] * p[0] / p[2] + K[2]))
+        v = int(round(K[1] * p[1] / p[2] + K[3]))
+        if 0 <= u < w and 0 <= v < h:
+            depth[v, u] = p[2]
+            hits.append((v, u))
+    assert hits, "the grippers are in the head camera's view at rest"
+    mask = poser.robot_mask(depth, K, T_base_cam, None, None, 1.0)
+    for v, u in hits:
+        assert mask[v, u]
+    # The wall behind is not the robot.
+    assert mask.sum() == len(hits)
+
+
+def test_engine_drops_robot_pixels_before_fusing() -> None:
+    from almond_axol.scene.types import DepthFrame
+    from almond_axol.scene.worker import SceneEngine
+
+    path = urdf_path(AxolModel.MOBILE, jelly="parcel")
+    poser = RobotPoser.from_urdf(path)
+    engine = SceneEngine(poser, clock=lambda: 10.0)
+    T_base_cam = poser.base_from("head_camera_left_optical")
+    shape = next(s for s in poser.shapes if s.link == "left_gripper")
+    p_base = (poser.base_from("left_gripper") @ shape.T_link_shape)[:3, 3]
+    p = np.linalg.inv(T_base_cam) @ np.append(p_base, 1.0)
+    w, h = 64, 48
+    K = (20.0, 20.0, (w - 1) / 2, (h - 1) / 2)
+    u = int(round(K[0] * p[0] / p[2] + K[2]))
+    v = int(round(K[1] * p[1] / p[2] + K[3]))
+    depth = np.zeros((h, w), np.float32)
+    depth[v, u] = p[2]
+    frame = DepthFrame("overhead", 10.0, depth, np.zeros((h, w, 3), np.uint8), K, w, h)
+    out = engine._mask_robot(frame, T_base_cam)  # noqa: SLF001
+    assert out[v, u] == 0.0
+    assert engine.masked_px == 1
