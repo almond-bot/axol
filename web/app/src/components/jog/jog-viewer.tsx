@@ -61,6 +61,7 @@ import {
   type JogState,
 } from "@/lib/jog"
 import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
+import { MapGrid } from "@/components/lidar/map-grid"
 import { MapPoints } from "@/components/lidar/map-points"
 import { ObstacleCells } from "@/components/lidar/obstacle-cells"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
@@ -503,6 +504,7 @@ function MapLayer({
   })
   return (
     <group ref={group} matrixAutoUpdate={false} visible={false}>
+      <MapGrid map={map} />
       <MapPoints map={map} clip={clip} />
       <ObstacleCells map={map} />
       <NavOverlay map={map} picking={picking} onPick={onPick} draftGoal={draftGoal} />
@@ -963,10 +965,13 @@ const SceneCanvas = memo(function SceneCanvas({
       <directionalLight position={[-3, 2.5, -2]} intensity={0.45} />
       <LiveScene live={live} planned={planned} store={store} />
       {lidar && <LidarLayer robot={live.robot} lidar={lidar} />}
-      <gridHelper
-        args={[12, 48, "#3a3d44", "#24262b"]}
-        position={[view.target.x, view.floor, view.target.z]}
-      />
+      {/* With the lidar map on, its own grid covers the whole map. */}
+      {!lidar?.map && (
+        <gridHelper
+          args={[12, 48, "#3a3d44", "#24262b"]}
+          position={[view.target.x, view.floor, view.target.z]}
+        />
+      )}
       <CameraRig target={view.target} radius={view.radius} wide={Boolean(lidar?.map)} />
       <FollowBase robot={live.robot} following={following} onStop={onStopFollowing} snap={snap} />
     </Canvas>
