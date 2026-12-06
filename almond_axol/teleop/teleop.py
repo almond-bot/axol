@@ -145,6 +145,11 @@ class VRTeleop:
     ``axol teleop``. Pass a config explicitly to override it.
     """
 
+    # Class defaults, so a session built without __init__ (tests) still runs
+    # step() and the frame callback as the headset alone.
+    _arbiter: TeleopArbiter | None = None
+    _scene_warned = False
+
     def __init__(
         self,
         robot: RobotBase,
