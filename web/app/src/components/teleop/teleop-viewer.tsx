@@ -23,7 +23,7 @@ import {
   useSyncExternalStore,
 } from "react"
 import { Canvas, invalidate, useFrame, useThree, type ThreeEvent } from "@react-three/fiber"
-import { Html, Line, OrbitControls, PivotControls } from "@react-three/drei"
+import { Line, OrbitControls, PivotControls } from "@react-three/drei"
 import {
   Box3,
   Color,
@@ -69,7 +69,9 @@ import { MapPoints } from "@/components/lidar/map-points"
 import { ObstacleCells } from "@/components/lidar/obstacle-cells"
 import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
 import { carryWithBase, planarPose, type PlanarPose } from "@/lib/follow-base"
-import { poseMatrix, type LidarMap, type NavStatus } from "@/lib/lidar-map"
+import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
+import { NavLayer } from "@/components/nav/nav-layer"
+import { type NavLayerInput } from "@/components/nav/use-nav-controller"
 import type { SceneAge, SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
 import type { SceneFrame } from "@/lib/scene-protocol"
@@ -78,12 +80,6 @@ import { SceneLayer, type ScenePick } from "@/components/teleop/scene-layer"
 const PLAN_COLOR = "#ff9a3c"
 const PATH_COLOR = "#eff483"
 const EDGE_COLOR = "#0d0f12"
-const NAV_COLOR = "#34d399"
-const WAYPOINT_COLOR = "#7dd3fc"
-// A picked goal that is waiting for Start driving.
-const DRAFT_COLOR = "#fbbf24"
-// Pointer travel (px) that makes a press an orbit drag rather than a click.
-const CLICK_SLOP = 5
 
 /** What the orange ghost shows: one arm at a solution, and where its tip lands. */
 type Ghost = Pick<JogPreview, "arm" | "joints" | "reached">
@@ -338,12 +334,8 @@ export interface JogLidar {
   settings: LidarSettings
   mount: LidarMount | null
   map: LidarMap | null
-  /** The next click on the map floor picks a goal there. */
-  picking?: boolean
-  /** A goal picked on the map, in metres in the map frame. */
-  onPick?: (x: number, y: number) => void
-  /** The picked goal waiting for Start driving, in the map frame. */
-  draftGoal?: { x: number; y: number } | null
+  /** Waypoint pins, paths and the map tools, on a saved map (`useNavController`). */
+  nav?: NavLayerInput | null
   /** Draw the map's points (false keeps only its pose, for the scene). */
   showMap?: boolean
   /** Draw the live scan. */
@@ -365,94 +357,6 @@ export interface TeleopScene {
   onPick: (pick: ScenePick) => void
 }
 
-/**
- * The drive to a goal, drawn on the map: the planned path, the goal, the
- * saved waypoints and, while picking, a floor that takes the click. Lives in
- * the map frame (inside {@link MapLayer}).
- */
-function NavOverlay({
-  map,
-  picking,
-  onPick,
-  draftGoal = null,
-}: {
-  map: LidarMap
-  picking: boolean
-  onPick?: (x: number, y: number) => void
-  draftGoal?: { x: number; y: number } | null
-}) {
-  const subscribe = useCallback((listener: () => void) => map.subscribe(listener), [map])
-  const nav: NavStatus | null = useSyncExternalStore(subscribe, () => map.nav)
-  useEffect(() => invalidate(), [nav, picking, draftGoal])
-  // Only while there is a goal: the path and its ring go once the robot
-  // arrives, gives up or is stopped.
-  const active = Boolean(nav?.goal)
-  const path = useMemo(() => {
-    const flat = active ? (nav?.path ?? []) : []
-    const points: Vector3[] = []
-    for (let i = 0; i + 1 < flat.length; i += 2)
-      points.push(new Vector3(flat[i], flat[i + 1], 0.03))
-    return points
-  }, [active, nav?.path])
-  const goal = path.length > 0 ? path[path.length - 1] : null
-  return (
-    <>
-      {path.length > 1 && (
-        <Line points={path} color={NAV_COLOR} lineWidth={3} depthTest={false} renderOrder={5} />
-      )}
-      {goal && (
-        <mesh position={goal} renderOrder={5}>
-          <ringGeometry args={[0.12, 0.18, 32]} />
-          <meshBasicMaterial color={NAV_COLOR} depthTest={false} transparent opacity={0.9} />
-        </mesh>
-      )}
-      {draftGoal && (
-        <group position={[draftGoal.x, draftGoal.y, 0.03]}>
-          <mesh renderOrder={6}>
-            <ringGeometry args={[0.12, 0.18, 32]} />
-            <meshBasicMaterial color={DRAFT_COLOR} depthTest={false} transparent opacity={0.95} />
-          </mesh>
-          <mesh renderOrder={6}>
-            <circleGeometry args={[0.04, 16]} />
-            <meshBasicMaterial color={DRAFT_COLOR} depthTest={false} />
-          </mesh>
-        </group>
-      )}
-      {nav?.waypoints.map((w) => (
-        <group key={w.name} position={[w.x, w.y, 0.02]} rotation={[0, 0, w.yaw]}>
-          <mesh renderOrder={4}>
-            <circleGeometry args={[0.1, 24]} />
-            <meshBasicMaterial color={WAYPOINT_COLOR} depthTest={false} transparent opacity={0.8} />
-          </mesh>
-          {/* Which way the robot faces there. */}
-          <mesh position={[0.16, 0, 0]} rotation={[0, 0, -Math.PI / 2]} renderOrder={4}>
-            <coneGeometry args={[0.05, 0.12, 12]} />
-            <meshBasicMaterial color={WAYPOINT_COLOR} depthTest={false} />
-          </mesh>
-          <Html center position={[0, 0, 0.25]} style={{ pointerEvents: "none" }}>
-            <span className="rounded bg-black/60 px-1.5 py-0.5 font-mono text-[0.6rem] whitespace-nowrap text-sky-200">
-              {w.name}
-            </span>
-          </Html>
-        </group>
-      ))}
-      {picking && onPick && (
-        <mesh
-          onClick={(e: ThreeEvent<MouseEvent>) => {
-            if (e.delta > CLICK_SLOP) return
-            e.stopPropagation()
-            const local = e.object.worldToLocal(e.point.clone())
-            onPick(local.x, local.y)
-          }}
-        >
-          <planeGeometry args={[400, 400]} />
-          <meshBasicMaterial transparent opacity={0} depthWrite={false} />
-        </mesh>
-      )}
-    </>
-  )
-}
-
 // How the map eases to each new pose (s), and how far off (m, or 1 - |q·q|
 // for about 20°) a pose has to be to jump there instead (relocalized).
 const MAP_TAU = 0.25
@@ -470,18 +374,14 @@ function MapLayer({
   map,
   base,
   hideAbove,
-  picking = false,
-  onPick,
-  draftGoal = null,
+  nav = null,
   showPoints = true,
   children,
 }: {
   map: LidarMap
   base: Object3D
   hideAbove: number
-  picking?: boolean
-  onPick?: (x: number, y: number) => void
-  draftGoal?: { x: number; y: number } | null
+  nav?: NavLayerInput | null
   /** Draw the map's points, grid and obstacles. */
   showPoints?: boolean
   /** More to draw in the map frame (the scene). */
@@ -552,7 +452,7 @@ function MapLayer({
           <ObstacleCells map={map} />
         </>
       )}
-      <NavOverlay map={map} picking={picking} onPick={onPick} draftGoal={draftGoal} />
+      {nav && <NavLayer map={map} input={nav} />}
       {children}
     </group>
   )
@@ -588,9 +488,7 @@ function LidarLayer({
           map={lidar.map}
           base={base}
           hideAbove={lidar.settings.hideAbove}
-          picking={lidar.picking}
-          onPick={lidar.onPick}
-          draftGoal={lidar.draftGoal}
+          nav={lidar.nav}
           showPoints={lidar.showMap !== false}
         >
           {mapChildren}

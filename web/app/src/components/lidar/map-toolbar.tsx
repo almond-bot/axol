@@ -1,5 +1,5 @@
 /**
- * The lidar map's controls, shared by the Sensors page and Jog: pick the live
+ * The lidar map's controls, shared by the Sensors page and Teleop: pick the live
  * map or a saved one, reset it, save the live map for navigation, and update
  * a saved map with what the robot sees now. The map is shared by everyone
  * viewing it, so these act on the same map on both pages.
@@ -192,7 +192,7 @@ export function MapToolbar({
               <Check className="size-3.5" />
               {source === save.name
                 ? `Saved as ${save.name}.`
-                : `Saved as ${save.name}. To drive to goals on it, pick it in the map list in Jog.`}
+                : `Saved as ${save.name}. To drive to places on it, choose it in the map list on the Teleop page.`}
             </span>
           )}
           {save.state === "exists" && (

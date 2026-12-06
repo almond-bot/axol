@@ -1,187 +1,201 @@
 /**
- * Driving to goals on a saved map, under Jog's map controls: pick a goal on
- * the map, go to a saved waypoint, save where the robot is, and stop. The
- * server plans the path and steers the base (`almond_axol/serve/lidar_link.py`);
- * touching any drive control takes over from it.
+ * Driving to places on a saved map: where the robot is, the drive in
+ * progress, the tools a map click uses (**Go here**, **Add waypoint**), the
+ * waypoint list, a route, and Undo. The 3D view draws the same pins and
+ * takes the clicks (`components/nav/nav-layer.tsx`); both share one
+ * controller (`useNavController`). The server plans and steers
+ * (`almond_axol/serve/nav_api.py`); touching any drive control takes over.
  */
 import { useState } from "react"
-import { AlertTriangle, Crosshair, Loader2, MapPin, Play, Square } from "lucide-react"
+import { AlertTriangle, Eraser, MapPin, MapPinPlus, Navigation, Play, Undo2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Select, SelectOption } from "@/components/ui/select"
-import { navActive, type NavStatus } from "@/lib/lidar-map"
-import { type LidarMapCommand } from "@/lib/lidar-stream"
-import { cn } from "@/lib/utils"
+import { LocalizationCard } from "@/components/nav/localization-card"
+import { ProgressCard } from "@/components/nav/progress-card"
+import { RouteCard } from "@/components/nav/route-card"
+import { type NavController } from "@/components/nav/use-nav-controller"
+import { PreviewLine, WaypointList } from "@/components/nav/waypoint-list"
+import { editLabel, type NavTool } from "@/lib/nav-ui"
 
-/** How the status line looks for each drive state. */
-function tone(state: string): string {
-  if (state === "driving" || state === "arrived") return "text-emerald-300"
-  if (state === "blocked" || state === "failed" || state === "not localized")
-    return "text-amber-300"
-  return "text-white/55"
+const HINTS: Record<Exclude<NavTool, "select" | "set-position">, string> = {
+  "go-here": "Click the map where the robot should go. Drag to set the way it faces.",
+  "add-waypoint": "Click the map where the waypoint goes, and drag the way the robot should face.",
 }
 
-export function NavControls({
-  nav,
-  send,
-  picking,
-  onPickingChange,
-  draftGoal = null,
-  onStartGoal,
+function NameForm({
+  initial,
+  label,
+  onSave,
+  onCancel,
 }: {
-  nav: NavStatus
-  send: (command: LidarMapCommand) => void
-  /** Clicks on the map set the goal. */
-  picking: boolean
-  onPickingChange: (picking: boolean) => void
-  /** The goal picked on the map, waiting for Start driving. */
-  draftGoal?: { x: number; y: number } | null
-  /** Drive to the picked goal. */
-  onStartGoal?: () => void
+  initial: string
+  label: string
+  onSave: (name: string) => void
+  onCancel: () => void
 }) {
-  const [chosen, setChosen] = useState("")
-  const [naming, setNaming] = useState(false)
-  const [name, setName] = useState("")
-  const names = nav.waypoints.map((w) => w.name)
-  const waypoint = names.includes(chosen) ? chosen : (names[0] ?? "")
-  const canGo = nav.driveBlocker === null
-  const driving = navActive(nav)
+  const [name, setName] = useState(initial)
+  return (
+    <form
+      className="flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (name.trim()) onSave(name)
+      }}
+    >
+      <Input
+        aria-label={label}
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        onFocus={(e) => e.target.select()}
+        className="h-8 w-52"
+        autoFocus
+      />
+      <Button type="submit" size="sm" disabled={!name.trim()}>
+        Save
+      </Button>
+      <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
+        Cancel
+      </Button>
+    </form>
+  )
+}
 
-  const saveWaypoint = () => {
-    const trimmed = name.trim()
-    if (!trimmed) return
-    send({ type: "nav-save-waypoint", name: trimmed })
-    setChosen(trimmed)
-    setName("")
-    setNaming(false)
-  }
+export function NavControls({ ctl }: { ctl: NavController }) {
+  const [savingHere, setSavingHere] = useState(false)
+  const { nav, tool } = ctl
+  const placingSpot = tool === "go-here" && ctl.draft !== null
+  const spotPreview = ctl.preview?.key === "spot" ? ctl.preview : null
 
   return (
-    <div className="flex flex-col gap-2 border-t border-white/10 pt-3" data-testid="nav-controls">
-      <div className="flex items-center gap-2 text-xs">
-        {driving && <Loader2 className="size-3.5 shrink-0 animate-spin text-emerald-300" />}
-        <span className={cn("min-w-0", tone(nav.state))}>{nav.message}</span>
-      </div>
-      {nav.error && (
-        <p className="flex items-center gap-1 text-xs text-amber-300">
+    <div className="flex flex-col gap-3 border-t border-white/10 pt-3" data-testid="nav-controls">
+      <LocalizationCard ctl={ctl} />
+      <ProgressCard ctl={ctl} />
+
+      {!ctl.driving && (
+        <div className="flex flex-wrap items-center gap-2" data-testid="nav-tools">
+          <Button
+            variant={tool === "go-here" ? "secondary" : "outline"}
+            size="sm"
+            aria-pressed={tool === "go-here"}
+            disabled={!ctl.canGo}
+            onClick={() => ctl.setTool("go-here")}
+            title="Click a spot on the map to drive there"
+          >
+            <Navigation />
+            Go here
+          </Button>
+          <Button
+            variant={tool === "add-waypoint" ? "secondary" : "outline"}
+            size="sm"
+            aria-pressed={tool === "add-waypoint"}
+            onClick={() => ctl.setTool("add-waypoint")}
+            title="Click the map to add a waypoint there"
+          >
+            <MapPinPlus />
+            Add waypoint
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={nav.localization.state !== "ok"}
+            onClick={() => setSavingHere((v) => !v)}
+            title="Save where the robot is now as a waypoint"
+          >
+            <MapPin />
+            Save position
+          </Button>
+        </div>
+      )}
+
+      {(tool === "go-here" || tool === "add-waypoint") && !ctl.naming && !placingSpot && (
+        <p className="text-xs text-white/55">{HINTS[tool]} Esc cancels.</p>
+      )}
+
+      {placingSpot && (
+        <div className="flex flex-col gap-2" data-testid="nav-spot">
+          <PreviewLine preview={spotPreview} />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              disabled={!ctl.canGo || !spotPreview || spotPreview.loading || !spotPreview.ok}
+              onClick={ctl.goToDraft}
+            >
+              <Play />
+              Go
+            </Button>
+            <Button variant="ghost" size="sm" onClick={ctl.cancel}>
+              Cancel
+            </Button>
+            <span className="text-xs text-white/45">Click the map to move the spot.</span>
+          </div>
+        </div>
+      )}
+
+      {ctl.naming && (
+        <NameForm
+          key={`${ctl.draft?.x}:${ctl.draft?.y}`}
+          initial={ctl.defaultName}
+          label="New waypoint name"
+          onSave={ctl.saveDraft}
+          onCancel={ctl.cancel}
+        />
+      )}
+
+      {savingHere && !ctl.driving && (
+        <NameForm
+          initial={ctl.defaultName}
+          label="Name for this position"
+          onSave={(name) => {
+            ctl.savePosition(name)
+            setSavingHere(false)
+          }}
+          onCancel={() => setSavingHere(false)}
+        />
+      )}
+
+      <WaypointList ctl={ctl} />
+      <RouteCard ctl={ctl} />
+
+      {ctl.lastEdit && (
+        <div className="flex items-center gap-2 text-xs text-white/55" data-testid="nav-undo">
+          <span className="min-w-0 truncate">{editLabel(ctl.lastEdit)}.</span>
+          <Button variant="ghost" size="sm" onClick={ctl.undo} title="Undo (Ctrl+Z)">
+            <Undo2 />
+            Undo
+          </Button>
+        </div>
+      )}
+
+      {ctl.error && (
+        <p className="flex items-center gap-1.5 text-xs text-amber-300" role="alert">
           <AlertTriangle className="size-3.5 shrink-0" />
-          {nav.error}
+          <span className="min-w-0">{ctl.error}</span>
+          <button
+            type="button"
+            className="ml-auto text-white/40 hover:text-white/70"
+            aria-label="Dismiss"
+            onClick={ctl.dismissError}
+          >
+            <X className="size-3.5" />
+          </button>
         </p>
       )}
       {nav.driveBlocker && <p className="text-xs text-white/45">{nav.driveBlocker}</p>}
       {nav.obstacles > 0 && (
-        <p className="text-xs text-white/45">
-          The robot drives around the pink squares. They mark things that aren't on the saved map.
-        </p>
-      )}
-
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          variant={picking ? "secondary" : "outline"}
-          size="sm"
-          disabled={!canGo}
-          aria-pressed={picking}
-          onClick={() => onPickingChange(!picking)}
-          title="Click the map where the robot should go"
-        >
-          <Crosshair />
-          Pick goal
-        </Button>
-        <Button
-          variant="destructive"
-          size="sm"
-          disabled={!driving}
-          onClick={() => {
-            onPickingChange(false)
-            send({ type: "nav-stop" })
-          }}
-        >
-          <Square />
-          Stop
-        </Button>
-        {picking && !draftGoal && (
-          <span className="text-xs text-white/55">Click the map where the robot should go.</span>
-        )}
-      </div>
-      {picking && draftGoal && (
-        <div className="flex flex-wrap items-center gap-2" data-testid="nav-draft">
-          <Button size="sm" disabled={!canGo} onClick={onStartGoal}>
-            <Play />
-            Start driving
+        <div className="flex flex-wrap items-center gap-2 text-xs text-white/45">
+          <span className="min-w-0 flex-1">
+            The robot drives around the pink squares. They mark things that aren't on the saved map.
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={ctl.clearObstacles}
+            title="Forget the pink squares once the things they mark are gone"
+          >
+            <Eraser />
+            Clear remembered obstacles
           </Button>
-          <Button variant="ghost" size="sm" onClick={() => onPickingChange(false)}>
-            Cancel
-          </Button>
-          <span className="text-xs text-white/55">Click the map to move the goal.</span>
         </div>
-      )}
-
-      <div className="flex flex-wrap items-center gap-2">
-        <Select
-          aria-label="Waypoint"
-          value={waypoint}
-          onChange={(e) => setChosen(e.target.value)}
-          disabled={names.length === 0}
-          className="h-8 w-44"
-        >
-          {names.length === 0 && <SelectOption value="" label="No waypoints" />}
-          {names.map((n) => (
-            <SelectOption key={n} value={n} label={n} />
-          ))}
-        </Select>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!canGo || !waypoint}
-          onClick={() => {
-            onPickingChange(false)
-            send({ type: "nav-goto", waypoint })
-          }}
-        >
-          Go
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          disabled={!waypoint}
-          onClick={() => send({ type: "nav-delete-waypoint", name: waypoint })}
-        >
-          Delete
-        </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => setNaming((v) => !v)}
-          title="Save where the robot is now as a waypoint"
-        >
-          <MapPin />
-          Save position
-        </Button>
-      </div>
-
-      {naming && (
-        <form
-          className="flex flex-wrap items-center gap-2"
-          onSubmit={(e) => {
-            e.preventDefault()
-            saveWaypoint()
-          }}
-        >
-          <Input
-            aria-label="Waypoint name"
-            placeholder="Waypoint name, like bench"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="h-8 w-56"
-            autoFocus
-          />
-          <Button type="submit" size="sm" disabled={!name.trim()}>
-            Save
-          </Button>
-          <Button type="button" variant="ghost" size="sm" onClick={() => setNaming(false)}>
-            Cancel
-          </Button>
-        </form>
       )}
     </div>
   )
