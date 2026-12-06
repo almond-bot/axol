@@ -6,12 +6,14 @@
  * - The budget starts at the Quest cap for the chosen **Scene detail** and a
  *   frame-time governor lowers it when frames run long, raising it again
  *   slowly once they are back on time.
- * - The scene is drawn in blocks of 4x4x4 chunks (one draw call each). Each
- *   block's points are stored in a spread-out order, so drawing a prefix of
- *   the buffer draws an even subset. Far blocks draw a smaller prefix
- *   (`strideForDistance`), and blocks past the budget are hidden.
- * - While the operator's head moves fast, buffer uploads and re-planning
- *   pause (`MotionGate`), which keeps head turns smooth.
+ * - The scene is one point buffer (`lib/scene-cloud.ts`), drawn in one call.
+ *   The shader keeps an even subset of the points: a fraction from the
+ *   budget (`sceneKeepFraction`), thinned again with distance
+ *   (`strideForDistance`). Each point's draw is decided by a hash of its
+ *   index (`keepHash`), so the subset holds still from frame to frame, and
+ *   sparser points draw larger (`pointSizeFor`).
+ * - While the operator's head moves fast, buffer uploads pause
+ *   (`MotionGate`), which keeps head turns smooth.
  */
 import * as THREE from "three"
 import type { SceneLod } from "@/lib/scene-protocol"
@@ -109,7 +111,10 @@ export function chooseServerLod(detail: SceneDetail, budget: number, cap: number
   return detail === "high" && budget >= cap * 0.9 ? 0 : 1
 }
 
-/** Draw every Nth point of a block this far from the head (m). */
+/**
+ * Draw one point in this many this far from the eye (m). The scene shader
+ * in `components/vr/scene-xr.tsx` mirrors it.
+ */
 export function strideForDistance(distance: number): number {
   if (distance < 2.5) return 1
   if (distance < 5) return 2
@@ -117,73 +122,30 @@ export function strideForDistance(distance: number): number {
   return 8
 }
 
-/** The largest stride a block may drop to before it is hidden instead. */
-export const MAX_STRIDE = 16
-
-export interface BlockInfo {
-  key: string
-  /** Points the block holds. */
-  count: number
-  /** Distance from the head to the block's centre (m). */
-  distance: number
-}
-
-export interface BlockDraw {
-  /** Points to draw (a prefix of the block's buffer); 0 hides the block. */
-  count: number
-  stride: number
+/** The share of the scene's points to draw so that `count` fits `budget`. */
+export function sceneKeepFraction(budget: number, count: number): number {
+  if (!(count > 0)) return 1
+  return Math.min(1, Math.max(0, budget) / count)
 }
 
 /**
- * Points to draw per block within `budget`: nearest blocks first, each at the
- * stride its distance asks for, coarsened up to {@link MAX_STRIDE} when the
- * budget runs short, then hidden.
+ * A point's place in the draw order, 0..1, from its buffer index. A point is
+ * drawn when this is below its keep fraction. The shader mirrors it, in
+ * 32-bit unsigned arithmetic.
  */
-export function planBlockDraws(
-  blocks: readonly BlockInfo[],
-  budget: number
-): Map<string, BlockDraw> {
-  const out = new Map<string, BlockDraw>()
-  const sorted = [...blocks].sort((a, b) => a.distance - b.distance)
-  let left = Math.max(0, Math.floor(budget))
-  for (const b of sorted) {
-    if (b.count <= 0) {
-      out.set(b.key, { count: 0, stride: 1 })
-      continue
-    }
-    let stride = strideForDistance(b.distance)
-    let n = Math.ceil(b.count / stride)
-    while (n > left && stride < MAX_STRIDE) {
-      stride *= 2
-      n = Math.ceil(b.count / stride)
-    }
-    if (n > left) {
-      out.set(b.key, { count: 0, stride })
-      continue
-    }
-    left -= n
-    out.set(b.key, { count: n, stride })
-  }
-  return out
+export function keepHash(index: number): number {
+  let h = index >>> 0
+  h ^= h >>> 16
+  h = Math.imul(h, 0x7feb352d) >>> 0
+  h ^= h >>> 15
+  h = Math.imul(h, 0x846ca68b) >>> 0
+  h ^= h >>> 16
+  return (h >>> 0) / 4294967296
 }
 
 /** Point size (m) for a cell size and a stride: sparser points draw larger. */
 export function pointSizeFor(cell: number, stride: number): number {
   return cell * 1.15 * Math.sqrt(Math.max(1, stride))
-}
-
-/**
- * A step that visits every index of `0..n-1` once (`i * step mod n`) and
- * spreads any prefix of the visit order across the whole range.
- */
-export function permutationStep(n: number): number {
-  if (n <= 2) return 1
-  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b))
-  // Near n times the golden ratio's fractional part: a low-discrepancy walk.
-  let step = Math.max(1, Math.round(n * 0.6180339887)) % n
-  if (step === 0) step = 1
-  while (gcd(step, n) !== 1) step = (step + 1) % n || 1
-  return step
 }
 
 /**
@@ -225,19 +187,6 @@ export class MotionGate {
     this.moving = false
     this.calmFor = 0
   }
-}
-
-/** Whether a `view` request differs enough from the last one to send. */
-export function viewChanged(
-  prev: { lod: SceneLod; budget: number; focus: [number, number, number] } | null,
-  next: { lod: SceneLod; budget: number; focus: [number, number, number] }
-): boolean {
-  if (!prev) return true
-  if (prev.lod !== next.lod) return true
-  if (Math.abs(prev.budget - next.budget) > prev.budget * 0.1) return true
-  const [a, b, c] = prev.focus
-  const [x, y, z] = next.focus
-  return Math.hypot(a - x, b - y, c - z) > 0.5
 }
 
 // ------------------------------------------------------------- placement

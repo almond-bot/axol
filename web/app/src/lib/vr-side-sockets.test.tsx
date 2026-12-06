@@ -2,17 +2,14 @@ import { act, type RefObject } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { permutationStep } from "./vr-scene-lod"
 import {
-  blockKeyOf,
   parseSceneAnnounce,
   sideSocketUrl,
   useSceneAnnounce,
   useVrSideSockets,
-  VrSceneBuffer,
+  VR_SCENE_CAPACITY,
   type VrSideSockets,
 } from "./vr-side-sockets"
-import { parseSceneChunk, SCENE_FLAG_DELETE_CHUNK, SCENE_FLAG_REPLACE_ALL } from "./scene-protocol"
 
 /** An SCN1 chunk (see scene-protocol.ts). */
 function chunk({
@@ -48,8 +45,6 @@ function chunk({
   return buf
 }
 
-const apply = (scene: VrSceneBuffer, buf: ArrayBuffer) => scene.apply(parseSceneChunk(buf)!)
-
 describe("announce", () => {
   it("reads the scene announce and ignores anything else", () => {
     expect(
@@ -75,61 +70,6 @@ describe("announce", () => {
     expect(sideSocketUrl("https://box.ts.net", "/lidar/ws", "map=1")).toBe(
       "wss://box.ts.net:443/lidar/ws?map=1"
     )
-  })
-})
-
-describe("VrSceneBuffer", () => {
-  it("groups chunks into blocks of 4x4x4 and marks them dirty", () => {
-    const s = new VrSceneBuffer()
-    apply(s, chunk({ c: [0, 0, 0], cells: [0, 1, 2] }))
-    apply(s, chunk({ c: [3, 3, 3], cells: [5] }))
-    apply(s, chunk({ c: [-1, 0, 4], cells: [5, 6] }))
-    expect(s.total).toBe(6)
-    expect(blockKeyOf(3, 3, 3)).toBe("0,0,0")
-    expect(blockKeyOf(-1, 0, 4)).toBe("-1,0,1")
-    expect([...s.blocks.keys()].sort()).toEqual(["-1,0,1", "0,0,0"])
-    expect(s.blockCount("0,0,0")).toBe(4)
-    expect([...s.dirty].sort()).toEqual(["-1,0,1", "0,0,0"])
-    // Block centre: 4 chunks x 32 cells x 2 cm = 2.56 m per side.
-    expect(s.blockCenter("0,0,0")).toEqual([1.28, 1.28, 1.28])
-  })
-
-  it("replaces a chunk, deletes one, and clears on a new epoch", () => {
-    const s = new VrSceneBuffer()
-    apply(s, chunk({ c: [0, 0, 0], cells: [0, 1, 2] }))
-    apply(s, chunk({ c: [0, 0, 0], cells: [9] }))
-    expect(s.total).toBe(1)
-    apply(s, chunk({ c: [1, 0, 0], cells: [3] }))
-    apply(s, chunk({ c: [1, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK }))
-    expect(s.total).toBe(1)
-    apply(s, chunk({ epoch: 2, c: [5, 5, 5], cells: [1] }))
-    expect(s.epoch).toBe(2)
-    expect([...s.chunks.keys()]).toEqual(["5,5,5"])
-    apply(s, chunk({ epoch: 2, flags: SCENE_FLAG_REPLACE_ALL | SCENE_FLAG_DELETE_CHUNK }))
-    expect(s.total).toBe(0)
-    expect(s.chunks.size).toBe(0)
-  })
-
-  it("builds a block whose every prefix spreads over its points", () => {
-    const s = new VrSceneBuffer()
-    const cells = Array.from({ length: 1000 }, (_, i) => i)
-    apply(s, chunk({ c: [0, 0, 0], cells }))
-    const b = s.buildBlock("0,0,0", permutationStep)!
-    expect(b.count).toBe(1000)
-    // All points present once.
-    const xs = new Set<number>()
-    for (let i = 0; i < 1000; i++)
-      xs.add(
-        Math.round(b.positions[i * 3] * 1000) * 100000 + Math.round(b.positions[i * 3 + 1] * 1000)
-      )
-    expect(xs.size).toBe(1000)
-    // White in sRGB is white in linear.
-    expect(b.colors[0]).toBeCloseTo(1)
-    // The first 100 points reach the last row of cells (y index 31 = 0.63 m).
-    let maxY = 0
-    for (let i = 0; i < 100; i++) maxY = Math.max(maxY, b.positions[i * 3 + 1])
-    expect(maxY).toBeGreaterThan(0.5)
-    expect(s.buildBlock("9,9,9", permutationStep)).toBe(null)
   })
 })
 
@@ -194,7 +134,7 @@ describe("useVrSideSockets", () => {
     expect(FakeWebSocket.instances).toEqual([])
     // Sending is harmless.
     probe.side!.sendNav({ type: "nav-stop" })
-    probe.side!.sendScene({ type: "reset" })
+    expect(probe.side!.sceneStream).toBe(null)
     expect(probe.side!.mapStatus).toBe(null)
     expect(probe.side!.sceneStatus).toBe(null)
   })
@@ -206,7 +146,7 @@ describe("useVrSideSockets", () => {
     const urls = FakeWebSocket.instances.map((w) => w.url).sort()
     expect(urls).toEqual([
       "wss://robot.local:8000/lidar/ws?map=1&points=4000",
-      "wss://robot.local:8000/scene/ws?lod=1",
+      "wss://robot.local:8000/scene/ws",
     ])
     const lidar = FakeWebSocket.instances.find((w) => w.url.includes("lidar"))!
     const scene = FakeWebSocket.instances.find((w) => w.url.includes("scene"))!
@@ -263,9 +203,24 @@ describe("useVrSideSockets", () => {
       { type: "nav-error", request: "nav-goto", message: "No map loaded." },
     ])
 
-    // A scene chunk lands in the buffer.
+    // A scene chunk lands in the cloud, and the headset's view goes out.
+    const stream = probe.side!.sceneStream!
+    expect(stream.cloud.capacity).toBe(VR_SCENE_CAPACITY)
     act(() => scene.onmessage!({ data: chunk({ cells: [1, 2] }) } as MessageEvent))
-    expect(probe.side!.scene.total).toBe(2)
+    expect(stream.cloud.count).toBe(2)
+    stream.setView({ lod: 1, budget: 200_000, focus: [1, 0, 0] })
+    expect(JSON.parse(scene.sent.at(-1)!)).toEqual({
+      type: "view",
+      lod: 1,
+      budget: 200_000,
+      focus: [1, 0, 0],
+    })
+    act(() =>
+      scene.onmessage!({
+        data: JSON.stringify({ type: "status", state: "live", frame: "base", voxel: 0.02 }),
+      } as MessageEvent)
+    )
+    expect(probe.side!.sceneStatus?.frame).toBe("base")
 
     // Turning the scene off closes its socket and drops the scene.
     await act(async () =>
@@ -273,7 +228,9 @@ describe("useVrSideSockets", () => {
     )
     expect(scene.closed).toBe(true)
     expect(lidar.closed).toBe(false)
-    expect(probe.side!.scene.total).toBe(0)
+    expect(probe.side!.sceneStream).toBe(null)
+    expect(stream.cloud.count).toBe(0)
+    expect(probe.side!.sceneStatus).toBe(null)
   })
 
   it("reconnects a dropped socket", async () => {

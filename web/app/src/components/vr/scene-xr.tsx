@@ -13,54 +13,166 @@
  * too when the robot is on its map (`status.frame === "map"`), otherwise in
  * the robot's base frame, which the map pose places on the map.
  *
- * Cost. Points are drawn in blocks of 64 chunks with a distance LOD and a
- * point budget from `lib/vr-scene-lod.ts`, capped for the Quest and lowered
- * when frames run long. Uploads pause while the head moves fast.
+ * Cost. The scene is one point buffer (`lib/scene-cloud.ts`) drawn in one
+ * call, uploading only the ranges that changed. The shader draws a share of
+ * the points that fits the budget from `lib/vr-scene-lod.ts`, thinned again
+ * with distance. The budget is capped for the Quest and lowered when frames
+ * run long. Uploads pause while the head moves fast. Points fade darker and
+ * greyer as they age, as on the control panel's Teleop page.
  */
 import { useEffect, useMemo, useRef } from "react"
 import { useFrame, useThree } from "@react-three/fiber"
 import * as THREE from "three"
-import { sceneCellSize, type SceneLod } from "@/lib/scene-protocol"
+import type { SceneCloud } from "@/lib/scene-cloud"
 import {
   anchorMatrix,
   baseRef,
   cameraRef,
   chooseServerLod,
   MotionGate,
-  permutationStep,
-  planBlockDraws,
   pointCaps,
   PointBudgetGovernor,
-  pointSizeFor,
   pose12ToMatrix,
+  sceneKeepFraction,
   targetFrameMs,
   userYawOf,
-  viewChanged,
   type AnchorRef,
-  type BlockInfo,
   type SceneDetail,
 } from "@/lib/vr-scene-lod"
 import type { VrSideSockets } from "@/lib/vr-side-sockets"
 
-/** Blocks rebuilt per frame at most, so uploads spread over frames. */
-const REBUILDS_PER_FRAME = 2
-/** Re-plan the block LOD every this many frames. */
-const PLAN_EVERY = 10
 /** Seconds between map point rebuilds. */
 const MAP_REBUILD_S = 3
 /** Map point size (m). */
 const MAP_POINT_SIZE = 0.04
 /** A base-anchored scene may switch to the head camera this long after anchoring (s). */
 const UPGRADE_WINDOW_S = 5
-/** Send a `view` request at most this often (s). */
-const VIEW_EVERY_S = 1
+// The scene shader. The distance bands mirror strideForDistance(), the
+// hash mirrors keepHash() and the size mirrors pointSizeFor() (all in
+// lib/vr-scene-lod.ts). The age fade mirrors ageShade() in lib/scene-cloud.ts.
+const sceneVertexShader = /* glsl */ `
+  attribute vec3 rgb;
+  attribute float seen;
+  uniform float uNow;
+  uniform float uKeep;
+  uniform float uCell;
+  uniform float uHalfHeight;
+  varying vec3 vColor;
+  float keepHash(uint h) {
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return float(h) / 4294967296.0;
+  }
+  void drop() {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+  }
+  void main() {
+    // Parked points (PARK_LIMIT in lib/scene-cloud.ts) are dropped.
+    if (position.x > 1.0e8) { drop(); return; }
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    float d = length(mv.xyz);
+    float stride = d < 2.5 ? 1.0 : d < 5.0 ? 2.0 : d < 10.0 ? 4.0 : 8.0;
+    float keep = uKeep / stride;
+    if (keepHash(uint(gl_VertexID)) >= keep) { drop(); return; }
+    gl_Position = projectionMatrix * mv;
+    float size = uCell * 1.15 * inversesqrt(max(keep, 1.0e-4));
+    gl_PointSize = clamp(size * projectionMatrix[1][1] * uHalfHeight / max(-mv.z, 0.05), 1.0, 24.0);
+    float age = max(0.0, uNow - seen);
+    float t = clamp((age - 3.0) / 177.0, 0.0, 1.0);
+    float shade = 1.0 - 0.65 * t * t * (3.0 - 2.0 * t);
+    float grey = dot(rgb, vec3(0.299, 0.587, 0.114));
+    vColor = mix(vec3(grey), rgb, 0.3 + 0.7 * shade) * shade;
+  }
+`
+
+const sceneFragmentShader = /* glsl */ `
+  varying vec3 vColor;
+  void main() {
+    gl_FragColor = vec4(vColor, 1.0);
+  }
+`
+
+/**
+ * The GPU side of a {@link SceneCloud}: attributes over the cloud's buffers
+ * and the scene shader. Uploads only the ranges that changed.
+ */
+class VrScenePoints {
+  readonly points: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>
+  private readonly attrs: [THREE.BufferAttribute, number][]
+  // -1: upload everything on the first sync.
+  private uploaded = -1
+
+  readonly cloud: SceneCloud
+
+  constructor(cloud: SceneCloud) {
+    this.cloud = cloud
+    const geometry = new THREE.BufferGeometry()
+    const position = new THREE.BufferAttribute(cloud.positions, 3)
+    const rgb = new THREE.BufferAttribute(cloud.colors, 3, true)
+    const seen = new THREE.BufferAttribute(cloud.seen, 1)
+    this.attrs = [
+      [position, 3],
+      [rgb, 3],
+      [seen, 1],
+    ]
+    for (const [a] of this.attrs) a.setUsage(THREE.DynamicDrawUsage)
+    geometry.setAttribute("position", position)
+    geometry.setAttribute("rgb", rgb)
+    geometry.setAttribute("seen", seen)
+    geometry.setDrawRange(0, 0)
+    const material = new THREE.ShaderMaterial({
+      vertexShader: sceneVertexShader,
+      fragmentShader: sceneFragmentShader,
+      uniforms: {
+        uNow: { value: 0 },
+        uKeep: { value: 1 },
+        uCell: { value: cloud.cellSize },
+        uHalfHeight: { value: 800 },
+      },
+    })
+    this.points = new THREE.Points(geometry, material)
+    this.points.frustumCulled = false
+    this.points.raycast = noRaycast
+  }
+
+  /** Upload what changed in the cloud since the last sync. */
+  sync() {
+    const cloud = this.cloud
+    if (this.uploaded === cloud.version) return
+    const dirty = cloud.takeDirty()
+    const all = dirty.full || this.uploaded === -1
+    for (const [attr, size] of this.attrs) {
+      attr.clearUpdateRanges()
+      if (!all) for (const [a, b] of dirty.ranges) attr.addUpdateRange(a * size, (b - a) * size)
+      if (all || dirty.ranges.length) attr.needsUpdate = true
+    }
+    this.points.geometry.setDrawRange(0, cloud.used)
+    this.uploaded = cloud.version
+  }
+
+  setView(keep: number, halfHeight: number) {
+    const u = this.points.material.uniforms
+    u.uNow.value = this.cloud.sessionNow()
+    u.uKeep.value = keep
+    u.uCell.value = this.cloud.cellSize
+    u.uHalfHeight.value = halfHeight
+  }
+
+  dispose() {
+    this.points.removeFromParent()
+    this.points.geometry.dispose()
+    this.points.material.dispose()
+  }
+}
 
 function noRaycast() {
   // Points never take controller rays: they'd cost a full scan per frame and
   // block the HUD's buttons.
 }
-
-type Mesh = THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>
 
 export function SceneXR({
   side,
@@ -81,18 +193,13 @@ export function SceneXR({
   // Mutable per-mount state, only touched from the frame loop and cleanup.
   const governorRef = useRef<PointBudgetGovernor | null>(null)
   const gateRef = useRef<MotionGate | null>(null)
-  const meshesRef = useRef(new Map<string, Mesh>())
-  const materialsRef = useRef(new Map<string, THREE.PointsMaterial>())
+  const scenePointsRef = useRef<VrScenePoints | null>(null)
 
   // Per-session state the frame loop reads and writes.
   const live = useRef({
     anchor: null as null | { kind: "head" | "base"; at: number },
     recenterSeq,
-    frame: 0,
-    lastView: null as null | { lod: SceneLod; budget: number; focus: [number, number, number] },
-    lastViewAt: -Infinity,
     map: { generation: -1, count: -1, builtAt: -Infinity },
-    sceneEpoch: -1,
   })
 
   const scratch = useMemo(
@@ -102,24 +209,16 @@ export function SceneXR({
       worldW: new THREE.Matrix4(),
       cam: new THREE.Matrix4(),
       pose: new THREE.Matrix4(),
-      head: new THREE.Vector3(),
       fwd: new THREE.Vector3(),
     }),
     []
   )
 
   useEffect(() => {
-    const meshes = meshesRef.current
-    const materials = materialsRef.current
     const mapPoints = mapPointsRef.current
     return () => {
-      for (const mesh of meshes.values()) {
-        mesh.geometry.dispose()
-        mesh.removeFromParent()
-      }
-      meshes.clear()
-      for (const m of materials.values()) m.dispose()
-      materials.clear()
+      scenePointsRef.current?.dispose()
+      scenePointsRef.current = null
       // The frame loop swaps the geometry, so dispose whichever is current.
       mapPoints?.geometry.dispose()
     }
@@ -135,21 +234,6 @@ export function SceneXR({
     gateRef.current ??= new MotionGate()
     const governor = governorRef.current
     const gate = gateRef.current
-    const meshes = meshesRef.current
-    const materials = materialsRef.current
-    const materialFor = (lod: SceneLod, stride: number, voxel: number) => {
-      const key = `${lod}:${stride}`
-      let m = materials.get(key)
-      if (!m) {
-        m = new THREE.PointsMaterial({
-          size: pointSizeFor(sceneCellSize(lod, voxel), stride),
-          sizeAttenuation: true,
-          vertexColors: true,
-        })
-        materials.set(key, m)
-      }
-      return m
-    }
     const session = gl.xr.getSession()
     if (!gl.xr.isPresenting || !session) {
       root.visible = false
@@ -159,7 +243,6 @@ export function SceneXR({
     }
     const s = live.current
     const now = state.clock.elapsedTime
-    s.frame++
     const cam = gl.xr.getCamera()
 
     // Budget from frame time, and whether the head is moving too fast for
@@ -178,7 +261,8 @@ export function SceneXR({
 
     // Anchor once per session, again on Reset screens, and once more if the
     // head camera turns up shortly after a base anchor.
-    const cams = side.camerasRef.current?.items ?? []
+    const stream = side.sceneStream
+    const cams = stream?.cameras ?? []
     const headCam = cams.find((c) => /overhead|head/i.test(c.slot)) ?? cams[0]
     const recenter = s.recenterSeq !== recenterSeq
     const upgrade =
@@ -217,13 +301,9 @@ export function SceneXR({
       robot.matrixWorldNeedsUpdate = true
     }
 
-    // Head (and a focus 1.5 m ahead) in the scene frame.
+    // The view's focus, 1.5 m ahead of the head, in the scene frame.
     scratch.worldW.copy(root.matrix).invert()
     scratch.sceneW.copy(scratch.wScene).invert()
-    const head = scratch.head
-      .copy(cam.position)
-      .applyMatrix4(scratch.worldW)
-      .applyMatrix4(scratch.sceneW)
     const fwd = scratch.fwd
       .set(0, 0, -1)
       .applyQuaternion(cam.quaternion)
@@ -232,77 +312,23 @@ export function SceneXR({
       .applyMatrix4(scratch.worldW)
       .applyMatrix4(scratch.sceneW)
 
-    // A new scene epoch drops every block.
-    const scene = side.scene
-    if (scene.epoch !== s.sceneEpoch) {
-      s.sceneEpoch = scene.epoch
-      for (const [key, mesh] of meshes) {
-        if (!scene.blocks.has(key)) {
-          mesh.geometry.dispose()
-          mesh.removeFromParent()
-          meshes.delete(key)
-        }
-      }
+    // The scene cloud: one buffer per stream, uploaded while the head is
+    // steady (the changed ranges wait in the cloud meanwhile).
+    const cloud = stream?.cloud ?? null
+    let scenePoints = scenePointsRef.current
+    if (scenePoints && scenePoints.cloud !== cloud) {
+      scenePoints.dispose()
+      scenePoints = scenePointsRef.current = null
     }
-
-    // Rebuild a few dirty blocks while the head is steady.
-    let rebuilt = false
-    if (!moving && scene.dirty.size > 0) {
-      let n = 0
-      for (const key of scene.dirty) {
-        if (n++ >= REBUILDS_PER_FRAME) break
-        scene.dirty.delete(key)
-        const old = meshes.get(key)
-        const buf = scene.buildBlock(key, permutationStep)
-        if (!buf) {
-          if (old) {
-            old.geometry.dispose()
-            old.removeFromParent()
-            meshes.delete(key)
-          }
-          continue
-        }
-        const geometry = new THREE.BufferGeometry()
-        geometry.setAttribute("position", new THREE.BufferAttribute(buf.positions, 3))
-        geometry.setAttribute("color", new THREE.BufferAttribute(buf.colors, 3))
-        geometry.computeBoundingSphere()
-        geometry.userData = { count: buf.count, lod: buf.lod }
-        if (old) {
-          old.geometry.dispose()
-          old.geometry = geometry
-        } else {
-          const mesh = new THREE.Points(geometry, materialFor(buf.lod, 1, scene.voxel)) as Mesh
-          mesh.raycast = noRaycast
-          meshes.set(key, mesh)
-          sceneGroup.add(mesh)
-        }
-        rebuilt = true
-      }
+    if (!scenePoints && cloud) {
+      scenePoints = scenePointsRef.current = new VrScenePoints(cloud)
+      sceneGroup.add(scenePoints.points)
     }
-
-    // Distance LOD within the budget.
-    if (!moving && (rebuilt || s.frame % PLAN_EVERY === 0)) {
-      const infos: BlockInfo[] = []
-      for (const [key, mesh] of meshes) {
-        const [x, y, z] = scene.blockCenter(key)
-        infos.push({
-          key,
-          count: mesh.geometry.userData.count as number,
-          distance: Math.hypot(x - head.x, y - head.y, z - head.z),
-        })
-      }
-      const plan = planBlockDraws(infos, budget)
-      for (const [key, mesh] of meshes) {
-        const draw = plan.get(key)
-        const count = draw?.count ?? 0
-        mesh.visible = count > 0
-        mesh.geometry.setDrawRange(0, count)
-        mesh.material = materialFor(
-          mesh.geometry.userData.lod as SceneLod,
-          draw?.stride ?? 1,
-          scene.voxel
-        )
-      }
+    if (scenePoints && cloud) {
+      if (!moving) scenePoints.sync()
+      const eye = cam.cameras[0]?.viewport
+      const halfHeight = eye && eye.w > 0 ? eye.w / 2 : (state.size.height * state.viewport.dpr) / 2
+      scenePoints.setView(sceneKeepFraction(budget, cloud.count), halfHeight)
     }
 
     // Map points: a decimated copy within the map budget, rebuilt now and
@@ -332,19 +358,13 @@ export function SceneXR({
     }
     mapPoints.visible = map.count > 0
 
-    // Tell the server what to send.
-    if (now - s.lastViewAt >= VIEW_EVERY_S && side.sceneStatus) {
-      const next = {
-        lod: chooseServerLod(detail, budget, governor.cap),
-        budget,
-        focus: [fwd.x, fwd.y, fwd.z] as [number, number, number],
-      }
-      if (viewChanged(s.lastView, next)) {
-        side.sendScene({ type: "view", ...next })
-        s.lastView = next
-      }
-      s.lastViewAt = now
-    }
+    // Tell the server what to send. The stream only sends a real change, a
+    // few times a second at most.
+    stream?.setView({
+      lod: chooseServerLod(detail, budget, governor.cap),
+      budget,
+      focus: [fwd.x, fwd.y, fwd.z],
+    })
   })
 
   return (

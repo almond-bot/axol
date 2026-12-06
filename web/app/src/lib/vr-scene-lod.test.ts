@@ -6,19 +6,18 @@ import {
   baseRef,
   cameraRef,
   chooseServerLod,
-  MAX_STRIDE,
   MotionGate,
-  permutationStep,
-  planBlockDraws,
   pointCaps,
   PointBudgetGovernor,
   pose12ToMatrix,
   QUEST_MAP_POINTS,
   QUEST_SCENE_POINTS,
+  keepHash,
+  pointSizeFor,
+  sceneKeepFraction,
   strideForDistance,
   targetFrameMs,
   userYawOf,
-  viewChanged,
 } from "./vr-scene-lod"
 
 describe("point caps", () => {
@@ -98,89 +97,44 @@ describe("LOD", () => {
     expect(chooseServerLod("low", 150_000, 150_000)).toBe(1)
   })
 
-  it("thins blocks with distance", () => {
+  it("thins points with distance", () => {
     expect(strideForDistance(1)).toBe(1)
     expect(strideForDistance(3)).toBe(2)
     expect(strideForDistance(7)).toBe(4)
     expect(strideForDistance(30)).toBe(8)
   })
 
-  it("draws near blocks fully and far blocks thinned within a large budget", () => {
-    const plan = planBlockDraws(
-      [
-        { key: "far", count: 8000, distance: 12 },
-        { key: "near", count: 8000, distance: 1 },
-        { key: "mid", count: 8000, distance: 4 },
-      ],
-      1_000_000
-    )
-    expect(plan.get("near")).toEqual({ count: 8000, stride: 1 })
-    expect(plan.get("mid")).toEqual({ count: 4000, stride: 2 })
-    expect(plan.get("far")).toEqual({ count: 1000, stride: 8 })
+  it("draws a share of the points that fits the budget", () => {
+    expect(sceneKeepFraction(300_000, 100_000)).toBe(1)
+    expect(sceneKeepFraction(100_000, 400_000)).toBe(0.25)
+    expect(sceneKeepFraction(0, 1000)).toBe(0)
+    expect(sceneKeepFraction(1000, 0)).toBe(1)
   })
 
-  it("never draws more than the budget, nearest first", () => {
-    const blocks = Array.from({ length: 50 }, (_, i) => ({
-      key: `b${i}`,
-      count: 20_000,
-      distance: i * 0.5,
-    }))
-    const budget = 100_000
-    const plan = planBlockDraws(blocks, budget)
-    let total = 0
-    for (const d of plan.values()) total += d.count
-    expect(total).toBeLessThanOrEqual(budget)
-    expect(plan.get("b0")!.count).toBe(20_000)
-    // The farthest blocks are coarsened to the limit or hidden.
-    const last = plan.get("b49")!
-    expect(last.count === 0 || last.stride === MAX_STRIDE).toBe(true)
-  })
-
-  it("coarsens a block to fit what's left before hiding it", () => {
-    const plan = planBlockDraws(
-      [
-        { key: "a", count: 9000, distance: 1 },
-        { key: "b", count: 8000, distance: 1.5 },
-      ],
-      10_000
-    )
-    expect(plan.get("a")).toEqual({ count: 9000, stride: 1 })
-    // 1000 left: 8000 / 8 fits.
-    expect(plan.get("b")).toEqual({ count: 1000, stride: 8 })
-  })
-
-  it("hides blocks when nothing is left", () => {
-    const plan = planBlockDraws([{ key: "a", count: 100, distance: 1 }], 0)
-    expect(plan.get("a")!.count).toBe(0)
-  })
-
-  it("visits every point once in a spread-out order", () => {
-    for (const n of [1, 2, 3, 10, 64, 1000, 4096, 12345]) {
-      const step = permutationStep(n)
-      const seen = new Set<number>()
-      let j = 0
+  it("keeps an even, stable subset of the points", () => {
+    const n = 200_000
+    for (const keep of [0.5, 0.25, 0.125]) {
+      let kept = 0
+      // Every tenth of the buffer keeps its share too.
+      const perTenth = new Array(10).fill(0)
       for (let i = 0; i < n; i++) {
-        seen.add(j)
-        j = (j + step) % n
+        if (keepHash(i) < keep) {
+          kept++
+          perTenth[Math.floor((i * 10) / n)]++
+        }
       }
-      expect(seen.size).toBe(n)
+      expect(Math.abs(kept / n - keep)).toBeLessThan(0.01)
+      for (const k of perTenth) expect(Math.abs(k / (n / 10) - keep)).toBeLessThan(0.02)
     }
-    // The first tenth of 1000 points reaches across the whole range.
-    const step = permutationStep(1000)
-    const prefix: number[] = []
-    for (let i = 0, j = 0; i < 100; i++, j = (j + step) % 1000) prefix.push(j)
-    expect(Math.min(...prefix)).toBeLessThan(50)
-    expect(Math.max(...prefix)).toBeGreaterThan(950)
+    expect(keepHash(12345)).toBe(keepHash(12345))
+    expect(keepHash(0)).toBeGreaterThanOrEqual(0)
+    expect(keepHash(0xffffffff)).toBeLessThan(1)
   })
 
-  it("re-sends the view only on a real change", () => {
-    const v = { lod: 1 as const, budget: 100_000, focus: [0, 0, 0] as [number, number, number] }
-    expect(viewChanged(null, v)).toBe(true)
-    expect(viewChanged(v, { ...v, budget: 105_000 })).toBe(false)
-    expect(viewChanged(v, { ...v, budget: 80_000 })).toBe(true)
-    expect(viewChanged(v, { ...v, lod: 0 })).toBe(true)
-    expect(viewChanged(v, { ...v, focus: [1, 0, 0] })).toBe(true)
-    expect(viewChanged(v, { ...v, focus: [0.2, 0, 0] })).toBe(false)
+  it("draws sparser points larger", () => {
+    expect(pointSizeFor(0.04, 1)).toBeCloseTo(0.046)
+    expect(pointSizeFor(0.04, 4)).toBeCloseTo(0.092)
+    expect(pointSizeFor(0.04, 0.5)).toBeCloseTo(0.046)
   })
 })
 

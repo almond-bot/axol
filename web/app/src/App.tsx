@@ -2161,7 +2161,7 @@ export default function App() {
                 <p className="rounded-lg border border-red-400/25 bg-red-400/10 p-3 text-xs text-red-300">
                   Could not connect to{" "}
                   <span className="font-mono">{hostname || "the Host Computer"}</span>. Check that
-                  Teleoperation or Collect data is running on the Host Computer
+                  Teleop or Collect data is running on the Host Computer
                   {hostCertAuthorizeVisible(hostname)
                     ? ", then authorize its certificate below."
                     : "."}
