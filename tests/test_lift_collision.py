@@ -33,7 +33,7 @@ _DECK = ("deck",)
 class LiftShiftTest(unittest.TestCase):
     def test_jelly_lift_leaves_the_deck_and_lower_column_behind(self) -> None:
         shift, travel = lift_link_shift("mobile", gripper="parallel")
-        self.assertAlmostEqual(travel, 0.34)
+        self.assertAlmostEqual(travel, 0.305)
         names = list(shared_robot("mobile", gripper="parallel").links.names)
         row = {n: shift[names.index(n)] for n in names}
         # Two equal stages: the deck rises twice as fast as the middle one.
@@ -47,7 +47,7 @@ class LiftShiftTest(unittest.TestCase):
     def test_the_parcel_jelly_lift_leaves_its_deck_and_housing_behind(self) -> None:
         kw = {"gripper": "parcel_v1", "jelly": "parcel"}
         shift, travel = lift_link_shift("mobile", **kw)
-        self.assertAlmostEqual(travel, 0.34)
+        self.assertAlmostEqual(travel, 0.305)
         names = list(shared_robot("mobile", **kw).links.names)
         row = {n: shift[names.index(n)] for n in names}
         # The deck link carries the housing behind the column too.
@@ -106,7 +106,7 @@ class SolverLiftTest(unittest.TestCase):
         home = np.zeros(14, np.float32)
         self.assertGreater(self._deck_clearance(home), 0.15)
         self.solver.set_lift(0.5)
-        self.assertAlmostEqual(self.solver.lift_lowered, 0.17, places=6)
+        self.assertAlmostEqual(self.solver.lift_lowered, 0.1525, places=6)
         # Hanging straight down with the lift half lowered, the hands are in
         # the deck (the physics hulls agree).
         self.assertLess(self._deck_clearance(home), 0.0)
@@ -122,7 +122,7 @@ class SolverLiftTest(unittest.TestCase):
         )
         for _ in range(150):
             q = s.ik(q, **targets)
-        s.set_lift(0.6)
+        s.set_lift(0.55)
         # The lift came down with the hands just over the deck: now in it.
         self.assertLess(self._deck_clearance(q), -0.02)
         for _ in range(150):
@@ -181,7 +181,7 @@ class LiftClearanceTest(unittest.TestCase):
         s = self.solver
         self.assertTrue(s.has_lift_contact)
         self.assertEqual(s.lift_contact(self.rest), {})
-        s.set_lift(0.6)
+        s.set_lift(0.55)
         contact = s.lift_contact(self.rest)
         self.assertEqual(set(contact), {"left", "right"})
         for depth, normal in contact.values():
@@ -193,7 +193,7 @@ class LiftClearanceTest(unittest.TestCase):
         raised = s.lift_clearance(self.rest)
         self.assertGreater(raised, 0.0)
         self.assertLessEqual(raised, self._deck_clearance(self.rest) + 1e-6)
-        s.set_lift(0.6)
+        s.set_lift(0.55)
         self.assertLess(s.lift_clearance(self.rest), -0.03)
 
     def test_versions_without_a_lift_report_none(self) -> None:
@@ -213,7 +213,7 @@ class LiftClearanceTest(unittest.TestCase):
         goal = worker.rest_goal()
         self.assertGreater(self._deck_clearance(goal), 0.0)
         # The solver is left as it was.
-        self.assertAlmostEqual(s.lift_lowered, 0.7 * 0.34, places=6)
+        self.assertAlmostEqual(s.lift_lowered, 0.7 * 0.305, places=6)
         np.testing.assert_allclose(s.posture_pose, posture)
         # The planned return ends there.
         np.testing.assert_array_equal(worker.path_goal("rest"), goal)
@@ -221,7 +221,7 @@ class LiftClearanceTest(unittest.TestCase):
     def test_a_disengaged_arm_is_moved_out_of_the_deck(self) -> None:
         worker = self._worker()
         s = self.solver
-        s.set_lift(0.6)
+        s.set_lift(0.55)
         q = self.rest.copy()
         self.assertLess(self._deck_clearance(q), 0.0)
         for _ in range(300):
@@ -232,7 +232,7 @@ class LiftClearanceTest(unittest.TestCase):
 
     def test_a_clear_step_is_paced_and_moves_only_the_sides_asked(self) -> None:
         s = self.solver
-        s.set_lift(0.6)
+        s.set_lift(0.55)
         q = s.lift_clear_step(self.rest, max_step=0.002, sides=("left",))
         self.assertIsNotNone(q)
         np.testing.assert_array_equal(q[7:], self.rest[7:])
@@ -244,7 +244,7 @@ class LiftClearanceTest(unittest.TestCase):
     def test_an_engaged_target_keeps_the_plane_it_is_held_at(self) -> None:
         worker = self._worker()
         s = self.solver
-        s.set_lift(0.6)
+        s.set_lift(0.55)
         contact = s.lift_contact(self.rest)
         (lp, lr), (rp, rr) = s.fk(self.rest)
         # The hand pressed 4 cm further into the deck and moved forward: only

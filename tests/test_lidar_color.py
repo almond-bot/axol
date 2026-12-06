@@ -198,8 +198,8 @@ def test_parcel_jelly_overhead_camera_looks_ahead_and_down() -> None:
     # Optical z (the view direction) points forward and down; x points right.
     assert up[0, 2] > 0.3 and up[2, 2] < -0.5
     assert up[1, 0] < -0.9
-    # Lowering the lift all the way (both stages) lowers the camera 0.68 m.
-    assert up[2, 3] - down[2, 3] == pytest.approx(0.68, abs=1e-6)
+    # Lowering the lift all the way (both stages) lowers the camera 0.61 m.
+    assert up[2, 3] - down[2, 3] == pytest.approx(0.61, abs=1e-6)
     assert 1.0 < up[2, 3] < 1.6
 
 

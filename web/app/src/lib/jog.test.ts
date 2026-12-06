@@ -337,11 +337,11 @@ describe("the lift height the view draws", () => {
   })
 
   it("stands the model at the real lift with no session, not fully raised", () => {
-    // Parcel Jelly's URDF: two stages of 0.34 m. A lift down by a quarter
+    // Parcel Jelly's URDF: two stages of 0.305 m. A lift down by a quarter
     // must lower both, or the arms float above their own lidar scan.
-    const values = jointValuesFor(viewState(null, 0.75), 0.34)
-    expect(values.lift).toBeCloseTo(0.085)
-    expect(values.lift_2).toBeCloseTo(0.085)
+    const values = jointValuesFor(viewState(null, 0.75), 0.305)
+    expect(values.lift).toBeCloseTo(0.07625)
+    expect(values.lift_2).toBeCloseTo(0.07625)
     expect(values.left_s1_0).toBeUndefined()
     expect(viewState(null, null)).toBeNull()
   })

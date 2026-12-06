@@ -262,7 +262,7 @@ class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
         for joint in ("lift", "lift_2"):
             limit = self.sim.joint_map[joint].limit
             self.assertAlmostEqual(float(limit.lower), 0.0)
-            self.assertAlmostEqual(float(limit.upper), 0.34)
+            self.assertAlmostEqual(float(limit.upper), 0.305)
 
     def test_a_smaller_base_under_a_lower_torso(self) -> None:
         # The wheels sit 183.5 mm from the base centre along x and y (the

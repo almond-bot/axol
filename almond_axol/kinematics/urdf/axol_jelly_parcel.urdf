@@ -1085,14 +1085,14 @@
         <parent link="jelly" />
         <child link="lift_stage" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.03" lower="0" upper="0.34" />
+        <limit effort="1000" velocity="0.03" lower="0" upper="0.305" />
     </joint>
     <joint name="lift_2" type="prismatic">
         <origin xyz="0.112228 -5.36873e-06 0.46944" rpy="0 0 0" />
         <parent link="lift_stage" />
         <child link="root" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.03" lower="0" upper="0.34" />
+        <limit effort="1000" velocity="0.03" lower="0" upper="0.305" />
         <mimic joint="lift" multiplier="1" offset="0" />
     </joint>
     <joint name="left_plate_joint" type="revolute">
