@@ -118,6 +118,7 @@ A calibration passes only if every check passes:
 | Image coverage | 12 of 16 cells, all four quadrants | Each camera |
 | Views where both eyes see the board, in A and in B | 10 or more each | Head camera |
 | Cross-camera error, median and 95th percentile | 1.5 px and 5 px or less | Head camera |
+| Repeatability of the transform between the two eyes, A against B | 0.5 degrees, 2.5 mm and 2% of the baseline or less | Head camera |
 | Distance from CAD | 25 mm and 6 degrees or less | Each camera |
 | [Joint offset](#joint-offsets) | 5 degrees or less | Each fitted arm joint |
 
@@ -127,21 +128,22 @@ Some camera positions are found through the arm's joint angles: each wrist camer
 
 - each wrist camera's reprojection error, corners within 3 px and outer-image error;
 - the head camera's reprojection error on the board lying on the table;
-- repeatability between A and B for each camera position.
+- repeatability between A and B for each camera's position on the robot;
+- how far the transform between the head camera's eyes, fitted on A, is from the factory value.
 
 Change a limit with `--checks.<name>`. For example:
 
-- `--checks.repeat_deg 0.5 --checks.repeat_mm 2.5` judges repeatability;
+- `--checks.repeat_deg 0.5 --checks.repeat_mm 2.5` judges each camera position's repeatability;
 - `--checks.wrist_median_px 2 --checks.wrist_p95_px 6` judges the wrist cameras' reprojection error;
 - `--checks.head_table_views true` judges the head camera on the board lying on the table too;
 - `--checks.arm_translation_rmse_mm null` reports arm accuracy without judging it.
 
 The reprojection RMS and the head camera's epipolar residual are always reported, not judged.
 
-The tool saves the calibration to `~/.almond/camera_calibration.json`. When a check fails:
+The tool saves every calibration to `~/.almond/camera_calibration.json`, replacing the one saved before. A failed calibration is saved too, marked as failed:
 
-- If a passing calibration for this robot is saved and hasn't expired, it stays in use, and the failed one is not saved.
-- Otherwise the failed calibration is saved, marked as failed. Data collection uses it only when **Allow failed camera calibration** is on. See [Camera mounts](/operations/mcap#camera-mounts).
+- Data collection uses it only when **Allow failed camera calibration** is on. See [Camera mounts](/operations/mcap#camera-mounts).
+- With that setting off, recordings place the cameras from CAD until a calibration passes, even if the one it replaced had passed.
 
 To fix a failed check:
 

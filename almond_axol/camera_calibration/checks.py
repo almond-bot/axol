@@ -84,6 +84,11 @@ class ProcedureLimits:
     # place), so this is reported, and judged only when these are set.
     repeat_deg: float | None = None
     repeat_mm: float | None = None
+    # The head camera pair: the right eye's pose in the left, fitted on A's
+    # and on B's simultaneous views separately (see fit_stereo), compared
+    # with each other. No arm is involved. Episodes keep the factory value.
+    stereo_repeat_deg: float = 0.5
+    stereo_repeat_mm: float = 2.5
     repeat_baseline_pct: float = 2.0
     # A sanity bound on the fit (not in the procedure): far from CAD means a
     # loose mount or a bad view, not a real offset.
@@ -487,6 +492,100 @@ def cross_camera(
     }
 
 
+def fit_stereo(
+    recording: Recording, board: Board, start: np.ndarray
+) -> np.ndarray | None:
+    """The right head eye's pose in the left, fitted to this recording's
+    simultaneous views of the board with the factory lenses held fixed.
+
+    Each pair's board pose is fitted to each eye's view alone; the transform
+    is the one that best predicts each eye's corners from the other eye's
+    pose of the board (the cross-camera error, both directions). ``start``
+    is the factory value. ``None`` with fewer than 3 usable pairs.
+    """
+    from scipy.optimize import least_squares
+
+    from .solve import _exp
+
+    left_lens = recording.lenses.get("head_left")
+    right_lens = recording.lenses.get("head_right")
+    if left_lens is None or right_lens is None:
+        return None
+    data = []
+    for left, right in _pairs(recording):
+        common, i, j = np.intersect1d(
+            left.detection.ids, right.detection.ids, return_indices=True
+        )
+        if len(common) < 6:
+            continue
+        in_left = view_pose(
+            left_lens, board.points[left.detection.ids], left.detection.pixels
+        )
+        in_right = view_pose(
+            right_lens, board.points[right.detection.ids], right.detection.pixels
+        )
+        if in_left is None or in_right is None:
+            continue
+        data.append(
+            (
+                board.points[common],
+                in_left,
+                in_right,
+                left.detection.pixels[i],
+                right.detection.pixels[j],
+            )
+        )
+    if len(data) < 3:
+        return None
+
+    def stereo_of(x: np.ndarray) -> np.ndarray:
+        out = start.copy()
+        out[:3, :3] = start[:3, :3] @ _exp(x[:3])
+        out[:3, 3] = start[:3, 3] + x[3:]
+        return out
+
+    def residuals(x: np.ndarray) -> np.ndarray:
+        stereo = stereo_of(x)
+        inverse = np.linalg.inv(stereo)
+        res = []
+        for pts, in_left, in_right, left_px, right_px in data:
+            seen = inverse @ in_left
+            res.append(
+                (
+                    right_lens.project(pts @ seen[:3, :3].T + seen[:3, 3]) - right_px
+                ).reshape(-1)
+            )
+            seen = stereo @ in_right
+            res.append(
+                (
+                    left_lens.project(pts @ seen[:3, :3].T + seen[:3, 3]) - left_px
+                ).reshape(-1)
+            )
+        return np.concatenate(res)
+
+    fit = least_squares(
+        residuals, np.zeros(6), loss="huber", f_scale=1.0, x_scale="jac"
+    )
+    return stereo_of(fit.x)
+
+
+def stereo_change(a: np.ndarray, b: np.ndarray) -> dict[str, float]:
+    """Two eye-to-eye transforms compared: mm, degrees and baseline change (%
+    of ``a``'s baseline)."""
+    mm, deg = change(a, b)
+    base_a = 1000.0 * float(np.linalg.norm(a[:3, 3]))
+    base_b = 1000.0 * float(np.linalg.norm(b[:3, 3]))
+    return {
+        "translation_mm": mm,
+        "rotation_deg": deg,
+        "baseline_mm_a": base_a,
+        "baseline_mm_b": base_b,
+        "baseline_change_pct": 100.0 * abs(base_b - base_a) / base_a
+        if base_a
+        else math.nan,
+    }
+
+
 def change(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
     """``(mm, degrees)`` between two poses."""
     r = a[:3, :3].T @ b[:3, :3]
@@ -509,7 +608,12 @@ def judge(
     offsets_a: Mapping[str, float] | None = None,
     offsets_b: Mapping[str, float] | None = None,
     joint_labels: Mapping[str, tuple[str, str]] | None = None,
+    stereo: Mapping[str, np.ndarray | None] | None = None,
 ) -> Outcome:
+    """Every check on Recording B. ``stereo`` holds the head eye-to-eye
+    transform: ``factory``, and ``A`` and ``B`` from :func:`fit_stereo`
+    (``None`` where it couldn't be fitted). Without it, the head pair's
+    transform is the factory value and isn't checked for repeatability."""
     out = Outcome()
     L = limits
     for key in cameras:
@@ -631,7 +735,7 @@ def judge(
     for key in ("head", "left_wrist", "right_wrist"):
         if key not in mounts_a:
             continue
-        label = "head pair" if key == "head" else key
+        label = "head camera" if key == "head" else key
         if key in mounts_b:
             mm, deg = change(mounts_a[key], mounts_b[key])
             out.add(
@@ -664,13 +768,58 @@ def judge(
             f"<= {L.max_cad_mm} mm, {L.max_cad_deg} deg",
             mm <= L.max_cad_mm and deg <= L.max_cad_deg,
         )
-    out.add(
-        "repeatability: baseline",
-        "head pair",
-        "0.00% (factory value, not fitted)",
-        f"<= {L.repeat_baseline_pct}%",
-        True,
-    )
+    if stereo is None:
+        out.add(
+            "repeatability: baseline",
+            "head pair",
+            "0.00% (factory value, not fitted)",
+            f"<= {L.repeat_baseline_pct}%",
+            True,
+        )
+    elif stereo.get("A") is None or stereo.get("B") is None:
+        missing = " and ".join(k for k in ("A", "B") if stereo.get(k) is None)
+        out.add(
+            "repeatability",
+            "head pair",
+            f"the eye-to-eye transform could not be fitted on {missing}",
+            "fit A and B",
+            False,
+        )
+    else:
+        d = stereo_change(stereo["A"], stereo["B"])
+        out.add(
+            "repeatability: rotation",
+            "head pair",
+            f"{d['rotation_deg']:.3f} deg",
+            f"<= {L.stereo_repeat_deg} deg",
+            d["rotation_deg"] <= L.stereo_repeat_deg,
+        )
+        out.add(
+            "repeatability: translation",
+            "head pair",
+            f"{d['translation_mm']:.2f} mm",
+            f"<= {L.stereo_repeat_mm} mm",
+            d["translation_mm"] <= L.stereo_repeat_mm,
+        )
+        out.add(
+            "repeatability: baseline",
+            "head pair",
+            f"{d['baseline_change_pct']:.2f}% "
+            f"({d['baseline_mm_a']:.2f} mm in A, {d['baseline_mm_b']:.2f} mm in B)",
+            f"<= {L.repeat_baseline_pct}%",
+            d["baseline_change_pct"] <= L.repeat_baseline_pct,
+        )
+        factory = stereo.get("factory")
+        if factory is not None:
+            f = stereo_change(factory, stereo["A"])
+            out.add(
+                "fitted on A against the factory value",
+                "head pair",
+                f"{f['translation_mm']:.2f} mm, {f['rotation_deg']:.3f} deg, "
+                f"baseline {f['baseline_change_pct']:.2f}%",
+                "report",
+                None,
+            )
     labels = joint_labels or {}
     for name, value in (offsets_a or {}).items():
         side, label = labels.get(name, ("", name))

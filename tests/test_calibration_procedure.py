@@ -558,6 +558,22 @@ class ProcedureTest(unittest.TestCase):
         self.assertLess(cross["cross_p95_px"], 0.05)
         self.assertLess(cross["epipolar_p95_px"], 0.05)
 
+    def test_the_head_eye_to_eye_transform_is_fitted_from_the_views(self) -> None:
+        from scipy.spatial.transform import Rotation
+
+        from almond_axol.camera_calibration.checks import fit_stereo, stereo_change
+
+        # Started 3 mm and 0.5 degrees off, the fit finds the true transform.
+        off = _pose(
+            Rotation.from_euler("y", 0.5, degrees=True).as_matrix(), [0.003, 0, 0]
+        )
+        fitted = fit_stereo(self.recording, self.board, self.stereo @ off)
+        assert fitted is not None
+        d = stereo_change(self.stereo, fitted)
+        self.assertLess(d["translation_mm"], 0.05)
+        self.assertLess(d["rotation_deg"], 0.01)
+        self.assertLess(d["baseline_change_pct"], 0.1)
+
     def test_a_view_without_joint_readings_doesnt_break_the_placements(
         self,
     ) -> None:
@@ -806,7 +822,7 @@ class JudgeTest(unittest.TestCase):
         self.assertIsNone(wrist_checks["reprojection median"].passed)
         self.assertIsNone(wrist_checks["reprojection p95"].passed)
         # So is each mount's repeatability, unless its limits are set.
-        self.assertNotIn(("repeatability: translation", "head pair"), failed)
+        self.assertNotIn(("repeatability: translation", "head camera"), failed)
         strict = judge(
             ProcedureLimits(repeat_deg=0.5, repeat_mm=2.5),
             errors_b={c: good for c in cameras},
@@ -820,7 +836,7 @@ class JudgeTest(unittest.TestCase):
             cameras=cameras,
         )
         self.assertIn(
-            ("repeatability: translation", "head pair"),
+            ("repeatability: translation", "head camera"),
             {(c.name, c.camera) for c in strict.checks if c.passed is False},
         )
         wrist = judge(
@@ -877,6 +893,56 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(checks["joint offset: elbow"].value, "+6.00 deg")
         self.assertIn(("distinct poses A / B", "left_wrist"), failed)
         self.assertFalse(bad.passed)
+
+    def test_the_head_pair_repeatability(self) -> None:
+        from almond_axol.camera_calibration.checks import ProcedureLimits, judge
+
+        pair = {"simultaneous_views": 12, "cross_median_px": 0.4, "cross_p95_px": 1.2}
+        mounts = {"head": np.eye(4)}
+        factory = _pose(np.eye(3), [0.05, 0, 0])
+
+        def head_pair(stereo: dict) -> dict:
+            outcome = judge(
+                ProcedureLimits(),
+                errors_b={},
+                counts_a={},
+                counts_b={},
+                cross_a=pair,
+                cross_b=pair,
+                mounts_a=mounts,
+                mounts_b=mounts,
+                cad=mounts,
+                cameras=[],
+                stereo=stereo,
+            )
+            return {c.name: c for c in outcome.checks if c.camera == "head pair"}
+
+        close = head_pair(
+            {
+                "factory": factory,
+                "A": _pose(np.eye(3), [0.0499, 0, 0]),
+                "B": _pose(np.eye(3), [0.0500, 0, 0]),
+            }
+        )
+        for name in ("rotation", "translation", "baseline"):
+            self.assertTrue(close[f"repeatability: {name}"].passed, name)
+        self.assertEqual(
+            close["repeatability: baseline"].value,
+            "0.20% (49.90 mm in A, 50.00 mm in B)",
+        )
+        self.assertIsNone(close["fitted on A against the factory value"].passed)
+        apart = head_pair(
+            {
+                "factory": factory,
+                "A": _pose(np.eye(3), [0.050, 0, 0]),
+                "B": _pose(np.eye(3), [0.053, 0, 0]),
+            }
+        )
+        self.assertFalse(apart["repeatability: translation"].passed)
+        self.assertFalse(apart["repeatability: baseline"].passed)
+        unfitted = head_pair({"factory": factory, "A": factory, "B": None})
+        self.assertFalse(unfitted["repeatability"].passed)
+        self.assertIn("on B", unfitted["repeatability"].value)
 
     def test_the_head_is_judged_on_its_hand_held_views(self) -> None:
         from almond_axol.camera_calibration.checks import ProcedureLimits, judge
@@ -1234,7 +1300,7 @@ class RobotSessionTest(unittest.TestCase):
 
 
 class FailedCalibrationSaveTest(unittest.TestCase):
-    """A failed run saves its file unless a usable passing one is saved."""
+    """A failed run always saves its file, and says when it replaced a pass."""
 
     def _write(
         self, path: Path, status: str, serial: str, at: datetime, due: str = ""
@@ -1266,14 +1332,14 @@ class FailedCalibrationSaveTest(unittest.TestCase):
         now = datetime.now(UTC)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "camera_calibration.json"
-            # No file, or a broken one: the failed run is saved.
+            # No file, or a broken one: nothing passing is replaced.
             self.assertIsNone(_saved_pass(path, "AB"))
             path.write_text("not json")
             self.assertIsNone(_saved_pass(path, "AB"))
-            # A usable pass for this robot is kept.
+            # A usable pass for this robot is named.
             self._write(path, "pass", "AB", now)
             self.assertEqual(_saved_pass(path, "AB"), "AB-old")
-            # A pass for another robot, or an expired one, is replaced.
+            # A pass for another robot, or an expired one, isn't.
             self.assertIsNone(_saved_pass(path, "CD"))
             self._write(
                 path,
@@ -1283,7 +1349,7 @@ class FailedCalibrationSaveTest(unittest.TestCase):
                 due="2020-02-01T00:00:00Z",
             )
             self.assertIsNone(_saved_pass(path, "AB"))
-            # A saved failure is replaced by the newer failure.
+            # Nor is a saved failure.
             self._write(path, "fail", "AB", now)
             self.assertIsNone(_saved_pass(path, "AB"))
 
@@ -1291,7 +1357,7 @@ class FailedCalibrationSaveTest(unittest.TestCase):
         from almond_axol.camera_calibration.checks import Outcome
         from almond_axol.camera_calibration.procedure import SessionResult, report
 
-        def last(**kw) -> str:
+        def text(**kw) -> str:
             base = dict(
                 passed=False,
                 calibration_id="AB-1",
@@ -1300,12 +1366,15 @@ class FailedCalibrationSaveTest(unittest.TestCase):
                 mounts={},
                 file=None,
             )
-            return report(SessionResult(**{**base, **kw}))[-1]
+            return "\n".join(report(SessionResult(**{**base, **kw})))
 
-        self.assertIn("Saved the failed calibration", last(file=Path("/c.json")))
-        self.assertIn("Allow failed camera calibration", last(file=Path("/c.json")))
-        self.assertIn("keeps its passing calibration AB-old", last(kept="AB-old"))
-        self.assertIn("Saved the calibration", last(passed=True, file=Path("/c.json")))
+        failed = text(file=Path("/c.json"))
+        self.assertIn("Saved the failed calibration", failed)
+        self.assertIn("Allow failed camera calibration", failed)
+        self.assertNotIn("replaces", failed)
+        replaced = text(file=Path("/c.json"), replaced="AB-old")
+        self.assertIn("It replaces the passing calibration AB-old", replaced)
+        self.assertIn("Saved the calibration", text(passed=True, file=Path("/c.json")))
 
 
 class WristViewStillnessTest(unittest.TestCase):

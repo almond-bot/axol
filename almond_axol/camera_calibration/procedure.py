@@ -37,6 +37,8 @@ from .checks import (
     Rig,
     arm_accuracy,
     camera_errors,
+    fit_stereo,
+    stereo_change,
     cross_camera,
     intrinsics_validation,
     judge,
@@ -107,8 +109,8 @@ class SessionResult:
     joint_offsets: dict[str, float] = field(default_factory=dict)
     # The arm accuracy check's block (see checks.arm_accuracy).
     arm_accuracy: dict[str, Any] = field(default_factory=dict)
-    # A failed run that left a saved passing calibration in place: its ID.
-    kept: str | None = None
+    # A failed run that replaced a saved passing calibration: that one's ID.
+    replaced: str | None = None
 
 
 def tool_points(tree: Any, gripper: str) -> dict[str, tuple[str, np.ndarray]]:
@@ -303,6 +305,16 @@ def run(
     counts_b = view_counts(rec_b, board)
     cross_a = cross_camera(rec_a, board, stereo) if "head_right" in rec_a.lenses else {}
     cross_b = cross_camera(rec_b, board, stereo) if "head_right" in rec_b.lenses else {}
+    head_pair = "head_right" in rec_a.lenses and "head_right" in rec_b.lenses
+    stereo_fits = (
+        {
+            "factory": stereo,
+            "A": fit_stereo(rec_a, board, stereo),
+            "B": fit_stereo(rec_b, board, stereo),
+        }
+        if head_pair
+        else None
+    )
     progress("Fitting Recording B on its own, for the repeatability check")
     mounts_b, solution_b = fit(rec_b, board, tree, arm_joints)
     offsets_b = dict(solution_b.joint_offsets)
@@ -326,6 +338,7 @@ def run(
         offsets_a=offsets_a,
         offsets_b=offsets_b,
         joint_labels=joint_labels(arm_joints),
+        stereo=stereo_fits,
     )
     progress("Checking the factory intrinsics on Recording B")
     lens_b = lens_errors(rec_b, board)
@@ -496,6 +509,7 @@ def run(
             "views_B": counts_b,
             "head_pair_A": cross_a,
             "head_pair_B": cross_b,
+            "head_stereo": _stereo_metrics(stereo_fits),
             "repeatability": {
                 key: dict(
                     zip(
@@ -531,11 +545,10 @@ def run(
     }
     write_json(folder / "package.json", package)
     written = None
-    kept = None
+    replaced = None
     if entries and calibration_path is not None:
-        kept = None if passed else _saved_pass(calibration_path, robot_serial)
-        if kept is None:
-            written = write(doc, calibration_path)
+        replaced = None if passed else _saved_pass(calibration_path, robot_serial)
+        written = write(doc, calibration_path)
     return SessionResult(
         passed,
         calibration_id,
@@ -547,13 +560,13 @@ def run(
         validation,
         offsets_a,
         accuracy,
-        kept,
+        replaced,
     )
 
 
 def _saved_pass(path: Path, robot_serial: str) -> str | None:
     """The ID of the passing calibration saved at ``path`` that this robot can
-    still use, or ``None`` when there is none (a failed run then replaces it)."""
+    still use, or ``None`` when there is none."""
     from .file import CalibrationFileError, load
 
     try:
@@ -571,6 +584,22 @@ def _change(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
     from .checks import change
 
     return change(a, b)
+
+
+def _stereo_metrics(fits: dict[str, np.ndarray | None] | None) -> dict[str, Any]:
+    """The head eye-to-eye transforms fitted on A and B, for the package."""
+    if fits is None:
+        return {}
+    out: dict[str, Any] = {
+        key: None if value is None else np.asarray(value).tolist()
+        for key, value in fits.items()
+    }
+    a, b, factory = fits.get("A"), fits.get("B"), fits.get("factory")
+    if a is not None and b is not None:
+        out["A_vs_B"] = stereo_change(a, b)
+    if a is not None and factory is not None:
+        out["factory_vs_A"] = stereo_change(factory, a)
+    return out
 
 
 def _serial(recording: Recording, key: str) -> int | None:
@@ -655,9 +684,10 @@ def report(result: SessionResult) -> list[str]:
             f"Saved the failed calibration to {result.file}. To record with it, "
             "turn on Allow failed camera calibration in the recording settings."
         )
-    elif result.kept is not None:
-        lines.append(
-            f"The failed calibration was not saved. The robot keeps its passing "
-            f"calibration {result.kept} until it expires."
-        )
+        if result.replaced is not None:
+            lines.append(
+                f"It replaces the passing calibration {result.replaced}. Until a "
+                "calibration passes, recordings place the cameras from CAD unless "
+                "Allow failed camera calibration is on."
+            )
     return lines
