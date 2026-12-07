@@ -709,6 +709,19 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 },
             ),
             SettingDef(
+                key="teleop.scene_depth",
+                label="Scene depth",
+                type="select",
+                options=("stereo", "neural"),
+                help=(
+                    "How the 3D scene measures depth with the head camera. "
+                    "Neural uses the ZED SDK's neural depth, which also fills blank "
+                    "floors and walls. Axol uses stereo when the computer can't run "
+                    "neural depth. Takes effect the next time Teleop starts."
+                ),
+                targets={"teleop": ("scene_depth",)},
+            ),
+            SettingDef(
                 key="teleop.position_multiplier",
                 label="Position multiplier",
                 type="number",
