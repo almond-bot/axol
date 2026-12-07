@@ -16,6 +16,7 @@ from almond_axol.video.hw_video import (
     _gst_argv,
     _strip_start_code,
     dataset_vbr_bitrate,
+    gst_quote,
 )
 from almond_axol.video.shm_frames import (
     _RAW_RING_SLOTS,
@@ -43,6 +44,25 @@ def test_gstreamer_command_is_shell_free_and_dimensioned() -> None:
     assert "height=480" in argv
     assert "bitrate=5000000" in argv
     assert "!" in argv
+
+
+def test_gst_quote_keeps_a_path_with_spaces_whole() -> None:
+    # A dataset folder is named after the repo ID, which may contain spaces.
+    # Unquoted, parse_launch failed with 'no element "1"' on "Task 1".
+    assert gst_quote("/data/Task 1/a.mp4") == '"/data/Task 1/a.mp4"'
+    assert gst_quote('a "b" \\c') == '"a \\"b\\" \\\\c"'
+
+
+def test_dataset_nvenc_command_keeps_a_path_with_spaces_whole(nvenc_props) -> None:
+    from pathlib import Path
+
+    from almond_axol.lerobot.nvenc_encoder import _gst_argv as dataset_argv
+
+    nvenc_props(None)
+    out = Path("/data/Task 1/videos/file-000.mp4")
+    argv = dataset_argv(640, 480, 30, out, nv12=True)
+    assert argv[-3:] == ["filesink", f"location={out}", "sync=false"]
+    assert argv[-4] == "!"
 
 
 @pytest.fixture

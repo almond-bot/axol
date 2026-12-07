@@ -283,6 +283,19 @@ def urdf_path(
     return URDF_DIR / _URDF_FILES[AxolModel(model)]
 
 
+def camera_urdf_path(model: AxolModel | str, *, gripper: str = "parallel") -> Path:
+    """The URDF the camera tools (MCAP recording, camera calibration) use
+    for ``model``: its own, except the classic model, which has no camera
+    frames. The standalone model has the same arms, with the head and wrist
+    cameras."""
+    model = AxolModel(model)
+    if model is AxolModel.CLASSIC:
+        model = AxolModel.STANDALONE
+    return urdf_path(
+        model, gripper=gripper if model is AxolModel.MOBILE else "parallel"
+    )
+
+
 # The Owl mount's foot plate sits under the upper arms' path, behind them,
 # not where an upper arm swings into the torso cross-body (what the hard
 # upper-arm guard is for), so it is kept off the guard; the soft collision

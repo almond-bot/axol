@@ -454,6 +454,8 @@ class AxolVRTeleop(Teleoperator):
         # Seed filters from current arm positions so the first step has no
         # transient (the core also seeds gripper from the grips set above).
         self._core.seed_filters(q_start_left, q_start_right)
+        # Built here, not on the first grasp mid-take (see prepare_haptics).
+        self._core.prepare_haptics()
 
         # Prime _q_out from the seeded filters so get_action() returns correct
         # starting positions immediately rather than the all-zeros default.
@@ -1258,6 +1260,16 @@ class AxolVRTeleop(Teleoperator):
         a usable pose or when the client doesn't stamp capture times.
         """
         return self._core.last_pose_host_ts
+
+    def latest_vr_frame(self) -> VRFrame | None:
+        """The newest frame the headset (or tracker bridge) sent, or ``None``.
+
+        Raw operator input as received: controller poses in the headset's
+        tracking space, grips, buttons and sticks. MCAP recording stores it
+        as the episode's teleop input.
+        """
+        server = self._vr_server
+        return server.get_frame() if server is not None else None
 
     def tcp_poses(self) -> dict | None:
         """Latest base-frame TCP target per side (absolute/Mantis mode only).

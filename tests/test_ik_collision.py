@@ -265,10 +265,10 @@ class FingerSlideTest(unittest.TestCase):
         # stroke (closed on Jelly, open or part way on the others): the
         # shift must put them where the full URDF does.
         expected = {
-            AxolModel.MOBILE: (0.0, 0.0588),
-            AxolModel.STANDALONE: (0.0, -0.044),
-            AxolModel.OX_CART: (0.0, -0.044),
-            AxolModel.OWL: (0.011, -0.044),
+            AxolModel.MOBILE: (0.0, 0.0475),
+            AxolModel.STANDALONE: (0.0, -0.0475),
+            AxolModel.OX_CART: (0.0, -0.0475),
+            AxolModel.OWL: (0.011, -0.0475),
         }
         for model, (closed_q, stroke) in expected.items():
             with self.subTest(model=model.value):

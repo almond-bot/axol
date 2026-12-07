@@ -31,6 +31,13 @@ _CLOSED_STATE = "<connection closed>"
 # One telemetry entry per slot: pos (rad), vel (rad/s), tau (Nm), age_us.
 _FEEDBACK_SLOTS = 8
 _FEEDBACK_FMT = struct.Struct("<BB" + "3dI" * _FEEDBACK_SLOTS)
+# Trailer after the slots: whether a target has been applied, its seq, and
+# the age (us) of the first CAN frame sent from it.
+_APPLIED_FMT = struct.Struct("<BII")
+# Last: when the core built the packet, on CLOCK_MONOTONIC (s). The ages are
+# relative to it.
+_SENT_FMT = struct.Struct("<d")
+_SENT_OFFSET = 1 + _FEEDBACK_FMT.size + _APPLIED_FMT.size
 
 #: One parsed telemetry slot: (position, velocity, torque, receive_ts) —
 #: receive_ts is the frame's CAN receive time reconstructed on this host's
@@ -57,7 +64,9 @@ _ARM_TIMEOUT_S = 15.0
 #: Exchange Phase 0 and Change Motor Direction off, or with a current sample
 #: resistor that doesn't match its model, and sets MAX_TORQUE to the model's
 #: rating at bring-up.
-CONFIG_PROTO = 21
+#: 22 adds the applied trailer to ``F`` telemetry: the newest target each bus
+#: has started using and when its first CAN frame went out.
+CONFIG_PROTO = 22
 
 
 def config_header() -> list[str]:
@@ -116,6 +125,10 @@ class RtLink:
         self._stalled_ifaces: set[str] = set()
         # Called for each telemetry packet: (side, {slot: FeedbackSlot}).
         self.on_feedback: Callable[[int, dict[int, FeedbackSlot]], None] | None = None
+        # Per side: (seq, applied_ts) of the newest target the core has started
+        # sending to the motors, applied_ts on time.time(). Updated before
+        # on_feedback runs for the same packet.
+        self.applied: dict[int, tuple[int, float]] = {}
 
     async def start(self) -> None:
         """Launch the core and connect. The core is idle until configured."""
@@ -196,8 +209,12 @@ class RtLink:
                 payload = await self._reader.readexactly(size)
                 tag = payload[:1]
                 if tag == b"F":
+                    sent = self._packet_time(payload)
+                    applied = self._parse_applied(payload, sent)
+                    if applied is not None:
+                        self.applied[payload[1]] = applied
                     if self.on_feedback is not None:
-                        side, slots = self._parse_feedback(payload)
+                        side, slots = self._parse_feedback(payload, sent)
                         self.on_feedback(side, slots)
                     continue
                 body = payload[1:].decode("utf-8", errors="replace")
@@ -244,19 +261,36 @@ class RtLink:
             raise
 
     @staticmethod
-    def _parse_feedback(payload: bytes) -> tuple[int, dict[int, FeedbackSlot]]:
+    def _packet_time(payload: bytes) -> float:
+        """When the core built an `F` packet, on this host's ``time.time()``.
+
+        The core stamps the packet on CLOCK_MONOTONIC, the clock
+        ``time.monotonic()`` reads, so the time it waited in the socket for
+        this reader is subtracted out: a reader that stalls doesn't move the
+        receive times it reconstructs from the packet's ages. A packet
+        without the stamp (an older core) counts as built now.
+        """
+        now = time.time()
+        if len(payload) < _SENT_OFFSET + _SENT_FMT.size:
+            return now
+        (sent_mono,) = _SENT_FMT.unpack_from(payload, _SENT_OFFSET)
+        return now - max(0.0, time.monotonic() - sent_mono)
+
+    @staticmethod
+    def _parse_feedback(
+        payload: bytes, sent: float | None = None
+    ) -> tuple[int, dict[int, FeedbackSlot]]:
         """Decode one `F` telemetry packet (layout: see ``build_feedback``
         in ``serve.rs`` and its ``feedback_packet_layout`` test).
 
-        Per-slot receive timestamps are reconstructed from the packet's
-        age_us fields against ``time.time()`` now — within socket transit
-        (~0.1 ms) of the frames' true CAN receive times, and mutually
-        consistent across slots, which is all downstream differentiation
-        needs.
+        Per-slot receive timestamps are the packet's build time (``sent``,
+        from :meth:`_packet_time`) less each slot's age_us: the frames' CAN
+        receive times on this host's ``time.time()`` clock, however late the
+        packet is read.
         """
-        vals = _FEEDBACK_FMT.unpack(payload[1:])
+        vals = _FEEDBACK_FMT.unpack_from(payload, 1)
         side, mask = vals[0], vals[1]
-        now = time.time()
+        now = RtLink._packet_time(payload) if sent is None else sent
         slots: dict[int, FeedbackSlot] = {}
         for i in range(_FEEDBACK_SLOTS):
             if not mask & (1 << i):
@@ -264,6 +298,26 @@ class RtLink:
             pos, vel, tau, age_us = vals[2 + i * 4 : 6 + i * 4]
             slots[i] = (pos, vel, tau, now - age_us / 1e6)
         return side, slots
+
+    @staticmethod
+    def _parse_applied(
+        payload: bytes, sent: float | None = None
+    ) -> tuple[int, float] | None:
+        """``(seq, applied_ts)`` from an `F` packet's applied trailer.
+
+        ``applied_ts`` is when the core sent the first CAN frame computed from
+        target ``seq``, reconstructed on ``time.time()`` from the trailer's age
+        like the slot timestamps. ``None`` before any target has gone out (or
+        from a packet without the trailer).
+        """
+        offset = 1 + _FEEDBACK_FMT.size
+        if len(payload) < offset + _APPLIED_FMT.size:
+            return None
+        valid, seq, age_us = _APPLIED_FMT.unpack_from(payload, offset)
+        if not valid:
+            return None
+        now = RtLink._packet_time(payload) if sent is None else sent
+        return seq, now - age_us / 1e6
 
     @property
     def fault(self) -> str | None:

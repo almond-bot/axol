@@ -122,6 +122,7 @@ class SolverLiftTest(unittest.TestCase):
         )
         for _ in range(150):
             q = s.ik(q, **targets)
+        # The torso 0.27 m lower (each stage 0.137 m).
         s.set_lift(0.55)
         # The lift came down with the hands just over the deck: now in it.
         self.assertLess(self._deck_clearance(q), -0.02)

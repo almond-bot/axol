@@ -119,12 +119,28 @@ class JellyFullUrdfTest(unittest.TestCase):
                         err_msg=body,
                     )
 
+    def test_the_lift_lowers_the_torso(self) -> None:
+        # Two equal stages: 610 mm of travel, so 305 mm each. The velocity
+        # limit is the desk legs' 20 mm/s rating per stage (the firmware runs
+        # them at ~16.7 mm/s).
+        for name in ("lift", "lift_2"):
+            limit = self.sim.joint_map[name].limit
+            self.assertEqual((limit.lower, limit.upper), (0.0, 0.305))
+            self.assertAlmostEqual(limit.velocity, 0.02)
+        # The torso lowers twice the lift value.
+        self.sim.update_cfg(self.zero)
+        raised = self.sim.get_transform("root", "jelly")[:3, 3].copy()
+        self.sim.update_cfg({**self.zero, "lift": 0.2})
+        lowered = self.sim.get_transform("root", "jelly")[:3, 3]
+        np.testing.assert_allclose(lowered - raised, [0, 0, -0.4], atol=1e-9)
+
     def test_fingers_open_together(self) -> None:
         # Driving the first finger's joint moves both fingers their full
-        # stroke, in opposite directions (the second finger mimics).
+        # stroke, in opposite directions (the second finger mimics): 47.5 mm
+        # each, the gripper's 95 mm opening.
         limit = self.sim.joint_map["left_finger_1_joint"].limit
         stroke = max((limit.lower, limit.upper), key=abs)
-        self.assertGreater(abs(stroke), 0.03)
+        self.assertAlmostEqual(abs(limit.upper - limit.lower), 0.0475, places=9)
         self.sim.update_cfg(self.zero)
         closed = [
             self.sim.get_transform(f"left_finger_{i}")[:3, 3].copy() for i in (1, 2)
@@ -314,6 +330,9 @@ class OwlFullUrdfTest(JellyFullUrdfTest):
     body_mimics: dict[str, str] = {}
     root_link = "root"
     dofs = 18
+
+    def test_the_lift_lowers_the_torso(self) -> None:
+        self.skipTest("no lift")
 
 
 class StandaloneFullUrdfTest(OwlFullUrdfTest):

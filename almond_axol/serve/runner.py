@@ -206,6 +206,51 @@ def _managed_tracker_bridge_main(
             pass
 
 
+def _takes_stream_resolution(op_id: str) -> bool:
+    """Whether ``op_id`` can stream its headset feed smaller than its capture.
+
+    Collect data and Collect DAgger can (any recording format): their cameras
+    capture at the larger of the two resolutions, so the dataset is saved at
+    the Recording resolution even when the headset streams smaller.
+    """
+    from .commands import get_schema
+
+    try:
+        return "stream_resolution" in get_schema(op_id).emit
+    except Exception:  # noqa: BLE001 - an op without a schema can't
+        return False
+
+
+def fold_camera_args(
+    args: dict[str, Any],
+    cameras: dict[str, Any] | None,
+    *,
+    streams_video: bool,
+    scaled_stream: bool = False,
+) -> dict[str, Any]:
+    """``args`` with the saved Axol camera spec folded in.
+
+    The panel does this when it starts an op whose camera serials are
+    draccus inputs (``camera_mode == "argv"``: Collect data, Run policy):
+    each assigned camera's serial, eyes, capture size and rate, and the
+    recording resolution. A process that builds such an op's config itself
+    (the camera calibration builds Collect data's) calls this to get the same
+    cameras.
+    """
+    spec = OperationRunner._camera_spec_for_profile(cameras, mantis=False)
+    if not spec:
+        return dict(args)
+    # The helpers it calls are static methods, so the class stands in for an
+    # instance.
+    return OperationRunner._merge_camera_args(
+        OperationRunner,  # type: ignore[arg-type]
+        args,
+        spec,
+        streams_video=streams_video,
+        scaled_stream=scaled_stream,
+    )
+
+
 def _forward_line(sink: Any, line: str) -> None:
     """Emit a completed output line to a session sink.
 
@@ -824,7 +869,10 @@ class OperationRunner:
             # camera serials are required draccus inputs.
             if cameras and cmd.camera_mode == "argv":
                 args = self._merge_camera_args(
-                    args, cameras, streams_video=cmd.streams_video
+                    args,
+                    cameras,
+                    streams_video=cmd.streams_video,
+                    scaled_stream=_takes_stream_resolution(op_id),
                 )
 
             # Expose the immutable, fully merged run selection to every UI
@@ -1433,7 +1481,12 @@ class OperationRunner:
         return (global_on and enabled), eyes
 
     def _merge_camera_args(
-        self, args: dict[str, Any], cameras: dict[str, Any], *, streams_video: bool
+        self,
+        args: dict[str, Any],
+        cameras: dict[str, Any],
+        *,
+        streams_video: bool,
+        scaled_stream: bool = False,
     ) -> dict[str, Any]:
         """Fold a camera spec into collect-data / run-policy form args.
 
@@ -1464,6 +1517,14 @@ class OperationRunner:
         branch is ignored so every camera captures at the recording
         resolution — the size the dataset was recorded at and the policy was
         trained on.
+
+        ``scaled_stream`` (an op with a ``stream_resolution`` field:
+        collect-data, collect-dagger) lets a camera capture at the larger of
+        the two resolutions and stream a smaller headset feed, scaled down on
+        the GPU: the capture is the larger resolution and ``stream_resolution``
+        carries the headset's. Without it the relay never scales the dataset
+        up, so a recording resolution above the streaming one would silently
+        record at the streaming resolution.
 
         Recording/policy fps is independent of the fixed 30 fps headset stream.
         Cameras normally stay at their 60 fps capture rate and the dataset or
@@ -1517,8 +1578,16 @@ class OperationRunner:
                 if s_eyes is not None:
                     merged[f"{prefix}.stream_eyes"] = s_eyes
             # Capture at the streaming resolution when the camera streams,
-            # otherwise at the (smaller) recording resolution.
+            # otherwise at the recording resolution. An op that can scale its
+            # headset stream down captures at the larger of the two, so a
+            # small headset feed never limits the recording.
             cap = stream_res if streams else record_res
+            if scaled_stream and streams and records and stream_res and record_res:
+                cap = max(
+                    (stream_res, record_res),
+                    key=lambda name: ZED_RESOLUTION_DIMS[name][0]
+                    * ZED_RESOLUTION_DIMS[name][1],
+                )
             if cap:
                 dims = ZED_RESOLUTION_DIMS[cap]
                 merged[f"{prefix}.width"] = dims[0]
@@ -1531,6 +1600,8 @@ class OperationRunner:
 
         if record_res is not None:
             merged["dataset_resolution"] = record_res
+        if scaled_stream and stream_res is not None:
+            merged["stream_resolution"] = stream_res
         return merged
 
     def _attach_cameras_to_teleop(

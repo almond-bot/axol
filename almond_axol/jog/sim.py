@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass
 
 from ..robot.jelly import WHEEL_SIGNS, WHEELS, Jelly, JellyConfig, snap_to_axes
-from ..robot.lift import JOG_SPEED
+from ..robot.lift import JOG_SPEED, TRAVEL_COUNTS
 
 __all__ = [
     "LIFT_FULL_TRAVEL_S",
@@ -44,8 +44,8 @@ __all__ = [
 _logger = logging.getLogger(__name__)
 
 # Seconds the jelly_legs firmware takes to run the full travel at full jog
-# speed (``JOG_SPEED`` counts/s): 610 mm at 40 mm/s.
-LIFT_FULL_TRAVEL_S = 15.25
+# speed (``JOG_SPEED`` counts/s): ~11900 counts, ~18.3 s.
+LIFT_FULL_TRAVEL_S = TRAVEL_COUNTS / JOG_SPEED
 # Seconds the legs take to reach full jog speed from rest, and to stop from
 # it. The firmware ramps both ways at the same rate.
 LIFT_RAMP_S = 0.35

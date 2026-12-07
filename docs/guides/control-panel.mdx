@@ -270,7 +270,9 @@ Each panel lists the cameras plugged into the host, with serial number, type (st
 | **Stream** | The live video in the VR headset during teleop and data collection. |
 | **Record** | The video saved in the dataset. **Run policy** and **Collect DAgger** also feed the policy at this resolution, so it matches the training data. |
 
-Each output has a resolution setting (`SVGA`, `HD1080` or `HD1200`) or **Off**. Each camera has separate **Stream** and **Record** switches. A stereo camera has **L** and **R** checkboxes for each eye instead. This lets you, for example, stream both eyes of the overhead camera for depth and record only one.
+Each output has a resolution setting (`SVGA`, `HD1080` or `HD1200`) or **Off**. **Collect data** and **Collect DAgger** capture at the larger of the two and scale the headset stream down, so a low **Streaming resolution** doesn't lower the recording. **Teleop** captures at the **Streaming resolution**.
+
+Each camera has separate **Stream** and **Record** switches. A stereo camera has **L** and **R** checkboxes for each eye instead. This lets you, for example, stream both eyes of the overhead camera for depth and record only one.
 
 A stereo overhead camera with both eyes recorded is saved as two cameras, `overhead_left` and `overhead_right`. A single eye is saved under the slot name, like a mono camera.
 
@@ -313,7 +315,7 @@ While the operation starts, its screen shows what it is doing and how far along 
 | **Gravity compensation** | Axol | Hold the arms weightless so you can move them by hand. |
 | **Waypoints** | Axol or sim | Teach a path by hand and replay it. See [Waypoints](#waypoints). |
 | **Sensors** | A lidar or cameras | See the lidar's live 3D map with the robot on it, and the camera feeds. Nothing moves. See [Sensors](#sensors). |
-| **Collect data** | Axol or Mantis, and cameras | Record episodes into a LeRobot dataset. Pick an existing dataset under **repo id** to add to it. See [Data collection](/operations/data-collection#run-it). |
+| **Collect data** | Axol or Mantis, and cameras | Record episodes into a LeRobot dataset. Pick an existing dataset under **repo id** to add to it. See [Data collection](/operations/data-collection#run-it). With **Recording format** set to `mcap`, it saves one MCAP file per episode instead. See [MCAP Recording](/operations/mcap). |
 | **Replay dataset** | Axol | Play a recorded episode on the arms, then return to rest. Turn on **loop** to repeat until **Stop**, and **interpolate** to smooth playback. |
 | **Run policy** | Axol and cameras | Run a LeRobot policy on the robot or on an [inference server](/cli/inference-server). Choose policy type `custom` to run [your own model](/operations/custom-policy), which needs no checkpoint path. |
 | **Collect DAgger** | Axol and cameras | Run a policy and correct it from VR, recording both. A `custom` policy needs `hold_to_intervene=true`. See [`collect-dagger`](/cli/collect-dagger). |

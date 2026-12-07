@@ -334,6 +334,7 @@ class AxolRobot(Robot):
         # keeping this runtime-only avoids exposing a diagnostics plumbing
         # detail as part of LeRobot's persistent robot configuration schema.
         self._control_trace: str | None = None
+        self._read_hardware_ids = False
 
     def _build_cameras(self) -> tuple[dict, list]:
         """Build the camera set, expanding any stereo camera into two eyes.
@@ -642,6 +643,8 @@ class AxolRobot(Robot):
 
     async def _connect_async(self) -> None:
         self._axol = self._build_hardware()
+        if self._read_hardware_ids:
+            self._axol.read_hardware_ids = True
         await self._axol.enable()
 
     def configure_control_trace(self, prefix: str | None) -> None:
@@ -649,6 +652,16 @@ class AxolRobot(Robot):
         if self.is_connected:
             raise RuntimeError("control trace must be configured before connect")
         self._control_trace = prefix
+
+    def configure_hardware_ids(self, read: bool) -> None:
+        """Read each motor's hardware ID and firmware at :meth:`connect`.
+
+        It adds register reads to the bring-up, so only a session that
+        records the IDs (an MCAP recording) turns it on.
+        """
+        if self.is_connected:
+            raise RuntimeError("hardware IDs must be configured before connect")
+        self._read_hardware_ids = read
 
     def set_control_trace_active(self, active: bool) -> None:
         """Gate the Rust/measured trace after IK startup has completed."""

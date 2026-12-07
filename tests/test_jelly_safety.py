@@ -228,6 +228,47 @@ class JellyLiftBusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._enable_lift_only((CAN_BASE,)), CAN_BASE)
 
 
+class JellyHardwareIdsTest(unittest.IsolatedAsyncioTestCase):
+    """Enable reads the lift's firmware only for a session that records it."""
+
+    async def _enable(self, read: bool) -> tuple[Jelly, int]:
+        reads: list[str] = []
+
+        class FakeLift:
+            def __init__(self, channel, jog_speed):  # noqa: ANN001
+                self.channel = channel
+
+            async def start(self) -> None:
+                pass
+
+            async def read_firmware(self) -> dict:
+                reads.append(self.channel)
+                return {"firmware": "1.2.3"}
+
+            def command(self, direction) -> None:  # noqa: ANN001
+                pass
+
+            async def close(self) -> None:
+                pass
+
+        with patch.object(jelly_module, "Lift", FakeLift):
+            jelly = Jelly(JellyConfig(channel=None, lift=True, lift_channel=CAN_CHEST))
+            jelly.read_hardware_ids = read
+            await jelly.enable()
+            await jelly.disable()
+        return jelly, len(reads)
+
+    async def test_enable_skips_the_reads_by_default(self) -> None:
+        jelly, reads = await self._enable(read=False)
+        self.assertEqual(reads, 0)
+        self.assertEqual(jelly.hardware_ids, {})
+
+    async def test_a_recording_session_reads_the_lift_firmware(self) -> None:
+        jelly, reads = await self._enable(read=True)
+        self.assertEqual(reads, 1)
+        self.assertEqual(jelly.hardware_ids["lift"], {"firmware": "1.2.3"})
+
+
 class DetectJellyTest(unittest.TestCase):
     """Jelly is inferred from the CAN interfaces attached, not enabled by hand.
 

@@ -4,13 +4,14 @@
      exactly; joint limits and meshes are the export's. One model for IK,
      the viewers and physics simulators. Moving: the 14 arm joints, the
      Jelly base in the plane (base_x, base_y, base_yaw about the Jelly
-     centre, in the world frame), the lift (lift, 0 = fully raised, lowering
-     each of the two stages; lift_2 mimics it), the four wheels
-     (continuous), each gripper's fingers (left_finger_1 / right_finger_1,
-     the second finger mimics; 0 = closed, 0.0588 m = open). With every body
-     joint at zero the torso root (link root) is the world origin, so poses
-     match the classic axol.urdf. IK (almond_axol.kinematics.model) freezes
-     every joint but the arms' and collides the custom ik_collision elements
+     centre, in the world frame), the lift (lift, 0 = fully raised, 0.305 m
+     = fully lowered, lowering each of the two stages; lift_2 mimics it, so
+     the torso lowers twice the lift value), the four wheels (continuous),
+     each gripper's fingers (left_finger_1 / right_finger_1, the second
+     finger mimics; 0 = closed, 0.0475 m = open). With every body joint at
+     zero the torso root (link root) is the world origin, so poses match the
+     classic axol.urdf. IK (almond_axol.kinematics.model) freezes every
+     joint but the arms' and collides the custom ik_collision elements
      instead of each part's collision hull; importers ignore them. IK keeps
      the arms clear of the shoulder bar (s1), the head-camera mount (head),
      the lift column's top plate (lift_plate) and its three sections (base,
@@ -1280,14 +1281,14 @@
         <parent link="jelly" />
         <child link="lift_stage" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.03" lower="0" upper="0.305" />
+        <limit effort="1000" velocity="0.02" lower="0" upper="0.305" />
     </joint>
     <joint name="lift_2" type="prismatic">
         <origin xyz="0.112228 -5.24549e-06 0.46944" rpy="0 0 0" />
         <parent link="lift_stage" />
         <child link="root" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.03" lower="0" upper="0.305" />
+        <limit effort="1000" velocity="0.02" lower="0" upper="0.305" />
         <mimic joint="lift" multiplier="1" offset="0" />
     </joint>
     <joint name="left_finger_1_joint" type="prismatic">
@@ -1295,14 +1296,14 @@
         <parent link="left_gripper" />
         <child link="left_finger_1" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.058804" />
+        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.0475" />
     </joint>
     <joint name="left_finger_2_joint" type="prismatic">
         <origin xyz="-0.0125578 -0.0324116 -0.0542893" rpy="1.5708 -3.76379e-12 4.69282e-06" />
         <parent link="left_gripper" />
         <child link="left_finger_2" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.058804" />
+        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.0475" />
         <mimic joint="left_finger_1_joint" multiplier="1" offset="0" />
     </joint>
     <joint name="right_finger_1_joint" type="prismatic">
@@ -1310,14 +1311,14 @@
         <parent link="right_gripper" />
         <child link="right_finger_1" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.058804" />
+        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.0475" />
     </joint>
     <joint name="right_finger_2_joint" type="prismatic">
         <origin xyz="-0.0125574 -0.0324172 -0.0542887" rpy="1.5708 7.34641e-06 3.26795e-06" />
         <parent link="right_gripper" />
         <child link="right_finger_2" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.058804" />
+        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.0475" />
         <mimic joint="right_finger_1_joint" multiplier="1" offset="0" />
     </joint>
     <joint name="wheel_1" type="continuous">

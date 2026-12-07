@@ -218,6 +218,11 @@ class Body:
         None
     )
 
+    # The lift's full travel (m) and full speed (m/s) at the torso, from the
+    # product spec, split evenly over the stages. None keeps the export's
+    # travel and SIM_LIMITS' speed.
+    lift_spec: tuple[float, float] | None = None
+
     @property
     def links(self) -> frozenset[str]:
         """The bundled links this body adds below the torso."""
@@ -254,6 +259,11 @@ class Body:
 
 
 _TORSO_MASSES = {"s1": 3.0, "head": 0.3}
+
+# Jelly's lift at the torso: 610 mm of travel at 40 mm/s
+# (https://almond.bot/jelly-mobile), so each of its two stages travels
+# 305 mm at 20 mm/s. The export's stages are the CAD's (340 mm each).
+JELLY_LIFT_SPEC = (0.61, 0.04)
 
 JELLY = Body(
     key="mobile",
@@ -333,6 +343,7 @@ JELLY = Body(
     ),
     planar=True,
     wheel_offset=0.2158,
+    lift_spec=JELLY_LIFT_SPEC,
 )
 
 # The parcel Jelly: a smaller base (500 mm square, wheels 183.5 mm from the
@@ -395,7 +406,7 @@ PARCEL_JELLY = replace(
     ),
     wheel_offset=0.1835,
     # The export leaves the stages unbounded; they are Jelly's.
-    lift_travel=0.34,
+    lift_travel=0.305,
     # The Mid-360 at the front of the deck, centred, its dome through the
     # deck plate, which tilts it 8 degrees front down. It sits turned 90
     # degrees right on that plate (its +x to the right, +y forward): about
@@ -569,8 +580,9 @@ BODY_JOINTS_NOTE = {
     "mobile": (
         "the Jelly base in the plane (base_x, base_y, base_yaw about the "
         "Jelly centre, in the world frame), the lift (lift, 0 = fully raised, "
-        "lowering each of the two stages; lift_2 mimics it), the four wheels "
-        "(continuous), "
+        "0.305 m = fully lowered, lowering each of the two stages; lift_2 "
+        "mimics it, so the torso lowers twice the lift value), the four "
+        "wheels (continuous), "
     ),
     "ox_cart": "the cart's lift (lift, 0 = fully raised, positive lowers), ",
 }
@@ -710,7 +722,7 @@ PARALLEL = Variant(
     wrist_cameras=True,
     gripper_joints=(
         "each gripper's fingers (left_finger_1 / right_finger_1, the second "
-        "finger mimics; 0 = closed, 0.0588 m = open)"
+        "finger mimics; 0 = closed, 0.0475 m = open)"
     ),
     wrist_parts_note="the gripper, fingers and wrist camera",
 )
@@ -789,6 +801,25 @@ VARIANTS = (
     PARCEL_ON_PARCEL_JELLY,
     *(_mount(b) for b in (STANDALONE, OWL, OX_CART)),
 )
+
+
+# How far each finger slides from closed to fully open (m): half the
+# parallel gripper's 95 mm opening, as both fingers move. The exports' finger
+# ranges are the CAD's (58.8 mm on Jelly's, 44 mm on the others), not the
+# mechanism's.
+FINGER_TRAVEL_M = 0.0475
+
+
+def finger_range(lower: float, upper: float) -> tuple[float, float]:
+    """A finger joint's limits: the export's closed end, and
+    :data:`FINGER_TRAVEL_M` from it toward the export's open end.
+
+    Every export's fingers sit at or near closed at zero, so the closed end is
+    the limit nearer zero (``tests/test_ik_collision.py`` checks it against
+    where the fingers' parts meet)."""
+    if abs(lower) <= abs(upper):
+        return lower, lower + FINGER_TRAVEL_M
+    return upper - FINGER_TRAVEL_M, upper
 
 
 def _load(path: Path) -> yourdfpy.URDF:
@@ -2029,6 +2060,7 @@ def write_urdf(
     cameras: dict[str, tuple[str, np.ndarray]],
     export: yourdfpy.URDF,
     lift_travel: float,
+    lift_velocity: float,
     inertials: dict[str, tuple[float, np.ndarray, np.ndarray]],
     dynamics: dict[str, dict[str, float]],
 ) -> None:
@@ -2127,7 +2159,7 @@ def write_urdf(
                 np.array([0, 0, -1.0]),
                 (0.0, lift_travel),
                 mimic="lift" if k else None,
-                effort_velocity=SIM_LIMITS["lift"],
+                effort_velocity=(SIM_LIMITS["lift"][0], lift_velocity),
             )
     elif frames.floor is not None:
         link(FLOOR_LINK)
@@ -2161,7 +2193,8 @@ def write_urdf(
                 effort_velocity=SIM_LIMITS["plate"],
             )
         else:
-            # Fingers: 0 = the export's pose, along its axis over its range.
+            # Fingers: 0 = the export's pose, along its axis, from the
+            # export's closed end over the gripper's travel.
             _joint(
                 robot,
                 f"{name}_joint",
@@ -2170,7 +2203,7 @@ def write_urdf(
                 name,
                 pose,
                 joint.axis,
-                (float(joint.limit.lower), float(joint.limit.upper)),
+                finger_range(float(joint.limit.lower), float(joint.limit.upper)),
                 mimic=f"{moving.mimic}_joint" if moving.mimic else None,
                 effort_velocity=SIM_LIMITS["finger"],
             )
@@ -2270,6 +2303,15 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
     tf, sg = align(classic, export)
     check_equivalent(classic, export, tf, sg, variant)
     lift_travel = check_lift(export, body.lift_joints, body.lift_travel)
+    lift_velocity = SIM_LIMITS["lift"][1]
+    if body.lift_spec is not None:
+        stages = len(body.lift_joints)
+        lift_travel = body.lift_spec[0] / stages
+        lift_velocity = body.lift_spec[1] / stages
+        print(
+            f"lift: {stages} stage(s) of {lift_travel:.3f} m "
+            f"at {lift_velocity:g} m/s (spec)"
+        )
     limits = export_limits(export, sg)
     for name, (lo, hi) in limits.items():
         old = classic.joint_map[name].limit
@@ -2314,6 +2356,7 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
         cameras,
         export,
         lift_travel,
+        lift_velocity,
         sim_inertials(col, sim_plan),
         sim_dynamics(),
     )

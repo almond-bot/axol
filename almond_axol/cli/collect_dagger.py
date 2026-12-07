@@ -286,6 +286,12 @@ class DaggerConfig:
     # Downscale target for the relay's dataset/raw branch — also the
     # resolution the policy's observations arrive at. Mirrors collect-data.
     dataset_resolution: DatasetResolution = "SVGA"
+    # The headset's size when it is smaller than the capture (the relay
+    # scales the headset branch down on the VIC). The control panel captures
+    # at the larger of Streaming and Recording resolution and sets this, so
+    # a small headset stream never shrinks the dataset or the policy's
+    # images. ``None`` streams at the capture resolution. Mirrors collect-data.
+    stream_resolution: DatasetResolution | None = None
     vcodec: str = field(default_factory=default_vcodec)
     robot_config: RobotConfig = field(default_factory=_default_robot_config)
     teleop_config: TeleoperatorConfig = field(default_factory=AxolVRTeleopConfig)
@@ -1296,7 +1302,7 @@ def _run(
     if cfg.push_to_hub:
         from ..recording.hub_auth import require_hub_login
 
-        require_hub_login()
+        require_hub_login(repo_id)
     meta = dataset_root / "meta"
     has_info = (meta / "info.json").exists()
     is_complete = (

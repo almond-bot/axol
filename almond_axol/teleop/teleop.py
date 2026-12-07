@@ -516,6 +516,8 @@ class VRTeleop:
 
         cur_l, cur_r = await self._robot.get_positions()
         self._core.seed_filters(cur_l, cur_r)
+        # Built here, not on the first grasp mid-session (see prepare_haptics).
+        await asyncio.to_thread(self._core.prepare_haptics)
         self._core.set_startup_trajectory(startup_traj)
 
         self._ik_stop.clear()

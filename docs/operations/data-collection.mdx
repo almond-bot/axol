@@ -275,6 +275,10 @@ Each frame then has an `observation.jelly` column next to `observation.state`:
 
 The session won't start unless Jelly's wheels and lift are both on and reporting. If the lift has never been homed, run **Home the lift** first. Keep the setting the same for every session that adds to one dataset.
 
+## Record MCAP instead
+
+To save each episode as an MCAP file with video, joint states, calibration and transforms, set **Recording format** to `mcap` in the **Recording** settings. See [MCAP Recording](/operations/mcap).
+
 ## Upload to the HuggingFace Hub
 
 Turn on **Push to HuggingFace Hub** to upload the dataset when the session ends. The upload runs only if the session saved at least one episode. It uploads the whole dataset, including episodes from earlier sessions.
@@ -285,7 +289,12 @@ Log in to HuggingFace on the robot first. Run this as the user who installed Axo
 /opt/axol/uv/tools/almond-axol/bin/hf auth login
 ```
 
-If `hf` is on your `PATH`, `hf auth login` works too. The session checks the login when it starts. If the login is missing, rejected or read-only, the session stops and the error says what to fix.
+If `hf` is on your `PATH`, `hf auth login` works too. When the session starts, it checks the login and the **Repo ID**. The session stops, and the error says what to fix, if:
+
+- the login is missing, rejected or read-only.
+- the HuggingFace Hub doesn't accept the **Repo ID**. A Hub repo ID uses letters, numbers, `-`, `_` and `.`, with no spaces and at most one `/` (for example `my-team/task_1`).
+
+A **Repo ID** with spaces works for a dataset you keep on the robot.
 
 ## Mix Axol and Mantis episodes
 
