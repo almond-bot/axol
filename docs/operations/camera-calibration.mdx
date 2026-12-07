@@ -65,7 +65,10 @@ The arms only move on their own above the table. You lift them above it by hand 
    - **Spots** and **Tilted sides** count what the camera still needs.
 
    The run says when there are enough views.
-6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera, then moves the left arm, then the right arm, through poses around it. The arm holds each pose for about a second. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
+6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds the board with the head camera and plans poses around it for both arms. Then:
+   - If an arm can reach fewer than half of its poses, the run asks you to move the board toward the middle of the table, and plans again. It asks up to twice.
+   - The left arm, then the right arm, moves through its poses. It holds each pose for about a second.
+   - If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
 7. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
 8. Recording B repeats steps 5 and 6 with one board spot.
 9. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.

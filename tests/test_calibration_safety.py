@@ -734,3 +734,66 @@ class ParkedJellyTest(unittest.TestCase):
         with self.assertRaises(StopRun) as stop:
             self._run(object(), jelly)
         self.assertIn("Nothing was saved", str(stop.exception))
+
+
+class BoardPlacementTest(unittest.TestCase):
+    """A board where an arm reaches too few views is moved before the arms go."""
+
+    def _run(self, reach: dict[str, list[int]], count: int = 8):
+        session = object.__new__(robot_mod.RobotSession)
+        asked: list[str] = []
+        said: list[str] = []
+        visited: dict[str, int] = {}
+
+        async def ask(text: str, button: str = "Continue") -> None:
+            asked.append(text)
+
+        async def locate():
+            return np.eye(4)
+
+        async def plan_wrist(side, board, q_now, **kw):
+            return [None] * reach[side].pop(0)
+
+        def plan_tour(side, found, current):
+            return [[np.zeros(7)] for _ in found], 0
+
+        async def visit(side, poses, current, routes=None, skipped=0):
+            visited[side] = len(routes)
+            return np.zeros(7)
+
+        async def go_raised(side, hold=None):
+            return None
+
+        session.ask = ask
+        session.say = said.append
+        session._locate = locate
+        session._sides = lambda: ["left", "right"]
+        session.arms = SimpleNamespace(
+            current=lambda: np.zeros(14), side_q=lambda q, side: np.zeros(7)
+        )
+        session._plan_wrist = plan_wrist
+        session._plan_tour = plan_tour
+        session._commanded = lambda side: np.zeros(7)
+        session._visit = visit
+        session._go_raised = go_raised
+        session.raised = {"left": np.zeros(7), "right": np.zeros(7)}
+        phases: list = []
+        asyncio.run(session._table_phase(1, count, phases, last=False))
+        return asked, said, visited, phases
+
+    def test_moved_board_is_planned_again(self) -> None:
+        asked, said, visited, phases = self._run({"left": [2, 8], "right": [8, 8]})
+        self.assertEqual(len(asked), 2)  # lay the board, then move it once
+        self.assertIn("The left arm can reach only 2 of the 8 views", asked[1])
+        self.assertNotIn("right arm", asked[1])
+        self.assertEqual(visited, {"left": 8, "right": 8})
+        self.assertEqual([p.arm for p in phases], ["left", "right"])
+
+    def test_goes_on_after_two_moves(self) -> None:
+        asked, said, visited, _ = self._run({"left": [2, 3, 1], "right": [2, 8, 2]})
+        self.assertEqual(len(asked), 3)
+        self.assertIn("and the right arm only 2", asked[1])
+        self.assertIn("The left arm can reach only 3 of the 8", asked[2])
+        self.assertEqual(visited, {"left": 1, "right": 2})
+        self.assertTrue(any("checks may fail for the left wrist" in m for m in said))
+        self.assertTrue(any("checks may fail for the right wrist" in m for m in said))

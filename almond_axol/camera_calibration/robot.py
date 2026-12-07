@@ -137,6 +137,29 @@ def kept_from_stops(kin: Any) -> Any:
     return out
 
 
+# How many times a table phase asks for the board to be moved when an arm
+# reaches too few views around it, before it goes on with what it has.
+_BOARD_MOVES = 2
+
+
+def _enough_views(count: int) -> int:
+    """The fewest views an arm must reach around a board, of ``count`` asked
+    for, before the operator is asked to move it."""
+    return max(1, count // 2)
+
+
+def _move_board_text(short: dict[str, int], count: int) -> str:
+    """What the operator reads when an arm reaches too few views."""
+    (first, n), *rest = sorted(short.items())
+    reach = f"The {first} arm can reach only {n}"
+    reach += "".join(f" and the {side} arm only {m}" for side, m in rest)
+    return (
+        f"{reach} of the {count} views around the board here. Move the board to "
+        "the middle of the table, straight in front of the robot, where both "
+        "arms reach it. Then press Continue."
+    )
+
+
 def _plural(n: int, word: str) -> str:
     return f"{n} more {word}{'' if n == 1 else 's'}"
 
@@ -1119,16 +1142,40 @@ class RobotSession:
             "Lay the board flat on the table in front of the robot, with nothing "
             f"else near it.{moved} The arms move around it next."
         )
-        board = await self._locate()
-        self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
-        for side in _SIDES:
-            if getattr(self.robot, side) is None:
-                continue
-            q_now = self.arms.side_q(self.arms.current(), side)
-            self.say(f"Planning the {side} arm's views…")
-            found = await self._plan_wrist(side, board, q_now, count=count)
+        # Both arms' tours are planned before either moves: a board where an
+        # arm reaches too few views is moved first, not found out at the end.
+        for attempt in range(_BOARD_MOVES + 1):
+            board = await self._locate()
+            self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
+            tours: dict[str, tuple[list[list[np.ndarray]], int]] = {}
+            for side in self._sides():
+                q_now = self.arms.side_q(self.arms.current(), side)
+                self.say(f"Planning the {side} arm's views…")
+                found = await self._plan_wrist(side, board, q_now, count=count)
+                tours[side] = await asyncio.to_thread(
+                    self._plan_tour, side, found, self._commanded(side)
+                )
+            short = {
+                side: len(routes)
+                for side, (routes, _) in tours.items()
+                if len(routes) < _enough_views(count)
+            }
+            if not short:
+                break
+            if attempt == _BOARD_MOVES:
+                for side, n in short.items():
+                    self.say(
+                        f"  The {side} arm reaches only {n} of {count} views here. "
+                        f"The checks may fail for the {side} wrist camera."
+                    )
+                break
+            await self.ask(_move_board_text(short, count))
+        for side in self._sides():
+            routes, skipped = tours[side]
             start = time.time_ns()
-            current = await self._visit(side, found, self.raised[side])
+            current = await self._visit(
+                side, [], self.raised[side], routes=routes, skipped=skipped
+            )
             if last:
                 current = await self._top_up(side, board, current)
             await self._go_raised(side, hold=0.2)
@@ -1176,15 +1223,22 @@ class RobotSession:
         return routes, skipped
 
     async def _visit(
-        self, side: str, poses: list[Any], current: np.ndarray
+        self,
+        side: str,
+        poses: list[Any],
+        current: np.ndarray,
+        routes: list[list[np.ndarray]] | None = None,
+        skipped: int = 0,
     ) -> np.ndarray:
         """Move one arm through wrist camera poses, holding still at each;
         returns where the arm ends. The whole tour is planned first, so the
-        arm doesn't stop to plan between views."""
+        arm doesn't stop to plan between views. ``routes`` (with ``skipped``)
+        is a tour already planned from where the arm is."""
         camera = self.wrist.get(side)
-        routes, skipped = await asyncio.to_thread(
-            self._plan_tour, side, poses, self._commanded(side)
-        )
+        if routes is None:
+            routes, skipped = await asyncio.to_thread(
+                self._plan_tour, side, poses, self._commanded(side)
+            )
         if skipped:
             self.say(
                 f"  {side} arm: {len(routes)} views. Left out {skipped} it couldn't "
