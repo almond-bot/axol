@@ -1487,6 +1487,21 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(results["/head/imu"].status, "PASS")
         self.assertIn("200 Hz", results["/head/imu"].detail)
 
+    def test_episode_metadata_adds_to_the_session_pairs(self) -> None:
+        self.session.config["episode_metadata"] = {"site": "lab-2", "object": "cup"}
+        self.session.start("task")
+        self._record(time.perf_counter())
+        time.sleep(0.05)
+        self.session.stop_capture()
+        self.session.save(None, {}, {"object": "mug", "note": "dropped once"})
+        path = self.root / "episode_000000.mcap"
+        with path.open("rb") as f:
+            metadata = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+        self.assertEqual(
+            metadata["custom"],
+            {"site": "lab-2", "object": "mug", "note": "dropped once"},
+        )
+
     def test_jelly_drive_settings_are_recorded(self) -> None:
         self.session.config["jelly_drive"] = drive_settings(
             JellyConfig(max_speed=10.0, imu=True)
@@ -2904,8 +2919,8 @@ class SyntheticCalibrationTest(unittest.TestCase):
         self.assertTrue(calibration.joint_offsets)
         self.assertLessEqual(set(calibration.joint_offsets), arm)
         self.assertIn("board", doc)
-        # The arm accuracy, per arm at its tool point, measured with no limit.
-        self.assertEqual(calibration.arm_accuracy, "MEASURED")
+        # The arm accuracy, per arm at its tool point, judged at the defaults.
+        self.assertEqual(calibration.arm_accuracy, "PASS")
         results = calibration.arm_accuracy_block["results"]
         self.assertEqual(set(results), {"left", "right"})
         self.assertEqual(results["left"]["measurement_point"], "left_tcp")
@@ -2930,6 +2945,21 @@ class EpisodeMetadataTest(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 parse_episode_metadata(bad)
             self.assertIn(message, str(ctx.exception))
+
+    def test_episode_notes(self) -> None:
+        from almond_axol.recording.mcap.custom_metadata import episode_notes
+
+        self.assertEqual(episode_notes(""), {})
+        self.assertEqual(
+            episode_notes("object=mug, lighting=dim"),
+            {"object": "mug", "lighting": "dim"},
+        )
+        # Anything that isn't pairs is kept whole as a note.
+        self.assertEqual(
+            episode_notes(" dropped the mug once, then=fine "),
+            {"note": "dropped the mug once, then=fine"},
+        )
+        self.assertEqual(len(episode_notes("x" * 5000)["note"]), 1000)
 
     def test_setup_refuses_bad_pairs(self) -> None:
         from almond_axol.cli.collect_data import CollectDataConfig, mcap_setup_problem

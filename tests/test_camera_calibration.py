@@ -364,6 +364,19 @@ class OpticsTest(unittest.TestCase):
         # Behind the camera projects far off the image.
         self.assertGreater(lens.project(np.array([[0.0, 0.0, -1.0]]))[0, 0], 1e3)
 
+    def test_a_pose_that_comes_back_with_nans_is_none(self) -> None:
+        from unittest import mock
+
+        import cv2
+
+        board = Board()
+        lens = _lens(False)
+        true = _pose(np.eye(3), [0.0, 0.0, 0.5])
+        px = lens.project(board.points @ true[:3, :3].T + true[:3, 3])
+        nan = (True, np.full((3, 1), np.nan), np.full((3, 1), np.nan))
+        with mock.patch.object(cv2, "solvePnP", return_value=nan):
+            self.assertIsNone(lens.board_pose(board.points, px))
+
     def test_fisheye_matches_opencv_in_front_of_the_lens(self) -> None:
         import cv2
 

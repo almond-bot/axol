@@ -1299,7 +1299,8 @@ const AUTO_SUBMIT_MS = 400
  *
  * With `autoSubmit` there is no button: the text is sent once typing pauses
  * (Enter sends at once), and a status hint says whether the op has it yet.
- * Clearing the field sends nothing — the op keeps its last value.
+ * Clearing the field sends nothing — the op keeps its last value — unless
+ * the spec sets `allowEmpty`, when it sends the bare command.
  */
 function EpisodeInputControl({
   control,
@@ -1320,9 +1321,10 @@ function EpisodeInputControl({
 
   function submit() {
     const trimmed = text.trim()
-    if (!trimmed || trimmed === serverValue.trim() || trimmed === sent.current) return
+    if (!trimmed && !control.allowEmpty) return
+    if (trimmed === serverValue.trim() || trimmed === sent.current) return
     sent.current = trimmed
-    onEpisode(`${control.command} ${trimmed}`)
+    onEpisode(trimmed ? `${control.command} ${trimmed}` : control.command)
   }
 
   const submitRef = useRef(submit)

@@ -280,6 +280,13 @@ def _turned_to(
     return out
 
 
+# Wrist camera views keep shoulder 2 within this angle (rad) of zero. Past it
+# the arm reaches over the top of the shoulder near shoulder 1's and shoulder
+# 2's end stops, where gravity loads the joints the other way: views there
+# were the ones furthest off the model.
+MAX_SHOULDER_2_RAD = math.radians(90.0)
+
+
 def wrist_poses(
     kin: object,
     side: str,
@@ -300,6 +307,7 @@ def wrist_poses(
     covered: Iterable[tuple[int, int]] = (),
     clearance: object | None = None,
     limit_pad: float = 0.08,
+    max_shoulder_2: float = MAX_SHOULDER_2_RAD,
 ) -> list[WristPose]:
     """``count`` reachable, varied wrist camera poses around the board.
 
@@ -320,6 +328,9 @@ def wrist_poses(
     ``limit_pad``: how far (rad) every pose keeps from ``kin``'s joint
     limits; 0 when those limits already keep clear of the end stops (see
     :func:`~.robot.kept_from_stops`).
+
+    ``max_shoulder_2``: the largest shoulder 2 angle (rad, either sign) a
+    pose may use; see :data:`MAX_SHOULDER_2_RAD`.
     """
     covered = set(covered)
     width, height = board_size
@@ -329,6 +340,7 @@ def wrist_poses(
     tool = kin.tool  # type: ignore[attr-defined]
     names = kin.joints[side]  # type: ignore[attr-defined]
     lo, hi = kin.limits[side].T  # type: ignore[attr-defined]
+    shoulder_2 = next((i for i, n in enumerate(names) if n.endswith("s2_0")), None)
     every = [(i, j) for j in range(GRID) for i in range(GRID)]
     cells = [c for c in every if c not in covered] or every
     candidates: list[WristPose] = []
@@ -373,6 +385,8 @@ def wrist_poses(
                 continue
         values = np.array([q[n] for n in names])
         if np.any(values - lo < limit_pad) or np.any(hi - values < limit_pad):
+            continue
+        if shoulder_2 is not None and abs(values[shoulder_2]) > max_shoulder_2:
             continue
         reached = kin.tcp(side, q) @ np.linalg.inv(tool) @ camera_in_gripper  # type: ignore[attr-defined]
         if _rotation_angle(reached[:3, :3].T @ camera[:3, :3]) > 0.5:

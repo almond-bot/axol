@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import sys
@@ -86,24 +87,28 @@ _SIZE_SAMPLES = 3
 _SIZE_TRIES = 10
 
 
-# The head camera looks forward and down, so the top of its image is farther
-# from the robot and the image's left is the robot's left. Keyed by
-# ``(right half, bottom half)``.
+# Where in the head camera's image the board still needs to go, as the
+# operator holding it sees it: they stand in front of the robot, facing it, so
+# the image's left (the robot's left) is their right, and the top of the image
+# is higher. Keyed by ``(right half, bottom half)`` of the image.
 _HEAD_PLACES = {
-    (False, False): "farther out on the robot's left",
-    (True, False): "farther out on the robot's right",
-    (False, True): "closer in on the robot's left",
-    (True, True): "closer in on the robot's right",
+    (False, False): "higher on your right",
+    (True, False): "higher on your left",
+    (False, True): "lower on your right",
+    (True, True): "lower on your left",
 }
 _HEAD_CELLS = 12
 _HEAD_TILTS = 4
 # How far the calibration's poses keep each joint from its end stops (rad).
-# Wrist 2 and wrist 3 have stops that aren't laser-aligned, so a pose at
-# their nominal limit can drive the motor into a stop a few degrees short of
-# it (the range of motion test keeps them 5 degrees short for the same
-# reason).
+# Wrist 2 and wrist 3 have stops that aren't laser-aligned, and the joint
+# frame assumes the far stop is exactly 180 degrees from the one the joint was
+# zeroed at, so a stop can sit several degrees inside the nominal limit. A
+# 5 degree margin (the range of motion test's) drove one robot's wrist 3 into
+# its stop mid-calibration (6.3 Nm, the contact watchdog tripped); 15 degrees
+# matches the stop placement error the zeroing code allows for
+# (``_STOP_SIDE_RANGE_SLACK_RAD``). The views don't need the wrists' extremes.
 _STOP_MARGIN_RAD = math.radians(2.0)
-_WRIST_STOP_MARGIN_RAD = math.radians(5.0)
+_WRIST_STOP_MARGIN_RAD = math.radians(15.0)
 
 
 def kept_from_stops(kin: Any) -> Any:
@@ -132,6 +137,29 @@ def kept_from_stops(kin: Any) -> Any:
     return out
 
 
+# How many times a table phase asks for the board to be moved when an arm
+# reaches too few views around it, before it goes on with what it has.
+_BOARD_MOVES = 2
+
+
+def _enough_views(count: int) -> int:
+    """The fewest views an arm must reach around a board, of ``count`` asked
+    for, before the operator is asked to move it."""
+    return max(1, count // 2)
+
+
+def _move_board_text(short: dict[str, int], count: int) -> str:
+    """What the operator reads when an arm reaches too few views."""
+    (first, n), *rest = sorted(short.items())
+    reach = f"The {first} arm can reach only {n}"
+    reach += "".join(f" and the {side} arm only {m}" for side, m in rest)
+    return (
+        f"{reach} of the {count} views around the board here. Move the board to "
+        "the middle of the table, straight in front of the robot, where both "
+        "arms reach it. Then press Continue."
+    )
+
+
 def _plural(n: int, word: str) -> str:
     return f"{n} more {word}{'' if n == 1 else 's'}"
 
@@ -145,18 +173,10 @@ def head_enough(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> b
     )
 
 
-def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> str:
-    """The head camera's progress and what it still needs, as the operator
-    holding the board would do it."""
-    needs: list[str] = []
-    if spots < wanted:
-        needs.append(f"Hold the board still at {_plural(wanted - spots, 'spot')}.")
-    if tilted < _HEAD_TILTS:
-        needs.append(
-            f"Tilt it toward the camera from {_plural(_HEAD_TILTS - tilted, 'side')}."
-        )
-    # Image cells not seen yet, by quarter of the image, in each eye short
-    # of cells or quarters.
+def head_targets(covs: list[Coverage]) -> list[tuple[bool, bool]]:
+    """The (at most two) quarters of the head camera's image the board still
+    needs to go to, most missing first, as ``(right half, bottom half)``.
+    Only eyes short of cells or quarters count."""
     half = GRID // 2
     missing: dict[tuple[bool, bool], int] = {}
     for cov in covs:
@@ -167,10 +187,72 @@ def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) ->
                 if (cu, cv) not in cov.cells:
                     key = (cu >= half, cv >= half)
                     missing[key] = missing.get(key, 0) + 1
-    worst = sorted(missing, key=lambda k: -missing[k])[:2]
-    if worst:
+    return sorted(missing, key=lambda k: -missing[k])[:2]
+
+
+def head_progress(spots: int, wanted: int, tilted: int, covs: list[Coverage]) -> str:
+    """The head camera's progress and what it still needs, as the operator
+    holding the board would do it."""
+    needs: list[str] = []
+    if spots < wanted:
+        needs.append(f"Hold the board still at {_plural(wanted - spots, 'spot')}.")
+    if tilted < _HEAD_TILTS:
+        needs.append(
+            f"Tilt it toward the camera from {_plural(_HEAD_TILTS - tilted, 'side')}."
+        )
+    worst = head_targets(covs)
+    if len(worst) == 2 and worst[0][0] == worst[1][0]:
+        # Both quarters on one side: "higher and lower on your left".
+        side = _HEAD_PLACES[worst[0]].split(" on ", 1)[1]
+        needs.append(f"Hold it higher and lower on {side}.")
+    elif worst:
         needs.append(f"Hold it {' and '.join(_HEAD_PLACES[k] for k in worst)}.")
-    return " ".join([f"Head camera: {spots} of {wanted} spots.", *needs])
+    # More spots than wanted still count toward coverage and tilts, but the
+    # count stops at what is wanted ("21 of 14" reads as a mistake).
+    return " ".join([f"Head camera: {min(spots, wanted)} of {wanted} spots.", *needs])
+
+
+def board_outline(pixels: np.ndarray, width: int, height: int) -> list[list[float]]:
+    """The outline of the board corners seen in an image, as a few points
+    in image fractions (0 to 1, x right, y down)."""
+    import cv2
+
+    if len(pixels) < 3:
+        return []
+    hull = cv2.convexHull(np.asarray(pixels, dtype=np.float32).reshape(-1, 1, 2))
+    simple = cv2.approxPolyDP(hull, 0.01 * cv2.arcLength(hull, True), True)
+    scale = np.array([width, height], dtype=np.float64)
+    points = np.clip(simple.reshape(-1, 2) / scale, 0.0, 1.0)
+    return [[round(float(u), 3), round(float(v), 3)] for u, v in points]
+
+
+def head_guide(
+    spots: int,
+    wanted: int,
+    tilted: int,
+    covs: list[Coverage],
+    board: list[list[float]] | None,
+) -> dict[str, Any]:
+    """What the control panel draws for the head camera step: the image
+    grid with how many eyes saw each cell (rows top to bottom, columns left
+    to right in the image), the quarters still needed, where the board is
+    now (``board``, image fractions; ``None``: not seen), and the counts."""
+    width, height = covs[0].width, covs[0].height
+    cells = [
+        [sum((cu, cv) in cov.cells for cov in covs) for cu in range(GRID)]
+        for cv in range(GRID)
+    ]
+    return {
+        "kind": "head",
+        "aspect": round(width / height, 4),
+        "grid": GRID,
+        "eyes": len(covs),
+        "cells": cells,
+        "targets": [[int(r), int(b)] for r, b in head_targets(covs)],
+        "board": board,
+        "spots": [min(spots, wanted), wanted],
+        "tilts": [min(tilted, _HEAD_TILTS), _HEAD_TILTS],
+    }
 
 
 class StopRun(RuntimeError):
@@ -180,6 +262,51 @@ class StopRun(RuntimeError):
     def __init__(self, message: str, prompt: str) -> None:
         super().__init__(message)
         self.prompt = prompt
+
+
+def _jelly_wheels() -> Any:
+    """This robot's Jelly settings with the wheels attached and the lift left
+    alone, or ``None`` when there are no Jelly wheels."""
+    from dataclasses import replace
+
+    from ..robot.jelly import JellyConfig, detect_jelly
+    from ..settings import shared_config
+
+    cfg = detect_jelly(shared_config(JellyConfig, "teleop", "jelly"))
+    if cfg is None or cfg.channel is None:
+        return None
+    return replace(cfg, lift=False)
+
+
+@contextlib.asynccontextmanager
+async def _parked_jelly(say: Callable[[str], None]):
+    """Hold Jelly's wheels in place for the run, when this robot is on Jelly.
+
+    With no Jelly driver the wheel motors are off and the base can roll while
+    the arms swing, which moves the board relative to the cameras between
+    views. Started with no command, the wheel core anchors the wheels into its
+    park hold on its first tick and keeps them there. The lift isn't touched.
+    """
+    cfg = _jelly_wheels()
+    if cfg is None:
+        yield
+        return
+    from ..robot.jelly import Jelly
+
+    jelly = Jelly(cfg)
+    try:
+        await jelly.enable()
+    except Exception as exc:  # noqa: BLE001 - reported to the operator
+        raise StopRun(
+            f"Jelly's wheels didn't start ({exc}). Nothing was saved.",
+            "Jelly's wheels didn't start, so Jelly could roll during calibration. "
+            "Check that Jelly is on, then run Calibrate cameras again.",
+        ) from exc
+    say("Jelly's wheels are held in place until calibration ends.")
+    try:
+        yield
+    finally:
+        await jelly.disable()
 
 
 class BoardSizeError(StopRun):
@@ -265,7 +392,9 @@ class RobotPlan:
     # Most poses added per arm when a recording's wrist coverage is short.
     top_up: int = 6
     speed: float = 0.4  # rad/s, the fastest joint
-    hold_s: float = 0.7
+    # How long an arm holds each view (s), so it settles before the frame
+    # that counts (see recording._PICK_BEFORE_END_S).
+    hold_s: float = 1.0
     rate_hz: float = 250.0
     # Table top in root; None: measured with the head camera before the
     # first move.
@@ -354,6 +483,33 @@ class _Arms:
             goal[idx] = np.asarray(q, dtype=np.float64)
         return smooth_path(start, goal, self.plan.speed, self.plan.rate_hz)
 
+    def _contact_detail(self, joint: str, residuals: Any, goal: np.ndarray) -> str:
+        """Where the tripped joint was when it tripped: its measured angle,
+        the target sent, the move's goal (degrees) and the signed residual.
+        A joint pressed against an end stop reads short of a target near its
+        limit; ``""`` when they can't be read."""
+        from ..constants import ARM_JOINTS
+
+        side, _, name = joint.partition(" ")
+        try:
+            i = [j.name for j in ARM_JOINTS].index(name)
+            idx = (
+                self.solver.left_indices
+                if side == "left"
+                else self.solver.right_indices
+            )
+            measured = float(np.asarray(getattr(self.robot, side).positions)[i])
+            sent = float(np.asarray(self.q_last)[idx][i])
+            final = float(np.asarray(goal)[idx][i])
+            signed = float(np.asarray(residuals[_SIDES.index(side)])[i])
+        except Exception:  # noqa: BLE001 - diagnostics only, never mask the stop
+            return ""
+        return (
+            f": at {math.degrees(measured):+.1f} deg, target "
+            f"{math.degrees(sent):+.1f} deg (move to "
+            f"{math.degrees(final):+.1f} deg), residual {signed:+.1f}"
+        )
+
     async def play(self, trajectory: list[np.ndarray], hold: float | None) -> None:
         """Send ``trajectory``, then hold its end for ``hold`` s, stopping at
         the first sustained contact.
@@ -385,10 +541,11 @@ class _Arms:
                 joint, value = tripped
                 label = _joint_label(joint)
                 _logger.warning(
-                    "contact: %s torque residual %.1f (stops above %.1f)",
+                    "contact: %s torque residual %.1f (stops above %.1f)%s",
                     joint,
                     value,
                     self.plan.contact_threshold,
+                    self._contact_detail(joint, residuals, trajectory[-1]),
                 )
                 raise ArmContact(
                     f"Stopped: the {label} hit something. Nothing was saved. "
@@ -824,55 +981,81 @@ class RobotSession:
         q, err = self.kin.solve(side, target, seed, iterations=150)
         return np.array([q[n] for n in names]) if err < 2e-3 else q_now
 
+    def _show_guide(self, guide: dict[str, Any] | None) -> None:
+        """Send the control panel the board guide (``None`` clears it). Only
+        with ``web_prompts``: a terminal run shows the progress lines."""
+        if self.web_prompts:
+            print(f"@@live {json.dumps({'guide': guide})}", flush=True)
+
     async def _head_phase(self, wanted: int, phases: list[Phase]) -> None:
         eyes = [self.head] if self.head_right is None else [self.head, self.head_right]
         poses: list[np.ndarray] = []
         covs = [Coverage(e.lens.width, e.lens.height) for e in eyes]
+        self._show_guide(head_guide(0, wanted, 0, covs, None))
         await self.ask(
-            "Hold the board in front of the head camera, 40 to 80 cm away. Move it "
-            "slowly to every part of the camera's view, near and far, and tilt it "
-            "toward the camera from each side. Pause about a second at each spot.",
+            "Stand in front of the robot and hold the board in front of the head "
+            "camera, 40 to 80 cm away. Move it slowly to every part of the "
+            "camera's view, near and far, and tilt it toward the camera from each "
+            "side. Pause about a second at each spot.",
             button="Start",
         )
         start = time.time_ns()
         deadline = time.monotonic() + self.plan.head_timeout_s
         last_report = 0.0
+        last_guide = 0.0
         held: np.ndarray | None = None
         still_since = 0.0
-        while True:
-            self._check_recording()
-            pose = await asyncio.to_thread(self.head.board_pose)
-            now = time.monotonic()
-            if pose is not None:
-                camera_in_board = np.linalg.inv(pose)
-                moved = (
-                    held is None
-                    or float(np.linalg.norm(held[:3, 3] - pose[:3, 3])) > 0.004
-                )
-                if moved:
-                    held, still_since = pose, now
-                elif now - still_since > 0.4:
-                    if len(distinct([*poses, camera_in_board])) > len(poses):
-                        poses.append(camera_in_board)
-                        covs[0].add(self.head.last_pixels)
-                        if self.head_right is not None:
-                            covs[1].add(
-                                await asyncio.to_thread(self.head_right.board_pixels)
-                            )
-            tilted = tilted_views(poses)
-            if head_enough(len(poses), wanted, tilted, covs):
-                self.say("Enough head camera views.")
-                break
-            if now - last_report > 2.0:
-                last_report = now
-                self.say(head_progress(len(poses), wanted, tilted, covs))
-            if now > deadline:
-                self.say(
-                    "Time is up for the head camera views. The run carries on "
-                    "with what it has, and the checks say if it isn't enough."
-                )
-                break
-            await asyncio.sleep(0.1)
+        try:
+            while True:
+                self._check_recording()
+                pose = await asyncio.to_thread(self.head.board_pose)
+                now = time.monotonic()
+                board = None
+                added = False
+                if pose is not None:
+                    lens = self.head.lens
+                    board = board_outline(
+                        self.head.last_pixels, lens.width, lens.height
+                    )
+                    camera_in_board = np.linalg.inv(pose)
+                    moved = (
+                        held is None
+                        or float(np.linalg.norm(held[:3, 3] - pose[:3, 3])) > 0.004
+                    )
+                    if moved:
+                        held, still_since = pose, now
+                    elif now - still_since > 0.4:
+                        if len(distinct([*poses, camera_in_board])) > len(poses):
+                            poses.append(camera_in_board)
+                            added = True
+                            covs[0].add(self.head.last_pixels)
+                            if self.head_right is not None:
+                                covs[1].add(
+                                    await asyncio.to_thread(
+                                        self.head_right.board_pixels
+                                    )
+                                )
+                tilted = tilted_views(poses)
+                if head_enough(len(poses), wanted, tilted, covs):
+                    self.say("Enough head camera views.")
+                    break
+                if added or now - last_guide > 0.25:
+                    last_guide = now
+                    self._show_guide(
+                        head_guide(len(poses), wanted, tilted, covs, board)
+                    )
+                if now - last_report > 2.0:
+                    last_report = now
+                    self.say(head_progress(len(poses), wanted, tilted, covs))
+                if now > deadline:
+                    self.say(
+                        "Time is up for the head camera views. The run carries on "
+                        "with what it has, and the checks say if it isn't enough."
+                    )
+                    break
+                await asyncio.sleep(0.1)
+        finally:
+            self._show_guide(None)
         phases.append(Phase("head", start, time.time_ns()))
 
     async def _check_size(self) -> bool:
@@ -959,16 +1142,40 @@ class RobotSession:
             "Lay the board flat on the table in front of the robot, with nothing "
             f"else near it.{moved} The arms move around it next."
         )
-        board = await self._locate()
-        self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
-        for side in _SIDES:
-            if getattr(self.robot, side) is None:
-                continue
-            q_now = self.arms.side_q(self.arms.current(), side)
-            self.say(f"Planning the {side} arm's views…")
-            found = await self._plan_wrist(side, board, q_now, count=count)
+        # Both arms' tours are planned before either moves: a board where an
+        # arm reaches too few views is moved first, not found out at the end.
+        for attempt in range(_BOARD_MOVES + 1):
+            board = await self._locate()
+            self.say(f"Found the board {board[0, 3]:.2f} m in front of the robot.")
+            tours: dict[str, tuple[list[list[np.ndarray]], int]] = {}
+            for side in self._sides():
+                q_now = self.arms.side_q(self.arms.current(), side)
+                self.say(f"Planning the {side} arm's views…")
+                found = await self._plan_wrist(side, board, q_now, count=count)
+                tours[side] = await asyncio.to_thread(
+                    self._plan_tour, side, found, self._commanded(side)
+                )
+            short = {
+                side: len(routes)
+                for side, (routes, _) in tours.items()
+                if len(routes) < _enough_views(count)
+            }
+            if not short:
+                break
+            if attempt == _BOARD_MOVES:
+                for side, n in short.items():
+                    self.say(
+                        f"  The {side} arm reaches only {n} of {count} views here. "
+                        f"The checks may fail for the {side} wrist camera."
+                    )
+                break
+            await self.ask(_move_board_text(short, count))
+        for side in self._sides():
+            routes, skipped = tours[side]
             start = time.time_ns()
-            current = await self._visit(side, found, self.raised[side])
+            current = await self._visit(
+                side, [], self.raised[side], routes=routes, skipped=skipped
+            )
             if last:
                 current = await self._top_up(side, board, current)
             await self._go_raised(side, hold=0.2)
@@ -1016,15 +1223,22 @@ class RobotSession:
         return routes, skipped
 
     async def _visit(
-        self, side: str, poses: list[Any], current: np.ndarray
+        self,
+        side: str,
+        poses: list[Any],
+        current: np.ndarray,
+        routes: list[list[np.ndarray]] | None = None,
+        skipped: int = 0,
     ) -> np.ndarray:
         """Move one arm through wrist camera poses, holding still at each;
         returns where the arm ends. The whole tour is planned first, so the
-        arm doesn't stop to plan between views."""
+        arm doesn't stop to plan between views. ``routes`` (with ``skipped``)
+        is a tour already planned from where the arm is."""
         camera = self.wrist.get(side)
-        routes, skipped = await asyncio.to_thread(
-            self._plan_tour, side, poses, self._commanded(side)
-        )
+        if routes is None:
+            routes, skipped = await asyncio.to_thread(
+                self._plan_tour, side, poses, self._commanded(side)
+            )
         if skipped:
             self.say(
                 f"  {side} arm: {len(routes)} views. Left out {skipped} it couldn't "
@@ -1195,6 +1409,9 @@ def collect_config(store: Any | None = None) -> Any:
             "repo_id": "calibration/session",
             "task": "camera calibration",
             "format": "mcap",
+            # Every frame a keyframe, whatever the recording settings say:
+            # each view and the frames either side are decoded on their own.
+            "mcap_keyframe_interval": 1,
         },
     )
     args = fold_camera_args(args, store.cameras(), streams_video=False)
@@ -1379,7 +1596,7 @@ async def run_robot_session(
     # need. The relay, the recorder and the motor core set their own.
     restore_cores = _pin_to_control_core()
     try:
-        async with robot:
+        async with _parked_jelly(say), robot:
             robot.reset_command_state()
             session = RobotSession(
                 robot=robot,

@@ -1367,6 +1367,19 @@ class _NullCollectControl:
     def note_tracking_quality(self, quality: dict[str, Any] | None) -> None:
         pass
 
+    def enable_episode_metadata(self) -> None:
+        pass
+
+    def episode_metadata(self) -> dict[str, str]:
+        return {}
+
+
+# The panel's per-episode metadata field: ``meta <text>`` sets the text the
+# next saved episode gets (``meta`` alone clears it). Shown while an episode
+# can still be saved, for MCAP sessions only.
+_EPISODE_META_COMMAND = "meta"
+_EPISODE_META_PHASES = ("ready", "countdown", "recording")
+
 
 class _QueueCollectControl:
     """Web episode control for ``collect-data``: panel-driven recording.
@@ -1403,10 +1416,21 @@ class _QueueCollectControl:
         self._rejection: str | None = None
         self._tracking_quality: dict[str, Any] | None = None
         self._last_episode_fault: str | None = None
+        # The per-episode metadata field (MCAP sessions): whether it shows,
+        # and the text the episode being recorded gets when it is saved.
+        self._episode_meta_enabled = False
+        self._episode_meta = ""
 
     # -- serve API surface --------------------------------------------------
 
     def push(self, command: str) -> None:
+        name, _, text = command.partition(" ")
+        if name == _EPISODE_META_COMMAND:
+            # Kept here, not queued: it changes no phase, and a Save pressed
+            # right after it must see it.
+            with self._lock:
+                self._episode_meta = text.strip()
+            return
         self._q.put(command)
 
     def snapshot(self) -> dict[str, Any]:
@@ -1423,6 +1447,22 @@ class _QueueCollectControl:
                 "message": message,
                 "controls": [dict(c) for c in _COLLECT_PHASE_CONTROLS.get(phase, ())],
             }
+            if self._episode_meta_enabled and phase in _EPISODE_META_PHASES:
+                episode = f"Episode {self._episode}" if self._episode else "Episode"
+                snap["controls"].append(
+                    {
+                        "command": _EPISODE_META_COMMAND,
+                        "label": "Episode metadata",
+                        "input": True,
+                        "autoSubmit": True,
+                        "allowEmpty": True,
+                        "placeholder": (
+                            f"{episode} metadata, such as object=mug, lighting=dim, "
+                            "or a note"
+                        ),
+                        "value": self._episode_meta,
+                    }
+                )
             if self._episode is not None:
                 snap["episode"] = self._episode
             if self._dataset is not None:
@@ -1453,6 +1493,18 @@ class _QueueCollectControl:
                 self._last_episode_fault = (
                     quality.get("lastFault") or "Tracking failed."
                 )
+
+    def enable_episode_metadata(self) -> None:
+        """Show the per-episode metadata field (MCAP sessions)."""
+        with self._lock:
+            self._episode_meta_enabled = True
+
+    def episode_metadata(self) -> dict[str, str]:
+        """The metadata the panel gave the episode being saved."""
+        from ..recording.mcap.custom_metadata import episode_notes
+
+        with self._lock:
+            return episode_notes(self._episode_meta)
 
     def note_dataset(self, repo_id: str, root: Path) -> None:
         """The dataset this session records into (the snapshot's ``dataset``)."""
@@ -1512,6 +1564,8 @@ class _QueueCollectControl:
         with self._lock:
             self._episodes_recorded += 1
             self._rejection = None
+            # Each episode gets its own: the next one starts empty.
+            self._episode_meta = ""
 
     def note_contact(self) -> None:
         self._set(
@@ -1860,6 +1914,9 @@ def _run_session(
             )
             push_to_hub = False
         rerun_ip = None
+        # getattr: a downstream package may hand in its own control.
+        if (enable := getattr(control, "enable_episode_metadata", None)) is not None:
+            enable()
     # Name the dataset for the panel's preview (LeRobot datasets only).
     # getattr: a downstream package may hand in its own control without it.
     elif (note_dataset := getattr(control, "note_dataset", None)) is not None:
@@ -3546,6 +3603,11 @@ def _run_session(
             _discard_episode()
         elif recording:
             _logger.info("Saving episode…")
+            # The panel's per-episode metadata (MCAP episodes only).
+            give = getattr(recorder, "set_episode_metadata", None)
+            take = getattr(control, "episode_metadata", None)
+            if give is not None and take is not None:
+                give(take())
             try:
                 recorder.save_episode()
             except RecorderDatasetSaveError:
