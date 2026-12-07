@@ -67,17 +67,22 @@ from .zed import install as zed_install
 # would slow every ``axol`` invocation if imported here for registration.
 # Each module's ``main(argv)`` owns its own argparse parser.
 _DIAG_COMMANDS: dict[str, tuple[str, str]] = {
-    "diag.rom-enable": (
+    "diag.arm-cycle": (
         "almond_axol.diagnostics.rom.enable",
-        "Range-of-motion soak test: sweep every joint for two hours.",
+        "Arm cycle: sweep every joint through its range in a loop.",
     ),
-    "diag.rom-disable": (
+    "diag.arm-cycle-release": (
         "almond_axol.diagnostics.rom.disable",
-        "Open the grippers left clamped by the ROM test and power down.",
+        "Open the grippers left closed by the arm cycle and power down.",
     ),
     "diag.lift-cycle": (
         "almond_axol.diagnostics.lift.cycle",
-        "Raise the arms for clearance, then cycle the base lift down and up.",
+        "Lift cycle: raise the arms for clearance, then run the lift down and up.",
+    ),
+    "diag.base-cycle": (
+        "almond_axol.diagnostics.base.cycle",
+        "Base cycle: drive Jelly a short way each direction, turn it, and cycle "
+        "the lift.",
     ),
     "diag.zed-cable": (
         "almond_axol.diagnostics.zed.cable",
@@ -93,6 +98,13 @@ _DIAG_COMMANDS: dict[str, tuple[str, str]] = {
         "Offline wifi/filtering/kinematics analysis of a flight-recorder "
         "capture, persisted as tuning runs for the diagnostics UI.",
     ),
+}
+
+# Earlier names of renamed diagnostics, still accepted on the command line so
+# scripts and muscle memory keep working. Not listed in ``axol --help``.
+_DIAG_ALIASES: dict[str, str] = {
+    "diag.rom-enable": "diag.arm-cycle",
+    "diag.rom-disable": "diag.arm-cycle-release",
 }
 
 _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
@@ -223,6 +235,8 @@ def main() -> None:
     load_local_env()
 
     argv = sys.argv[1:]
+    if argv and argv[0] in _DIAG_ALIASES:
+        argv = [_DIAG_ALIASES[argv[0]], *argv[1:]]
     if argv and argv[0] in _DRACCUS_COMMANDS:
         _dispatch_draccus(argv[0], argv[1:])
         return

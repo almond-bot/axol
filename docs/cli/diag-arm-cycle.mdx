@@ -1,29 +1,32 @@
 ---
-title: "diag.rom-enable"
-description: "Run a two-hour range-of-motion soak test that sweeps every joint."
+title: "diag.arm-cycle"
+description: "Run the arm cycle: a range-of-motion soak test that sweeps every joint."
 ---
 
-Enables the motors, moves to home, then sweeps every joint through its range of motion for two hours. `wrist_2` and `wrist_3` stop 5° short of each limit, so their motors are never driven into the ends of travel. Every other joint sweeps to its full limit.
+Enables the motors, moves to home, then sweeps every joint through its range of motion in a loop. It runs for 1 hour by default. In the control panel this test is called **Arm cycle**. `wrist_2` and `wrist_3` stop 5° short of each limit, so their motors are never driven into the ends of travel. Every other joint sweeps to its full limit.
 
-On a full-robot run, the command first asks you to clamp each gripper onto an item, and the grippers hold it for the whole test. When the test finishes, or when you press Ctrl-C, the robot returns home with the item still gripped and the motors still enabled. Run [`diag.rom-disable`](/cli/diag-rom-disable) afterwards to release the item and power down.
+On a full-robot run, the command first asks you to clamp each gripper onto an item, and the grippers hold it for the whole test. When the time is up, the sweep in progress finishes first. When the test finishes, or when you press Ctrl-C, the robot returns home with the item still gripped and the motors still enabled. Run [`diag.arm-cycle-release`](/cli/diag-arm-cycle-release) afterwards to release the item and power down.
 
 The arms run on the same controller as [`teleop`](/cli/teleop), so the test exercises the controller Axol ships with. Joint positions and torques are saved to a CSV under `~/.almond/diagnostics/captures` five times a second. You can chart the run in the [diagnostics dashboard](/guides/diagnostics-dashboard)'s run history.
 
 With `--target mantis`, the test cycles only the two Mantis grippers, ID 8 on `can_mantis_l` and `can_mantis_r`. The arm-joint and grip steps don't apply.
 
 ```bash
-axol diag.rom-enable
-axol diag.rom-enable --no-right                          # left arm only
-axol diag.rom-enable --joints wrist_1,wrist_2,wrist_3    # sweep only these joints
-axol diag.rom-enable --web-prompts                       # dashboard-driven prompts
-axol diag.rom-enable --no-capture                        # skip the telemetry CSV
-axol diag.rom-enable --payload-kg 3                      # each gripper holds a 3 kg item
-axol diag.rom-enable --no-right --left-channel can0      # one arm on a non-hub CAN adapter
-axol diag.rom-enable --target mantis                     # both Mantis grippers
+axol diag.arm-cycle
+axol diag.arm-cycle --duration 120                      # two hours
+axol diag.arm-cycle --duration 0                        # until Ctrl-C
+axol diag.arm-cycle --no-right                          # left arm only
+axol diag.arm-cycle --joints wrist_1,wrist_2,wrist_3    # sweep only these joints
+axol diag.arm-cycle --web-prompts                       # dashboard-driven prompts
+axol diag.arm-cycle --no-capture                        # skip the telemetry CSV
+axol diag.arm-cycle --payload-kg 3                      # each gripper holds a 3 kg item
+axol diag.arm-cycle --no-right --left-channel can0      # one arm on a non-hub CAN adapter
+axol diag.arm-cycle --target mantis                     # both Mantis grippers
 ```
 
 | Flag | Description |
 |---|---|
+| `--duration MINUTES` | How long to run (default: 60). `0` runs until you stop it. |
 | `--joints LIST` | Comma-separated joints to sweep. Every other joint holds home. |
 | `--payload-kg KG` | Mass of the item each gripper holds (default: 2). See below. |
 | `--target axol\|mantis` | What to test (default: `axol`) |
@@ -52,7 +55,7 @@ An item heavier than the setting makes the shoulders sag and buzz when the arm i
 
 ## Grip
 
-Each gripper clamps the item with a light, fixed force and holds it for the whole test. The force stays low so the gripper motors don't overheat over two hours. The test uses the gripper type set in **Robot → Gripper** in the control panel.
+Each gripper clamps the item with a light, fixed force and holds it for the whole test. The force stays low so the gripper motors don't overheat over a long run. The test uses the gripper type set in **Robot → Gripper** in the control panel.
 
 The test watches each gripper while it holds the item. If a gripper's torque drops and stays low, that gripper has let go, most likely because its motor overheated. The test then:
 
@@ -60,4 +63,4 @@ The test watches each gripper while it holds the item. If a gripper's torque dro
 - keeps the motors enabled, so the other gripper keeps holding its item,
 - exits with an error that names the gripper.
 
-Let the gripper cool, then run [`diag.rom-disable`](/cli/diag-rom-disable) to release the items. A gripper that closed on nothing holds almost no torque, so the test can't watch it and prints a note at the start.
+Let the gripper cool, then run [`diag.arm-cycle-release`](/cli/diag-arm-cycle-release) to release the items. A gripper that closed on nothing holds almost no torque, so the test can't watch it and prints a note at the start.

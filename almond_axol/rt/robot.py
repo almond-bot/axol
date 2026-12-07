@@ -1442,8 +1442,8 @@ class Axol(RobotBase):
 
         While enabled: release the bus with every motor left holding its
         last command, for flows that hand a still-energized robot to a later
-        process (``diag.rom-enable`` leaves the grippers clamped on the item
-        for ``diag.rom-disable`` to release; ``diag.lift-cycle`` must never
+        process (``diag.arm-cycle`` leaves the grippers clamped on the item
+        for ``diag.arm-cycle-release`` to release; ``diag.lift-cycle`` must never
         torque off arms that are out of their clearance pose). No disarm is
         sent — the core exits on the closed link and, as on every exit that
         is not an explicit ``D``, leaves each motor holding its last MIT

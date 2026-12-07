@@ -219,11 +219,12 @@
               {
                 "group": "Diagnostics",
                 "pages": [
-                  "cli/diag-rom-enable",
-                  "cli/diag-rom-disable",
+                  "cli/diag-arm-cycle",
+                  "cli/diag-arm-cycle-release",
                   "cli/diag-teleop-jitter",
                   "cli/diag-offline",
                   "cli/diag-lift-cycle",
+                  "cli/diag-base-cycle",
                   "cli/diag-zed-cable"
                 ]
               },
@@ -280,5 +281,9 @@
       "label": "Get Axol",
       "href": "https://almond.bot"
     }
-  }
+  },
+  "redirects": [
+    { "source": "/cli/diag-rom-enable", "destination": "/cli/diag-arm-cycle" },
+    { "source": "/cli/diag-rom-disable", "destination": "/cli/diag-arm-cycle-release" }
+  ]
 }
