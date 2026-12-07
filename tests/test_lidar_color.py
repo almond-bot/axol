@@ -152,6 +152,19 @@ def test_zed_calibration_file(tmp_path: Path) -> None:
     assert (svga.width, svga.fx, svga.dist) == (960, 370.2, (0.0,) * 8)
     with pytest.raises(CalibrationError, match="HD1080"):
         read_zed_intrinsics(123, "HD1080", directory=tmp_path)
+    # The SDK keeps each eye's distortion in its own section.
+    (tmp_path / "SN124.conf").write_text(
+        "[LEFT_CAM_SVGA]\nfx=367.5\nfy=367.4\ncx=473.5\ncy=303.5\n\n"
+        "[RIGHT_CAM_SVGA]\nfx=368.8\nfy=368.7\ncx=465.4\ncy=307.2\n\n"
+        "[LEFT_DISTO]\nk1=0.109\nk2=0.063\nk3=-0.039\nk4=0.117\nk5=0.114\n"
+        "k6=-0.053\np1=-0.0002\np2=-0.00016\n\n"
+        "[RIGHT_DISTO]\nk1=0.026\nk2=0.019\nk3=-0.008\nk4=0.044\nk5=0.050\n"
+        "k6=-0.015\np1=-0.0001\np2=-0.0001\n"
+    )
+    left = read_zed_intrinsics(124, "SVGA", "left", tmp_path)
+    assert left.dist == (0.109, 0.063, -0.0002, -0.00016, -0.039, 0.117, 0.114, -0.053)
+    right = read_zed_intrinsics(124, "SVGA", "right", tmp_path)
+    assert right.dist[0] == 0.026 and right.fx == 368.8
     with pytest.raises(CalibrationError, match="No calibration file"):
         read_zed_intrinsics(999, "HD1200", directory=tmp_path)
 
