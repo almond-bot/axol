@@ -124,7 +124,15 @@ function CameraPanel({
       onWheel={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
     >
-      <div className="pointer-events-none flex h-full w-full items-center justify-center">
+      {/* A side-by-side stereo track is twice as wide as the panel: pin it to
+          the left edge so only the left eye shows. */}
+      <div
+        className={cn(
+          "pointer-events-none flex h-full w-full items-center",
+          feed.leftHalf ? "justify-start" : "justify-center"
+        )}
+        data-testid="camera-panel-video"
+      >
         <FeedVideo feed={feed} onAspect={setAspect} />
       </div>
       <span className="pointer-events-none absolute top-1 left-1.5 flex items-center gap-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white/80">

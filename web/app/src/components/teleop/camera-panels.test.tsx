@@ -27,8 +27,9 @@ afterEach(() => {
   container.remove()
 })
 
+// The head camera arrives as a side-by-side stereo track, as on the robot.
 const feeds = ["overhead", "left_arm"].map(
-  (name): Feed => ({ name, stream: {} as MediaStream, leftHalf: false })
+  (name): Feed => ({ name, stream: {} as MediaStream, leftHalf: name === "overhead" })
 )
 
 /** The panels in a view of known size, with the layout kept as the page keeps it. */
@@ -106,5 +107,14 @@ describe("CameraPanels", () => {
     await act(async () => root.render(<View onDown={onDown} />))
     expect(panel("overhead")).toBeNull()
     expect(parseFloat(panel("left_arm")!.style.left)).toBe(8)
+  })
+
+  it("shows only the left eye of a side-by-side stereo track", async () => {
+    await act(async () => root.render(<View onDown={() => {}} />))
+    const video = (name: string) =>
+      panel(name)!.querySelector<HTMLElement>('[data-testid="camera-panel-video"]')!
+    // The double-width track is pinned left, so the panel crops to the left eye.
+    expect(video("overhead").className).toContain("justify-start")
+    expect(video("left_arm").className).toContain("justify-center")
   })
 })
