@@ -233,7 +233,26 @@ def test_split_sbs() -> None:
 # -- which cameras get a pair ----------------------------------------------------
 
 
-def test_apply_depth_specs_marks_only_stereo_cameras() -> None:
+def test_fast_jetsons_share_pairs_faster_and_match_them_at_full_size(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    thor = depth_specs.host_profile("NVIDIA Jetson AGX Thor Developer Kit\x00")
+    assert (thor.fps, thor.match_scale) == (10, 1.0)
+    assert depth_specs.host_profile("NVIDIA Jetson AGX Orin").match_scale == 1.0
+    nx = depth_specs.host_profile("NVIDIA Jetson Orin NX Engineering Reference")
+    assert (nx.fps, nx.match_scale) == (depth_specs.DEPTH_FPS, 0.5)
+    model = tmp_path / "model"
+    model.write_text("NVIDIA Jetson AGX Thor\x00")
+    monkeypatch.setattr(depth_specs, "_MODEL_PATH", model)
+    specs = {"overhead": {"serial": 1, "stereo": True}}
+    depth_specs.apply_depth_specs(specs, ["overhead"])
+    assert specs["overhead"]["depth"]["fps"] == 10
+
+
+def test_apply_depth_specs_marks_only_stereo_cameras(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(depth_specs, "_MODEL_PATH", tmp_path / "no-model")
     specs = {
         "overhead": {"serial": 1, "stereo": True},
         "left_arm": {"serial": 2},  # mono ZED X One S: never

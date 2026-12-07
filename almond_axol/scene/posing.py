@@ -229,16 +229,39 @@ class RobotPoser:
         q = self.q(q_left, q_right, lift_raised)
         T_cam_base = np.linalg.inv(np.asarray(T_base_cam, float))
         link_poses: dict[str, np.ndarray] = {}
-        hit = np.zeros(len(pts), dtype=bool)
+        posed: list[tuple[Shape, np.ndarray, float]] = []
         for shape in self.shapes:
             T_base_link = link_poses.get(shape.link)
             if T_base_link is None:
                 T_base_link = self.chain.relative(shape.link, self.base, q)
                 link_poses[shape.link] = T_base_link
+            T_cam_shape = T_cam_base @ T_base_link @ shape.T_link_shape
+            # A sphere around the shape bounds the points that can hit it.
+            if shape.kind == "box":
+                radius = float(np.linalg.norm(shape.half)) + margin
+            else:
+                radius = float(shape.half[0] + shape.half[1]) + margin
+            posed.append((shape, T_cam_shape, radius))
+        # Most of the view is far from the robot: keep only the points inside
+        # the box around every shape's sphere, then test each shape on the
+        # points inside its own sphere's box.
+        centres = np.array([T[:3, 3] for _s, T, _r in posed])
+        radii = np.array([r for _s, _T, r in posed])[:, None]
+        lo, hi = (centres - radii).min(axis=0), (centres + radii).max(axis=0)
+        cand = np.flatnonzero(np.all((pts >= lo) & (pts <= hi), axis=1))
+        hit = np.zeros(len(pts), dtype=bool)
+        if not cand.size:
+            return mask
+        cpts = pts[cand]
+        for (shape, T_cam_shape, radius), centre in zip(posed, centres, strict=True):
+            near = np.abs(cpts - centre) <= radius
+            sel = np.flatnonzero(near[:, 0] & near[:, 1] & near[:, 2])
+            if not sel.size:
+                continue
             # Camera points in the shape's frame.
-            T = np.linalg.inv(T_cam_base @ T_base_link @ shape.T_link_shape)
+            T = np.linalg.inv(T_cam_shape)
             with np.errstate(all="ignore"):
-                p = pts @ T[:3, :3].T + T[:3, 3]
+                p = cpts[sel] @ T[:3, :3].T + T[:3, 3]
             if shape.kind == "box":
                 inside = np.all(np.abs(p) <= shape.half + margin, axis=1)
             else:
@@ -246,7 +269,7 @@ class RobotPoser:
                 zc = np.clip(p[:, 2], -half_len, half_len)
                 dist2 = p[:, 0] ** 2 + p[:, 1] ** 2 + (p[:, 2] - zc) ** 2
                 inside = dist2 <= (r + margin) ** 2
-            hit |= inside
+            hit[cand[sel[inside]]] = True
         mask[vv[hit], uu[hit]] = True
         return mask
 

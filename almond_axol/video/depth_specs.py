@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..scene.types import DepthSourceSpec
@@ -37,7 +39,47 @@ The height is for a 16:10 capture (HD1200, SVGA). The relay keeps the eye's
 shape, so an HD1080 capture gets 640 x 360 (:func:`pair_dims`)."""
 
 DEPTH_FPS = 3
-"""Rate the depth branch writes pairs at (Hz)."""
+"""Rate the depth branch writes pairs at (Hz) on a host without a profile
+(:func:`host_profile`): an Orin NX, or a computer that isn't a Jetson."""
+
+
+@dataclass(frozen=True, slots=True)
+class DepthProfile:
+    """How hard this host can push the scene's stereo depth."""
+
+    fps: int
+    """Rate the relay shares pairs at, and the scene fuses them (Hz)."""
+    match_scale: float
+    """Stereo matching size relative to the shared pair (1: full size)."""
+
+
+_SLOW = DepthProfile(DEPTH_FPS, 0.5)
+# Measured on a Jetson AGX Thor: OpenCV SGBM on a 640x400 pair takes 21 ms on
+# two cores, a whole frame (match, robot mask, fusion) well under 100 ms.
+# The AGX Orin's cores are about half as fast.
+_PROFILES: tuple[tuple[str, DepthProfile], ...] = (
+    ("THOR", DepthProfile(10, 1.0)),
+    ("AGX ORIN", DepthProfile(6, 1.0)),
+)
+_MODEL_PATH = Path("/proc/device-tree/model")
+
+
+def host_profile(model: str | None = None) -> DepthProfile:
+    """The depth rate and matching size for this host's Jetson module.
+
+    ``model`` is the device-tree model string (read from the host when
+    None). Unknown hosts get the slow profile.
+    """
+    if model is None:
+        try:
+            model = _MODEL_PATH.read_text(errors="replace")
+        except OSError:
+            model = ""
+    key = model.upper()
+    for name, profile in _PROFILES:
+        if name in key:
+            return profile
+    return _SLOW
 
 
 def apply_depth_specs(
@@ -49,11 +91,13 @@ def apply_depth_specs(
     ``cli/teleop.py::_start_video_relay``); it is changed in place. For each
     slot in ``depth_slots`` that is in ``specs`` and is a stereo camera
     (``spec["stereo"]``), sets ``spec["depth"] = {"dims": DEPTH_DIMS, "fps":
-    DEPTH_FPS}``. Other slots are left alone; unknown or mono slots are
-    skipped. A spec whose ``"model"`` names a camera without depth is skipped
-    too.
+    fps}``, with this host's rate (:func:`host_profile`). Other slots are
+    left alone; unknown or mono slots are skipped. A spec whose ``"model"``
+    names a camera without depth is skipped too.
     """
     from ..zed.models import camera_info
+
+    fps = host_profile().fps
 
     for slot in depth_slots:
         spec = specs.get(slot)
@@ -62,7 +106,7 @@ def apply_depth_specs(
         model = spec.get("model")
         if model is not None and not camera_info(model, "stereo").depth:
             continue
-        spec["depth"] = {"dims": DEPTH_DIMS, "fps": DEPTH_FPS}
+        spec["depth"] = {"dims": DEPTH_DIMS, "fps": fps}
 
 
 def pair_dims(
