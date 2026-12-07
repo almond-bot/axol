@@ -98,8 +98,10 @@ from typing import Any, Literal
 import numpy as np
 
 from .feed import BaseSample, FeedBatch, JointSample
+from .floor import FloorAnchor
 from .history import RobotHistory, load_scene, pose_distance, save_scene
 from .posing import (
+    HEAD_SLOT,
     SIM_WRIST_LINKS,
     TORSO_LINK,
     RobotPoser,
@@ -109,7 +111,7 @@ from .posing import (
 )
 from .protocol import CHUNK, encode_clear
 from .types import DepthFrame, DepthSourceSpec, PickHit
-from .voxels import ChunkedScene
+from .voxels import INSERT_RAYS, ChunkedScene
 
 _logger = logging.getLogger(__name__)
 
@@ -117,6 +119,9 @@ _logger = logging.getLogger(__name__)
 HEAD_RANGE = (0.3, 4.0)
 NANO_RANGE = (0.1, 1.2)
 DEFAULT_FPS = 3.0
+# Points this far below the fitted floor are dropped (m): stereo noise only.
+FLOOR_GUARD_M = 0.04
+INSERT_W = INSERT_RAYS[0]
 STEP_S = 0.01
 STATUS_S = 0.5
 FPS_WINDOW_S = 5.0
@@ -145,7 +150,15 @@ class EngineOptions:
     """Stereo backend: ``"auto"`` (VPI if available, else SGBM), ``"vpi"``, ``"sgbm"``."""
     depth_scale: float | None = None
     """Stereo matching size relative to the shared pair. None: full size with
-    VPI (hardware), half (320x200) with SGBM on the CPU."""
+    VPI, else this host's profile
+    (:func:`almond_axol.video.depth_specs.host_profile`): full size on an AGX
+    Thor or AGX Orin, half (320x200) elsewhere. A full-size match is fused at
+    half size (2x2 blocks whose depths agree), which also drops the pixels
+    straddling an edge."""
+    floor_anchor: bool = True
+    """Fit the floor the head camera sees and correct its pose so the floor
+    sits at ``z = 0`` (:mod:`almond_axol.scene.floor`). Only with depth
+    matched at full size."""
     calib_dir: str | None = None
     """Folder with ``SN<serial>.conf`` (None: the ZED SDK's settings folder)."""
     autosave: str | None = None
@@ -179,6 +192,7 @@ class _Cam:
     dims: tuple[int, int] | None = None
     last_verdict: str = ""
     last_verdict_at: float = -math.inf
+    anchor: FloorAnchor | None = None
 
     @property
     def slot(self) -> str:
@@ -219,6 +233,8 @@ class SceneEngine:
         self._last_frame_ms = 0.0
         # Depth pixels cut out because they landed on the robot.
         self.masked_px = 0
+        # Depth pixels cut out because they landed below the fitted floor.
+        self.floor_dropped_px = 0
         if self.options.autosave:
             if load_scene(Path(self.options.autosave), self.scene):
                 _logger.info("scene: loaded %s", self.options.autosave)
@@ -264,6 +280,12 @@ class SceneEngine:
             return cam
         cam.link = link
         cam.state, cam.message = "live", CAMERA_WAITING
+        if (
+            self.options.floor_anchor
+            and spec.slot == HEAD_SLOT
+            and self.poser.base == "floor"
+        ):
+            cam.anchor = FloorAnchor()
         return cam
 
     def _close_cam(self, cam: _Cam) -> None:
@@ -338,6 +360,39 @@ class SceneEngine:
         T = verdict[1] @ stereo.left_from_rect
         return self._fuse(cam, frame, T, now)
 
+    def _anchor_floor(
+        self, cam: _Cam, frame: DepthFrame, T_world_cam: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """``(T_world_cam, guard)``: the pose with the floor correction applied,
+        and the pixels to drop as below the floor (None: no guard yet).
+
+        See :mod:`almond_axol.scene.floor`. The guard only runs once the floor
+        has been fitted, so a camera that never sees the floor loses nothing.
+        """
+        anchor = cam.anchor
+        # Depth matched at half size is too coarse on the floor (a few
+        # pixels of disparity): its plane can be centimetres off.
+        if anchor is None or (cam.stereo is not None and cam.stereo.scale < 1.0):
+            return T_world_cam, None
+        _s, base = self.history.base_at(frame.t)
+        T_world_base = base.T_world_base if base is not None else np.eye(4)
+        T_base_cam = np.linalg.inv(T_world_base) @ np.asarray(T_world_cam, float)
+        _js, joints = self.history.joints_at(frame.t)
+        lift = joints.lift_raised if joints is not None else None
+        cam_xy = T_base_cam[:2, 3]
+        depth = np.where(frame.depth <= cam.max_range, frame.depth, 0.0)
+        pts, _idx = _depth_points(depth, frame.K, T_base_cam, step=2)
+        anchor.update(pts, cam_xy, lift)
+        if not anchor.active:
+            return T_world_cam, None
+        C = anchor.matrix(cam_xy)
+        T_base_fixed = C @ T_base_cam
+        full, fidx = _depth_points(frame.depth, frame.K, T_base_fixed, step=1)
+        guard = np.zeros(frame.depth.shape, bool)
+        low = full[:, 2] < -FLOOR_GUARD_M
+        guard[fidx[0][low], fidx[1][low]] = True
+        return T_world_base @ T_base_fixed, guard
+
     def _step_sim(self, cam: _Cam, now: float) -> int:
         if now < cam.next_poll:
             return 0
@@ -398,14 +453,19 @@ class SceneEngine:
             _logger.warning("scene: %s calibration: %s", cam.slot, exc)
             cam.state, cam.message = "unavailable", CALIBRATION_FAILED
             return None
+        scale = self._depth_scale()
         cam.stereo = StereoDepth(
             calib,
             w,
             h,
-            scale=self._depth_scale(),
+            scale=scale,
             min_depth=cam.min_range,
             max_depth=cam.max_range * 1.5,
             backend=self.options.backend,
+            # A full-size match is fused at half size: the scene's rays are
+            # about 2 cm apart at 3 m either way, and the 2x2 agreement test
+            # drops edge pixels.
+            decimate=2 if scale * w >= 2 * INSERT_W else 1,
         )
         cam.dims = (w, h)
         cam.K = cam.stereo.K
@@ -414,10 +474,11 @@ class SceneEngine:
     def _depth_scale(self) -> float:
         if self.options.depth_scale is not None:
             return float(self.options.depth_scale)
+        from ..video.depth_specs import host_profile  # noqa: PLC0415
         from .stereo import vpi_available  # noqa: PLC0415
 
         hardware = self.options.backend in ("auto", "vpi") and vpi_available()
-        return 1.0 if hardware else 0.5
+        return 1.0 if hardware else host_profile().match_scale
 
     def _judge(
         self, cam: _Cam, t: float, now: float
@@ -460,7 +521,13 @@ class SceneEngine:
         self, cam: _Cam, frame: DepthFrame, T_world_cam: np.ndarray, now: float
     ) -> int:
         start = time.perf_counter()
+        T_world_cam, guard = self._anchor_floor(cam, frame, T_world_cam)
         depth = self._mask_robot(frame, T_world_cam)
+        if guard is not None and guard.any():
+            if depth is frame.depth:
+                depth = np.array(depth, dtype=np.float32, copy=True)
+            depth[guard] = 0.0
+            self.floor_dropped_px += int(guard.sum())
         self.scene.integrate(
             depth,
             frame.rgb,
@@ -609,7 +676,17 @@ class SceneEngine:
             "sessionS": round(now - self.t0, 2),
             "backend": backend,
             "frameMs": round(self._last_frame_ms, 1),
+            "floor": self._floor_status(),
         }
+
+    def _floor_status(self) -> dict[str, Any] | None:
+        """The head camera's floor correction: ``{"offsetM", "tiltDeg"}``."""
+        for cam in self.cams.values():
+            a = cam.anchor
+            if a is not None and a.active:
+                tilt = math.degrees(math.atan(float(np.hypot(*a.tilt))))
+                return {"offsetM": round(a.offset, 3), "tiltDeg": round(tilt, 2)}
+        return None
 
     def _latest_t(self, now: float) -> float:
         t = self.history.newest_joint_t
@@ -667,6 +744,25 @@ class SceneEngine:
         for cam in self.cams.values():
             self._close_cam(cam)
         self.cams.clear()
+
+
+def _depth_points(
+    depth: np.ndarray,
+    K: tuple[float, float, float, float],
+    T: np.ndarray,
+    step: int = 1,
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
+    """Valid depth pixels (every ``step``-th) as points through ``T``, with
+    their ``(rows, cols)``."""
+    fx, fy, cx, cy = (float(v) for v in K)
+    sub = np.asarray(depth)[::step, ::step]
+    vv, uu = np.nonzero(sub > 0)
+    z = sub[vv, uu].astype(np.float64)
+    vv, uu = vv * step, uu * step
+    p = np.stack([(uu - cx) / fx * z, (vv - cy) / fy * z, z], axis=1)
+    with np.errstate(all="ignore"):
+        out = p @ np.asarray(T, float)[:3, :3].T + np.asarray(T, float)[:3, 3]
+    return out, (vv, uu)
 
 
 def _rows12(T: np.ndarray) -> list[float]:

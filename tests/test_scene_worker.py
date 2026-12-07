@@ -122,6 +122,34 @@ def test_sim_tabletop_to_chunks_to_a_pick_on_the_table() -> None:
     np.testing.assert_allclose(torso[:, :3], np.eye(3), atol=1e-6)
 
 
+@pytest.mark.parametrize("anchor", [True, False])
+def test_a_head_camera_higher_than_the_model_still_puts_the_floor_on_zero(
+    anchor: bool,
+) -> None:
+    # The real camera sits 9 cm above where the URDF and lift put it (as
+    # measured on a robot): every point lands 9 cm low unless the floor
+    # anchor corrects the pose.
+    rig = Rig([sim_spec("overhead", world="tabletop")], floor_anchor=anchor)
+    cam = rig.engine.cams["overhead"]
+    render = cam.sim.frame
+    up = np.eye(4)
+    up[2, 3] = 0.09
+    cam.sim.frame = lambda t, T: render(t, up @ T)
+    assert rig.run(3.0) >= 6
+    pts = rig.points()
+    floor = pts[(pts[:, 2] < 0.2) & (np.abs(pts[:, 1]) > 0.7)]
+    assert len(floor) > 500
+    z = float(np.median(floor[:, 2]))
+    status = rig.engine.status()
+    if anchor:
+        assert -0.02 < z < 0.02
+        assert (pts[:, 2] < -0.05).mean() < 0.002
+        assert status["floor"]["offsetM"] == pytest.approx(0.09, abs=0.02)
+    else:
+        assert z < -0.06
+        assert status["floor"] is None
+
+
 def test_an_item_taken_off_the_table_fades_from_the_scene() -> None:
     rig = Rig([sim_spec("overhead", world="tabletop")])
     rig.run(2.0)
@@ -301,12 +329,14 @@ def test_stereo_pairs_from_shared_memory_reach_the_scene(
         {"name": "axol-depth-overhead"},
         "SVGA",
     )
-    rig = Rig([spec], backend="sgbm", calib_dir=str(tmp_path))
+    rig = Rig([spec], backend="sgbm", calib_dir=str(tmp_path), depth_scale=1.0)
     clock["now"] = rig.now
     for _ in range(30):
         rig.run(0.1)
         clock["now"] = rig.now
     status = rig.engine.status()
+    # Matched at full size, the floor anchor finds the model's own floor.
+    assert abs(status["floor"]["offsetM"]) < 0.02
     assert status["backend"] == "sgbm"
     assert status["cameras"][0]["fps"] > 2
     hit = rig.engine.pick(*_look_at_table(rig))
