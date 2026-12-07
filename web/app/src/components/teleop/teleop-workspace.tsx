@@ -49,7 +49,7 @@ import { MapToolbar } from "@/components/lidar/map-toolbar"
 import { NavControls } from "@/components/lidar/nav-controls"
 import { MapGuide } from "@/components/nav/map-guide"
 import { useNavController } from "@/components/nav/use-nav-controller"
-import { IDLE_NAV } from "@/lib/nav-ui"
+import { IDLE_NAV, navSetupHint } from "@/lib/nav-ui"
 import { useLidarStream } from "@/lib/lidar-stream"
 import {
   lidarStatusLine,
@@ -880,8 +880,11 @@ export default function TeleopWorkspace({
           { key: "drive" as const, label: "Drive" },
         ]
       : []),
-    // Driving to places needs the lidar and a saved map.
-    ...(nav ? [{ key: "navigate" as const, label: "Navigate" }] : []),
+    // Driving to waypoints needs the lidar. Without a saved map the tab
+    // says how to choose or make one.
+    ...(robotModel === "mobile" && lidarAvailable
+      ? [{ key: "navigate" as const, label: "Navigate" }]
+      : []),
   ]
   const [tab, setTab] = useState<ControlTab>(loadControlTab)
   const shownTab = controlTabs.some((t) => t.key === tab) ? tab : "arm"
@@ -890,6 +893,8 @@ export default function TeleopWorkspace({
   const selectTab = (next: ControlTab) => {
     // A map tool (Go here, Add waypoint, Set position) belongs to the Navigate tab.
     if (next !== "navigate") navCtl.cancel()
+    // Navigating works on the map, so show it.
+    if (next === "navigate" && !mapOn) toggleMap(true)
     setTab(next)
     saveSetting(CONTROL_TAB_KEY, next)
   }
@@ -1376,8 +1381,14 @@ export default function TeleopWorkspace({
                       {mapLine.text}
                     </span>
                   </div>
-                  <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
-                  {canDrive && !nav && <MapGuide mapStatus={mapStatus} />}
+                  {/* The Navigate tab shows the map choice itself until a
+                      saved map is open. */}
+                  {!(shownTab === "navigate" && !nav) && (
+                    <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
+                  )}
+                  {canDrive && !nav && shownTab !== "navigate" && (
+                    <MapGuide mapStatus={mapStatus} />
+                  )}
                 </div>
               )}
               {lidarAvailable && (scanOn || mapOn) && (
@@ -1801,9 +1812,24 @@ export default function TeleopWorkspace({
               </div>
             )}
 
-            {shownTab === "navigate" && nav && (
+            {shownTab === "navigate" && (
               <div role="tabpanel" aria-label="Navigate" className="flex flex-col gap-4">
-                <NavControls ctl={navCtl} />
+                {nav ? (
+                  <NavControls ctl={navCtl} />
+                ) : !mapOn || !mapStatus ? (
+                  <p className="flex items-center gap-2 text-sm text-white/55">
+                    <Loader2 className="size-4 animate-spin" />
+                    Loading the map…
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-3" data-testid="nav-setup">
+                    <p className="text-sm text-white/75">
+                      Choose a saved map to drive to waypoints.
+                    </p>
+                    <MapToolbar enabled mapStatus={mapStatus} send={sendMap} />
+                    <p className="text-xs text-white/50">{navSetupHint(mapStatus)}</p>
+                  </div>
+                )}
               </div>
             )}
           </Card>

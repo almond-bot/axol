@@ -1,4 +1,4 @@
-import { act } from "react"
+import { act, type ComponentProps } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -11,6 +11,7 @@ const fake = vi.hoisted(() => ({
   scene: { link: "off", status: null } as SceneSnapshot,
   sceneEnabled: [] as boolean[],
   viewer: null as Record<string, unknown> | null,
+  mapStatus: null as Record<string, unknown> | null,
 }))
 
 vi.mock("@/lib/jog", async (importOriginal) => ({
@@ -35,7 +36,7 @@ vi.mock("@/lib/lidar-stream", () => ({
     cloud: {},
     status: { state: "connecting", error: null, pointsPerSecond: 0, mount: null, color: null },
     map: {},
-    mapStatus: null,
+    mapStatus: fake.mapStatus,
     send: () => {},
   }),
 }))
@@ -72,6 +73,7 @@ beforeEach(() => {
   fake.scene = { link: "off", status: null }
   fake.sceneEnabled = []
   fake.viewer = null
+  fake.mapStatus = null
   localStorage.clear()
 })
 
@@ -110,7 +112,7 @@ function liveState(patch: Partial<JogState> = {}): JogState {
   }
 }
 
-async function render(props: { headsetSupported?: boolean; sceneAvailable?: boolean } = {}) {
+async function render(props: Partial<ComponentProps<typeof TeleopWorkspace>> = {}) {
   await act(async () =>
     root.render(
       <TeleopWorkspace
@@ -211,5 +213,24 @@ describe("TeleopWorkspace", () => {
     expect(selected?.textContent).toBe("Jog")
     expect(localStorage.getItem("axolTeleopTab")).toBe("jog")
     expect(localStorage.getItem("axolJogTab")).toBeNull()
+  })
+
+  it("keeps Navigate on Axol on Jelly with a lidar, and asks for a saved map", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, json: async () => ({ configured: true, maps: [] }) }))
+    )
+    fake.mapStatus = { source: null, updating: false, points: 0, nav: null, save: null }
+    fake.state = liveState()
+    await render({ simRobot: { model: "mobile", gripper: "parallel", jelly: "standard" } })
+    const tab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (t) => t.textContent === "Navigate"
+    )
+    expect(tab).toBeDefined()
+    await act(async () => tab!.click())
+    expect(text("nav-setup")).toContain("Choose a saved map to drive to waypoints.")
+    expect(text("nav-setup")).toContain("Press Reset map")
+    // Opening Navigate shows the map.
+    expect(localStorage.getItem("axolTeleopShowMap")).toBe("1")
   })
 })
