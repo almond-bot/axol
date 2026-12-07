@@ -75,6 +75,10 @@ _PATCHES = tuple(
         # zedsrc's imu-socket property: every IMU sample of the stereo camera,
         # sent to the MCAP recorder (almond_axol.recording.mcap.imu).
         "zed-gstreamer-imu-socket.patch",
+        # zedsrc's depth-shm property: the ZED SDK's depth for the 3D scene,
+        # a few frames a second, written to shared memory
+        # (almond_axol.video.depth_frames.DepthMapWriter).
+        "zed-gstreamer-depth-shm.patch",
     )
 )
 
@@ -643,7 +647,9 @@ def run(_args: object = None) -> None:
     if not _sync_source(src):
         raise SystemExit("Could not fetch zed-gstreamer source; retry the build.")
 
-    print("Applying the sensor-exposure-timestamp and newer-L4T patches...")
+    print(
+        "Applying the sensor-exposure-timestamp, newer-L4T and depth-sharing patches..."
+    )
     if not _apply_patches(src):
         raise SystemExit(
             "The zed-gstreamer patches did not apply; check upstream drift."
