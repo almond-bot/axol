@@ -78,7 +78,10 @@ export function LidarPoints({
   )
 }
 
-/** The lidar puck at its mount, so the operator sees where the scan comes from. */
+/**
+ * The lidar puck at its mount, so the operator sees where the scan comes
+ * from. Just the puck: the robot model already shows which way is forward.
+ */
 export function LidarMarker({ mount }: { mount: LidarMount }) {
   return (
     <group
@@ -93,11 +96,6 @@ export function LidarMarker({ mount }: { mount: LidarMount }) {
       <mesh rotation={[Math.PI / 2, 0, 0]}>
         <cylinderGeometry args={[0.033, 0.033, 0.06, 24]} />
         <meshStandardMaterial color="#3a3f46" roughness={0.5} />
-      </mesh>
-      {/* Forward tick: the lidar's +X. */}
-      <mesh position={[0.05, 0, 0]} rotation={[0, 0, -Math.PI / 2]}>
-        <coneGeometry args={[0.012, 0.03, 12]} />
-        <meshBasicMaterial color="#ef4444" />
       </mesh>
     </group>
   )
