@@ -230,7 +230,8 @@ class EpisodeRequest(BaseModel):
     """A control command for the running op, as named in its own snapshot.
 
     ``run-policy`` takes ``start`` | ``s`` | ``r`` | ``q``; ``collect-data``
-    takes ``start`` | ``s`` | ``r`` | ``continue``; ``waypoints`` takes
+    takes ``start`` | ``s`` | ``r`` | ``continue`` | ``meta <text>`` (the
+    episode's own metadata); ``waypoints`` takes
     ``record`` | ``undo`` | ``clear`` | ``grip-left`` | ``grip-right`` |
     ``play`` | ``stop`` | ``quit``. A managed Mantis bridge also accepts
     ``bridge-reset``. The panel sends back whatever the operation published

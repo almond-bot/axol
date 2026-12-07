@@ -104,6 +104,16 @@ describe("episode input controls", () => {
     expect(sent).toEqual(["start"])
   })
 
+  it("sends the bare command when an allowEmpty field is cleared", () => {
+    const sent: string[] = []
+    render(policy({ autoSubmit: true, allowEmpty: true, value: "object=mug" }), (c) => sent.push(c))
+    act(() => vi.advanceTimersByTime(1000))
+    expect(sent).toEqual([])
+    type("")
+    act(() => vi.advanceTimersByTime(400))
+    expect(sent).toEqual(["task"])
+  })
+
   it("keeps the submit button for a plain input", () => {
     const sent: string[] = []
     render(policy({}), (c) => sent.push(c))

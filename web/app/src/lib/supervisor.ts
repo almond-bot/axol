@@ -1054,6 +1054,9 @@ export interface EpisodeControlSpec {
    *  first. For inputs whose value the op reads later, e.g. the next
    *  episode's task name read when recording starts. */
   autoSubmit?: boolean
+  /** Clearing the field sends the bare command, so the op drops its text
+   *  (otherwise an empty field sends nothing and the op keeps its value). */
+  allowEmpty?: boolean
 }
 
 /** One labelled line of an episode brief; a list value renders one entry per line. */
