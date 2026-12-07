@@ -16,6 +16,8 @@ from almond_axol.scene.stereo import (
     SgbmBackend,
     StereoCalibration,
     StereoDepth,
+    clean_depth,
+    decimate_depth,
     disparity_range,
     make_backend,
     parse_zed_stereo,
@@ -59,13 +61,19 @@ RZ_FHD1200=0.0004
 def test_parse_zed_stereo_reads_baseline_offsets_and_rotation() -> None:
     baseline, R, T = parse_zed_stereo(CONF, "HD1200")
     assert baseline == pytest.approx(0.05012)
-    np.testing.assert_allclose(T, [-0.05012, 0.00021, -0.00035])
     expected, _ = cv2.Rodrigues(np.array([-0.0012, 0.0021, 0.0004]))
     np.testing.assert_allclose(R, expected)
+    # (Baseline, TY, TZ) is the right lens in the left lens's frame, so
+    # OpenCV's T (x_r = R x_l + T) is -R times it.
+    np.testing.assert_allclose(T, -expected @ [0.05012, 0.00021, -0.00035])
     # Missing rotation keys (another resolution) are zero.
     _b, R2, T2 = parse_zed_stereo(CONF, "SVGA")
     np.testing.assert_allclose(R2, np.eye(3))
     np.testing.assert_allclose(T2, [-0.05012, 0, 0])
+    # The SDK writes TY and TZ without a resolution suffix.
+    bare = "[STEREO]\nBaseline=49.8\nTY=-0.09\nTZ=0.14\n"
+    _b, R3, T3 = parse_zed_stereo(bare, "SVGA")
+    np.testing.assert_allclose(T3, [-0.0498, 0.00009, -0.00014])
     with pytest.raises(CalibrationError, match="stereo"):
         parse_zed_stereo("[LEFT_CAM_FHD]\nfx=1\n", "HD1080")
 
@@ -188,3 +196,44 @@ def test_make_backend_prefers_vpi_only_when_it_works(
     monkeypatch.setattr(stereo, "VpiBackend", Exploding)
     assert make_backend(64).name == "sgbm"
     assert make_backend(64, prefer="sgbm").name == "sgbm"
+
+
+def test_clean_depth_drops_edge_pixels_and_specks() -> None:
+    depth = np.full((400, 640), 2.0, np.float32)
+    depth[:, 320:] = 1.0  # a step from 2 m to 1 m
+    depth[100:104, 100:104] = 0.7  # a 16-pixel speck
+    out = clean_depth(depth)
+    # The column on each side of the step goes; the rest stays.
+    assert (out[:, 319:321] == 0).all()
+    assert (out[200, 310:318] == 2.0).all() and (out[200, 323:330] == 1.0).all()
+    assert (out[100:104, 100:104] == 0).all()
+    assert (out > 0).mean() > 0.95
+    assert depth[100, 100] == 0.7  # the input is left alone
+
+
+def test_decimate_depth_keeps_only_blocks_that_agree() -> None:
+    depth = np.array(
+        [[1.0, 1.0, 2.0, 1.0], [1.0, 1.02, 2.0, 2.0], [0.0, 1.0, 3.0, 3.0]],
+        np.float32,
+    )
+    out = decimate_depth(depth)
+    assert out.shape == (1, 2)
+    assert out[0, 0] == pytest.approx(1.005)
+    assert out[0, 1] == 0.0  # 1 m and 2 m in one block: an edge
+
+
+def test_a_full_size_match_can_return_half_size_depth() -> None:
+    _truth, left, right, K = _sim_pair()
+    calib = StereoCalibration.ideal(640, 400, K[0], 0.05)
+    sd = StereoDepth(calib, 640, 400, scale=1.0, backend="sgbm", decimate=2)
+    frame = sd.frame("overhead", 1.0, left, right)
+    assert (frame.w, frame.h) == (320, 200) and frame.rgb.shape == (200, 320, 3)
+    assert frame.K[0] == pytest.approx(K[0] / 2)
+    truth, _rgb = WorldRenderer(tabletop_world()).render(
+        _head_pose(), frame.K, 320, 200
+    )
+    both = (frame.depth > 0) & (truth > 0)
+    assert both.mean() > 0.6
+    err = (frame.depth - truth)[both] / truth[both]
+    assert abs(float(np.median(err))) < 0.01
+    assert float(np.percentile(np.abs(err), 90)) < 0.05
