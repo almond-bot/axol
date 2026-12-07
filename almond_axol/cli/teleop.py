@@ -945,6 +945,8 @@ async def _run_teleop(
             if imu_src is not None:
                 await asyncio.to_thread(imu_src.close)
             if relay is not None:
+                # Stop the scene reading the relay's depth before it goes.
+                feed.clear(owner)
                 await asyncio.to_thread(relay.shutdown)
             for _name, cam in cameras:
                 try:
