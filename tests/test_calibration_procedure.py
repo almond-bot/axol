@@ -1126,3 +1126,78 @@ class RobotSessionTest(unittest.TestCase):
         self.assertTrue(
             any(m.startswith("Head camera:") and "Hold it" in m for m in said)
         )
+
+
+class FailedCalibrationSaveTest(unittest.TestCase):
+    """A failed run saves its file unless a usable passing one is saved."""
+
+    def _write(
+        self, path: Path, status: str, serial: str, at: datetime, due: str = ""
+    ) -> None:
+        from almond_axol.camera_calibration.file import (
+            document,
+            transform_entry,
+            utc_text,
+            write,
+        )
+
+        write(
+            document(
+                robot_serial=serial,
+                calibration_id=f"{serial}-old",
+                calibrated_at=utc_text(at),
+                status=status,
+                due_at=due,
+                transforms=[
+                    transform_entry("root", "head_camera_left_optical", np.eye(4))
+                ],
+            ),
+            path,
+        )
+
+    def test_saved_pass(self) -> None:
+        from almond_axol.camera_calibration.procedure import _saved_pass
+
+        now = datetime.now(UTC)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "camera_calibration.json"
+            # No file, or a broken one: the failed run is saved.
+            self.assertIsNone(_saved_pass(path, "AB"))
+            path.write_text("not json")
+            self.assertIsNone(_saved_pass(path, "AB"))
+            # A usable pass for this robot is kept.
+            self._write(path, "pass", "AB", now)
+            self.assertEqual(_saved_pass(path, "AB"), "AB-old")
+            # A pass for another robot, or an expired one, is replaced.
+            self.assertIsNone(_saved_pass(path, "CD"))
+            self._write(
+                path,
+                "pass",
+                "AB",
+                datetime(2020, 1, 1, tzinfo=UTC),
+                due="2020-02-01T00:00:00Z",
+            )
+            self.assertIsNone(_saved_pass(path, "AB"))
+            # A saved failure is replaced by the newer failure.
+            self._write(path, "fail", "AB", now)
+            self.assertIsNone(_saved_pass(path, "AB"))
+
+    def test_report_says_what_was_saved(self) -> None:
+        from almond_axol.camera_calibration.checks import Outcome
+        from almond_axol.camera_calibration.procedure import SessionResult, report
+
+        def last(**kw) -> str:
+            base = dict(
+                passed=False,
+                calibration_id="AB-1",
+                package=Path("/pkg"),
+                outcome=Outcome(),
+                mounts={},
+                file=None,
+            )
+            return report(SessionResult(**{**base, **kw}))[-1]
+
+        self.assertIn("Saved the failed calibration", last(file=Path("/c.json")))
+        self.assertIn("Allow failed camera calibration", last(file=Path("/c.json")))
+        self.assertIn("keeps its passing calibration AB-old", last(kept="AB-old"))
+        self.assertIn("Saved the calibration", last(passed=True, file=Path("/c.json")))

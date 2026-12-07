@@ -107,6 +107,8 @@ class SessionResult:
     joint_offsets: dict[str, float] = field(default_factory=dict)
     # The arm accuracy check's block (see checks.arm_accuracy).
     arm_accuracy: dict[str, Any] = field(default_factory=dict)
+    # A failed run that left a saved passing calibration in place: its ID.
+    kept: str | None = None
 
 
 def tool_points(tree: Any, gripper: str) -> dict[str, tuple[str, np.ndarray]]:
@@ -253,7 +255,11 @@ def run(
     progress: Callable[[str], None] = print,
     keep_recordings: bool = False,
 ) -> SessionResult:
-    """Fit A, lock it, check B, write the package (and the file on PASS).
+    """Fit A, lock it, check B, write the package and the calibration file.
+
+    A failed calibration is written too (its file says ``fail``), unless the
+    file at ``calibration_path`` already holds a usable passing calibration for
+    this robot, which it keeps.
 
     ``keep_recordings`` leaves the recordings where they are (they belong to
     another package); otherwise they are moved into this one.
@@ -525,8 +531,11 @@ def run(
     }
     write_json(folder / "package.json", package)
     written = None
-    if passed and entries and calibration_path is not None:
-        written = write(doc, calibration_path)
+    kept = None
+    if entries and calibration_path is not None:
+        kept = None if passed else _saved_pass(calibration_path, robot_serial)
+        if kept is None:
+            written = write(doc, calibration_path)
     return SessionResult(
         passed,
         calibration_id,
@@ -538,7 +547,24 @@ def run(
         validation,
         offsets_a,
         accuracy,
+        kept,
     )
+
+
+def _saved_pass(path: Path, robot_serial: str) -> str | None:
+    """The ID of the passing calibration saved at ``path`` that this robot can
+    still use, or ``None`` when there is none (a failed run then replaces it)."""
+    from .file import CalibrationFileError, load
+
+    try:
+        saved = load(path)
+    except CalibrationFileError:
+        return None
+    if saved is None or saved.status != "pass":
+        return None
+    if saved.problem_for(robot_serial or None) is not None:
+        return None
+    return saved.calibration_id
 
 
 def _change(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
@@ -622,10 +648,16 @@ def report(result: SessionResult) -> list[str]:
             f"{result.intrinsics.get('result', 'FAIL')}."
         )
     lines.append(f"Evidence package: {result.package}")
-    if result.file is not None:
+    if result.file is not None and result.passed:
         lines.append(f"Saved the calibration to {result.file}.")
-    elif not result.passed:
+    elif result.file is not None:
         lines.append(
-            "Nothing was saved; the robot keeps its previous calibration until it expires."
+            f"Saved the failed calibration to {result.file}. To record with it, "
+            "turn on Allow failed camera calibration in the recording settings."
+        )
+    elif result.kept is not None:
+        lines.append(
+            f"The failed calibration was not saved. The robot keeps its passing "
+            f"calibration {result.kept} until it expires."
         )
     return lines

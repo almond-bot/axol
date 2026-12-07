@@ -126,7 +126,12 @@ The factory intrinsics check must pass too.
 
 Change a limit with `--checks.<name>`, for example `--checks.wrist_median_px 1.5`. The reprojection RMS and the head camera's epipolar residual are reported but not judged. So is the [arm accuracy check](#arm-accuracy-check), unless you set its limits.
 
-When every check passes, the tool saves the calibration to `~/.almond/camera_calibration.json`. When a check fails, nothing is saved, and the previous calibration stays in use:
+The tool saves the calibration to `~/.almond/camera_calibration.json`. When a check fails:
+
+- If a passing calibration for this robot is saved and hasn't expired, it stays in use, and the failed one is not saved.
+- Otherwise the failed calibration is saved, marked as failed. Data collection uses it only when **Allow failed camera calibration** is on. See [Camera mounts](/operations/mcap#camera-mounts).
+
+To fix a failed check:
 
 | Failed check | What to do |
 |---|---|
