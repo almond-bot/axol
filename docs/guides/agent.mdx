@@ -1,0 +1,171 @@
+---
+title: "Robot agent"
+description: "Tell Axol what to do in plain words, in sim or on the robot, and build skills it can reuse."
+---
+
+The robot agent is a chat with Claude that can see and move Axol. Ask it for a task in plain words. It looks through the cameras, plans, moves the arms and the base, and writes Python when a task needs it. When a task works, it saves the code as a skill that it, and you, can run again.
+
+The agent is part of the [control panel](/guides/control-panel). Click **Agent** in the sidebar, or open [axol.almond.bot/agent](https://axol.almond.bot/agent) (`https://<axol-host>:8001/agent` on your network).
+
+## Connect Claude
+
+The agent needs access to Claude. Use one of these on the Host Computer:
+
+- Open the **Settings** tab, paste a key from [platform.claude.com](https://platform.claude.com) and press **Save key**. The page tests the key.
+- Run `ant auth login` in a terminal on the Host Computer and sign in.
+- Set `ANTHROPIC_API_KEY` in the environment of `axol serve`.
+
+The key stays on the Host Computer. Press **Test connection** at any time to check it.
+
+## Sim and robot
+
+Every chat runs in one of two modes. Pick it with the **Sim** and **Robot** switch at the top of the chat.
+
+| Mode | What the agent drives | What it asks before |
+|---|---|---|
+| **Sim** | A simulated Axol in a 3D room on the **Sim** tab | Changing the robot's settings, and controlling another service |
+| **Robot** | The real Axol, through the operation that is running | Every motion, every settings change and any code it runs |
+
+Start in sim. Try a task there, let the agent save it as a skill, then run the skill on the robot.
+
+### Use the real robot
+
+The agent moves the robot through the running **Teleop** operation, so the operation's safety applies. Arm moves avoid collisions, and the base stops for obstacles and for the E-Stop.
+
+1. Start **Teleop** on the control panel.
+2. On the **Agent** page, switch the chat to **Robot** and confirm.
+3. Stay next to the robot with the stop in reach.
+
+If no operation is running, the chat shows a notice with **Open operations**. The base drives at half speed under the agent, and one drive to a goal covers at most 2 m.
+
+### Stop the agent
+
+- Press the stop button in the message box to stop the current chat and its motion.
+- Press **Stop agent** at the top of the page to stop every chat.
+- The control panel's stop and the E-Stop work as always.
+
+## Approve a step
+
+When the agent wants to do something that needs your OK, the chat shows **Allow this step?** with what it plans to do.
+
+- Press **Allow** to run it.
+- Press **Decline** to skip it. Type a note first to tell the agent what to do instead.
+- Tick **Always allow in this chat** to stop asking for that tool in this chat.
+
+On the robot, the **Settings** tab has **Ask before it moves the robot** for the current chat. Turn it off only when you stay next to the robot.
+
+After the agent reads from another service, it also asks before it runs code in sim. Check what the code does before you allow it.
+
+## The workspace
+
+The panel next to the chat has these tabs:
+
+| Tab | What's on it |
+|---|---|
+| **Sim** | The simulated robot and room in 3D, and the three camera views. Load a world, or move the arms to rest. |
+| **Skills** | The saved skills. Read and edit the code, see where each one has worked, or ask the agent to run one. |
+| **Worlds** | Sim rooms you can load. Build a new one from a lidar map. |
+| **Services** | Printers, web services and MCP servers the agent can use, and the parcel log. |
+| **Memory** | Notes the agent keeps between chats, such as where things are and which skills worked. |
+| **Tools** | Everything the agent can do, grouped, with what each one does to the robot. |
+| **Settings** | Your Claude key, the model, and the simulated robot. |
+
+On a phone, switch between **Chat** and **Workspace** at the top of the page.
+
+## Skills
+
+A skill is a Python file with a short description and a `run(robot, ...)` function. The agent writes skills, tests them in sim and runs them again by name. Skills can call other skills.
+
+Axol comes with the skill `pick_and_place_color`. It finds a colored item with the head camera, picks it up and puts it on another item, and passes it between the arms when one arm can't reach both places. Ask the agent to read it before it writes its own pick and place.
+
+The **Skills** tab shows how many times each skill ran and worked, in sim and on the robot. To change one, open it and press **Edit**, or ask the agent to improve it.
+
+Skills are saved in `~/.almond/agent/skills/` on the Host Computer.
+
+## Worlds
+
+A world is a room for the sim: walls, furniture, and items the arms can pick up. Axol comes with four:
+
+| World | What's in it |
+|---|---|
+| `tabletop` | A small room with a table. On it are a red block, a green box, a blue can and a yellow tray. |
+| `teleop` | The office, with Axol at a work table that holds the same four items. A sim **Teleop** uses this scene. |
+| `office` | A 10 x 7 m office with two rooms, furniture and a doorway, for driving Axol on Jelly. |
+| `empty` | An empty 6 x 6 m room to build in. |
+
+Ask the agent to build a world ("Build a world with a shelf and two boxes on the floor"). It adds walls and items and saves the world for later.
+
+### Build a world from your room
+
+To rehearse a task in your own room, map it first, then turn the map into a world.
+
+1. Map the room with Axol on Jelly. See [Navigation](/guides/navigation).
+2. On the **Worlds** tab, pick the map under **Build from a map** and press **Build world**.
+
+Walls and furniture become grey blocks, and the robot starts where the map started. Ask the agent to add the items you want to practice with.
+
+## Connect other services
+
+The agent can work with things around the robot. Add them on the **Services** tab.
+
+| Service | What the agent can do |
+|---|---|
+| **Bambu Lab printer** | Check a print's state, progress and temperatures. Pause, resume or stop a print, and turn the chamber light on or off. |
+| **Web service** | Read from any HTTP API, such as a smart home hub, a warehouse system or a parcel locker. It asks before it sends anything. |
+| **MCP server** | Use the tools of a Model Context Protocol server, next to the robot's own tools. |
+
+Press **Test connection** after you add one. Keys, access codes and header values stay on the Host Computer, and the page shows only a hint of each.
+
+### Add a Bambu Lab printer
+
+1. On the printer, turn on LAN mode. Find the access code under **Settings**, then **LAN only**.
+2. On the **Services** tab, press **Add a Bambu Lab printer**.
+3. Enter the printer's IP address, serial number and access code, then save.
+
+The printer and the Host Computer must be on the same network.
+
+### Track parcels
+
+The parcel log keeps track of packages the robot receives and stores. Tell the agent about a parcel ("Log the package with tracking number 1Z..., it's on shelf B"). It detects the carrier and adds a tracking link.
+
+To get live status, open **Tracking service** on the **Services** tab. Enter the **Status URL** of a tracking API, with `{tracking}` and `{carrier}` where the number and carrier go, and any headers it needs.
+
+## Add your own tools and cameras
+
+A plugin adds tools or cameras to the agent. It is a Python file in `~/.almond/agent/plugins/` on the Host Computer, with a `register(api)` function:
+
+```python
+from pathlib import Path
+
+from pydantic import BaseModel
+
+
+class Args(BaseModel):
+    sensor: str = "28-000000000000"
+
+
+def register(api):
+    @api.tool("room_temperature", group="sensors", effect="read")
+    def room_temperature(ctx, args: Args):
+        """Read a 1-Wire temperature sensor on the Host Computer (°C)."""
+        text = Path(f"/sys/bus/w1/devices/{args.sensor}/temperature").read_text()
+        return {"celsius": int(text) / 1000}
+```
+
+- `api.tool(...)` adds a tool. The docstring tells the agent what it does. Set `effect` to `act` for a tool that moves something, so the agent asks first on the robot.
+- `api.camera(name, capture)` adds a camera the agent can look through.
+
+A Python package can also add a plugin with an entry point in the `almond_axol.agent_plugins` group. Plugins load when `axol serve` starts. The **Tools** tab lists a plugin that failed to load, with its error.
+
+## Where the agent keeps its files
+
+Everything is in `~/.almond/agent/` on the Host Computer:
+
+| Folder or file | What's in it |
+|---|---|
+| `skills/` | Saved skills and their run counts. |
+| `worlds/` | Saved sim worlds. |
+| `memory/` | The agent's notes. |
+| `sessions/` | Past chats. |
+| `plugins/` | Your plugins. |
+| `connectors.json` | Connected services and the parcel log settings. |

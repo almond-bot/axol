@@ -460,6 +460,8 @@ class LidarHub:
         self._mount = np.eye(4)
         self._mount_json: dict[str, float] = {}
         self._seq = 0
+        # The last scan in the base frame, for :meth:`latest_scan`.
+        self._last_scan: tuple[float, np.ndarray] | None = None
         # The live map (see .lidar_map), on its own thread.
         self._map: LiveMap | None = None
         self._map_source: str | None = None
@@ -527,6 +529,22 @@ class LidarHub:
         if map:
             self._map_wake.set()
         return sub
+
+    def latest_scan(self, timeout: float = 3.0) -> np.ndarray | None:
+        """One fresh scan (base frame, ``(n, 3)``) for a reader in this
+        process, such as the agent; None when none arrives in time.
+        Blocking: run it off the event loop."""
+        since = time.monotonic()
+        sub = self.subscribe_internal(map=False)
+        try:
+            while time.monotonic() - since < timeout:
+                last = self._last_scan
+                if last is not None and last[0] >= since:
+                    return np.array(last[1], copy=True)
+                time.sleep(0.05)
+            return None
+        finally:
+            self.unsubscribe(sub)
 
     @property
     def map_epoch(self) -> int | None:
@@ -782,6 +800,7 @@ class LidarHub:
             colorizer = self._colorizer
         rot, trans = self._mount[:3, :3], self._mount[:3, 3]
         xyz = frame.xyz @ rot.T.astype(np.float32) + trans.astype(np.float32)
+        self._last_scan = (time.monotonic(), xyz)
         self._seq += 1
         thin, refl = thin_frame(xyz, frame.reflectivity, cap)
         if plain:

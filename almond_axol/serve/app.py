@@ -64,6 +64,7 @@ from .commands import (
     operation_ids,
     safety_flags,
 )
+from .agent_api import register_agent_routes
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .lidar_link import DEFAULT_POINTS, LidarHub, lidar_configured
 from .manager import Session, SessionManager
@@ -979,6 +980,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     scene_hub = SceneHub(lidar=lidar_hub)
     set_process_hubs(lidar_hub, scene_hub)
     settings = SettingsStore()
+    # The Agent page (/agent): chats with the robot agent, built on first use.
+    agent = register_agent_routes(
+        app, {"settings": settings, "lidar": lidar_hub, "scene": scene_hub}
+    )
     # The link opens the interfaces configured in the shared settings (the
     # Axol hub's persistent names unless the operator picked others).
     left_channel, right_channel = settings.can_channels()
@@ -3893,6 +3898,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     "shutting down without it",
                     _CAN_DISCOVERY_SHUTDOWN_TIMEOUT_SECONDS,
                 )
+        await asyncio.to_thread(agent.close)
         await runner.shutdown()
         await manager.shutdown()
         await asyncio.to_thread(robot.shutdown)

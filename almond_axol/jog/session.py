@@ -231,8 +231,14 @@ class JogSession:
     def execute(self, plan_id: int) -> dict[str, Any]:
         return self.controller.execute(plan_id)
 
+    def set_gripper(self, arm: Arm, opening: float) -> dict[str, Any]:
+        return self.controller.set_gripper(arm, opening)
+
     def go_to_rest(self) -> dict[str, Any]:
         return self.controller.go_to_rest()
+
+    def go_to_joints(self, arm: Arm, joints: list[float]) -> dict[str, Any]:
+        return self.controller.go_to_joints(arm, joints)
 
     def cancel(self) -> bool:
         return self.controller.cancel()

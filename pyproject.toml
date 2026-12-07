@@ -61,6 +61,7 @@ dependencies = [
     "websockets>=13,<16",
     "yourdfpy>=0.0.60,<0.1",
     "opencv-python-headless>=4.13.0.92,<4.14",
+    "anthropic>=2.17,<3",
 ]
 
 [project.optional-dependencies]
@@ -149,3 +150,7 @@ exclude_also = [
     "if TYPE_CHECKING:",
     "raise NotImplementedError",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# Skills run with np, math, top_down and find_color already defined.
+"almond_axol/agent/starter_skills/*.py" = ["F821"]

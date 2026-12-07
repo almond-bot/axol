@@ -3,6 +3,7 @@ import { Link, NavLink, useLocation } from "react-router-dom"
 import {
   Activity,
   BookOpen,
+  Bot,
   ChevronLeft,
   Cpu,
   Database,
@@ -50,6 +51,7 @@ const MAIN_NAV: NavItem[] = [
 ]
 
 const TOOLS_NAV: NavItem[] = [
+  { to: "/agent", label: "Agent", icon: Bot },
   { to: "/diagnostics", label: "Diagnostics", icon: Activity },
   { to: "/control/logs", label: "Logs", icon: ScrollText },
 ]
@@ -261,6 +263,7 @@ export function AppShell({
   subNav,
   wide = false,
   full = false,
+  fill = false,
   children,
 }: {
   title: string
@@ -283,6 +286,9 @@ export function AppShell({
   wide?: boolean
   /** Content spans the whole window, for live robot views. Overrides `wide`. */
   full?: boolean
+  /** With `full`: the content fills the window's height and scrolls inside
+   *  itself (the page never scrolls), for chat-like views. */
+  fill?: boolean
   children: ReactNode
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -313,7 +319,7 @@ export function AppShell({
   }
 
   return (
-    <div className="min-h-screen lg:pl-60">
+    <div className={cn("lg:pl-60", fill ? "flex h-dvh flex-col" : "min-h-screen")}>
       {/* Desktop sidebar */}
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-60 border-r border-white/10 bg-[#0e0e0f] pt-[env(safe-area-inset-top)] lg:block">
         <SidebarContents {...sidebarProps} />
@@ -340,11 +346,11 @@ export function AppShell({
         </div>
       )}
 
-      <header className="sticky top-0 z-20 border-b border-white/10 bg-[#121212]/85 pt-[env(safe-area-inset-top)] backdrop-blur-md">
+      <header className="sticky top-0 z-20 shrink-0 border-b border-white/10 bg-[#121212]/85 pt-[env(safe-area-inset-top)] backdrop-blur-md">
         <div
           className={cn(
             "safe-x mx-auto flex h-14 items-center gap-3 sm:h-16",
-            full ? "max-w-none" : wide ? "max-w-6xl" : "max-w-5xl"
+            full || fill ? "max-w-none" : wide ? "max-w-6xl" : "max-w-5xl"
           )}
         >
           <button
@@ -379,8 +385,11 @@ export function AppShell({
 
       <main
         className={cn(
-          "safe-x mx-auto flex flex-col gap-6 py-6 pb-[max(2rem,env(safe-area-inset-bottom))]",
-          full ? "max-w-none" : wide ? "max-w-6xl" : "max-w-5xl"
+          "safe-x mx-auto flex w-full flex-col",
+          fill
+            ? "min-h-0 flex-1 gap-3 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+            : "gap-6 py-6 pb-[max(2rem,env(safe-area-inset-bottom))]",
+          full || fill ? "max-w-none" : wide ? "max-w-6xl" : "max-w-5xl"
         )}
       >
         {description && <p className="-mt-1 max-w-prose text-sm text-white/50">{description}</p>}

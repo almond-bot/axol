@@ -79,6 +79,9 @@ ARM_DOF = 7
 # A preview seeded from the last one is kept only while the arms hold the
 # pose it was solved from.
 PREVIEW_SEED_TOLERANCE_RAD = 1e-4
+# How fast a commanded gripper opening moves (fraction of travel per second):
+# a full open or close takes a second.
+GRIP_SPEED = 1.0
 SIDES: tuple[Arm, Arm] = ("left", "right")
 
 
@@ -268,6 +271,8 @@ class JogController:
         self._dead_until = -math.inf
         self._command: np.ndarray | None = None  # (14,) joints being held
         self._grip = (0.0, 0.0)
+        # Commanded gripper openings still being ramped to (None: none).
+        self._grip_target: list[float | None] = [None, None]
         self._plans: dict[int, JogPlan] = {}
         self._execution: _Execution | None = None
         self._last_result: dict[str, Any] | None = None
@@ -344,11 +349,11 @@ class JogController:
     def follow(self, left: np.ndarray, right: np.ndarray) -> None:
         """Track a command another source is sending while nothing runs here.
 
-        A move that is about to start keeps its own command: the owner hands
-        the arms over to it on this tick.
+        A move or a gripper command that is about to start keeps its own
+        command: the owner hands the arms over to it on this tick.
         """
         with self._lock:
-            if self._execution is None:
+            if self._execution is None and not self._grip_moving_locked():
                 self._set_command(left, right)
 
     def yield_arms(self, left: np.ndarray, right: np.ndarray) -> None:
@@ -371,9 +376,13 @@ class JogController:
                 "status": "stopped",
             }
             self._execution = None
+        self._grip_target = [None, None]
         if self._jogs is not None:
             for jog in self._jogs.values():
                 jog.stop()
+
+    def _grip_moving_locked(self) -> bool:
+        return any(t is not None for t in self._grip_target)
 
     def arm_command(self) -> tuple[np.ndarray, np.ndarray] | None:
         """The ``(8,)`` command per arm being held, or None before the arms start."""
@@ -401,7 +410,7 @@ class JogController:
     def wants_arms(self, hold: HoldCommand | None) -> bool:
         """Whether a move runs or a held jog would move a gripper this tick."""
         with self._lock:
-            if self._execution is not None:
+            if self._execution is not None or self._grip_moving_locked():
                 return True
         jogs = self._jogs
         if jogs is not None and any(jog.moving for jog in jogs.values()):
@@ -725,6 +734,31 @@ class JogController:
             self._last_result = None
         return {"id": plan.id, "duration": plan.duration}
 
+    def set_gripper(self, arm: Arm, opening: float) -> dict[str, Any]:
+        """Open or close ``arm``'s gripper to ``opening`` (0 closed, 1 open).
+
+        The opening ramps at :data:`GRIP_SPEED` while the owner ticks; a move
+        may run at the same time. Stop (:meth:`freeze`) or another source
+        taking the arms ends the ramp where it is.
+        """
+        if arm not in SIDES:
+            raise JogError("Choose the left or right gripper.")
+        if not self._robot.has_arms:
+            raise JogError("The arms are not connected.")
+        if not _finite(opening):
+            raise JogError("The gripper opening must be a number from 0 to 1.")
+        target = min(1.0, max(0.0, float(opening)))
+        with self._lock:
+            if self._command is None:
+                raise JogError("The arms are still starting.")
+            self._grip_target[SIDES.index(arm)] = target
+        return {"arm": arm, "opening": target}
+
+    @property
+    def gripper_moving(self) -> bool:
+        with self._lock:
+            return self._grip_moving_locked()
+
     def go_to_rest(self) -> dict[str, Any]:
         """Move both arms to the rest pose, along the collision-aware path the
         session parks on when it stops. Runs like an executed plan (Stop move
@@ -763,6 +797,79 @@ class JogController:
             self._plans = {}
             self._last_result = None
         return {"id": move.id, "duration": len(trajectory) / self._rate}
+
+    def go_to_joints(self, arm: Arm, joints: Any) -> dict[str, Any]:
+        """Move one arm to joint angles (rad) along a joint-space path kept
+        clear of the body and the other arm, which holds still. Runs like an
+        executed plan (Stop move halts it). Blocking: run off the event loop.
+
+        ``id`` is None when the arm is already there. ``reached`` is False when
+        keeping clear stopped the path short of the angles; ``end`` holds
+        where the arm will stop.
+        """
+        if arm not in ("left", "right"):
+            raise JogError("Choose the left or right arm.")
+        if not self._robot.has_arms:
+            raise JogError("The arms are not connected.")
+        planner = self._require_planner()
+        kin = planner.kinematics
+        idx = planner.indices(arm)
+        target = np.asarray(joints, dtype=np.float64).reshape(-1)
+        if target.shape != (len(idx),) or not np.all(np.isfinite(target)):
+            raise JogError(f"Give {len(idx)} joint angles in radians.")
+        lower, upper = kin.lower[idx], kin.upper[idx]
+        outside = [
+            f"joint {i + 1} ({lower[i]:.2f} to {upper[i]:.2f})"
+            for i in range(len(idx))
+            if not lower[i] - 1e-6 <= target[i] <= upper[i] + 1e-6
+        ]
+        if outside:
+            raise JogError(
+                "These angles are outside the joint limits: " + ", ".join(outside) + "."
+            )
+        with self._lock:
+            if self._execution is not None:
+                raise JogError("A move is already running. Stop it first.")
+        q_now = self.current_q().astype(np.float64)
+        q_to = q_now.copy()
+        q_to[idx] = target
+        if float(np.max(np.abs(q_now - q_to))) <= PARK_TOLERANCE_RAD:
+            return {
+                "id": None,
+                "duration": 0.0,
+                "reached": True,
+                "end": target.tolist(),
+            }
+        kin.set_lift(self.lift_raised())
+        kin.set_gripper(*self._grip)
+        trajectory = planner.joint_trajectory(
+            q_now,
+            q_to,
+            speed=self._arm_speed,
+            rate=self._rate,
+            min_duration=self._min_duration,
+        )
+        end = np.asarray(trajectory[-1], dtype=np.float64)[idx]
+        reached = float(np.max(np.abs(end - target))) <= 2 * PARK_TOLERANCE_RAD
+        with self._lock:
+            if self._execution is not None:
+                raise JogError("A move is already running. Stop it first.")
+            if (
+                self._command is None
+                or float(np.max(np.abs(self._command - q_now)))
+                > PLAN_START_TOLERANCE_RAD
+            ):
+                raise JogError("The arms moved while the path was planned. Try again.")
+            move = _Execution(next_move_id(), arm, trajectory, self._rate)
+            self._execution = move
+            self._plans = {}
+            self._last_result = None
+        return {
+            "id": move.id,
+            "duration": len(trajectory) / self._rate,
+            "reached": reached,
+            "end": end.tolist(),
+        }
 
     def park_trajectory(self) -> list[np.ndarray] | None:
         """The path from the held command to rest, or None when there is none.
@@ -811,6 +918,7 @@ class JogController:
             hold = self._effective_hold_locked(time.monotonic())
             tips = self._tips
             last = self._last_result
+            grip_target = list(self._grip_target)
         jogs = self._jogs
         robot = self._robot
         arms = None
@@ -826,6 +934,7 @@ class JogController:
             "hasArms": robot.has_arms,
             "arms": arms,
             "grip": list(self._grip),
+            "gripTarget": list(grip_target),
             "tips": tips,
             "lift": robot.lift_state(),
             "base": robot.base_state(),
@@ -890,10 +999,27 @@ class JogController:
                     execution.elapsed += min(max(dt, 0.0), 2.0 / execution.rate)
             executing = self._execution is not None
             command = None if self._command is None else self._command.copy()
+            if command is not None and self._grip_moving_locked():
+                self._step_grip_locked(dt)
         if command is None:
             return None
         self._jog_arms(command, None if executing else hold, executing, dt)
         return self.arm_command()
+
+    def _step_grip_locked(self, dt: float) -> None:
+        """Move the commanded gripper openings toward their targets."""
+        step = GRIP_SPEED * min(max(dt, 0.0), 0.1)
+        grip = list(self._grip)
+        for i, target in enumerate(self._grip_target):
+            if target is None:
+                continue
+            delta = target - grip[i]
+            if abs(delta) <= step:
+                grip[i] = target
+                self._grip_target[i] = None
+            else:
+                grip[i] += math.copysign(step, delta)
+        self._grip = (grip[0], grip[1])
 
     def _jog_arms(
         self,

@@ -631,6 +631,11 @@ class TeleopArbiter:
         self._require_arms()
         return self.controller.execute(plan_id)
 
+    def set_gripper(self, arm: Arm, opening: float) -> dict[str, Any]:
+        """Open or close a gripper (see :meth:`JogController.set_gripper`)."""
+        self._require_arms()
+        return self.controller.set_gripper(arm, opening)
+
     def go_to_rest(self) -> dict[str, Any]:
         """Move both arms to rest (see :meth:`JogController.go_to_rest`).
 

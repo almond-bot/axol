@@ -115,6 +115,7 @@
             ]
           },
           "guides/diagnostics-dashboard",
+          "guides/agent",
           "guides/axol-calibration",
           "guides/vr-interface",
           "guides/quest-over-usb",

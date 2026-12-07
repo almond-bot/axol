@@ -51,6 +51,7 @@ describe("AppShell", () => {
       "Request data",
       "Request teleoperator",
       "Settings",
+      "Agent",
       "Diagnostics",
       "Logs",
     ])
