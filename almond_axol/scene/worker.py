@@ -114,6 +114,9 @@ from .history import RobotHistory, load_scene, pose_distance, save_scene
 from .posing import (
     HEAD_SLOT,
     SIM_WRIST_LINKS,
+    STALE_S,
+    STEADY_MPS,
+    STEADY_RADPS,
     TORSO_LINK,
     RobotPoser,
     camera_link,
@@ -130,6 +133,11 @@ _logger = logging.getLogger(__name__)
 HEAD_RANGE = (0.3, 4.0)
 NANO_RANGE = (0.1, 1.2)
 DEFAULT_FPS = 3.0
+# A camera moving faster than STEADY_MPS / STEADY_RADPS fuses only this far
+# (m): at 1 rad/s, 5 ms of timing error moves a point 1 cm at 2 m.
+MOVING_RANGE_M = 2.0
+# Frames held while their pose arrives (lidar poses come ~0.1-0.2 s late).
+QUEUE_LEN = 8
 # Points this far below the fitted floor are dropped (m): stereo noise only.
 FLOOR_GUARD_M = 0.04
 INSERT_W = INSERT_RAYS[0]
@@ -176,7 +184,7 @@ class EngineOptions:
     """Scene file loaded at start and written at stop (None: no autosave)."""
     threads: int = 2
     """OpenCV threads in the worker."""
-    stale_s: float = 0.3
+    stale_s: float = STALE_S
     fine: bool = True
     """Also fuse ``voxel / 2`` cells near the grippers (SCN1 LOD -1,
     :mod:`almond_axol.scene.fine`)."""
@@ -201,8 +209,9 @@ class _Cam:
     stereo: Any = None
     sdk: Any = None
     sim: Any = None
-    pending: tuple[Any, ...] | None = None
+    queue: deque = field(default_factory=lambda: deque(maxlen=QUEUE_LEN))
     last_t: float = -math.inf
+    fuse_range: float = 4.0
     next_poll: float = 0.0
     fused: deque = field(default_factory=lambda: deque(maxlen=64))
     skipped: dict = field(default_factory=lambda: {"moving": 0, "stale": 0})
@@ -378,18 +387,22 @@ class SceneEngine:
         if now >= cam.next_poll:
             cam.next_poll = now + 1.0 / (2.0 * max(cam.fps_target, 0.5))
             pair = self._read_depth(cam) if sdk else self._read_pair(cam)
-            if pair is not None and pair[2] > cam.last_t:
-                cam.pending = pair
-        if cam.pending is None:
-            return 0
-        left, right, t = cam.pending
-        verdict = self._judge(cam, t, now)
-        if verdict is None:
-            return 0
-        cam.pending = None
-        cam.last_t = t
-        if verdict[0] != "ok":
-            return 0
+            newest = cam.queue[-1][2] if cam.queue else cam.last_t
+            if pair is not None and pair[2] > newest:
+                cam.queue.append(pair)
+        # Oldest first: a frame waiting for its pose (the lidar's comes late)
+        # is never replaced by a newer frame that would wait even longer.
+        while True:
+            if not cam.queue:
+                return 0
+            left, right, t = cam.queue[0]
+            verdict = self._judge(cam, t, now)
+            if verdict is None:
+                return 0
+            cam.queue.popleft()
+            cam.last_t = t
+            if verdict[0] == "ok":
+                break
         if sdk:
             # ``left`` is the depth map, ``right`` its rectified RGB eye.
             frame = self._sdk_for(cam).frame(cam.slot, t, left, right, cam.sdk_K)
@@ -586,6 +599,9 @@ class SceneEngine:
                     if lin > ODOM_CLEAR_M or ang > ODOM_CLEAR_RAD:
                         self.reset()
                 self._odom_anchor = base.T_world_base
+        lin, ang = fp.speed
+        steady = lin <= STEADY_MPS and ang <= STEADY_RADPS
+        cam.fuse_range = cam.max_range if steady else min(cam.max_range, MOVING_RANGE_M)
         self._mark(cam, "ok", now)
         return ("ok", fp.T_world_cam)
 
@@ -610,7 +626,7 @@ class SceneEngine:
             T_world_cam,
             frame.t - self.t0,
             min_range=cam.min_range,
-            max_range=cam.max_range,
+            max_range=cam.fuse_range,
         )
         if self.fine is not None:
             fine_start = time.perf_counter()
@@ -624,7 +640,7 @@ class SceneEngine:
                 T_world_cam,
                 frame.t - self.t0,
                 min_range=cam.min_range,
-                max_range=cam.max_range,
+                max_range=cam.fuse_range,
             )
             self.fine.review(self.scene)
             self._last_fine_ms = (time.perf_counter() - fine_start) * 1e3

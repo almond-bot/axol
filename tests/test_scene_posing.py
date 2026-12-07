@@ -19,6 +19,7 @@ from almond_axol.scene.history import (
     save_scene,
 )
 from almond_axol.scene.posing import (
+    MAX_SPEED_MPS,
     NO_WRIST_LINK,
     SIM_WRIST_LINKS,
     RobotPoser,
@@ -244,12 +245,18 @@ def test_frame_verdicts() -> None:
         fp.T_world_cam, poser.base_from(link, lift_raised=0.5), atol=1e-12
     )
     # Too old by the time it is processed.
-    assert pose_frame(poser, still, link, 1.0, now=1.5).verdict == "stale"
+    assert pose_frame(poser, still, link, 1.0, now=1.6).verdict == "stale"
     # The samples after the frame haven't arrived yet.
     assert pose_frame(poser, still, link, 1.97, now=2.0).verdict == "wait"
-    # The lift moving 0.5 of its travel per second moves the camera 0.3 m/s.
-    moving = _jelly_history(rate=0.5)
-    assert pose_frame(poser, moving, link, 1.0, now=1.1).verdict == "moving"
+    # The lift moving 2x its travel per second moves the camera 1.2 m/s.
+    # (At 0.1 s, while the lift is still inside its travel.)
+    moving = _jelly_history(rate=2.0)
+    fast = pose_frame(poser, moving, link, 0.1, now=0.2)
+    assert fast.verdict == "moving" and fast.speed[0] > MAX_SPEED_MPS
+    # 0.5 of the travel per second (0.3 m/s) is fused, and says how fast.
+    driving = pose_frame(poser, _jelly_history(rate=0.5), link, 0.5, now=0.6)
+    assert driving.verdict == "ok"
+    assert driving.speed[0] == pytest.approx(0.3, abs=0.05)
     # A slow lift is fine.
     slow = _jelly_history(rate=0.1)
     assert pose_frame(poser, slow, link, 1.0, now=1.1).verdict == "ok"

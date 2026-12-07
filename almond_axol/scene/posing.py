@@ -56,9 +56,14 @@ SIM_WRIST_LINKS: dict[str, str] = {
 TORSO_LINK = "root"
 
 WINDOW_S = 0.05
-MAX_SPEED_MPS = 0.15
-MAX_SPEED_RADPS = 0.5
-STALE_S = 0.3
+# Faster than this, a frame is skipped. Jelly drives at up to 0.7 m/s.
+MAX_SPEED_MPS = 0.8
+MAX_SPEED_RADPS = 1.0
+# Up to this speed a frame is fused at the camera's full range; faster, the
+# worker shortens the range so a small timing error stays a small error.
+STEADY_MPS = 0.15
+STEADY_RADPS = 0.3
+STALE_S = 0.5
 
 NO_WRIST_LINK = "Depth from wrist cameras isn't available on this robot model."
 NO_CAMERA_LINK = "This robot model doesn't say where this camera is mounted."
@@ -315,6 +320,8 @@ class FramePose:
     verdict: Verdict
     T_world_cam: np.ndarray | None = None
     base_source: str = "fixed"
+    speed: tuple[float, float] = (0.0, 0.0)
+    """The camera's ``(m/s, rad/s)`` around the frame."""
 
 
 def pose_at(
@@ -363,6 +370,7 @@ def pose_frame(
             return FramePose("stale", base_source=source)
         poses.append(T)
     lin, ang = pose_distance(poses[0], poses[2])
-    if lin / (2 * window) > MAX_SPEED_MPS or ang / (2 * window) > MAX_SPEED_RADPS:
-        return FramePose("moving", base_source=source)
-    return FramePose("ok", poses[1], source)
+    speed = (lin / (2 * window), ang / (2 * window))
+    if speed[0] > MAX_SPEED_MPS or speed[1] > MAX_SPEED_RADPS:
+        return FramePose("moving", base_source=source, speed=speed)
+    return FramePose("ok", poses[1], source, speed)

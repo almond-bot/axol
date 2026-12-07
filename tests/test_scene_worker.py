@@ -278,7 +278,7 @@ def test_frames_from_a_moving_camera_are_skipped() -> None:
 
     def ramp(seconds: float) -> None:
         for _ in range(round(seconds / 0.1)):
-            rig.lift = (rig.lift + 0.06) % 1.0  # 0.6 of the travel per second
+            rig.lift = (rig.lift + 0.15) % 1.0  # 1.5x the travel per second
             rig.run(0.1)
 
     ramp(2.0)
@@ -445,6 +445,104 @@ def test_stereo_pairs_from_shared_memory_reach_the_scene(
     hit = rig.engine.pick(*_look_at_table(rig))
     assert hit is not None
     assert hit.point[2] == pytest.approx(TABLE_HEIGHT, abs=0.05)
+
+
+def _pair_rig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: dict
+) -> SceneEngine:
+    """A SceneEngine reading a 10 Hz stereo pair of the tabletop off ``clock``."""
+    fx_full = 480.0 / np.tan(np.radians(50.0))
+    (tmp_path / "SN1234.conf").write_text(_SVGA_CONF.format(fx=fx_full))
+    world = WorldRenderer(tabletop_world())
+    poser = RobotPoser.from_urdf(JELLY)
+    T_cam = poser.base_from(HEAD, lift_raised=1.0)
+    K = pinhole(640, 400, 100.0)
+    shift = np.eye(4)
+    shift[0, 3] = 0.05
+    _d, left = world.render(T_cam, K, 640, 400)
+    _d, right = world.render(T_cam @ shift, K, 640, 400)
+    right = cv2.cvtColor(right, cv2.COLOR_RGB2GRAY)
+
+    class FakeReader:
+        def __init__(self, meta: dict) -> None:
+            pass
+
+        def read_latest(self) -> tuple[np.ndarray, np.ndarray, float]:
+            # A frame every 100 ms, readable 30 ms after it was taken.
+            return left, right, float(np.floor((clock["now"] - 0.03) * 10) / 10)
+
+        def close(self) -> None:
+            pass
+
+    import almond_axol.video.depth_frames as depth_frames
+
+    monkeypatch.setattr(depth_frames, "StereoPairReader", FakeReader)
+    engine = SceneEngine(
+        poser,
+        EngineOptions(backend="sgbm", calib_dir=str(tmp_path), depth_scale=1.0),
+        lods=(0, 1),
+        clock=lambda: clock["now"],
+    )
+    spec = DepthSourceSpec(
+        "overhead", 1234, "ZED X Mini", "stereo-shm", {"fps": 10}, "SVGA"
+    )
+    engine.set_sources([spec])
+    return engine
+
+
+def test_late_jittery_lidar_poses_keep_the_full_frame_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Lidar poses: one per 100 ms scan, stamped mid-scan, published 200 ms
+    # later, with a few mm of jitter on a parked base. Each frame waits for
+    # the pose after it; a newer frame must not take its place.
+    clock = {"now": 100.0}
+    engine = _pair_rig(tmp_path, monkeypatch, clock)
+    rng = np.random.default_rng(0)
+    seq, fused, late = 0, 0, []
+    for i in range(400):
+        now = clock["now"]
+        seq += 1
+        joints = (JointSample(seq, now, np.zeros(8), np.zeros(8), 1.0),)
+        if i % 10 == 0:
+            T = np.eye(4)
+            T[:2, 3] = rng.normal(0.0, 0.003, 2)
+            late.append((now - 0.05, now + 0.15, T))
+        base = []
+        for stamp, due, T in [s for s in late if s[1] <= now]:
+            seq += 1
+            base.append(BaseSample(seq, stamp, T, "lidar", 1))
+        late = [s for s in late if s[1] > now]
+        engine.feed(FeedBatch(joints, tuple(base)))
+        fused += engine.step()
+        clock["now"] = round(now + 0.01, 3)
+    assert fused >= 36
+    assert engine.status()["cameras"][0]["fps"] > 9
+
+
+def test_frames_fuse_while_driving_at_a_shorter_range() -> None:
+    rig = Rig([sim_spec("overhead", world="tabletop")])
+
+    def driving(t: float) -> tuple[np.ndarray, str, int]:
+        T = np.eye(4)
+        T[0, 3] = 0.5 * (t - 100.0)  # 0.5 m/s, Jelly's driving speed
+        return T, "lidar", 1
+
+    rig.base = driving
+    assert rig.run(2.0) > 0
+    assert rig.engine.status()["cameras"][0]["skipped"]["moving"] == 0
+    cam = next(iter(rig.engine.cams.values()))
+    assert cam.fuse_range == pytest.approx(worker_mod.MOVING_RANGE_M)
+
+    # Too fast to place: skipped.
+    rig.base = lambda t: (driving(t * 3.0 - 200.0)[0], "lidar", 1)
+    rig.run(1.0)
+    assert rig.engine.status()["cameras"][0]["skipped"]["moving"] > 0
+
+    # Parked again: the full range.
+    rig.base = lambda t: (np.eye(4), "lidar", 1)
+    rig.run(1.0)
+    assert cam.fuse_range == pytest.approx(cam.max_range)
 
 
 def test_a_missing_calibration_file_says_so(
