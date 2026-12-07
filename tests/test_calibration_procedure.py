@@ -676,15 +676,25 @@ class ProcedureTest(unittest.TestCase):
 
 
 class JudgeTest(unittest.TestCase):
-    def test_arm_accuracy_is_reported_by_default(self) -> None:
+    def test_arm_accuracy_is_judged_at_10_mm_and_5_deg_by_default(self) -> None:
+        from almond_axol.camera_calibration.checks import ProcedureLimits
+
+        limits = ProcedureLimits()
+        self.assertEqual(limits.arm_translation_rmse_mm, 10.0)
+        self.assertEqual(limits.arm_rotation_rmse_deg, 5.0)
+
+    def test_arm_accuracy_without_limits_is_reported(self) -> None:
         from almond_axol.camera_calibration.checks import (
             ProcedureLimits,
             arm_accuracy_report,
             arm_stats,
         )
 
+        unjudged = ProcedureLimits(
+            arm_translation_rmse_mm=None, arm_rotation_rmse_deg=None
+        )
         checks, block = arm_accuracy_report(
-            ProcedureLimits(),
+            unjudged,
             {
                 "left": arm_stats("left_tcp", [2.0] * 12, [0.4] * 12),
                 "right": arm_stats("right_tcp", [40.0] * 3, [9.0] * 3),
@@ -697,7 +707,11 @@ class JudgeTest(unittest.TestCase):
         self.assertIsNone(block["limits"]["translation_rmse_mm"])
         self.assertAlmostEqual(block["results"]["right"]["translation_rmse_mm"], 40.0)
         # Nothing measured and nothing to judge: no result.
-        self.assertEqual(arm_accuracy_report(ProcedureLimits(), {})[1]["result"], "")
+        self.assertEqual(arm_accuracy_report(unjudged, {})[1]["result"], "")
+        # A set limit with no arm measured fails.
+        self.assertEqual(
+            arm_accuracy_report(ProcedureLimits(), {})[1]["result"], "FAIL"
+        )
 
     def test_the_arm_accuracy_limits(self) -> None:
         from almond_axol.camera_calibration.checks import (
@@ -731,7 +745,7 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(len(checks), 4)
         # A limit on one error judges that one only.
         checks, block = arm_accuracy_report(
-            ProcedureLimits(arm_translation_rmse_mm=10.0),
+            ProcedureLimits(arm_translation_rmse_mm=10.0, arm_rotation_rmse_deg=None),
             {"left": arm_stats("left_tcp", [2.0] * 12, [9.0] * 12)},
         )
         self.assertEqual([c.passed for c in checks], [True, None])
@@ -786,10 +800,31 @@ class JudgeTest(unittest.TestCase):
         )
         failed = {(c.name, c.camera) for c in bad.checks if c.passed is False}
         self.assertIn(("reprojection median", "head_left"), failed)
-        # The wrist cameras, seen through the arm joints, have wider limits.
+        # The wrist cameras, seen through the arm joints, are reported.
         self.assertNotIn(("reprojection median", "left_wrist"), failed)
+        wrist_checks = {c.name: c for c in bad.checks if c.camera == "left_wrist"}
+        self.assertIsNone(wrist_checks["reprojection median"].passed)
+        self.assertIsNone(wrist_checks["reprojection p95"].passed)
+        # So is each mount's repeatability, unless its limits are set.
+        self.assertNotIn(("repeatability: translation", "head pair"), failed)
+        strict = judge(
+            ProcedureLimits(repeat_deg=0.5, repeat_mm=2.5),
+            errors_b={c: good for c in cameras},
+            counts_a={c: views for c in cameras},
+            counts_b={c: views for c in cameras},
+            cross_a=pair,
+            cross_b=pair,
+            mounts_a=mounts,
+            mounts_b={"head": _pose(np.eye(3), [0.004, 0, 0])},
+            cad=mounts,
+            cameras=cameras,
+        )
+        self.assertIn(
+            ("repeatability: translation", "head pair"),
+            {(c.name, c.camera) for c in strict.checks if c.passed is False},
+        )
         wrist = judge(
-            ProcedureLimits(),
+            ProcedureLimits(wrist_median_px=2.0, wrist_p95_px=6.0),
             errors_b={
                 "left_wrist": {
                     **good,
@@ -841,8 +876,68 @@ class JudgeTest(unittest.TestCase):
         self.assertFalse(checks["joint offset: elbow"].passed)
         self.assertEqual(checks["joint offset: elbow"].value, "+6.00 deg")
         self.assertIn(("distinct poses A / B", "left_wrist"), failed)
-        self.assertIn(("repeatability: translation", "head pair"), failed)
         self.assertFalse(bad.passed)
+
+    def test_the_head_is_judged_on_its_hand_held_views(self) -> None:
+        from almond_axol.camera_calibration.checks import ProcedureLimits, judge
+
+        def stats(median: float, p95: float, views: int) -> dict:
+            return {
+                "median_px": median,
+                "p95_px": p95,
+                "within_3px": 1.0,
+                "edge_p95_px": 1.0,
+                "edge_corners": 50,
+                "rms_px": median,
+                "views": views,
+            }
+
+        # Clean hand-held views, and table views that carry the arms' error.
+        errors = {
+            "head_left": {
+                **stats(0.4, 2.4, 200),
+                "by_phase": {
+                    "head": stats(0.3, 0.7, 160),
+                    "table": stats(1.2, 3.5, 40),
+                },
+            }
+        }
+        views = {
+            "distinct_poses": 22,
+            "tilted_views": 6,
+            "coverage_cells": 14,
+            "quadrants": 4,
+        }
+        pair = {"simultaneous_views": 12, "cross_median_px": 0.4, "cross_p95_px": 1.2}
+        mounts = {"head": np.eye(4)}
+
+        def head_checks(limits: ProcedureLimits) -> dict:
+            outcome = judge(
+                limits,
+                errors_b=errors,
+                counts_a={"head_left": views},
+                counts_b={"head_left": views},
+                cross_a=pair,
+                cross_b=pair,
+                mounts_a=mounts,
+                mounts_b=mounts,
+                cad=mounts,
+                cameras=["head_left"],
+            )
+            return {c.name: c for c in outcome.checks if c.camera == "head_left"}
+
+        checks = head_checks(ProcedureLimits())
+        self.assertTrue(checks["reprojection p95"].passed)
+        self.assertEqual(
+            checks["reprojection p95"].value, "0.700 px (160 hand-held views)"
+        )
+        table = checks["reprojection on the table, through the arms"]
+        self.assertIsNone(table.passed)
+        self.assertEqual(table.value, "median 1.200 px, p95 3.500 px (40 views)")
+        # head_table_views judges every view, the table views included.
+        checks = head_checks(ProcedureLimits(head_table_views=True))
+        self.assertFalse(checks["reprojection p95"].passed)
+        self.assertNotIn("reprojection on the table, through the arms", checks)
 
     def test_the_factory_intrinsics_check(self) -> None:
         import json

@@ -2919,8 +2919,8 @@ class SyntheticCalibrationTest(unittest.TestCase):
         self.assertTrue(calibration.joint_offsets)
         self.assertLessEqual(set(calibration.joint_offsets), arm)
         self.assertIn("board", doc)
-        # The arm accuracy, per arm at its tool point, measured with no limit.
-        self.assertEqual(calibration.arm_accuracy, "MEASURED")
+        # The arm accuracy, per arm at its tool point, judged at the defaults.
+        self.assertEqual(calibration.arm_accuracy, "PASS")
         results = calibration.arm_accuracy_block["results"]
         self.assertEqual(set(results), {"left", "right"})
         self.assertEqual(results["left"]["measurement_point"], "left_tcp")

@@ -58,13 +58,19 @@ class ProcedureLimits:
     p95_px: float = 2.0
     within_3px: float = 0.95
     edge_p95_px: float = 5.0
-    # The wrist cameras' views are predicted through the arm joints, so their
-    # errors carry the arm's pose error (a few tenths of a degree), not only
-    # the lens: they get their own median and p95, and their corners within
-    # 3 px and edge-region p95 are reported, not judged. The factory
-    # intrinsics check holds each lens to the limits above.
-    wrist_median_px: float = 2.0
-    wrist_p95_px: float = 6.0
+    # Anything placed through the arm joints carries the arm's pose error
+    # (millimetres, not a fraction of a pixel's worth), so the arm accuracy
+    # limits below judge it, and its pixel errors are reported:
+    # - the wrist cameras' views: their median and p95 are judged only when
+    #   these limits are set; corners within 3 px and edge-region p95 are
+    #   always reported;
+    # - the head camera's views of the board on the table, which the arms
+    #   place: the head's pixel limits above judge only the views of the
+    #   board held in front of it, unless head_table_views is set.
+    # The factory intrinsics check holds each lens to the limits above.
+    wrist_median_px: float | None = None
+    wrist_p95_px: float | None = None
+    head_table_views: bool = False
     cross_median_px: float = 1.5
     cross_p95_px: float = 5.0
     distinct_a: int = 20
@@ -73,8 +79,11 @@ class ProcedureLimits:
     simultaneous_b: int = 10
     tilted: int = 4
     coverage_cells: int = 12
-    repeat_deg: float = 0.5
-    repeat_mm: float = 2.5
+    # Each camera mount fitted on A against B fitted on its own. Every mount
+    # is placed through the arms (the head's through the board the arms
+    # place), so this is reported, and judged only when these are set.
+    repeat_deg: float | None = None
+    repeat_mm: float | None = None
     repeat_baseline_pct: float = 2.0
     # A sanity bound on the fit (not in the procedure): far from CAD means a
     # loose mount or a bad view, not a real offset.
@@ -85,10 +94,10 @@ class ProcedureLimits:
     max_joint_offset_deg: float = 5.0
     # Arm accuracy (see arm_accuracy): the RMS distance between each arm's
     # tool point from its joints and where the head camera measures it.
-    # Reported, not judged, unless a limit is set; arm_samples is the fewest
-    # wrist views a judged arm needs.
-    arm_translation_rmse_mm: float | None = None
-    arm_rotation_rmse_deg: float | None = None
+    # None reports it without judging; arm_samples is the fewest wrist views
+    # a judged arm needs.
+    arm_translation_rmse_mm: float | None = 10.0
+    arm_rotation_rmse_deg: float | None = 5.0
     arm_samples: int = 10
 
 
@@ -262,7 +271,10 @@ def placements(
 def camera_errors(
     rig: Rig, recording: Recording, board: Board, places: Mapping[int, np.ndarray]
 ) -> dict[str, dict[str, Any]]:
-    """Per camera: corner errors on this recording with the locked values."""
+    """Per camera: corner errors on this recording with the locked values,
+    over all its views and, under ``by_phase``, over each kind of view
+    (``table``: the board on the table; ``head``: the board held in front of
+    the head)."""
     out: dict[str, dict[str, Any]] = {}
     for key, frames in recording.frames.items():
         lens = recording.lenses.get(key)
@@ -271,6 +283,8 @@ def camera_errors(
         errors: list[np.ndarray] = []
         edge: list[np.ndarray] = []
         kinds = {"table": 0, "head": 0}
+        phase_errors: dict[str, list[np.ndarray]] = {"table": [], "head": []}
+        phase_edge: dict[str, list[np.ndarray]] = {"table": [], "head": []}
         for frame in frames:
             pts = board.points[frame.detection.ids]
             if frame.phase == "table":
@@ -284,20 +298,36 @@ def camera_errors(
                     continue
                 px = lens.project(pts @ pose[:3, :3].T + pose[:3, 3])
             e = np.linalg.norm(px - frame.detection.pixels, axis=1)
+            on_edge = e[in_edge(frame.detection.pixels, lens.width, lens.height)]
             errors.append(e)
-            edge.append(e[in_edge(frame.detection.pixels, lens.width, lens.height)])
+            edge.append(on_edge)
             kinds[frame.phase] += 1
-        all_e = np.concatenate(errors) if errors else np.zeros(0)
-        edge_e = np.concatenate(edge) if edge else np.zeros(0)
-        stats = _stats(all_e)
-        stats["edge_corners"] = int(len(edge_e))
-        stats["edge_p95_px"] = (
-            float(np.percentile(edge_e, 95)) if len(edge_e) else math.nan
-        )
+            phase_errors[frame.phase].append(e)
+            phase_edge[frame.phase].append(on_edge)
+        stats = _error_stats(errors, edge)
         stats["table_views"] = kinds["table"]
         stats["head_views"] = kinds["head"]
+        stats["by_phase"] = {
+            phase: {
+                **_error_stats(phase_errors[phase], phase_edge[phase]),
+                "views": kinds[phase],
+            }
+            for phase in ("head", "table")
+        }
         out[key] = stats
     return out
+
+
+def _error_stats(
+    errors: list[np.ndarray], edge: list[np.ndarray]
+) -> dict[str, float | int]:
+    """:func:`_stats` over a list of per-view errors, plus edge-region p95."""
+    all_e = np.concatenate(errors) if errors else np.zeros(0)
+    edge_e = np.concatenate(edge) if edge else np.zeros(0)
+    stats: dict[str, float | int] = dict(_stats(all_e))
+    stats["edge_corners"] = int(len(edge_e))
+    stats["edge_p95_px"] = float(np.percentile(edge_e, 95)) if len(edge_e) else math.nan
+    return stats
 
 
 def view_pose(lens: Lens, points: np.ndarray, pixels: np.ndarray) -> np.ndarray | None:
@@ -487,30 +517,32 @@ def judge(
         a = counts_a.get(key, {})
         b = counts_b.get(key, {})
 
-        def num(x: Any) -> float:
-            return float(x) if x is not None else math.nan
-
+        # Views placed through the arm joints are reported, not judged by the
+        # pixel limits (see ProcedureLimits.wrist_median_px).
+        wrist = key in WRIST_CAMERAS
+        phases = e.get("by_phase") or {}
+        held_only = not wrist and not L.head_table_views and bool(phases)
+        judged = phases.get("head", {}) if held_only else e
         med, p95, w3, edge, rms = (
-            num(e.get(k))
+            _num(judged.get(k))
             for k in ("median_px", "p95_px", "within_3px", "edge_p95_px", "rms_px")
         )
-        # Through the arm joints (see ProcedureLimits.wrist_median_px).
-        wrist = key in WRIST_CAMERAS
+        basis = f" ({judged.get('views', 0)} hand-held views)" if held_only else ""
         max_median = L.wrist_median_px if wrist else L.median_px
         max_p95 = L.wrist_p95_px if wrist else L.p95_px
         out.add(
             "reprojection median",
             key,
-            f"{med:.3f} px",
-            f"<= {max_median} px",
-            med <= max_median,
+            f"{med:.3f} px{basis}",
+            "report" if max_median is None else f"<= {max_median} px",
+            None if max_median is None else med <= max_median,
         )
         out.add(
             "reprojection p95",
             key,
-            f"{p95:.3f} px",
-            f"<= {max_p95} px",
-            p95 <= max_p95,
+            f"{p95:.3f} px{basis}",
+            "report" if max_p95 is None else f"<= {max_p95} px",
+            None if max_p95 is None else p95 <= max_p95,
         )
         out.add(
             "corners within 3 px",
@@ -522,11 +554,24 @@ def judge(
         out.add(
             "edge-region p95",
             key,
-            f"{edge:.3f} px ({e.get('edge_corners', 0)} corners)",
+            f"{edge:.3f} px ({judged.get('edge_corners', 0)} corners)",
             "report" if wrist else f"<= {L.edge_p95_px} px",
-            None if wrist else bool(e.get("edge_corners")) and edge <= L.edge_p95_px,
+            None
+            if wrist
+            else bool(judged.get("edge_corners")) and edge <= L.edge_p95_px,
         )
         out.add("reprojection RMS", key, f"{rms:.3f} px", "report", None)
+        table = phases.get("table", {})
+        if held_only and table.get("views"):
+            out.add(
+                "reprojection on the table, through the arms",
+                key,
+                f"median {_num(table.get('median_px')):.3f} px, "
+                f"p95 {_num(table.get('p95_px')):.3f} px "
+                f"({table['views']} views)",
+                "report",
+                None,
+            )
         da, db = int(a.get("distinct_poses", 0)), int(b.get("distinct_poses", 0))
         out.add(
             "distinct poses A / B",
@@ -593,15 +638,15 @@ def judge(
                 "repeatability: rotation",
                 label,
                 f"{deg:.3f} deg",
-                f"<= {L.repeat_deg} deg",
-                deg <= L.repeat_deg,
+                "report" if L.repeat_deg is None else f"<= {L.repeat_deg} deg",
+                None if L.repeat_deg is None else deg <= L.repeat_deg,
             )
             out.add(
                 "repeatability: translation",
                 label,
                 f"{mm:.2f} mm",
-                f"<= {L.repeat_mm} mm",
-                mm <= L.repeat_mm,
+                "report" if L.repeat_mm is None else f"<= {L.repeat_mm} mm",
+                None if L.repeat_mm is None else mm <= L.repeat_mm,
             )
         else:
             out.add(
@@ -644,6 +689,10 @@ def judge(
             abs(deg) <= L.max_joint_offset_deg,
         )
     return out
+
+
+def _num(x: Any) -> float:
+    return float(x) if x is not None else math.nan
 
 
 def _finite(value: Any, digits: int = 4) -> float | None:
