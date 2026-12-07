@@ -44,11 +44,11 @@ class TestScn1(unittest.TestCase):
         buf = encode_chunk(7, (-3, 4, -32768), 1, 99, [5], [[1, 2, 3]], [42])
         self.assertEqual(len(buf), HEADER_SIZE + 7)
         self.assertEqual(buf[:4], MAGIC)
-        epoch, flags, cx, cy, cz, lod, pad, version, n = struct.unpack_from(
-            "<IIhhhBBII", buf, 4
+        epoch, flags, cx, cy, cz, lod, sub, version, n = struct.unpack_from(
+            "<IIhhhbBII", buf, 4
         )
         self.assertEqual((epoch, flags, cx, cy, cz), (7, 0, -3, 4, -32768))
-        self.assertEqual((lod, pad, version, n), (1, 0, 99, 1))
+        self.assertEqual((lod, sub, version, n), (1, 0, 99, 1))
         self.assertEqual(struct.unpack_from("<H", buf, 28)[0], 5)
         self.assertEqual(buf[30:33], bytes([1, 2, 3]))
         self.assertEqual(struct.unpack_from("<H", buf, 33)[0], 42)
@@ -219,6 +219,43 @@ class TestScn1(unittest.TestCase):
         self.assertEqual(protocol.side(0), 32)
         self.assertEqual(protocol.side(1), 16)
         self.assertAlmostEqual(protocol.cell_size(1), 0.04)
+
+    def test_fine_level_octants(self) -> None:
+        # LOD -1: one octant of a chunk, 32^3 cells of 1 cm.
+        self.assertEqual(protocol.side(-1), 32)
+        self.assertAlmostEqual(protocol.cell_size(-1), 0.01)
+        idx = xyz_to_idx([[0, 0, 0], [31, 31, 31]], -1)
+        buf = encode_chunk(5, (1, 0, -1), -1, 9, idx, [[1, 2, 3]] * 2, [4, 5], sub=6)
+        # The lod byte is signed (0xFF); the old pad byte holds the octant.
+        self.assertEqual(buf[18:20], bytes([0xFF, 6]))
+        c = decode_chunk(buf)
+        self.assertEqual((c.lod, c.sub, c.key, c.n), (-1, 6, (1, 0, -1), 2))
+        # Octant 6 = (0, 1, 1): +0.32 m in y and z from the chunk's corner.
+        corner = np.array([0.64, 0.32, -0.64 + 0.32])
+        np.testing.assert_allclose(chunk_origin(1, 0, -1, -1, sub=6), corner)
+        np.testing.assert_allclose(
+            chunk_points(c), [corner + 0.005, corner + 0.315], atol=1e-6
+        )
+        d = decode_chunk(encode_delete(5, (1, 0, -1), -1, 0, sub=3))
+        self.assertTrue(d.delete_chunk and d.lod == -1 and d.sub == 3)
+        # LOD 0 and 1 messages are unchanged: octant byte 0.
+        self.assertEqual(encode_chunk(1, (0, 0, 0), 0, 1, [0], [[0] * 3], [0])[19], 0)
+
+    def test_fine_level_rejects_bad_octants(self) -> None:
+        with self.assertRaises(ValueError):
+            encode_chunk(1, (0, 0, 0), 0, 1, [], [], [], sub=1)
+        with self.assertRaises(ValueError):
+            encode_chunk(1, (0, 0, 0), -1, 1, [], [], [], sub=8)
+        with self.assertRaises(ValueError):
+            encode_chunk(1, (0, 0, 0), -2, 1, [], [], [])
+        good = encode_chunk(1, (0, 0, 0), 0, 1, [0], [[0] * 3], [0])
+        for name, buf in {
+            "octant at lod 0": good[:19] + bytes([3]) + good[20:],
+            "octant 8": good[:18] + bytes([0xFF, 8]) + good[20:],
+            "lod -2": good[:18] + bytes([0xFE]) + good[19:],
+        }.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                decode_chunk(buf)
 
 
 def _spec(slot: str, serial: int = 1) -> DepthSourceSpec:

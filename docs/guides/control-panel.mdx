@@ -411,6 +411,8 @@ With a depth camera streaming, the **Scene** layer shows a 3D model of what is a
 
 The scene grows as the cameras look around. Where something moves, the scene replaces it with what the cameras see now.
 
+The scene is built from 2 cm cells. Around the grippers, it uses 1 cm cells, so small objects keep their shape. This finer detail reaches about 25 cm from each gripper and up to 1.2 m from the head camera. Zoom out far and the page shows 4 cm cells instead.
+
 | Control | What it does |
 |---|---|
 | **Scene age** | **Live** shows only what the cameras see now. **Last minute** adds what they saw in the last minute. **All** shows everything. Older parts look darker. |

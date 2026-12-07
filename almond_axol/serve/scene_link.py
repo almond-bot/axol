@@ -9,7 +9,7 @@ viewer's level of detail, point budget and byte rate.
 
 Sockets: ``/api/scene/ws`` on the panel port and ``/scene/ws`` on the VR port
 (:func:`almond_axol.serve.sockets.scene_socket`). The query may set the
-starting view: ``?lod=1&budget=300000&focus=x,y,z``.
+starting view: ``?lod=1&budget=300000&focus=x,y,z&fine=1``.
 
 Server to client
 ────────────────
@@ -23,11 +23,28 @@ Server to client
   second while the worker reports camera poses, and ``pick`` replies. Their
   fields are in the plan's section 3.3 and ``web/app/src/lib/scene-protocol.ts``.
 
+Fine level
+──────────
+When the worker keeps 1 cm cells near the grippers (the status's
+``fineVoxel``), a viewer that asks for them (``"fine": true``) gets each
+chunk as its coarse cells (LOD 0 or 1) with the fine octants' cells left out,
+plus those octants as LOD -1 messages (the rules are in
+:mod:`almond_axol.scene.protocol`). A viewer that doesn't ask gets the stream
+it always got. Fine cells count against the viewer's point budget and byte
+rate like any other. For one chunk, new or changed octants go out before the
+coarse cells that leave them out, and dropped octants after the coarse cells
+that fill them back in, so the viewer never shows a hole there.
+
+Chunk versions are the hub's own revisions, increasing per chunk across both
+kinds of viewer, so a viewer that turns the fine level on or off never gets a
+version older than one it holds.
+
 Client to server
 ────────────────
-* ``{"type": "view", "lod": 0|1, "budget": points, "focus": [x, y, z]}``.
-  Any field may be left out to keep its value. A new LOD resends each chunk
-  at that LOD (each chunk message replaces the chunk, so there is no gap).
+* ``{"type": "view", "lod": 0|1, "budget": points, "focus": [x, y, z],
+  "fine": bool}``. Any field may be left out to keep its value. A new LOD
+  resends each chunk at that LOD (each chunk message replaces the chunk, so
+  there is no gap).
 * ``{"type": "pick", "seq", "origin": [3], "dir": [3]}``. One pick runs at a
   time per viewer; a newer pick waiting behind it replaces an older waiting
   one, which gets no reply.
@@ -74,12 +91,14 @@ serialized with the rest by a lock).
     :func:`almond_axol.scene.feed.read_batch` returns them.
 ``take_updates() -> list[bytes]``
     SCN1 messages at LOD 0 for chunks that changed since the last call,
-    oldest first. Must not block. A message with
-    ``FLAG_DELETE_CHUNK`` drops its chunk, and
+    oldest first, and LOD -1 messages for the fine octants shown (an LOD -1
+    delete withdraws one). Must not block. An LOD 0 message with
+    ``FLAG_DELETE_CHUNK`` drops its chunk's coarse cells, and
     :func:`~almond_axol.scene.protocol.encode_clear` drops all. The epoch
-    field is ignored (the hub restamps it); ``version`` is passed on.
+    and version fields are ignored (the hub restamps them).
 ``snapshot() -> list[bytes]``
-    Every chunk now, LOD 0. Called once after ``start``.
+    Every chunk now, LOD 0, then the fine octants shown. Called once after
+    ``start``.
 ``pick(origin, direction) -> PickHit | None``
     Cast a ray (scene frame, unit ``direction``) into the full-resolution
     scene.
@@ -92,9 +111,10 @@ serialized with the rest by a lock).
     Polled twice a second. Any of these keys, all optional: ``state``
     (``"starting"|"live"|"paused"|"error"``), ``message``, ``frame``
     (``"map"|"base"``), ``voxels``, ``memoryMB``, ``pose`` (``{"source",
-    "quality"}``), ``cameras`` (the status's per-camera list) and
+    "quality"}``), ``cameras`` (the status's per-camera list),
     ``cameraPoses`` (the ``items`` of the ``cameras`` message:
-    ``[{"slot", "m": [12], "fov": [h, v]}]``).
+    ``[{"slot", "m": [12], "fov": [h, v]}]``), ``voxel`` and ``fineVoxel``
+    (the fine level's cell size, or None without one).
 
 The pick reply's ``T_torso_scene`` comes from ``torso_from_scene`` (a hub
 argument): by default the latest base pose in the feed (for the ``map``
@@ -155,9 +175,10 @@ RECENT_S = 2.0
 # within a band.
 _BAND_M = scn.CHUNK * scn.VOXEL * 2
 
-_HEADER = struct.Struct("<4sIIhhhBBII")
+_HEADER = struct.Struct("<4sIIhhhbBII")
 _EPOCH = struct.Struct("<I")
 _EPOCH_AT = 4
+_VERSION_AT = 20
 
 OFF_MESSAGE = (
     "The scene needs a camera with depth, such as the ZED X Mini head camera. "
@@ -193,27 +214,108 @@ def default_worker_factory() -> SceneWorker:
 
 
 @dataclasses.dataclass(eq=False, slots=True)
-class _Chunk:
-    """The newest copy of one chunk."""
+class _Fine:
+    """One fine octant (LOD -1 message, restamped)."""
 
     rev: int
-    """Hub-wide revision; bumped each time the chunk changes."""
+    msg: bytes
+    n: int
+
+
+@dataclasses.dataclass(eq=False, slots=True)
+class _Chunk:
+    """The newest copy of one chunk: its coarse cells and its fine octants."""
+
+    rev: int
+    """Hub-wide revision; bumped each time anything in the chunk changes."""
     updated: float
-    lod0: bytes
+    lod0: bytes | None
+    """The coarse cells at LOD 0, or None when the chunk has fine cells only."""
     n0: int
+    crev: int = 0
+    """Revision of the coarse cells."""
+    vrev: int = 0
+    """Revision of what a fine viewer sees of the coarse cells: bumped when
+    they change or an octant starts or stops being fine. Every coarse message
+    carries it as its version."""
     lod1: bytes | None = None
     n1: int = 0
-
-    def message(self, lod: int) -> bytes:
-        return self.lod0 if lod == 0 else (self.lod1 or self.lod0)
+    fine: dict[int, _Fine] = dataclasses.field(default_factory=dict)
+    # Coarse messages ready to send, by (lod, with the fine octants left out),
+    # stamped with ``vrev``; and per-octant cell counts by lod.
+    out: dict[tuple[int, bool], tuple[bytes, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    octs: dict[int, np.ndarray] = dataclasses.field(default_factory=dict)
 
     def count(self, lod: int) -> int:
+        """Coarse cells at ``lod``."""
+        if self.lod0 is None:
+            return 0
         return self.n0 if lod == 0 or self.lod1 is None else self.n1
 
+    @property
+    def mask(self) -> int:
+        """Bits of the octants with fine cells."""
+        m = 0
+        for s in self.fine:
+            m |= 1 << s
+        return m
 
-def restamp(msg: bytes, epoch: int) -> bytes:
-    """``msg`` with its epoch field set to ``epoch``."""
-    return msg[:_EPOCH_AT] + _EPOCH.pack(epoch & 0xFFFFFFFF) + msg[_EPOCH_AT + 4 :]
+
+@dataclasses.dataclass(eq=False, slots=True)
+class _Sent:
+    """What one viewer holds of one chunk."""
+
+    coarse: tuple[int, int, int]
+    """(revision, lod, octants left out) of its coarse cells."""
+    version: int = 0
+    """The version its coarse cells came with."""
+    fine: dict[int, int] = dataclasses.field(default_factory=dict)
+    """Fine octant -> revision."""
+
+
+def restamp(msg: bytes, epoch: int, version: int | None = None) -> bytes:
+    """``msg`` with its epoch (and version) field set."""
+    out = msg[:_EPOCH_AT] + _EPOCH.pack(epoch & 0xFFFFFFFF)
+    if version is None:
+        return out + msg[_EPOCH_AT + 4 :]
+    return (
+        out
+        + msg[_EPOCH_AT + 4 : _VERSION_AT]
+        + _EPOCH.pack(version & 0xFFFFFFFF)
+        + msg[_VERSION_AT + 4 :]
+    )
+
+
+def octants_of(msg: bytes) -> np.ndarray:
+    """The octant (0..7) of each cell of a coarse (LOD 0 or 1) message."""
+    chunk = scn.decode_chunk(msg)
+    if not chunk.n:
+        return np.zeros(0, np.int64)
+    half = scn.side(chunk.lod) // 2
+    xyz = scn.idx_to_xyz(chunk.idx, chunk.lod) // half
+    return xyz[:, 0] + 2 * xyz[:, 1] + 4 * xyz[:, 2]
+
+
+def without_octants(msg: bytes, mask: int, version: int) -> tuple[bytes, int]:
+    """A coarse message with the cells of the octants in ``mask`` left out,
+    and its cell count."""
+    chunk = scn.decode_chunk(msg)
+    keep = np.ones(chunk.n, bool)
+    if chunk.n and mask:
+        keep = ((mask >> octants_of(msg)) & 1) == 0
+    out = scn.encode_chunk(
+        chunk.epoch,
+        chunk.key,
+        chunk.lod,
+        version,
+        chunk.idx[keep],
+        chunk.rgb[keep],
+        chunk.seen[keep],
+        flags=chunk.flags & ~(scn.FLAG_REPLACE_ALL | scn.FLAG_DELETE_CHUNK),
+    )
+    return out, int(keep.sum())
 
 
 def downsample(msg: bytes) -> tuple[bytes, int]:
@@ -261,14 +363,16 @@ def downsample(msg: bytes) -> tuple[bytes, int]:
     return out, len(cells)
 
 
-def _header(msg: bytes) -> tuple[int, tuple[int, int, int], int, int] | None:
-    """``(flags, key, lod, n)`` of an SCN1 message, or None if malformed."""
+def _header(msg: bytes) -> tuple[int, tuple[int, int, int], int, int, int] | None:
+    """``(flags, key, lod, n, sub)`` of an SCN1 message, or None if malformed."""
     if len(msg) < scn.HEADER_SIZE:
         return None
-    magic, _epoch, flags, cx, cy, cz, lod, _pad, _ver, n = _HEADER.unpack_from(msg)
+    magic, _epoch, flags, cx, cy, cz, lod, sub, _ver, n = _HEADER.unpack_from(msg)
     if magic != scn.MAGIC or len(msg) != scn.HEADER_SIZE + 7 * n:
         return None
-    return flags, (cx, cy, cz), lod, n
+    if sub >= scn.SUBS or (sub and lod != scn.FINE_LOD):
+        return None
+    return flags, (cx, cy, cz), lod, n, sub
 
 
 # -- viewers ------------------------------------------------------------------
@@ -285,12 +389,14 @@ class SceneSubscriber:
     budget: int
     focus: np.ndarray
     byte_rate: float
+    # Whether it takes the fine level (LOD -1 octants).
+    fine: bool = False
     # JSON dicts and control bytes (clears) to send before any chunk.
     control: deque[Any] = dataclasses.field(default_factory=deque)
-    # What the viewer holds: chunk key -> (revision, lod).
-    sent: dict[tuple[int, int, int], tuple[int, int]] = dataclasses.field(
-        default_factory=dict
-    )
+    # The rest of one chunk's messages, after the first went out.
+    pending: deque[bytes] = dataclasses.field(default_factory=deque)
+    # What the viewer holds, by chunk key.
+    sent: dict[tuple[int, int, int], _Sent] = dataclasses.field(default_factory=dict)
     # Chunks it should hold, best first, and the deletes it is owed.
     order: list[tuple[int, int, int]] = dataclasses.field(default_factory=list)
     want: set[tuple[int, int, int]] = dataclasses.field(default_factory=set)
@@ -509,6 +615,7 @@ class SceneHub:
         lod: int | None = None,
         budget: int | None = None,
         focus: Any = None,
+        fine: bool = False,
     ) -> SceneSubscriber:
         """A new viewer on the running event loop. Sends the status, a clear
         and then the snapshot."""
@@ -524,6 +631,7 @@ class SceneHub:
             budget=_clamp_budget(DEFAULT_BUDGET[client] if budget is None else budget),
             focus=f if f is not None else np.zeros(3),
             byte_rate=float(BYTE_RATE[client]),
+            fine=bool(fine),
         )
         sub.tokens = sub.byte_rate * BURST_S
         sub.tokens_at = time.monotonic()
@@ -559,8 +667,9 @@ class SceneHub:
         lod: int | None = None,
         budget: int | None = None,
         focus: np.ndarray | None = None,
+        fine: bool | None = None,
     ) -> None:
-        """Change a viewer's LOD, point budget or focus."""
+        """Change a viewer's LOD, point budget, focus or fine level."""
         with self._lock:
             if lod in (0, 1) and lod != sub.lod:
                 sub.lod = int(lod)
@@ -568,6 +677,8 @@ class SceneHub:
                 sub.budget = _clamp_budget(budget)
             if focus is not None:
                 sub.focus = np.asarray(focus, np.float64)
+            if fine is not None:
+                sub.fine = bool(fine)
             self._plan(sub)
         self._notify([sub])
 
@@ -575,13 +686,16 @@ class SceneHub:
         """The next message for ``sub``, or None when there is nothing to send.
 
         JSON (dicts) and clears come first. With ``chunks``, then the deletes
-        it is owed and the newest copy of the next chunk it needs.
+        it is owed and the newest copy of the next chunk it needs (for a fine
+        viewer, one message of that chunk at a time).
         """
         with self._lock:
             if sub.control:
                 return sub.control.popleft()
             if not chunks:
                 return None
+            if sub.pending:
+                return sub.pending.popleft()
             while sub.deletes:
                 key = sub.deletes.popleft()
                 if key in sub.sent and key not in sub.want:
@@ -595,13 +709,115 @@ class SceneHub:
                     if sub.sent.pop(key, None) is not None:
                         return scn.encode_delete(self._epoch, key, sub.lod)
                     continue
-                if sub.sent.get(key) == (entry.rev, sub.lod):
-                    continue
-                if sub.lod == 1 and entry.lod1 is None:
-                    self._fill_lod1(entry)
-                sub.sent[key] = (entry.rev, sub.lod)
-                return entry.message(sub.lod)
+                messages = self._chunk_messages(sub, key, entry)
+                if messages:
+                    sub.pending.extend(messages[1:])
+                    return messages[0]
             return None
+
+    def _chunk_messages(
+        self, sub: SceneSubscriber, key: tuple[int, int, int], entry: _Chunk
+    ) -> list[bytes]:
+        """What ``sub`` needs of one chunk to be up to date (lock held)."""
+        held = sub.sent.get(key)
+        if not sub.fine:
+            if entry.lod0 is None:
+                if held is None:
+                    return []
+                del sub.sent[key]
+                return [scn.encode_delete(self._epoch, key, sub.lod)]
+            want = (entry.crev, sub.lod, 0)
+            if held is not None and held.coarse == want and not held.fine:
+                return []
+            msg, version = self._newer(
+                self._coarse(key, entry, sub.lod, masked=False), held
+            )
+            out = [msg]
+            # A viewer that turned the fine level off drops its octants once
+            # the whole chunk is back.
+            if held is not None:
+                out.extend(
+                    scn.encode_delete(self._epoch, key, scn.FINE_LOD, sub=s)
+                    for s in held.fine
+                )
+            sub.sent[key] = _Sent(want, version)
+            return out
+        held_fine = held.fine if held is not None else {}
+        added = [f.msg for s, f in entry.fine.items() if held_fine.get(s) != f.rev]
+        dropped = [
+            scn.encode_delete(self._epoch, key, scn.FINE_LOD, sub=s)
+            for s in held_fine
+            if s not in entry.fine
+        ]
+        mask = entry.mask
+        # Without fine octants a fine viewer holds what any viewer holds.
+        want = (entry.vrev if mask else entry.crev, sub.lod, mask)
+        coarse = []
+        version = held.version if held is not None else 0
+        if held is None or held.coarse != want:
+            if entry.lod0 is not None or held is not None:
+                msg, version = self._newer(
+                    self._coarse(key, entry, sub.lod, masked=True), held
+                )
+                coarse = [msg]
+        sub.sent[key] = _Sent(want, version, {s: f.rev for s, f in entry.fine.items()})
+        # Octants in before the coarse cells that leave them out, octants out
+        # after the coarse cells that fill them back in.
+        return added + coarse + dropped
+
+    def _newer(self, msg: bytes, held: _Sent | None) -> tuple[bytes, int]:
+        """``msg`` and its version, restamped with a fresh revision when the
+        viewer already holds that version or a newer one (a viewer switching
+        the fine level gets the same chunk state with other cells)."""
+        (version,) = _EPOCH.unpack_from(msg, _VERSION_AT)
+        if held is None or version > held.version:
+            return msg, version
+        self._rev += 1
+        return restamp(msg, self._epoch, self._rev), self._rev
+
+    def _coarse(
+        self, key: tuple[int, int, int], entry: _Chunk, lod: int, *, masked: bool
+    ) -> bytes:
+        """A chunk's coarse cells at ``lod`` (lock held), stamped with its
+        ``vrev``; ``masked`` leaves out the fine octants."""
+        masked = masked and bool(entry.fine)
+        cached = entry.out.get((lod, masked))
+        if cached is not None:
+            return cached[0]
+        if entry.lod0 is None:
+            # Fine cells only: the chunk's coarse part is empty.
+            empty = np.zeros(0, np.uint16)
+            msg = scn.encode_chunk(
+                self._epoch, key, lod, entry.vrev, empty, empty, empty
+            )
+            n = 0
+        else:
+            if lod == 1 and entry.lod1 is None:
+                self._fill_lod1(entry)
+            base = entry.lod0 if lod == 0 or entry.lod1 is None else entry.lod1
+            if masked:
+                msg, n = without_octants(base, entry.mask, entry.vrev)
+            else:
+                msg, n = restamp(base, self._epoch, entry.vrev), entry.count(lod)
+        entry.out[(lod, masked)] = (msg, n)
+        return msg
+
+    def _fine_count(self, entry: _Chunk, lod: int) -> int:
+        """Points a fine viewer holds for one chunk at ``lod`` (lock held)."""
+        fine = sum(f.n for f in entry.fine.values())
+        if entry.lod0 is None:
+            return fine
+        if not entry.fine:
+            return entry.count(lod)
+        octs = entry.octs.get(lod)
+        if octs is None:
+            if lod == 1 and entry.lod1 is None:
+                self._fill_lod1(entry)
+            base = entry.lod0 if lod == 0 or entry.lod1 is None else entry.lod1
+            octs = entry.octs[lod] = np.bincount(octants_of(base), minlength=8)
+        mask = entry.mask
+        coarse = sum(int(octs[s]) for s in range(scn.SUBS) if not (mask >> s) & 1)
+        return coarse + fine
 
     def charge(self, sub: SceneSubscriber, nbytes: int) -> float:
         """Spend ``nbytes`` of the viewer's allowance. Returns how long to
@@ -716,7 +932,13 @@ class SceneHub:
             message = ws.get("message")
         with self._lock:
             voxels = sum(c.n0 for c in self._chunks.values())
-            held = sum(len(c.lod0) + len(c.lod1 or b"") for c in self._chunks.values())
+            held = sum(
+                len(c.lod0 or b"")
+                + len(c.lod1 or b"")
+                + sum(len(f.msg) for f in c.fine.values())
+                for c in self._chunks.values()
+            )
+        fine_voxel = ws.get("fineVoxel") if running else None
         pose = ws.get("pose")
         if not isinstance(pose, dict):
             sample = scene_feed.latest_base()
@@ -742,8 +964,10 @@ class SceneHub:
             "frame": self._frame(),
             "epoch": self._epoch,
             "mapEpoch": self._map_epoch,
-            "voxel": scn.VOXEL,
+            "voxel": _number(ws.get("voxel"), scn.VOXEL),
             "chunk": scn.CHUNK,
+            # The fine level's cell size when viewers can ask for it.
+            "fineVoxel": _number(fine_voxel, 0.0) or None,
             "voxels": int(_number(ws.get("voxels"), voxels)),
             "memoryMB": round(_number(ws.get("memoryMB"), held / 1e6), 1),
             "pose": pose,
@@ -807,9 +1031,9 @@ class SceneHub:
         total = 0
         for key in ranked:
             entry = chunks[key]
-            if sub.lod == 1 and entry.lod1 is None:
+            if sub.lod == 1 and entry.lod1 is None and entry.lod0 is not None:
                 self._fill_lod1(entry)
-            n = entry.count(sub.lod)
+            n = self._fine_count(entry, sub.lod) if sub.fine else entry.count(sub.lod)
             if order and total + n > sub.budget:
                 break
             order.append(key)
@@ -821,6 +1045,8 @@ class SceneHub:
         sub.replan = False
 
     def _fill_lod1(self, entry: _Chunk) -> None:
+        if entry.lod0 is None:
+            return
         try:
             entry.lod1, entry.n1 = downsample(entry.lod0)
         except ValueError:
@@ -838,27 +1064,79 @@ class SceneHub:
                 if head is None:
                     _logger.warning("scene: dropping a malformed chunk from the worker")
                     continue
-                flags, key, lod, n = head
-                if lod != 0:
+                flags, key, lod, n, sub = head
+                if lod not in (0, scn.FINE_LOD):
                     _logger.warning("scene: the worker sent an LOD-%d chunk", lod)
                     continue
                 if flags & scn.FLAG_REPLACE_ALL:
                     self._chunks.clear()
                     changed = True
-                if flags & scn.FLAG_DELETE_CHUNK or n == 0:
-                    if self._chunks.pop(key, None) is not None:
-                        changed = True
+                entry = self._chunks.get(key)
+                drop = bool(flags & scn.FLAG_DELETE_CHUNK) or n == 0
+                if lod == scn.FINE_LOD:
+                    changed |= self._apply_fine(key, entry, sub, msg, n, drop, now)
                     continue
-                self._rev += 1
-                entry = _Chunk(self._rev, now, restamp(msg, self._epoch), n)
+                if drop:
+                    if entry is not None and entry.lod0 is not None:
+                        changed = True
+                        if entry.fine:
+                            self._set_coarse(entry, None, 0, now)
+                        else:
+                            del self._chunks[key]
+                    continue
+                if entry is None:
+                    entry = self._chunks[key] = _Chunk(0, now, None, 0)
+                self._set_coarse(entry, restamp(msg, self._epoch), n, now)
                 if need_lod1:
                     self._fill_lod1(entry)
-                self._chunks[key] = entry
                 changed = True
             if changed:
                 for sub in self._subs:
                     sub.replan = True
         return changed
+
+    def _set_coarse(self, entry: _Chunk, msg: bytes | None, n: int, now: float) -> None:
+        self._rev += 1
+        entry.rev = entry.crev = entry.vrev = self._rev
+        entry.updated = now
+        entry.lod0, entry.n0 = msg, n
+        entry.lod1, entry.n1 = None, 0
+        entry.out.clear()
+        entry.octs.clear()
+
+    def _apply_fine(
+        self,
+        key: tuple[int, int, int],
+        entry: _Chunk | None,
+        sub: int,
+        msg: bytes,
+        n: int,
+        drop: bool,
+        now: float,
+    ) -> bool:
+        """Merge one LOD -1 message (lock held). True if anything changed."""
+        if drop:
+            if entry is None or entry.fine.pop(sub, None) is None:
+                return False
+            if entry.lod0 is None and not entry.fine:
+                del self._chunks[key]
+                return True
+            self._rev += 1
+            entry.rev = entry.vrev = self._rev
+            entry.updated = now
+            entry.out.clear()
+            return True
+        if entry is None:
+            entry = self._chunks[key] = _Chunk(0, now, None, 0)
+        self._rev += 1
+        new = sub not in entry.fine
+        entry.fine[sub] = _Fine(self._rev, restamp(msg, self._epoch, self._rev), n)
+        entry.rev = self._rev
+        entry.updated = now
+        if new:
+            entry.vrev = self._rev
+            entry.out.clear()
+        return True
 
     def _new_epoch(self) -> None:
         """Wipe the cache and tell every viewer to drop what it holds."""
@@ -868,6 +1146,7 @@ class SceneHub:
             clear = scn.encode_clear(self._epoch)
             for sub in self._subs:
                 sub.sent.clear()
+                sub.pending.clear()
                 sub.control.append(clear)
                 self._plan(sub)
             subs = list(self._subs)

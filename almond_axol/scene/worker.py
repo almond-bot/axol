@@ -32,11 +32,14 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
 ``take_updates() -> list[bytes]``
     SCN1 messages produced since the last call, at every LOD in ``lods``:
     changed chunks (whole-chunk replace, with versions), deletes, and a clear
-    (flags ``1|2``) after a reset or a new epoch. Never blocks.
+    (flags ``1|2``) after a reset or a new epoch. With the fine level on
+    (``EngineOptions.fine``), also LOD -1 messages: the 1 cm octants near the
+    grippers that are shown, and an LOD -1 delete when one is withdrawn
+    (:mod:`almond_axol.scene.fine`). Never blocks.
 ``snapshot(lod: int | None = None, timeout=2.0) -> list[bytes]``
     The whole scene for a new viewer: at each LOD (or only ``lod``), the first
-    message flagged replace-all (a clear if the scene is empty). Blocks for a
-    worker round trip.
+    message flagged replace-all (a clear if the scene is empty), then the shown
+    fine octants (with ``lod`` None or -1). Blocks for a worker round trip.
 ``pick(origin, direction, timeout=1.0) -> PickHit | None``
     Ray from ``origin`` along ``direction`` (scene frame) against the full-
     resolution scene. None for a miss or a timeout. Blocks for a round trip.
@@ -54,8 +57,11 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     ``mapEpoch``, ``voxel``, ``chunk``, ``voxels``, ``memoryMB``, ``pose``,
     ``cameras`` (section 3.3 of the plan), plus ``cameraPoses`` (as
     :meth:`camera_poses`), ``sessionS`` (seconds since the scene's session
-    started, the clock ``seen`` counts in), ``backend`` and ``frameMs`` (the
-    last frame's fusion time).
+    started, the clock ``seen`` counts in), ``backend``, ``frameMs`` (the
+    last frame's fusion time, fine level included), ``fineVoxel`` (the fine
+    level's cell size, or None when it is off), ``fineMs`` and ``fine``
+    (``{"voxels", "chunks", "shown", "memoryMB"}``; ``memoryMB`` above
+    includes it).
 ``camera_poses() -> list[dict]``
     ``[{"slot", "m": [12], "fov": [h, v]}]`` for the ``cameras`` message:
     each depth camera's latest pose in the scene frame (top 3 rows of the 4x4,
@@ -98,6 +104,10 @@ from typing import Any, Literal
 import numpy as np
 
 from .feed import BaseSample, FeedBatch, JointSample
+from .fine import GRIPPER_LINKS, FineLevel
+from .fine import MAX_VOXELS as FINE_MAX_VOXELS
+from .fine import RANGE_M as FINE_RANGE_M
+from .fine import REACH_M as FINE_REACH_M
 from .floor import FloorAnchor
 from .history import RobotHistory, load_scene, pose_distance, save_scene
 from .posing import (
@@ -109,7 +119,7 @@ from .posing import (
     pose_at,
     pose_frame,
 )
-from .protocol import CHUNK, encode_clear
+from .protocol import CHUNK, FINE_LOD, encode_clear
 from .types import DepthFrame, DepthSourceSpec, PickHit
 from .voxels import INSERT_RAYS, ChunkedScene
 
@@ -166,6 +176,12 @@ class EngineOptions:
     threads: int = 2
     """OpenCV threads in the worker."""
     stale_s: float = 0.3
+    fine: bool = True
+    """Also fuse ``voxel / 2`` cells near the grippers (SCN1 LOD -1,
+    :mod:`almond_axol.scene.fine`)."""
+    fine_reach: float = FINE_REACH_M
+    fine_range: float = FINE_RANGE_M
+    fine_max_voxels: int = FINE_MAX_VOXELS
 
 
 # -- per camera ---------------------------------------------------------------
@@ -222,6 +238,18 @@ class SceneEngine:
         self.scene = ChunkedScene(
             voxel=self.options.voxel, max_voxels=self.options.max_voxels
         )
+        self.fine = (
+            FineLevel(
+                self.options.voxel,
+                reach_m=self.options.fine_reach,
+                range_m=self.options.fine_range,
+                max_voxels=self.options.fine_max_voxels,
+            )
+            if self.options.fine
+            else None
+        )
+        self._gripper_links = [lk for lk in GRIPPER_LINKS if poser.has_link(lk)]
+        self._last_fine_ms = 0.0
         self.history = RobotHistory()
         self.cams: dict[str, _Cam] = {}
         self.paused = False
@@ -302,6 +330,8 @@ class SceneEngine:
     def reset(self) -> None:
         self._out.clear()  # nothing fused before the reset may come out
         self.scene.clear(new_epoch=True)
+        if self.fine is not None:
+            self.fine.clear()
         self._odom_anchor = None
         self._emit_clear()
 
@@ -310,6 +340,9 @@ class SceneEngine:
         self._out.extend(encode_clear(self.scene.epoch, lod) for lod in self.lods)
         for key in self.scene.keys():
             self._out.extend(self.scene.encode(key, lod) for lod in self.lods)
+        if self.fine is not None:
+            self.fine.scene.take_dirty()
+            self._out.extend(self.fine.snapshot(self.scene.epoch))
 
     def set_paused(self, on: bool) -> None:
         self.paused = bool(on)
@@ -537,6 +570,22 @@ class SceneEngine:
             min_range=cam.min_range,
             max_range=cam.max_range,
         )
+        if self.fine is not None:
+            fine_start = time.perf_counter()
+            self.fine.update_zone(
+                self._grippers_at(frame.t), self._zone_camera(cam, frame.t, T_world_cam)
+            )
+            self.fine.integrate(
+                depth,
+                frame.rgb,
+                frame.K,
+                T_world_cam,
+                frame.t - self.t0,
+                min_range=cam.min_range,
+                max_range=cam.max_range,
+            )
+            self.fine.review(self.scene)
+            self._last_fine_ms = (time.perf_counter() - fine_start) * 1e3
         self._last_frame_ms = (time.perf_counter() - start) * 1e3
         cam.fused.append(now)
         cam.message = None
@@ -545,6 +594,28 @@ class SceneEngine:
         self._frames += 1
         self._collect()
         return 1
+
+    def _grippers_at(self, t: float) -> list[np.ndarray]:
+        """The grippers' positions in the scene frame at ``t``."""
+        out = []
+        for link in self._gripper_links:
+            _s, T, _src = pose_at(self.poser, self.history, link, t)
+            if T is not None:
+                out.append(T[:3, 3])
+        return out
+
+    def _zone_camera(
+        self, cam: _Cam, t: float, T_world_cam: np.ndarray
+    ) -> np.ndarray | None:
+        """Where the fine zone's range is measured from: the head camera when
+        there is one, else the camera that took this frame."""
+        if cam.slot != HEAD_SLOT:
+            head = self.cams.get(HEAD_SLOT)
+            if head is not None and head.link is not None:
+                _s, T, _src = pose_at(self.poser, self.history, head.link, t)
+                if T is not None:
+                    return T[:3, 3]
+        return np.asarray(T_world_cam, float)[:3, 3]
 
     def _mask_robot(self, frame: DepthFrame, T_world_cam: np.ndarray) -> np.ndarray:
         """``frame.depth`` with the robot's own arms and body cut out.
@@ -583,6 +654,8 @@ class SceneEngine:
         for key in changed:
             for lod in self.lods:
                 self._out.append(self.scene.encode(key, lod))
+        if self.fine is not None:
+            self._out.extend(self.fine.take_messages(self.scene.epoch))
 
     # -- outputs ---------------------------------------------------------------
 
@@ -595,11 +668,29 @@ class SceneEngine:
         lods = self.lods if lod is None else (lod,)
         out: list[bytes] = []
         for lv in lods:
-            out.extend(self.scene.snapshot(lv))
+            if lv != FINE_LOD:
+                out.extend(self.scene.snapshot(lv))
+        if self.fine is not None and lod in (None, FINE_LOD):
+            out.extend(self.fine.snapshot(self.scene.epoch))
         return out
 
     def pick(self, origin: Any, direction: Any) -> PickHit | None:
-        return self.scene.pick(np.asarray(origin, float), np.asarray(direction, float))
+        o = np.asarray(origin, float)
+        d = np.asarray(direction, float)
+        hit = self.scene.pick(o, d)
+        if self.fine is None or not self.fine.published:
+            return hit
+        # Where the fine level is shown, the 1 cm cells answer: a fine hit
+        # that is not behind the 2 cm one (by more than a 2 cm cell) wins.
+        fine = self.fine.scene.pick(o, d)
+        if fine is None or not self.fine.shows(fine.point):
+            return hit
+        if hit is not None:
+            u = d / (np.linalg.norm(d) or 1.0)
+            behind = float(np.dot(fine.point - hit.point, u))
+            if behind > self.scene.voxel:
+                return hit
+        return fine
 
     def frame_name(self) -> str:
         return "map" if self.history.base_source == "lidar" else "base"
@@ -670,13 +761,23 @@ class SceneEngine:
             "voxel": self.scene.voxel,
             "chunk": CHUNK,
             "voxels": self.scene.voxel_count,
-            "memoryMB": round(self.scene.memory_bytes / 1e6, 2),
+            "memoryMB": round(
+                (
+                    self.scene.memory_bytes
+                    + (self.fine.memory_bytes if self.fine is not None else 0)
+                )
+                / 1e6,
+                2,
+            ),
             "pose": {"source": self.history.base_source, "quality": quality},
             "cameras": cams,
             "sessionS": round(now - self.t0, 2),
             "backend": backend,
             "frameMs": round(self._last_frame_ms, 1),
             "floor": self._floor_status(),
+            "fineVoxel": self.fine.voxel if self.fine is not None else None,
+            "fineMs": round(self._last_fine_ms, 1),
+            "fine": self.fine.status() if self.fine is not None else None,
         }
 
     def _floor_status(self) -> dict[str, Any] | None:
@@ -732,6 +833,8 @@ class SceneEngine:
     def load(self, path: str | Path) -> bool:
         ok = load_scene(Path(path), self.scene)
         if ok:
+            if self.fine is not None:
+                self.fine.clear()
             self._emit_clear()
         return ok
 
@@ -1188,4 +1291,5 @@ def _off_status(voxel: float) -> dict[str, Any]:
         "sessionS": 0.0,
         "backend": None,
         "frameMs": 0.0,
+        "fineVoxel": None,
     }

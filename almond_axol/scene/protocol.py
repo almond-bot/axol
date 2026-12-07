@@ -2,10 +2,10 @@
 
 The scene is a sparse grid of ``VOXEL`` (2 cm) cells grouped into cubic chunks
 of ``CHUNK`` (32) cells per side, 0.64 m. The server streams whole chunks; a
-chunk message replaces everything the client has for that chunk key. Layout,
-all little-endian::
+chunk message replaces everything the client has for that chunk key (at LOD
+-1, for that octant of it). Layout, all little-endian::
 
-    b"SCN1" | epoch u32 | flags u32 | cx i16 | cy i16 | cz i16 | lod u8 | pad u8
+    b"SCN1" | epoch u32 | flags u32 | cx i16 | cy i16 | cz i16 | lod i8 | sub u8
             | version u32 | n u32 | idx u16[n] | rgb u8[n*3] | seen u16[n]
 
 That is a 28-byte header followed by ``7 * n`` bytes, and nothing after.
@@ -17,25 +17,56 @@ Fields
     lidar map's epoch when there is a lidar; a map reset bumps it.
 ``flags``
     ``FLAG_REPLACE_ALL`` (1): drop every chunk you hold, then apply this one.
-    ``FLAG_DELETE_CHUNK`` (2): drop this chunk (``n`` must be 0). Both set with
-    ``n == 0`` clears the whole scene (see :func:`encode_clear`). Unknown bits
-    are kept and ignored, so a newer server can add flags.
+    ``FLAG_DELETE_CHUNK`` (2): drop this chunk (``n`` must be 0). At LOD 0 or 1
+    that drops the whole chunk, its fine octants included; at LOD -1 only that
+    octant. Both set with ``n == 0`` clears the whole scene (see
+    :func:`encode_clear`). Unknown bits are kept and ignored, so a newer
+    server can add flags.
 ``cx, cy, cz``
     The chunk key: integer chunk coordinates in the scene frame.
 ``lod``
-    Level of detail, 0 or 1. LOD 1 averages 2x2x2 cells into one 4 cm cell, so
-    the chunk holds ``CHUNK >> lod`` = 16 cells per side.
+    Level of detail, a signed byte: -1, 0 or 1. LOD 1 averages 2x2x2 cells
+    into one 4 cm cell, so the chunk holds ``CHUNK >> lod`` = 16 cells per
+    side. LOD -1 is the fine level (see below).
+``sub``
+    0 at LOD 0 and 1. At LOD -1, the octant of the chunk the message covers,
+    ``ox + 2*oy + 4*oz`` (0..7). (This byte was padding before the fine level;
+    it was always 0.)
 ``version``
     Bumped by the server each time the chunk changes. Lets a sender skip a
     chunk the client already has.
 ``idx``
-    Occupied cells, ``x + S*y + S*S*z`` with ``S = CHUNK >> lod`` and
+    Occupied cells, ``x + S*y + S*S*z`` with ``S = side(lod)`` and
     ``0 <= x, y, z < S``.
 ``rgb``
     sRGB color per cell.
 ``seen``
     Whole seconds since the session started when each cell was last observed,
     saturating at 65535 (about 18 hours).
+
+The fine level (LOD -1)
+───────────────────────
+Near the grippers the server also keeps ``VOXEL / 2`` (1 cm) cells. A whole
+chunk at 1 cm would have 64^3 cells, more than a u16 index holds, so each LOD
+-1 message carries one octant of the chunk: 32^3 cells of 1 cm, a 0.32 m cube
+at ``chunk_origin + (ox, oy, oz) * (CHUNK / 2) * VOXEL``, with
+``idx = x + 32y + 1024z`` inside it.
+
+A server sends LOD -1 only to a client that asks for it (``"fine": true`` in
+its view message); its status says it can (``fineVoxel``). For such a client
+a chunk is held as coarse cells (LOD 0 or 1) plus up to 8 fine octants, and
+the two never overlap: an LOD 0/1 message for a chunk with fine octants leaves
+those octants' cells out. The client's rules:
+
+* An LOD 0/1 message (cells, or empty without the delete flag) replaces the
+  chunk's coarse cells and keeps its fine octants.
+* An LOD 0/1 delete drops the chunk: coarse cells and fine octants.
+* An LOD -1 message replaces that octant; an empty one or a delete drops it.
+
+A client that never asks gets the same stream as before the fine level: LOD 0
+or 1 with ``sub`` 0. An older decoder rejects an LOD -1 message (its lod
+byte reads 255), so a mix-up fails loudly rather than drawing cells in the
+wrong place.
 
 Contract notes (choices made where the plan's section 3.2 was ambiguous)
 ───────────────────────────────────────────────────────────────────────
@@ -44,14 +75,14 @@ Contract notes (choices made where the plan's section 3.2 was ambiguous)
   the same 0.64 m cube with 16^3 cells of 4 cm. (The plan's
   ``c * 32 * voxel * 2^lod`` origin contradicts its "16^3 at lod 1" index
   rule; keeping one key per cube lets the server track changes and versions
-  once for both LODs.) :func:`chunk_origin` keeps its ``lod`` argument but the
-  origin does not depend on it.
+  once for both LODs.) :func:`chunk_origin` keeps its ``lod`` argument; the
+  origin depends on it only at LOD -1, through the octant.
 * Cell ``(x, y, z)`` spans ``origin + [x, x+1) * cell`` with
   ``cell = VOXEL * 2**lod``; its centre is ``origin + (x + 0.5) * cell``.
 * ``seen`` starts at byte ``28 + 5n``, which is odd when ``n`` is odd. Readers
   that need aligned ``u16`` access (JavaScript typed arrays) copy it.
 * An empty chunk without ``FLAG_DELETE_CHUNK`` is valid and means the same as
-  a delete: the chunk now holds nothing.
+  a delete for a client without the fine level: the chunk now holds nothing.
 """
 
 from __future__ import annotations
@@ -76,9 +107,14 @@ VOXEL = 0.02
 """LOD-0 cell size in metres."""
 
 MAX_LOD = 1
+MIN_LOD = -1
+FINE_LOD = -1
+"""The fine level: ``VOXEL / 2`` cells, one octant of a chunk per message."""
+SUBS = 8
+"""Octants per chunk at the fine level."""
 SEEN_MAX = 0xFFFF
 
-_HEADER = struct.Struct("<4sIIhhhBBII")
+_HEADER = struct.Struct("<4sIIhhhbBII")
 HEADER_SIZE = _HEADER.size  # 28
 _I16 = (-(1 << 15), (1 << 15) - 1)
 
@@ -100,6 +136,8 @@ class SceneChunk:
     """``(n, 3)`` sRGB colors."""
     seen: NDArray[np.uint16]
     """``(n,)`` seconds since session start when last observed."""
+    sub: int = 0
+    """The octant at LOD -1 (0..7), else 0."""
 
     @property
     def n(self) -> int:
@@ -119,26 +157,38 @@ class SceneChunk:
 
 
 def side(lod: int) -> int:
-    """Cells per chunk side at ``lod`` (32 at LOD 0, 16 at LOD 1)."""
+    """Cells per side of one message's cube at ``lod`` (32 at LOD 0 and -1,
+    16 at LOD 1)."""
     _check_lod(lod)
-    return CHUNK >> lod
+    return CHUNK >> max(lod, 0)
 
 
 def cell_size(lod: int, voxel: float = VOXEL) -> float:
-    """Edge length of one cell at ``lod`` in metres."""
+    """Edge length of one cell at ``lod`` in metres (``voxel * 2**lod``)."""
     _check_lod(lod)
-    return voxel * (1 << lod)
+    return voxel * 2.0**lod
+
+
+def octant(sub: int) -> NDArray[np.int64]:
+    """``(ox, oy, oz)`` of the octant numbered ``ox + 2*oy + 4*oz``."""
+    if not 0 <= sub < SUBS:
+        raise ValueError(f"octant must be 0..{SUBS - 1}, got {sub}")
+    return np.array([sub & 1, (sub >> 1) & 1, (sub >> 2) & 1], dtype=np.int64)
 
 
 def chunk_origin(
-    cx: int, cy: int, cz: int, lod: int = 0, voxel: float = VOXEL
+    cx: int, cy: int, cz: int, lod: int = 0, voxel: float = VOXEL, sub: int = 0
 ) -> NDArray[np.float64]:
     """Scene-frame corner (minimum x, y, z) of chunk ``(cx, cy, cz)`` in metres.
 
-    The same at every LOD (see the module docstring); ``lod`` is only checked.
+    The same at LOD 0 and 1 (see the module docstring). At LOD -1, the corner
+    of octant ``sub``.
     """
     _check_lod(lod)
-    return np.array([cx, cy, cz], dtype=np.float64) * (CHUNK * voxel)
+    origin = np.array([cx, cy, cz], dtype=np.float64) * (CHUNK * voxel)
+    if lod == FINE_LOD:
+        origin += octant(sub) * (CHUNK // 2 * voxel)
+    return origin
 
 
 def idx_to_xyz(idx: ArrayLike, lod: int = 0) -> NDArray[np.int64]:
@@ -168,7 +218,7 @@ def xyz_to_idx(xyz: ArrayLike, lod: int = 0) -> NDArray[np.uint16]:
 def chunk_points(chunk: SceneChunk, voxel: float = VOXEL) -> NDArray[np.float32]:
     """``(n, 3)`` scene-frame centres of a chunk's cells, in metres."""
     xyz = idx_to_xyz(chunk.idx, chunk.lod)
-    origin = chunk_origin(chunk.cx, chunk.cy, chunk.cz, chunk.lod, voxel)
+    origin = chunk_origin(chunk.cx, chunk.cy, chunk.cz, chunk.lod, voxel, chunk.sub)
     return (origin + (xyz + 0.5) * cell_size(chunk.lod, voxel)).astype(np.float32)
 
 
@@ -182,14 +232,17 @@ def encode_chunk(
     seen: ArrayLike,
     *,
     flags: int = 0,
+    sub: int = 0,
 ) -> bytes:
-    """Pack one chunk as an SCN1 message.
+    """Pack one chunk (at LOD -1, octant ``sub`` of it) as an SCN1 message.
 
     ``rgb`` is ``(n, 3)`` or flat ``(n*3,)`` uint8; ``seen`` is clipped to
     ``[0, 65535]``. Raises :class:`ValueError` on mismatched lengths, an index
-    outside the chunk, a chunk key outside int16, or a delete with cells.
+    outside the chunk, a chunk key outside int16, a delete with cells, or an
+    octant that doesn't fit the LOD.
     """
     _check_lod(lod)
+    _check_sub(lod, sub)
     cx, cy, cz = (int(v) for v in key)
     for v in (cx, cy, cz):
         if not _I16[0] <= v <= _I16[1]:
@@ -215,7 +268,7 @@ def encode_chunk(
         cy,
         cz,
         lod,
-        0,
+        sub,
         version & 0xFFFFFFFF,
         n,
     )
@@ -230,12 +283,24 @@ def encode_chunk(
 
 
 def encode_delete(
-    epoch: int, key: tuple[int, int, int], lod: int = 0, version: int = 0
+    epoch: int,
+    key: tuple[int, int, int],
+    lod: int = 0,
+    version: int = 0,
+    sub: int = 0,
 ) -> bytes:
-    """A message that drops one chunk."""
+    """A message that drops one chunk (at LOD -1, one octant of it)."""
     empty = np.zeros(0, np.uint16)
     return encode_chunk(
-        epoch, key, lod, version, empty, empty, empty, flags=FLAG_DELETE_CHUNK
+        epoch,
+        key,
+        lod,
+        version,
+        empty,
+        empty,
+        empty,
+        flags=FLAG_DELETE_CHUNK,
+        sub=sub,
     )
 
 
@@ -264,16 +329,19 @@ def decode_chunk(buf: bytes | bytearray | memoryview) -> SceneChunk:
 
     Raises :class:`ValueError` when ``buf`` is not a well-formed SCN1 message:
     wrong magic, short header, a length that is not exactly ``28 + 7n``, an
-    unknown LOD, an index outside the chunk, or a delete with cells.
+    unknown LOD, an octant that doesn't fit the LOD, an index outside the
+    chunk, or a delete with cells.
     """
     mv = memoryview(buf).cast("B")
     if len(mv) < HEADER_SIZE:
         raise ValueError("SCN1 message shorter than its header")
-    magic, epoch, flags, cx, cy, cz, lod, _pad, version, n = _HEADER.unpack_from(mv)
+    magic, epoch, flags, cx, cy, cz, lod, sub, version, n = _HEADER.unpack_from(mv)
     if magic != MAGIC:
         raise ValueError("not an SCN1 message")
-    if lod > MAX_LOD:
+    if not MIN_LOD <= lod <= MAX_LOD:
         raise ValueError(f"unknown SCN1 lod {lod}")
+    if sub and (lod != FINE_LOD or sub >= SUBS):
+        raise ValueError(f"SCN1 octant {sub} does not fit lod {lod}")
     if len(mv) != HEADER_SIZE + 7 * n:
         raise ValueError(
             f"SCN1 message is {len(mv)} bytes, expected {HEADER_SIZE + 7 * n} "
@@ -289,9 +357,14 @@ def decode_chunk(buf: bytes | bytearray | memoryview) -> SceneChunk:
     seen = np.frombuffer(mv, "<u2", n, off).astype(np.uint16)
     if n and int(idx.max()) >= side(lod) ** 3:
         raise ValueError(f"SCN1 cell index out of range for lod {lod}")
-    return SceneChunk(epoch, flags, cx, cy, cz, lod, version, idx, rgb, seen)
+    return SceneChunk(epoch, flags, cx, cy, cz, lod, version, idx, rgb, seen, sub)
 
 
 def _check_lod(lod: int) -> None:
-    if not 0 <= lod <= MAX_LOD:
-        raise ValueError(f"lod must be 0..{MAX_LOD}, got {lod}")
+    if not MIN_LOD <= lod <= MAX_LOD:
+        raise ValueError(f"lod must be {MIN_LOD}..{MAX_LOD}, got {lod}")
+
+
+def _check_sub(lod: int, sub: int) -> None:
+    if sub and (lod != FINE_LOD or not 0 <= sub < SUBS):
+        raise ValueError(f"octant {sub} does not fit lod {lod}")

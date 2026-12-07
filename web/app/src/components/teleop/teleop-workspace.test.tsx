@@ -200,6 +200,7 @@ describe("TeleopWorkspace", () => {
         epoch: 1,
         mapEpoch: null,
         voxel: 0.02,
+        fineVoxel: 0.01,
         chunk: 32,
         voxels: 2500,
         memoryMB: 1,

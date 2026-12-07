@@ -5,6 +5,7 @@ import {
   anchorMatrix,
   baseRef,
   cameraRef,
+  chooseServerFine,
   chooseServerLod,
   MotionGate,
   pointCaps,
@@ -95,6 +96,13 @@ describe("LOD", () => {
     expect(chooseServerLod("high", 200_000, 300_000)).toBe(1)
     expect(chooseServerLod("normal", 300_000, 300_000)).toBe(1)
     expect(chooseServerLod("low", 150_000, 150_000)).toBe(1)
+  })
+
+  it("asks for the 1 cm cells unless detail is Low or the budget is cut hard", () => {
+    expect(chooseServerFine("normal", 300_000, 300_000)).toBe(true)
+    expect(chooseServerFine("high", 150_000, 300_000)).toBe(true)
+    expect(chooseServerFine("high", 100_000, 300_000)).toBe(false)
+    expect(chooseServerFine("low", 150_000, 150_000)).toBe(false)
   })
 
   it("thins points with distance", () => {

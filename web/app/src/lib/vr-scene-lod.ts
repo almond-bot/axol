@@ -112,6 +112,15 @@ export function chooseServerLod(detail: SceneDetail, budget: number, cap: number
 }
 
 /**
+ * Whether to ask the server for the 1 cm cells near the grippers. They are a
+ * few thousand points, so only Low detail and a budget cut below half the
+ * cap turn them off.
+ */
+export function chooseServerFine(detail: SceneDetail, budget: number, cap: number): boolean {
+  return detail !== "low" && budget >= cap * 0.5
+}
+
+/**
  * Draw one point in this many this far from the eye (m). The scene shader
  * in `components/vr/scene-xr.tsx` mirrors it.
  */
@@ -143,7 +152,11 @@ export function keepHash(index: number): number {
   return (h >>> 0) / 4294967296
 }
 
-/** Point size (m) for a cell size and a stride: sparser points draw larger. */
+/**
+ * Point size (m) for a cell size and a stride: sparser points draw larger.
+ * The shader takes each point's cell size from its level (`levelCellSize` in
+ * `lib/scene-cloud.ts`), so 1, 2 and 4 cm cells share one draw call.
+ */
 export function pointSizeFor(cell: number, stride: number): number {
   return cell * 1.15 * Math.sqrt(Math.max(1, stride))
 }

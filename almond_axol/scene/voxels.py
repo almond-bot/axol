@@ -29,12 +29,18 @@ the dirty set that :meth:`ChunkedScene.take_dirty` drains. Past
 deleted). Picking (:meth:`ChunkedScene.pick`) marches a ray through the
 occupied cells and fits a normal to the cells around the hit.
 
+The class works at any cell size: the fine level near the grippers
+(:mod:`almond_axol.scene.fine`) is a second ``ChunkedScene`` with 1 cm cells
+(32^3 chunks of 0.32 m, one octant of a 2 cm chunk each), a smaller carve
+margin, and an ``insert_filter`` that keeps it to its zone.
+
 Everything is vectorized NumPy; Python loops run over touched chunks only.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -145,12 +151,14 @@ class ChunkedScene:
         carve_step: int = CARVE_STEP,
         carve_rays: tuple[int, int] = CARVE_RAYS,
         insert_rays: tuple[int, int] = INSERT_RAYS,
+        carve_margin: float = CARVE_MARGIN_M,
         epoch: int = 1,
     ) -> None:
         self.voxel = float(voxel)
         self.max_voxels = int(max_voxels)
         self.hits_max = int(hits_max)
         self.carve_step = int(carve_step)
+        self.carve_margin = float(carve_margin)
         self.carve_rays = carve_rays
         self.insert_rays = insert_rays
         self.epoch = int(epoch)
@@ -215,6 +223,11 @@ class ChunkedScene:
             self._dirty.discard(key)
             self._deleted.add(key)
 
+    def drop_chunks(self, keys: list[tuple[int, int, int]]) -> None:
+        """Remove these chunks (reported as deleted by :meth:`take_dirty`)."""
+        for key in keys:
+            self._drop(key)
+
     def take_dirty(
         self,
     ) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
@@ -237,10 +250,13 @@ class ChunkedScene:
         *,
         min_range: float = 0.3,
         max_range: float = 4.0,
+        insert_filter: Callable[[np.ndarray], np.ndarray] | None = None,
     ) -> IntegrateStats:
         """Fuse one depth frame (metres, optical frame) taken at ``T_world_cam``.
 
         ``seen_s`` is the frame's time in seconds since the session started.
+        ``insert_filter(cells)`` (``cells``: ``(n, 3)`` int64 cell coordinates)
+        returns which samples to insert; carving still uses the whole frame.
         """
         h, w = depth.shape
         fx, fy, cx, cy = (float(v) for v in K)
@@ -267,6 +283,13 @@ class ChunkedScene:
         pw = _mul(np.stack([x, y, z], axis=1), R.T) + t
         colors = np.asarray(rgb)[vv, uu, :3]
         vox = np.floor(pw / self.voxel).astype(np.int64)
+        if insert_filter is not None:
+            keep = np.asarray(insert_filter(vox), bool)
+            vox, colors = vox[keep], colors[keep]
+            if not len(vox):
+                if self._voxels > self.max_voxels:
+                    self._evict()
+                return IntegrateStats(0, carved, removed, len(touched))
         # One sort groups cells by chunk with cell indices ascending inside.
         raw = _cell_key(vox)
         order = np.argsort(raw)  # introsort: much faster than unique()'s stable sort
@@ -287,7 +310,7 @@ class ChunkedScene:
         touched.update(ckeys)
         if self._voxels > self.max_voxels:
             self._evict()
-        return IntegrateStats(int(z.size), carved, removed, len(touched))
+        return IntegrateStats(len(vox), carved, removed, len(touched))
 
     def _merge(
         self,
@@ -416,7 +439,7 @@ class ChunkedScene:
         meas[inside] = near[bv[inside], bu[inside]]
         finite = np.isfinite(meas)
         meas = np.where(finite, meas, 0.0)
-        margin = np.maximum(CARVE_MARGIN_M, CARVE_MARGIN_FRAC * meas)
+        margin = np.maximum(self.carve_margin, CARVE_MARGIN_FRAC * meas)
         carve = inside & finite & (z < meas - margin)
         n_carved = int(carve.sum())
         if not n_carved:

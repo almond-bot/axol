@@ -224,7 +224,7 @@ def test_deltas_send_changes_and_deletes_once(depth_source) -> None:  # noqa: AN
         hub = _hub(worker)
         sub = hub.subscribe("panel")
         hub._step()
-        _drain(hub, sub)
+        first = {c.key: c.version for c in _chunks(_drain(hub, sub))}
         assert _drain(hub, sub) == []
         # Three changes to a while the viewer is busy: it gets the newest only.
         worker.push(chunk(a, 11, 2), chunk(a, 12, 3), chunk(a, 13, 4))
@@ -232,7 +232,8 @@ def test_deltas_send_changes_and_deletes_once(depth_source) -> None:  # noqa: AN
         hub._step()
         got = _chunks(_drain(hub, sub))
         assert [(c.key, c.delete_chunk) for c in got] == [(b, True), (a, False)]
-        assert got[1].n == 13 and got[1].version == 4
+        # Versions are the hub's revisions: newer than what the viewer held.
+        assert got[1].n == 13 and got[1].version > first[a]
         # Nothing changed: nothing more.
         hub._step()
         assert _drain(hub, sub) == []
@@ -324,6 +325,126 @@ def test_lod_switch_resends_each_chunk_at_the_new_lod(depth_source) -> None:  # 
         # And back.
         hub.set_view(sub, lod=0)
         assert {c.lod for c in _chunks(_drain(hub, sub))} == {0}
+
+    _run(main())
+
+
+def coarse(key: tuple[int, int, int], cells: list[list[int]]) -> bytes:
+    """An LOD-0 chunk with the given cells (x, y, z in 0..31)."""
+    n = len(cells)
+    idx = scn.xyz_to_idx(cells, 0)
+    return scn.encode_chunk(
+        0, key, 0, 1, idx, np.full((n, 3), 50, np.uint8), np.zeros(n, np.uint16)
+    )
+
+
+def fine(key: tuple[int, int, int], sub: int, n: int) -> bytes:
+    """An LOD -1 octant with ``n`` cells."""
+    idx = np.arange(n, dtype=np.uint16)
+    rgb = np.full((n, 3), 200, np.uint8)
+    return scn.encode_chunk(0, key, -1, 1, idx, rgb, np.zeros(n, np.uint16), sub=sub)
+
+
+# Cells in octants 0, 1 and 7 of a chunk.
+CELLS = [[0, 0, 0], [20, 0, 0], [20, 20, 20]]
+
+
+def test_a_fine_viewer_gets_octants_instead_of_their_coarse_cells(
+    depth_source,  # noqa: ANN001
+) -> None:
+    a = (0, 0, 0)
+    worker = FakeWorker([coarse(a, CELLS), fine(a, 1, 6)])
+    worker.extra_status["fineVoxel"] = 0.01
+
+    async def main() -> None:
+        hub = _hub(worker)
+        plain = hub.subscribe("panel")
+        sharp = hub.subscribe("panel", fine=True)
+        hub._step()
+        assert hub.status()["fineVoxel"] == 0.01
+        # A viewer that didn't ask gets the stream it always got.
+        got = [c for c in _chunks(_drain(hub, plain)) if not c.replace_all]
+        assert [(c.lod, c.n) for c in got] == [(0, 3)]
+        # A fine viewer: the octant first, then the coarse cells without it.
+        got = [c for c in _chunks(_drain(hub, sharp)) if not c.replace_all]
+        assert [(c.lod, c.sub, c.n) for c in got] == [(-1, 1, 6), (0, 0, 2)]
+        held = got[1].version
+        assert sorted(scn.idx_to_xyz(got[1].idx, 0).tolist()) == [
+            [0, 0, 0],
+            [20, 20, 20],
+        ]
+        # The octant changes: only it goes out again.
+        worker.push(fine(a, 1, 9))
+        hub._step()
+        assert [(c.lod, c.n) for c in _chunks(_drain(hub, sharp))] == [(-1, 9)]
+        assert _drain(hub, plain) == []
+        # Withdrawn: the full coarse cells first (a newer version), then the
+        # octant's delete.
+        worker.push(scn.encode_delete(0, a, -1, sub=1))
+        hub._step()
+        got = _chunks(_drain(hub, sharp))
+        assert [(c.lod, c.n, c.delete_chunk) for c in got] == [
+            (0, 3, False),
+            (-1, 0, True),
+        ]
+        assert got[0].version > held
+        assert _drain(hub, plain) == []
+
+    _run(main())
+
+
+def test_turning_the_fine_level_off_and_on(depth_source) -> None:  # noqa: ANN001
+    a = (0, 0, 0)
+    worker = FakeWorker([coarse(a, CELLS), fine(a, 7, 4)])
+
+    async def main() -> None:
+        hub = _hub(worker)
+        sub = hub.subscribe("panel", fine=True)
+        hub._step()
+        first = [c for c in _chunks(_drain(hub, sub)) if not c.replace_all]
+        assert [(c.lod, c.n) for c in first] == [(-1, 4), (0, 2)]
+        hub.set_view(sub, fine=False)
+        got = _chunks(_drain(hub, sub))
+        assert [(c.lod, c.sub, c.n, c.delete_chunk) for c in got] == [
+            (0, 0, 3, False),
+            (-1, 7, 0, True),
+        ]
+        # Versions only go up for a chunk, whichever way the viewer switches.
+        assert got[0].version > first[1].version
+        hub.set_view(sub, fine=True)
+        again = _chunks(_drain(hub, sub))
+        assert [(c.lod, c.n) for c in again] == [(-1, 4), (0, 2)]
+        assert again[1].version > got[0].version
+        # Budget: a fine viewer counts the octant's cells.
+        assert hub._fine_count(hub._chunks[a], 0) == 2 + 4
+
+    _run(main())
+
+
+def test_a_chunk_with_only_fine_cells(depth_source) -> None:  # noqa: ANN001
+    a = (0, 0, 0)
+    worker = FakeWorker([coarse(a, CELLS[:1]), fine(a, 0, 5)])
+
+    async def main() -> None:
+        hub = _hub(worker)
+        plain = hub.subscribe("panel")
+        sharp = hub.subscribe("panel", fine=True)
+        hub._step()
+        _drain(hub, plain)
+        _drain(hub, sharp)
+        # The coarse cells go; the octant stays.
+        worker.push(scn.encode_delete(0, a))
+        hub._step()
+        (gone,) = _chunks(_drain(hub, plain))
+        assert gone.delete_chunk and gone.lod == 0
+        (empty,) = _chunks(_drain(hub, sharp))
+        assert (empty.lod, empty.n, empty.delete_chunk) == (0, 0, False)
+        # The octant goes too: the chunk is gone.
+        worker.push(scn.encode_delete(0, a, -1, sub=0))
+        hub._step()
+        assert a not in hub._chunks
+        (last,) = _chunks(_drain(hub, sharp))
+        assert last.delete_chunk and last.lod == 0
 
     _run(main())
 
@@ -499,6 +620,7 @@ def test_bad_client_messages_are_ignored(depth_source) -> None:  # noqa: ANN001
             json.dumps({"type": "view", "lod": 2}),
             json.dumps({"type": "view", "lod": True}),
             json.dumps({"type": "view", "budget": -5}),
+            json.dumps({"type": "view", "fine": "yes"}),
             json.dumps({"type": "pick", "seq": 1, "origin": [0, 0], "dir": [0, 0, 1]}),
             json.dumps(
                 {"type": "pick", "seq": "a", "origin": [0, 0, 0], "dir": [1, 0, 0]}
@@ -524,6 +646,11 @@ def test_bad_client_messages_are_ignored(depth_source) -> None:  # noqa: ANN001
             hub, sub, json.dumps({"type": "view", "lod": 0, "budget": 5000})
         )
         assert (sub.lod, sub.budget) == (0, 5000)
+        assert not sub.fine
+        assert handle_scene_message(
+            hub, sub, json.dumps({"type": "view", "fine": True})
+        )
+        assert sub.fine
         assert handle_scene_message(hub, sub, json.dumps({"type": "pause", "on": True}))
         assert hub._pause_request is True
         assert handle_scene_message(hub, sub, json.dumps({"type": "reset"}))
@@ -597,7 +724,7 @@ def test_websocket_streams_the_scene(
             assert len(reply["T_torso_scene"]) == 12
             # Deltas.
             worker.push(chunk((3, 0, 0), 2, 9))
-            delta = _next(ws, lambda c: c.key == (3, 0, 0) and c.version == 9)
+            delta = _next(ws, lambda c: c.key == (3, 0, 0) and c.n == 1)
             assert delta.lod == 1
             # Reset: a clear at a new epoch, then a status at it.
             ws.send_text(json.dumps({"type": "reset"}))

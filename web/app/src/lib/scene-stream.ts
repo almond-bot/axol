@@ -8,8 +8,9 @@
  * Camera poses (2 Hz) stay on the stream object for the render loop too.
  *
  * The page tells the server what it wants with {@link SceneStream.setView}
- * (level of detail, point budget, where the view is looking). Calls are
- * cheap: only a real change goes out, at most a few times a second.
+ * (level of detail, point budget, where the view is looking, and whether to
+ * take the 1 cm cells near the grippers). Calls are cheap: only a real
+ * change goes out, at most a few times a second.
  *
  * A host without the scene socket (an older one, or one with no depth
  * camera) refuses the connection. After two refusals in a row the link
@@ -41,6 +42,8 @@ export interface SceneView {
   lod: SceneLod
   budget: number
   focus: [number, number, number]
+  /** Take the 1 cm cells near the grippers where the server has them. */
+  fine: boolean
 }
 
 /** The least time between two view messages (ms). */
@@ -205,6 +208,7 @@ export class SceneStream {
       sent &&
       sent.lod === want.lod &&
       sent.budget === want.budget &&
+      sent.fine === want.fine &&
       Math.hypot(
         sent.focus[0] - want.focus[0],
         sent.focus[1] - want.focus[1],
@@ -226,6 +230,7 @@ export class SceneStream {
       lod: want.lod,
       budget: Math.max(0, Math.round(want.budget)),
       focus: want.focus.map((v) => Math.round(v * 100) / 100) as [number, number, number],
+      fine: want.fine,
     }
     this.send(message)
     this.sent = { ...want }

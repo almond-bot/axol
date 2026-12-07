@@ -116,21 +116,34 @@ describe("SceneStream", () => {
   it("sends a view only when it changes enough, a few times a second", () => {
     const { stream, sockets, advance } = harness()
     stream.start()
-    stream.setView({ lod: 0, budget: 1000, focus: [0, 0, 0] })
+    stream.setView({ lod: 0, budget: 1000, focus: [0, 0, 0], fine: true })
     sockets[0].open()
-    expect(sockets[0].sent).toEqual([{ type: "view", lod: 0, budget: 1000, focus: [0, 0, 0] }])
+    expect(sockets[0].sent).toEqual([
+      { type: "view", lod: 0, budget: 1000, focus: [0, 0, 0], fine: true },
+    ])
     // A small move of the focus is not worth a message.
-    stream.setView({ lod: 0, budget: 1000, focus: [0.1, 0, 0] })
+    stream.setView({ lod: 0, budget: 1000, focus: [0.1, 0, 0], fine: true })
     advance(1000)
     expect(sockets[0].sent).toHaveLength(1)
     // A real change waits out the interval, and only the latest goes.
-    stream.setView({ lod: 1, budget: 1000, focus: [0, 0, 0] })
+    stream.setView({ lod: 1, budget: 1000, focus: [0, 0, 0], fine: true })
     expect(sockets[0].sent).toHaveLength(2)
-    stream.setView({ lod: 0, budget: 1000, focus: [2, 0, 0] })
-    stream.setView({ lod: 0, budget: 1000, focus: [3, 0, 0] })
+    stream.setView({ lod: 0, budget: 1000, focus: [2, 0, 0], fine: true })
+    stream.setView({ lod: 0, budget: 1000, focus: [3, 0, 0], fine: true })
     expect(sockets[0].sent).toHaveLength(2)
     advance(VIEW_MIN_INTERVAL_MS)
-    expect(sockets[0].sent.at(-1)).toEqual({ type: "view", lod: 0, budget: 1000, focus: [3, 0, 0] })
+    expect(sockets[0].sent.at(-1)).toEqual({
+      type: "view",
+      lod: 0,
+      budget: 1000,
+      focus: [3, 0, 0],
+      fine: true,
+    })
+    // Turning the fine level off is a change of its own.
+    stream.setView({ lod: 0, budget: 1000, focus: [3, 0, 0], fine: false })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent).toHaveLength(4)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ fine: false })
   })
 
   it("answers picks by sequence number, and gives up after a while", async () => {

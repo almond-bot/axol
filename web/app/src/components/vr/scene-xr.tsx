@@ -28,6 +28,7 @@ import {
   anchorMatrix,
   baseRef,
   cameraRef,
+  chooseServerFine,
   chooseServerLod,
   MotionGate,
   pointCaps,
@@ -53,9 +54,11 @@ const UPGRADE_WINDOW_S = 5
 const sceneVertexShader = /* glsl */ `
   attribute vec3 rgb;
   attribute float seen;
+  // The cell's level: its LOD plus one (levelCode in lib/scene-cloud.ts).
+  attribute float level;
   uniform float uNow;
   uniform float uKeep;
-  uniform float uCell;
+  uniform float uVoxel;
   uniform float uHalfHeight;
   varying vec3 vColor;
   float keepHash(uint h) {
@@ -79,7 +82,8 @@ const sceneVertexShader = /* glsl */ `
     float keep = uKeep / stride;
     if (keepHash(uint(gl_VertexID)) >= keep) { drop(); return; }
     gl_Position = projectionMatrix * mv;
-    float size = uCell * 1.15 * inversesqrt(max(keep, 1.0e-4));
+    float cell = uVoxel * 0.5 * exp2(level);
+    float size = cell * 1.15 * inversesqrt(max(keep, 1.0e-4));
     gl_PointSize = clamp(size * projectionMatrix[1][1] * uHalfHeight / max(-mv.z, 0.05), 1.0, 24.0);
     float age = max(0.0, uNow - seen);
     float t = clamp((age - 3.0) / 177.0, 0.0, 1.0);
@@ -114,15 +118,18 @@ class VrScenePoints {
     const position = new THREE.BufferAttribute(cloud.positions, 3)
     const rgb = new THREE.BufferAttribute(cloud.colors, 3, true)
     const seen = new THREE.BufferAttribute(cloud.seen, 1)
+    const level = new THREE.BufferAttribute(cloud.levels, 1)
     this.attrs = [
       [position, 3],
       [rgb, 3],
       [seen, 1],
+      [level, 1],
     ]
     for (const [a] of this.attrs) a.setUsage(THREE.DynamicDrawUsage)
     geometry.setAttribute("position", position)
     geometry.setAttribute("rgb", rgb)
     geometry.setAttribute("seen", seen)
+    geometry.setAttribute("level", level)
     geometry.setDrawRange(0, 0)
     const material = new THREE.ShaderMaterial({
       vertexShader: sceneVertexShader,
@@ -130,7 +137,7 @@ class VrScenePoints {
       uniforms: {
         uNow: { value: 0 },
         uKeep: { value: 1 },
-        uCell: { value: cloud.cellSize },
+        uVoxel: { value: cloud.voxel },
         uHalfHeight: { value: 800 },
       },
     })
@@ -158,7 +165,7 @@ class VrScenePoints {
     const u = this.points.material.uniforms
     u.uNow.value = this.cloud.sessionNow()
     u.uKeep.value = keep
-    u.uCell.value = this.cloud.cellSize
+    u.uVoxel.value = this.cloud.voxel
     u.uHalfHeight.value = halfHeight
   }
 
@@ -364,6 +371,7 @@ export function SceneXR({
       lod: chooseServerLod(detail, budget, governor.cap),
       budget,
       focus: [fwd.x, fwd.y, fwd.z],
+      fine: chooseServerFine(detail, budget, governor.cap),
     })
   })
 

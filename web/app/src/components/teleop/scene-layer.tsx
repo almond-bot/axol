@@ -58,10 +58,12 @@ const PICK_COLOR = "#eff483"
 const vertexShader = /* glsl */ `
   attribute vec3 rgb;
   attribute float seen;
+  // The cell's level: its LOD plus one (see levelCode in lib/scene-cloud.ts).
+  attribute float level;
   uniform float uNow;
   uniform float uMaxAge;
   uniform float uScale;
-  uniform float uCell;
+  uniform float uVoxel;
   varying vec3 vColor;
   void main() {
     float age = max(0.0, uNow - seen);
@@ -74,7 +76,8 @@ const vertexShader = /* glsl */ `
     }
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
-    gl_PointSize = clamp(uCell * uScale / max(-mv.z, 0.05), 1.0, 28.0);
+    float cell = uVoxel * 0.5 * exp2(level);
+    gl_PointSize = clamp(cell * uScale / max(-mv.z, 0.05), 1.0, 28.0);
     // Mirrors ageShade() in lib/scene-cloud.ts.
     float t = clamp((age - 3.0) / 177.0, 0.0, 1.0);
     float shade = 1.0 - 0.65 * t * t * (3.0 - 2.0 * t);
@@ -106,15 +109,18 @@ class ScenePointsGpu {
     const position = new BufferAttribute(cloud.positions, 3)
     const rgb = new BufferAttribute(cloud.colors, 3, true)
     const seen = new BufferAttribute(cloud.seen, 1)
+    const level = new BufferAttribute(cloud.levels, 1)
     this.attrs = [
       [position, 3],
       [rgb, 3],
       [seen, 1],
+      [level, 1],
     ]
     for (const [a] of this.attrs) a.setUsage(DynamicDrawUsage)
     this.geometry.setAttribute("position", position)
     this.geometry.setAttribute("rgb", rgb)
     this.geometry.setAttribute("seen", seen)
+    this.geometry.setAttribute("level", level)
     this.geometry.setDrawRange(0, 0)
     this.material = new ShaderMaterial({
       vertexShader,
@@ -123,7 +129,7 @@ class ScenePointsGpu {
         uNow: { value: 0 },
         uMaxAge: { value: Infinity },
         uScale: { value: 500 },
-        uCell: { value: cloud.cellSize },
+        uVoxel: { value: cloud.voxel },
       },
     })
   }
@@ -146,11 +152,11 @@ class ScenePointsGpu {
     this.uploaded = cloud.version
   }
 
-  /** The session clock, the cell size and how many pixels a metre covers at 1 m. */
-  setView(now: number, cell: number, pixelsPerMetre: number) {
+  /** The session clock, the LOD 0 cell size and how many pixels a metre covers at 1 m. */
+  setView(now: number, voxel: number, pixelsPerMetre: number) {
     const u = this.material.uniforms
     u.uNow.value = now
-    u.uCell.value = cell
+    u.uVoxel.value = voxel
     u.uScale.value = pixelsPerMetre
   }
 
@@ -180,7 +186,7 @@ function ScenePoints({ cloud, age }: { cloud: SceneCloud; age: SceneAge }) {
     const fov = three.camera instanceof PerspectiveCamera ? three.camera.fov : 50
     gpu.setView(
       cloud.sessionNow(),
-      cloud.cellSize,
+      cloud.voxel,
       (three.size.height * three.viewport.dpr) / (2 * Math.tan((fov * Math.PI) / 360))
     )
   })
@@ -402,6 +408,7 @@ function ViewReporter({
       lod: far ? 1 : 0,
       budget: cloud.capacity,
       focus: [s.target.x, s.target.y, s.target.z],
+      fine: !far,
     })
   })
   return null

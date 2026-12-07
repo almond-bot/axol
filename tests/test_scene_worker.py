@@ -15,12 +15,15 @@ from almond_axol.constants import AxolModel, urdf_path
 from almond_axol.nav.sim import TABLE_HEIGHT, tabletop_world
 from almond_axol.scene import worker as worker_mod
 from almond_axol.scene.feed import BaseSample, FeedBatch, JointSample
+from almond_axol.scene.fine import COVER_OFF, RANGE_M, REACH_M, ZONE_HYSTERESIS_M
 from almond_axol.scene.posing import NO_WRIST_LINK, RobotPoser
 from almond_axol.scene.protocol import (
+    FINE_LOD,
     FLAG_DELETE_CHUNK,
     FLAG_REPLACE_ALL,
     chunk_points,
     decode_chunk,
+    octant,
 )
 from almond_axol.scene.sim import WorldRenderer, pinhole, sim_spec
 from almond_axol.scene.types import DepthSourceSpec
@@ -97,7 +100,8 @@ def test_sim_tabletop_to_chunks_to_a_pick_on_the_table() -> None:
     rig = Rig([sim_spec("overhead", world="tabletop")])
     assert rig.run(3.0) >= 6
     chunks = [decode_chunk(m) for m in rig.updates]
-    assert chunks and {c.lod for c in chunks} == {0, 1}
+    # LOD 0 and 1 for every change, and the 1 cm octants near the grippers.
+    assert chunks and {c.lod for c in chunks} == {-1, 0, 1}
     pts = rig.points()
     on_table = (
         (np.abs(pts[:, 0] - TABLE[0]) < 0.3)
@@ -120,6 +124,71 @@ def test_sim_tabletop_to_chunks_to_a_pick_on_the_table() -> None:
     assert poses[0]["fov"][0] == pytest.approx(100.0)
     torso = np.array(rig.engine.torso_from_scene()).reshape(3, 4)
     np.testing.assert_allclose(torso[:, :3], np.eye(3), atol=1e-6)
+
+
+def _fine(rig: Rig) -> list:
+    return [c for c in map(decode_chunk, rig.engine.snapshot()) if c.lod == FINE_LOD]
+
+
+def test_one_cm_octants_near_the_grippers_cover_their_two_cm_cells() -> None:
+    rig = Rig([sim_spec("overhead", world="tabletop")])
+    rig.run(3.0)
+    fine = _fine(rig)
+    assert fine and all(c.n for c in fine)
+    status = rig.engine.status()
+    assert status["fineVoxel"] == pytest.approx(0.01)
+    assert status["fine"]["shown"] == len(fine) <= status["fine"]["chunks"]
+    head = rig.poser.base_from(HEAD, lift_raised=rig.lift)[:3, 3]
+    grippers = rig.engine._grippers_at(rig.now - 0.1)  # noqa: SLF001
+    assert len(grippers) == 2
+    level = rig.engine.fine
+    assert level is not None
+    for c in fine:
+        pts = chunk_points(c)
+        # Cell centres on the 1 cm grid, inside the octant's 0.32 m cube.
+        np.testing.assert_allclose(pts / 0.01 % 1, 0.5, atol=1e-3)
+        lo = np.array(c.key) * 0.64 + octant(c.sub) * 0.32
+        assert np.all((pts >= lo) & (pts <= lo + 0.32))
+        # The zone: near a gripper, and close enough to the head camera.
+        corners = lo + np.array(np.meshgrid([0, 0.32], [0, 0.32], [0, 0.32])).T.reshape(
+            -1, 3
+        )
+        far = np.linalg.norm(corners - head, axis=1).max()
+        assert far <= RANGE_M + ZONE_HYSTERESIS_M
+        near = min(np.linalg.norm(np.clip(g, lo, lo + 0.32) - g) for g in grippers)
+        assert near <= REACH_M + ZONE_HYSTERESIS_M
+        # Shown only where the 1 cm cells explain the 2 cm ones.
+        key = (c.key[0] * 2 + (c.sub & 1), c.key[1] * 2 + (c.sub >> 1 & 1))
+        key = (*key, c.key[2] * 2 + (c.sub >> 2 & 1))
+        assert level.coverage(rig.engine.scene, key, c.idx) >= COVER_OFF
+    # A pick near the grippers lands on a 1 cm cell face.
+    origin = head
+    target = chunk_points(max(fine, key=lambda c: c.n))[0]
+    hit = rig.engine.pick(origin, target - origin)
+    assert hit is not None
+    assert np.linalg.norm(hit.point - target) < 0.05
+
+
+def test_octants_are_withdrawn_when_the_grippers_leave() -> None:
+    rig = Rig([sim_spec("overhead", world="tabletop")])
+    rig.run(2.0)
+    shown = {(c.key, c.sub) for c in _fine(rig)}
+    assert shown
+    rig.engine.take_updates()
+    far = [np.array([20.0, 0.0, 1.0])]
+    rig.engine._grippers_at = lambda t: far  # noqa: SLF001
+    rig.run(0.5)
+    out = [decode_chunk(m) for m in rig.engine.take_updates() + rig.updates[-200:]]
+    gone = {(c.key, c.sub) for c in out if c.lod == FINE_LOD and c.delete_chunk}
+    assert shown <= gone
+    assert _fine(rig) == [] and rig.engine.fine.voxel_count == 0
+
+
+def test_the_fine_level_can_be_turned_off() -> None:
+    rig = Rig([sim_spec("overhead", world="tabletop")], fine=False)
+    rig.run(2.0)
+    assert {decode_chunk(m).lod for m in rig.updates} == {0, 1}
+    assert rig.engine.status()["fineVoxel"] is None
 
 
 @pytest.mark.parametrize("anchor", [True, False])
