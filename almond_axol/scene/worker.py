@@ -36,6 +36,10 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     (``EngineOptions.fine``), also LOD -1 messages: the 1 cm octants near the
     grippers that are shown, and an LOD -1 delete when one is withdrawn
     (:mod:`almond_axol.scene.fine`). Never blocks.
+``take_live() -> list[bytes]``
+    Live view messages (:mod:`almond_axol.scene.live`) since the last call:
+    a setup when the head camera's grid changes, then its newest frame.
+    Never blocks.
 ``snapshot(lod: int | None = None, timeout=2.0) -> list[bytes]``
     The whole scene for a new viewer: at each LOD (or only ``lod``), the first
     message flagged replace-all (a clear if the scene is empty), then the shown
@@ -111,6 +115,9 @@ from .fine import RANGE_M as FINE_RANGE_M
 from .fine import REACH_M as FINE_REACH_M
 from .floor import FloorAnchor
 from .history import RobotHistory, load_scene, pose_distance, save_scene
+from .live import LivePublisher
+from .live import frame_setup as live_frame_setup
+from .live import message_kind as live_kind
 from .posing import (
     HEAD_SLOT,
     SIM_WRIST_LINKS,
@@ -191,6 +198,13 @@ class EngineOptions:
     fine_reach: float = FINE_REACH_M
     fine_range: float = FINE_RANGE_M
     fine_max_voxels: int = FINE_MAX_VOXELS
+    live: bool = True
+    """Hand each fused head-camera frame to the live view
+    (:mod:`almond_axol.scene.live`)."""
+    live_align: tuple[float, float, float] | None = None
+    """Extra rotation (rad, a rotation vector) between the ZED SDK's rectified
+    frame and the factory calibration's, for the live view's colors
+    (:func:`almond_axol.scene.live.fit_alignment`)."""
 
 
 # -- per camera ---------------------------------------------------------------
@@ -263,6 +277,13 @@ class SceneEngine:
         self._gripper_links = [lk for lk in GRIPPER_LINKS if poser.has_link(lk)]
         self._last_fine_ms = 0.0
         self.history = RobotHistory()
+        self.live = (
+            LivePublisher(
+                calib_dir=self.options.calib_dir, align=self.options.live_align
+            )
+            if self.options.live
+            else None
+        )
         self.cams: dict[str, _Cam] = {}
         self.paused = False
         self.pose_lost = False
@@ -619,6 +640,10 @@ class SceneEngine:
                 depth = np.array(depth, dtype=np.float32, copy=True)
             depth[guard] = 0.0
             self.floor_dropped_px += int(guard.sum())
+        if self.live is not None:
+            self.live.publish(
+                cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch
+            )
         self.scene.integrate(
             depth,
             frame.rgb,
@@ -721,6 +746,9 @@ class SceneEngine:
         self._collect()
         out, self._out = self._out, []
         return out
+
+    def take_live(self) -> list[bytes]:
+        return self.live.take() if self.live is not None else []
 
     def snapshot(self, lod: int | None = None) -> list[bytes]:
         lods = self.lods if lod is None else (lod,)
@@ -1018,6 +1046,9 @@ def _worker_main(
             updates = engine.take_updates()
             if updates:
                 conn.send(("updates", engine.reset_gen, updates))
+            live = engine.take_live()
+            if live:
+                conn.send(("live", engine.reset_gen, live))
             now = time.perf_counter()
             if now - last_status >= STATUS_S:
                 last_status = now
@@ -1089,6 +1120,7 @@ class SceneWorkerHandle:
         self.options = asdict(EngineOptions(**(options or {})))
         self._lock = threading.RLock()
         self._updates: list[bytes] = []
+        self._live: list[bytes] = []
         self._status: dict[str, Any] = _off_status(self.options["voxel"])
         self._poses: list[dict[str, Any]] = []
         self._torso: list[float] | None = None
@@ -1183,6 +1215,7 @@ class SceneWorkerHandle:
                 conn.close()
         with self._lock:
             self._updates.clear()
+            self._live.clear()
             self._status = _off_status(self.options["voxel"])
             self._poses = []
             self._torso = None
@@ -1201,6 +1234,7 @@ class SceneWorkerHandle:
                 updates = engine.take_updates()
                 if updates:
                     self._updates.extend(updates)
+                self._add_live(engine.take_live())
                 now = time.perf_counter()
                 if now - last_status >= STATUS_S:
                     last_status = now
@@ -1222,6 +1256,9 @@ class SceneWorkerHandle:
                 if kind == "updates":
                     if msg[1] == self._gen:
                         self._updates.extend(msg[2])
+                elif kind == "live":
+                    if msg[1] == self._gen:
+                        self._add_live(msg[2])
                 elif kind == "status":
                     self._status, self._poses, self._torso = msg[1], msg[2], msg[3]
                 elif kind == "reply":
@@ -1293,6 +1330,23 @@ class SceneWorkerHandle:
             out, self._updates = self._updates, []
         return out
 
+    def _add_live(self, messages: list[bytes]) -> None:
+        """Keep new setups and only the newest frame of each (lock held)."""
+        for msg in messages:
+            if live_kind(msg) == "frame":
+                sid = live_frame_setup(msg)
+                self._live = [
+                    m
+                    for m in self._live
+                    if live_kind(m) != "frame" or live_frame_setup(m) != sid
+                ]
+            self._live.append(msg)
+
+    def take_live(self) -> list[bytes]:
+        with self._lock:
+            out, self._live = self._live, []
+        return out
+
     def snapshot(self, lod: int | None = None, timeout: float = 2.0) -> list[bytes]:
         out = self._request("snapshot", lod, timeout=timeout)
         return list(out) if out else []
@@ -1308,6 +1362,7 @@ class SceneWorkerHandle:
         with self._lock:
             self._gen += 1
             self._updates.clear()
+            self._live.clear()
             self._send(("reset", self._gen))
 
     def set_paused(self, on: bool) -> None:

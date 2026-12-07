@@ -39,10 +39,22 @@ Chunk versions are the hub's own revisions, increasing per chunk across both
 kinds of viewer, so a viewer that turns the fine level on or off never gets a
 version older than one it holds.
 
+Live view
+─────────
+A viewer that asks for it (``"live": true``, or ``?live=1``) also gets the
+head camera's newest depth frame as a live view (``LVS1`` setup and ``LVF1``
+frame messages, :mod:`almond_axol.scene.live`): first the camera's setup,
+then each new frame. Frames are never queued. A viewer holds at most one
+waiting frame, a newer one replaces it, and a frame older than
+``LIVE_STALE_S`` when its turn comes is dropped. Frames go ahead of chunks but
+may use only ``LIVE_SHARE`` of the viewer's byte rate, so chunks keep at
+least the rest; a headset takes at most one frame every ``LIVE_INTERVAL_S``.
+A viewer that doesn't ask never sees these messages.
+
 Client to server
 ────────────────
 * ``{"type": "view", "lod": 0|1, "budget": points, "focus": [x, y, z],
-  "fine": bool}``. Any field may be left out to keep its value. A new LOD
+  "fine": bool, "live": bool}``. Any field may be left out to keep its value. A new LOD
   resends each chunk at that LOD (each chunk message replaces the chunk, so
   there is no gap).
 * ``{"type": "pick", "seq", "origin": [3], "dir": [3]}``. One pick runs at a
@@ -107,6 +119,8 @@ serialized with the rest by a lock).
     chunks fused before the reset.
 ``set_paused(paused: bool) -> None``
     Stop or resume fusing (the scene stays).
+``take_live() -> list[bytes]`` (optional)
+    Live view messages since the last call (:mod:`almond_axol.scene.live`).
 ``status() -> dict``
     Polled twice a second. Any of these keys, all optional: ``state``
     (``"starting"|"live"|"paused"|"error"``), ``message``, ``frame``
@@ -137,6 +151,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import numpy as np
 
 from ..scene import feed as scene_feed
+from ..scene import live as live_view
 from ..scene import protocol as scn
 from .lidar_color import LIFT_JOINT
 
@@ -174,6 +189,13 @@ RECENT_S = 2.0
 # Distance bands (m) for ordering chunks: nearer bands first, newer first
 # within a band.
 _BAND_M = scn.CHUNK * scn.VOXEL * 2
+
+# Live view: a frame older than this when its turn comes is dropped (s), the
+# share of a viewer's byte rate frames may use, and the least time between
+# two frames to a viewer (s).
+LIVE_STALE_S = 0.5
+LIVE_SHARE = 0.5
+LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.2}
 
 _HEADER = struct.Struct("<4sIIhhhbBII")
 _EPOCH = struct.Struct("<I")
@@ -411,6 +433,16 @@ class SceneSubscriber:
     tokens_at: float = 0.0
     bytes_sent: int = 0
     chunks_sent: int = 0
+    # Live view: whether it takes it, the setup it holds and the last frame
+    # it got by camera slot, its own byte allowance, and counters.
+    live: bool = False
+    live_setup: dict[str, int] = dataclasses.field(default_factory=dict)
+    live_frame: dict[str, int] = dataclasses.field(default_factory=dict)
+    live_at: float = -math.inf
+    live_tokens: float = 0.0
+    live_tokens_at: float = 0.0
+    live_sent: int = 0
+    live_dropped: int = 0
 
 
 def _clamp_budget(value: int) -> int:
@@ -602,6 +634,11 @@ class SceneHub:
         self._pause_request: bool | None = None
         self._reset_request = False
         self._lidar_sub: LidarSubscriber | None = None
+        # Live view by camera slot: its setup (id, message) and newest frame
+        # (hub counter, message, capture time).
+        self._live_setups: dict[str, tuple[int, bytes]] = {}
+        self._live_frames: dict[str, tuple[int, bytes, float]] = {}
+        self._live_n = 0
         # Feed cursor for the running worker (0: everything still in the rings).
         self._cursor = 0
         self._worker_polled = 0.0
@@ -616,6 +653,7 @@ class SceneHub:
         budget: int | None = None,
         focus: Any = None,
         fine: bool = False,
+        live: bool = False,
     ) -> SceneSubscriber:
         """A new viewer on the running event loop. Sends the status, a clear
         and then the snapshot."""
@@ -632,9 +670,12 @@ class SceneHub:
             focus=f if f is not None else np.zeros(3),
             byte_rate=float(BYTE_RATE[client]),
             fine=bool(fine),
+            live=bool(live),
         )
         sub.tokens = sub.byte_rate * BURST_S
         sub.tokens_at = time.monotonic()
+        sub.live_tokens = sub.byte_rate * LIVE_SHARE * BURST_S
+        sub.live_tokens_at = sub.tokens_at
         status = self.status()
         with self._lock:
             sub.control.append(status)
@@ -668,8 +709,9 @@ class SceneHub:
         budget: int | None = None,
         focus: np.ndarray | None = None,
         fine: bool | None = None,
+        live: bool | None = None,
     ) -> None:
-        """Change a viewer's LOD, point budget, focus or fine level."""
+        """Change a viewer's LOD, point budget, focus, fine level or live view."""
         with self._lock:
             if lod in (0, 1) and lod != sub.lod:
                 sub.lod = int(lod)
@@ -679,14 +721,20 @@ class SceneHub:
                 sub.focus = np.asarray(focus, np.float64)
             if fine is not None:
                 sub.fine = bool(fine)
+            if live is not None and bool(live) != sub.live:
+                sub.live = bool(live)
+                # Turned on again: the setup goes out first once more.
+                sub.live_setup.clear()
+                sub.live_frame.clear()
             self._plan(sub)
         self._notify([sub])
 
     def next_message(self, sub: SceneSubscriber, *, chunks: bool = True) -> Any:
         """The next message for ``sub``, or None when there is nothing to send.
 
-        JSON (dicts) and clears come first. With ``chunks``, then the deletes
-        it is owed and the newest copy of the next chunk it needs (for a fine
+        JSON (dicts) and clears come first. With ``chunks``, then a live view
+        message when the viewer takes them and one is due, then the deletes it
+        is owed and the newest copy of the next chunk it needs (for a fine
         viewer, one message of that chunk at a time).
         """
         with self._lock:
@@ -694,6 +742,10 @@ class SceneHub:
                 return sub.control.popleft()
             if not chunks:
                 return None
+            if sub.live and self._live_frames:
+                msg = self._live_next(sub)
+                if msg is not None:
+                    return msg
             if sub.pending:
                 return sub.pending.popleft()
             while sub.deletes:
@@ -714,6 +766,64 @@ class SceneHub:
                     sub.pending.extend(messages[1:])
                     return messages[0]
             return None
+
+    def _live_next(self, sub: SceneSubscriber) -> bytes | None:
+        """The live view message ``sub`` should get now, if any (lock held)."""
+        now = time.monotonic()
+        clock = time.perf_counter()
+        for slot, (n, msg, t) in self._live_frames.items():
+            setup = self._live_setups.get(slot)
+            if setup is None or sub.live_frame.get(slot, -1) >= n:
+                continue
+            if sub.live_setup.get(slot) != setup[0]:
+                sub.live_setup[slot] = setup[0]
+                return setup[1]
+            if clock - t > LIVE_STALE_S:
+                sub.live_frame[slot] = n
+                sub.live_dropped += 1
+                continue
+            if now - sub.live_at < LIVE_INTERVAL_S.get(sub.client, 0.0):
+                continue
+            rate = sub.byte_rate * LIVE_SHARE
+            sub.live_tokens = min(
+                rate * BURST_S, sub.live_tokens + (now - sub.live_tokens_at) * rate
+            )
+            sub.live_tokens_at = now
+            if sub.live_tokens <= 0:
+                # No room: this frame waits, and a newer one replaces it.
+                continue
+            sub.live_tokens -= len(msg)
+            sub.live_frame[slot] = n
+            sub.live_at = now
+            sub.live_sent += 1
+            return msg
+        return None
+
+    def _apply_live(self, messages: list[bytes]) -> bool:
+        """Keep the worker's newest live view setup and frame per camera.
+        True when a new frame arrived."""
+        changed = False
+        with self._lock:
+            slots = {sid: slot for slot, (sid, _m) in self._live_setups.items()}
+            for msg in messages:
+                kind = live_view.message_kind(msg)
+                if kind == "setup":
+                    slot = live_view.setup_slot(msg)
+                    self._live_setups[slot] = (live_view.setup_id(msg), msg)
+                    self._live_frames.pop(slot, None)
+                    slots = {sid: k for k, (sid, _m) in self._live_setups.items()}
+                elif kind == "frame":
+                    slot = slots.get(live_view.frame_setup(msg))
+                    if slot is None:
+                        continue
+                    self._live_n += 1
+                    self._live_frames[slot] = (
+                        self._live_n,
+                        live_view.restamp_epoch(msg, self._epoch),
+                        live_view.frame_time(msg),
+                    )
+                    changed = True
+        return changed
 
     def _chunk_messages(
         self, sub: SceneSubscriber, key: tuple[int, int, int], entry: _Chunk
@@ -1143,6 +1253,8 @@ class SceneHub:
         with self._lock:
             self._epoch += 1
             self._chunks.clear()
+            # The waiting frame was posed in the old scene frame.
+            self._live_frames.clear()
             clear = scn.encode_clear(self._epoch)
             for sub in self._subs:
                 sub.sent.clear()
@@ -1204,6 +1316,8 @@ class SceneHub:
                 _logger.exception("stopping the scene worker failed")
         with self._lock:
             self._chunks.clear()
+            self._live_setups.clear()
+            self._live_frames.clear()
 
     def _check_lidar(self) -> None:
         lidar = self._lidar
@@ -1290,6 +1404,7 @@ class SceneHub:
                 self._broadcast(self.status())
                 return
             self._apply(list(updates))
+            self._pump_live()
             now = time.monotonic()
             if now - self._worker_polled >= WORKER_STATUS_PERIOD_S:
                 self._worker_polled = now
@@ -1305,6 +1420,22 @@ class SceneHub:
                 self._plan(sub)
         if replan:
             self._notify(replan)
+
+    def _pump_live(self) -> None:
+        """Take the worker's live view messages and wake the viewers of it."""
+        take_live = getattr(self._worker, "take_live", None)
+        if take_live is None:
+            return
+        try:
+            with self._worker_lock:
+                live = take_live() or []
+        except Exception:  # noqa: BLE001 - the live view is optional
+            _logger.exception("scene worker: live view failed")
+            return
+        if live and self._apply_live(list(live)):
+            with self._lock:
+                watching = [s for s in self._subs if s.live]
+            self._notify(watching)
 
     def _reset_worker(self) -> None:
         try:
