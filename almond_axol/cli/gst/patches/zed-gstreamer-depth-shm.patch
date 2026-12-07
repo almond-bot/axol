@@ -131,7 +131,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
      gst_zedsrc_reset(src);
  
      return TRUE;
-@@ -3813,6 +3873,254 @@
+@@ -3813,6 +3873,259 @@
  }
  // <---- Axol IMU export
  
@@ -258,7 +258,9 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +}
 +
 +// Whether the frame about to be read should get depth: a reader wants it and
-+// the previous depth frame is at least a period old.
++// the previous depth frame was picked at least a period ago. Both times are
++// taken here, before read() waits for the exposure, so they are a whole
++// number of frames apart.
 +static gboolean gst_zedsrc_depth_due(GstZedSrc *src) {
 +    if (!gst_zedsrc_depth_attach(src)) {
 +        return FALSE;
@@ -275,7 +277,11 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +    }
 +    const gdouble period = src->depth_fps > 0.f ? 1.0 / src->depth_fps : 0.0;
 +    const gdouble frame = src->camera_fps > 0 ? 1.0 / src->camera_fps : 0.0;
-+    return now - src->depth_last >= period - 0.5 * frame;
++    if (now - src->depth_last < period - 0.5 * frame) {
++        return FALSE;
++    }
++    src->depth_last = now;
++    return TRUE;
 +}
 +
 +// The frame just read() gets its depth at the start of the next create().
@@ -290,7 +296,6 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +    src->depth_pending = TRUE;
 +    src->depth_pending_cap = now - age;
 +    src->depth_pending_ts = exp_ts.getNanoseconds();
-+    src->depth_last = now;
 +}
 +
 +// Compute and publish the depth of the frame read() last, if it is pending.
@@ -386,7 +391,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
  static void gst_zedsrc_attach_metadata(GstZedSrc *src, GstBuffer *buf, GstClockTime clock_time,
                                         guint64 frame_age_ns) {
      ZedInfo info;
-@@ -4409,7 +4717,15 @@
+@@ -4409,7 +4722,15 @@
          return GST_FLOW_ERROR;
      }
  
@@ -403,7 +408,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
      if (ret == sl::ERROR_CODE::END_OF_SVOFILE_REACHED) {
          GST_INFO_OBJECT(src, "End of SVO file");
          cuCtxPopCurrent_v2(NULL);
-@@ -4418,6 +4734,9 @@
+@@ -4418,6 +4739,9 @@
          GST_ERROR_OBJECT(src, "grab() failed: %s", sl::toString(ret).c_str());
          cuCtxPopCurrent_v2(NULL);
          return GST_FLOW_ERROR;

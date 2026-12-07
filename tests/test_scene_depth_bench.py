@@ -88,5 +88,6 @@ def test_gpu_load_is_read_from_tegrastats() -> None:
         (2.0, "RAM 1/2MB GR3D_FREQ 12%@[1300] cpu@50C"),
         (9.0, "RAM 1/2MB GR3D_FREQ 99% cpu@50C"),
         (1.5, "no gpu field"),
+        (3.0, "41, 9.87"),
     ]
-    assert gr3d_from_tegrastats(lines, 0.0, 5.0) == [37.0, 12.0]
+    assert gr3d_from_tegrastats(lines, 0.0, 5.0) == [37.0, 12.0, 41.0]

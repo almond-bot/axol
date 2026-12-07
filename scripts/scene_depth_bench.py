@@ -25,7 +25,8 @@ and ``GST_REGISTRY_1_0`` to a scratch registry file.
   frame rate, exposure-to-encoder latency and frame spacing;
 * ``depth_fps_got``, ``depth_lat_ms_*``, ``compute_ms_*``: depth maps the
   reader got, their age when read, and zedsrc's time per depth map;
-* ``proc_cpu_pct`` and ``gr3d_pct_*`` (GPU load from tegrastats).
+* ``proc_cpu_pct`` and ``gr3d_pct_*`` (GPU load: nvidia-smi where it reports
+  the integrated GPU, as on Thor, else tegrastats' GR3D_FREQ).
 
 ``quality`` puts each depth map through the scene's own path (SGBM via
 :class:`~almond_axol.scene.stereo.StereoDepth`, SDK maps via
@@ -39,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import ssl
 import subprocess
 import sys
@@ -123,14 +125,45 @@ def summarize(
 def gr3d_from_tegrastats(
     lines: list[tuple[float, str]], t0: float, t1: float
 ) -> list[float]:
+    """GPU load samples (%) between ``t0`` and ``t1``.
+
+    Reads tegrastats lines (``GR3D_FREQ 37%``) and nvidia-smi CSV lines
+    (``37, 5.12``: utilization, then power).
+    """
     out = []
     for t, line in lines:
-        if t0 <= t <= t1 and "GR3D_FREQ" in line:
-            try:
+        if not t0 <= t <= t1:
+            continue
+        try:
+            if "GR3D_FREQ" in line:
                 out.append(float(line.split("GR3D_FREQ")[1].split("%")[0].split()[0]))
-            except (IndexError, ValueError):
-                pass
+            elif "," in line:
+                out.append(float(line.split(",")[0]))
+        except (IndexError, ValueError):
+            pass
     return out
+
+
+def gpu_sampler_cmd(seconds: float) -> list[str]:
+    """A command printing GPU load every 250 ms for ``seconds`` (and a margin)."""
+    limit = ["timeout", str(int(seconds) + 40)]
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        probe = subprocess.run(
+            [smi, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if probe.returncode == 0 and probe.stdout.strip().split(",")[0].isdigit():
+            return limit + [
+                smi,
+                "--query-gpu=utilization.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+                "-lms",
+                "250",
+            ]
+    return limit + ["tegrastats", "--interval", "250"]
 
 
 def run(args: argparse.Namespace) -> int:
@@ -168,7 +201,7 @@ def run(args: argparse.Namespace) -> int:
         }
 
     tegra = subprocess.Popen(
-        ["timeout", str(int(args.seconds) + 40), "tegrastats", "--interval", "250"],
+        gpu_sampler_cmd(args.seconds),
         stdout=subprocess.PIPE,
         text=True,
     )
