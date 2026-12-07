@@ -15,7 +15,13 @@ from almond_axol.constants import AxolModel, urdf_path
 from almond_axol.nav.sim import TABLE_HEIGHT, tabletop_world
 from almond_axol.scene import worker as worker_mod
 from almond_axol.scene.feed import BaseSample, FeedBatch, JointSample
-from almond_axol.scene.fine import COVER_OFF, RANGE_M, REACH_M, ZONE_HYSTERESIS_M
+from almond_axol.scene.fine import (
+    COVER_OFF,
+    RANGE_M,
+    REACH_M,
+    ZONE_HYSTERESIS_M,
+    FineLevel,
+)
 from almond_axol.scene.posing import NO_WRIST_LINK, RobotPoser
 from almond_axol.scene.protocol import (
     FINE_LOD,
@@ -182,6 +188,34 @@ def test_octants_are_withdrawn_when_the_grippers_leave() -> None:
     gone = {(c.key, c.sub) for c in out if c.lod == FINE_LOD and c.delete_chunk}
     assert shown <= gone
     assert _fine(rig) == [] and rig.engine.fine.voxel_count == 0
+
+
+def test_a_changed_octant_is_resent_at_most_every_resend_interval() -> None:
+    level = FineLevel(0.02, resend_s=0.2)
+    key = (2, 0, 4)
+    level.active = {key}
+    level.published = {key}
+    dirty: list[tuple[set, set]] = []
+    level.scene.take_dirty = lambda: dirty.pop() if dirty else (set(), set())
+    level.encode = lambda k, epoch: bytes(k)
+
+    def sends(now: float, changed: bool) -> int:
+        if changed:
+            dirty.append(({key}, set()))
+        return len(level.take_messages(1, now))
+
+    assert sends(0.0, True) == 1
+    # Changed again within 0.2 s: held, then sent once it is due.
+    assert sends(0.1, True) == 0
+    assert sends(0.15, False) == 0
+    assert sends(0.2, False) == 1
+    assert sends(0.25, False) == 0
+    # Leaving the zone sends the delete at once and drops what was held.
+    assert sends(0.3, True) == 0
+    level.active = set()
+    out = level.take_messages(1, 0.31)
+    assert len(out) == 1 and decode_chunk(out[0]).delete_chunk
+    assert sends(0.6, False) == 0
 
 
 def test_the_fine_level_can_be_turned_off() -> None:

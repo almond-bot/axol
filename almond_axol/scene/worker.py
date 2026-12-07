@@ -655,7 +655,7 @@ class SceneEngine:
             for lod in self.lods:
                 self._out.append(self.scene.encode(key, lod))
         if self.fine is not None:
-            self._out.extend(self.fine.take_messages(self.scene.epoch))
+            self._out.extend(self.fine.take_messages(self.scene.epoch, self.clock()))
 
     # -- outputs ---------------------------------------------------------------
 

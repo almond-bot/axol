@@ -34,6 +34,12 @@ hasn't seen yet. An octant is published once ``COVER_ON`` of the 2 cm cells
 in it have a 1 cm cell inside them, and withdrawn (a delete) when that falls
 below ``COVER_OFF``, when it empties, or when it leaves the zone. Clients then
 show the 2 cm cells there again.
+
+A published octant that changes goes out again at most every
+``RESEND_S``. Its 1 cm cells are about four times the 2 cm cells they
+replace, so sending them on every fused frame (10 Hz on Thor) would crowd the
+rest of the scene out of a viewer's byte allowance. Publishing and withdrawing
+go out at once.
 """
 
 from __future__ import annotations
@@ -56,6 +62,8 @@ COVER_OFF = 0.75
 MAX_VOXELS = 600_000
 # Carving margin at 1 cm (the 2 cm scene uses 3 cm).
 CARVE_MARGIN_M = 0.015
+# Shortest time between two sends of one changed octant (s).
+RESEND_S = 0.2
 GRIPPER_LINKS = ("left_gripper", "right_gripper")
 
 _H = CHUNK // 2  # 2 cm cells per octant side
@@ -85,8 +93,10 @@ class FineLevel:
         reach_m: float = REACH_M,
         range_m: float = RANGE_M,
         max_voxels: int = MAX_VOXELS,
+        resend_s: float = RESEND_S,
     ) -> None:
         self.voxel = float(voxel) / 2
+        self.resend_s = float(resend_s)
         self.reach_m = float(reach_m)
         self.range_m = float(range_m)
         self.scene = ChunkedScene(
@@ -97,6 +107,9 @@ class FineLevel:
         self.published: set[Key] = set()
         self._withdraw: set[Key] = set()
         self._publish: set[Key] = set()
+        # Changed published octants waiting out RESEND_S, and when each last went.
+        self._held: set[Key] = set()
+        self._sent_at: dict[Key, float] = {}
 
     @property
     def size(self) -> float:
@@ -118,6 +131,8 @@ class FineLevel:
         self.published.clear()
         self._withdraw.clear()
         self._publish.clear()
+        self._held.clear()
+        self._sent_at.clear()
 
     # -- zone ------------------------------------------------------------------
 
@@ -262,26 +277,41 @@ class FineLevel:
         idx, rgb, seen = arrays
         return encode_chunk(epoch, ckey, FINE_LOD, version, idx, rgb, seen, sub=sub)
 
-    def take_messages(self, epoch: int) -> list[bytes]:
-        """LOD -1 messages since the last call: published octants that
-        changed, newly published ones, and deletes for withdrawn ones."""
+    def take_messages(self, epoch: int, now: float | None = None) -> list[bytes]:
+        """LOD -1 messages since the last call: newly published octants,
+        deletes for withdrawn ones, and published octants that changed (each
+        at most every ``resend_s`` of ``now``; None sends them all)."""
         changed, deleted = self.scene.take_dirty()
         out: list[bytes] = []
         withdraw = self._withdraw | {k for k in deleted if k in self.published}
         withdraw |= {k for k in self.published if k not in self.active}
         for key in withdraw:
+            self._held.discard(key)
+            self._sent_at.pop(key, None)
             if key in self.published:
                 self.published.discard(key)
                 ckey, sub = split_key(key)
                 out.append(encode_delete(epoch, ckey, FINE_LOD, 0, sub))
-        send = {k for k in changed if k in self.published}
+        due = self._held | {k for k in changed if k in self.published}
+        send: set[Key] = set()
+        self._held = set()
+        for key in due:
+            last = self._sent_at.get(key)
+            if now is None or last is None or now - last >= self.resend_s:
+                send.add(key)
+            else:
+                self._held.add(key)
         for key in self._publish - withdraw:
             if self.scene.chunk_arrays(key, 0) is not None:
                 self.published.add(key)
                 send.add(key)
+                self._held.discard(key)
         self._withdraw.clear()
         self._publish.clear()
-        out.extend(self.encode(k, epoch) for k in send)
+        for key in send:
+            if now is not None:
+                self._sent_at[key] = now
+            out.append(self.encode(key, epoch))
         return out
 
     def snapshot(self, epoch: int) -> list[bytes]:
