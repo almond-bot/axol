@@ -280,6 +280,8 @@ export interface SceneViewMessage {
   budget: number
   focus: [number, number, number]
   fine?: boolean
+  /** Take the live view (`lib/live-view.ts`). */
+  live?: boolean
 }
 
 /** Cast a ray into the scene (scene frame, metres). */

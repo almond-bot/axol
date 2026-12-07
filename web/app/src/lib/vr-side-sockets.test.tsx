@@ -215,6 +215,7 @@ describe("useVrSideSockets", () => {
       budget: 200_000,
       focus: [1, 0, 0],
       fine: true,
+      live: false,
     })
     act(() =>
       scene.onmessage!({

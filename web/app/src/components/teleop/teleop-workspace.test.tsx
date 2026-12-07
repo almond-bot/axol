@@ -13,6 +13,7 @@ const fake = vi.hoisted(() => ({
   viewer: null as Record<string, unknown> | null,
   mapStatus: null as Record<string, unknown> | null,
   cancelled: 0,
+  feeds: [] as { name: string; stream: MediaStream; leftHalf: boolean }[],
 }))
 
 vi.mock("@/lib/jog", async (importOriginal) => ({
@@ -54,7 +55,7 @@ vi.mock("@/components/camera-feeds", () => ({ CameraFeeds: () => null, FeedVideo
 vi.mock("@/lib/camera-feeds", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/camera-feeds")>()),
   useCameraFeeds: () => ({
-    feeds: [],
+    feeds: fake.feeds,
     wsOpen: false,
     videoOff: false,
     certHint: false,
@@ -93,6 +94,7 @@ beforeEach(() => {
   fake.viewer = null
   fake.mapStatus = null
   fake.cancelled = 0
+  fake.feeds = []
   localStorage.clear()
 })
 
@@ -218,6 +220,46 @@ describe("TeleopWorkspace", () => {
     await act(async () => button("Pick on scene")!.click())
     expect((fake.viewer?.scene as { picking: boolean }).picking).toBe(true)
     expect(button("Stop picking")).toBeDefined()
+  })
+
+  it("draws the live view from the head camera feed, and remembers turning it off", async () => {
+    fake.state = liveState({ owner: "page" })
+    fake.scene = {
+      link: "open",
+      status: {
+        type: "status",
+        state: "live",
+        message: null,
+        frame: "base",
+        epoch: 1,
+        mapEpoch: null,
+        voxel: 0.02,
+        fineVoxel: 0.01,
+        chunk: 32,
+        voxels: 2500,
+        memoryMB: 1,
+        pose: { source: "fixed", quality: "ok" },
+        cameras: [],
+        sessionS: 12,
+      },
+    }
+    const head = { name: "overhead", stream: {} as MediaStream, leftHalf: true }
+    fake.feeds = [{ name: "left_arm", stream: {} as MediaStream, leftHalf: false }, head]
+    await render({ sceneAvailable: true })
+    const scene = () => fake.viewer?.scene as { live: boolean; liveFeed: unknown }
+    expect(scene().live).toBe(true)
+    expect(scene().liveFeed).toBe(head)
+    await openLayers()
+    const chip = button("Live view")!
+    expect(chip.getAttribute("aria-pressed")).toBe("true")
+    await act(async () => chip.click())
+    expect(scene().live).toBe(false)
+    expect(localStorage.getItem("axolTeleopShowLive")).toBe("0")
+    // The choice holds on the next visit.
+    act(() => root.unmount())
+    root = createRoot(container)
+    await render({ sceneAvailable: true })
+    expect(scene().live).toBe(false)
   })
 
   it("is the plain Jog page on a host without the Teleop page", async () => {

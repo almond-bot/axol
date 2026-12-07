@@ -11,6 +11,11 @@
  * Mount it inside a group in the scene frame (the lidar map, or the base's
  * odometry frame). It also draws the depth cameras' view cones, the picked
  * point, and turns a click into a pick while `picking` is on.
+ *
+ * **Live view** draws the head camera's newest depth frame over the points
+ * as a surface colored from the head camera's video (`lib/live-mesh.ts`),
+ * from the feed the camera panels already play. It hides while its depth
+ * or video is older than half a second. Picking still uses the points.
  */
 import { useEffect, useMemo, useRef, useState } from "react"
 import { invalidate, useFrame, useThree } from "@react-three/fiber"
@@ -28,10 +33,14 @@ import {
   ShaderMaterial,
   Vector2,
   Vector3,
+  VideoTexture,
 } from "three"
 import type { URDFRobot } from "urdf-loader"
 import { SCENE_AGE_LIMIT, type SceneAge, type SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
+import type { Feed } from "@/lib/camera-feeds"
+import { LiveMesh } from "@/lib/live-mesh"
+import { LIVE_STALE_MS, type LiveView } from "@/lib/live-view"
 import { estimateNormal, relativePose12 } from "@/lib/grasp"
 import type { Vec3 } from "@/lib/jog"
 
@@ -194,6 +203,124 @@ function ScenePoints({ cloud, age }: { cloud: SceneCloud; age: SceneAge }) {
   return (
     <points geometry={gpu.geometry} material={gpu.material} frustumCulled={false} renderOrder={1} />
   )
+}
+
+/**
+ * A feed's stream in a muted <video> kept in the page (unseen) so the browser
+ * keeps decoding it, as a texture, and when it last showed a new frame.
+ */
+class LiveVideo {
+  readonly video: HTMLVideoElement
+  readonly texture: VideoTexture
+  /** When the video last showed a new frame (ms, performance.now()). */
+  frameAt = -Infinity
+  private stopped = true
+  private handle = 0
+  private timer: ReturnType<typeof setInterval> | null = null
+
+  constructor() {
+    const el = document.createElement("video")
+    el.muted = true
+    el.autoplay = true
+    el.playsInline = true
+    el.setAttribute("aria-hidden", "true")
+    Object.assign(el.style, {
+      position: "fixed",
+      left: "0",
+      top: "0",
+      width: "2px",
+      height: "2px",
+      opacity: "0",
+      pointerEvents: "none",
+    })
+    this.video = el
+    this.texture = new VideoTexture(el)
+  }
+
+  /** Play `stream`; `onFrame` runs on each new video frame. */
+  play(stream: MediaStream, onFrame: () => void) {
+    const video = this.video
+    this.stopped = false
+    document.body.appendChild(video)
+    video.srcObject = stream
+    void video.play().catch(() => {
+      // Muted autoplay is allowed; best effort.
+    })
+    const seen = () => {
+      this.frameAt = performance.now()
+      onFrame()
+    }
+    if (typeof video.requestVideoFrameCallback === "function") {
+      const next = () => {
+        seen()
+        if (!this.stopped) this.handle = video.requestVideoFrameCallback(next)
+      }
+      this.handle = video.requestVideoFrameCallback(next)
+    } else {
+      let last = -1
+      this.timer = setInterval(() => {
+        if (video.currentTime !== last) {
+          last = video.currentTime
+          seen()
+        }
+      }, 33)
+    }
+  }
+
+  stop() {
+    this.stopped = true
+    if (this.handle) this.video.cancelVideoFrameCallback(this.handle)
+    this.handle = 0
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
+    this.video.srcObject = null
+    this.video.remove()
+  }
+
+  fresh(now: number): boolean {
+    return now - this.frameAt <= LIVE_STALE_MS
+  }
+
+  dispose() {
+    this.stop()
+    this.texture.dispose()
+  }
+}
+
+/**
+ * The live view: the head camera's newest depth frame as a surface, colored
+ * from the head camera's feed (the same stream the camera panels play).
+ */
+function LiveLayer({ live, feed }: { live: LiveView; feed: Feed | null }) {
+  const mesh = useMemo(() => new LiveMesh(1), [])
+  useEffect(() => () => mesh.dispose(), [mesh])
+  const stream = feed?.stream ?? null
+  const leftHalf = feed?.leftHalf ?? false
+  const source = useMemo(() => (stream ? new LiveVideo() : null), [stream])
+  useEffect(() => {
+    if (!source || !stream) return
+    source.play(stream, () => invalidate())
+    return () => source.dispose()
+  }, [source, stream])
+  useEffect(() => {
+    mesh.setVideo(source?.texture ?? null, leftHalf)
+    invalidate()
+  }, [mesh, source, leftHalf])
+  useEffect(() => live.subscribe(() => invalidate()), [live])
+  // Look again now and then, so a view that stops updating hides.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (mesh.mesh.visible) invalidate()
+    }, 250)
+    return () => clearInterval(timer)
+  }, [mesh])
+
+  useFrame(() => {
+    const now = performance.now()
+    mesh.update(live)
+    mesh.show(source !== null && source.fresh(now) && live.fresh(now))
+  })
+  return <primitive object={mesh.mesh} />
 }
 
 /** Each depth camera's view as a small wireframe cone, from the server's 2 Hz poses. */
@@ -390,10 +517,12 @@ function ViewReporter({
   cloud,
   stream,
   frame,
+  live,
 }: {
   cloud: SceneCloud
   stream: SceneStream
   frame: React.RefObject<Group | null>
+  live: boolean
 }) {
   const s = useMemo(() => ({ target: new Vector3(), inv: new Matrix4() }), [])
   useFrame((three) => {
@@ -409,6 +538,7 @@ function ViewReporter({
       budget: cloud.capacity,
       focus: [s.target.x, s.target.y, s.target.z],
       fine: !far,
+      live,
     })
   })
   return null
@@ -420,6 +550,8 @@ export function SceneLayer({
   robot,
   age,
   frusta,
+  live,
+  liveFeed,
   picking,
   marker,
   onPick,
@@ -430,6 +562,10 @@ export function SceneLayer({
   robot: URDFRobot
   age: SceneAge
   frusta: boolean
+  /** Draw the live view: what the head camera sees now. */
+  live: boolean
+  /** The head camera's feed, which colors the live view. */
+  liveFeed: Feed | null
   /** A click on the view picks a point on the scene. */
   picking: boolean
   /** The pick to show, once the page has it. */
@@ -448,9 +584,10 @@ export function SceneLayer({
   return (
     <group ref={frame}>
       <ScenePoints cloud={cloud} age={age} />
+      {live && liveFeed && <LiveLayer live={stream.live} feed={liveFeed} />}
       {frusta && <CameraFrusta stream={stream} />}
       {shown && <PickMarker pick={shown} />}
-      <ViewReporter cloud={cloud} stream={stream} frame={frame} />
+      <ViewReporter cloud={cloud} stream={stream} frame={frame} live={live && liveFeed !== null} />
       {picking && (
         <ScenePicker
           cloud={cloud}

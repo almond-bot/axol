@@ -19,8 +19,15 @@
  * with distance. The budget is capped for the Quest and lowered when frames
  * run long. Uploads pause while the head moves fast. Points fade darker and
  * greyer as they age, as on the control panel's Teleop page.
+ *
+ * Live view. With **Live view** on, the head camera's newest depth frame is
+ * drawn over the points as a surface colored from the head camera's video
+ * (`lib/live-mesh.ts`), every second grid cell so it stays one small draw
+ * call. The video texture is refreshed at most ten times a second, and the
+ * server sends at most five frames a second to a headset. The surface hides
+ * when its depth or video is older than half a second.
  */
-import { useEffect, useMemo, useRef } from "react"
+import { useEffect, useMemo, useRef, type RefObject } from "react"
 import { useFrame, useThree } from "@react-three/fiber"
 import * as THREE from "three"
 import type { SceneCloud } from "@/lib/scene-cloud"
@@ -41,6 +48,8 @@ import {
   type SceneDetail,
 } from "@/lib/vr-scene-lod"
 import type { VrSideSockets } from "@/lib/vr-side-sockets"
+import { LiveMesh, type HeadVideo } from "@/lib/live-mesh"
+import { LIVE_STALE_MS } from "@/lib/live-view"
 
 /** Seconds between map point rebuilds. */
 const MAP_REBUILD_S = 3
@@ -48,6 +57,10 @@ const MAP_REBUILD_S = 3
 const MAP_POINT_SIZE = 0.04
 /** A base-anchored scene may switch to the head camera this long after anchoring (s). */
 const UPGRADE_WINDOW_S = 5
+/** The live view draws every n-th grid cell in the headset. */
+const LIVE_STRIDE = 2
+/** Least time between two uploads of the live view's video texture (s). */
+const LIVE_VIDEO_S = 0.1
 // The scene shader. The distance bands mirror strideForDistance(), the
 // hash mirrors keepHash() and the size mirrors pointSizeFor() (all in
 // lib/vr-scene-lod.ts). The age fade mirrors ageShade() in lib/scene-cloud.ts.
@@ -185,11 +198,17 @@ export function SceneXR({
   side,
   detail,
   recenterSeq,
+  live: liveOn = true,
+  headVideo,
 }: {
   side: VrSideSockets
   detail: SceneDetail
   /** Bumped by **Reset screens**: anchor again where the operator looks. */
   recenterSeq: number
+  /** Draw the live view: what the head camera sees now. */
+  live?: boolean
+  /** The head camera's <video> from the camera feeds (null: none yet). */
+  headVideo?: RefObject<HeadVideo | null>
 }) {
   const { gl } = useThree()
   const rootRef = useRef<THREE.Group>(null)
@@ -201,12 +220,18 @@ export function SceneXR({
   const governorRef = useRef<PointBudgetGovernor | null>(null)
   const gateRef = useRef<MotionGate | null>(null)
   const scenePointsRef = useRef<VrScenePoints | null>(null)
+  const liveRef = useRef<{ mesh: LiveMesh; texture: THREE.Texture | null } | null>(null)
 
   // Per-session state the frame loop reads and writes.
   const live = useRef({
     anchor: null as null | { kind: "head" | "base"; at: number },
     recenterSeq,
     map: { generation: -1, count: -1, builtAt: -Infinity },
+    // Live view: when the texture was last uploaded, and when the video's
+    // time last moved.
+    liveTexAt: -Infinity,
+    videoTime: -1,
+    videoAt: -Infinity,
   })
 
   const scratch = useMemo(
@@ -226,6 +251,9 @@ export function SceneXR({
     return () => {
       scenePointsRef.current?.dispose()
       scenePointsRef.current = null
+      liveRef.current?.mesh.dispose()
+      liveRef.current?.texture?.dispose()
+      liveRef.current = null
       // The frame loop swaps the geometry, so dispose whichever is current.
       mapPoints?.geometry.dispose()
     }
@@ -338,6 +366,45 @@ export function SceneXR({
       scenePoints.setView(sceneKeepFraction(budget, cloud.count), halfHeight)
     }
 
+    // The live view: the head camera's newest depth frame, colored from its video.
+    const liveView = stream?.live ?? null
+    const head = liveOn ? (headVideo?.current ?? null) : null
+    let lv = liveRef.current
+    if (head && liveView) {
+      if (!lv) {
+        lv = liveRef.current = { mesh: new LiveMesh(LIVE_STRIDE), texture: null }
+        sceneGroup.add(lv.mesh.mesh)
+      }
+      if (lv.texture?.image !== head.video) {
+        lv.texture?.dispose()
+        const texture = new THREE.Texture(head.video)
+        texture.minFilter = THREE.LinearFilter
+        texture.magFilter = THREE.LinearFilter
+        texture.generateMipmaps = false
+        lv.texture = texture
+        lv.mesh.setVideo(texture, head.leftHalf)
+      }
+      lv.mesh.update(liveView)
+      const ms = performance.now()
+      const video = head.video
+      if (video.currentTime !== s.videoTime) {
+        s.videoTime = video.currentTime
+        s.videoAt = ms
+      }
+      const shown =
+        video.readyState >= 2 &&
+        ms - s.videoAt <= LIVE_STALE_MS &&
+        lv.mesh.ready &&
+        liveView.fresh(ms)
+      if (shown && now - s.liveTexAt >= LIVE_VIDEO_S) {
+        lv.texture!.needsUpdate = true
+        s.liveTexAt = now
+      }
+      lv.mesh.show(shown)
+    } else if (lv) {
+      lv.mesh.show(false)
+    }
+
     // Map points: a decimated copy within the map budget, rebuilt now and
     // then (and at once when the map is replaced).
     const map = side.map
@@ -372,6 +439,7 @@ export function SceneXR({
       budget,
       focus: [fwd.x, fwd.y, fwd.z],
       fine: chooseServerFine(detail, budget, governor.cap),
+      live: head !== null,
     })
   })
 

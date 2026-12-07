@@ -395,6 +395,7 @@ Press **Layers** on the 3D view to turn its layers on and off. The same panel ho
 | **Scan** | What the lidar sees now. Shown with a lidar. |
 | **Map** | The lidar map. Build a map as you drive, or find the robot on a saved map. Shown with a lidar. |
 | **Scene** | The 3D scene built from the depth cameras. See [Scene](#scene). |
+| **Live view** | What the head camera sees now, as sharp as its video. Shown while **Scene** is on. See [Live view](#live-view). |
 | **View cones** | Where each depth camera looks. Shown while **Scene** is on. |
 
 **Lidar map.** With a [lidar](/hardware-setup/lidar), turn on **Map** to build a map while you drive Jelly. The map draws around the robot, and it is the same map the [Sensors](#sensors) page shows. The **Map**, **Reset map**, **Save map** and **Update map** controls work like they do on Sensors. See [Make a map](/guides/navigation#make-a-map). On a saved map, the **Navigate** tab drives the robot to a point you click or to a saved waypoint.
@@ -420,6 +421,15 @@ The scene is built from 2 cm cells. Around the grippers, it uses 1 cm cells, so 
 | **Clear scene** | Forgets the scene and builds it again from what the cameras see now. |
 
 The **Scene** line under **Layers** says what the scene is doing, such as how many cameras feed it. On Axol on Jelly without a lidar, the scene pauses while Jelly drives.
+
+#### Live view
+
+**Live view** draws what the head camera sees now over the scene. Its shape comes from the head camera's latest depth and its color from the head camera's video. Printed text, labels and edges look as sharp as in the camera feed. The scene still shows where the head camera doesn't look, and **Pick on scene** still picks on the scene.
+
+- Live view needs the head camera's video. Turn on **Stream** for the overhead camera in **Axol settings → Cameras**.
+- Live view hides when the head camera's depth or video stops updating, such as while the head turns quickly.
+- While the head camera or Jelly moves, the colors can slide over the surface by a few centimeters. They settle when the motion stops.
+- Turn it off under **Layers**. The page remembers your choice.
 
 #### Pick a point on the scene
 

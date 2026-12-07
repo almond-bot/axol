@@ -196,6 +196,9 @@ const SCAN_KEY = "axolTeleopShowScan"
 const SCENE_KEY = "axolTeleopShowScene"
 const SCENE_AGE_KEY = "axolTeleopSceneAge"
 const FRUSTA_KEY = "axolTeleopShowFrusta"
+const LIVE_KEY = "axolTeleopShowLive"
+// The head camera's feed name (its side-by-side track is `overhead_sbs`).
+const HEAD_FEED = "overhead"
 const DOCK_KEY = "axolTeleopDockOpen"
 const TELEMETRY_KEY = "axolTeleopTelemetryOpen"
 
@@ -753,6 +756,7 @@ export default function TeleopWorkspace({
   const [sceneOn, setSceneOn] = useState(() => loadFlag(SCENE_KEY, true))
   const [sceneAge, setSceneAge] = useState<SceneAge>(loadSceneAge)
   const [frustaOn, setFrustaOn] = useState(() => loadFlag(FRUSTA_KEY, true))
+  const [liveOn, setLiveOn] = useState(() => loadFlag(LIVE_KEY, true))
   const sceneWanted = headsetSupported && sceneAvailable && sceneOn
   const scene = useSceneStream(sceneWanted)
   const sceneFrame = scene.status?.frame ?? "base"
@@ -990,19 +994,6 @@ export default function TeleopWorkspace({
     setPicked({ epoch, arm, hit })
     aimAtPick(hit)
   }
-  const teleopScene = sceneShown
-    ? {
-        cloud: scene.cloud,
-        stream: scene.stream,
-        frame: sceneFrame,
-        age: sceneAge,
-        frusta: frustaOn,
-        picking: scenePicking,
-        marker: shownPick,
-        onPick: onScenePick,
-      }
-    : null
-
   // Stop everything that moves on its own: an arm move and a drive to a goal.
   // Held controls stop when they are let go.
   const stopMotion = () => {
@@ -1147,6 +1138,22 @@ export default function TeleopWorkspace({
     onSocket: setVrSocket,
   })
   const feeds = feedState.feeds
+  // The live view takes its colors from the head camera's feed.
+  const headFeed = feeds.find((f) => f.name === HEAD_FEED) ?? null
+  const teleopScene = sceneShown
+    ? {
+        cloud: scene.cloud,
+        stream: scene.stream,
+        frame: sceneFrame,
+        age: sceneAge,
+        frusta: frustaOn,
+        live: liveOn,
+        liveFeed: headFeed,
+        picking: scenePicking,
+        marker: shownPick,
+        onPick: onScenePick,
+      }
+    : null
   const [panels, setPanels] = useState<PanelLayout>(loadPanelLayout)
   const changePanels = useCallback((next: PanelLayout) => {
     setPanels(next)
@@ -1251,6 +1258,17 @@ export default function TeleopWorkspace({
               }}
               title="The 3D scene built from the depth cameras"
             />
+            {sceneOn && (
+              <LayerChip
+                label="Live view"
+                on={liveOn}
+                onChange={(on) => {
+                  setLiveOn(on)
+                  saveSetting(LIVE_KEY, on ? "1" : "0")
+                }}
+                title="What the head camera sees now, as sharp as its video"
+              />
+            )}
             {sceneOn && (
               <LayerChip
                 label="View cones"

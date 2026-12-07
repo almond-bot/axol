@@ -55,6 +55,7 @@ import { hostCertAuthorizeVisible, usbCertOrigin } from "@/lib/usb-transport"
 import { cn } from "@/lib/utils"
 import { stepHold, type HoldState, useVrMap } from "@/lib/vr-map"
 import type { SceneDetail } from "@/lib/vr-scene-lod"
+import type { HeadVideo } from "@/lib/live-mesh"
 import { useSceneAnnounce, useVrSideSockets } from "@/lib/vr-side-sockets"
 
 // Pin drei's <Text> (troika) to a locally-bundled font. By default troika
@@ -313,6 +314,7 @@ function ImmersiveCameraFeed({
   jointsRef,
   reanchorSeq,
   grabBlockedRef,
+  onHeadVideo,
 }: {
   wsRef: RefObject<WebSocket | null>
   hostname: string
@@ -323,6 +325,8 @@ function ImmersiveCameraFeed({
   // True while the map is open: the trigger points at the map then, so it
   // must not grab screens.
   grabBlockedRef: RefObject<boolean>
+  // Hands the head camera's <video> to the scene's live view (null: none).
+  onHeadVideo?: (head: HeadVideo | null) => void
 }) {
   const { gl } = useThree()
   const session = useXR((s) => s.session)
@@ -431,6 +435,18 @@ function ImmersiveCameraFeed({
     }
     if (changed) setVideos({ ...store })
   }, [streams])
+
+  // The head camera's <video> colors the scene's live view: the packed
+  // side-by-side track (left half), else a mono or left-eye track.
+  useEffect(() => {
+    if (!onHeadVideo) return
+    const sbs = videos["overhead_sbs"]
+    const mono = videos["overhead"] ?? videos["overhead_left"]
+    onHeadVideo(
+      sbs ? { video: sbs, leftHalf: true } : mono ? { video: mono, leftHalf: false } : null
+    )
+  }, [videos, onHeadVideo])
+  useEffect(() => () => onHeadVideo?.(null), [onHeadVideo])
 
   // Release the video elements when the feed unmounts.
   useEffect(() => {
@@ -1288,62 +1304,83 @@ function HudTools({
 }
 
 // Headset-only settings, shown under the server's in the settings panel.
-const HEADSET_SETTING_DEFS: Record<"scene" | "scene_detail" | "controllers_only", AxolSettingDef> =
-  {
-    scene: {
-      key: "scene",
-      label: "Scene",
-      type: "boolean",
-      help: "Show the map and the 3D scene around you.",
-      options: [],
-      min: null,
-      max: null,
-      step: null,
-      unit: "",
-    },
-    scene_detail: {
-      key: "scene_detail",
-      label: "Scene detail",
-      type: "select",
-      help: "Lower detail keeps the headset smooth.",
-      options: ["Low", "Normal", "High"],
-      min: null,
-      max: null,
-      step: null,
-      unit: "",
-    },
-    controllers_only: {
-      key: "controllers_only",
-      label: "Controllers only",
-      type: "boolean",
-      help: "Keep sending the controllers but hide the cameras and the scene.",
-      options: [],
-      min: null,
-      max: null,
-      step: null,
-      unit: "",
-    },
-  }
+const HEADSET_SETTING_DEFS: Record<
+  "scene" | "scene_detail" | "live_view" | "controllers_only",
+  AxolSettingDef
+> = {
+  scene: {
+    key: "scene",
+    label: "Scene",
+    type: "boolean",
+    help: "Show the map and the 3D scene around you.",
+    options: [],
+    min: null,
+    max: null,
+    step: null,
+    unit: "",
+  },
+  scene_detail: {
+    key: "scene_detail",
+    label: "Scene detail",
+    type: "select",
+    help: "Lower detail keeps the headset smooth.",
+    options: ["Low", "Normal", "High"],
+    min: null,
+    max: null,
+    step: null,
+    unit: "",
+  },
+  live_view: {
+    key: "live_view",
+    label: "Live view",
+    type: "boolean",
+    help: "Show what the head camera sees now, in full detail.",
+    options: [],
+    min: null,
+    max: null,
+    step: null,
+    unit: "",
+  },
+  controllers_only: {
+    key: "controllers_only",
+    label: "Controllers only",
+    type: "boolean",
+    help: "Keep sending the controllers but hide the cameras and the scene.",
+    options: [],
+    min: null,
+    max: null,
+    step: null,
+    unit: "",
+  },
+}
 
 const HEADSET_SETTINGS_STORAGE = "axolVrScene"
 
-function loadHeadsetScene(): { scene: boolean; detail: SceneDetail } {
+interface HeadsetScene {
+  scene: boolean
+  detail: SceneDetail
+  /** Draw the live view over the scene. */
+  live: boolean
+}
+
+function loadHeadsetScene(): HeadsetScene {
   try {
     const raw = JSON.parse(localStorage.getItem(HEADSET_SETTINGS_STORAGE) ?? "{}") as {
       scene?: unknown
       detail?: unknown
+      live?: unknown
     }
     const detail =
       raw.detail === "low" || raw.detail === "high" || raw.detail === "normal"
         ? raw.detail
         : "normal"
-    return { scene: raw.scene !== false, detail }
+    return { scene: raw.scene !== false, detail, live: raw.live !== false }
   } catch {
-    return { scene: true, detail: "normal" }
+    return { scene: true, detail: "normal", live: true }
   }
 }
 
-function saveHeadsetScene(value: { scene: boolean; detail: SceneDetail }) {
+function saveHeadsetScene(value: HeadsetScene) {
   try {
     localStorage.setItem(HEADSET_SETTINGS_STORAGE, JSON.stringify(value))
   } catch {
@@ -1808,6 +1845,11 @@ export default function App() {
   // closes the camera feeds, the scene and the map for a headset on a stand.
   const [sceneSettings, setSceneSettings] = useState(loadHeadsetScene)
   const [controllersOnly, setControllersOnly] = useState(false)
+  // The head camera's <video> from the camera feeds, for the live view.
+  const headVideoRef = useRef<HeadVideo | null>(null)
+  const setHeadVideo = useCallback((head: HeadVideo | null) => {
+    headVideoRef.current = head
+  }, [])
   const viewRef = useRef<AxolViewMode>("full")
   useEffect(() => {
     viewRef.current = controllersOnly ? "controllers" : "full"
@@ -1872,6 +1914,15 @@ export default function App() {
               const order: SceneDetail[] = ["low", "normal", "high"]
               const i = order.indexOf(sceneSettings.detail)
               const next = { ...sceneSettings, detail: order[(i + direction + 3) % 3] }
+              setSceneSettings(next)
+              saveHeadsetScene(next)
+            },
+          },
+          {
+            def: HEADSET_SETTING_DEFS.live_view,
+            value: sceneSettings.live,
+            onStep: () => {
+              const next = { ...sceneSettings, live: !sceneSettings.live }
               setSceneSettings(next)
               saveHeadsetScene(next)
             },
@@ -2218,10 +2269,17 @@ export default function App() {
                 jointsRef={jointsRef}
                 reanchorSeq={reanchorSeq}
                 grabBlockedRef={vrMap.frozenRef}
+                onHeadVideo={setHeadVideo}
               />
             )}
             {fullView && sceneSettings.scene && (announce?.scene || announce?.lidar) && (
-              <SceneXR side={side} detail={sceneSettings.detail} recenterSeq={reanchorSeq} />
+              <SceneXR
+                side={side}
+                detail={sceneSettings.detail}
+                recenterSeq={reanchorSeq}
+                live={sceneSettings.live}
+                headVideo={headVideoRef}
+              />
             )}
             {vrMap.open && <MapPanel side={side} vrMap={vrMap} />}
             <ControllerHaptics wsRef={wsRef} />
