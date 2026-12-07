@@ -65,7 +65,7 @@ The arms only move on their own above the table. You lift them above it by hand 
    - **Spots** and **Tilted sides** count what the camera still needs.
 
    The run says when there are enough views.
-6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
+6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera, then moves the left arm, then the right arm, through poses around it. The arm holds each pose for about a second. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
 7. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
 8. Recording B repeats steps 5 and 6 with one board spot.
 9. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.
@@ -91,7 +91,7 @@ If the run ends after both recordings but before the result, you can check the r
 sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --board.size "12 x 9 squares, 30 mm"
 ```
 
-For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration when every check passes, as the run does.
+For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration the same way the run does.
 
 `--recordings` also takes a finished run's evidence package folder, for example to check a run again with a changed limit. That package keeps its recordings, and the new package shares them without using more disk space.
 
@@ -136,7 +136,7 @@ To fix a failed check:
 | Failed check | What to do |
 |---|---|
 | Distinct poses, tilted views or image coverage of the head camera | Move the board to more parts of the view, and tilt it more. |
-| Distinct poses or coverage of a wrist camera | Put the board nearer the middle of the table, where both arms reach it. |
+| Distinct poses or coverage of a wrist camera | Put the board nearer the middle of the table, where both arms reach it. If the result says it left out views where the camera was still moving, check that the wrist camera mounts are tight and the base is parked. |
 | Reprojection error | Check the board is flat and undamaged, and the board size is right. |
 | Repeatability or distance from CAD | Check the camera mounts are tight, then calibrate again. |
 | Joint offset | Zero that arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |

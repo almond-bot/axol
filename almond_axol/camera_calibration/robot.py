@@ -369,7 +369,9 @@ class RobotPlan:
     # Most poses added per arm when a recording's wrist coverage is short.
     top_up: int = 6
     speed: float = 0.4  # rad/s, the fastest joint
-    hold_s: float = 0.7
+    # How long an arm holds each view (s), so it settles before the frame
+    # that counts (see recording._PICK_BEFORE_END_S).
+    hold_s: float = 1.0
     rate_hz: float = 250.0
     # Table top in root; None: measured with the head camera before the
     # first move.
@@ -1353,6 +1355,9 @@ def collect_config(store: Any | None = None) -> Any:
             "repo_id": "calibration/session",
             "task": "camera calibration",
             "format": "mcap",
+            # Every frame a keyframe, whatever the recording settings say:
+            # each view and the frames either side are decoded on their own.
+            "mcap_keyframe_interval": 1,
         },
     )
     args = fold_camera_args(args, store.cameras(), streams_video=False)

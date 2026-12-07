@@ -307,6 +307,16 @@ class ProcedureTest(unittest.TestCase):
         cls.rng = np.random.default_rng(3)
         cls.offset_recording = cls._recording(cls.offsets)
 
+    def test_wrist_views_keep_shoulder_2_off_the_top(self) -> None:
+        from almond_axol.camera_calibration.poses import MAX_SHOULDER_2_RAD
+
+        for key in ("left_wrist", "right_wrist"):
+            frames = self.recording.frames[key]
+            self.assertTrue(frames)
+            for frame in frames:
+                s2 = next(v for n, v in frame.joints.items() if n.endswith("s2_0"))
+                self.assertLessEqual(abs(s2), MAX_SHOULDER_2_RAD)
+
     @classmethod
     def _detect(
         cls, lens: Lens, camera: np.ndarray, board_pose: np.ndarray
@@ -1201,3 +1211,60 @@ class FailedCalibrationSaveTest(unittest.TestCase):
         self.assertIn("Allow failed camera calibration", last(file=Path("/c.json")))
         self.assertIn("keeps its passing calibration AB-old", last(kept="AB-old"))
         self.assertIn("Saved the calibration", last(passed=True, file=Path("/c.json")))
+
+
+class WristViewStillnessTest(unittest.TestCase):
+    """A view counts only when the board holds still in the frames around it,
+    and a pose over the top of the shoulder is never planned."""
+
+    def test_steady(self) -> None:
+        from almond_axol.camera_calibration.recording import _steady
+
+        ids = np.arange(20)
+        px = np.stack([np.arange(20.0) * 10, np.arange(20.0) * 5], axis=1)
+        here = Detection(ids, px)
+        same = Detection(ids, px + 0.2)
+        moved = Detection(ids, px + 2.0)
+        self.assertTrue(_steady(here, [same, same]))
+        self.assertTrue(_steady(here, [None, same]))
+        self.assertFalse(_steady(here, [same, moved]))
+        self.assertFalse(_steady(here, [None, None]))
+
+    def test_over_the_top_poses_left_out(self) -> None:
+        from almond_axol.camera_calibration.poses import wrist_poses
+
+        names = [f"right_{j}" for j in ("s1_0", "s2_0", "s3_0", "e1_0", "e2_0")]
+        names += ["right_w1_0", "right_w2_0"]
+
+        class Kin:
+            joints = {"right": names}
+            limits = {"right": np.array([[-np.pi, np.pi]] * 7)}
+            tool = np.eye(4)
+            solved = 0
+
+            def solve(self, side, target, seed, iterations):
+                self.solved += 1
+                return {n: (2.8 if n.endswith("s2_0") else 0.1) for n in names}, 0.0
+
+            def tcp(self, side, q):
+                raise AssertionError("an over-the-top pose got past the check")
+
+        kin = Kin()
+        board = np.eye(4)
+        found = wrist_poses(
+            kin,
+            "right",
+            board_in_root=board,
+            board_size=Board().size_m,
+            points=Board().points,
+            lens=_lens(True),
+            camera_in_gripper=np.eye(4),
+            table_z=0.0,
+            seed={n: 0.0 for n in names},
+            count=3,
+            rng=np.random.default_rng(1),
+            tries=6,
+            limit_pad=0.0,
+        )
+        self.assertEqual(found, [])
+        self.assertEqual(kin.solved, 6)

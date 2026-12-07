@@ -46,6 +46,9 @@ _SPEED_SPAN_S = 0.04
 _STILL_S = 0.25
 # A held board moves less than this between frames (px, median corner).
 _HELD_PX = 0.6
+# A table view is the frame this long before the arm moves on (s), or the
+# middle of a shorter still span: the arm has settled longest by then.
+_PICK_BEFORE_END_S = 0.15
 
 
 @dataclass
@@ -268,16 +271,21 @@ def read(
             cols = [column[n] for n in arm_joints.get(phase.arm, []) if n in column]
             inside = (times >= phase.start_ns) & (times <= phase.end_ns)
             for start, end in _still_windows(times[inside], q[inside][:, cols]):
-                middle = (start + end) // 2
+                moment = max((start + end) // 2, end - int(_PICK_BEFORE_END_S * 1e9))
                 for key in CAMERAS:
-                    wanted[key].append((middle, "table", phase.placement))
-    # Each camera's frames (by their index in its stream) at those moments.
+                    wanted[key].append((moment, "table", phase.placement))
+    # Each camera's frames (by their index in its stream) at those moments,
+    # and the frames either side, to check the board held still in the image.
     picks: dict[str, dict[int, tuple[str, int]]] = {}
+    beside: dict[str, set[int]] = {}
     for key, at in stamps.items():
         picked: dict[int, tuple[str, int]] = {}
-        for middle, kind, placement in wanted.get(key, []):
-            picked[int(np.argmin(np.abs(at - middle)))] = (kind, placement)
+        for moment, kind, placement in wanted.get(key, []):
+            picked[int(np.argmin(np.abs(at - moment)))] = (kind, placement)
         picks[key] = picked
+        beside[key] = {
+            n for i in picked for n in (i - 1, i + 1) if 0 <= n < len(at)
+        } - set(picked)
     # The head phases' frames of the head camera's left eye, by phase.
     head_phase: dict[int, int] = {}
     for number, phase in enumerate(phases):
@@ -323,7 +331,9 @@ def read(
                 Frame("head_left", stamp, detection, joints_at(stamp), "head")
             )
 
-    # Pass 2: the frames at the still moments, and the head phases.
+    # Pass 2: the frames at the still moments (and either side of them), and
+    # the head phases.
+    decoded: dict[str, dict[int, Detection | None]] = defaultdict(dict)
     index: dict[str, int] = defaultdict(int)
     for topic, message, decoder in _messages(path, list(topic_camera)):
         key = topic_camera[topic]
@@ -331,23 +341,13 @@ def read(
         index[key] += 1
         picked_here = picks.get(key, {}).get(i)
         in_head = key == "head_left" and i in head_phase
-        if picked_here is None and not in_head:
+        near = i in beside.get(key, ())
+        if picked_here is None and not in_head and not near:
             continue
         detection = detect(message, decoder)
         stamp = int(stamps[key][i])
-        if picked_here is not None:
-            kind, placement = picked_here
-            still_corners[key].append(
-                _corner_record(key, stamp, detection, kind, placement)
-            )
-            joints = joints_at(stamp)
-            # A view without a finite reading of every joint can't be placed
-            # through the arm: leave it out rather than carry NaNs into the
-            # fit and the checks.
-            if board.usable(detection) and all(map(math.isfinite, joints.values())):
-                still_frames[key].append(
-                    Frame(key, stamp, detection, joints, kind, placement)
-                )
+        if picked_here is not None or near:
+            decoded[key][i] = detection
         if in_head:
             if head_phase[i] != current:
                 close()
@@ -363,6 +363,38 @@ def read(
                 run = [(i, detection)] if detection is not None else []
             previous = detection
     close()
+
+    # The still moments' views. A view counts only when the board sits in the
+    # same place in the frames either side: the joints can read still while
+    # the arm or the camera on it still sways.
+    for key, picked in picks.items():
+        swaying = 0
+        for i in sorted(picked):
+            kind, placement = picked[i]
+            detection = decoded[key].get(i)
+            stamp = int(stamps[key][i])
+            still_corners[key].append(
+                _corner_record(key, stamp, detection, kind, placement)
+            )
+            joints = joints_at(stamp)
+            # A view without a finite reading of every joint can't be placed
+            # through the arm: leave it out rather than carry NaNs into the
+            # fit and the checks.
+            if not board.usable(detection) or not all(
+                map(math.isfinite, joints.values())
+            ):
+                continue
+            if not _steady(detection, [decoded[key].get(n) for n in (i - 1, i + 1)]):
+                swaying += 1
+                continue
+            still_frames[key].append(
+                Frame(key, stamp, detection, joints, kind, placement)
+            )
+        if swaying and progress is not None:
+            progress(
+                f"{path.name}: {key}: left out {swaying} views where the camera "
+                "was still moving"
+            )
 
     # Pass 3: the right eye at the moments the left eye found the board held,
     # so the pair sees the board together.
@@ -436,6 +468,14 @@ def _stereo(msg: Any) -> np.ndarray | None:
     if right[0] != left[0]:
         return None
     return np.linalg.inv(left[1]) @ right[1]
+
+
+def _steady(detection: Detection, neighbours: list[Detection | None]) -> bool:
+    """Whether the board held still in the image around ``detection``: it
+    matches every neighbouring frame that saw the board, and at least one
+    did."""
+    seen = [n for n in neighbours if n is not None]
+    return bool(seen) and all(_held(detection, n) for n in seen)
 
 
 def _held(a: Detection, b: Detection) -> bool:

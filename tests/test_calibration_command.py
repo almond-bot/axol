@@ -344,6 +344,8 @@ class CollectConfigTest(unittest.TestCase):
         from almond_axol.serve.settings import SettingsStore
 
         saved = {
+            # A recording setting that would leave most frames undecodable.
+            "values": {"recording.mcap_keyframe_interval": 30},
             "cameras": {
                 "serials": {
                     "overhead": "53553582",
@@ -375,6 +377,8 @@ class CollectConfigTest(unittest.TestCase):
             self.assertTrue(cam.record)
             self.assertFalse(cam.stream)
         self.assertEqual(cfg.format, "mcap")
+        # Every frame a keyframe, whatever the recording settings say.
+        self.assertEqual(cfg.mcap_keyframe_interval, 1)
 
 
 class SavedRecordingsTest(unittest.TestCase):
