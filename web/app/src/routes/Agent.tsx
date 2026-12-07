@@ -816,24 +816,35 @@ export default function Agent() {
     </div>
   )
 
+  // On axol.almond.bot with no robot address saved, the API calls reach the
+  // website itself, which has no agent routes.
+  const noHost = server === "old" && !storedHost
   let body
   if (server === "down" || server === "old") {
     body = (
       <div className="mx-auto flex max-w-md flex-col items-center gap-3 py-16 text-center">
         <AlertTriangle className="size-6 text-amber-300" />
         <p className="text-sm text-white/85">
-          {server === "old"
-            ? "This robot's software has no agent"
-            : "Can't reach the robot's computer"}
+          {noHost
+            ? "Connect to the Host Computer"
+            : server === "old"
+              ? "This robot's software has no agent"
+              : "Can't reach the robot's computer"}
         </p>
         <p className="text-xs text-white/50">
-          {server === "old"
-            ? "Update the software on the robot from the control panel, then open this page again."
-            : `Check that the robot is on and that ${storedHost || "this computer"} is the right address, then try again.`}
+          {noHost
+            ? "Press Connect on the Overview and enter the robot's address, then open this page again."
+            : server === "old"
+              ? "Update the software on the robot from the control panel, then open this page again."
+              : `Check that the robot is on and that ${storedHost || "this computer"} is the right address, then try again.`}
         </p>
         <div className="flex gap-2">
-          <Button size="sm" variant="outline" onClick={() => navigate("/control/devices")}>
-            Open devices
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => navigate(noHost ? "/control" : "/control/devices")}
+          >
+            {noHost ? "Open overview" : "Open devices"}
           </Button>
           <Button size="sm" onClick={refreshStatus}>
             Try again
