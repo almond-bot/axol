@@ -273,15 +273,30 @@ class AgentManager:
                 self._live = LiveRobot(
                     settings=self.services.get("settings"),
                     lidar_hub=self.services.get("lidar"),
+                    control=self.services.get("robot_control"),
+                    in_use=self._robot_in_use,
                 )
             return self._live
 
     def robot_for(self, mode: str) -> Any:
+        """The sim, or the real robot (it may not be running: a turn calls
+        ``connect`` to start it)."""
         if mode == "sim":
             return self.sim()
-        live = self.live()
-        live.require_connection()
-        return live
+        return self.live()
+
+    def _robot_in_use(self) -> bool:
+        with self._lock:
+            return any(s.running and s.mode == "robot" for s in self._sessions.values())
+
+    def release_robot_if_unused(self) -> None:
+        """Stop the Teleop the agent started when no open chat is in Robot mode."""
+        with self._lock:
+            if any(s.mode == "robot" for s in self._sessions.values()):
+                return
+            live = self._live
+        if live is not None:
+            live.release()
 
     # -- sessions ---------------------------------------------------------------------
 
@@ -377,8 +392,11 @@ class AgentManager:
         self.stop_all()
         with self._lock:
             sim, self._sim = self._sim, None
+            live = self._live
         if sim is not None:
             sim.close()
+        if live is not None:
+            live.release()
         hub = self.services.get("connectors")
         if hub is not None:
             try:

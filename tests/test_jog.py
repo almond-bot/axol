@@ -265,6 +265,92 @@ def test_planned_path_keeps_the_arms_clear(planner: Any) -> None:
     assert float(steps.max()) < 0.05
 
 
+def _table() -> Any:
+    """A table in front of Axol on Jelly, as the agent's tabletop world puts it
+    (torso frame): 0.7 x 1.2 m, its top 26 cm above the torso origin."""
+    from almond_axol.kinematics.arm_ik import Obstacles
+
+    return Obstacles.from_boxes(
+        [
+            (
+                "table",
+                np.array([0.54, 0.0, -0.105]),
+                np.eye(3),
+                np.array([0.35, 0.6, 0.365]),
+            )
+        ]
+    )
+
+
+def _above_the_table(planner: Any) -> tuple[Any, Any]:
+    """Rest, and a target 14 cm over the table, fingers leaning forward 20°."""
+    from almond_axol.agent.robot import top_down_quaternion
+
+    rotation = Rotation.from_quat(
+        top_down_quaternion(math.pi / 2, math.radians(20))
+    ).as_matrix()
+    target = (np.array([0.43, 0.24, 0.40], np.float32), rotation.astype(np.float32))
+    return rest_q(), target
+
+
+def test_planned_path_goes_around_a_table(planner: Any) -> None:
+    kin = planner.kinematics
+    table = _table()
+    q, target = _above_the_table(planner)
+    # The straight way from rest swings the forearm through the table.
+    direct = planner.plan(q, "left", target, speed=0.6, rate=125.0, min_duration=1.0)
+    assert direct.solution.reached
+    assert any(
+        kin.obstacle_hits(w, "left", table, margin=-table.clearance)
+        for w in direct.trajectory
+    )
+    plan = planner.plan(
+        q, "left", target, speed=0.6, rate=125.0, min_duration=1.0, obstacles=table
+    )
+    assert plan.solution.reached
+    assert plan.blocked_by == []
+    np.testing.assert_array_equal(plan.trajectory[-1], plan.solution.q)
+    for waypoint in plan.trajectory:
+        assert not kin.obstacle_hits(waypoint, "left", table, margin=-1e-3)
+        assert kin.clearances(waypoint).min() > -1e-3
+    steps = np.abs(np.diff(np.stack([q, *plan.trajectory]), axis=0))
+    assert float(steps.max()) < 0.05
+    assert all(np.array_equal(p[7:], q[7:]) for p in plan.trajectory)
+
+
+def test_a_target_inside_a_table_is_reported_and_not_entered(planner: Any) -> None:
+    kin = planner.kinematics
+    table = _table()
+    q, (position, rotation) = _above_the_table(planner)
+    inside = (position - np.array([0.0, 0.0, 0.25], np.float32), rotation)
+    plan = planner.plan(
+        q, "left", inside, speed=0.6, rate=125.0, min_duration=1.0, obstacles=table
+    )
+    assert plan.blocked_by == ["table"]
+    for waypoint in plan.trajectory:
+        assert not kin.obstacle_hits(waypoint, "left", table, margin=-1e-3)
+    # Searching for a way into the table gives up at once.
+    goal = planner.solve(q, "left", inside).q
+    start = time.perf_counter()
+    assert kin.find_path(q, goal, table) is None
+    assert time.perf_counter() - start < 0.5
+
+
+def test_moves_to_rest_keep_clear_of_a_table(planner: Any) -> None:
+    kin = planner.kinematics
+    table = _table()
+    q, target = _above_the_table(planner)
+    out = planner.plan(
+        q, "left", target, speed=0.6, rate=125.0, min_duration=1.0, obstacles=table
+    )
+    back = planner.joint_trajectory(
+        out.solution.q, q, speed=0.6, rate=125.0, min_duration=1.0, obstacles=table
+    )
+    np.testing.assert_allclose(back[-1], q, atol=1e-4)
+    for waypoint in back:
+        assert not kin.obstacle_hits(waypoint, "left", table, margin=-1e-3)
+
+
 # -- the NumPy kinematics against the Pyroki model ---------------------------
 
 

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -77,6 +78,15 @@ _ELBOW_STRAIGHT_RAD = 0.05
 _ROTATION_WEIGHT_M = 0.3
 _WEIGHTS = np.array([1.0, 1.0, 1.0, *([_ROTATION_WEIGHT_M**2] * 3)])
 _NO_ROWS = (np.zeros((0, ARM_DOF)), np.zeros(0))
+# How far the arms keep from a room obstacle (capsule distance).
+OBSTACLE_CLEARANCE_M = 0.01
+# Searching for a way around obstacles (find_path): the largest joint step
+# between collision checks along an edge, the step a tree grows by, and how
+# long the search may take.
+_SEARCH_CHECK_RAD = 0.02
+_SEARCH_STEP_RAD = 0.25
+_SEARCH_BUDGET_S = 4.0
+_SHORTCUT_TRIES = 80
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +404,53 @@ class StepResult:
 
 
 @dataclass(frozen=True)
+class Obstacles:
+    """Boxes in the room that planned moves keep the arms clear of.
+
+    All in the torso frame IK uses. Every arm capsule, fingers included,
+    stays ``clearance`` away from every box, or no closer than it starts.
+    Immutable: build a new one when the room or the robot's pose changes.
+    """
+
+    names: tuple[str, ...]
+    centre: np.ndarray  # (n, 3)
+    rotation: np.ndarray  # (n, 3, 3): the box's axes as columns
+    half: np.ndarray  # (n, 3) half extents
+    clearance: float = OBSTACLE_CLEARANCE_M
+
+    @classmethod
+    def from_boxes(
+        cls,
+        boxes: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]],
+        clearance: float = OBSTACLE_CLEARANCE_M,
+    ) -> Obstacles:
+        """From ``(name, centre, rotation, half)`` per box."""
+        return cls(
+            names=tuple(b[0] for b in boxes),
+            centre=np.asarray([b[1] for b in boxes], np.float64).reshape(-1, 3),
+            rotation=np.asarray([b[2] for b in boxes], np.float64).reshape(-1, 3, 3),
+            half=np.asarray([b[3] for b in boxes], np.float64).reshape(-1, 3),
+            clearance=float(clearance),
+        )
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    def tiled(self, copies: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``(centre, rotation, half)`` repeated ``copies`` times, cached."""
+        cache = self.__dict__.setdefault("_tiled", {})
+        out = cache.get(copies)
+        if out is None:
+            out = (
+                np.tile(self.centre, (copies, 1)),
+                np.tile(self.rotation, (copies, 1, 1)),
+                np.tile(self.half, (copies, 1)),
+            )
+            cache[copies] = out
+        return out
+
+
+@dataclass(frozen=True)
 class _Moving:
     """How a move of one arm changes the pairs it is part of."""
 
@@ -641,6 +698,10 @@ class ArmKinematics:
         n_left, n_right = len(arm_caps_of["left"]), len(arm_caps_of["right"])
         self._n_arm = n_left + n_right
         self._radius = cap_radius[table] if table else np.zeros(0)
+        self._arm_radius: dict[Side, np.ndarray] = {
+            "left": self._radius[:n_left],
+            "right": self._radius[n_left : n_left + n_right],
+        }
 
         # Body shapes in the torso frame, as frozen (the lift fully raised).
         ends = [cap_ends(c, link_zero(cap_link[c])) for c in body_caps]
@@ -927,6 +988,42 @@ class ArmKinematics:
         d = self._geometry(left, right, pairs, distance_only=True)[0]
         return bool(np.all(d >= limit[pairs]))
 
+    def _pairs_clear(
+        self,
+        side: Side,
+        own: ArmFrames,
+        other: ArmFrames,
+        pairs: np.ndarray,
+        limit: np.ndarray,
+    ) -> bool:
+        """Whether ``side``'s ``pairs`` stay at or above ``limit``, as
+        :meth:`_clear` checks them (box pairs whose bounding sphere is clear
+        skip the exact search)."""
+        if not len(pairs):
+            return True
+        left, right = (own, other) if side == "left" else (other, own)
+        a = np.concatenate([left.cap_a, right.cap_a])
+        b = np.concatenate([left.cap_b, right.cap_b])
+        check = np.ones(len(pairs), dtype=bool)
+        box = np.flatnonzero(self._pair_box[pairs])
+        if len(box):
+            i, j = self._pair_i[pairs[box]], self._pair_j[pairs[box]]
+            centre = self._body[2][j]
+            axis = b[i] - a[i]
+            t = ((centre - a[i]) * axis).sum(1) / np.maximum(
+                (axis * axis).sum(1), 1e-12
+            )
+            near = a[i] + axis * np.clip(t, 0.0, 1.0)[:, None]
+            bound = (
+                np.linalg.norm(near - centre, axis=1)
+                - self._box_reach[j]
+                - self._radius[i]
+            )
+            check[box[bound >= limit[box]]] = False
+        keep = np.flatnonzero(check)
+        d = self._geometry(left, right, pairs[keep], distance_only=True)[0]
+        return bool(np.all(d >= limit[keep]))
+
     def clearances(self, q: np.ndarray) -> np.ndarray:
         """Each pair's distance less its floor (negative: inside the floor)."""
         return self._distances(q) - self.floors
@@ -1166,6 +1263,7 @@ class ArmKinematics:
         steps: int,
         *,
         max_extra: int = 250,
+        obstacles: Obstacles | None = None,
     ) -> list[np.ndarray]:
         """A smoothstep joint-space path that keeps the clearance floors.
 
@@ -1176,14 +1274,20 @@ class ArmKinematics:
         step; extra waypoints then finish the move if the detour left it
         short (at most ``max_extra``). Returns at least ``steps`` ``(14,)``
         waypoints; the last is ``q_to`` unless no clear way there was found.
+        ``obstacles`` adds room boxes the arms keep clear of the same way.
+        This only slides along what is in the way: :meth:`find_path` searches
+        for a way around.
         """
         q_from = np.asarray(q_from, dtype=np.float64)
         q_to = np.asarray(q_to, dtype=np.float64)
         alphas = [(i + 1) / steps for i in range(steps)]
         alphas = [t * t * (3.0 - 2.0 * t) for t in alphas]
-        if not self.num_pairs:
+        if obstacles is not None and not len(obstacles):
+            obstacles = None
+        if not self.num_pairs and obstacles is None:
             return [(q_from * (1 - a) + q_to * a).astype(np.float32) for a in alphas]
         floors = np.minimum(self.floors, self._distances(q_from))
+        room = self._obstacle_floors(q_from, obstacles)
         nominal = float(np.max(np.abs(q_to - q_from))) * 1.5 / max(steps, 1)
         bound = max(2.0 * nominal, 2e-3)
         out: list[np.ndarray] = []
@@ -1197,12 +1301,14 @@ class ArmKinematics:
                 extra += 1
             else:
                 break
-            if float(np.max(np.abs(goal - q))) <= bound + 1e-9 and self._clear(
-                goal, floors
+            if (
+                float(np.max(np.abs(goal - q))) <= bound + 1e-9
+                and self._clear(goal, floors)
+                and self._room_clear(goal, room)
             ):
                 q = goal
             else:
-                q = self._project(q, goal, floors, bound)
+                q = self._project(q, goal, floors, bound, room)
             out.append(q.astype(np.float32))
         if extra:
             _logger.debug(
@@ -1211,7 +1317,12 @@ class ArmKinematics:
         return out
 
     def _project(
-        self, q: np.ndarray, goal: np.ndarray, floors: np.ndarray, bound: float
+        self,
+        q: np.ndarray,
+        goal: np.ndarray,
+        floors: np.ndarray,
+        bound: float,
+        room: _Room | None = None,
     ) -> np.ndarray:
         """Move from ``q`` toward ``goal`` by at most ``bound`` per joint,
         keeping every pair above its floor (one arm, then the other)."""
@@ -1227,6 +1338,14 @@ class ArmKinematics:
             side_floors = floors[pairs]
             geometry = self._pair_geometry(side, own, other)
             rows, bounds = self._rows(side, own, geometry, side_floors, 0.8)
+            if room is not None:
+                room_floors = room.floors[side]
+                near = self._room_geometry(
+                    side, own, room.obstacles, cutoff=room_floors + _INFLUENCE_M
+                )
+                more_rows, more_bounds = self._room_rows(own, near, room_floors, 0.8)
+                rows = np.concatenate([rows, more_rows])
+                bounds = np.concatenate([bounds, more_bounds])
             lo, hi = self._box(side, q[idx], bound)
             step = _qp(np.eye(ARM_DOF), -(goal[idx] - q[idx]), lo, hi, rows, bounds)
             if step is None:
@@ -1234,8 +1353,306 @@ class ArmKinematics:
             for _ in range(5):
                 trial = self.frames(q[idx] + step, side)
                 d = self._pair_geometry(side, trial, other, distance_only=True)[0]
-                if np.all(d >= side_floors - _FLOOR_SLACK_M):
+                if np.all(d >= side_floors - _FLOOR_SLACK_M) and (
+                    room is None or self._room_side_clear(side, trial, room)
+                ):
                     q[idx] += step
                     break
                 step = step * 0.5
         return q
+
+    # -- room obstacles -------------------------------------------------------
+
+    def _room_geometry(
+        self,
+        side: Side,
+        own: ArmFrames,
+        obstacles: Obstacles,
+        *,
+        cutoff: np.ndarray | float | None = None,
+        distance_only: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Every one of ``side``'s capsules against every box, capsule-major:
+        the distances, the closest points on the capsule axes, the boxes'
+        outward normals there and the joint each capsule rides on.
+
+        A pair whose quick lower bound (the gap to the capsule's bounding
+        box) is at least ``cutoff`` keeps that bound as its distance, and no
+        normal.
+        """
+        n, c = len(obstacles), len(own.cap_a)
+        radius = np.repeat(self._arm_radius[side], n)
+        joint = np.repeat(self._arms[side].cap_joint, n)
+        a = np.repeat(own.cap_a, n, axis=0)
+        b = np.repeat(own.cap_b, n, axis=0)
+        centre, rotation, half = obstacles.tiled(c)
+        # A lower bound: the gap between the box and the capsule axis's
+        # bounding box, in the box's frame.
+        pa = np.einsum("kji,kj->ki", rotation, a - centre)
+        pb = np.einsum("kji,kj->ki", rotation, b - centre)
+        gap = np.maximum(
+            np.maximum(np.minimum(pa, pb) - half, -half - np.maximum(pa, pb)), 0.0
+        )
+        d = np.sqrt((gap * gap).sum(1)) - radius
+        point = (a + b) / 2
+        normal = np.zeros((len(d), 3))
+        exact = np.ones(len(d), dtype=bool) if cutoff is None else d < cutoff
+        if exact.any():
+            sdf, closest, grad = _capsule_box(
+                a[exact],
+                b[exact],
+                centre[exact],
+                rotation[exact],
+                half[exact],
+                distance_only=distance_only,
+            )
+            d[exact] = sdf - radius[exact]
+            if closest is not None and grad is not None:
+                point[exact] = closest
+                normal[exact] = grad
+        return d, point, normal, joint
+
+    @staticmethod
+    def _room_rows(
+        own: ArmFrames,
+        geometry: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        floors: np.ndarray,
+        rate: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Linearised rows keeping the capsules above their floors to the
+        boxes, as :meth:`_rows` does for the body."""
+        d, point, normal, joint = geometry
+        near = d < floors + _INFLUENCE_M
+        if not near.any():
+            return _NO_ROWS
+        lever = point[near][:, None, :] - own.origins[None, :, :]
+        grad = (_cross(own.axes[None], lever) * normal[near][:, None, :]).sum(-1)
+        grad[np.arange(ARM_DOF)[None, :] > joint[near][:, None]] = 0.0
+        bounds = np.maximum(d[near] - floors[near], 0.0) * rate
+        return -grad, bounds
+
+    def _obstacle_floors(
+        self, q: np.ndarray, obstacles: Obstacles | None
+    ) -> _Room | None:
+        """The room's floors for a move from ``q``: each pair keeps the
+        obstacles' clearance, or no less than it has at ``q``."""
+        if obstacles is None or not len(obstacles):
+            return None
+        q = np.asarray(q, dtype=np.float64)
+        floors = {}
+        for side in SIDES:
+            own = self.frames(q[self.indices(side)], side)
+            d = self._room_geometry(
+                side, own, obstacles, cutoff=obstacles.clearance, distance_only=True
+            )[0]
+            floors[side] = np.minimum(obstacles.clearance, d)
+        return _Room(obstacles, floors)
+
+    def _room_side_clear(self, side: Side, own: ArmFrames, room: _Room) -> bool:
+        floors = room.floors[side]
+        d = self._room_geometry(
+            side, own, room.obstacles, cutoff=floors, distance_only=True
+        )[0]
+        return bool(np.all(d >= floors - _FLOOR_SLACK_M))
+
+    def _room_clear(
+        self, q: np.ndarray, room: _Room | None, sides: tuple[Side, ...] = SIDES
+    ) -> bool:
+        if room is None:
+            return True
+        q = np.asarray(q, dtype=np.float64)
+        return all(
+            self._room_side_clear(side, self.frames(q[self.indices(side)], side), room)
+            for side in sides
+        )
+
+    def obstacle_hits(
+        self,
+        q: np.ndarray,
+        side: Side,
+        obstacles: Obstacles | None,
+        *,
+        margin: float = 0.0,
+    ) -> list[str]:
+        """The boxes ``side`` comes closer to than their clearance (plus
+        ``margin``) at ``q``."""
+        if obstacles is None or not len(obstacles):
+            return []
+        q = np.asarray(q, dtype=np.float64)
+        own = self.frames(q[self.indices(side)], side)
+        limit = obstacles.clearance + margin - _FLOOR_SLACK_M
+        d = self._room_geometry(side, own, obstacles, cutoff=limit, distance_only=True)[
+            0
+        ]
+        close = d.reshape(-1, len(obstacles)).min(0) < limit
+        return [name for name, hit in zip(obstacles.names, close) if hit]
+
+    def find_path(
+        self,
+        q_from: np.ndarray,
+        q_to: np.ndarray,
+        obstacles: Obstacles,
+        *,
+        budget_s: float = _SEARCH_BUDGET_S,
+        seed: int = 0,
+    ) -> list[np.ndarray] | None:
+        """Joint configurations from ``q_from`` to ``q_to`` joined by straight
+        joint-space segments that keep clear of the body, the other arm and
+        ``obstacles``, or None when none was found in ``budget_s``.
+
+        A bidirectional rapidly-exploring random tree (RRT-Connect) per arm,
+        then shortcut. When both arms move, one goes first, then the other.
+        Each segment is clear at :data:`_SEARCH_CHECK_RAD` resolution; play it
+        through :meth:`path`, which keeps the floors between those checks.
+        """
+        q_from = np.asarray(q_from, dtype=np.float64)
+        q_to = np.asarray(q_to, dtype=np.float64)
+        floors = np.minimum(self.floors, self._distances(q_from))
+        room = self._obstacle_floors(q_from, obstacles)
+        deadline = time.monotonic() + budget_s
+        rng = np.random.default_rng(seed)
+        moving = [
+            side
+            for side in SIDES
+            if float(
+                np.max(np.abs(q_to[self.indices(side)] - q_from[self.indices(side)]))
+            )
+            > 1e-9
+        ]
+        orders = [moving] if len(moving) < 2 else [list(SIDES), list(SIDES)[::-1]]
+        for order in orders:
+            q = q_from.copy()
+            out = [q_from.copy()]
+            for side in order:
+                target = q.copy()
+                target[self.indices(side)] = q_to[self.indices(side)]
+                via = self._search_arm(q, target, side, floors, room, deadline, rng)
+                if via is None:
+                    break
+                out.extend(via[1:])
+                q = target
+            else:
+                return out
+        return None
+
+    def _search_arm(
+        self,
+        q_from: np.ndarray,
+        q_to: np.ndarray,
+        side: Side,
+        floors: np.ndarray,
+        room: _Room | None,
+        deadline: float,
+        rng: np.random.Generator,
+    ) -> list[np.ndarray] | None:
+        """RRT-Connect for one arm from ``q_from`` to ``q_to`` (``(14,)``
+        each, the other arm the same in both)."""
+        idx = self.indices(side)
+        arm = self._arms[side]
+        base = q_from.copy()
+        other_side: Side = "right" if side == "left" else "left"
+        other = self.frames(q_from[self.indices(other_side)], other_side)
+        pairs = self._moving[side].pairs
+        limit = floors[pairs] - _FLOOR_SLACK_M
+        start, goal = q_from[idx].copy(), q_to[idx].copy()
+        lo, hi = arm.lower.copy(), arm.upper.copy()
+        # Keep the elbow bent the way it is at both ends (see _box).
+        if start[_ELBOW] > 0.0 and goal[_ELBOW] > 0.0:
+            lo[_ELBOW] = max(lo[_ELBOW], _ELBOW_STRAIGHT_RAD)
+        elif start[_ELBOW] < 0.0 and goal[_ELBOW] < 0.0:
+            hi[_ELBOW] = min(hi[_ELBOW], -_ELBOW_STRAIGHT_RAD)
+
+        def valid(q_arm: np.ndarray) -> bool:
+            if np.any(q_arm < arm.lower - 1e-6) or np.any(q_arm > arm.upper + 1e-6):
+                return False
+            own = self.frames(q_arm, side)
+            if room is not None and not self._room_side_clear(side, own, room):
+                return False
+            return self._pairs_clear(side, own, other, pairs, limit)
+
+        def edge(qa: np.ndarray, qb: np.ndarray) -> bool:
+            """Whether the straight segment to ``qb`` is clear (``qa`` is)."""
+            n = max(1, math.ceil(float(np.max(np.abs(qb - qa))) / _SEARCH_CHECK_RAD))
+            # The far end first, then the rest from the middle out.
+            order = [n, *sorted(range(1, n), key=lambda k: abs(k - n / 2))]
+            return all(valid(qa + (qb - qa) * (k / n)) for k in order)
+
+        if not valid(goal):
+            return None
+        if edge(start, goal):
+            return [q_from.copy(), q_to.copy()]
+
+        trees: list[tuple[list[np.ndarray], list[int]]] = [
+            ([start], [-1]),
+            ([goal], [-1]),
+        ]
+
+        def extend(tree: tuple[list[np.ndarray], list[int]], target: np.ndarray):
+            nodes, parents = tree
+            gaps = np.max(np.abs(np.asarray(nodes) - target), axis=1)
+            near = int(np.argmin(gaps))
+            gap = float(gaps[near])
+            if gap < 1e-9:
+                return near, True
+            step = min(1.0, _SEARCH_STEP_RAD / gap)
+            new = nodes[near] + (target - nodes[near]) * step
+            if not edge(nodes[near], new):
+                return None, False
+            nodes.append(new)
+            parents.append(near)
+            return len(nodes) - 1, step >= 1.0
+
+        def trace(tree: tuple[list[np.ndarray], list[int]], k: int) -> list[np.ndarray]:
+            nodes, parents = tree
+            out = []
+            while k >= 0:
+                out.append(nodes[k])
+                k = parents[k]
+            return out
+
+        grow = 0  # which tree grows toward the sample (0 starts at ``start``)
+        found: list[np.ndarray] | None = None
+        while time.monotonic() < deadline:
+            sample = rng.uniform(lo, hi)
+            a, b = trees[grow], trees[1 - grow]
+            k, _ = extend(a, sample)
+            if k is not None:
+                new = a[0][k]
+                while True:
+                    j, reached = extend(b, new)
+                    if j is None:
+                        break
+                    if reached:
+                        half_a = trace(a, k)[::-1]
+                        half_b = trace(b, j)[1:]
+                        found = half_a + half_b
+                        if grow == 1:
+                            found = found[::-1]
+                        break
+                if found is not None:
+                    break
+            grow = 1 - grow
+        if found is None:
+            return None
+        # Shortcut: drop the nodes a straight segment can skip.
+        for _ in range(_SHORTCUT_TRIES):
+            if len(found) <= 2:
+                break
+            i, j = sorted(int(v) for v in rng.choice(len(found), 2, replace=False))
+            if j - i >= 2 and edge(found[i], found[j]):
+                found = found[: i + 1] + found[j:]
+        out = []
+        for q_arm in found:
+            q = base.copy()
+            q[idx] = q_arm
+            out.append(q)
+        out[-1] = q_to.copy()
+        return out
+
+
+@dataclass(frozen=True)
+class _Room:
+    """Obstacles and each arm's floors against them for one move."""
+
+    obstacles: Obstacles
+    floors: dict[Side, np.ndarray]  # (capsules * boxes,) per arm

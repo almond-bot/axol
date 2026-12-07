@@ -88,10 +88,17 @@ export interface AgentStatus {
   }
   robot: {
     connected: boolean
+    /** Teleop is starting for the agent, or its arms are still connecting. */
+    starting?: boolean
+    /** Another operation holds the robot (its name). */
+    busy?: string
+    /** Why the robot didn't start the last time. */
+    error?: string
     message?: string
     simulated?: boolean
     ready?: boolean
     owner?: string | null
+    startedByAgent?: boolean
   }
   running: string | null
   pluginErrors: { source: string; error: string }[]

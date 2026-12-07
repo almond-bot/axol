@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import logging
 import math
 import os
@@ -3746,6 +3747,72 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         if session is None:
             return JSONResponse({"error": "no operation running"}, status_code=404)
         return JSONResponse(session.to_dict())
+
+    class _AgentRobotControl:
+        """Starts and stops Teleop for the Agent page's Robot mode.
+
+        The agent drives the real robot through Teleop's command target
+        (:mod:`almond_axol.agent.live`). When no operation is running, it
+        starts Teleop on its own, through the same checks as the control
+        panel's Start (motor faults, the CAN links), and stops it again
+        through Stop, which parks the arms. Called from the agent's threads.
+        """
+
+        def __init__(self) -> None:
+            self.loop: asyncio.AbstractEventLoop | None = None
+
+        def current(self) -> dict[str, Any] | None:
+            """The operation running now, or None."""
+            session = runner.current()
+            if session is None or session.status not in (
+                "starting",
+                "running",
+                "stopping",
+            ):
+                return None
+            cmd = COMMANDS.get(session.command_id)
+            return {
+                "id": session.id,
+                "op": session.command_id,
+                "label": cmd.label if cmd is not None else session.command_id,
+                "status": session.status,
+            }
+
+        def result(self, session_id: str) -> dict[str, Any] | None:
+            """How an operation started here went (``Session.to_dict``)."""
+            session = runner.get(session_id)
+            return None if session is None else session.to_dict()
+
+        def _call(self, coro: Any, timeout: float) -> Any:
+            loop = self.loop
+            if loop is None or loop.is_closed():
+                coro.close()
+                raise RuntimeError("The control panel server is still starting.")
+            return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
+
+        def start(self) -> dict[str, Any]:
+            """Start Teleop on the robot (not sim). Raises with the reason."""
+            response = self._call(
+                op_start(OpStartRequest(op="teleop", args={"sim": False})), 60.0
+            )
+            body = json.loads(bytes(response.body))
+            if response.status_code != 200 or body.get("status") == "error":
+                raise RuntimeError(body.get("error") or "Teleop did not start.")
+            return body
+
+        def stop(self, session_id: str) -> None:
+            """Stop the operation ``session_id`` if it is still running."""
+            current = runner.current()
+            if current is None or current.id != session_id:
+                return
+            self._call(op_stop(None), 90.0)
+
+    agent_robot = _AgentRobotControl()
+    agent.services["robot_control"] = agent_robot
+
+    @app.on_event("startup")
+    async def _agent_robot_loop() -> None:
+        agent_robot.loop = asyncio.get_running_loop()
 
     @app.post("/api/op/episode")
     async def op_episode(req: EpisodeRequest) -> JSONResponse:

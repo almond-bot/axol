@@ -5,7 +5,7 @@ the IK model, the rendered cameras) and drive it the way the agent does:
 through the robot SDK, through the tool registry the Agent page uses, and
 through ``skill_run`` with the ``pick_and_place_color`` starter skill.
 
-Each class shares one simulator. The starter skill test takes about 25 s;
+Each class shares one simulator. The starter skill test takes about 40 s;
 set ``AXOL_SKIP_SLOW_SIM_TESTS=1`` to skip it.
 """
 
@@ -594,6 +594,11 @@ class SteppedSimTest(_SimCase):
         target = rest_q()[:7].astype(float) + np.array(
             [0.3, 0.2, 0.0, 0.3, 0.0, 0.0, 0.0]
         )
+        # In the tabletop world these angles put the forearm into the table.
+        result = sim.move_joints("left", target)
+        self.assertEqual(result.status, "unreachable", result)
+        self.assertIn("something in the world", result.message)
+        sim.set_world(world_lib.load_world("empty"))
         result = sim.move_joints("left", target)
         self.assertTrue(result.ok, result)
         np.testing.assert_allclose(sim.joints("left"), target, atol=0.02)
@@ -615,6 +620,55 @@ class SteppedSimTest(_SimCase):
     def test_move_joints_refuses_angles_outside_the_limits(self) -> None:
         with self.assertRaisesRegex(RobotError, "outside the joint limits"):
             self.sim.move_joints("left", [10.0, 0, 0, 0, 0, 0, 0])
+
+    def test_arm_moves_go_around_the_table(self) -> None:
+        # From rest, the straight way to above the red block swings the
+        # forearm through the table's edge.
+        sim = self.sim
+        planner = sim.controller.planner
+        assert planner is not None
+        kin = planner.kinematics
+        room = sim.room_obstacles()
+        self.assertIn("table", room.names)
+        self.assertIn("floor", room.names)
+        samples: list[np.ndarray] = []
+        step = sim.step
+
+        def record(dt: float | None = None) -> None:
+            step(dt)
+            left, right = sim._q()  # noqa: SLF001
+            samples.append(np.concatenate([left[:7], right[:7]]))
+
+        sim.step = record  # type: ignore[method-assign]
+        self.addCleanup(lambda: delattr(sim, "step"))
+        quat = top_down_quaternion(SIDEWAYS, math.radians(20))
+        above = _grasp_point(sim, "red_block") + [0.0, 0.0, LIFT]
+        result = sim.move_tip("left", above.tolist(), quat)
+        self.assertTrue(result.ok, result)
+        self.assertTrue(sim.rest().ok)
+        self.assertGreater(len(samples), 100)
+        for q in samples:
+            self.assertEqual(kin.obstacle_hits(q, "left", room, margin=-0.002), [])
+
+    def test_a_target_inside_the_table_is_reported(self) -> None:
+        sim = self.sim
+        quat = top_down_quaternion(SIDEWAYS, math.radians(20))
+        inside = _grasp_point(sim, "red_block") - [0.0, 0.0, 0.2]
+        out = sim.check_reach("left", inside.tolist(), quat)
+        self.assertFalse(out["reachable"])
+        self.assertIn("table", out["blockedBy"])
+        result = sim.move_tip("left", inside.tolist(), quat)
+        self.assertEqual(result.status, "unreachable", result)
+        self.assertIn("into the table", result.message)
+        planner = sim.controller.planner
+        assert planner is not None
+        q = np.concatenate([sim.joints("left"), sim.joints("right")])
+        self.assertEqual(
+            planner.kinematics.obstacle_hits(
+                q, "left", sim.room_obstacles(), margin=-0.002
+            ),
+            [],
+        )
 
 
 class AgentToolsSimTest(_SimCase):

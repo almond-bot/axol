@@ -168,9 +168,19 @@ function ModeToggle({
         <span
           className={cn(
             "size-1.5 rounded-full",
-            robot?.connected ? "bg-emerald-400" : "bg-white/25"
+            robot?.connected
+              ? "bg-emerald-400"
+              : robot?.starting
+                ? "animate-pulse bg-amber-300"
+                : "bg-white/25"
           )}
-          title={robot?.connected ? "The robot is ready" : "No operation is driving the robot"}
+          title={
+            robot?.connected
+              ? "The robot is ready"
+              : robot?.starting
+                ? "Starting the robot"
+                : "The robot starts when you send a request"
+          }
         />
       )}
     </button>
@@ -390,17 +400,28 @@ function RobotNotice({
   onOpen: () => void
 }) {
   if (!robot) return null
-  if (!robot.connected) {
+  if (!robot.connected && (robot.busy || robot.error)) {
     return (
       <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.05] px-3 py-2">
         <AlertTriangle className="size-4 shrink-0 text-amber-300" />
-        <p className="min-w-0 flex-1 text-xs text-amber-100/85">
-          {robot.message ??
-            "No operation is driving the robot. Start Teleop on the control panel, then try again."}
-        </p>
+        <p className="min-w-0 flex-1 text-xs text-amber-100/85">{robot.message}</p>
         <Button size="sm" variant="outline" onClick={onOpen}>
           Open operations
         </Button>
+      </div>
+    )
+  }
+  if (!robot.connected) {
+    return (
+      <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-white/65">
+        {robot.starting ? (
+          <Loader2 className="size-4 shrink-0 animate-spin" />
+        ) : (
+          <Cpu className="size-4 shrink-0" />
+        )}
+        {robot.starting
+          ? "Starting the robot. Wait for the arms to connect."
+          : "The agent starts the robot when you send a request. It asks before each motion."}
       </div>
     )
   }
@@ -580,7 +601,7 @@ export default function Agent() {
   const changeMode = async (next: AgentMode) => {
     if (next === "robot") {
       const ok = window.confirm(
-        "The agent will drive the real robot. It asks before each motion. Stay near the robot and keep the stop in reach."
+        "The agent will start and drive the real robot. It asks before each motion. Stay near the robot and keep the stop in reach."
       )
       if (!ok) return
     }

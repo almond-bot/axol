@@ -1,11 +1,19 @@
-"""The real robot, for the agent: the operation that drives it right now.
+"""The real robot, for the agent: Teleop's command target.
 
-The agent never opens the hardware itself. It sends its commands to the
-command target of the running Teleop operation (or Jog), the same one the
-Teleop page's arm and base controls use (:func:`almond_axol.jog.session.
-active_session`). So the operation's safety applies to the agent too: arm
-moves are planned collision-aware paths, the base obeys the obstacle stop
-and the software E-stop, and the arms return to rest when the operation stops.
+The agent sends its commands to the command target of the running Teleop
+operation, the same one the Teleop page's arm and base controls use
+(:func:`almond_axol.jog.session.active_session`). So the operation's safety
+applies to the agent too: arm moves are planned collision-aware paths, the
+base obeys the obstacle stop and the software E-stop, and the arms return
+to rest when the operation stops.
+
+The agent needs no one to start it. :meth:`LiveRobot.connect` starts Teleop
+when nothing is running (through the control panel's own Start, see
+``robot_control`` in :mod:`almond_axol.serve.app`) and waits for the arms.
+Teleop it started this way it stops again (which parks the arms) when no
+chat has used the robot for :data:`IDLE_RELEASE_S`, or when
+:meth:`LiveRobot.release` is called (the last Robot chat switched to sim).
+A Teleop someone else started is used as it is and left running.
 
 Limits the agent adds on top:
 
@@ -21,7 +29,9 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -45,15 +55,45 @@ BASE_SPEED_SCALE = 0.5
 MAX_GO_TO_M = 2.0
 HOLD_PERIOD_S = 0.08
 MOVE_SLACK_S = 4.0
-NOT_RUNNING = "No operation is driving the robot. Start Teleop on the control panel, then try again."
+# Starting Teleop: how long the arms and the IK solver may take.
+START_TIMEOUT_S = 240.0
+# Teleop the agent started stops after this long unused (s).
+IDLE_RELEASE_S = 600.0
+IDLE_CHECK_S = 15.0
+STARTING = "Starting the robot. Wait for the arms to connect."
+NOT_RUNNING = "The robot stopped. Send the request again to start it."
+NO_CONTROL = (
+    "No operation is driving the robot. Start Teleop on the control panel, then "
+    "try again."
+)
+IDLE = "The agent starts the robot when you send a request."
 
 
 class LiveRobot(Robot):
     mode = "robot"
 
     def __init__(
-        self, *, settings: Any = None, lidar_hub: Any = None, session_getter: Any = None
+        self,
+        *,
+        settings: Any = None,
+        lidar_hub: Any = None,
+        session_getter: Any = None,
+        control: Any = None,
+        in_use: Callable[[], bool] | None = None,
+        idle_release_s: float = IDLE_RELEASE_S,
     ) -> None:
+        """
+        Args:
+            settings:       The control panel's settings store.
+            lidar_hub:      The control panel's lidar hub, for scans.
+            session_getter: The running command target (tests replace it).
+            control:        Starts and stops Teleop (``robot_control`` in
+                            :mod:`almond_axol.serve.app`); None leaves
+                            starting the robot to the operator.
+            in_use:         Whether a chat is using the robot right now.
+            idle_release_s: Stop Teleop the agent started after this long
+                            unused.
+        """
         super().__init__()
         self._settings = settings
         self._lidar_hub = lidar_hub
@@ -62,6 +102,14 @@ class LiveRobot(Robot):
 
             session_getter = active_session
         self._session_getter = session_getter
+        self._control = control
+        self._in_use = in_use
+        self._idle_release_s = float(idle_release_s)
+        self._connect_lock = threading.Lock()
+        self._owned: str | None = None  # the operation the agent started
+        self._starting = False
+        self._last_error: str | None = None
+        self._last_used = time.monotonic()
         self._poser: Any = None
         self._camera_mount: Any = None
         self._preview: Any = None
@@ -71,28 +119,163 @@ class LiveRobot(Robot):
     def _session(self) -> Any:
         session = self._session_getter()
         if session is None:
-            raise RobotError(NOT_RUNNING)
+            raise RobotError(NOT_RUNNING if self._control is not None else NO_CONTROL)
+        self._last_used = time.monotonic()
         return session
 
     def require_connection(self) -> None:
         self._session()
 
+    def _ready(self, session: Any) -> bool:
+        try:
+            return bool(session.state().get("ready"))
+        except Exception:  # noqa: BLE001 - a session shutting down
+            return False
+
+    def ready(self) -> bool:
+        """Whether the robot is running and its IK solver is up."""
+        session = self._session_getter()
+        return session is not None and self._ready(session)
+
+    def connect(
+        self,
+        *,
+        cancel: threading.Event | None = None,
+        notify: Callable[[str], None] | None = None,
+    ) -> None:
+        """Make sure the robot is running, starting Teleop if nothing is.
+
+        Blocks until the arms and the IK solver are up. ``notify`` gets a
+        line for the operator when the robot has to start. Raises
+        :class:`RobotError` when another operation holds the robot or Teleop
+        fails to start, and :class:`Stopped` when ``cancel`` is set.
+        """
+        if self.ready():
+            self._last_used = time.monotonic()
+            return
+        control = self._control
+        if control is None:
+            self.require_connection()
+            return
+        with self._connect_lock:
+            if self.ready():
+                self._last_used = time.monotonic()
+                return
+            self._last_error = None
+            current = control.current()
+            if current is not None and current["op"] != "teleop":
+                raise RobotError(_busy_text(current["label"]))
+            op_id = None if current is None else current["id"]
+            self._starting = True
+            try:
+                if current is None:
+                    if notify is not None:
+                        notify(STARTING)
+                    try:
+                        op_id = str(control.start()["id"])
+                    except Exception as exc:  # noqa: BLE001 - shown to the operator
+                        raise RobotError(f"The robot did not start: {exc}") from None
+                    self._owned = op_id
+                    _logger.info("agent: started Teleop to drive the robot")
+                    threading.Thread(
+                        target=self._watch_idle,
+                        args=(op_id,),
+                        name="agent-robot-idle",
+                        daemon=True,
+                    ).start()
+                self._wait_ready(control, op_id, cancel)
+            except RobotError as exc:
+                self._last_error = str(exc)
+                raise
+            finally:
+                self._starting = False
+            self._last_used = time.monotonic()
+
+    def _wait_ready(self, control: Any, op_id: str | None, cancel: Any) -> None:
+        deadline = time.monotonic() + START_TIMEOUT_S
+        while True:
+            session = self._session_getter()
+            if session is not None and self._ready(session):
+                return
+            current = control.current()
+            if current is None or (op_id is not None and current["id"] != op_id):
+                result = control.result(op_id) if op_id is not None else None
+                error = (result or {}).get(
+                    "error"
+                ) or "Teleop stopped while it started."
+                raise RobotError(f"The robot did not start: {error}")
+            if cancel is not None and cancel.is_set():
+                raise Stopped("Stopped while the robot was starting.")
+            if time.monotonic() > deadline:
+                raise RobotError(
+                    "The robot took too long to start. Check Teleop's log on the "
+                    "control panel."
+                )
+            time.sleep(0.25)
+
+    def release(self) -> None:
+        """Stop the Teleop the agent started, if it still runs (parks the arms)."""
+        owned, self._owned = self._owned, None
+        if owned is None or self._control is None:
+            return
+        _logger.info("agent: stopping the Teleop it started")
+        try:
+            self._control.stop(owned)
+        except Exception:  # noqa: BLE001 - the operator can still stop it
+            _logger.warning("agent: stopping Teleop failed", exc_info=True)
+
+    def _watch_idle(self, op_id: str) -> None:
+        """Stop the Teleop the agent started once no chat has used it for a while."""
+        while self._owned == op_id:
+            time.sleep(IDLE_CHECK_S)
+            if self._owned != op_id:
+                return
+            current = self._control.current() if self._control is not None else None
+            if current is None or current["id"] != op_id:
+                # Someone stopped it, or it ended on its own.
+                if self._owned == op_id:
+                    self._owned = None
+                return
+            if self._in_use is not None and self._in_use():
+                self._last_used = time.monotonic()
+                continue
+            if time.monotonic() - self._last_used >= self._idle_release_s:
+                self.release()
+                return
+
     def status(self) -> dict[str, Any]:
         session = self._session_getter()
         if session is None:
-            return {"connected": False, "message": NOT_RUNNING}
+            out: dict[str, Any] = {"connected": False, "starting": self._starting}
+            control = self._control
+            current = control.current() if control is not None else None
+            if self._starting:
+                out["message"] = STARTING
+            elif current is not None and current["op"] != "teleop":
+                out["busy"] = current["label"]
+                out["message"] = _busy_text(current["label"])
+            elif self._last_error:
+                out["error"] = self._last_error
+                out["message"] = self._last_error
+            else:
+                out["message"] = IDLE if control is not None else NO_CONTROL
+            return out
         try:
             state = session.state()
         except Exception as exc:  # noqa: BLE001
             return {"connected": False, "message": str(exc)}
+        ready = bool(state.get("ready"))
         return {
-            "connected": True,
+            "connected": ready,
+            "starting": self._starting or not ready,
             "simulated": state.get("mode") != "hardware",
-            "ready": bool(state.get("ready")),
+            "ready": ready,
             "arms": bool(state.get("hasArms")),
             "base": state.get("base") is not None,
             "lift": state.get("lift") is not None,
             "owner": state.get("owner"),
+            "startedByAgent": self._owned is not None,
+            **({} if ready else {"message": STARTING}),
         }
 
     def _state(self) -> dict[str, Any]:
@@ -515,7 +698,8 @@ class LiveRobot(Robot):
         if state.status != camera_preview.READY or state.source is None:
             raise RobotError(
                 state.message
-                or "The head camera is not streaming. Start Teleop with the cameras on."
+                or "The head camera is not streaming. Assign it under Settings, then "
+                "Cameras, and turn on streaming for it."
             )
         source = state.source
         source.request()
@@ -600,3 +784,7 @@ class LiveRobot(Robot):
                 "No scan came from the lidar. Check it on the Sensors page."
             )
         return LidarScan(points=points)
+
+
+def _busy_text(label: str) -> str:
+    return f"{label} is running on the robot. Stop it on the control panel, then try again."

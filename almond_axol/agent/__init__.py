@@ -12,8 +12,9 @@ Layout:
 - :mod:`.sim` -- :class:`~.sim.SimRobot`: kinematic arms on the real IK and
   collision model, the Jelly base, grasping, and simulated cameras and lidar
   rendered from an editable :mod:`world <.worlds>`.
-- :mod:`.live` -- :class:`~.live.LiveRobot`: the real robot, through the
-  running Teleop operation and the sensor links of ``axol serve``.
+- :mod:`.live` -- :class:`~.live.LiveRobot`: the real robot, through
+  Teleop's command target (started for the agent when nothing is running)
+  and the sensor links of ``axol serve``.
 - :mod:`.worlds` -- sim worlds as JSON: built-ins, saved worlds, and worlds
   built from a lidar map of a real room.
 - :mod:`.skills` -- the skill library: Python functions the agent writes and

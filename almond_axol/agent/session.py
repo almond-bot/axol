@@ -28,7 +28,7 @@ from typing import Any
 from . import store
 from .memory import MemoryError_, run_memory
 from .prompt import SYSTEM_PROMPT, context_note
-from .robot import Robot
+from .robot import Robot, Stopped
 from .tools import ToolContext, ToolOutput, ToolRegistry
 
 _logger = logging.getLogger(__name__)
@@ -314,6 +314,13 @@ class AgentSession:
         try:
             try:
                 robot = self._robots(self.mode)
+                connect = getattr(robot, "connect", None)
+                if connect is not None:
+                    # The real robot: start it when nothing is running.
+                    connect(cancel=self.cancel, notify=self._notice)
+            except Stopped:
+                self._notice("Stopped.", "info")
+                return
             except Exception as exc:  # noqa: BLE001 - shown to the operator
                 self._notice(str(exc) or type(exc).__name__, "error")
                 return

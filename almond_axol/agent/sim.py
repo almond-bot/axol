@@ -6,7 +6,10 @@ running operation:
 - **Arms** run the same :class:`~almond_axol.jog.controller.JogController`
   and IK model (:class:`~almond_axol.kinematics.arm_ik.ArmKinematics`) the
   Teleop page uses on the real robot: collision-aware planned moves, the
-  rest pose, gripper ramps. The arms track their command exactly.
+  rest pose, gripper ramps. The arms track their command exactly. Planned
+  moves also keep clear of the world: every object, the walls and the
+  floor are obstacles (:meth:`SimRobot.room_obstacles`), except an object a
+  gripper holds or reaches into.
 - **Base and lift** (Axol on Jelly): the Jelly models of
   :mod:`almond_axol.jog.sim`, with the real base's slew limit.
 - **Grasping** is kinematic: closing a gripper with its tip inside a
@@ -34,6 +37,7 @@ import numpy as np
 
 from ..constants import AxolModel, urdf_arm_joint_names, urdf_path
 from ..jog.controller import JogController, JogError
+from ..kinematics.arm_ik import Obstacles
 from ..lidar.config import pose_matrix
 from ..nav.geometry import Pose2D, planar_matrix
 from ..nav.sim import SimLidar
@@ -68,6 +72,12 @@ DEFAULT_MOUNT_HEIGHT = 0.75
 # (fraction) a gripper must open past its grip to let go.
 GRASP_MARGIN = 0.02
 RELEASE_MARGIN = 0.05
+# Obstacles for the arms: a wall's thickness, the slab under the floor, and
+# how far outside a movable object a tip target may be for the object to be
+# the one it reaches into (so not an obstacle).
+WALL_THICKNESS = 0.05
+FLOOR_SLAB = (10.0, 10.0, 0.1)
+REACH_INTO_MARGIN = 0.03
 LIFT_TOLERANCE = 0.01
 # A move waits at most its planned duration plus this (s).
 MOVE_SLACK_S = 3.0
@@ -400,6 +410,53 @@ class SimRobot(Robot):
             b.x, b.y, b.yaw = (float(v) for v in start)
             b.command = (0.0, 0.0, 0.0)
 
+    # -- obstacles ---------------------------------------------------------------
+
+    def room_obstacles(self, target_world: Any | None = None) -> Obstacles:
+        """The world as boxes for the arm planner, in the torso frame.
+
+        Every object, each wall and the floor, except the objects a gripper
+        holds and a movable object ``target_world`` (a tip target, world
+        frame) is inside of, give or take :data:`REACH_INTO_MARGIN`.
+        """
+        with self._lock:
+            T = np.linalg.inv(self._t_world_link("root"))
+            r, t = T[:3, :3], T[:3, 3]
+            held = {h[0] for h in self._held.values() if h is not None}
+            target = None if target_world is None else np.asarray(target_world, float)
+            boxes: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+            for obj in self._world.objects:
+                if obj.name in held:
+                    continue
+                lo, hi = obj.bounds()
+                if (
+                    obj.movable
+                    and target is not None
+                    and np.all(target >= lo - REACH_INTO_MARGIN)
+                    and np.all(target <= hi + REACH_INTO_MARGIN)
+                ):
+                    continue
+                boxes.append((obj.name, r @ ((lo + hi) / 2) + t, r, (hi - lo) / 2))
+            for wall in self._world.walls:
+                (x1, y1), (x2, y2) = wall.start, wall.end
+                length = math.hypot(x2 - x1, y2 - y1)
+                if length < 1e-6:
+                    continue
+                c, s = (x2 - x1) / length, (y2 - y1) / length
+                axes = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+                centre = np.array([(x1 + x2) / 2, (y1 + y2) / 2, wall.height / 2])
+                half = np.array([length / 2, WALL_THICKNESS / 2, wall.height / 2])
+                boxes.append(("wall", r @ centre + t, r @ axes, half))
+            base = self._t_world_base()[:3, 3]
+            slab = np.asarray(FLOOR_SLAB) / 2
+            floor = np.array([base[0], base[1], -slab[2]])
+            boxes.append(("floor", r @ floor + t, r, slab))
+        return Obstacles.from_boxes(boxes)
+
+    def _avoid(self, target_world: Any | None = None) -> None:
+        """Point the planner at the world as it is now (see room_obstacles)."""
+        self.controller.set_obstacles(self.room_obstacles(target_world))
+
     # -- grasping ----------------------------------------------------------------
 
     def _tip_world(self, arm: Arm) -> np.ndarray | None:
@@ -682,6 +739,7 @@ class SimRobot(Robot):
         if quaternion is None:
             quaternion = self.tip_pose(arm).quaternion
         quaternion = as_vector(quaternion, 4, "A quaternion")
+        self._avoid(self.torso_to_world(position))
         try:
             plan = self.controller.plan(arm, position.tolist(), quaternion.tolist())
             start = self.controller.execute(plan["id"])
@@ -695,10 +753,17 @@ class SimRobot(Robot):
         )
         if not plan["reachable"]:
             result.status = "unreachable"
-            result.message = (
-                "The target is out of reach or blocked by the body; the arm went to the "
-                "closest pose it can reach."
-            )
+            blocked = plan.get("blockedBy") or []
+            if blocked:
+                result.message = (
+                    f"Reaching it would put the arm into {_listed(blocked)}, so the "
+                    "arm went as close as it can."
+                )
+            else:
+                result.message = (
+                    "The target is out of reach or blocked by the body; the arm went "
+                    "to the closest pose it can reach."
+                )
         if not wait:
             return result
         done = self._run_move(start, f"the {arm} arm's move")
@@ -715,12 +780,14 @@ class SimRobot(Robot):
         if quaternion is None:
             quaternion = self.tip_pose(arm).quaternion
         quaternion = as_vector(quaternion, 4, "A quaternion")
+        self._avoid(self.torso_to_world(position))
         try:
             out = self.controller.preview(arm, position.tolist(), quaternion.tolist())
         except JogError as exc:
             raise RobotError(str(exc)) from None
         return {
             "reachable": bool(out["reachable"]),
+            "blockedBy": list(out.get("blockedBy") or []),
             "positionErrorM": round(float(out["positionError"]), 4),
             "orientationErrorDeg": round(
                 math.degrees(float(out["orientationError"])), 2
@@ -732,6 +799,7 @@ class SimRobot(Robot):
         self.check()
         _check_arm(arm)
         target = as_vector(joints, 7, "Arm joints")
+        self._avoid()
         try:
             start = self.controller.go_to_joints(arm, target.tolist())
         except JogError as exc:
@@ -741,8 +809,9 @@ class SimRobot(Robot):
             gap = float(np.max(np.abs(np.asarray(start["end"]) - target)))
             result.status = "unreachable"
             result.message = (
-                "Going there would hit the body or the other arm, so the arm stops "
-                f"short (up to {gap:.2f} rad from the angles asked for)."
+                "Going there would hit the body, the other arm or something in the "
+                f"world, so the arm stops short (up to {gap:.2f} rad from the angles "
+                "asked for)."
             )
         if not wait:
             return result
@@ -754,6 +823,7 @@ class SimRobot(Robot):
 
     def rest(self, *, wait: bool = True) -> MoveResult:
         self.check()
+        self._avoid()
         try:
             start = self.controller.go_to_rest()
         except JogError as exc:
@@ -1066,6 +1136,14 @@ def _rects_overlap(
             if pa.max() < pb.min() or pb.max() < pa.min():
                 return False
     return True
+
+
+def _listed(names: list[str]) -> str:
+    """``["table", "wall"]`` as "the table and the wall"."""
+    named = [f"the {n.replace('_', ' ')}" for n in dict.fromkeys(names)]
+    if len(named) == 1:
+        return named[0]
+    return ", ".join(named[:-1]) + " and " + named[-1]
 
 
 def _check_arm(arm: str) -> None:

@@ -1283,8 +1283,36 @@ class ManagerTest(AgentTestCase):
             "No operation is driving the robot. Start Teleop on the control panel, then try again.",
         )
         self.assertEqual(self.fake.requests, [])
+        # Without the control panel's robot control there is nothing to start.
         with self.assertRaises(RobotError):
-            self.manager.robot_for("robot")
+            self.manager.robot_for("robot").require_connection()
+
+    def test_robot_mode_starts_the_robot_and_stops_it_after(self) -> None:
+        from almond_axol.agent.live import STARTING
+        from tests.test_agent_live import FakeControl
+
+        control = FakeControl()
+        patch = mock.patch("almond_axol.jog.session.active_session", control.session)
+        patch.start()
+        self.addCleanup(patch.stop)
+        manager = self.manager_cls({"robot_control": control}, load_plugins=False)
+        manager.client = lambda: self.fake
+        self.addCleanup(manager.close)
+        session = manager.create("robot")
+        self.addCleanup(shut_down, session)
+        self.fake.turns = [[("text", "Ready.")]]
+        self.run_turn(session, "Are you there?")
+        self.assertEqual(control.started, ["op1"])
+        self.assertEqual([n["text"] for n in self.notices(session)], [STARTING])
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertTrue(manager.status()["robot"]["connected"])
+
+        # A chat in Robot mode keeps it running; switching it to sim stops it.
+        manager.release_robot_if_unused()
+        self.assertEqual(control.stopped, [])
+        session.configure(mode="sim")
+        manager.release_robot_if_unused()
+        self.assertEqual(control.stopped, ["op1"])
 
     def test_stop_all_stops_the_running_chat(self) -> None:
         self.manager.robot_for = self.robot_for

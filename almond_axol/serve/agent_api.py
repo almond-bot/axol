@@ -30,7 +30,9 @@ SIM_RATE_HZ = 15.0
 
 class _Holder:
     def __init__(self, services: dict[str, Any]) -> None:
-        self._services = services
+        # The server adds services after the routes (the robot control);
+        # the manager reads them when it is built.
+        self.services = services
         self._lock = threading.Lock()
         self.manager: Any = None
 
@@ -39,7 +41,7 @@ class _Holder:
             if self.manager is None:
                 from ..agent.manager import AgentManager
 
-                self.manager = AgentManager(self._services)
+                self.manager = AgentManager(self.services)
             return self.manager
 
     def close(self) -> None:
@@ -181,6 +183,16 @@ def register_agent_routes(app: FastAPI, services: dict[str, Any]) -> _Holder:
             return _error(exc, 404)
         return {"state": session.state(), "items": list(session.items)}
 
+    def release_robot() -> None:
+        """Stop the Teleop the agent started if no chat needs the robot.
+
+        On a thread of its own: Stop parks the arms first, and it runs on
+        this event loop.
+        """
+        threading.Thread(
+            target=mgr().release_robot_if_unused, name="agent-release", daemon=True
+        ).start()
+
     @app.patch("/api/agent/sessions/{session_id}", response_model=None)
     async def agent_session_patch(session_id: str, body: SessionPatch) -> Any:
         try:
@@ -190,6 +202,8 @@ def register_agent_routes(app: FastAPI, services: dict[str, Any]) -> _Holder:
             return _error(exc, 404)
         except (ValueError, SessionBusy) as exc:
             return _error(exc, 409)
+        if body.mode == "sim":
+            release_robot()
         return session.state()
 
     @app.delete("/api/agent/sessions/{session_id}", response_model=None)
@@ -198,6 +212,7 @@ def register_agent_routes(app: FastAPI, services: dict[str, Any]) -> _Holder:
             removed = await asyncio.to_thread(mgr().delete, session_id)
         except store.StoreError as exc:
             return _error(exc, 404)
+        release_robot()
         return {"deleted": removed}
 
     @app.post("/api/agent/sessions/{session_id}/messages", response_model=None)

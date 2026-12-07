@@ -23,6 +23,9 @@ The page reaches the controller from other threads with:
   tip pose, for the page's live ghost of the arm while a target is dragged.
 - **Plans** (:meth:`JogController.plan`): IK to the closest reachable tip pose
   and a trajectory to it. Nothing moves.
+- **Obstacles** (:meth:`JogController.set_obstacles`): boxes in the room
+  that plans, joint moves and the way to rest keep clear of. Jogs and
+  previews' IK ignore them; a preview reports a target inside one.
 - **Execution** (:meth:`JogController.execute` / :meth:`JogController.cancel`):
   stream a plan's trajectory to the arms. It is refused when the arms have
   moved since planning.
@@ -56,6 +59,7 @@ from typing import Any, Protocol
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from ..kinematics.arm_ik import Obstacles
 from .planner import Arm, JogPlan, JogPlanner, Pose, next_move_id
 from .servo import FRAMES, ArmJog, Frame, JogLimits
 
@@ -286,6 +290,7 @@ class JogController:
         # Per arm: (the arms' pose it was solved from, the last preview's
         # solution), the seed for the next preview and plan of that arm.
         self._preview_seed: dict[Arm, tuple[np.ndarray, np.ndarray]] = {}
+        self._obstacles: Obstacles | None = None
         self._autopilot: BaseAutopilot | None = None
         # When every source went quiet while navigating (None while one is there).
         self._nav_gap_since: float | None = None
@@ -618,6 +623,20 @@ class JogController:
             return _IDLE
         return max(engaged, key=lambda s: s.engaged_at).command
 
+    def set_obstacles(self, obstacles: Obstacles | None) -> None:
+        """Boxes in the room (torso frame) that planned moves keep clear of.
+
+        Plans, joint moves and the moves to rest go around them; None clears
+        them. Set them again when the room or the robot's pose changes.
+        """
+        self._obstacles = (
+            obstacles if obstacles is not None and len(obstacles) else None
+        )
+
+    @property
+    def obstacles(self) -> Obstacles | None:
+        return self._obstacles
+
     def plan(
         self, arm: Arm, position: list[float], quaternion: list[float]
     ) -> dict[str, Any]:
@@ -639,6 +658,7 @@ class JogController:
             lift_raised=self.lift_raised(),
             seed=self._seed(arm, q_now),
             grip=self._grip,
+            obstacles=self._obstacles,
         )
         with self._lock:
             # Only the latest plan can be executed.
@@ -674,11 +694,13 @@ class JogController:
         with self._lock:
             self._preview_seed[arm] = (q_now.copy(), solution.q.copy())
         own = planner.indices(arm)
+        blocked_by = planner.kinematics.obstacle_hits(solution.q, arm, self._obstacles)
         return {
             "arm": arm,
             "target": _pose_dict(target),
             "reached": _pose_dict(solution.tip),
-            "reachable": solution.reached,
+            "reachable": solution.reached and not blocked_by,
+            "blockedBy": blocked_by,
             "positionError": float(solution.position_error),
             "orientationError": float(solution.orientation_error),
             "joints": [float(solution.q[i]) for i in own],
@@ -702,7 +724,8 @@ class JogController:
             "arm": plan.arm,
             "target": _pose_dict(plan.target),
             "reached": _pose_dict(solution.tip),
-            "reachable": solution.reached,
+            "reachable": solution.reached and not plan.blocked_by,
+            "blockedBy": list(plan.blocked_by),
             "positionError": float(solution.position_error),
             "orientationError": float(solution.orientation_error),
             "joints": [float(solution.q[i]) for i in own],
@@ -781,7 +804,12 @@ class JogController:
         planner.kinematics.set_gripper(*self._grip)
         speed, min_duration = _rest_settings()
         trajectory = planner.joint_trajectory(
-            q_now, rest, speed=speed, rate=self._rate, min_duration=min_duration
+            q_now,
+            rest,
+            speed=speed,
+            rate=self._rate,
+            min_duration=min_duration,
+            obstacles=self._obstacles,
         )
         with self._lock:
             if self._execution is not None:
@@ -848,6 +876,7 @@ class JogController:
             speed=self._arm_speed,
             rate=self._rate,
             min_duration=self._min_duration,
+            obstacles=self._obstacles,
         )
         end = np.asarray(trajectory[-1], dtype=np.float64)[idx]
         reached = float(np.max(np.abs(end - target))) <= 2 * PARK_TOLERANCE_RAD
@@ -891,7 +920,12 @@ class JogController:
             return None
         speed, min_duration = _rest_settings()
         return planner.joint_trajectory(
-            command, rest, speed=speed, rate=self._rate, min_duration=min_duration
+            command,
+            rest,
+            speed=speed,
+            rate=self._rate,
+            min_duration=min_duration,
+            obstacles=self._obstacles,
         )
 
     def hold_command(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

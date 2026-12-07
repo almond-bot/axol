@@ -5,6 +5,9 @@ IK for it with :class:`~almond_axol.kinematics.arm_ik.ArmKinematics` (single
 arm, NumPy, about a millisecond), so the result is the reachable pose
 closest to the target, then plans a joint-space path to it that keeps the
 arms clear of the body and of each other. The other arm stays where it is.
+Given :class:`~almond_axol.kinematics.arm_ik.Obstacles` (a table, a shelf),
+planned paths keep clear of them too, and go around them when the direct
+path is blocked (:meth:`~almond_axol.kinematics.arm_ik.ArmKinematics.find_path`).
 
 Poses are in the torso frame IK uses (+x forward, +y left, +z up, the URDF's
 ``root`` link), at the gripper tips (:data:`~almond_axol.constants.GRIPPER_TIP_OFFSET`
@@ -19,7 +22,7 @@ from typing import Literal
 
 import numpy as np
 
-from ..kinematics.arm_ik import ArmKinematics, rotation_angle
+from ..kinematics.arm_ik import ArmKinematics, Obstacles, rotation_angle
 
 Arm = Literal["left", "right"]
 Pose = tuple[np.ndarray, np.ndarray]
@@ -29,6 +32,10 @@ REACH_POS_TOLERANCE_M = 2e-3
 REACH_ORI_TOLERANCE_RAD = np.radians(2.0)
 # Path preview resolution: tip positions sampled along the trajectory.
 _PATH_POINTS = 48
+# An obstacle this close to the arm where a path stopped short stopped it (m).
+_STOPPED_NEAR_M = 0.01
+# The shortest leg of a path that goes around an obstacle (s).
+_LEG_MIN_DURATION_S = 0.4
 
 _plan_ids = itertools.count(1)
 
@@ -72,6 +79,8 @@ class JogPlan:
     rate: float
     path: list[np.ndarray]
     id: int = field(default_factory=lambda: next(_plan_ids))
+    blocked_by: list[str] = field(default_factory=list)
+    """Obstacles the arm would hit at the target, or that stopped the path."""
 
     @property
     def duration(self) -> float:
@@ -173,18 +182,53 @@ class JogPlanner:
         speed: float,
         rate: float,
         min_duration: float,
+        obstacles: Obstacles | None = None,
     ) -> list[np.ndarray]:
         """Joint-space trajectory between two configurations at ``rate`` Hz.
 
         A smoothstep whose worst joint averages ``speed`` (peak ``1.5 *
         speed``), at least ``min_duration`` long, kept clear of the body and
-        the other arm (see :meth:`ArmKinematics.path`).
+        the other arm (see :meth:`ArmKinematics.path`). With ``obstacles``
+        it keeps clear of them too: when the direct path can't, it follows
+        legs found by :meth:`ArmKinematics.find_path`, pausing between them,
+        and when there is no way around it stops short.
         """
         q_from = np.asarray(q_from, dtype=np.float64)
         q_to = np.asarray(q_to, dtype=np.float64)
+        if obstacles is None or not len(obstacles):
+            return self._leg(q_from, q_to, speed, rate, min_duration, None)
+        via = self._kin.find_path(q_from, q_to, obstacles)
+        if via is None:
+            # No way around: slide along what is in the way, and stop short.
+            return self._leg(q_from, q_to, speed, rate, min_duration, obstacles)
+        out: list[np.ndarray] = []
+        legs = list(zip(via, via[1:]))
+        for k, (a, b) in enumerate(legs):
+            leg = self._leg(
+                a,
+                b,
+                speed,
+                rate,
+                min_duration if len(legs) == 1 else _LEG_MIN_DURATION_S,
+                obstacles,
+            )
+            out.extend(leg)
+            if not _ends_at(leg, b):
+                break
+        return out
+
+    def _leg(
+        self,
+        q_from: np.ndarray,
+        q_to: np.ndarray,
+        speed: float,
+        rate: float,
+        min_duration: float,
+        obstacles: Obstacles | None,
+    ) -> list[np.ndarray]:
         distance = float(np.max(np.abs(q_to - q_from))) if q_from.size else 0.0
         steps = max(2, round(max(distance / speed, min_duration) * rate))
-        return self._kin.path(q_from, q_to, steps)
+        return self._kin.path(q_from, q_to, steps, obstacles=obstacles)
 
     def plan(
         self,
@@ -198,25 +242,40 @@ class JogPlanner:
         lift_raised: float | None = None,
         seed: np.ndarray | None = None,
         grip: tuple[float, float] | None = None,
+        obstacles: Obstacles | None = None,
     ) -> JogPlan:
-        """IK to the closest pose, then a collision-aware trajectory to it."""
+        """IK to the closest pose, then a collision-aware trajectory to it.
+
+        ``obstacles`` are boxes in the room the path keeps clear of. A target
+        that puts the arm into one ends the move short of it.
+        """
         q_now = np.asarray(q_now, dtype=np.float32)
         target = (
             np.asarray(target[0], dtype=np.float32),
             np.asarray(target[1], dtype=np.float32),
         )
         solution = self.solve(q_now, arm, target, lift_raised, seed=seed, grip=grip)
+        blocked_by = self._kin.obstacle_hits(solution.q, arm, obstacles)
         trajectory = self.joint_trajectory(
-            q_now, solution.q, speed=speed, rate=rate, min_duration=min_duration
+            q_now,
+            solution.q,
+            speed=speed,
+            rate=rate,
+            min_duration=min_duration,
+            obstacles=obstacles,
         )
         own = self.indices(arm)
         other = [i for i in range(len(q_now)) if i not in own]
         for q in trajectory:
             q[other] = q_now[other]
         if float(np.max(np.abs(trajectory[-1] - solution.q))) > 1e-4:
-            # The path could not clear the body all the way: the move ends
-            # where it stopped, and the plan says so.
+            # The path could not clear the body or an obstacle all the way:
+            # the move ends where it stopped, and the plan says so.
             solution = self._solution(trajectory[-1], arm, target)
+            if not blocked_by and obstacles is not None:
+                blocked_by = self._kin.obstacle_hits(
+                    trajectory[-1], arm, obstacles, margin=_STOPPED_NEAR_M
+                )
         else:
             trajectory[-1] = solution.q.copy()
         side = 0 if arm == "left" else 1
@@ -234,4 +293,9 @@ class JogPlanner:
             trajectory=trajectory,
             rate=rate,
             path=path,
+            blocked_by=blocked_by,
         )
+
+
+def _ends_at(trajectory: list[np.ndarray], q: np.ndarray) -> bool:
+    return bool(trajectory) and float(np.max(np.abs(trajectory[-1] - q))) <= 1e-4
