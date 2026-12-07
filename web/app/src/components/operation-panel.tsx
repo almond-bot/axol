@@ -607,6 +607,8 @@ export function OperationPanel({
               // A workspace (Teleop's) shows the feeds itself.
               showFeeds={showFeeds && !workspace}
               showSettings={showSettings}
+              // Teleop's workspace draws the lidar map in its own 3D view.
+              showLidarCard={!workspace}
               policy={policy}
               onEpisode={onEpisode}
               host={host}
@@ -951,6 +953,7 @@ function OperatorDeck({
   episodeControl,
   showFeeds,
   showSettings,
+  showLidarCard,
   policy,
   onEpisode,
   host,
@@ -962,6 +965,7 @@ function OperatorDeck({
   episodeControl: boolean
   showFeeds: boolean
   showSettings: boolean
+  showLidarCard: boolean
   policy: PolicyState | null
   onEpisode: (command: string) => void
   host: string
@@ -979,7 +983,8 @@ function OperatorDeck({
   // Without the feed card (sim, arms-off) the settings card connects itself.
   const ownSocket = useVrSocket(host, vrPort, showSettings && !showFeeds)
   // A sim run has its own viewer; the lidar shows the real robot's space.
-  const showLidar = useLidarConfigured() === true && !sim
+  const lidarConfigured = useLidarConfigured() === true
+  const showLidar = showLidarCard && lidarConfigured && !sim
 
   function toggleFullscreen() {
     const next = !fullscreen
