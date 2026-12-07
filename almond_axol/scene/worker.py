@@ -72,8 +72,9 @@ The scene frame is the lidar map's frame when the base pose comes from the
 lidar (``frame: "map"``), else the base's odometry or fixed frame
 (``frame: "base"``). A new map epoch from the base samples clears the scene.
 
-Rules the engine applies per frame (plan section 2.4): only ``stereo-shm``
-and ``sim`` sources; skip when the camera moves faster than 0.15 m/s or
+Rules the engine applies per frame (plan section 2.4): only ``stereo-shm``,
+``depth-shm`` (the ZED SDK's depth, :mod:`almond_axol.scene.sdk_depth`) and
+``sim`` sources; skip when the camera moves faster than 0.15 m/s or
 0.5 rad/s, when joint samples have a gap, or when the frame is older than
 0.3 s when processed; on odometry (Jelly without lidar) skip while the base
 moves and for 0.5 s after, and clear the scene after more than 5 cm of
@@ -182,6 +183,7 @@ class _Cam:
     fps_target: float = DEFAULT_FPS
     reader: Any = None
     stereo: Any = None
+    sdk: Any = None
     sim: Any = None
     pending: tuple[Any, ...] | None = None
     last_t: float = -math.inf
@@ -193,6 +195,7 @@ class _Cam:
     last_verdict: str = ""
     last_verdict_at: float = -math.inf
     anchor: FloorAnchor | None = None
+    sdk_K: tuple[float, float, float, float] | None = None
 
     @property
     def slot(self) -> str:
@@ -268,7 +271,7 @@ class SceneEngine:
             override = cam.sim.options.link or SIM_WRIST_LINKS.get(spec.slot)
             cam.fps_target = cam.sim.options.fps
             cam.K, cam.dims = cam.sim.K, cam.sim.options.dims
-        elif spec.kind == "stereo-shm":
+        elif spec.kind in ("stereo-shm", "depth-shm"):
             meta = spec.shm_meta or {}
             cam.fps_target = float(meta.get("fps", DEFAULT_FPS))
         else:
@@ -338,9 +341,10 @@ class SceneEngine:
     def _step_cam(self, cam: _Cam, now: float) -> int:
         if cam.sim is not None:
             return self._step_sim(cam, now)
+        sdk = cam.spec.kind == "depth-shm"
         if now >= cam.next_poll:
             cam.next_poll = now + 1.0 / (2.0 * max(cam.fps_target, 0.5))
-            pair = self._read_pair(cam)
+            pair = self._read_depth(cam) if sdk else self._read_pair(cam)
             if pair is not None and pair[2] > cam.last_t:
                 cam.pending = pair
         if cam.pending is None:
@@ -353,6 +357,10 @@ class SceneEngine:
         cam.last_t = t
         if verdict[0] != "ok":
             return 0
+        if sdk:
+            # ``left`` is the depth map, ``right`` its rectified RGB eye.
+            frame = self._sdk_for(cam).frame(cam.slot, t, left, right, cam.sdk_K)
+            return self._fuse(cam, frame, verdict[1], now)
         stereo = self._stereo_for(cam, left)
         if stereo is None:
             return 0
@@ -434,6 +442,40 @@ class SceneEngine:
         except RuntimeError:
             return None
         return left, right, float(ts)
+
+    def _read_depth(self, cam: _Cam) -> tuple[np.ndarray, np.ndarray, float] | None:
+        """``(depth, rgb, t)``: the camera's newest ZED SDK depth map."""
+        if cam.reader is None:
+            from ..video.depth_frames import DepthMapReader  # noqa: PLC0415
+
+            try:
+                cam.reader = DepthMapReader(cam.spec.shm_meta or {})
+            except Exception as exc:  # noqa: BLE001 - relay not ready yet
+                _logger.debug("scene: %s reader: %s", cam.slot, exc)
+                cam.message = CAMERA_WAITING
+                return None
+        try:
+            depth, rgb, ts = cam.reader.read_latest()
+        except RuntimeError:
+            return None
+        K = cam.reader.K
+        if K is None:
+            return None
+        cam.sdk_K = K
+        return depth, rgb, float(ts)
+
+    def _sdk_for(self, cam: _Cam) -> Any:
+        if cam.sdk is None:
+            from .sdk_depth import SdkDepth  # noqa: PLC0415
+
+            w = cam.reader.width if cam.reader is not None else 0
+            cam.sdk = SdkDepth(
+                min_depth=cam.min_range,
+                max_depth=cam.max_range * 1.5,
+                # Like stereo: a full-size map is fused at half size.
+                decimate=2 if w >= 2 * INSERT_W else 1,
+            )
+        return cam.sdk
 
     def _stereo_for(self, cam: _Cam, left: np.ndarray) -> Any:
         h, w = left.shape[:2]
@@ -655,7 +697,11 @@ class SceneEngine:
         backend = next(
             (c.stereo.backend.name for c in self.cams.values() if c.stereo is not None),
             next(
-                (c.sim.backend_name for c in self.cams.values() if c.sim is not None),
+                (
+                    c.sdk.backend_name if c.sdk is not None else c.sim.backend_name
+                    for c in self.cams.values()
+                    if c.sdk is not None or c.sim is not None
+                ),
                 None,
             ),
         )

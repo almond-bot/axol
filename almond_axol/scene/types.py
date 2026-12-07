@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
-DepthSourceKind = Literal["stereo-shm", "sim"]
+DepthSourceKind = Literal["stereo-shm", "depth-shm", "sim"]
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -71,12 +71,14 @@ class DepthSourceSpec:
 
     kind: DepthSourceKind
     """``"stereo-shm"``: a rectifiable stereo pair in shared memory, read with
-    :class:`almond_axol.video.depth_frames.StereoPairReader`. ``"sim"``: the
+    :class:`almond_axol.video.depth_frames.StereoPairReader`. ``"depth-shm"``:
+    the ZED SDK's depth and rectified left eye in shared memory, read with
+    :class:`almond_axol.video.depth_frames.DepthMapReader`. ``"sim"``: the
     simulator produces :class:`DepthFrame` directly (``shm_meta`` is None)."""
 
     shm_meta: dict[str, Any] | None
-    """What :class:`~almond_axol.video.depth_frames.StereoPairReader` needs to
-    attach (picklable; passed to the worker subprocess as is). None for sim."""
+    """What the shared-memory reader needs to attach (picklable; passed to the
+    worker subprocess as is). None for sim."""
 
     calib_resolution: str
     """The camera's capture resolution name (``"HD1200"``, ``"HD1080"``, ...),

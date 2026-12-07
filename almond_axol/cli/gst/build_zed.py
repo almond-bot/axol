@@ -75,6 +75,10 @@ _PATCHES = tuple(
         # zedsrc's imu-socket property: every IMU sample of the stereo camera,
         # sent to the MCAP recorder (almond_axol.recording.mcap.imu).
         "zed-gstreamer-imu-socket.patch",
+        # zedsrc's depth-shm property: the ZED SDK's depth for the 3D scene,
+        # a few frames a second, written to shared memory
+        # (almond_axol.video.depth_frames.DepthMapWriter).
+        "zed-gstreamer-depth-shm.patch",
     )
 )
 

@@ -237,9 +237,16 @@ def _start_video_relay(
         name for name, serial in cfg.cameras.items() if int(serial) in stereo_set
     ]
     if depth:
-        from ..video.depth_specs import apply_depth_specs
+        from ..video.depth_specs import SDK_DEPTH_MODE, apply_depth_specs
 
-        apply_depth_specs(specs, depth_slots)
+        neural = getattr(cfg, "scene_depth", "stereo") == "neural"
+        # The SDK's depth runs on the GPU: the head camera only.
+        apply_depth_specs(
+            specs,
+            depth_slots,
+            sdk_mode=SDK_DEPTH_MODE if neural else None,
+            sdk_slots=[HEAD_CAMERA],
+        )
 
     relay = VideoRelayProcess(specs)
     if not relay.has_sources:

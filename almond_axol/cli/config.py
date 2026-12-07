@@ -686,6 +686,11 @@ class TeleopCmdConfig:
     cameras: dict[str, int] = field(default_factory=dict)
     camera_eyes: dict[str, str] = field(default_factory=dict)
     resolution: str | None = None
+    scene_depth: str = "stereo"
+    """Where the 3D scene's depth comes from: ``stereo`` matches each stereo
+    camera's two eyes in the scene worker; ``neural`` has the head camera
+    compute the ZED SDK's neural depth on the GPU (the patched ``zedsrc``
+    and an optimized depth model; a camera without them uses ``stereo``)."""
     log_level: LogLevel = "INFO"
 
 

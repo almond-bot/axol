@@ -231,6 +231,24 @@ def zedsrc_exports_imu() -> bool:
     return element is not None and element.find_property("imu-socket") is not None
 
 
+@functools.cache
+def zedsrc_exports_depth() -> bool:
+    """Whether the installed ``zedsrc`` can write the SDK's depth to shared memory.
+
+    That is Axol's ``depth-shm`` property (``zed-gstreamer-depth-shm.patch``).
+    A plugin built before the patch lacks it, and ``parse_launch`` would reject
+    the whole pipeline over the unknown property, so callers ask first.
+    """
+    if not _element_available("zedsrc"):
+        return False
+    try:
+        Gst, _ = _require_gst()
+        element = Gst.ElementFactory.make("zedsrc", None)
+    except Exception:  # noqa: BLE001 - no usable plugin
+        return False
+    return element is not None and element.find_property("depth-shm") is not None
+
+
 def _element_available(element: str) -> bool:
     """True when GStreamer can find ``element`` *and* load its plugin.
 
@@ -573,6 +591,12 @@ _SOURCE_ELEMENT_NAME = "camsrc"
 # How long a camera's preview branch may take to deliver its first frame once
 # the pipeline streams (it runs at a few frames a second).
 _PREVIEW_READY_TIMEOUT_S = 3.0
+# The first SDK depth map can take a while: the SDK sets up its depth network
+# on the first frame that asks for depth.
+_SDK_DEPTH_READY_TIMEOUT_S = 10.0
+# zedsrc depth-mode values the scene can ask for (the SDK's neural modes;
+# the classic ones are deprecated in SDK 5).
+SDK_DEPTH_MODES = ("NEURAL_LIGHT", "NEURAL", "NEURAL_PLUS")
 _SOURCE_GAP_WARN_MS = 25.0
 _GPU_DEVFREQ_GLOB = "/sys/class/devfreq/*.gpu"
 # The Linux thread name (``comm``) is truncated to this many characters, so
@@ -1001,6 +1025,11 @@ class _GstPipelineBase:
         self.depth_color_left = True
         self._depth_first = threading.Event()
         self.depth_ready = False
+        # Or the ZED SDK's own depth, written by the patched zedsrc into a
+        # DepthMapWriter's block (see _init_sdk_depth). Stereo only.
+        self._sdk_depth: Any = None
+        self.sdk_depth_fps = 0
+        self.sdk_depth_mode = ""
 
     # -- live preview ------------------------------------------------------
 
@@ -1204,8 +1233,68 @@ class _GstPipelineBase:
         if not self.depth_ready:
             _logger.warning("%r: the depth branch delivered no stereo pair", self)
 
+    # -- the ZED SDK's depth ----------------------------------------------------
+
+    def _init_sdk_depth(
+        self, writer: Any, fps: int, mode: str, capture_fps: int
+    ) -> None:
+        """Have ``zedsrc`` write the SDK's depth into ``writer``'s block.
+
+        ``writer`` is a :class:`~almond_axol.video.depth_frames.DepthMapWriter`
+        (None: off). The camera opens with ``depth-mode=mode`` and computes
+        depth for at most ``fps`` frames a second, only while a reader reads
+        (``zed-gstreamer-depth-shm.patch``). Replaces the stereo-pair branch.
+        """
+        if writer is None:
+            return
+        if fps <= 0 or fps > capture_fps:
+            raise ValueError(f"depth fps must be in [1, {capture_fps}], got {fps}")
+        if mode not in SDK_DEPTH_MODES:
+            raise ValueError(f"unsupported SDK depth mode {mode!r}")
+        self._sdk_depth = writer
+        self.sdk_depth_fps = int(fps)
+        self.sdk_depth_mode = mode
+
+    @property
+    def has_sdk_depth(self) -> bool:
+        return self._sdk_depth is not None
+
+    def _sdk_depth_props(self) -> str:
+        """``zedsrc`` properties for the SDK's depth ("depth-mode=0" when off)."""
+        if self._sdk_depth is None:
+            return "depth-mode=0 "
+        return (
+            f"depth-mode={self.sdk_depth_mode} depth-stabilization=0 "
+            f"depth-shm={self._sdk_depth.name} depth-fps={self.sdk_depth_fps} "
+        )
+
+    def _check_sdk_depth(self, timeout: float = _SDK_DEPTH_READY_TIMEOUT_S) -> None:
+        """Ask for depth until the first map arrives (``depth_ready``).
+
+        A camera that writes no map in time is reported, not raised, so the
+        caller can reopen it with the stereo-pair branch instead.
+        """
+        writer = self._sdk_depth
+        if writer is None or self._pipeline is None:
+            return
+        from .depth_frames import SDM_REJECTED
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self.alive:
+            writer.request()
+            if writer.latest_seq() > 0 or writer.state == SDM_REJECTED:
+                break
+            time.sleep(0.05)
+        self.depth_ready = writer.latest_seq() > 0 and self.alive
+        if not self.depth_ready:
+            _logger.warning("%r: the camera wrote no depth map", self)
+
     def set_depth_enabled(self, enabled: bool) -> None:
-        """Open or close the stereo-pair branch (a valve flip)."""
+        """Open or close the stereo-pair branch (a valve flip).
+
+        The SDK's depth needs no gate: ``zedsrc`` computes it only while the
+        scene reads it.
+        """
         if self._depth_sink is None or self._pipeline is None:
             return
         valve = self._pipeline.get_by_name("depthvalve")
@@ -2219,6 +2308,12 @@ class ZedGstStereoCamera(_GstPipelineBase):
     It taps the capture before any eye crop, so a wrist that streams only its
     left eye still gives both. Valve-gated like the preview:
     :meth:`set_depth_enabled` opens it (see ``_depth_branch``).
+
+    ``sdk_depth`` (a :class:`~almond_axol.video.depth_frames.DepthMapWriter`)
+    instead has ``zedsrc`` compute the ZED SDK's depth in ``sdk_depth_mode``
+    at up to ``sdk_depth_fps`` and write it into that block, with the
+    rectified left eye. It needs :func:`zedsrc_exports_depth`; see
+    ``_init_sdk_depth``.
     """
 
     def __init__(
@@ -2248,6 +2343,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
         depth_dims: tuple[int, int] | None = None,
         depth_fps: int = 3,
         depth_color_left: bool = True,
+        sdk_depth: Any = None,
+        sdk_depth_fps: int = 10,
+        sdk_depth_mode: str = "NEURAL_LIGHT",
         imu_socket: str | None = None,
         stream_dims: tuple[int, int] | None = None,
         dataset_keyframe_interval: int = _DATASET_GOP_FRAMES,
@@ -2341,6 +2439,10 @@ class ZedGstStereoCamera(_GstPipelineBase):
         self._init_preview(preview_sink, preview_dims, preview_fps, fps)
         # Both eyes, small and slow, for the scene (see _depth_branch).
         self._init_depth(depth_sink, depth_dims, depth_fps, fps, depth_color_left)
+        # Or the ZED SDK's own depth, written by zedsrc (see _init_sdk_depth).
+        if sdk_depth is not None and depth_sink is not None:
+            raise ValueError("pick one of depth_sink and sdk_depth")
+        self._init_sdk_depth(sdk_depth, sdk_depth_fps, sdk_depth_mode, fps)
         # Per-eye downscale target for the raw (dataset) branch. See
         # ZedGstCamera for the rationale.
         self.raw_width, self.raw_height = raw_dims or (self.width, self.height)
@@ -2579,8 +2681,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
         src = (
             f"zedsrc name={_SOURCE_ELEMENT_NAME} camera-sn={self.serial} "
             f"camera-resolution={_STEREO_RESOLUTION_ENUM[self.resolution]} "
-            f"camera-fps={self.fps} stream-type=7 depth-mode=0 "
-            "do-timestamp=false "
+            f"camera-fps={self.fps} stream-type=7 "
+            + self._sdk_depth_props()
+            + "do-timestamp=false "
             + (f"imu-socket={self._imu_socket} " if self._imu_socket else "")
             + "! video/x-raw(memory:NVMM),format=NV12 ! tee name=split"
         )
@@ -2669,6 +2772,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
             )
         self._check_preview()
         self._check_depth()
+        self._check_sdk_depth()
         _logger.info(
             "ZedGstStereoCamera connected (sn=%d %dx%d/eye capture=%dfps "
             "stream=%dfps).",

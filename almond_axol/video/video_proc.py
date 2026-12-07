@@ -659,7 +659,17 @@ def _open_gst_camera_raw(
 
 
 def _depth_kwargs(depth: dict) -> dict:
-    """Camera constructor kwargs for a ``{"sink", "dims", "fps"}`` depth request."""
+    """Camera constructor kwargs for a depth request.
+
+    ``{"sink", "dims", "fps", "color_left"}`` asks for the stereo pair;
+    ``{"writer", "fps", "mode"}`` for the ZED SDK's depth (gst only).
+    """
+    if "writer" in depth:
+        return {
+            "sdk_depth": depth["writer"],
+            "sdk_depth_fps": depth["fps"],
+            "sdk_depth_mode": depth["mode"],
+        }
     return {
         "depth_sink": depth["sink"],
         "depth_dims": depth["dims"],
@@ -802,9 +812,16 @@ class _Opened:
         self.depth_meta: dict | None = None
 
 
-def _depth_writer_for(name: str, spec: dict) -> tuple[object, dict] | None:
-    """A stereo-pair writer and the depth request for a spec with ``depth``."""
-    from .depth_frames import StereoPairWriter
+def _depth_writer_for(
+    name: str, spec: dict, *, sdk_mode: str | None = None
+) -> tuple[object, dict] | None:
+    """A shared-memory writer and the depth request for a spec with ``depth``.
+
+    With ``sdk_mode`` (a ``zedsrc`` depth mode), a
+    :class:`~almond_axol.video.depth_frames.DepthMapWriter` the camera writes
+    the ZED SDK's depth into; otherwise a stereo-pair writer.
+    """
+    from .depth_frames import DepthMapWriter, StereoPairWriter
     from .depth_specs import DEPTH_DIMS, DEPTH_FPS, pair_dims
     from .gst_zed import _RESOLUTION_DIMS
 
@@ -815,15 +832,50 @@ def _depth_writer_for(name: str, spec: dict) -> tuple[object, dict] | None:
         return None
     dims = pair_dims(eye[0], eye[1], tuple(request.get("dims") or DEPTH_DIMS))
     fps = int(request.get("fps") or DEPTH_FPS)
+    if sdk_mode is not None:
+        maps = DepthMapWriter(name, dims[0], dims[1])
+        return maps, {"writer": maps, "fps": fps, "mode": sdk_mode}
     writer = StereoPairWriter(name, dims[0], dims[1], color_left=True)
     return writer, {"sink": writer.publish, "dims": dims, "fps": fps}
 
 
+def _sdk_depth_mode(name: str, spec: dict) -> str | None:
+    """The ZED SDK depth mode to open ``spec``'s camera with, or None.
+
+    None unless the depth request asks for the SDK's depth (``"sdk"``), the
+    installed ``zedsrc`` can write it and the SDK's depth model is ready to
+    load: otherwise the scene gets the stereo pair.
+    """
+    from .depth_specs import neural_depth_ready
+    from .gst_zed import zedsrc_exports_depth
+
+    mode = (spec.get("depth") or {}).get("sdk")
+    if not mode:
+        return None
+    if not zedsrc_exports_depth():
+        _logger.info(
+            "video relay: %s uses stereo depth: the installed zedsrc can't "
+            "share the ZED SDK's depth (run 'axol gst.build-zed')",
+            name,
+        )
+        return None
+    if not neural_depth_ready(str(mode)):
+        _logger.warning(
+            "video relay: %s uses stereo depth: the ZED SDK's %s depth model "
+            "isn't optimized for this computer yet (run 'axol zed.depth-model')",
+            name,
+            mode,
+        )
+        return None
+    return str(mode)
+
+
 def _depth_meta(name: str, spec: dict, writer: object, backend: str) -> dict:
-    """The ready-message entry for one camera's stereo pair."""
+    """The ready-message entry for one camera's stereo pair or depth maps."""
     from .depth_specs import DEPTH_FPS
 
     meta = dict(writer.meta)  # type: ignore[attr-defined]
+    sdk_depth = meta.get("format") == "depth"
     meta.update(
         {
             "slot": name,
@@ -831,11 +883,14 @@ def _depth_meta(name: str, spec: dict, writer: object, backend: str) -> dict:
             "resolution": spec.get("resolution") or "HD1200",
             "fps": int((spec.get("depth") or {}).get("fps") or DEPTH_FPS),
             # stream-type=7 and the SDK's *_UNRECTIFIED views both hand over
-            # the sensor's own image: the scene worker rectifies.
-            "rectified": False,
+            # the sensor's own image: the scene worker rectifies. The SDK's
+            # depth comes with its rectified left eye.
+            "rectified": sdk_depth,
             "backend": backend,
         }
     )
+    if sdk_depth:
+        meta["depth_mode"] = str((spec.get("depth") or {}).get("sdk"))
     if spec.get("model") is not None:
         meta["model"] = str(spec["model"])
     return meta
@@ -859,6 +914,9 @@ def _open_camera_with_branches(
     if not spec.get("stereo") or resolution not in _RESOLUTION_DIMS:
         return None
     want = {"preview": preview_cond is not None, "depth": bool(want_depth)}
+    # The ZED SDK's depth when asked for and possible; a camera that writes
+    # no depth map is reopened with the stereo pair instead.
+    sdk_mode = _sdk_depth_mode(name, spec) if want_depth else None
     while True:
         kwargs: dict[str, dict] = {}
         writers: dict[str, object] = {}
@@ -871,7 +929,7 @@ def _open_camera_with_branches(
                 "fps": PREVIEW_FPS,
             }
         if want["depth"]:
-            made = _depth_writer_for(name, spec)
+            made = _depth_writer_for(name, spec, sdk_mode=sdk_mode)
             if made is None:
                 want["depth"] = False
             else:
@@ -882,10 +940,24 @@ def _open_camera_with_branches(
             failed = list(writers)
         else:
             failed = [k for k in writers if not getattr(opened[0], f"{k}_ready", False)]
+        dropped_sdk = False
         for key in failed:
             writers.pop(key).close()  # type: ignore[attr-defined]
+            if key == "depth" and sdk_mode is not None:
+                # Keep depth, from the stereo pair.
+                _logger.warning(
+                    "video relay: %s wrote no ZED SDK depth; using stereo depth",
+                    name,
+                )
+                sdk_mode = None
+                dropped_sdk = True
+                continue
             want[key] = False
         if opened is None:
+            if dropped_sdk:
+                # The SDK's depth mode may be what kept the camera from
+                # opening: try once more the way it always opens.
+                continue
             if not failed or time.monotonic() - started >= _PREVIEW_FAST_FAIL_S:
                 # Nothing to drop, or a camera that never streamed: a second
                 # open would only repeat it.
@@ -894,7 +966,7 @@ def _open_camera_with_branches(
         if failed:
             # A branch can stop the whole pipeline when it fails to negotiate.
             what = " or ".join(
-                "live preview" if k == "preview" else "stereo pair" for k in failed
+                "live preview" if k == "preview" else "depth" for k in failed
             )
             _logger.warning(
                 "video relay: %s has no %s; reopening it without", name, what
@@ -927,7 +999,9 @@ def _open_camera_with_branches(
         depth_writer = writers.get("depth")
         if depth_writer is not None:
             result.depth_writer = depth_writer
-            result.depth_meta = _depth_meta(name, spec, depth_writer, "gst")
+            result.depth_meta = _depth_meta(
+                name, spec, depth_writer, "zed-sdk" if sdk_mode else "gst"
+            )
         return result
 
 
