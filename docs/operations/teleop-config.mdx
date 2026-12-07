@@ -1,7 +1,7 @@
 ---
-title: "Teleoperation Config Parameters"
+title: "Teleop Config Parameters"
 sidebarTitle: "Config Parameters"
-description: "Every setting for axol teleop, what it does and its default."
+description: "Every setting for Teleop, what it does and its default."
 ---
 
 import Robot from "/snippets/config/robot.mdx";
@@ -63,3 +63,15 @@ The connection the headset streams poses over.
 Jelly Mobile, the optional powered base with a telescoping lift. You drive it from the headset thumbsticks.
 
 <Jelly prefix="jelly." />
+
+## Teleop page {#page}
+
+How fast the control panel's [Teleop page](/guides/control-panel#teleop) moves the arms.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--page.arm_speed` | `0.6` | Average speed (rad/s) of the joint that moves furthest in a planned move. |
+| `--page.min_duration` | `1.0` | Shortest planned move, in seconds. |
+| `--page.gripper_speed` | `0.06` | Gripper jog speed (m/s) at full speed. |
+| `--page.gripper_turn_speed` | `0.5` | Gripper jog turn rate (rad/s) at full speed. |
+| `--page.joint_speed` | `1.0` | Fastest any arm joint turns while you jog a gripper (rad/s). |

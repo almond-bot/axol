@@ -1,12 +1,13 @@
 ---
 title: "Quest Without Wearing It"
-description: "Turn off the Quest's proximity sensor so teleop and data collection keep running with the headset set down."
+description: "Turn off the Quest's proximity sensor so Teleop and data collection keep running with the headset set down."
 ---
 
-The Quest's proximity sensor, inside the visor between the lenses, puts the headset to sleep when nobody is wearing it. Sleep pauses the VR session, which stops the controller poses and the camera feeds. A headset set down on a desk drops the teleop link within seconds.
+The Quest's proximity sensor, inside the visor between the lenses, puts the headset to sleep when nobody is wearing it. Sleep pauses the VR session, which stops the controller poses and the camera feeds. A headset set down on a desk drops the Teleop link within seconds.
 
 Turn the proximity sensor off when you want the headset to keep running unworn, for example to:
 
+- Drive Axol with the controllers while you watch the control panel's [Teleop page](/guides/control-panel#teleop).
 - Run data collection with the control panel's [episode controls](/guides/control-panel#episode-controls).
 - Watch the camera feeds in the control panel's [operator view](/guides/control-panel#operator-view), with the headset only tracking the controllers.
 - Leave the VR app connected between takes.
@@ -20,6 +21,8 @@ Turn on **Developer Mode** on the headset, as for [Quest over USB](/guides/quest
 1. Plug the headset into the Host Computer with a USB-C cable.
 2. If the headset shows **Allow USB debugging?**, accept it.
 3. In the [control panel](/guides/control-panel#quest-usb), open the **Quest** tab under **General settings** and press **Keep awake**.
+
+During Teleop, the **Teleop** page has the same button. Open **Headset off your head** on the **Headset** card and press **Keep awake**.
 
 The display stays on and the VR session keeps running with the headset on a desk. You can unplug the cable afterwards. The headset stays awake until you press **Allow sleep** or restart the headset.
 
@@ -52,8 +55,10 @@ The app turns the sensor back on about 10 minutes after the headset disconnects 
 ## Run a session without wearing the headset
 
 1. Open the VR app at [axol.almond.bot](https://axol.almond.bot) in the headset, connect to the robot, and press **Enter VR**.
-2. Set the headset down. The controller poses and camera feeds keep streaming.
-3. In the control panel, use the [episode controls](/guides/control-panel#episode-controls) to start, save and discard takes. Watch the camera feeds in the [operator view](/guides/control-panel#operator-view).
+2. Set the headset on a stand that faces your hands, so it can see the controllers.
+3. Hold the Meta button on the right controller to set which way is forward.
+4. To save power, turn on **Controllers only** in the headset's **Settings**. The headset keeps sending the controllers but stops drawing the cameras and the scene.
+5. Drive from the [Teleop page](/guides/control-panel#teleop) and the controllers. In data collection, use the [episode controls](/guides/control-panel#episode-controls) to start, save and discard takes, and watch the [operator view](/guides/control-panel#operator-view).
 
 The controllers stay live the whole time, so an operator can pick them up at any point.
 
@@ -64,6 +69,6 @@ The controllers stay live the whole time, so an operator can pick them up at any
     Send controller poses over the same USB cable for lower lag.
   </Card>
   <Card title="Web Control Panel" icon="sliders" href="/guides/control-panel">
-    Episode controls and camera feeds for sessions without the headset on.
+    The Teleop page, episode controls and camera feeds for sessions without the headset on.
   </Card>
 </CardGroup>

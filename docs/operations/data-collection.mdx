@@ -231,7 +231,7 @@ Every return to rest is guarded, including the **X** reset and the first move at
 
 You can also stop the arms when they push hard during a take. This check is off by default, because recording often pushes on the scene on purpose. Set **Teleop contact stop** in **Axol settings → Robot** (`--teleop_config.vr_teleop_config.teleop_torque_threshold`). The panel suggests `16` Nm.
 
-When it trips, tracking disengages, the take is discarded and the arms go limp. Guide them clear, then press **X** and record again. [Teleoperation](/operations/teleop) uses the same settings.
+When it trips, tracking disengages, the take is discarded and the arms go limp. Guide them clear, then press **X** and record again. [Teleop](/operations/teleop) uses the same settings.
 
 These stops apply to Axol's arms. Mantis has no arms to return home. Each Mantis take starts with the source's [start gesture](/mantis/tracking#start-gesture-and-recovery), and the grippers are off between takes.
 

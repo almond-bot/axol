@@ -1,18 +1,18 @@
 ---
 title: "teleop"
-description: "Launch a VR teleoperation session on the robot or simulator."
+description: "Run Teleop: drive Axol from the control panel's Teleop page, a VR headset, or both."
 ---
 
-Launches a VR teleoperation session. On start it prints the robot's hostname (`.local`) and local IP address. Enter either one in the VR app at [axol.almond.bot](https://axol.almond.bot) to connect.
+Runs Teleop. On start it prints the robot's hostname (`.local`) and local IP address. Enter either one in the VR app at [axol.almond.bot](https://axol.almond.bot) to connect.
 
 Teleop runs on the real robot by default. Pass `--sim` to use the browser visualizer instead.
 
 On hardware, the `axol-rt` realtime core runs the arms at 240 Hz with the default impedance controller. With `--axol.controller position` it runs at 400 Hz, and each joint uses its motor's firmware position loop (see `controller` in the [robot config](/cli/configuration)).
 
-The table below lists the common flags. Every field of the nested `axol`, `teleop`, `kinematics`, `vr_server` and `cart` configs is listed with its default in [Teleoperation Config Parameters](/operations/teleop-config). See [Command configuration](/cli/configuration) for the syntax.
+The table below lists the common flags. Every field of the nested `axol`, `teleop`, `kinematics`, `vr_server` and `cart` configs is listed with its default in [Teleop Config Parameters](/operations/teleop-config). See [Command configuration](/cli/configuration) for the syntax.
 
 <Tip>
-  For a step-by-step walkthrough, including the VR controller layout, see the [Teleoperation guide](/operations/teleop).
+  For a step-by-step walkthrough, including the VR controller layout, see the [Teleop guide](/operations/teleop).
 </Tip>
 
 <Warning>
@@ -177,6 +177,24 @@ With `--cameras` set, teleop opens the ZED cameras attached to the robot by seri
 - If no hardware encoder is present, the video is encoded in software. Use `--resolution SVGA` in that case.
 
 The video runs in a separate process, so it doesn't slow the control loop. [`axol provision`](/cli/provision) pins the Jetson's encoder clocks to their maximum for low latency.
+
+<a id="teleop-page"></a>
+
+## Teleop page
+
+The control panel's [Teleop page](/guides/control-panel#teleop) drives a run started from the control panel. A run started from a terminal takes commands from the headset only. These flags set how fast the page moves the arms:
+
+| Flag | Description |
+|---|---|
+| `--page.arm_speed FLOAT` | Average speed (rad/s) of the joint that moves furthest in a planned move. Default `0.6` |
+| `--page.min_duration FLOAT` | Shortest planned move, in seconds. Default `1.0` |
+| `--page.gripper_speed FLOAT` | Gripper jog speed (m/s) at full speed. Default `0.06` |
+| `--page.gripper_turn_speed FLOAT` | Gripper jog turn rate (rad/s) at full speed. Default `0.5` |
+| `--page.joint_speed FLOAT` | Fastest any arm joint turns while you jog a gripper (rad/s). Default `1.0` |
+
+`axol jog` runs `axol teleop`. It takes these five flags without the `page.` prefix, and ignores `--rate_hz` and `--kd`.
+
+With depth cameras assigned, Teleop also builds the [3D scene](/operations/teleop#the-3d-scene) for the page and the headset.
 
 <a id="jelly"></a>
 

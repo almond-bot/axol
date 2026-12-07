@@ -42,7 +42,7 @@
         "group": "Operations",
         "pages": [
           {
-            "group": "Teleoperation",
+            "group": "Teleop",
             "root": "operations/teleop",
             "pages": [
               "operations/teleop-config"
@@ -133,7 +133,6 @@
                   "cli/teleop",
                   "cli/gravity-comp",
                   "cli/waypoints",
-                  "cli/jog",
                   "cli/sensors",
                   "cli/collect-data",
                   "cli/collect-dagger",
@@ -297,5 +296,11 @@
       "label": "Get Axol",
       "href": "https://almond.bot"
     }
-  }
+  },
+  "redirects": [
+    {
+      "source": "/cli/jog",
+      "destination": "/cli/teleop#teleop-page"
+    }
+  ]
 }

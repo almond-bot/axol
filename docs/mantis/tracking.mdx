@@ -36,7 +36,7 @@ Data collection won't start until every step is done, even when you start it fro
         Choose **Quest**. The Quest headset and the computer must be on the same network. You can also use a USB cable instead (see [Quest-over-USB](/guides/quest-over-usb), set up under **General settings → Quest**).
       </Step>
       <Step title="Headset">
-        1. Start a Quest bring-up collection run. In the control panel, start **Collect data** with `mantis_allow_uncalibrated` turned on under Advanced. From a terminal, run `axol collect-data --mantis true --mantis_allow_uncalibrated true --repo_id myorg/bringup --task test`. Teleoperation doesn't work for this step.
+        1. Start a Quest bring-up collection run. In the control panel, start **Collect data** with `mantis_allow_uncalibrated` turned on under Advanced. From a terminal, run `axol collect-data --mantis true --mantis_allow_uncalibrated true --repo_id myorg/bringup --task test`. Teleop doesn't work for this step.
         2. In the Quest browser, open [axol.almond.bot](https://axol.almond.bot), enter the computer's address and connect. Accept the security certificate the first time.
         3. Choose **Enter VR** and hold both controllers.
         4. The step shows each controller's model. When both match, it shows a **calibration key**, such as `quest:oculus-touch-v3:grip`. Press **Use this key**, then **Save settings**.
@@ -237,7 +237,7 @@ Captures are saved under `~/.almond/tracker/diagnostics/fault-*/`. They stay eve
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Teleoperation" icon="gamepad" href="/operations/teleop">
+  <Card title="Teleop" icon="gamepad" href="/operations/teleop">
     Check the grippers from the rig triggers, without tracking.
   </Card>
   <Card title="Data Collection" icon="record-vinyl" href="/operations/data-collection">

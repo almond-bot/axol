@@ -1,9 +1,9 @@
 ---
 title: "VR Interface"
-description: "Connect a Meta Quest to Axol and drive the arms, cameras and Jelly from the headset."
+description: "Connect a Meta Quest to Axol and drive the arms, cameras, Jelly and navigation from the headset."
 ---
 
-The VR interface is a WebXR app that runs in the Meta Quest browser. It sends your controller poses to Axol during [teleoperation](/operations/teleop) and [data collection](/operations/data-collection).
+The VR interface is a WebXR app that runs in the Meta Quest browser. It sends your controller poses to Axol during [Teleop](/operations/teleop) and [data collection](/operations/data-collection).
 
 ## Connect the headset
 
@@ -14,7 +14,7 @@ You can open the app from two places:
 | **Hosted** | [axol.almond.bot](https://axol.almond.bot) | Most setups. |
 | **Self-hosted** | `https://<host>:8001/` | Served by [`axol serve`](/cli/serve) on the Host Computer. Use it offline or when you change the app. |
 
-Either way, the headset connects to port 8000 on the Host Computer. That port is open while [`axol teleop`](/cli/teleop), [`axol collect-data`](/cli/collect-data), or a teleop or data collection operation from the [control panel](/guides/control-panel) is running.
+Either way, the headset connects to port 8000 on the Host Computer. That port is open while [`axol teleop`](/cli/teleop), [`axol collect-data`](/cli/collect-data), or a Teleop or data collection operation from the [control panel](/guides/control-panel) is running.
 
 1. Open the app in the Quest browser.
 2. Enter the robot computer's address in **Host Computer address**. Tap the field to pick one of the last five hosts you connected to.
@@ -51,6 +51,38 @@ A small 3D model of Axol stands below the overhead camera screen. It shows where
 - The model follows the robot whether or not arm tracking is engaged.
 - Move and resize the model like a camera screen, and press **B** to put it back.
 
+## The scene around you
+
+During Teleop, the headset draws the robot's surroundings around you. With a lidar, you see the lidar map. With depth cameras, you see the [3D scene](/operations/teleop#the-3d-scene) in color, the same one the control panel shows.
+
+- When the session starts, the scene is placed so the head camera is where your head is. You see what Axol sees, from where Axol stands.
+- The scene stays fixed in the room, like the camera screens. A ring with an arrow marks where the robot is as it drives.
+- Press **B** to place the scene around you again.
+- Older parts of the scene look darker and greyer.
+
+Turn the scene off with **Scene** in [session settings](#session-settings). If the headset stutters, set **Scene detail** to `Low`.
+
+## Map
+
+With a lidar and a saved map, the headset can drive Axol on Jelly to waypoints. Choose the saved map on the control panel's **Teleop** page first. See [Mapping and Navigation](/guides/navigation).
+
+Hold **B**, or press **Map** on the HUD, to open the map. A small copy of the map sits in front of you, with the robot, the waypoints and the planned path.
+
+| To | Do this |
+|---|---|
+| Pick a place | Point at a waypoint or a spot on the floor and pull the trigger. The map shows the path, with its length and time, or why the robot can't get there. |
+| Drive there | Press **Go**. |
+| Stop | Press **Stop**, or **X**. |
+| Plan again while it waits | Press **Retry**. |
+| Save where the robot is | Press **Save position**. |
+| Delete a waypoint | Pick it, then press **Delete waypoint**. |
+| Move or zoom the map | Left thumbstick moves it. Right thumbstick zooms. |
+| Close the map | Press **Close map**, or press **B**. |
+
+- The arms hold still while the map is open. After you close it, press both grips to move the arms again.
+- A drive control on the page, or a thumbstick with the map closed, takes over from the drive.
+- The map isn't offered while you record an episode or with **Controllers only** on.
+
 ## Controller bindings
 
 <img src="/assets/quest.png" alt="Quest controller diagram" />
@@ -61,10 +93,10 @@ A small 3D model of Axol stands below the overhead camera screen. It shows where
 | 2 | Right grip | Same as the left grip. |
 | 3 | Left trigger | Close the left gripper. With tracking disengaged, move or resize a camera screen. |
 | 4 | Right trigger | Close the right gripper. With tracking disengaged, move or resize a camera screen. |
-| 5 | X | Return the arms to the rest pose. Cancels a recording countdown. While recording, asks to discard the episode. |
+| 5 | X | Return the arms to the rest pose. Cancels a recording countdown. While recording, asks to discard the episode. With the [map](#map) open, stops the robot. |
 | 6 | A | In teleop with the parcel gripper, tucks both arms in and freezes them. See [Tucking the arms](#arm-stow). In data collection, starts recording, or while recording, asks to save the episode. |
 | 7 | Y | Exit VR. The arms stop and hold their position. |
-| | B (right) | Reset the camera screens. |
+| | B (right) | Reset the camera screens and the [scene](#the-scene-around-you). Hold it to open the [map](#map). |
 | | Left thumbstick | Drive [Jelly](#jelly) forward, back and sideways. |
 | | Right thumbstick, left or right | Turn Jelly. |
 | | Right thumbstick, forward or back | Raise or lower Jelly's lift. |
@@ -287,6 +319,9 @@ You can change these settings during a session. Open them with the **Settings** 
 | **Grip force** (Nm) | How hard a closed gripper squeezes, on both hands. Real robot only. |
 | **Reach scale** (×) | Hand motion multiplier. Above 1 extends your reach, below 1 gives finer control. |
 | **Arm speed** (rev/s) | Joint speed limit while tracking. Lower it for slow, careful work. |
+| **Scene** | Shows the lidar map and the 3D scene around you. See [The scene around you](#the-scene-around-you). |
+| **Scene detail** | `Low`, `Normal` or `High`. Lower detail keeps the headset smooth. |
+| **Controllers only** | Keeps sending the controllers but hides the cameras and the scene. Use it with the [headset off your head](/operations/teleop#controllers-with-the-headset-off). |
 
 The box mode settings appear only with the parcel gripper. Sessions start with the values from the command line or the control panel's saved settings. Changes made here last for the current session only.
 
@@ -359,8 +394,8 @@ For development, open the printed URL in the Quest browser and connect as usual.
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Teleoperation" icon="gamepad" href="/operations/teleop">
-    Go from install to a live VR session.
+  <Card title="Teleop" icon="gamepad" href="/operations/teleop">
+    Go from install to a live session.
   </Card>
   <Card title="VR server API" icon="code" href="/api/vr">
     The WSS server, frame schema, and feedback messages.
