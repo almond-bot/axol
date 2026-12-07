@@ -25,6 +25,7 @@ import {
   OPERATIONS,
   fetchDatasets,
   cameraCount,
+  cameraSerials,
   canDiscoveryRequestCanRetry,
   clearOperationLockout,
   detectCameras,
@@ -1373,6 +1374,14 @@ export default function ControlPanel() {
     Boolean(runningOp && operations.find((o) => o.id === runningOp)?.streamsVideo) &&
     String(effectiveStatus?.args?.sim) !== "true"
   const selectedStopping = isStopping && runningOp === opId
+  // The cameras set up on Axol, for Teleop's View from.
+  const teleopCameraSlots = useMemo(
+    () =>
+      Object.entries(cameraSerials(cameras, false))
+        .filter(([, serial]) => serial.trim() !== "")
+        .map(([slot]) => slot),
+    [cameras]
+  )
 
   // Whether the host is currently unsafe to restart / power off / update.
   // `isLive` is the immediate local operation signal and the shared session
@@ -2795,6 +2804,7 @@ export default function ControlPanel() {
                       hostRobot={hostRobot}
                       video={{ host: viewerHost, vrPort: hostInfo?.vrPort ?? 8000 }}
                       jellyStatus={jelly}
+                      cameraSlots={teleopCameraSlots}
                     />
                   </Suspense>
                 ) : opId === "sensors" ? (

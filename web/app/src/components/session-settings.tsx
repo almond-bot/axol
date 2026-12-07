@@ -28,11 +28,21 @@ import { cn } from "@/lib/utils"
  * setting's help in its tooltip, and hides a setting while the toggle it
  * `requires` is off (the box settings while Box mode is off).
  *
+ * `embedded` drops the fold and its header, for a popover that already
+ * says what it is (Teleop's **Session settings** button). It then says
+ * when the settings haven't arrived yet.
+ *
  * `socket` is the open VR-server connection — the camera-feed card's (see
  * its `onSocket`), or the panel's own when no feeds are shown (sim,
  * arms-off; see `useVrSocket`) — null while disconnected.
  */
-export function SessionSettings({ socket }: { socket: WebSocket | null }) {
+export function SessionSettings({
+  socket,
+  embedded = false,
+}: {
+  socket: WebSocket | null
+  embedded?: boolean
+}) {
   // useAxolSettings wants a ref; a fresh object per socket re-runs its
   // subscription effect on every (re)connect.
   const socketRef = useMemo(() => ({ current: socket }), [socket])
@@ -44,13 +54,60 @@ export function SessionSettings({ socket }: { socket: WebSocket | null }) {
     () => (settings ? groupSettings(settings.schema, settings.values) : []),
     [settings]
   )
-  if (!settings || groups.length === 0) return null
+  if (!settings || groups.length === 0)
+    return embedded ? (
+      <p className="px-1 py-2 text-xs text-white/50">
+        {socket ? "Waiting for the session settings…" : "Connecting to the robot…"}
+      </p>
+    ) : null
   const current = groups.find((g) => g.name === tab) ?? groups[0]
 
   const toggle = () => {
     setOpen(!open)
     saveOpen(!open)
   }
+
+  const body = (
+    <div
+      className={cn("flex flex-col gap-1", !embedded && "border-t border-white/5 px-3 pt-2 pb-1")}
+    >
+      {groups.length > 1 && (
+        <div role="tablist" className="flex flex-wrap gap-1">
+          {groups.map((g) => (
+            <button
+              key={g.name}
+              type="button"
+              role="tab"
+              aria-selected={g === current}
+              onClick={() => {
+                setTab(g.name)
+                saveTab(g.name)
+              }}
+              className={cn(
+                "rounded-md px-2.5 py-1 text-xs transition-colors",
+                g === current
+                  ? "bg-white/10 text-white/90"
+                  : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
+              )}
+            >
+              {g.name}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className={cn("grid grid-cols-1 gap-x-6", !embedded && "xl:grid-cols-2")}>
+        {current.defs.map((def) => (
+          <SettingRow
+            key={def.key}
+            def={def}
+            value={settings.values[def.key]}
+            onChange={(v) => setSetting(def.key, v)}
+          />
+        ))}
+      </div>
+    </div>
+  )
+  if (embedded) return body
 
   return (
     <div className="flex flex-col rounded-lg border border-white/10 bg-white/[0.02]">
@@ -73,44 +130,7 @@ export function SessionSettings({ socket }: { socket: WebSocket | null }) {
           <ChevronDown className={cn("size-4 transition-transform", open && "rotate-180")} />
         </span>
       </button>
-      {open && (
-        <div className="flex flex-col gap-1 border-t border-white/5 px-3 pt-2 pb-1">
-          {groups.length > 1 && (
-            <div role="tablist" className="flex flex-wrap gap-1">
-              {groups.map((g) => (
-                <button
-                  key={g.name}
-                  type="button"
-                  role="tab"
-                  aria-selected={g === current}
-                  onClick={() => {
-                    setTab(g.name)
-                    saveTab(g.name)
-                  }}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-xs transition-colors",
-                    g === current
-                      ? "bg-white/10 text-white/90"
-                      : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
-                  )}
-                >
-                  {g.name}
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="grid grid-cols-1 gap-x-6 xl:grid-cols-2">
-            {current.defs.map((def) => (
-              <SettingRow
-                key={def.key}
-                def={def}
-                value={settings.values[def.key]}
-                onChange={(v) => setSetting(def.key, v)}
-              />
-            ))}
-          </div>
-        </div>
-      )}
+      {open && body}
     </div>
   )
 }

@@ -391,7 +391,12 @@ export function OperationPanel({
   const showFeeds = meta.usesHeadset && !isSim && !armsOff && !(mantisMode && meta.id === "teleop")
   // Live session settings come from the VR server, which every headset run
   // starts (sim and arms-off included) except grippers-only Mantis teleop.
-  const showSettings = meta.usesHeadset && !(mantisMode && meta.id === "teleop")
+  // Teleop's workspace keeps them behind its own Session settings button,
+  // which works in its full-screen view too.
+  const showSettings =
+    meta.usesHeadset &&
+    !(mantisMode && meta.id === "teleop") &&
+    !(workspace && meta.id === "teleop")
   const camCount = recordingCameraCount(cameras, mantisMode)
   const currentTrackerReadinessState =
     trackerReadinessSource === mantisSource ? trackerReadinessState : "loading"

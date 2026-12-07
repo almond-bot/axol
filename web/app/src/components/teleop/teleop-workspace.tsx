@@ -1,10 +1,13 @@
 /**
- * Teleop's workspace: the headset card, the 3D view (robot, lidar map and
- * scan, fused RGB-D scene), the camera feeds, the telemetry and the
- * controls. The control panel's operation screen wraps it in the same
- * header, checklist and run details as every other operation, and starts
- * and stops the run. On an older host it is the Jog page: no headset card
- * and no scene.
+ * Teleop's workspace: the 3D view (robot, lidar map and scan, fused RGB-D
+ * scene) with the camera feeds floating on it, and beside it the headset
+ * card, the controls and the telemetry. The view's toolbars hold **View
+ * from**, the layers, the camera panels, the session settings, **Stop
+ * motion** and **Full screen**, which fills the window with the view and
+ * floats the controls on it. The control panel's operation screen wraps it
+ * in the same header, checklist and run details as every other operation,
+ * and starts and stops the run. On an older host it is the Jog page: no
+ * headset card and no scene.
  */
 
 import {
@@ -25,22 +28,30 @@ import {
   CircleQuestionMark,
   Crosshair,
   Eraser,
+  Activity,
   Gamepad2,
   Hand,
   House,
+  Layers as LayersIcon,
   Loader2,
+  Maximize2,
+  Minimize2,
   Move3d,
   OctagonX,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
+  ShieldCheck,
+  SlidersHorizontal,
   Square,
   Target,
+  Video,
+  VideoOff,
   Zap,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Card, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card } from "@/components/ui/card"
 import { Select, SelectOption } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
 import { CameraColorSwitch } from "@/components/lidar/camera-color-switch"
@@ -58,8 +69,29 @@ import {
   type LidarSettings,
 } from "@/lib/lidar"
 import { mapStatusLine } from "@/lib/lidar-map"
-import { CameraFeeds } from "@/components/camera-feeds"
-import { HeadsetCard } from "@/components/teleop/headset-card"
+import { SessionSettings } from "@/components/session-settings"
+import { CameraPanels } from "@/components/teleop/camera-panels"
+import { HeadsetCard, HeadsetPopover } from "@/components/teleop/headset-card"
+import { OverlayPopover, TOOLBAR_BUTTON } from "@/components/teleop/overlay"
+import { FEED_ASPECT, useCameraFeeds } from "@/lib/camera-feeds"
+import { authorizeCert } from "@/lib/cert-accept"
+import { useVrSocket, vrHostname } from "@/lib/vr-socket"
+import {
+  anyPanelShown,
+  defaultPlace,
+  loadPanelLayout,
+  savePanelLayout,
+  toggleAllPanels,
+  type PanelLayout,
+} from "@/lib/floating-panels"
+import {
+  cameraFov,
+  cameraViewsFor,
+  loadViewFrom,
+  saveViewFrom,
+  shownViewFrom,
+  type ViewFrom,
+} from "@/lib/camera-view"
 import type { ScenePick } from "@/components/teleop/scene-layer"
 import { sceneStatusLine, useSceneStream } from "@/lib/scene-stream"
 import type { SceneAge } from "@/lib/scene-cloud"
@@ -164,6 +196,8 @@ const SCAN_KEY = "axolTeleopShowScan"
 const SCENE_KEY = "axolTeleopShowScene"
 const SCENE_AGE_KEY = "axolTeleopSceneAge"
 const FRUSTA_KEY = "axolTeleopShowFrusta"
+const DOCK_KEY = "axolTeleopDockOpen"
+const TELEMETRY_KEY = "axolTeleopTelemetryOpen"
 
 const loadFlag = (key: string, fallback: boolean, oldKey?: string) => {
   const v = loadSetting(key, oldKey)
@@ -414,15 +448,24 @@ function JogButtons({
 
 const deg = (rad: number, digits = 1) => `${((rad * 180) / Math.PI).toFixed(digits)}°`
 
-/** One condensed table of everything moving: both arms, the lift and the base. */
+/**
+ * One condensed table of everything moving: both arms, the lift and the
+ * base. Folded, it shows one line: the lift and the base speed.
+ */
 function RobotStatus({
   state,
   activeArm,
   plan,
+  open,
+  onToggle,
+  className,
 }: {
   state: JogState | null
   activeArm: JogArm
   plan: JogPlan | null
+  open: boolean
+  onToggle: () => void
+  className?: string
 }) {
   const arms = state?.arms
   const lift = state?.lift
@@ -432,71 +475,93 @@ function RobotStatus({
   const value = "text-right font-mono text-white/80 tabular-nums"
   const armHeader = (side: JogArm) =>
     cn("text-right font-medium", side === activeArm ? "text-[#eff483]" : "text-white/50")
+  const summary = [
+    lift?.raised != null ? `Lift ${Math.round(lift.raised * 100)} %` : null,
+    base ? `Base ${Math.hypot(base.velocity[0], base.velocity[1]).toFixed(2)} m/s` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ")
   return (
-    <Card data-testid="jog-status">
-      <CardHeader>
-        <CardTitle>Telemetry</CardTitle>
-      </CardHeader>
-      <div
-        className={cn(
-          "grid gap-x-3 gap-y-1 text-xs",
-          plan ? "grid-cols-[1fr_auto_auto_auto]" : "grid-cols-[1fr_auto_auto]"
-        )}
+    <Card data-testid="jog-status" className={cn("gap-3 px-4 py-3", className)}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex items-center gap-2 text-left"
       >
-        <span className={name}>Joint</span>
-        <span className={armHeader("left")}>Left</span>
-        <span className={armHeader("right")}>Right</span>
-        {plan && (
-          <span className="text-right font-medium text-[#ff9a3c]">
-            Plan {plan.arm === "left" ? "L" : "R"}
-          </span>
-        )}
-        {JOINT_LABELS.map((label, i) => (
-          <div key={label} className={row}>
-            <span className={name}>{label}</span>
-            <span data-testid={`joint-left-${i}`} className={value}>
-              {arms ? deg(arms.left[i]) : "–"}
-            </span>
-            <span data-testid={`joint-right-${i}`} className={value}>
-              {arms ? deg(arms.right[i]) : "–"}
-            </span>
+        <Activity className="size-4 shrink-0 text-white/45" />
+        <span className="text-sm font-medium text-white/85">Telemetry</span>
+        <span className="ml-auto truncate font-mono text-[11px] text-white/50">
+          {!open && summary}
+        </span>
+        <ChevronDown
+          className={cn("size-4 shrink-0 text-white/40 transition-transform", open && "rotate-180")}
+        />
+      </button>
+      {open && (
+        <>
+          <div
+            className={cn(
+              "grid gap-x-3 gap-y-1 text-xs",
+              plan ? "grid-cols-[1fr_auto_auto_auto]" : "grid-cols-[1fr_auto_auto]"
+            )}
+          >
+            <span className={name}>Joint</span>
+            <span className={armHeader("left")}>Left</span>
+            <span className={armHeader("right")}>Right</span>
             {plan && (
-              <span className="text-right font-mono text-[#ff9a3c] tabular-nums">
-                {deg(plan.joints[i])}
+              <span className="text-right font-medium text-[#ff9a3c]">
+                Plan {plan.arm === "left" ? "L" : "R"}
+              </span>
+            )}
+            {JOINT_LABELS.map((label, i) => (
+              <div key={label} className={row}>
+                <span className={name}>{label}</span>
+                <span data-testid={`joint-left-${i}`} className={value}>
+                  {arms ? deg(arms.left[i]) : "–"}
+                </span>
+                <span data-testid={`joint-right-${i}`} className={value}>
+                  {arms ? deg(arms.right[i]) : "–"}
+                </span>
+                {plan && (
+                  <span className="text-right font-mono text-[#ff9a3c] tabular-nums">
+                    {deg(plan.joints[i])}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 border-t border-white/10 pt-3 text-xs">
+            <span className={name}>Lift</span>
+            <span data-testid="status-lift" className={value}>
+              {lift?.raised != null
+                ? `${(lift.raised * 100).toFixed(1)} % · ${(lift.velocity * 100).toFixed(2)} %/s`
+                : lift
+                  ? "Not homed"
+                  : "–"}
+            </span>
+            <span className={name}>Base position{base?.estimated ? " (est.)" : ""}</span>
+            <span data-testid="status-odometry" className={value}>
+              {base ? `${base.x.toFixed(2)}, ${base.y.toFixed(2)} m · ${deg(base.yaw, 0)}` : "–"}
+            </span>
+            <span className={name}>Base speed</span>
+            <span className={value}>
+              {base
+                ? `${Math.hypot(base.velocity[0], base.velocity[1]).toFixed(2)} m/s · ${deg(base.velocity[2], 0)}/s`
+                : "–"}
+            </span>
+            <span className={name}>Wheel command</span>
+            <span className={value}>
+              {base ? base.command.map((c) => `${Math.round(c * 100)}`).join(" / ") + " %" : "–"}
+            </span>
+            {base?.fault && (
+              <span className="col-span-2 text-amber-300">
+                <Zap className="mr-1 inline size-3.5" />A wheel is faulted.
               </span>
             )}
           </div>
-        ))}
-      </div>
-      <div className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 border-t border-white/10 pt-3 text-xs">
-        <span className={name}>Lift</span>
-        <span data-testid="status-lift" className={value}>
-          {lift?.raised != null
-            ? `${(lift.raised * 100).toFixed(1)} % · ${(lift.velocity * 100).toFixed(2)} %/s`
-            : lift
-              ? "Not homed"
-              : "–"}
-        </span>
-        <span className={name}>Base position{base?.estimated ? " (est.)" : ""}</span>
-        <span data-testid="status-odometry" className={value}>
-          {base ? `${base.x.toFixed(2)}, ${base.y.toFixed(2)} m · ${deg(base.yaw, 0)}` : "–"}
-        </span>
-        <span className={name}>Base speed</span>
-        <span className={value}>
-          {base
-            ? `${Math.hypot(base.velocity[0], base.velocity[1]).toFixed(2)} m/s · ${deg(base.velocity[2], 0)}/s`
-            : "–"}
-        </span>
-        <span className={name}>Wheel command</span>
-        <span className={value}>
-          {base ? base.command.map((c) => `${Math.round(c * 100)}`).join(" / ") + " %" : "–"}
-        </span>
-        {base?.fault && (
-          <span className="col-span-2 text-amber-300">
-            <Zap className="mr-1 inline size-3.5" />A wheel is faulted.
-          </span>
-        )}
-      </div>
+        </>
+      )}
     </Card>
   )
 }
@@ -510,6 +575,7 @@ export default function TeleopWorkspace({
   jellyStatus = null,
   headsetSupported = true,
   sceneAvailable = false,
+  cameraSlots = null,
 }: {
   /** The live Teleop run (Jog on an older host), or null while none is. */
   session: SessionInfo | null
@@ -528,6 +594,9 @@ export default function TeleopWorkspace({
   headsetSupported?: boolean
   /** The host builds the 3D scene from its depth cameras. */
   sceneAvailable?: boolean
+  /** The camera slots set up on the robot (`overhead`, `left_arm`, ...), for
+   *  **View from**; null when unknown. A sim run offers every camera its model has. */
+  cameraSlots?: readonly string[] | null
 }) {
   const toast = useToast()
   const [busy, setBusy] = useState<string | null>(null)
@@ -1068,12 +1137,339 @@ export default function TeleopWorkspace({
   // solver failed. Start and stop errors show like any operation's.
   const runProblem = jogSession ? (state?.solverError ?? linkError) : null
   const lostLink = Boolean(jogSession) && running && !linkConnected
-  // Live camera feeds, shown beside the 3D view while jogging the robot.
+
+  // The robot's camera feeds, as floating panels on the 3D view. They come
+  // from the VR server, which only streams video on a real robot.
   const showCameras = running && sessionMode === "hardware"
+  const [vrSocket, setVrSocket] = useState<WebSocket | null>(null)
+  const feedState = useCameraFeeds(video.host, video.vrPort, {
+    enabled: showCameras,
+    onSocket: setVrSocket,
+  })
+  const feeds = feedState.feeds
+  const [panels, setPanels] = useState<PanelLayout>(loadPanelLayout)
+  const changePanels = useCallback((next: PanelLayout) => {
+    setPanels(next)
+    savePanelLayout(next)
+  }, [])
+  const feedNames = useMemo(() => feeds.map((f) => f.name), [feeds])
+  const panelsShown = anyPanelShown(panels, feedNames)
+  const stage = useRef<HTMLDivElement>(null)
+  const toggleCameras = () => {
+    const rect = stage.current?.getBoundingClientRect()
+    const bounds = { width: rect?.width || 800, height: rect?.height || 600 }
+    changePanels(
+      toggleAllPanels(panels, feedNames, (_name, i) => defaultPlace(i, bounds, FEED_ASPECT))
+    )
+  }
+
+  // The live session settings come from the VR server: on the camera feeds'
+  // connection on a real robot, on one of their own in sim.
+  const settingsWanted = running && headsetSupported
+  const ownSocket = useVrSocket(video.host, video.vrPort, settingsWanted && !showCameras)
+  const settingsSocket = showCameras ? vrSocket : ownSocket
+  const vrOrigin = `https://${vrHostname(video.host)}:${video.vrPort}`
+
+  // View from: the free orbit view, or one of the robot's cameras. Only the
+  // cameras the robot model has, and on a real robot the ones set up.
+  const [cameraLinks, setCameraLinks] = useState<string[] | null>(null)
+  const offeredViews = useMemo(
+    () => cameraViewsFor(cameraLinks, viewMode === "hardware" ? cameraSlots : null),
+    [cameraLinks, viewMode, cameraSlots]
+  )
+  const [viewFrom, setViewFrom] = useState<ViewFrom>(loadViewFrom)
+  const shownView = shownViewFrom(viewFrom, offeredViews)
+  const chooseView = useCallback((next: ViewFrom) => {
+    setViewFrom(next)
+    saveViewFrom(next)
+  }, [])
+  const viewFree = useCallback(() => chooseView("free"), [chooseView])
+  const viewSource = offeredViews.find((v) => v.key === shownView) ?? null
+  const sceneStream = sceneShown ? scene.stream : null
+  const viewCamera = useMemo(
+    () =>
+      viewSource
+        ? {
+            link: viewSource.link,
+            fov: () => cameraFov(viewSource, sceneStream?.cameras ?? []),
+          }
+        : null,
+    [viewSource, sceneStream]
+  )
+
+  // Full screen: the 3D view fills the window and the controls float on it.
+  // An in-page overlay, not the browser's Fullscreen API: there the browser
+  // keeps Esc to leave full screen, and Esc must stop motion here.
+  const [fullScreen, setFullScreen] = useState(false)
+  useEffect(() => {
+    if (!fullScreen) return
+    const overflow = document.body.style.overflow
+    document.body.style.overflow = "hidden"
+    return () => {
+      document.body.style.overflow = overflow
+    }
+  }, [fullScreen])
+  const [popover, setPopover] = useState<"headset" | "layers" | "settings" | null>(null)
+  const popoverProps = (key: "headset" | "layers" | "settings") => ({
+    open: popover === key,
+    onOpenChange: (open: boolean) =>
+      setPopover((current) => (open ? key : current === key ? null : current)),
+  })
+  const [dockOpen, setDockOpen] = useState(() => loadFlag(DOCK_KEY, true))
+  const [telemetryOpen, setTelemetryOpen] = useState(() => loadFlag(TELEMETRY_KEY, false))
+  const showDock = !fullScreen || dockOpen
+
+  const layersAvailable = lidarAvailable || (headsetSupported && sceneAvailable)
+  const layerOptions = (
+    <>
+      <div role="group" aria-label="Layers" className="flex flex-wrap items-center gap-1.5">
+        {lidarAvailable && (
+          <>
+            <LayerChip
+              label="Scan"
+              on={scanOn}
+              onChange={toggleScan}
+              title="What the lidar sees now"
+            />
+            <LayerChip
+              label="Map"
+              on={mapOn}
+              onChange={toggleMap}
+              title="Build a map as you drive, or find the robot on a saved map"
+            />
+          </>
+        )}
+        {headsetSupported && sceneAvailable && (
+          <>
+            <LayerChip
+              label="Scene"
+              on={sceneOn}
+              onChange={(on) => {
+                setSceneOn(on)
+                saveSetting(SCENE_KEY, on ? "1" : "0")
+                if (!on) setPickOn(false)
+              }}
+              title="The 3D scene built from the depth cameras"
+            />
+            {sceneOn && (
+              <LayerChip
+                label="View cones"
+                on={frustaOn}
+                onChange={(on) => {
+                  setFrustaOn(on)
+                  saveSetting(FRUSTA_KEY, on ? "1" : "0")
+                }}
+                title="Where each depth camera looks"
+              />
+            )}
+          </>
+        )}
+      </div>
+      {headsetSupported && sceneAvailable && sceneOn && (
+        <section className="flex flex-col gap-2 border-t border-white/10 pt-3">
+          <div className="flex items-center gap-2">
+            <span className="text-white/55">Scene</span>
+            <span
+              data-testid="scene-status"
+              className={cn(
+                "ml-auto flex items-center gap-1.5 text-right",
+                sceneLine.tone === "bad"
+                  ? "text-amber-300"
+                  : sceneLine.tone === "ok"
+                    ? "text-white/55"
+                    : "text-white/45"
+              )}
+            >
+              {sceneLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
+              {sceneLine.text}
+            </span>
+          </div>
+          <label className="flex items-center gap-2 text-white/55">
+            Scene age
+            <Select
+              aria-label="Scene age"
+              className="ml-auto h-7 w-32 text-xs"
+              value={sceneAge}
+              onChange={(event) => {
+                const next = event.target.value as SceneAge
+                setSceneAge(next)
+                saveSetting(SCENE_AGE_KEY, next)
+              }}
+            >
+              {SCENE_AGES.map((a) => (
+                <SelectOption key={a.value} value={a.value} label={a.label} />
+              ))}
+            </Select>
+          </label>
+          {sceneShown && scene.status && scene.status.state !== "off" && (
+            <div className="flex gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 flex-1 px-2 text-xs"
+                onClick={() => scene.stream.pause(scene.status?.state !== "paused")}
+                title="Stop adding to the scene, or start again"
+              >
+                {scene.status.state === "paused" ? <Play /> : <Pause />}
+                {scene.status.state === "paused" ? "Resume scene" : "Pause scene"}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 flex-1 px-2 text-xs"
+                onClick={() => {
+                  scene.stream.reset()
+                  setPicked(null)
+                }}
+                title="Forget the scene and build it again from what the cameras see now"
+              >
+                <Eraser /> Clear scene
+              </Button>
+            </div>
+          )}
+        </section>
+      )}
+      {lidarAvailable && scanOn && (
+        <section className="flex flex-col gap-2 border-t border-white/10 pt-3">
+          <div className="flex items-center gap-3 text-white/55">
+            <span>Scan</span>
+            <span
+              className={cn(
+                "ml-auto text-right",
+                lidarLine.tone === "bad"
+                  ? "text-amber-300"
+                  : "font-mono text-[0.65rem] text-white/40"
+              )}
+            >
+              {lidarLine.text}
+            </span>
+          </div>
+          <CameraColorSwitch
+            checked={lidarSettings.cameraColor}
+            onChange={(on) => {
+              const next = { ...lidarSettings, cameraColor: on }
+              setLidarSettings(next)
+              saveLidarSettings(next)
+            }}
+            status={lidarStatus.color}
+          />
+        </section>
+      )}
+      {lidarAvailable && mapOn && (
+        <section className="flex flex-col gap-2 border-t border-white/10 pt-3">
+          <div className="flex items-center gap-3 text-white/55">
+            <span>Map</span>
+            <span
+              className={cn(
+                "ml-auto flex items-center gap-1 text-right",
+                mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
+              )}
+            >
+              {mapLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
+              {mapLine.text}
+            </span>
+          </div>
+          {/* The Navigate tab shows the map choice itself until a saved map
+              is open. */}
+          {!(shownTab === "navigate" && !nav) && (
+            <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
+          )}
+          {canDrive && !nav && shownTab !== "navigate" && <MapGuide mapStatus={mapStatus} />}
+        </section>
+      )}
+      {lidarAvailable && (scanOn || mapOn) && (
+        <section className="border-t border-white/10 pt-3">
+          <LidarControls
+            settings={lidarSettings}
+            onChange={(next) => {
+              setLidarSettings(next)
+              saveLidarSettings(next)
+            }}
+          />
+        </section>
+      )}
+    </>
+  )
+
+  const viewHint = viewSource
+    ? `Looking from the ${viewSource.label.toLowerCase()}. Drag or scroll the view to go back to the free view.`
+    : fullScreen
+      ? null
+      : driving
+        ? "Drag to orbit, scroll to zoom."
+        : "Drag the gizmo arrows to move the target and its rings to turn it. Drag empty space to orbit, scroll to zoom."
+  const targetShown = target && !driving
+  const footer = (viewHint || targetShown || plan || shownPreview) && (
+    <div
+      className={cn(
+        "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/50",
+        fullScreen
+          ? "pointer-events-none absolute bottom-3 left-1/2 z-10 max-w-[min(44rem,calc(100%-2rem))] -translate-x-1/2 justify-center rounded-lg border border-white/10 bg-black/65 px-3 py-1.5 backdrop-blur"
+          : "border-t border-white/10 px-4 py-2.5"
+      )}
+    >
+      {viewHint && (
+        <span className="flex items-center gap-1.5">
+          {viewSource ? (
+            <Video className="size-4 shrink-0" />
+          ) : (
+            <Move3d className="size-4 shrink-0" />
+          )}
+          {viewHint}
+        </span>
+      )}
+      {targetShown && (
+        <>
+          <span data-testid="jog-target" className="font-mono text-white/70 tabular-nums">
+            Target {target.position.map((v) => (v * 1000).toFixed(0)).join(", ")} mm
+          </span>
+          <span
+            data-testid="jog-target-rpy"
+            className="font-mono text-white/70 tabular-nums"
+            title="Roll, pitch and yaw in the robot's axes"
+          >
+            {rpyDegrees(target.quaternion)
+              .map((v) => v.toFixed(0))
+              .join(", ")}
+            °
+          </span>
+        </>
+      )}
+      {plan && planError && (
+        <span
+          className={cn(
+            !fullScreen && "ml-auto",
+            plan.reachable ? "text-emerald-300" : "text-amber-300"
+          )}
+        >
+          {plan.reachable
+            ? `Reaches the target in ${plan.duration.toFixed(1)} s`
+            : `Closest reachable pose: ${planError.mm.toFixed(0)} mm and ${planError.degrees.toFixed(0)}° from the target`}
+        </span>
+      )}
+      {!plan && shownPreview && previewError && (
+        <span
+          data-testid="jog-preview"
+          className={cn(
+            !fullScreen && "ml-auto",
+            shownPreview.reachable ? "text-emerald-300" : "text-amber-300"
+          )}
+        >
+          {shownPreview.reachable
+            ? "Preview: the gripper reaches the target"
+            : `Preview: closest pose is ${previewError.mm.toFixed(0)} mm and ${previewError.degrees.toFixed(0)}° away`}
+        </span>
+      )}
+    </div>
+  )
+
+  const overlayCard = fullScreen
+    ? "pointer-events-auto border-white/15 bg-[#121214]/90 shadow-xl shadow-black/40 backdrop-blur"
+    : ""
 
   return (
-    <div className="flex min-w-0 flex-col gap-6">
-      {runProblem && (
+    <div className="flex min-w-0 flex-col gap-4">
+      {runProblem && !fullScreen && (
         <div
           role="alert"
           className="rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-4 py-3 text-sm text-amber-200"
@@ -1090,336 +1486,274 @@ export default function TeleopWorkspace({
         </p>
       )}
 
-      {(headsetSupported || running) && (
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-stretch">
-          {headsetSupported && (
-            <div className="min-w-0 flex-1">
-              <HeadsetCard headset={headset} owner={owner} running={running} />
-            </div>
-          )}
-          {running && (
-            <Button
-              variant="destructive"
-              size="lg"
-              onClick={stopMotion}
-              className="h-auto min-h-11 lg:w-44"
-              title="Stop an arm move or a drive to a goal. Held controls stop when you let go."
-            >
-              <OctagonX /> Stop motion <Kbd>Esc</Kbd>
-            </Button>
-          )}
-        </div>
-      )}
-
-      {/* One grid in every layout, so the 3D view keeps its state when the
-          cameras appear. With cameras, the view and the feeds share the top
-          row and the status and controls move to a row below. */}
+      {/* One tree in both layouts, so the 3D view keeps its state when it
+          goes full screen. On the page, the view and a column of controls
+          sit side by side; in full screen the view fills the window and the
+          column floats on its right edge. */}
       <div
+        data-testid="teleop-layout"
+        data-fullscreen={fullScreen ? "true" : undefined}
         className={cn(
-          "grid gap-6 lg:items-start",
-          showCameras ? "lg:grid-cols-2" : "lg:grid-cols-[minmax(0,1fr)_380px]"
+          fullScreen
+            ? "fixed inset-0 z-50 bg-[#0d0d0f]"
+            : "grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-start"
         )}
       >
-        <Card className="min-w-0 gap-0 overflow-hidden p-0">
+        <div
+          className={cn(
+            fullScreen
+              ? "absolute inset-0"
+              : "flex min-w-0 flex-col rounded-xl border border-white/10 bg-white/[0.02]"
+          )}
+        >
           <div
+            ref={stage}
+            data-testid="teleop-stage"
             className={cn(
               "relative",
-              running ? "h-[clamp(420px,72vh,1000px)]" : "h-[clamp(420px,64vh,680px)]",
+              fullScreen
+                ? "h-full"
+                : running
+                  ? "h-[clamp(420px,72vh,1000px)]"
+                  : "h-[clamp(420px,64vh,680px)]",
               (placing || scenePicking) && "cursor-crosshair"
             )}
           >
-            <Suspense
-              fallback={
-                <div className="flex h-full items-center justify-center gap-2 text-sm text-white/45">
-                  <Loader2 className="size-4 animate-spin" /> Loading the 3D view…
-                </div>
-              }
-            >
-              <TeleopViewer
-                key={`${robotModel}:${gripper}:${jelly}`}
-                robotModel={robotModel}
-                gripper={gripper}
-                jelly={jelly}
-                state={viewerState}
-                plan={plan}
-                preview={shownPreview}
-                activeArm={arm}
-                target={canMoveArm || plan ? target : null}
-                onTargetChange={changeTarget}
-                onSelectArm={selectArm}
-                lidar={jogLidar}
-                armControls={!driving}
-                scene={teleopScene}
-                followArm={followArm}
+            <div className={cn("absolute inset-0 overflow-hidden", !fullScreen && "rounded-t-xl")}>
+              <Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center gap-2 text-sm text-white/45">
+                    <Loader2 className="size-4 animate-spin" /> Loading the 3D view…
+                  </div>
+                }
+              >
+                <TeleopViewer
+                  key={`${robotModel}:${gripper}:${jelly}`}
+                  robotModel={robotModel}
+                  gripper={gripper}
+                  jelly={jelly}
+                  state={viewerState}
+                  plan={plan}
+                  preview={shownPreview}
+                  activeArm={arm}
+                  target={canMoveArm || plan ? target : null}
+                  onTargetChange={changeTarget}
+                  onSelectArm={selectArm}
+                  lidar={jogLidar}
+                  armControls={!driving}
+                  scene={teleopScene}
+                  followArm={followArm}
+                  viewCamera={viewCamera}
+                  onViewFree={viewFree}
+                  onCameraLinks={setCameraLinks}
+                />
+              </Suspense>
+            </div>
+            {showCameras && (
+              <CameraPanels
+                feeds={feeds}
+                layout={panels}
+                onLayout={changePanels}
+                container={stage}
               />
-            </Suspense>
-            {scenePicking && (
-              <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
+            )}
+
+            {/* The toolbars along the top edge. */}
+            <div className="pointer-events-none absolute inset-x-3 top-3 z-30 flex flex-wrap items-start gap-2">
+              <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+                {fullScreen && headsetSupported && (
+                  <HeadsetPopover
+                    headset={headset}
+                    owner={owner}
+                    running={running}
+                    {...popoverProps("headset")}
+                  />
+                )}
+                {offeredViews.length > 0 && (
+                  <label
+                    className={cn(
+                      TOOLBAR_BUTTON,
+                      "pr-1",
+                      shownView !== "free" && "border-[#eff483]/50 text-[#eff483]"
+                    )}
+                    title="Look at the scene from one of the robot's cameras"
+                  >
+                    <Video />
+                    View from
+                    <select
+                      aria-label="View from"
+                      value={shownView}
+                      onChange={(event) => chooseView(event.target.value as ViewFrom)}
+                      className="h-6 cursor-pointer rounded bg-white/[0.06] px-1 text-xs text-white outline-none"
+                    >
+                      <option value="free" className="bg-[#1a1a1a]">
+                        Free
+                      </option>
+                      {offeredViews.map((v) => (
+                        <option key={v.key} value={v.key} className="bg-[#1a1a1a]">
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {layersAvailable && (
+                  <OverlayPopover
+                    label="Layers"
+                    icon={<LayersIcon />}
+                    title="Choose what the 3D view shows"
+                    {...popoverProps("layers")}
+                  >
+                    {layerOptions}
+                  </OverlayPopover>
+                )}
+                {showCameras &&
+                  (feeds.length > 0 ? (
+                    <button
+                      type="button"
+                      aria-pressed={panelsShown}
+                      onClick={toggleCameras}
+                      title="Show or hide the camera panels"
+                      className={TOOLBAR_BUTTON}
+                    >
+                      {panelsShown ? <VideoOff /> : <Video />}
+                      {panelsShown ? "Hide cameras" : "Show cameras"}
+                    </button>
+                  ) : feedState.certHint ? (
+                    <button
+                      type="button"
+                      onClick={() => authorizeCert(feedState.vrOrigin)}
+                      title="If the camera video never connects, authorize the camera certificate once."
+                      className={TOOLBAR_BUTTON}
+                    >
+                      <ShieldCheck /> Authorize cameras
+                    </button>
+                  ) : feedState.videoOff ? (
+                    <span
+                      className={cn(TOOLBAR_BUTTON, "text-white/50")}
+                      title="Teleop isn't streaming video. Turn on streaming in the camera settings."
+                    >
+                      <VideoOff /> No camera video
+                    </span>
+                  ) : (
+                    <span className={cn(TOOLBAR_BUTTON, "text-white/50")}>
+                      <Loader2 className="animate-spin" /> Waiting for cameras
+                    </span>
+                  ))}
+              </div>
+              <div className="pointer-events-auto ml-auto flex flex-wrap items-center justify-end gap-1.5">
+                {settingsWanted && (
+                  <OverlayPopover
+                    label="Session settings"
+                    icon={<SlidersHorizontal />}
+                    align="right"
+                    title="Box mode, grip force, reach and the other live settings"
+                    panelClassName="w-[min(26rem,calc(100vw-2rem))]"
+                    {...popoverProps("settings")}
+                  >
+                    <SessionSettings socket={settingsSocket} embedded />
+                    {!settingsSocket && (
+                      <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3 text-white/45">
+                        <span className="min-w-0 flex-1">
+                          If the settings never load, authorize the robot&apos;s certificate once.
+                        </span>
+                        <Button variant="outline" size="sm" onClick={() => authorizeCert(vrOrigin)}>
+                          <ShieldCheck /> Authorize
+                        </Button>
+                      </div>
+                    )}
+                  </OverlayPopover>
+                )}
+                {running && (
+                  <button
+                    type="button"
+                    onClick={stopMotion}
+                    title="Stop an arm move or a drive to a goal. Held controls stop when you let go."
+                    className="flex h-8 items-center gap-1.5 rounded-md border border-red-400/60 bg-red-600/90 px-3 text-xs font-medium text-white shadow-lg shadow-black/40 transition-colors hover:bg-red-600 [&_svg]:size-3.5"
+                  >
+                    <OctagonX /> Stop motion <Kbd>Esc</Kbd>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPopover(null)
+                    setFullScreen((on) => !on)
+                  }}
+                  title={
+                    fullScreen
+                      ? "Back to the page"
+                      : "Fill the window with the 3D view. Press F11 to hide the browser's bars too."
+                  }
+                  className={TOOLBAR_BUTTON}
+                >
+                  {fullScreen ? <Minimize2 /> : <Maximize2 />}
+                  {fullScreen ? "Exit full screen" : "Full screen"}
+                </button>
+              </div>
+            </div>
+
+            {/* Status, centred under the toolbars and above the footer. */}
+            <div className="pointer-events-none absolute inset-x-3 top-14 z-10 flex flex-col items-center gap-2">
+              {runProblem && fullScreen && (
+                <span
+                  role="alert"
+                  className="rounded-lg border border-amber-400/30 bg-black/75 px-3 py-1.5 text-xs text-amber-200"
+                >
+                  {runProblem}
+                </span>
+              )}
+              {scenePicking && (
                 <span className="flex items-center gap-2 rounded-full border border-[#eff483]/40 bg-black/70 px-3 py-1.5 text-xs text-[#eff483]">
                   <Crosshair className="size-3.5" /> Click a point on the scene to aim the {arm}{" "}
                   gripper there.
                 </span>
-              </div>
-            )}
-            {lostLink && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
-                <span className="flex items-center gap-2 rounded-full border border-amber-400/30 bg-black/70 px-3 py-1.5 text-xs text-amber-200">
-                  <Loader2 className="size-3.5 animate-spin" /> Reconnecting to the robot…
-                </span>
-              </div>
-            )}
-            {running && !ready && (
-              <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
+              )}
+              {running && !ready && (
                 <span className="flex items-center gap-2 rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
                   <Loader2 className="size-3.5 animate-spin" /> Starting the IK solver…
                 </span>
-              </div>
-            )}
-            {!running && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
-                <span className="rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
-                  Press Start to drive Axol.
-                </span>
-              </div>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2 border-t border-white/10 px-4 py-3 text-xs text-white/50">
-            <Move3d className="size-4" />
-            {driving
-              ? "Drag to orbit, scroll to zoom."
-              : "Drag the gizmo arrows to move the target and its rings to turn it. Drag empty space to orbit, scroll to zoom."}
-            {target && !driving && (
-              <>
-                <span data-testid="jog-target" className="font-mono text-white/70 tabular-nums">
-                  Target {target.position.map((v) => (v * 1000).toFixed(0)).join(", ")} mm
-                </span>
-                <span
-                  data-testid="jog-target-rpy"
-                  className="font-mono text-white/70 tabular-nums"
-                  title="Roll, pitch and yaw in the robot's axes"
-                >
-                  {rpyDegrees(target.quaternion)
-                    .map((v) => v.toFixed(0))
-                    .join(", ")}
-                  °
-                </span>
-              </>
-            )}
-            {plan && planError && (
-              <span
-                className={cn("ml-auto", plan.reachable ? "text-emerald-300" : "text-amber-300")}
-              >
-                {plan.reachable
-                  ? `Reaches the target in ${plan.duration.toFixed(1)} s`
-                  : `Closest reachable pose: ${planError.mm.toFixed(0)} mm and ${planError.degrees.toFixed(0)}° from the target`}
-              </span>
-            )}
-            {!plan && shownPreview && previewError && (
-              <span
-                data-testid="jog-preview"
-                className={cn(
-                  "ml-auto",
-                  shownPreview.reachable ? "text-emerald-300" : "text-amber-300"
-                )}
-              >
-                {shownPreview.reachable
-                  ? "Preview: the gripper reaches the target"
-                  : `Preview: closest pose is ${previewError.mm.toFixed(0)} mm and ${previewError.degrees.toFixed(0)}° away`}
-              </span>
-            )}
-          </div>
-          {(lidarAvailable || (headsetSupported && sceneAvailable)) && (
-            <div className="flex flex-col gap-3 border-t border-white/10 px-4 py-3">
-              <div
-                role="group"
-                aria-label="Layers"
-                className="flex flex-wrap items-center gap-2 text-xs text-white/55"
-              >
-                <span className="text-[11px] tracking-wide text-white/40 uppercase">Layers</span>
-                {lidarAvailable && (
-                  <>
-                    <LayerChip
-                      label="Scan"
-                      on={scanOn}
-                      onChange={toggleScan}
-                      title="What the lidar sees now"
-                    />
-                    <LayerChip
-                      label="Map"
-                      on={mapOn}
-                      onChange={toggleMap}
-                      title="Build a map as you drive, or find the robot on a saved map"
-                    />
-                  </>
-                )}
-                {headsetSupported && sceneAvailable && (
-                  <>
-                    <LayerChip
-                      label="Scene"
-                      on={sceneOn}
-                      onChange={(on) => {
-                        setSceneOn(on)
-                        saveSetting(SCENE_KEY, on ? "1" : "0")
-                        if (!on) setPickOn(false)
-                      }}
-                      title="The 3D scene built from the depth cameras"
-                    />
-                    {sceneOn && (
-                      <>
-                        <LayerChip
-                          label="Cameras"
-                          on={frustaOn}
-                          onChange={(on) => {
-                            setFrustaOn(on)
-                            saveSetting(FRUSTA_KEY, on ? "1" : "0")
-                          }}
-                          title="Where each depth camera looks"
-                        />
-                        <label className="ml-auto flex items-center gap-2">
-                          Scene age
-                          <Select
-                            aria-label="Scene age"
-                            className="h-7 w-32 text-xs"
-                            value={sceneAge}
-                            onChange={(event) => {
-                              const next = event.target.value as SceneAge
-                              setSceneAge(next)
-                              saveSetting(SCENE_AGE_KEY, next)
-                            }}
-                          >
-                            {SCENE_AGES.map((a) => (
-                              <SelectOption key={a.value} value={a.value} label={a.label} />
-                            ))}
-                          </Select>
-                        </label>
-                      </>
-                    )}
-                  </>
-                )}
-              </div>
-              {headsetSupported && sceneAvailable && sceneOn && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span
-                    data-testid="scene-status"
-                    className={cn(
-                      "flex items-center gap-1.5",
-                      sceneLine.tone === "bad"
-                        ? "text-amber-300"
-                        : sceneLine.tone === "ok"
-                          ? "text-white/55"
-                          : "text-white/45"
-                    )}
-                  >
-                    {sceneLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
-                    {sceneLine.text}
-                  </span>
-                  {sceneShown && scene.status && scene.status.state !== "off" && (
-                    <span className="ml-auto flex gap-1.5">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 px-2 text-xs"
-                        onClick={() => scene.stream.pause(scene.status?.state !== "paused")}
-                        title="Stop adding to the scene, or start again"
-                      >
-                        {scene.status.state === "paused" ? <Play /> : <Pause />}
-                        {scene.status.state === "paused" ? "Resume scene" : "Pause scene"}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 px-2 text-xs"
-                        onClick={() => {
-                          scene.stream.reset()
-                          setPicked(null)
-                        }}
-                        title="Forget the scene and build it again from what the cameras see now"
-                      >
-                        <Eraser /> Clear scene
-                      </Button>
-                    </span>
-                  )}
-                </div>
-              )}
-              {lidarAvailable && scanOn && (
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center gap-3 text-xs text-white/55">
-                    <span>Scan</span>
-                    <span
-                      className={cn(
-                        "ml-auto text-right",
-                        lidarLine.tone === "bad"
-                          ? "text-amber-300"
-                          : "font-mono text-[0.65rem] text-white/40"
-                      )}
-                    >
-                      {lidarLine.text}
-                    </span>
-                  </div>
-                  <CameraColorSwitch
-                    checked={lidarSettings.cameraColor}
-                    onChange={(on) => {
-                      const next = { ...lidarSettings, cameraColor: on }
-                      setLidarSettings(next)
-                      saveLidarSettings(next)
-                    }}
-                    status={lidarStatus.color}
-                  />
-                </div>
-              )}
-              {lidarAvailable && mapOn && (
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center gap-3 text-xs text-white/55">
-                    <span>Map</span>
-                    <span
-                      className={cn(
-                        "ml-auto flex items-center gap-1 text-right",
-                        mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
-                      )}
-                    >
-                      {mapLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
-                      {mapLine.text}
-                    </span>
-                  </div>
-                  {/* The Navigate tab shows the map choice itself until a
-                      saved map is open. */}
-                  {!(shownTab === "navigate" && !nav) && (
-                    <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
-                  )}
-                  {canDrive && !nav && shownTab !== "navigate" && (
-                    <MapGuide mapStatus={mapStatus} />
-                  )}
-                </div>
-              )}
-              {lidarAvailable && (scanOn || mapOn) && (
-                <LidarControls
-                  settings={lidarSettings}
-                  onChange={(next) => {
-                    setLidarSettings(next)
-                    saveLidarSettings(next)
-                  }}
-                />
               )}
             </div>
-          )}
-        </Card>
-
-        {showCameras && (
-          <div className="min-w-0">
-            <CameraFeeds host={video.host} vrPort={video.vrPort} />
+            <div
+              className={cn(
+                "pointer-events-none absolute inset-x-3 z-10 flex justify-center",
+                fullScreen ? "bottom-14" : "bottom-3"
+              )}
+            >
+              {lostLink ? (
+                <span className="flex items-center gap-2 rounded-full border border-amber-400/30 bg-black/70 px-3 py-1.5 text-xs text-amber-200">
+                  <Loader2 className="size-3.5 animate-spin" /> Reconnecting to the robot…
+                </span>
+              ) : (
+                !running && (
+                  <span className="rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
+                    {fullScreen
+                      ? "Exit full screen and press Start to drive Axol."
+                      : "Press Start to drive Axol."}
+                  </span>
+                )
+              )}
+            </div>
+            {fullScreen && footer}
           </div>
-        )}
+          {!fullScreen && footer}
+        </div>
 
-        <div
+        <aside
+          aria-label="Controls"
           className={cn(
-            "flex min-w-0 flex-col gap-6",
-            showCameras && "lg:col-span-2 lg:grid lg:grid-cols-2 lg:items-start"
+            "flex min-w-0 flex-col gap-3",
+            fullScreen &&
+              "pointer-events-none absolute top-14 right-3 bottom-3 z-20 w-[min(360px,calc(100%-1.5rem))] overflow-y-auto"
           )}
         >
-          <RobotStatus state={running ? (state ?? null) : null} activeArm={arm} plan={plan} />
+          {!fullScreen && headsetSupported && (
+            <HeadsetCard headset={headset} owner={owner} running={running} />
+          )}
 
-          <Card>
-            <div className="flex items-center gap-2">
+          <Card className={cn("gap-3 p-4", overlayCard)}>
+            <div className="flex items-center gap-1.5">
               <div
                 role="tablist"
                 aria-label="Controls"
@@ -1431,7 +1765,13 @@ export default function TeleopWorkspace({
                     type="button"
                     role="tab"
                     aria-selected={shownTab === t.key}
-                    onClick={() => selectTab(t.key)}
+                    onClick={() => {
+                      selectTab(t.key)
+                      if (fullScreen && !dockOpen) {
+                        setDockOpen(true)
+                        saveSetting(DOCK_KEY, "1")
+                      }
+                    }}
                     className={cn(
                       "flex-1 rounded-md px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors",
                       shownTab === t.key
@@ -1443,397 +1783,432 @@ export default function TeleopWorkspace({
                   </button>
                 ))}
               </div>
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-expanded={helpOpen}
-                aria-label="Controls help"
-                title="Keyboard and controller"
-                onClick={() => setHelpOpen((open) => !open)}
-                className={cn("shrink-0 px-2", helpOpen && "text-[#eff483]")}
-              >
-                <CircleQuestionMark />
-                <ChevronDown className={cn("transition-transform", helpOpen && "rotate-180")} />
-              </Button>
+              {showDock && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={helpOpen}
+                  aria-label="Controls help"
+                  title="Keyboard and controller"
+                  onClick={() => setHelpOpen((open) => !open)}
+                  className={cn("shrink-0 px-1.5", helpOpen && "text-[#eff483]")}
+                >
+                  <CircleQuestionMark />
+                </Button>
+              )}
+              {fullScreen && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={dockOpen}
+                  aria-label={dockOpen ? "Hide controls" : "Show controls"}
+                  title={dockOpen ? "Hide controls" : "Show controls"}
+                  onClick={() => {
+                    setDockOpen(!dockOpen)
+                    saveSetting(DOCK_KEY, dockOpen ? "0" : "1")
+                  }}
+                  className="shrink-0 px-1.5"
+                >
+                  <ChevronDown className={cn("transition-transform", dockOpen && "rotate-180")} />
+                </Button>
+              )}
             </div>
-            {gamepad !== null && (
-              <p role="status" className="flex items-center gap-1.5 text-[11px] text-white/45">
-                <Gamepad2 className="size-3.5" />
-                {gamepad === ""
-                  ? "Controller not supported. Open the help for what to do."
-                  : gamepadMode === "move"
-                    ? `Controller: moving the ${arm} gripper`
-                    : gamepadMode === "turn"
-                      ? `Controller: turning the ${arm} gripper`
-                      : "Controller connected"}
-              </p>
-            )}
-            {helpOpen && <ControlsHelp gamepad={gamepad} />}
-
-            {headsetDriving && (shownTab === "arm" || shownTab === "jog") && (
-              <p
-                role="status"
-                data-testid="headset-driving"
-                className="rounded-lg border border-[#eff483]/30 bg-[#eff483]/[0.06] px-3 py-2 text-xs text-[#eff483]"
-              >
-                The headset is driving the arms. Release both grips to use this page.
-              </p>
-            )}
-
-            {shownTab === "arm" && !headsetDriving && (
-              <div role="tabpanel" aria-label="Arm" className="flex flex-col gap-4">
-                <p className="text-xs text-white/50">
-                  Plan a move of one gripper to the target, then execute it.
-                </p>
-                {sceneShown && (
-                  <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant={pickOn ? "default" : "outline"}
-                        size="sm"
-                        aria-pressed={pickOn}
-                        onClick={() => setPickOn((on) => !on)}
-                        disabled={!canMoveArm}
-                      >
-                        <Crosshair /> {pickOn ? "Stop picking" : "Pick on scene"}
-                      </Button>
-                      <span className="text-[11px] text-white/45">
-                        {shownPick
-                          ? shownPick.source === "server"
-                            ? "Point picked. Check the preview, then plan the move."
-                            : "Point picked from the view. Check the preview, then plan the move."
-                          : "Click an object in the 3D view to aim the gripper at it."}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="flex flex-col gap-1 text-xs text-white/55">
-                        Approach
-                        <Select
-                          aria-label="Approach"
-                          value={approach}
-                          onChange={(event) => {
-                            const next = event.target.value as GraspApproach
-                            setApproach(next)
-                            if (shownPick) aimAtPick(shownPick, next, reach)
-                          }}
-                        >
-                          <SelectOption value="above" label="From above" />
-                          <SelectOption value="surface" label="Along surface" />
-                        </Select>
-                      </label>
-                      <label className="flex flex-col gap-1 text-xs text-white/55">
-                        Stop at
-                        <Select
-                          aria-label="Stop at"
-                          value={reach}
-                          onChange={(event) => {
-                            const next = event.target.value as "approach" | "grasp"
-                            setReach(next)
-                            if (shownPick) aimAtPick(shownPick, approach, next)
-                          }}
-                        >
-                          <SelectOption value="approach" label="10 cm before" />
-                          <SelectOption value="grasp" label="The point" />
-                        </Select>
-                      </label>
-                    </div>
-                  </div>
-                )}
-                <label className="flex flex-col gap-1 text-xs text-white/55">
-                  Arm
-                  <Select
-                    aria-label="Arm"
-                    value={arm}
-                    onChange={(event) => selectArm(event.target.value as JogArm)}
-                  >
-                    <SelectOption value="left" label="Left" />
-                    <SelectOption value="right" label="Right" />
-                  </Select>
-                </label>
-                <div className="flex gap-2">
-                  <Button
-                    className="flex-1"
-                    onClick={planMove}
-                    disabled={!canMoveArm || !target || Boolean(busy)}
-                  >
-                    {busy === "plan" ? <Loader2 className="animate-spin" /> : <Target />} Plan move
-                  </Button>
-                  {executing ? (
-                    <Button variant="destructive" className="flex-1" onClick={cancel}>
-                      <Square /> Stop move
-                    </Button>
-                  ) : (
-                    <Button
-                      className="flex-1"
-                      onClick={execute}
-                      disabled={!plan || !canMoveArm || Boolean(busy)}
-                    >
-                      {busy === "execute" ? <Loader2 className="animate-spin" /> : <Play />} Execute
-                      move
-                    </Button>
-                  )}
-                </div>
-                {executing && (
-                  <div
-                    className="h-1.5 overflow-hidden rounded-full bg-white/10"
-                    aria-label="Move progress"
-                  >
-                    <div
-                      className="h-full bg-[#eff483]"
-                      style={{ width: `${Math.round(executing.progress * 100)}%` }}
-                    />
-                  </div>
-                )}
-                <div className="flex gap-2">
-                  <Button
-                    variant="outline"
-                    className="flex-1"
-                    onClick={() => {
-                      resetTarget()
-                      setPicked(null)
-                    }}
-                    disabled={!canMoveArm}
-                  >
-                    <RotateCcw /> Reset target
-                  </Button>
-                  <Button
-                    variant="outline"
-                    className="flex-1"
-                    onClick={rest}
-                    disabled={!canMoveArm || Boolean(busy)}
-                    title="Move both arms to the rest pose. Stop move halts it."
-                  >
-                    {busy === "rest" ? <Loader2 className="animate-spin" /> : <House />} Go to rest
-                  </Button>
-                </div>
-                <div className="flex flex-col gap-2 border-t border-white/10 pt-4">
-                  <div className="flex items-center justify-between text-xs text-white/55">
-                    <span>Move target</span>
-                    <Select
-                      aria-label="Move step"
-                      className="h-8 w-24"
-                      value={stepMm}
-                      onChange={(event) => setStepMm(Number(event.target.value))}
-                    >
-                      {STEPS_MM.map((mm) => (
-                        <SelectOption key={mm} value={String(mm)} label={`${mm} mm`} />
-                      ))}
-                    </Select>
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {(["X", "Y", "Z"] as const).map((name, axis) =>
-                      ([-1, 1] as const).map((sign) => (
-                        <Button
-                          key={`${name}${sign}`}
-                          variant="outline"
-                          size="sm"
-                          disabled={!canMoveArm || !target}
-                          onClick={() => nudge("move", axis as 0 | 1 | 2, sign)}
-                        >
-                          {name} {sign > 0 ? "+" : "−"}
-                        </Button>
-                      ))
-                    )}
-                  </div>
-                  <div className="mt-1 flex items-center justify-between text-xs text-white/55">
-                    <span>Turn target</span>
-                    <Select
-                      aria-label="Turn step"
-                      className="h-8 w-24"
-                      value={stepDeg}
-                      onChange={(event) => setStepDeg(Number(event.target.value))}
-                    >
-                      {STEPS_DEG.map((deg) => (
-                        <SelectOption key={deg} value={String(deg)} label={`${deg}°`} />
-                      ))}
-                    </Select>
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {(["Roll", "Pitch", "Yaw"] as const).map((name, axis) =>
-                      ([-1, 1] as const).map((sign) => (
-                        <Button
-                          key={`${name}${sign}`}
-                          variant="outline"
-                          size="sm"
-                          disabled={!canMoveArm || !target}
-                          onClick={() => nudge("turn", axis as 0 | 1 | 2, sign)}
-                        >
-                          {name} {sign > 0 ? "+" : "−"}
-                        </Button>
-                      ))
-                    )}
-                  </div>
-                  <p className="text-[11px] text-white/40">
-                    X is forward, Y is left and Z is up. Turns are about the gripper.
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {shownTab === "jog" && !headsetDriving && (
-              <div role="tabpanel" aria-label="Jog" className="flex flex-col gap-4">
-                <p className="text-xs text-white/50">
-                  Hold a button to move the {arm} gripper. It stops when you let go.
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="flex flex-col gap-1 text-xs text-white/55">
-                    Axes
-                    <Select
-                      aria-label="Jog axes"
-                      value={jogFrame}
-                      onChange={(event) => setJogFrame(event.target.value as JogFrame)}
-                    >
-                      <SelectOption value="torso" label="Robot" />
-                      <SelectOption value="gripper" label="Gripper" />
-                    </Select>
-                  </label>
-                  <label className="flex flex-col gap-1 text-xs text-white/55">
-                    Speed
-                    <Slider
-                      aria-label="Jog speed"
-                      className="h-9"
-                      value={jogSpeed}
-                      min={0.1}
-                      max={1}
-                      step={0.05}
-                      onChange={setJogSpeed}
-                      format={(v) => `${Math.round(v * 100)} %`}
-                    />
-                  </label>
-                </div>
-                <JogButtons disabled={!canMoveArm} onJog={jogArm} />
-                {armLimited && (
-                  <p className="text-xs text-amber-300" role="status">
-                    <Hand className="mr-1 inline size-3.5" />
-                    The {arm} gripper can't move further this way.
+            {showDock && (
+              <>
+                {gamepad !== null && (
+                  <p role="status" className="flex items-center gap-1.5 text-[11px] text-white/45">
+                    <Gamepad2 className="size-3.5" />
+                    {gamepad === ""
+                      ? "Controller not supported. Open the help for what to do."
+                      : gamepadMode === "move"
+                        ? `Controller: moving the ${arm} gripper`
+                        : gamepadMode === "turn"
+                          ? `Controller: turning the ${arm} gripper`
+                          : "Controller connected"}
                   </p>
                 )}
-                <p className="text-[11px] text-white/40">
-                  {jogFrame === "torso"
-                    ? "X is forward, Y is left and Z is up. Turns are about the gripper tip."
-                    : "The axes turn with the gripper. The fingers point along Z −."}
-                </p>
-              </div>
-            )}
+                {helpOpen && <ControlsHelp gamepad={gamepad} />}
 
-            {shownTab === "lift" && (
-              <div role="tabpanel" aria-label="Lift" className="flex flex-col gap-4">
-                <p className="text-xs text-white/50">
-                  Hold a button to raise or lower the lift. It stops when you let go.
-                </p>
-                <div className="flex gap-2">
-                  <HoldButton
-                    label="Raise"
-                    icon={<ArrowUp />}
-                    disabled={!canLift}
-                    active={canLift && otherDrive.lift > 0}
-                    onHold={(held) => {
-                      lift.current = held ? 1 : 0
-                      pushHold()
-                    }}
-                  />
-                  <HoldButton
-                    label="Lower"
-                    icon={<ArrowDown />}
-                    disabled={!canLift}
-                    active={canLift && otherDrive.lift < 0}
-                    onHold={(held) => {
-                      lift.current = held ? -1 : 0
-                      pushHold()
-                    }}
-                  />
-                </div>
-                {liftState?.raised != null && (
-                  <div
-                    className="h-2 overflow-hidden rounded-full bg-white/10"
-                    aria-label="Lift height"
+                {headsetDriving && (shownTab === "arm" || shownTab === "jog") && (
+                  <p
+                    role="status"
+                    data-testid="headset-driving"
+                    className="rounded-lg border border-[#eff483]/30 bg-[#eff483]/[0.06] px-3 py-2 text-xs text-[#eff483]"
                   >
-                    <div
-                      className="h-full bg-[#eff483]/80"
-                      style={{ width: `${liftState.raised * 100}%` }}
-                    />
-                  </div>
+                    The headset is driving the arms. Release both grips to use this page.
+                  </p>
                 )}
-              </div>
-            )}
 
-            {shownTab === "drive" && (
-              <div role="tabpanel" aria-label="Drive" className="flex flex-col gap-4">
-                <p className="text-xs text-white/50">
-                  Hold the pad to drive Jelly. It speeds up and slows down smoothly.
-                </p>
-                <div className="flex flex-col items-center gap-4">
-                  <DrivePad
-                    disabled={!canDrive}
-                    speed={driveSpeed}
-                    shown={otherDrive.pad}
-                    onDrive={(command) => {
-                      pad.current = command
-                      pushHold()
-                    }}
-                  />
-                  <div className="flex w-full flex-col gap-3">
+                {shownTab === "arm" && !headsetDriving && (
+                  <div role="tabpanel" aria-label="Arm" className="flex flex-col gap-4">
+                    <p className="text-xs text-white/50">
+                      Plan a move of one gripper to the target, then execute it.
+                    </p>
+                    {sceneShown && (
+                      <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
+                        <div className="flex items-center gap-2">
+                          <Button
+                            variant={pickOn ? "default" : "outline"}
+                            size="sm"
+                            aria-pressed={pickOn}
+                            onClick={() => setPickOn((on) => !on)}
+                            disabled={!canMoveArm}
+                          >
+                            <Crosshair /> {pickOn ? "Stop picking" : "Pick on scene"}
+                          </Button>
+                          <span className="text-[11px] text-white/45">
+                            {shownPick
+                              ? shownPick.source === "server"
+                                ? "Point picked. Check the preview, then plan the move."
+                                : "Point picked from the view. Check the preview, then plan the move."
+                              : "Click an object in the 3D view to aim the gripper at it."}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="flex flex-col gap-1 text-xs text-white/55">
+                            Approach
+                            <Select
+                              aria-label="Approach"
+                              value={approach}
+                              onChange={(event) => {
+                                const next = event.target.value as GraspApproach
+                                setApproach(next)
+                                if (shownPick) aimAtPick(shownPick, next, reach)
+                              }}
+                            >
+                              <SelectOption value="above" label="From above" />
+                              <SelectOption value="surface" label="Along surface" />
+                            </Select>
+                          </label>
+                          <label className="flex flex-col gap-1 text-xs text-white/55">
+                            Stop at
+                            <Select
+                              aria-label="Stop at"
+                              value={reach}
+                              onChange={(event) => {
+                                const next = event.target.value as "approach" | "grasp"
+                                setReach(next)
+                                if (shownPick) aimAtPick(shownPick, approach, next)
+                              }}
+                            >
+                              <SelectOption value="approach" label="10 cm before" />
+                              <SelectOption value="grasp" label="The point" />
+                            </Select>
+                          </label>
+                        </div>
+                      </div>
+                    )}
                     <label className="flex flex-col gap-1 text-xs text-white/55">
-                      Speed limit
-                      <Slider
-                        aria-label="Speed limit"
-                        value={driveSpeed}
-                        min={0.1}
-                        max={1}
-                        step={0.05}
-                        onChange={setDriveSpeed}
-                        format={(v) => `${Math.round(v * 100)} %`}
-                      />
+                      Arm
+                      <Select
+                        aria-label="Arm"
+                        value={arm}
+                        onChange={(event) => selectArm(event.target.value as JogArm)}
+                      >
+                        <SelectOption value="left" label="Left" />
+                        <SelectOption value="right" label="Right" />
+                      </Select>
                     </label>
                     <div className="flex gap-2">
+                      <Button
+                        className="flex-1"
+                        onClick={planMove}
+                        disabled={!canMoveArm || !target || Boolean(busy)}
+                      >
+                        {busy === "plan" ? <Loader2 className="animate-spin" /> : <Target />} Plan
+                        move
+                      </Button>
+                      {executing ? (
+                        <Button variant="destructive" className="flex-1" onClick={cancel}>
+                          <Square /> Stop move
+                        </Button>
+                      ) : (
+                        <Button
+                          className="flex-1"
+                          onClick={execute}
+                          disabled={!plan || !canMoveArm || Boolean(busy)}
+                        >
+                          {busy === "execute" ? <Loader2 className="animate-spin" /> : <Play />}{" "}
+                          Execute move
+                        </Button>
+                      )}
+                    </div>
+                    {executing && (
+                      <div
+                        className="h-1.5 overflow-hidden rounded-full bg-white/10"
+                        aria-label="Move progress"
+                      >
+                        <div
+                          className="h-full bg-[#eff483]"
+                          style={{ width: `${Math.round(executing.progress * 100)}%` }}
+                        />
+                      </div>
+                    )}
+                    <div className="flex gap-2">
+                      <Button
+                        variant="outline"
+                        className="flex-1"
+                        onClick={() => {
+                          resetTarget()
+                          setPicked(null)
+                        }}
+                        disabled={!canMoveArm}
+                      >
+                        <RotateCcw /> Reset target
+                      </Button>
+                      <Button
+                        variant="outline"
+                        className="flex-1"
+                        onClick={rest}
+                        disabled={!canMoveArm || Boolean(busy)}
+                        title="Move both arms to the rest pose. Stop move halts it."
+                      >
+                        {busy === "rest" ? <Loader2 className="animate-spin" /> : <House />} Go to
+                        rest
+                      </Button>
+                    </div>
+                    <div className="flex flex-col gap-2 border-t border-white/10 pt-4">
+                      <div className="flex items-center justify-between text-xs text-white/55">
+                        <span>Move target</span>
+                        <Select
+                          aria-label="Move step"
+                          className="h-8 w-24"
+                          value={stepMm}
+                          onChange={(event) => setStepMm(Number(event.target.value))}
+                        >
+                          {STEPS_MM.map((mm) => (
+                            <SelectOption key={mm} value={String(mm)} label={`${mm} mm`} />
+                          ))}
+                        </Select>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(["X", "Y", "Z"] as const).map((name, axis) =>
+                          ([-1, 1] as const).map((sign) => (
+                            <Button
+                              key={`${name}${sign}`}
+                              variant="outline"
+                              size="sm"
+                              disabled={!canMoveArm || !target}
+                              onClick={() => nudge("move", axis as 0 | 1 | 2, sign)}
+                            >
+                              {name} {sign > 0 ? "+" : "−"}
+                            </Button>
+                          ))
+                        )}
+                      </div>
+                      <div className="mt-1 flex items-center justify-between text-xs text-white/55">
+                        <span>Turn target</span>
+                        <Select
+                          aria-label="Turn step"
+                          className="h-8 w-24"
+                          value={stepDeg}
+                          onChange={(event) => setStepDeg(Number(event.target.value))}
+                        >
+                          {STEPS_DEG.map((deg) => (
+                            <SelectOption key={deg} value={String(deg)} label={`${deg}°`} />
+                          ))}
+                        </Select>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(["Roll", "Pitch", "Yaw"] as const).map((name, axis) =>
+                          ([-1, 1] as const).map((sign) => (
+                            <Button
+                              key={`${name}${sign}`}
+                              variant="outline"
+                              size="sm"
+                              disabled={!canMoveArm || !target}
+                              onClick={() => nudge("turn", axis as 0 | 1 | 2, sign)}
+                            >
+                              {name} {sign > 0 ? "+" : "−"}
+                            </Button>
+                          ))
+                        )}
+                      </div>
+                      <p className="text-[11px] text-white/40">
+                        X is forward, Y is left and Z is up. Turns are about the gripper.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {shownTab === "jog" && !headsetDriving && (
+                  <div role="tabpanel" aria-label="Jog" className="flex flex-col gap-4">
+                    <p className="text-xs text-white/50">
+                      Hold a button to move the {arm} gripper. It stops when you let go.
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="flex flex-col gap-1 text-xs text-white/55">
+                        Axes
+                        <Select
+                          aria-label="Jog axes"
+                          value={jogFrame}
+                          onChange={(event) => setJogFrame(event.target.value as JogFrame)}
+                        >
+                          <SelectOption value="torso" label="Robot" />
+                          <SelectOption value="gripper" label="Gripper" />
+                        </Select>
+                      </label>
+                      <label className="flex flex-col gap-1 text-xs text-white/55">
+                        Speed
+                        <Slider
+                          aria-label="Jog speed"
+                          className="h-9"
+                          value={jogSpeed}
+                          min={0.1}
+                          max={1}
+                          step={0.05}
+                          onChange={setJogSpeed}
+                          format={(v) => `${Math.round(v * 100)} %`}
+                        />
+                      </label>
+                    </div>
+                    <JogButtons disabled={!canMoveArm} onJog={jogArm} />
+                    {armLimited && (
+                      <p className="text-xs text-amber-300" role="status">
+                        <Hand className="mr-1 inline size-3.5" />
+                        The {arm} gripper can't move further this way.
+                      </p>
+                    )}
+                    <p className="text-[11px] text-white/40">
+                      {jogFrame === "torso"
+                        ? "X is forward, Y is left and Z is up. Turns are about the gripper tip."
+                        : "The axes turn with the gripper. The fingers point along Z −."}
+                    </p>
+                  </div>
+                )}
+
+                {shownTab === "lift" && (
+                  <div role="tabpanel" aria-label="Lift" className="flex flex-col gap-4">
+                    <p className="text-xs text-white/50">
+                      Hold a button to raise or lower the lift. It stops when you let go.
+                    </p>
+                    <div className="flex gap-2">
                       <HoldButton
-                        label="Turn left"
-                        icon={<RotateCcw />}
-                        disabled={!canDrive}
-                        active={canDrive && otherDrive.turn > 0}
+                        label="Raise"
+                        icon={<ArrowUp />}
+                        disabled={!canLift}
+                        active={canLift && otherDrive.lift > 0}
                         onHold={(held) => {
-                          turn.current = held ? 1 : 0
+                          lift.current = held ? 1 : 0
                           pushHold()
                         }}
                       />
                       <HoldButton
-                        label="Turn right"
-                        icon={<RotateCw />}
-                        disabled={!canDrive}
-                        active={canDrive && otherDrive.turn < 0}
+                        label="Lower"
+                        icon={<ArrowDown />}
+                        disabled={!canLift}
+                        active={canLift && otherDrive.lift < 0}
                         onHold={(held) => {
-                          turn.current = held ? -1 : 0
+                          lift.current = held ? -1 : 0
                           pushHold()
                         }}
                       />
                     </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {shownTab === "navigate" && (
-              <div role="tabpanel" aria-label="Navigate" className="flex flex-col gap-4">
-                {nav ? (
-                  <NavControls ctl={navCtl} />
-                ) : !mapOn || !mapStatus ? (
-                  <p className="flex items-center gap-2 text-sm text-white/55">
-                    <Loader2 className="size-4 animate-spin" />
-                    Loading the map…
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-3" data-testid="nav-setup">
-                    <p className="text-sm text-white/75">
-                      Choose a saved map to drive to waypoints.
-                    </p>
-                    <MapToolbar enabled mapStatus={mapStatus} send={sendMap} />
-                    <p className="text-xs text-white/50">{navSetupHint(mapStatus)}</p>
+                    {liftState?.raised != null && (
+                      <div
+                        className="h-2 overflow-hidden rounded-full bg-white/10"
+                        aria-label="Lift height"
+                      >
+                        <div
+                          className="h-full bg-[#eff483]/80"
+                          style={{ width: `${liftState.raised * 100}%` }}
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
+
+                {shownTab === "drive" && (
+                  <div role="tabpanel" aria-label="Drive" className="flex flex-col gap-4">
+                    <p className="text-xs text-white/50">
+                      Hold the pad to drive Jelly. It speeds up and slows down smoothly.
+                    </p>
+                    <div className="flex flex-col items-center gap-4">
+                      <DrivePad
+                        disabled={!canDrive}
+                        speed={driveSpeed}
+                        shown={otherDrive.pad}
+                        onDrive={(command) => {
+                          pad.current = command
+                          pushHold()
+                        }}
+                      />
+                      <div className="flex w-full flex-col gap-3">
+                        <label className="flex flex-col gap-1 text-xs text-white/55">
+                          Speed limit
+                          <Slider
+                            aria-label="Speed limit"
+                            value={driveSpeed}
+                            min={0.1}
+                            max={1}
+                            step={0.05}
+                            onChange={setDriveSpeed}
+                            format={(v) => `${Math.round(v * 100)} %`}
+                          />
+                        </label>
+                        <div className="flex gap-2">
+                          <HoldButton
+                            label="Turn left"
+                            icon={<RotateCcw />}
+                            disabled={!canDrive}
+                            active={canDrive && otherDrive.turn > 0}
+                            onHold={(held) => {
+                              turn.current = held ? 1 : 0
+                              pushHold()
+                            }}
+                          />
+                          <HoldButton
+                            label="Turn right"
+                            icon={<RotateCw />}
+                            disabled={!canDrive}
+                            active={canDrive && otherDrive.turn < 0}
+                            onHold={(held) => {
+                              turn.current = held ? -1 : 0
+                              pushHold()
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {shownTab === "navigate" && (
+                  <div role="tabpanel" aria-label="Navigate" className="flex flex-col gap-4">
+                    {nav ? (
+                      <NavControls ctl={navCtl} />
+                    ) : !mapOn || !mapStatus ? (
+                      <p className="flex items-center gap-2 text-sm text-white/55">
+                        <Loader2 className="size-4 animate-spin" />
+                        Loading the map…
+                      </p>
+                    ) : (
+                      <div className="flex flex-col gap-3" data-testid="nav-setup">
+                        <p className="text-sm text-white/75">
+                          Choose a saved map to drive to waypoints.
+                        </p>
+                        <MapToolbar enabled mapStatus={mapStatus} send={sendMap} />
+                        <p className="text-xs text-white/50">{navSetupHint(mapStatus)}</p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </Card>
-        </div>
+
+          <RobotStatus
+            state={running ? (state ?? null) : null}
+            activeArm={arm}
+            plan={plan}
+            open={telemetryOpen}
+            onToggle={() => {
+              setTelemetryOpen(!telemetryOpen)
+              saveSetting(TELEMETRY_KEY, telemetryOpen ? "0" : "1")
+            }}
+            className={overlayCard}
+          />
+        </aside>
       </div>
     </div>
   )
