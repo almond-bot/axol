@@ -356,7 +356,7 @@ class CollectConfigTest(unittest.TestCase):
                 "record_resolution": "HD1200",
                 "stream": {"overhead": "both", "left_arm": True, "right_arm": True},
                 "record": {"overhead": "both", "left_arm": True, "right_arm": True},
-            }
+            },
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
