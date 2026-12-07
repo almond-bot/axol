@@ -685,3 +685,52 @@ class ClearanceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParkedJellyTest(unittest.TestCase):
+    """Calibration holds Jelly's wheels in place for the run."""
+
+    def _run(self, cfg, jelly) -> list[str]:
+        import asyncio
+        from unittest import mock
+
+        from almond_axol.camera_calibration import robot as calib_robot
+
+        said: list[str] = []
+
+        async def body() -> None:
+            async with calib_robot._parked_jelly(said.append):
+                said.append("inside")
+
+        with (
+            mock.patch.object(calib_robot, "_jelly_wheels", return_value=cfg),
+            mock.patch("almond_axol.robot.jelly.Jelly", return_value=jelly),
+        ):
+            asyncio.run(body())
+        return said
+
+    def test_no_jelly_runs_without_it(self) -> None:
+        self.assertEqual(self._run(None, None), ["inside"])
+
+    def test_wheels_held_for_the_run(self) -> None:
+        from unittest import mock
+
+        jelly = mock.MagicMock()
+        jelly.enable = mock.AsyncMock()
+        jelly.disable = mock.AsyncMock()
+        said = self._run(object(), jelly)
+        self.assertIn("held in place", said[0])
+        self.assertEqual(said[1], "inside")
+        jelly.enable.assert_awaited_once()
+        jelly.disable.assert_awaited_once()
+
+    def test_wheels_that_dont_start_stop_the_run(self) -> None:
+        from unittest import mock
+
+        from almond_axol.camera_calibration.robot import StopRun
+
+        jelly = mock.MagicMock()
+        jelly.enable = mock.AsyncMock(side_effect=RuntimeError("no bus"))
+        with self.assertRaises(StopRun) as stop:
+            self._run(object(), jelly)
+        self.assertIn("Nothing was saved", str(stop.exception))

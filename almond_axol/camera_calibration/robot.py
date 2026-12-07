@@ -241,6 +241,51 @@ class StopRun(RuntimeError):
         self.prompt = prompt
 
 
+def _jelly_wheels() -> Any:
+    """This robot's Jelly settings with the wheels attached and the lift left
+    alone, or ``None`` when there are no Jelly wheels."""
+    from dataclasses import replace
+
+    from ..robot.jelly import JellyConfig, detect_jelly
+    from ..settings import shared_config
+
+    cfg = detect_jelly(shared_config(JellyConfig, "teleop", "jelly"))
+    if cfg is None or cfg.channel is None:
+        return None
+    return replace(cfg, lift=False)
+
+
+@contextlib.asynccontextmanager
+async def _parked_jelly(say: Callable[[str], None]):
+    """Hold Jelly's wheels in place for the run, when this robot is on Jelly.
+
+    With no Jelly driver the wheel motors are off and the base can roll while
+    the arms swing, which moves the board relative to the cameras between
+    views. Started with no command, the wheel core anchors the wheels into its
+    park hold on its first tick and keeps them there. The lift isn't touched.
+    """
+    cfg = _jelly_wheels()
+    if cfg is None:
+        yield
+        return
+    from ..robot.jelly import Jelly
+
+    jelly = Jelly(cfg)
+    try:
+        await jelly.enable()
+    except Exception as exc:  # noqa: BLE001 - reported to the operator
+        raise StopRun(
+            f"Jelly's wheels didn't start ({exc}). Nothing was saved.",
+            "Jelly's wheels didn't start, so Jelly could roll during calibration. "
+            "Check that Jelly is on, then run Calibrate cameras again.",
+        ) from exc
+    say("Jelly's wheels are held in place until calibration ends.")
+    try:
+        yield
+    finally:
+        await jelly.disable()
+
+
 class BoardSizeError(StopRun):
     """The board on the table doesn't match the board's settings."""
 
@@ -1492,7 +1537,7 @@ async def run_robot_session(
     # need. The relay, the recorder and the motor core set their own.
     restore_cores = _pin_to_control_core()
     try:
-        async with robot:
+        async with _parked_jelly(say), robot:
             robot.reset_command_state()
             session = RobotSession(
                 robot=robot,
