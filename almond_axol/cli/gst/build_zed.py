@@ -647,7 +647,9 @@ def run(_args: object = None) -> None:
     if not _sync_source(src):
         raise SystemExit("Could not fetch zed-gstreamer source; retry the build.")
 
-    print("Applying the sensor-exposure-timestamp and newer-L4T patches...")
+    print(
+        "Applying the sensor-exposure-timestamp, newer-L4T and depth-sharing patches..."
+    )
     if not _apply_patches(src):
         raise SystemExit(
             "The zed-gstreamer patches did not apply; check upstream drift."

@@ -154,6 +154,17 @@ On Axol on Jelly with a lidar, the scene lines up with the lidar map, so it stay
 
 How often the head camera updates the scene depends on the [Compute](https://almond.bot/compute) module: up to 10 times a second on Thor, 6 on AGX Orin and 3 on Orin NX. On Thor and AGX Orin, Axol also uses the floor the head camera sees to place the camera, so the floor and the objects on it sit at their real height.
 
+### Scene depth
+
+**Scene depth** in **Axol settings → Teleop & VR** picks how the head camera measures depth for the scene:
+
+| Option | What it does |
+|---|---|
+| **stereo** (default) | Matches the left and right images on the computer's processor. |
+| **neural** | Uses the ZED SDK's neural depth on the GPU. It also fills blank floors and walls. |
+
+Use **neural** on Thor. Prepare its model once with [`zed.depth-model`](/cli/zed-depth-model). If the computer can't run it, Teleop uses stereo. The setting takes effect the next time Teleop starts.
+
 ## Quest controller layout
 
 These bindings are for Axol. For the Mantis gestures used in data collection, see [Start gesture and recovery](/mantis/tracking#start-gesture-and-recovery).

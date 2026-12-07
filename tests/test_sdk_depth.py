@@ -450,3 +450,70 @@ def test_the_worker_fuses_the_sdk_depth() -> None:
         engine.close()
     finally:
         w.close()
+
+
+# -- zed.depth-model -----------------------------------------------------------------
+
+
+class _FakeSl:
+    """pyzed.sl with the AI model calls the command uses."""
+
+    class AI_MODELS:  # noqa: N801 - pyzed's spelling
+        NEURAL_LIGHT_DEPTH = "light"
+        NEURAL_DEPTH = "neural"
+
+    class _Status:
+        def __init__(self, optimized: bool) -> None:
+            self.optimized = optimized
+
+    def __init__(self, optimized: bool = False, result: str = "SUCCESS") -> None:
+        self.optimized = optimized
+        self.result = result
+        self.calls: list[tuple[Any, int]] = []
+
+    def check_ai_model_status(self, model: Any) -> Any:
+        return self._Status(self.optimized)
+
+    def optimize_ai_model(self, model: Any, gpu: int) -> str:
+        self.calls.append((model, gpu))
+        return f"ERROR_CODE.{self.result}"
+
+
+def test_depth_model_optimizes_the_light_model() -> None:
+    from almond_axol.cli.zed import depth_model
+
+    sl = _FakeSl()
+    with patch.object(depth_model, "neural_depth_ready", return_value=False):
+        assert depth_model.optimize(sl=sl)
+    assert sl.calls == [("light", 0)]
+
+
+def test_depth_model_skips_a_ready_model() -> None:
+    from almond_axol.cli.zed import depth_model
+
+    sl = _FakeSl(optimized=True)
+    with patch.object(depth_model, "neural_depth_ready", return_value=False):
+        assert depth_model.optimize("NEURAL", sl=sl)
+    assert sl.calls == []
+    with patch.object(depth_model, "neural_depth_ready", return_value=True):
+        assert depth_model.optimize(sl=object())
+
+
+def test_depth_model_reports_failures(capsys: pytest.CaptureFixture[str]) -> None:
+    from almond_axol.cli.zed import depth_model
+
+    with patch.object(depth_model, "neural_depth_ready", return_value=False):
+        assert not depth_model.optimize(sl=_FakeSl(result="NO_GPU_COMPATIBLE"))
+        # This fake SDK has no NEURAL_PLUS model to optimize.
+        assert not depth_model.optimize("NEURAL_PLUS", sl=_FakeSl())
+    err = capsys.readouterr().err
+    assert "NO_GPU_COMPATIBLE" in err
+    assert "can't optimize the NEURAL_PLUS" in err
+
+
+def test_depth_model_is_a_command() -> None:
+    from almond_axol.cli import build_parser
+
+    args = build_parser().parse_args(["zed.depth-model", "--mode", "NEURAL"])
+    assert args.mode == "NEURAL"
+    assert build_parser().parse_args(["zed.depth-model"]).mode == "NEURAL_LIGHT"

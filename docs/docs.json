@@ -201,6 +201,7 @@
                 "group": "Cameras",
                 "pages": [
                   "cli/zed-install",
+                  "cli/zed-depth-model",
                   "cli/zed-driver",
                   "cli/gst-install",
                   "cli/gst-build-zed"
