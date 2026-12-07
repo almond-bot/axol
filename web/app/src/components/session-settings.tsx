@@ -1,5 +1,5 @@
-import { useMemo } from "react"
-import { Minus, Plus, SlidersHorizontal } from "lucide-react"
+import { useMemo, useState } from "react"
+import { ChevronDown, Minus, Plus, SlidersHorizontal } from "lucide-react"
 import {
   formatSettingValue,
   nextSettingValue,
@@ -9,6 +9,7 @@ import {
 } from "@almond/axol-vr-client"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
+import { groupSettings, loadOpen, loadTab, saveOpen, saveTab } from "@/lib/session-settings"
 import { cn } from "@/lib/utils"
 
 /**
@@ -22,6 +23,11 @@ import { cn } from "@/lib/utils"
  * nothing until the server announces its settings (an older operation has
  * none).
  *
+ * To keep it small, the card starts folded to its header (the viewer's
+ * choice is remembered), shows one group at a time behind tabs, puts each
+ * setting's help in its tooltip, and hides a setting while the toggle it
+ * `requires` is off (the box settings while Box mode is off).
+ *
  * `socket` is the open VR-server connection — the camera-feed card's (see
  * its `onSocket`), or the panel's own when no feeds are shown (sim,
  * arms-off; see `useVrSocket`) — null while disconnected.
@@ -31,30 +37,80 @@ export function SessionSettings({ socket }: { socket: WebSocket | null }) {
   // subscription effect on every (re)connect.
   const socketRef = useMemo(() => ({ current: socket }), [socket])
   const { settings, setSetting } = useAxolSettings(socketRef, socket !== null)
+  const [open, setOpen] = useState(loadOpen)
+  const [tab, setTab] = useState(loadTab)
 
-  if (!settings || settings.schema.length === 0) return null
+  const groups = useMemo(
+    () => (settings ? groupSettings(settings.schema, settings.values) : []),
+    [settings]
+  )
+  if (!settings || groups.length === 0) return null
+  const current = groups.find((g) => g.name === tab) ?? groups[0]
+
+  const toggle = () => {
+    setOpen(!open)
+    saveOpen(!open)
+  }
 
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-mono text-xs tracking-widest text-white/40 uppercase">
-          Session settings
+    <div className="flex flex-col rounded-lg border border-white/10 bg-white/[0.02]">
+      <button
+        type="button"
+        onClick={toggle}
+        aria-expanded={open}
+        className="flex items-center justify-between gap-2 px-3 py-2 text-left"
+      >
+        <span className="flex items-center gap-2">
+          <SlidersHorizontal className="size-3.5 text-white/40" />
+          <span className="font-mono text-xs tracking-widest text-white/60 uppercase">
+            Session settings
+          </span>
         </span>
-        <span className="flex items-center gap-1 font-mono text-[0.65rem] text-white/40">
-          <SlidersHorizontal className="size-3" />
-          live
+        <span className="flex items-center gap-2 text-xs text-white/40">
+          {!open && (
+            <span className="hidden sm:inline">{groups.map((g) => g.name).join(" · ")}</span>
+          )}
+          <ChevronDown className={cn("size-4 transition-transform", open && "rotate-180")} />
         </span>
-      </div>
-      <div className="divide-y divide-white/5">
-        {settings.schema.map((def) => (
-          <SettingRow
-            key={def.key}
-            def={def}
-            value={settings.values[def.key]}
-            onChange={(v) => setSetting(def.key, v)}
-          />
-        ))}
-      </div>
+      </button>
+      {open && (
+        <div className="flex flex-col gap-1 border-t border-white/5 px-3 pt-2 pb-1">
+          {groups.length > 1 && (
+            <div role="tablist" className="flex flex-wrap gap-1">
+              {groups.map((g) => (
+                <button
+                  key={g.name}
+                  type="button"
+                  role="tab"
+                  aria-selected={g === current}
+                  onClick={() => {
+                    setTab(g.name)
+                    saveTab(g.name)
+                  }}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-xs transition-colors",
+                    g === current
+                      ? "bg-white/10 text-white/90"
+                      : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
+                  )}
+                >
+                  {g.name}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="grid grid-cols-1 gap-x-6 xl:grid-cols-2">
+            {current.defs.map((def) => (
+              <SettingRow
+                key={def.key}
+                def={def}
+                value={settings.values[def.key]}
+                onChange={(v) => setSetting(def.key, v)}
+              />
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -69,11 +125,11 @@ function SettingRow({
   onChange: (v: AxolSettingValue) => void
 }) {
   return (
-    <div className="flex items-center justify-between gap-4 py-2" title={def.help}>
-      <div className="min-w-0">
-        <div className="text-sm text-white/85">{def.label}</div>
-        <div className="truncate text-xs text-white/40">{def.help}</div>
-      </div>
+    <div
+      className="flex items-center justify-between gap-4 border-b border-white/5 py-1.5 last:border-b-0"
+      title={def.help}
+    >
+      <div className="min-w-0 truncate text-sm text-white/85">{def.label}</div>
       {def.type === "boolean" ? (
         <Switch checked={value === true} onChange={(v) => onChange(v)} aria-label={def.label} />
       ) : def.type === "select" ? (

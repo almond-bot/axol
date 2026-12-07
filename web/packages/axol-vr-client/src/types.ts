@@ -126,6 +126,12 @@ export type AxolSettingDef = {
   max: number | null
   step: number | null
   unit: string
+  /** The section the control panel files it under ("Arms", "Haptics",
+   * "Box mode"). Absent from an older server: treat it as "Arms". */
+  group?: string
+  /** Key of a boolean setting this one only matters under; hidden while that
+   * setting is off. */
+  requires?: string | null
 }
 
 /**
