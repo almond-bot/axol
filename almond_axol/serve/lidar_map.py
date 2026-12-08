@@ -33,6 +33,14 @@ from typing import Any
 
 import numpy as np
 
+# The nav package is loaded here, at import, on the server's main thread.
+# Its modules import one another (the package imports .mapping, which other
+# submodules import too), and two threads loading it for the first time at
+# once deadlock in Python's import locks: the live map starting on its
+# thread while a request lists the saved maps raised "deadlock detected by
+# _ModuleLock('almond_axol.nav.mapping')", so the map never started and the
+# 3D scene lost its lidar pose. small_gicp stays lazy (nav.odometry).
+from .. import nav as _nav  # noqa: F401
 from ..lidar.stream import ImuSample, LidarFrame
 
 MAP_MAGIC = b"LDM1"
