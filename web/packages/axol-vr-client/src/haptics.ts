@@ -12,6 +12,11 @@
  *   they merge into a solid rumble at full force. Wins over the ticks; the
  *   throbs are longer than the ticks, so the two feel different.
  *
+ * The client adds one pattern of its own: a strong double buzz, repeated, while
+ * a controller that is driving the robot is out of the headset cameras' view
+ * (WebXR `emulatedPosition`). The server holds that arm (or, in absolute mode,
+ * disengages) until tracking returns, so this one wins over everything.
+ *
  * Pure so the pattern is testable; `useAxolHaptics` drives the controllers.
  */
 
@@ -24,8 +29,12 @@ export type AxolHaptics = { left: AxolHandHaptics; right: AxolHandHaptics }
 /** One pulse to play: strength 0 to 1 and length in ms. */
 export type HapticPulse = { intensity: number; duration: number }
 
-/** Per-hand pattern state (when the next pulse is due, `performance.now()` ms). */
-export type HapticClock = { nextAt: number }
+/**
+ * Per-hand pattern state: when the next pulse is due (`performance.now()` ms),
+ * and, for the tracking-lost double buzz, whether it is playing and which of
+ * the pair is next.
+ */
+export type HapticClock = { nextAt: number; lost?: boolean; second?: boolean }
 
 export const SILENT: AxolHandHaptics = { near: 0, force: 0 }
 
@@ -46,6 +55,19 @@ const THROB_SHORT_MS = 60
 const THROB_MIN = 0.3
 // Levels older than this are dropped (link lost mid-rumble).
 export const HAPTICS_STALE_MS = 300
+// Tracking lost: two full-strength buzzes LOST_PAIR_MS apart (start to start),
+// the pair repeating every LOST_REPEAT_MS. Longer and stronger than any tick
+// or throb, and the rhythm is unlike either.
+export const LOST_PULSE_MS = 70
+export const LOST_PAIR_MS = 150
+export const LOST_REPEAT_MS = 600
+const LOST_INTENSITY = 1
+// Tracking must stay lost this long before the buzz starts, so a one-frame
+// dropout doesn't buzz.
+export const LOST_ONSET_MS = 100
+// If teleop disengages while a controller is still lost (absolute mode does
+// this on purpose), keep buzzing this long so the operator still feels why.
+export const LOST_LATCH_MS = 1500
 
 function level(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, 0), 1) : 0
@@ -72,8 +94,26 @@ export function parseHaptics(value: unknown): AxolHaptics | null {
 export function nextHapticPulse(
   hand: AxolHandHaptics,
   clock: HapticClock,
-  now: number
+  now: number,
+  lost = false
 ): HapticPulse | null {
+  if (lost) {
+    if (!clock.lost) {
+      // Start the double buzz at once, whatever was playing.
+      clock.lost = true
+      clock.second = false
+      clock.nextAt = 0
+    }
+    if (now < clock.nextAt) return null
+    clock.nextAt = now + (clock.second ? LOST_REPEAT_MS - LOST_PAIR_MS : LOST_PAIR_MS)
+    clock.second = !clock.second
+    return { intensity: LOST_INTENSITY, duration: LOST_PULSE_MS }
+  }
+  if (clock.lost) {
+    // Tracking is back: let the server's levels play at once.
+    clock.lost = false
+    clock.nextAt = 0
+  }
   if (hand.force > 0) {
     if (now < clock.nextAt) return null
     clock.nextAt = now + THROB_SLOW_MS + (THROB_FAST_MS - THROB_SLOW_MS) * hand.force
@@ -90,6 +130,38 @@ export function nextHapticPulse(
   // Silent: the next approach ticks at once.
   clock.nextAt = 0
   return null
+}
+
+/**
+ * Per-hand tracking-loss state: when the current loss began, and the last time
+ * teleop was seen engaged during it (both `performance.now()` ms).
+ */
+export type TrackingLoss = { since: number | null; engagedAt: number | null }
+
+/**
+ * Whether to play the tracking-lost buzz for one hand this frame.
+ *
+ * Buzzes once the controller has been out of view for `LOST_ONSET_MS` while
+ * teleop is engaged, and for up to `LOST_LATCH_MS` after teleop disengages
+ * during the loss. A controller lost while teleop is off stays quiet, so
+ * resting the controllers out of view between episodes doesn't buzz. Call
+ * once per XR frame; `loss` carries the state between calls.
+ */
+export function stepTrackingLoss(
+  loss: TrackingLoss,
+  tracked: boolean,
+  engaged: boolean,
+  now: number
+): boolean {
+  if (tracked) {
+    loss.since = null
+    loss.engagedAt = null
+    return false
+  }
+  if (loss.since === null) loss.since = now
+  if (engaged) loss.engagedAt = now
+  if (loss.engagedAt === null) return false
+  return now - loss.since >= LOST_ONSET_MS && now - loss.engagedAt <= LOST_LATCH_MS
 }
 
 // WebXR controllers expose `hapticActuators[].pulse` (Quest Browser); the

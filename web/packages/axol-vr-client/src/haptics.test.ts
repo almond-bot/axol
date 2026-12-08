@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest"
 
 import {
+  LOST_LATCH_MS,
+  LOST_ONSET_MS,
+  LOST_PAIR_MS,
+  LOST_REPEAT_MS,
   THROB_FAST_MS,
   THROB_SLOW_MS,
   TICK_FAST_MS,
@@ -8,7 +12,9 @@ import {
   nextHapticPulse,
   parseHaptics,
   playHapticPulse,
+  stepTrackingLoss,
   type HapticClock,
+  type TrackingLoss,
 } from "./haptics"
 
 describe("parseHaptics", () => {
@@ -73,6 +79,62 @@ describe("nextHapticPulse", () => {
     nextHapticPulse({ near: 0.2, force: 0 }, clock, 1000)
     nextHapticPulse({ near: 0, force: 0 }, clock, 1010)
     expect(nextHapticPulse({ near: 0.2, force: 0 }, clock, 1020)).not.toBeNull()
+  })
+})
+
+describe("tracking-lost buzz", () => {
+  const quiet = { near: 0, force: 0 }
+
+  it("plays a full-strength double buzz that repeats", () => {
+    const clock: HapticClock = { nextAt: 0 }
+    const first = nextHapticPulse(quiet, clock, 1000, true)!
+    expect(first.intensity).toBe(1)
+    expect(nextHapticPulse(quiet, clock, 1000 + LOST_PAIR_MS - 1, true)).toBeNull()
+    expect(nextHapticPulse(quiet, clock, 1000 + LOST_PAIR_MS, true)).not.toBeNull()
+    expect(nextHapticPulse(quiet, clock, 1000 + LOST_REPEAT_MS - 1, true)).toBeNull()
+    expect(nextHapticPulse(quiet, clock, 1000 + LOST_REPEAT_MS, true)).not.toBeNull()
+  })
+
+  it("cuts in over a throb at once and hands back when tracking returns", () => {
+    const clock: HapticClock = { nextAt: 0 }
+    nextHapticPulse({ near: 0, force: 0.1 }, clock, 1000)
+    expect(nextHapticPulse({ near: 0, force: 0.1 }, clock, 1001, true)!.intensity).toBe(1)
+    const back = nextHapticPulse({ near: 0, force: 0.1 }, clock, 1002)
+    expect(back).not.toBeNull()
+    expect(back!.intensity).toBeLessThan(1)
+  })
+})
+
+describe("stepTrackingLoss", () => {
+  const fresh = (): TrackingLoss => ({ since: null, engagedAt: null })
+
+  it("buzzes once tracking has been lost for the onset while engaged", () => {
+    const loss = fresh()
+    expect(stepTrackingLoss(loss, false, true, 1000)).toBe(false)
+    expect(stepTrackingLoss(loss, false, true, 1000 + LOST_ONSET_MS - 1)).toBe(false)
+    expect(stepTrackingLoss(loss, false, true, 1000 + LOST_ONSET_MS)).toBe(true)
+    expect(stepTrackingLoss(loss, true, true, 1000 + LOST_ONSET_MS + 1)).toBe(false)
+  })
+
+  it("stays quiet when teleop is off", () => {
+    const loss = fresh()
+    expect(stepTrackingLoss(loss, false, false, 1000)).toBe(false)
+    expect(stepTrackingLoss(loss, false, false, 5000)).toBe(false)
+  })
+
+  it("keeps buzzing for a while after teleop disengages during the loss", () => {
+    const loss = fresh()
+    stepTrackingLoss(loss, false, true, 1000)
+    expect(stepTrackingLoss(loss, false, false, 1000 + LOST_ONSET_MS)).toBe(true)
+    expect(stepTrackingLoss(loss, false, false, 1000 + LOST_LATCH_MS)).toBe(true)
+    expect(stepTrackingLoss(loss, false, false, 1001 + LOST_LATCH_MS)).toBe(false)
+  })
+
+  it("restarts the onset after tracking returns", () => {
+    const loss = fresh()
+    stepTrackingLoss(loss, false, true, 1000)
+    stepTrackingLoss(loss, true, true, 2000)
+    expect(stepTrackingLoss(loss, false, true, 2010)).toBe(false)
   })
 })
 
