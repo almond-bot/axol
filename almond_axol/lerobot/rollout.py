@@ -607,8 +607,11 @@ class IKResetController:
         command (:meth:`AxolRobot.hold_on_disconnect`), then streams the
         measured pose for ``settle_s`` so that last command holds where the
         arms *are* rather than pressing on toward the abandoned path. The
-        grippers keep their commanded grasp. Never raises: the motors stay
-        on even if the re-targeted hold cannot be sent.
+        grippers keep their commanded grasp. The pose comes from
+        :meth:`AxolRobot.parking_positions`, so stale feedback, a fault or a
+        limp core skips the re-target and leaves the last command in place.
+        Never raises: the motors stay on even if the re-targeted hold cannot
+        be sent.
         """
         from ..teleop.shutdown import HELD_HINT
 
@@ -619,8 +622,10 @@ class IKResetController:
             HELD_HINT,
         )
         try:
+            # The same freshness, fault and limp checks as the park: a stale
+            # or untrusted reading keeps the last command instead.
+            left, right = robot.parking_positions()
             robot.reset_command_state()
-            left, right = robot.positions
             try:
                 l_grip, r_grip = robot.parking_gripper_hold()
             except Exception:  # noqa: BLE001 - fall back to the measured grasp

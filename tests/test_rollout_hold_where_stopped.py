@@ -14,7 +14,12 @@ from almond_axol.lerobot.rollout import IKResetController
 class _Robot:
     """The AxolRobot surface :meth:`IKResetController.hold_where_stopped` uses."""
 
-    def __init__(self, *, grasp_error: BaseException | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        grasp_error: BaseException | None = None,
+        feedback_error: BaseException | None = None,
+    ) -> None:
         left = np.linspace(0.1, 0.7, 8).astype(np.float32)
         right = -left
         left[7], right[7] = 0.9, 0.8  # measured grippers
@@ -23,6 +28,13 @@ class _Robot:
         self.held = False
         self.resets = 0
         self._grasp_error = grasp_error
+        self._feedback_error = feedback_error
+
+    def parking_positions(self) -> tuple[np.ndarray, np.ndarray]:
+        if self._feedback_error is not None:
+            raise self._feedback_error
+        left, right = self.positions
+        return left.copy(), right.copy()
 
     def hold_on_disconnect(self) -> None:
         self.held = True
@@ -80,6 +92,17 @@ class HoldWhereStoppedTest(unittest.TestCase):
 
         self.assertAlmostEqual(robot.actions[-1]["left_gripper.pos"], 0.9, 6)
         self.assertAlmostEqual(robot.actions[-1]["right_gripper.pos"], 0.8, 6)
+
+    def test_stale_feedback_keeps_the_last_command(self) -> None:
+        # An untrusted reading must not become the held pose.
+        robot = _Robot(feedback_error=RuntimeError("stale motor feedback"))
+
+        with self.assertLogs("almond_axol.lerobot.rollout", level="WARNING"):
+            IKResetController().hold_where_stopped(robot)
+
+        self.assertTrue(robot.held)
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(robot.resets, 0)
 
 
 if __name__ == "__main__":

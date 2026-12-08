@@ -594,6 +594,40 @@ class ParkTeardownTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(core.ik_paused, "the hold left the IK loop dispatching")
         self.assertFalse(core.is_resetting, "the hold kept a reset playing")
 
+    async def test_a_park_that_raises_still_holds_the_measured_pose(self) -> None:
+        # A leg that raises partway must not leave a point on the abandoned
+        # path as the command the motors keep holding.
+        robot = _FakeRobot()
+        session = self._session(robot)
+        _leave_rest(session)
+        core = session._core  # noqa: SLF001
+        measured = np.full(8, 0.4, dtype=np.float32)
+        calls = 0
+
+        def _residuals() -> tuple[object, object]:
+            nonlocal calls
+            calls += 1
+            if calls > 3:
+                raise RuntimeError("bus read failed")
+            return robot.torque_residuals()
+
+        with self.assertRaises(RuntimeError):
+            await shutdown.park_arms(
+                core,
+                park_to_zero=True,
+                send_step=session._guard_send_step,  # noqa: SLF001
+                gravity_step=session._guard_gravity_step,  # noqa: SLF001
+                torque_residuals=_residuals,
+                reset_command_state=robot.reset_command_state,
+                get_positions=lambda: (measured.copy(), measured.copy()),
+                announce=lambda _msg: None,
+                rest_timeout_s=_TEST_PARK_TIMEOUT_S,
+                zero_timeout_s=_TEST_PARK_TIMEOUT_S,
+            )
+
+        self.assertGreater(calls, 3, "the park never reached the failing read")
+        np.testing.assert_allclose(robot.commands[-1][:7], 0.4, atol=1e-3)
+
     async def test_a_refused_zero_plan_keeps_the_motors_on(self) -> None:
         robot = _FakeRobot()
         session = self._session(robot, pipe=_FakeIKPipe(honour_goal=False))

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import signal
 import threading
 import time
@@ -33,6 +34,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ..constants import PARK_TIMEOUT_S, PARK_ZERO_TIMEOUT_S
+
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .core import VRTeleopCore
@@ -205,17 +208,30 @@ async def park_arms(
             await asyncio.sleep(interval)
 
     try:
-        outcome = await _play_legs(
-            core,
-            legs,
-            send_step=send_step,
-            gravity_step=gravity_step,
-            torque_residuals=torque_residuals,
-            reset_command_state=reset_command_state,
-            get_positions=get_positions,
-            announce=announce,
-            abort=abort,
-        )
+        try:
+            outcome = await _play_legs(
+                core,
+                legs,
+                send_step=send_step,
+                gravity_step=gravity_step,
+                torque_residuals=torque_residuals,
+                reset_command_state=reset_command_state,
+                get_positions=get_positions,
+                announce=announce,
+                abort=abort,
+            )
+        except BaseException:
+            # A leg raised partway: the last command is a point on the
+            # abandoned path. Re-target the hold to where the arms are before
+            # the caller releases the robot with the motors on.
+            try:
+                await _hold_where_they_are()
+            except BaseException:  # keep the original error
+                _logger.warning(
+                    "could not re-target the held arms to their measured pose",
+                    exc_info=True,
+                )
+            raise
         if park_held(outcome):
             await _hold_where_they_are()
         return outcome
