@@ -1615,6 +1615,10 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
                 "args": {
                     "sim": True,
                     "kinematics.robot_model": "mobile",
+                    # The page waits for the headset's IK worker. Mink starts
+                    # in seconds; the JAX solver's first compile can take
+                    # minutes on a loaded CI runner without its cache.
+                    "kinematics.backend": "mink",
                     "vr_server.port": _free_port(),
                 },
             },
