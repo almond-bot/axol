@@ -212,7 +212,7 @@ Keep each package with the episodes recorded under that calibration.
 At the start of every episode, Collect data reads `~/.almond/camera_calibration.json`. It uses the file only when it passed and names this robot. The robot is named by its Axol hub serial.
 
 - Each measured camera is placed from the file. A lookup between the two frames in the file gives the file's values.
-- The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, and `/ee_pose`. Commands are written as they were sent. The `joint_offsets_rad` metadata lists the offsets, so you can recover the raw readings.
+- The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, `/ee_pose`, `/joint_command` and `/ee_target`. Measured and commanded positions are then in the same terms. The `joint_offsets_rad` metadata lists the offsets. Subtract them before you send recorded commands back to a robot.
 - A camera that was swapped after calibrating keeps its CAD position until you calibrate again.
 - A calibration stays in use until you replace it. To make calibrations expire, for example to enforce a recalibration schedule, run `axol calibration.cameras` with `--valid_days`. The file then gets a `due_at` time, and after it episodes use the CAD positions until you calibrate again.
 - Without a usable file, episodes use the CAD positions. When you start Collect data, it says why the file isn't used.

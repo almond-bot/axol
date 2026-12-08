@@ -2731,6 +2731,50 @@ class JointOffsetEpisodeTest(unittest.TestCase):
             meta = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
         self.assertEqual(json.loads(meta["calibration"]["joint_offsets_rad"]), offsets)
 
+    def test_offsets_move_the_commands_and_the_target_too(self) -> None:
+        from almond_axol.camera_calibration.file import write
+
+        left = self.scene.arm_joints["left"]
+        right = self.scene.arm_joints["right"]
+        offsets = {left[1]: 0.02, right[4]: -0.03}
+        write(
+            _calibration_doc(self.scene, joint_offsets_rad=offsets),
+            Path(self._tmp.name) / "camera_calibration.json",
+        )
+        self._record_and_check(set(self.readers))
+        path = self.root / "episode_000000.mcap"
+        commands, targets = [], []
+        for msg in read_ros2_messages(str(path)):
+            if msg.channel.topic == "/joint_command":
+                commands.append(msg.ros_msg)
+            elif msg.channel.topic == "/ee_target/left":
+                targets.append(msg.ros_msg)
+        self.assertTrue(commands)
+        # Every command in SessionTest._record is 0.05: the arm joints with an
+        # offset get it added, the rest and the grippers are as sent.
+        for command in commands:
+            q = dict(zip(command.name, command.position, strict=True))
+            self.assertAlmostEqual(q[left[1]], 0.05 + 0.02, places=9)
+            self.assertAlmostEqual(q[right[4]], 0.05 - 0.03, places=9)
+            self.assertAlmostEqual(q[left[0]], 0.05, places=9)
+            self.assertAlmostEqual(q["left_gripper"], 0.05, places=9)
+        # The commanded end effector follows the corrected command.
+        q = dict(zip(commands[0].name, commands[0].position, strict=True))
+        tool = self.scene.tree.fk(
+            self.scene.ee_base(),
+            self.scene.ee_links()["left"],
+            {n: q[n] for n in left},
+        )
+        tools = {m: t for m, _, t in self.scene.tool_frames()}
+        tip = tool @ tools.get(self.scene.ee_links()["left"], np.eye(4))
+        position = targets[0].pose.position
+        np.testing.assert_allclose(
+            [position.x, position.y, position.z], tip[:3, 3], atol=1e-6
+        )
+        with path.open("rb") as f:
+            meta = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+        self.assertEqual(meta["recording"]["format_version"], "2")
+
     def test_without_a_file_nothing_is_added(self) -> None:
         self._record_and_check(set(self.readers))
         with (self.root / "episode_000000.mcap").open("rb") as f:
