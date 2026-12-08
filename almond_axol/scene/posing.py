@@ -213,28 +213,38 @@ class RobotPoser:
         lift_raised: float | None,
         *,
         margin: float = MASK_MARGIN_M,
+        step: int = 1,
     ) -> np.ndarray:
         """Pixels of ``depth`` that land on the robot itself (arms, body).
 
         Each valid pixel is lifted to 3D in the camera frame and tested
         against the collision shapes posed at these joints, grown by
         ``margin``. Returns a bool array shaped like ``depth``.
+
+        Only the pixels inside each shape's bounding sphere, projected into
+        the image and limited to the sphere's depth band, are lifted. With
+        ``step`` n, every n-th pixel each way is tested and the answer covers
+        its n x n block, grown by one block all round so that the robot's
+        outline (where a block's tested pixel can miss the robot) is covered
+        too. A few pixels at 1 m are a few millimetres, well inside
+        ``margin``.
         """
-        mask = np.zeros(depth.shape, dtype=bool)
+        h, w = depth.shape
+        mask = np.zeros((h, w), dtype=bool)
         if not self.shapes:
             return mask
-        h, w = depth.shape
-        d = np.nan_to_num(np.asarray(depth, np.float64), nan=0.0, posinf=0.0)
-        vv, uu = np.nonzero(d > 0)
-        if not vv.size:
-            return mask
+        step = max(1, int(step))
+        d = np.asarray(depth, np.float32)[::step, ::step]
+        sh, sw = d.shape
         fx, fy, cx, cy = (float(v) for v in K)
-        z = d[vv, uu]
-        pts = np.stack([(uu - cx) / fx * z, (vv - cy) / fy * z, z], axis=1)
+        # Intrinsics of the strided grid.
+        fx, fy, cx, cy = fx / step, fy / step, cx / step, cy / step
+        rx = ((np.arange(sw) - cx) / fx).astype(np.float32)
+        ry = ((np.arange(sh) - cy) / fy).astype(np.float32)
         q = self.q(q_left, q_right, lift_raised)
         T_cam_base = np.linalg.inv(np.asarray(T_base_cam, float))
         link_poses: dict[str, np.ndarray] = {}
-        posed: list[tuple[Shape, np.ndarray, float]] = []
+        small = np.zeros((sh, sw), dtype=bool)
         for shape in self.shapes:
             T_base_link = link_poses.get(shape.link)
             if T_base_link is None:
@@ -246,37 +256,43 @@ class RobotPoser:
                 radius = float(np.linalg.norm(shape.half)) + margin
             else:
                 radius = float(shape.half[0] + shape.half[1]) + margin
-            posed.append((shape, T_cam_shape, radius))
-        # Most of the view is far from the robot: keep only the points inside
-        # the box around every shape's sphere, then test each shape on the
-        # points inside its own sphere's box.
-        centres = np.array([T[:3, 3] for _s, T, _r in posed])
-        radii = np.array([r for _s, _T, r in posed])[:, None]
-        lo, hi = (centres - radii).min(axis=0), (centres + radii).max(axis=0)
-        cand = np.flatnonzero(np.all((pts >= lo) & (pts <= hi), axis=1))
-        hit = np.zeros(len(pts), dtype=bool)
-        if not cand.size:
-            return mask
-        cpts = pts[cand]
-        for (shape, T_cam_shape, radius), centre in zip(posed, centres, strict=True):
-            near = np.abs(cpts - centre) <= radius
-            sel = np.flatnonzero(near[:, 0] & near[:, 1] & near[:, 2])
-            if not sel.size:
+            c = T_cam_shape[:3, 3]
+            box = _sphere_box(c, radius, fx, fy, cx, cy, sw, sh)
+            if box is None:
                 continue
+            u0, u1, v0, v1 = box
+            z = d[v0:v1, u0:u1]
+            band = (z >= max(c[2] - radius, 1e-3)) & (z <= c[2] + radius)
+            vv, uu = np.nonzero(band)
+            if not vv.size:
+                continue
+            zz = z[vv, uu]
+            x = rx[uu + u0] * zz
+            y = ry[vv + v0] * zz
             # Camera points in the shape's frame.
             T = np.linalg.inv(T_cam_shape)
-            with np.errstate(all="ignore"):
-                p = cpts[sel] @ T[:3, :3].T + T[:3, 3]
+            px = T[0, 0] * x + T[0, 1] * y + T[0, 2] * zz + T[0, 3]
+            py = T[1, 0] * x + T[1, 1] * y + T[1, 2] * zz + T[1, 3]
+            pz = T[2, 0] * x + T[2, 1] * y + T[2, 2] * zz + T[2, 3]
             if shape.kind == "box":
-                inside = np.all(np.abs(p) <= shape.half + margin, axis=1)
+                hx, hy, hz = (float(v) + margin for v in shape.half)
+                inside = (np.abs(px) <= hx) & (np.abs(py) <= hy) & (np.abs(pz) <= hz)
             else:
                 r, half_len = float(shape.half[0]), float(shape.half[1])
-                zc = np.clip(p[:, 2], -half_len, half_len)
-                dist2 = p[:, 0] ** 2 + p[:, 1] ** 2 + (p[:, 2] - zc) ** 2
-                inside = dist2 <= (r + margin) ** 2
-            hit[cand[sel[inside]]] = True
-        mask[vv[hit], uu[hit]] = True
-        return mask
+                zc = np.clip(pz, -half_len, half_len)
+                inside = px * px + py * py + (pz - zc) ** 2 <= (r + margin) ** 2
+            small[vv[inside] + v0, uu[inside] + u0] = True
+        if step == 1:
+            return small & (d > 0)
+        grown = small.copy()
+        grown[1:] |= small[:-1]
+        grown[:-1] |= small[1:]
+        rows = grown.copy()
+        grown[:, 1:] |= rows[:, :-1]
+        grown[:, :-1] |= rows[:, 1:]
+        big = np.repeat(np.repeat(grown, step, axis=0), step, axis=1)[:h, :w]
+        mask[: big.shape[0], : big.shape[1]] = big
+        return mask & (np.asarray(depth) > 0)
 
     def is_static(self, link: str) -> bool:
         """Whether ``link`` never moves relative to the base (no moving joint
@@ -374,3 +390,34 @@ def pose_frame(
     if speed[0] > MAX_SPEED_MPS or speed[1] > MAX_SPEED_RADPS:
         return FramePose("moving", base_source=source, speed=speed)
     return FramePose("ok", poses[1], source, speed)
+
+
+def _sphere_box(
+    c: np.ndarray,
+    r: float,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    w: int,
+    h: int,
+) -> tuple[int, int, int, int] | None:
+    """``(u0, u1, v0, v1)``: the pixels a sphere (camera frame) can cover, or
+    None when it is wholly behind the camera or outside the image."""
+    x, y, z = (float(v) for v in c)
+    if z + r <= 1e-3:
+        return None
+    if z - r <= 1e-3:
+        # The sphere reaches the camera's plane: it can be anywhere.
+        return 0, w, 0, h
+    # A sphere's projection lies inside the projection of its bounding box.
+    zn, zf = z - r, z + r
+    us = [cx + fx * (x + sx * r) / zz for sx in (-1, 1) for zz in (zn, zf)]
+    vs = [cy + fy * (y + sy * r) / zz for sy in (-1, 1) for zz in (zn, zf)]
+    u0 = max(0, int(np.floor(min(us))))
+    u1 = min(w, int(np.ceil(max(us))) + 1)
+    v0 = max(0, int(np.floor(min(vs))))
+    v1 = min(h, int(np.ceil(max(vs))) + 1)
+    if u0 >= u1 or v0 >= v1:
+        return None
+    return u0, u1, v0, v1

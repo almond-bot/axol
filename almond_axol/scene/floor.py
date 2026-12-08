@@ -83,31 +83,34 @@ def fit_floor(
     if len(cand) > SAMPLES:
         cand = cand[rng.choice(len(cand), SAMPLES, replace=False)]
     cos_max = math.cos(math.radians(MAX_TILT_DEG))
-    best_n, best_d, best_count = None, 0.0, 0
+    # All hypotheses at once: one plane per random triple of candidates.
     tri = rng.integers(0, len(cand), size=(ITERATIONS, 3))
-    for i, j, k in tri:
-        a, b, c = cand[i], cand[j], cand[k]
-        n = np.cross(b - a, c - a)
-        norm = float(np.linalg.norm(n))
-        if norm < 1e-9:
-            continue
-        n /= norm
-        if n[2] < 0:
-            n = -n
-        if n[2] < cos_max:
-            continue
-        d = -float(n @ a)
-        count = int(np.count_nonzero(np.abs(cand @ n + d) < INLIER_M))
-        if count > best_count:
-            best_n, best_d, best_count = n, d, count
-    if best_n is None:
+    a = cand[tri[:, 0]]
+    n = np.cross(cand[tri[:, 1]] - a, cand[tri[:, 2]] - a)
+    norm = np.sqrt(np.einsum("ij,ij->i", n, n))
+    ok = norm >= 1e-9
+    n = n[ok] / norm[ok, None]
+    a = a[ok]
+    n *= np.where(n[:, 2] < 0, -1.0, 1.0)[:, None]
+    level = n[:, 2] >= cos_max
+    n, a = n[level], a[level]
+    if not len(n):
+        return None
+    d = -np.einsum("ij,ij->i", n, a)
+    # Distance of every candidate to every plane, per axis (no matrix product).
+    x, y, z = (cand[:, i : i + 1] for i in range(3))
+    dist = x * n[:, 0] + y * n[:, 1] + z * n[:, 2] + d
+    counts = np.count_nonzero(np.abs(dist) < INLIER_M, axis=0)
+    best = int(np.argmax(counts))
+    best_count = int(counts[best])
+    if best_count == 0:
         return None
     share = best_count / len(cand)
     scaled = best_count * (int(near.sum()) / len(cand))
     if scaled < MIN_INLIERS or share < MIN_SHARE:
         return None
     # Refine with a least-squares fit to the inliers.
-    inl = cand[np.abs(cand @ best_n + best_d) < INLIER_M]
+    inl = cand[np.abs(dist[:, best]) < INLIER_M]
     centre = inl.mean(axis=0)
     _u, _s, vt = np.linalg.svd(inl - centre, full_matrices=False)
     n = vt[2]

@@ -311,6 +311,23 @@ class DiagnosticSettingsTest(unittest.TestCase):
             self.assertNotIn("axol.left.gripper.max_speed", values)
             self.assertNotIn("axol.right.gripper.max_speed", values)
 
+    def test_a_saved_scene_depth_choice_is_dropped(self) -> None:
+        # The scene always uses neural depth: a saved stereo/neural choice is
+        # dropped on load and never reaches teleop's argv.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(
+                json.dumps(
+                    {"version": 2, "teleop": {"scene_depth": "stereo", "frequency": 90}}
+                )
+            )
+            store = SettingsStore(path)
+            self.assertNotIn("teleop.scene_depth", store.snapshot()["values"])
+            argv = build_argv("teleop", store.merged_args("teleop", {}))
+            self.assertFalse(any("scene_depth" in arg for arg in argv))
+            store.update(values={"teleop.scene_depth": "neural"})
+            self.assertNotIn("teleop.scene_depth", store.snapshot()["values"])
+
     def test_mantis_source_rejects_and_drops_retired_ultimate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"

@@ -195,8 +195,8 @@ def _start_video_relay(
     ``preview`` names a stereo camera slot that also gets a live preview (the
     relay's ``preview`` spec key; the Teleop page colors the lidar scan with
     it). With ``depth`` (Teleop only: nothing else builds a scene), every
-    stereo camera also writes a low-rate stereo pair for the 3D scene
-    (:func:`almond_axol.video.depth_specs.apply_depth_specs`).
+    stereo camera with depth also computes the ZED SDK's neural depth for the
+    3D scene (:func:`almond_axol.video.depth_specs.apply_depth_specs`).
     """
     if not cfg.cameras:
         return None
@@ -233,19 +233,12 @@ def _start_video_relay(
                 spec["preview"] = True
         specs[name] = spec
 
-    depth_slots = [
-        name for name, serial in cfg.cameras.items() if int(serial) in stereo_set
-    ]
     if depth:
-        from ..video.depth_specs import SDK_DEPTH_MODE, apply_depth_specs
+        from ..video.depth_specs import apply_depth_specs
 
-        neural = getattr(cfg, "scene_depth", "stereo") == "neural"
-        # The SDK's depth runs on the GPU: the head camera only.
         apply_depth_specs(
             specs,
-            depth_slots,
-            sdk_mode=SDK_DEPTH_MODE if neural else None,
-            sdk_slots=[HEAD_CAMERA],
+            [name for name, serial in cfg.cameras.items() if int(serial) in stereo_set],
         )
 
     relay = VideoRelayProcess(specs)

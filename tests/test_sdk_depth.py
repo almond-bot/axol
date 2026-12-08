@@ -8,6 +8,7 @@ and the worker through a :class:`DepthMapWriter` fed with rendered depth.
 from __future__ import annotations
 
 import re
+from multiprocessing import shared_memory
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -20,7 +21,7 @@ from almond_axol.constants import AxolModel, urdf_path
 from almond_axol.nav.sim import TABLE_HEIGHT, tabletop_world
 from almond_axol.scene.feed import BaseSample, FeedBatch, JointSample
 from almond_axol.scene.posing import RobotPoser
-from almond_axol.scene.sdk_depth import SdkDepth
+from almond_axol.scene.sdk_depth import SdkDepth, clean_depth
 from almond_axol.scene.sim import WorldRenderer, pinhole
 from almond_axol.scene.types import DepthSourceSpec
 from almond_axol.scene.worker import EngineOptions, SceneEngine
@@ -107,13 +108,14 @@ def test_reader_sees_the_writer_close() -> None:
     reader.close()
 
 
-def test_a_stereo_pair_block_is_not_a_depth_block() -> None:
-    pair = depth_frames.StereoPairWriter("overhead", 8, 6)
+def test_a_block_of_another_kind_is_not_a_depth_block() -> None:
+    other = shared_memory.SharedMemory(create=True, size=4096)
     try:
         with pytest.raises(RuntimeError, match="not a depth map block"):
-            DepthMapReader(pair.meta)
+            DepthMapReader({"shm_name": other.name})
     finally:
-        pair.close()
+        other.close()
+        other.unlink()
 
 
 def test_publish_rejects_the_wrong_size(writer: DepthMapWriter) -> None:
@@ -173,20 +175,39 @@ def test_the_depth_model_must_be_optimized(tmp_path: Path) -> None:
 # -- specs and sources -------------------------------------------------------------
 
 
-def test_apply_depth_specs_can_ask_for_the_sdk_depth() -> None:
-    specs = {"overhead": {"stereo": True}, "left_arm": {}}
-    depth_specs.apply_depth_specs(
-        specs, ["overhead", "left_arm"], sdk_mode="NEURAL_LIGHT"
-    )
-    assert specs["overhead"]["depth"]["sdk"] == "NEURAL_LIGHT"
+def test_every_stereo_depth_camera_asks_for_neural_depth() -> None:
+    specs = {
+        "overhead": {"stereo": True},
+        "left_arm": {},
+        "right_arm": {"stereo": True},
+    }
+    with patch.object(depth_specs, "depth_fps", return_value=10):
+        depth_specs.apply_depth_specs(specs, ["overhead", "left_arm", "right_arm"])
+    assert specs["overhead"]["depth"] == {"fps": 10, "mode": "NEURAL_LIGHT"}
+    assert specs["right_arm"]["depth"] == {"fps": 10, "mode": "NEURAL_LIGHT"}
     assert "depth" not in specs["left_arm"]
-    plain = {"overhead": {"stereo": True}}
-    depth_specs.apply_depth_specs(plain, ["overhead"])
-    assert "sdk" not in plain["overhead"]["depth"]
+
+
+def test_the_depth_map_follows_the_capture_size() -> None:
+    dims = depth_specs.depth_dims
+    assert dims(1920, 1200) == (960, 600)  # HD1200: half the eye
+    assert dims(1920, 1080) == (960, 540)
+    assert dims(960, 600) == (960, 600)  # SVGA: the whole eye
+    assert dims(3840, 2160) == (960, 540)
+    w, h = dims(1280, 720)
+    assert w <= depth_specs.DEPTH_MAX_WIDTH and w % 2 == 0 and h % 2 == 0
+
+
+def test_the_depth_rate_follows_the_jetson() -> None:
+    fps = depth_specs.depth_fps
+    assert fps("NVIDIA Jetson AGX Thor Developer Kit") == 10
+    assert fps("NVIDIA Jetson AGX Orin Developer Kit") == 6
+    assert fps("NVIDIA Jetson Orin NX Engineering Reference") == depth_specs.DEPTH_FPS
+    assert fps("") == depth_specs.DEPTH_FPS
 
 
 def test_a_depth_block_becomes_a_depth_shm_source(tmp_path: Path) -> None:
-    w = DepthMapWriter("overhead", 640, 400)
+    w = DepthMapWriter("overhead", 960, 600)
     try:
         meta = dict(
             w.meta,
@@ -201,12 +222,23 @@ def test_a_depth_block_becomes_a_depth_shm_source(tmp_path: Path) -> None:
             (spec,) = depth_specs.depth_sources_from_meta([meta])
         assert spec.kind == "depth-shm" and spec.model_name == "ZED X Mini"
         assert spec.shm_meta["shm_name"] == w.name
-        pair = dict(meta, format=None)
-        with patch("almond_axol.zed.models.read_stereo_calibration", return_value=None):
-            (spec2,) = depth_specs.depth_sources_from_meta([pair])
-        assert spec2.kind == "stereo-shm"
     finally:
         w.close()
+
+
+def test_a_camera_without_depth_becomes_a_source_that_says_why() -> None:
+    meta = {
+        "slot": "overhead",
+        "serial": 41,
+        "resolution": "HD1200",
+        "model": "ZED_XM",
+        "error": depth_specs.NO_DEPTH_MODEL,
+    }
+    with patch("almond_axol.zed.models.read_stereo_calibration", return_value=None):
+        (spec,) = depth_specs.depth_sources_from_meta([meta])
+    assert spec.kind == "depth-shm"
+    assert spec.shm_meta["error"] == depth_specs.NO_DEPTH_MODEL
+    assert "shm_name" not in spec.shm_meta
 
 
 # -- zedsrc ----------------------------------------------------------------------
@@ -238,14 +270,12 @@ def test_the_camera_opens_with_the_sdk_depth(writer: DepthMapWriter) -> None:
         pipeline.split("! tee name=split", 1)[1]
         == plain.split("! tee name=split", 1)[1]
     )
-    assert camera.has_sdk_depth and not camera.has_depth
+    assert camera.has_sdk_depth and not _stereo().has_sdk_depth
 
 
 def test_the_sdk_depth_is_checked() -> None:
     w = DepthMapWriter("overhead", 8, 6)
     try:
-        with pytest.raises(ValueError, match="one of"):
-            _stereo(sdk_depth=w, depth_sink=print, depth_dims=(8, 6))
         with pytest.raises(ValueError, match="mode"):
             _stereo(sdk_depth=w, sdk_depth_mode="ULTRA")
         with pytest.raises(ValueError, match="fps"):
@@ -293,7 +323,7 @@ SPEC = {
     "serial": 41,
     "resolution": "HD1200",
     "stereo": True,
-    "depth": {"dims": (640, 400), "fps": 10, "sdk": "NEURAL_LIGHT"},
+    "depth": {"fps": 10, "mode": "NEURAL_LIGHT"},
 }
 
 
@@ -307,13 +337,18 @@ def _opener(results: list[Any]):
     return fake, calls
 
 
+def _can_compute_depth(zedsrc: bool = True, model: bool = True):
+    return (
+        patch("almond_axol.video.gst_zed.zedsrc_exports_depth", return_value=zedsrc),
+        patch.object(depth_specs, "neural_depth_ready", return_value=model),
+    )
+
+
 def test_relay_opens_the_camera_with_the_sdk_depth() -> None:
     cam = _Cam()
     fake, calls = _opener([(cam, {"overhead_sbs": cam})])
-    with (
-        patch.object(video_proc, "_open_gst_camera", fake),
-        patch.object(video_proc, "_sdk_depth_mode", return_value="NEURAL_LIGHT"),
-    ):
+    zedsrc, model = _can_compute_depth()
+    with patch.object(video_proc, "_open_gst_camera", fake), zedsrc, model:
         opened = video_proc._open_camera_with_branches(
             "overhead", SPEC, want_depth=True
         )
@@ -329,81 +364,109 @@ def test_relay_opens_the_camera_with_the_sdk_depth() -> None:
         meta = opened.depth_meta
         assert meta["format"] == "depth" and meta["rectified"] is True
         assert meta["backend"] == "zed-sdk" and meta["depth_mode"] == "NEURAL_LIGHT"
-        assert (meta["width"], meta["height"], meta["fps"]) == (640, 400, 10)
+        # HD1200's eye is 1920 x 1200: the map is half of it.
+        assert (meta["width"], meta["height"], meta["fps"]) == (960, 600, 10)
+        assert opened.depth_problem is None
     finally:
         opened.depth_writer.close()
 
 
-def test_a_camera_without_sdk_depth_falls_back_to_the_stereo_pair() -> None:
+def test_a_camera_that_writes_no_depth_streams_without_it() -> None:
     broken, good = _Cam(depth=False), _Cam(depth=True)
     fake, calls = _opener([(broken, {}), (good, {})])
-    with (
-        patch.object(video_proc, "_open_gst_camera", fake),
-        patch.object(video_proc, "_sdk_depth_mode", return_value="NEURAL_LIGHT"),
-    ):
+    zedsrc, model = _can_compute_depth()
+    with patch.object(video_proc, "_open_gst_camera", fake), zedsrc, model:
         opened = video_proc._open_camera_with_branches(
             "overhead", SPEC, want_depth=True
         )
-    try:
-        assert broken.disconnected and opened.cam is good
-        assert "writer" in calls[0]["depth"] and "sink" in calls[1]["depth"]
-        assert opened.depth_meta["backend"] == "gst"
-        assert "format" not in opened.depth_meta
-    finally:
-        opened.depth_writer.close()
+    assert broken.disconnected and opened.cam is good
+    assert "writer" in calls[0]["depth"] and "depth" not in calls[1]
+    assert opened.depth_writer is None and opened.depth_meta is None
+    assert opened.depth_problem == depth_specs.NO_DEPTH_MAP
 
 
 def test_a_camera_that_fails_to_open_with_sdk_depth_is_retried_without() -> None:
     good = _Cam(depth=True)
     fake, calls = _opener([None, (good, {})])
+    zedsrc, model = _can_compute_depth()
     with (
         patch.object(video_proc, "_open_gst_camera", fake),
-        patch.object(video_proc, "_sdk_depth_mode", return_value="NEURAL_LIGHT"),
         patch.object(video_proc, "_PREVIEW_FAST_FAIL_S", -1.0),
+        zedsrc,
+        model,
     ):
         opened = video_proc._open_camera_with_branches(
             "overhead", SPEC, want_depth=True
         )
-    try:
-        assert opened.cam is good and "sink" in calls[1]["depth"]
-    finally:
-        opened.depth_writer.close()
+    assert opened.cam is good and "depth" not in calls[1]
+    assert opened.depth_problem == depth_specs.NO_DEPTH_MAP
 
 
-def test_the_relay_uses_the_sdk_depth_only_when_it_can() -> None:
-    mode = video_proc._sdk_depth_mode
-    plain = dict(SPEC, depth={"dims": (640, 400), "fps": 3})
-    assert mode("overhead", plain) is None
-    with (
-        patch("almond_axol.video.gst_zed.zedsrc_exports_depth", return_value=False),
-        patch.object(depth_specs, "neural_depth_ready", return_value=True),
+@pytest.mark.parametrize(
+    ("zedsrc", "model", "problem"),
+    [
+        (False, True, depth_specs.NO_ZEDSRC_DEPTH),
+        (True, False, depth_specs.NO_DEPTH_MODEL),
+    ],
+)
+def test_a_camera_that_cant_compute_depth_says_why(
+    zedsrc: bool, model: bool, problem: str
+) -> None:
+    cam = _Cam()
+    fake, calls = _opener([(cam, {})])
+    p_zedsrc, p_model = _can_compute_depth(zedsrc, model)
+    with patch.object(video_proc, "_open_gst_camera", fake), p_zedsrc, p_model:
+        opened = video_proc._open_camera_with_branches(
+            "overhead", SPEC, want_depth=True
+        )
+    # The camera still opens for the headset, once, without depth.
+    assert opened.cam is cam and calls == [{}]
+    assert opened.depth_problem == problem
+    meta = video_proc._depth_error_meta("overhead", SPEC, problem)
+    assert meta["error"] == problem and meta["serial"] == 41
+
+
+def test_operator_messages_say_what_to_do() -> None:
+    for message in (
+        depth_specs.NO_ZEDSRC_DEPTH,
+        depth_specs.NO_DEPTH_MODEL,
+        depth_specs.NO_DEPTH_MAP,
+        depth_specs.NO_GSTREAMER,
     ):
-        assert mode("overhead", SPEC) is None
-    with (
-        patch("almond_axol.video.gst_zed.zedsrc_exports_depth", return_value=True),
-        patch.object(depth_specs, "neural_depth_ready", return_value=False),
-    ):
-        assert mode("overhead", SPEC) is None
-    with (
-        patch("almond_axol.video.gst_zed.zedsrc_exports_depth", return_value=True),
-        patch.object(depth_specs, "neural_depth_ready", return_value=True),
-    ):
-        assert mode("overhead", SPEC) == "NEURAL_LIGHT"
+        assert message.lower().endswith("restart teleop.")
+        assert "—" not in message and "stereo" not in message.lower()
 
 
 # -- worker ------------------------------------------------------------------------
 
 
-def test_sdk_depth_frames_are_cleaned_and_halved() -> None:
+def test_sdk_depth_frames_keep_every_pixel_in_range() -> None:
     depth = np.full((40, 64), 2.0, np.float32)
     depth[:, 32:] = 9.0  # past the range
-    rgb = np.zeros((40, 64, 3), np.uint8)
-    frame = SdkDepth(min_depth=0.3, max_depth=6.0, decimate=2).frame(
+    rgb = np.zeros((40, 64, 4), np.uint8)
+    frame = SdkDepth(min_depth=0.3, max_depth=6.0).frame(
         "overhead", 1.0, depth, rgb, (100.0, 100.0, 31.5, 19.5)
     )
-    assert (frame.w, frame.h) == (32, 20) and frame.rgb.shape == (20, 32, 3)
-    assert frame.K == pytest.approx((50.0, 50.0, 15.5, 9.5))
-    assert (frame.depth[:, 17:] == 0).all() and (frame.depth[2:-2, 2:14] == 2.0).all()
+    assert (frame.w, frame.h) == (64, 40) and frame.rgb.shape == (40, 64, 3)
+    assert frame.K == pytest.approx((100.0, 100.0, 31.5, 19.5))
+    assert (frame.depth[:, 32:] == 0).all()
+    assert (frame.depth[1:-1, 1:31] == 2.0).all()
+
+
+def test_clean_depth_drops_edges_specks_and_out_of_range() -> None:
+    depth = np.full((200, 320), 2.0, np.float32)
+    depth[:, 160:] = 3.0  # a step: the pixels on it are edge pixels
+    depth[50:53, 50:53] = 1.0  # a 9-pixel speck far in front of its surround
+    depth[100, 100] = np.nan
+    depth[120, 120] = 0.05
+    out = clean_depth(depth, min_depth=0.08, max_depth=6.0)
+    assert out.dtype == np.float32 and out is not depth
+    assert (out[:, 159:161] == 0).all()
+    assert (out[49:54, 49:54] == 0).all()
+    assert out[100, 100] == 0 and out[120, 120] == 0
+    assert (out[10:40, 10:150] == 2.0).all() and (out[10:40, 170:310] == 3.0).all()
+    # Nothing valid: all zero.
+    assert not clean_depth(np.zeros((8, 8), np.float32)).any()
 
 
 def test_the_worker_fuses_the_sdk_depth() -> None:

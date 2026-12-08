@@ -16,14 +16,13 @@ A fine chunk is *active* while both hold:
 
 Leaving takes ``ZONE_HYSTERESIS_M`` more on each test, so the zone doesn't
 flicker at its edge. The range limit is where 1 cm stops carrying more than
-2 cm. Measured on the ZED X Mini head camera (640 x 400 pair matched at full
-size, fused at 320 x 200): depth noise along the ray is about 2 mm at 0.6 m,
-5 mm at 1 m and 10 mm at 1.2-1.5 m, and the rays are 1 cm apart at 1.2 m, so
-past about 1.2 m a 1 cm cell gets at most one ray per frame and noise as
-large as itself. The default ``range_m`` is 1.2 m.
+2 cm: past about 1.2 m the head camera's depth noise along the ray is as
+large as a 1 cm cell. The default ``range_m`` is 1.2 m.
 
-Only samples inside active chunks are inserted; carving uses the whole frame,
-so space seen through still clears. A chunk that leaves the zone is dropped.
+Only samples inside active chunks are inserted, and only the part of the
+frame the zone can cover is read (its projected box, out to its far corner).
+Every fine chunk is inside the zone, so carving on that part still clears
+all the space seen through. A chunk that leaves the zone is dropped.
 
 Publishing
 ──────────
@@ -189,14 +188,58 @@ class FineLevel:
         key = np.floor(np.asarray(point, float) / self.size).astype(int)
         return (int(key[0]), int(key[1]), int(key[2])) in self.published
 
-    def in_zone(self, cells: np.ndarray) -> np.ndarray:
-        """Which ``(n, 3)`` 1 cm cell coordinates lie in an active chunk."""
+    def in_zone(self, vx: np.ndarray, vy: np.ndarray, vz: np.ndarray) -> np.ndarray:
+        """Which 1 cm cells (int64 coordinate arrays) lie in an active chunk."""
         if not len(self._active_packed):
-            return np.zeros(len(cells), bool)
-        keys = _pack(np.asarray(cells, np.int64) >> 5)
+            return np.zeros(len(vx), bool)
+        keys = ((vx >> 5) + (1 << 20)) << 42
+        keys |= ((vy >> 5) + (1 << 20)) << 21
+        keys |= (vz >> 5) + (1 << 20)
         pos = np.searchsorted(self._active_packed, keys)
         pos = np.minimum(pos, len(self._active_packed) - 1)
         return self._active_packed[pos] == keys
+
+    def window(
+        self,
+        K: tuple[float, float, float, float],
+        T_world_cam: np.ndarray,
+        w: int,
+        h: int,
+    ) -> tuple[int, int, int, int, float] | None:
+        """``(u0, u1, v0, v1, far)``: the pixels the zone can cover in a
+        ``w`` x ``h`` frame, and the depth of its farthest corner. None when
+        the zone is out of view (or empty)."""
+        if not self.active:
+            return None
+        keys = np.array(sorted(self.active), np.float64)
+        lo = keys.min(axis=0) * self.size
+        hi = (keys.max(axis=0) + 1) * self.size
+        corners = np.array(
+            [
+                [x, y, z]
+                for x in (lo[0], hi[0])
+                for y in (lo[1], hi[1])
+                for z in (lo[2], hi[2])
+            ]
+        )
+        T = np.asarray(T_world_cam, float)
+        p = (corners - T[:3, 3]) @ T[:3, :3]  # 8 points: R^T (p - t)
+        z = p[:, 2]
+        far = float(z.max())
+        if far <= 1e-3:
+            return None
+        if z.min() <= 1e-3:
+            return 0, w, 0, h, far
+        fx, fy, cx, cy = K
+        u = fx * p[:, 0] / z + cx
+        v = fy * p[:, 1] / z + cy
+        u0 = max(0, int(np.floor(u.min())) - 1)
+        u1 = min(w, int(np.ceil(u.max())) + 2)
+        v0 = max(0, int(np.floor(v.min())) - 1)
+        v1 = min(h, int(np.ceil(v.max())) + 2)
+        if u0 >= u1 or v0 >= v1:
+            return None
+        return u0, u1, v0, v1, far
 
     # -- fusion ------------------------------------------------------------------
 
@@ -214,14 +257,20 @@ class FineLevel:
         """Fuse one frame into the active chunks (carving everything in view)."""
         if not self.active and not self.scene.chunk_count:
             return
+        h, w = depth.shape
+        box = self.window(K, T_world_cam, w, h)
+        if box is None:
+            return
+        u0, u1, v0, v1, far = box
+        fx, fy, cx, cy = (float(v) for v in K)
         self.scene.integrate(
-            depth,
-            rgb,
-            K,
+            np.ascontiguousarray(depth[v0:v1, u0:u1]),
+            np.ascontiguousarray(rgb[v0:v1, u0:u1]),
+            (fx, fy, cx - u0, cy - v0),
             T_world_cam,
             seen_s,
             min_range=min_range,
-            max_range=max_range,
+            max_range=min(max_range, far + self.voxel),
             insert_filter=self.in_zone,
         )
 

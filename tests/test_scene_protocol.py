@@ -260,7 +260,7 @@ class TestScn1(unittest.TestCase):
 
 def _spec(slot: str, serial: int = 1) -> DepthSourceSpec:
     return DepthSourceSpec(
-        slot, serial, "ZED X Mini", "stereo-shm", {"name": slot}, "HD1200"
+        slot, serial, "ZED X Mini", "depth-shm", {"name": slot}, "HD1200"
     )
 
 

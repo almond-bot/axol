@@ -1,11 +1,13 @@
 """
 axol zed.depth-model
 
-Optimizes the ZED SDK's neural depth model for this computer's GPU, so the
-3D scene's **Neural** depth (``teleop.scene_depth``) can start with the head
-camera. The SDK builds that optimized copy the first time a camera opens with
-the model, which takes minutes; the camera relay refuses to wait that long and
-falls back to stereo depth instead (:func:`almond_axol.video.depth_specs.neural_depth_ready`).
+Optimizes the ZED SDK's neural depth model for this computer's GPU, so
+Teleop's 3D scene can start its depth cameras. The SDK builds that optimized
+copy the first time a camera opens with the model, which takes minutes; the
+camera relay refuses to wait that long and the scene says the model isn't
+prepared instead (:func:`almond_axol.video.depth_specs.neural_depth_ready`).
+``axol provision`` runs it (:func:`ensure`), so a robot normally never needs
+it by hand.
 
 Needs pyzed (``axol zed.install``) and no camera: the SDK optimizes the model
 file on its own. Run it as the account that owns ``/usr/local/zed/resources``
@@ -14,6 +16,8 @@ file on its own. Run it as the account that owns ``/usr/local/zed/resources``
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import time
 from typing import Any
@@ -90,6 +94,38 @@ def optimize(mode: str = SDK_DEPTH_MODE, *, sl: Any = None) -> bool:
         return False
     print(f"Done in {time.monotonic() - start:.0f} s.")
     return True
+
+
+# Optimizing takes a few minutes on a Jetson; bound it so a stuck SDK can't
+# hold up provisioning (whose own ceiling is longer).
+_OPTIMIZE_TIMEOUT_S = 20 * 60.0
+
+
+def ensure(mode: str = SDK_DEPTH_MODE) -> None:
+    """``axol provision``'s step: optimize ``mode``'s model unless it is ready.
+
+    Returns at once when the model is already optimized, and quietly when the
+    host has no ZED SDK resources (nothing to optimize). Otherwise runs
+    :func:`optimize` in a fresh interpreter, bounded by a timeout, through
+    ``sudo -n`` when this account can't write the SDK's resources, and
+    raises when it fails.
+    """
+    if neural_depth_ready(mode):
+        return
+    if not ZED_RESOURCES.is_dir():
+        print(f"No ZED SDK resources at {ZED_RESOURCES}; skipping the depth model.")
+        return
+    cmd = [
+        sys.executable,
+        "-c",
+        "import sys; from almond_axol.cli.zed.depth_model import optimize; "
+        f"sys.exit(0 if optimize({mode!r}) else 1)",
+    ]
+    if os.geteuid() != 0 and not os.access(ZED_RESOURCES, os.W_OK):
+        cmd = ["sudo", "-n", *cmd]
+    result = subprocess.run(cmd, timeout=_OPTIMIZE_TIMEOUT_S, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"zed.depth-model exited with {result.returncode}")
 
 
 def add_parser(subparsers) -> None:  # type: ignore[type-arg]

@@ -20,12 +20,12 @@ from fastapi.testclient import TestClient
 
 from almond_axol.constants import AxolModel, urdf_path
 from almond_axol.nav.sim import TABLE_HEIGHT
+from almond_axol.recording.mcap.zed_conf import load_calibration, stereo_transform
 from almond_axol.scene import feed, live
 from almond_axol.scene import protocol as scn
 from almond_axol.scene.feed import BaseSample, FeedBatch, JointSample
 from almond_axol.scene.posing import RobotPoser
 from almond_axol.scene.sim import sim_spec
-from almond_axol.scene.stereo import Rectifier, read_zed_stereo
 from almond_axol.scene.types import DepthSourceSpec
 from almond_axol.scene.worker import EngineOptions, SceneEngine, SceneWorkerHandle
 from almond_axol.serve import scene_link
@@ -182,18 +182,45 @@ def test_the_grid_keeps_points_where_they_were() -> None:
     assert same.shape == grid.shape and K2 == pytest.approx(Kg)
 
 
+def _opencv_rectification(
+    calib: Path, size: tuple[int, int]
+) -> tuple[np.ndarray, tuple[float, float, float, float]]:
+    """OpenCV's left rectification ``R1`` and rectified ``K`` at ``size``,
+    from the recorder's own reading of the factory file (not the live view's).
+    """
+    from almond_axol.serve.lidar_color import read_zed_intrinsics
+
+    left = read_zed_intrinsics(SERIAL, "HD1200", "left", calib)
+    right = read_zed_intrinsics(SERIAL, "HD1200", "right", calib)
+    pose = stereo_transform(load_calibration(SERIAL, calib), "HD1200")
+    # The right eye's pose in the left; OpenCV wants left -> right.
+    R_lr = pose[:3, :3].T
+    T_lr = -R_lr @ pose[:3, 3]
+
+    def cv_lens(lens: Any) -> tuple[np.ndarray, np.ndarray]:
+        k = np.array([[lens.fx, 0, lens.cx], [0, lens.fy, lens.cy], [0, 0, 1.0]])
+        return k, np.array(lens.dist, np.float64)
+
+    r1, _r2, p1, *_ = cv2.stereoRectify(
+        *cv_lens(left), *cv_lens(right), (1920, 1200), R_lr, T_lr,
+        flags=cv2.CALIB_ZERO_DISPARITY, alpha=0,
+    )  # fmt: skip
+    s = size[0] / 1920
+    K = (
+        p1[0, 0] * s,
+        p1[1, 1] * s,
+        (p1[0, 2] + 0.5) * s - 0.5,
+        (p1[1, 2] + 0.5) * s - 0.5,
+    )
+    return np.asarray(r1), K
+
+
 def test_the_uv_map_matches_opencv_rectification(calib: Path) -> None:
     lens, R = live.rectification_rotation(SERIAL, "HD1200", calib)
     # The rotation is the one OpenCV rectifies the left eye with.
-    rect = Rectifier(read_zed_stereo(SERIAL, "HD1200", calib), 640, 400)
-    np.testing.assert_allclose(R, rect.left_from_rect[:3, :3], atol=1e-9)
+    R1, K = _opencv_rectification(calib, (320, 200))
+    np.testing.assert_allclose(R, R1.T, atol=1e-9)
     # Grid pixels map where cv2.initUndistortRectifyMap sends them.
-    K = (
-        rect.K[0] / 2,
-        rect.K[1] / 2,
-        (rect.K[2] + 0.5) / 2 - 0.5,
-        (rect.K[3] + 0.5) / 2 - 0.5,
-    )
     uv = live.raw_uv_map(K, (320, 200), lens, R)
     k = np.array([[lens.fx, 0, lens.cx], [0, lens.fy, lens.cy], [0, 0, 1.0]])
     P = np.array([[K[0], 0, K[2]], [0, K[1], K[3]], [0, 0, 1.0]])
@@ -206,24 +233,41 @@ def test_the_uv_map_matches_opencv_rectification(calib: Path) -> None:
     np.testing.assert_allclose(uv[..., 1][ok] * lens.height - 0.5, my[ok], atol=1e-3)
 
 
+@pytest.mark.parametrize("size", [(960, 600), (320, 200)])
 def test_sampling_the_raw_eye_at_the_uvs_gives_the_rectified_image(
-    calib: Path,
+    calib: Path, size: tuple[int, int]
 ) -> None:
-    """What the browser does: color each rectified pixel from the raw video."""
-    calibration = read_zed_stereo(SERIAL, "HD1200", calib)
-    rect = Rectifier(calibration, 960, 600)
+    """What the browser does: color each rectified pixel from the raw video.
+
+    960 x 600 is the SDK map at HD1200; the grid the live view sends is a
+    third of it. The video is the raw eye scaled to 960 x 600.
+    """
+    R1, K = _opencv_rectification(calib, size)
     rng = np.random.default_rng(0)
     raw = cv2.GaussianBlur(
         rng.integers(0, 255, (600, 960)).astype(np.uint8), (0, 0), 2.0
     ).astype(np.float32)
-    want, _ = rect.rectify(raw, raw)
     lens, R = live.rectification_rotation(SERIAL, "HD1200", calib)
-    uv = live.raw_uv_map(rect.K, (960, 600), lens, R)
-    # The video is the raw eye scaled to 960 x 600: fractions carry over.
+    s = 960 / lens.width
+    k = np.array(
+        [
+            [lens.fx * s, 0, (lens.cx + 0.5) * s - 0.5],
+            [0, lens.fy * s, (lens.cy + 0.5) * s - 0.5],
+            [0, 0, 1.0],
+        ]
+    )
+    P = np.array([[K[0], 0, K[2]], [0, K[1], K[3]], [0, 0, 1.0]])
+    wx, wy = cv2.initUndistortRectifyMap(
+        k, np.array(lens.dist), R1, P, size, cv2.CV_32FC1
+    )
+    want = cv2.remap(raw, wx, wy, cv2.INTER_LINEAR)
+    uv = live.raw_uv_map(K, size, lens, R)
+    # Fractions of the eye carry over to any video size.
     mx = (uv[..., 0] * 960 - 0.5).astype(np.float32)
     my = (uv[..., 1] * 600 - 0.5).astype(np.float32)
     got = cv2.remap(raw, mx, my, cv2.INTER_LINEAR)
-    inner = (slice(30, -30), slice(30, -30))
+    b = size[0] // 32
+    inner = (slice(b, -b), slice(b, -b))
     assert np.abs(got[inner] - want[inner]).mean() < 0.5
 
 

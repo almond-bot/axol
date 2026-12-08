@@ -47,7 +47,11 @@ map that is about 38 KB per 320 x 200 frame instead of 58 KB for plain zlib.
 
 Where the grid's UVs come from
 ──────────────────────────────
-The depth map lives in the camera's rectified left frame. A rectified pixel
+The depth map lives in the camera's rectified left frame, at whatever size
+the SDK writes it (960 x 600 at HD1200, the whole eye at SVGA). The grid is
+sampled from it with its intrinsics scaled to match (:func:`grid_depth`),
+and the UVs are computed from the grid's own intrinsics, so they follow any
+map size. ``R_lens_rect`` doesn't depend on the size. A rectified pixel
 is a ray; :data:`R_lens_rect` turns it into the left lens's frame (the
 rectification rotation, from ``cv2.stereoRectify`` on the factory
 ``SN<serial>.conf``); the lens's distortion and intrinsics at the capture
@@ -345,6 +349,52 @@ def ideal_uv_map(size: tuple[int, int]) -> np.ndarray:
     return np.stack([u, v], axis=-1).astype(np.float32)
 
 
+def _stereo_extrinsics(
+    serial: int, resolution: str, directory: Path | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(R, T)`` of the right eye from ``SN<serial>.conf``: ``x_r = R x_l + T`` (m).
+
+    Missing rotation or offset keys count as zero (old files lack some).
+    """
+    import configparser  # noqa: PLC0415
+
+    import cv2  # noqa: PLC0415
+
+    from ..serve.lidar_color import (  # noqa: PLC0415
+        _ZED_SECTIONS,
+        ZED_SETTINGS_DIR,
+        CalibrationError,
+    )
+
+    path = (directory or ZED_SETTINGS_DIR) / f"SN{int(serial)}.conf"
+    parser = configparser.ConfigParser()
+    try:
+        parser.read_string(path.read_text())
+    except configparser.Error as exc:
+        raise CalibrationError(
+            "The head camera's calibration file is damaged."
+        ) from exc
+    if not parser.has_section("STEREO") or "baseline" not in parser["STEREO"]:
+        raise CalibrationError(
+            "The head camera's calibration file has no stereo section."
+        )
+    st = parser["STEREO"]
+
+    def get(key: str, bare: bool = False) -> float:
+        names = [f"{key}_{n}" for n in _ZED_SECTIONS.get(resolution, (resolution,))]
+        if bare:
+            names.append(key)
+        for k in names:
+            if k.lower() in st:
+                return float(st[k.lower()])
+        return 0.0
+
+    rvec = np.array([get("RX"), get("CV"), get("RZ")], np.float64)
+    right_mm = np.array([float(st["baseline"]), get("TY", True), get("TZ", True)])
+    R, _ = cv2.Rodrigues(rvec)
+    return R, -(R @ right_mm) / 1000.0
+
+
 def rectification_rotation(
     serial: int,
     resolution: str,
@@ -353,33 +403,44 @@ def rectification_rotation(
 ) -> tuple[Any, np.ndarray]:
     """``(left lens, R_lens_rect)`` from ``SN<serial>.conf``.
 
-    ``align`` is an extra rotation vector (rad) the rectified frame is turned
-    by (the ZED SDK's self calibration), as :func:`fit_alignment` returns.
-    Raises :class:`~almond_axol.serve.lidar_color.CalibrationError` or
-    ``OSError`` when the file can't be read.
+    ``R_lens_rect`` is OpenCV's left rectification rotation (``R1`` of
+    ``cv2.stereoRectify``) transposed. It depends on the lenses and the
+    eyes' extrinsics only, not on the size of the rectified image, so it
+    holds for any depth map size. ``align`` is an extra rotation vector
+    (rad) the rectified frame is turned by (the ZED SDK's self calibration),
+    as :func:`fit_alignment` returns. Raises
+    :class:`~almond_axol.serve.lidar_color.CalibrationError` or ``OSError``
+    when the file can't be read.
     """
     import cv2  # noqa: PLC0415
 
-    from .stereo import _cv_lens, read_zed_stereo  # noqa: PLC0415
+    from ..serve.lidar_color import _ZED_DIMS, read_zed_intrinsics  # noqa: PLC0415
 
-    calib = read_zed_stereo(serial, resolution, calib_dir)
-    left, right = calib.left, calib.right
+    folder = Path(calib_dir) if calib_dir else None
+    left = read_zed_intrinsics(serial, resolution, "left", folder)
+    right = read_zed_intrinsics(serial, resolution, "right", folder)
     if not left.width:
-        from ..serve.lidar_color import _ZED_DIMS  # noqa: PLC0415
-
         w, h = _ZED_DIMS[resolution]
         left = type(left)(w, h, left.fx, left.fy, left.cx, left.cy, left.dist)
         right = type(right)(w, h, right.fx, right.fy, right.cx, right.cy, right.dist)
-    k1, d1 = _cv_lens(left)
-    k2, d2 = _cv_lens(right)
+    R_lr, T_lr = _stereo_extrinsics(serial, resolution, folder)
+
+    def cv_lens(lens: Any) -> tuple[np.ndarray, np.ndarray]:
+        k = np.array(
+            [[lens.fx, 0.0, lens.cx], [0.0, lens.fy, lens.cy], [0.0, 0.0, 1.0]]
+        )
+        return k, np.array(lens.dist, np.float64)
+
+    k1, d1 = cv_lens(left)
+    k2, d2 = cv_lens(right)
     r1, *_ = cv2.stereoRectify(
         k1,
         d1,
         k2,
         d2,
         (left.width, left.height),
-        calib.R,
-        calib.T,
+        R_lr,
+        T_lr,
         flags=cv2.CALIB_ZERO_DISPARITY,
         alpha=0,
     )

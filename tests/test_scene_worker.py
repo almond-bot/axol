@@ -1,13 +1,11 @@
-"""The scene worker: engine rules, sim end to end, stereo-shm path, the handle."""
+"""The scene worker: engine rules, sim end to end, depth-shm path, the handle."""
 
 from __future__ import annotations
 
 import threading
 import time
 from collections.abc import Callable
-from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 
@@ -352,7 +350,7 @@ def test_pause_and_a_lost_robot_stop_fusion() -> None:
 
 
 def test_cameras_without_a_frame_in_the_model_are_unavailable() -> None:
-    spec = DepthSourceSpec("left_arm", 7, "ZED X Nano", "stereo-shm", {}, "SVGA")
+    spec = DepthSourceSpec("left_arm", 7, "ZED X Nano", "depth-shm", {}, "SVGA")
     rig = Rig([spec])
     status = rig.engine.status()
     assert status["state"] == "error"
@@ -375,129 +373,116 @@ def test_reset_clears_and_bumps_the_epoch() -> None:
     assert decode_chunk(rig.engine.snapshot(1)[0]).lod == 1
 
 
-# -- the stereo-shm path -------------------------------------------------------------
-
-_SVGA_CONF = """
-[LEFT_CAM_SVGA]
-fx={fx}
-fy={fx}
-cx=479.5
-cy=299.5
-
-[RIGHT_CAM_SVGA]
-fx={fx}
-fy={fx}
-cx=479.5
-cy=299.5
-
-[STEREO]
-Baseline=50.0
-"""
+# -- the depth-shm path --------------------------------------------------------------
 
 
-def test_stereo_pairs_from_shared_memory_reach_the_scene(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fx_full = 480.0 / np.tan(np.radians(50.0))
-    (tmp_path / "SN1234.conf").write_text(_SVGA_CONF.format(fx=fx_full))
-    world = WorldRenderer(tabletop_world())
-    poser = RobotPoser.from_urdf(JELLY)
-    T_cam = poser.base_from(HEAD, lift_raised=1.0)
-    K = pinhole(640, 400, 100.0)
-    shift = np.eye(4)
-    shift[0, 3] = 0.05
-    _d, left = world.render(T_cam, K, 640, 400)
-    _d, right = world.render(T_cam @ shift, K, 640, 400)
-    right = cv2.cvtColor(right, cv2.COLOR_RGB2GRAY)
-    clock = {"now": 0.0}
+class _FakeDepthReader:
+    """A :class:`DepthMapReader` serving one rendered map, a new one each 100 ms.
 
-    class FakeReader:
-        def __init__(self, meta: dict) -> None:
-            assert meta == {"name": "axol-depth-overhead"}
+    ``clock`` drives it: the map taken at each 100 ms tick is readable 30 ms
+    later.
+    """
 
-        def read_latest(self) -> tuple[np.ndarray, np.ndarray, float]:
-            return left, right, round(clock["now"] - 0.08, 1)
+    def __init__(self, depth: np.ndarray, rgb: np.ndarray, K: tuple, clock: dict):
+        self.depth, self.rgb, self.K, self.clock = depth, rgb, K, clock
+        self.seq = 0
 
-        def close(self) -> None:
-            pass
+    def _stamp(self) -> float:
+        return float(np.floor((self.clock["now"] - 0.03) * 10) / 10)
 
-    import almond_axol.video.depth_frames as depth_frames
+    def latest_seq(self) -> int:
+        return round(self._stamp() * 10)
 
-    monkeypatch.setattr(depth_frames, "StereoPairReader", FakeReader)
-    spec = DepthSourceSpec(
-        "overhead",
-        1234,
-        "ZED X Mini",
-        "stereo-shm",
-        {"name": "axol-depth-overhead"},
-        "SVGA",
-    )
-    rig = Rig([spec], backend="sgbm", calib_dir=str(tmp_path), depth_scale=1.0)
-    clock["now"] = rig.now
-    for _ in range(30):
-        rig.run(0.1)
-        clock["now"] = rig.now
-    status = rig.engine.status()
-    # Matched at full size, the floor anchor finds the model's own floor.
-    assert abs(status["floor"]["offsetM"]) < 0.02
-    assert status["backend"] == "sgbm"
-    assert status["cameras"][0]["fps"] > 2
-    hit = rig.engine.pick(*_look_at_table(rig))
-    assert hit is not None
-    assert hit.point[2] == pytest.approx(TABLE_HEIGHT, abs=0.05)
+    def request(self) -> None:
+        pass
+
+    def read_latest(self) -> tuple[np.ndarray, np.ndarray, float]:
+        self.seq = self.latest_seq()
+        return self.depth, self.rgb, self._stamp()
+
+    def close(self) -> None:
+        pass
 
 
-def _pair_rig(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: dict
+def _depth_rig(
+    monkeypatch: pytest.MonkeyPatch, clock: dict, *, size: tuple[int, int] = (960, 600)
 ) -> SceneEngine:
-    """A SceneEngine reading a 10 Hz stereo pair of the tabletop off ``clock``."""
-    fx_full = 480.0 / np.tan(np.radians(50.0))
-    (tmp_path / "SN1234.conf").write_text(_SVGA_CONF.format(fx=fx_full))
+    """A SceneEngine reading 10 Hz neural depth maps of the tabletop off ``clock``."""
     world = WorldRenderer(tabletop_world())
     poser = RobotPoser.from_urdf(JELLY)
     T_cam = poser.base_from(HEAD, lift_raised=1.0)
-    K = pinhole(640, 400, 100.0)
-    shift = np.eye(4)
-    shift[0, 3] = 0.05
-    _d, left = world.render(T_cam, K, 640, 400)
-    _d, right = world.render(T_cam @ shift, K, 640, 400)
-    right = cv2.cvtColor(right, cv2.COLOR_RGB2GRAY)
-
-    class FakeReader:
-        def __init__(self, meta: dict) -> None:
-            pass
-
-        def read_latest(self) -> tuple[np.ndarray, np.ndarray, float]:
-            # A frame every 100 ms, readable 30 ms after it was taken.
-            return left, right, float(np.floor((clock["now"] - 0.03) * 10) / 10)
-
-        def close(self) -> None:
-            pass
+    K = pinhole(*size, 100.0)
+    depth, rgb = world.render(T_cam, K, *size)
 
     import almond_axol.video.depth_frames as depth_frames
 
-    monkeypatch.setattr(depth_frames, "StereoPairReader", FakeReader)
+    monkeypatch.setattr(
+        depth_frames,
+        "DepthMapReader",
+        lambda meta: _FakeDepthReader(depth.astype(np.float32), rgb, K, clock),
+    )
     engine = SceneEngine(
-        poser,
-        EngineOptions(backend="sgbm", calib_dir=str(tmp_path), depth_scale=1.0),
-        lods=(0, 1),
-        clock=lambda: clock["now"],
+        poser, EngineOptions(), lods=(0, 1), clock=lambda: clock["now"]
     )
     spec = DepthSourceSpec(
-        "overhead", 1234, "ZED X Mini", "stereo-shm", {"fps": 10}, "SVGA"
+        "overhead", 1234, "ZED X Mini", "depth-shm", {"fps": 10}, "HD1200"
     )
     engine.set_sources([spec])
     return engine
 
 
+def test_depth_maps_from_shared_memory_reach_the_scene(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    poser = RobotPoser.from_urdf(JELLY)
+    seq = 0
+    for _ in range(300):
+        seq += 1
+        engine.feed(
+            FeedBatch(
+                (JointSample(seq, clock["now"], np.zeros(8), np.zeros(8), 1.0),),
+                (BaseSample(seq, clock["now"], np.eye(4), "fixed", 0),),
+            )
+        )
+        engine.step()
+        engine.take_updates()
+        clock["now"] = round(clock["now"] + 0.01, 3)
+    status = engine.status()
+    assert status["backend"] == "zed-sdk"
+    assert status["cameras"][0]["fps"] > 9
+    assert status["stepMs"] > 0
+    assert status["cameras"][0]["mapSize"] == [960, 600]
+    assert abs(status["floor"]["offsetM"]) < 0.02
+    T = poser.base_from(HEAD, lift_raised=1.0)
+    origin = T[:3, 3]
+    hit = engine.pick(origin, np.array([*BARE_TABLE, TABLE_HEIGHT]) - origin)
+    assert hit is not None
+    assert hit.point[2] == pytest.approx(TABLE_HEIGHT, abs=0.03)
+    engine.close()
+
+
+def test_a_camera_without_neural_depth_says_why() -> None:
+    message = "The neural depth model isn't prepared on this computer."
+    spec = DepthSourceSpec(
+        "overhead", 99, "ZED X Mini", "depth-shm", {"error": message}, "HD1200"
+    )
+    rig = Rig([spec])
+    rig.run(0.5)
+    cam = rig.engine.status()["cameras"][0]
+    assert cam["state"] == "unavailable"
+    assert cam["message"] == message
+
+
 def test_late_jittery_lidar_poses_keep_the_full_frame_rate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Lidar poses: one per 100 ms scan, stamped mid-scan, published 200 ms
     # later, with a few mm of jitter on a parked base. Each frame waits for
     # the pose after it; a newer frame must not take its place.
     clock = {"now": 100.0}
-    engine = _pair_rig(tmp_path, monkeypatch, clock)
+    engine = _depth_rig(monkeypatch, clock)
     rng = np.random.default_rng(0)
     seq, fused, late = 0, 0, []
     for i in range(400):
@@ -543,31 +528,6 @@ def test_frames_fuse_while_driving_at_a_shorter_range() -> None:
     rig.base = lambda t: (np.eye(4), "lidar", 1)
     rig.run(1.0)
     assert cam.fuse_range == pytest.approx(cam.max_range)
-
-
-def test_a_missing_calibration_file_says_so(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    class FakeReader:
-        def __init__(self, meta: dict) -> None:
-            pass
-
-        def read_latest(self) -> tuple[np.ndarray, np.ndarray, float]:
-            return (
-                np.zeros((400, 640, 3), np.uint8),
-                np.zeros((400, 640), np.uint8),
-                round(rig.now - 0.08, 2),
-            )
-
-    import almond_axol.video.depth_frames as depth_frames
-
-    monkeypatch.setattr(depth_frames, "StereoPairReader", FakeReader)
-    spec = DepthSourceSpec("overhead", 99, "ZED X Mini", "stereo-shm", {}, "SVGA")
-    rig = Rig([spec], calib_dir=str(tmp_path))
-    rig.run(0.5)
-    cam = rig.engine.status()["cameras"][0]
-    assert cam["state"] == "unavailable"
-    assert cam["message"] == worker_mod.CALIBRATION_FAILED
 
 
 # -- batches and the handle ---------------------------------------------------------
@@ -662,7 +622,7 @@ def test_the_handle_runs_the_worker(mode: str) -> None:
         handle.start(
             [
                 sim_spec("overhead", world="tabletop"),
-                DepthSourceSpec("left_arm", 7, "ZED X Nano", "stereo-shm", {}, "SVGA"),
+                DepthSourceSpec("left_arm", 7, "ZED X Nano", "depth-shm", {}, "SVGA"),
             ]
         )
         assert sum(decode_chunk(m).n for m in handle.snapshot()) >= voxels * 0.9
