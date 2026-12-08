@@ -24,6 +24,10 @@
  * a position on the fitted surface rather than at its cell's centre (at most
  * half a cell along the normal), and a color blended with its neighbours'.
  * The renderer draws it as a disc facing the normal (`lib/scene-splat.ts`).
+ * With `mesh` on, each fitted chunk also gets triangles between its cells
+ * (`lib/scene-mesh.ts`) in `indices`, six per point in a range parallel to
+ * the points, and `meshed` marks the points inside a sheet, whose discs
+ * the renderer hides.
  * A new chunk shows its raw cells until its fit arrives. A changed chunk
  * keeps showing its last fit until the new one arrives, so live chunks never
  * flash back to raw cells. The fit looks into the neighbouring chunks, so
@@ -41,6 +45,7 @@ import {
 } from "@/lib/scene-protocol"
 import { MAX_GRADIENT, type SurfaceFitter, type SurfaceResult } from "@/lib/scene-surface"
 import { surfaceFitter } from "@/lib/scene-surface-worker"
+import { MESH_INDICES_PER_CELL, meshCells } from "@/lib/scene-mesh"
 
 /** Where a parked point sits. The shader drops anything beyond {@link PARK_LIMIT}. */
 export const PARK = 1e9
@@ -136,6 +141,14 @@ export class SceneCloud {
    * scaled so 127 is `MAX_GRADIENT` (0-255 per cell), see `lib/scene-surface.ts`.
    */
   readonly gradients: Int8Array
+  /**
+   * Triangles between fitted points (with `mesh` on, else empty): each
+   * slot's points `[start, start + capacity)` own indices
+   * `[6 start, 6 (start + capacity))`, unused ones a degenerate triangle.
+   */
+  readonly indices: Uint32Array
+  /** 1 for a point inside a triangle sheet (its disc hides), else 0. */
+  readonly meshed: Uint8Array
   /** Points `[0, used)` may be drawn; parked points among them are dropped. */
   used = 0
   /** Live (not parked) points. */
@@ -172,7 +185,8 @@ export class SceneCloud {
   constructor(
     capacity = PANEL_POINT_BUDGET,
     now: () => number = () => performance.now(),
-    fitter: SurfaceFitter = surfaceFitter()
+    fitter: SurfaceFitter = surfaceFitter(),
+    options: { mesh?: boolean } = {}
   ) {
     this.capacity = capacity
     this.positions = new Float32Array(capacity * 3).fill(PARK)
@@ -181,6 +195,8 @@ export class SceneCloud {
     this.levels = new Uint8Array(capacity).fill(levelCode(0))
     this.normals = new Int8Array(capacity * 3)
     this.gradients = new Int8Array(capacity * 3)
+    this.indices = new Uint32Array(options.mesh ? capacity * MESH_INDICES_PER_CELL : 0)
+    this.meshed = new Uint8Array(capacity)
     this.now = now
     this.fitter = fitter
     fitter.onResults = (results) => {
@@ -473,7 +489,40 @@ export class SceneCloud {
     }
     normals.fill(0, start * 3, (start + count) * 3)
     gradients.fill(0, start * 3, (start + count) * 3)
+    this.clearMesh(slot)
     this.showCommon(slot)
+  }
+
+  /** No triangles and no hidden discs for a slot. */
+  private clearMesh(slot: Slot) {
+    this.meshed.fill(0, slot.start, slot.start + slot.capacity)
+    if (!this.indices.length) return
+    const k = MESH_INDICES_PER_CELL
+    this.indices.fill(slot.start, slot.start * k, (slot.start + slot.capacity) * k)
+    this.markDirty(slot.start, slot.start + slot.capacity)
+  }
+
+  /** Triangulate a slot's fitted points (see `lib/scene-mesh.ts`). */
+  private buildMesh(slot: Slot) {
+    if (!this.indices.length) return
+    const k = MESH_INDICES_PER_CELL
+    const { start, count, capacity } = slot
+    const out = this.indices
+    const n = meshCells(
+      slot.idx,
+      count,
+      slot.side,
+      this.normals,
+      start * 3,
+      out,
+      start * k,
+      this.meshed,
+      start
+    )
+    for (let i = start * k; i < start * k + n; i++) out[i] += start
+    out.fill(start, start * k + n, (start + capacity) * k)
+    this.meshed.fill(0, start + count, start + capacity)
+    this.markDirty(start, start + capacity)
   }
 
   /** Write a slot's seen times and levels, park what it no longer fills, mark it for upload. */
@@ -524,6 +573,7 @@ export class SceneCloud {
         gradients[o + 1] = Math.round(fg[i * 3 + 1] * gs)
         gradients[o + 2] = Math.round(fg[i * 3 + 2] * gs)
       }
+      this.buildMesh(slot)
       this.showCommon(slot)
       any = true
     }
@@ -547,6 +597,7 @@ export class SceneCloud {
 
   private release(slot: Slot) {
     this.fitter.remove(slot.key)
+    this.clearMesh(slot)
     this.positions.fill(PARK, slot.start * 3, (slot.start + slot.shown) * 3)
     this.markDirty(slot.start, slot.start + slot.shown)
     this.count -= slot.count
@@ -649,6 +700,13 @@ export class SceneCloud {
         this.gradients.copyWithin(at * 3, slot.start * 3, (slot.start + slot.shown) * 3)
         this.seen.copyWithin(at, slot.start, slot.start + slot.shown)
         this.levels.copyWithin(at, slot.start, slot.start + slot.shown)
+        this.meshed.copyWithin(at, slot.start, slot.start + slot.capacity)
+        if (this.indices.length) {
+          const k = MESH_INDICES_PER_CELL
+          this.indices.copyWithin(at * k, slot.start * k, (slot.start + slot.capacity) * k)
+          const shift = at - slot.start
+          for (let i = at * k; i < (at + slot.capacity) * k; i++) this.indices[i] += shift
+        }
         slot.start = at
       }
       this.positions.fill(PARK, (at + slot.shown) * 3, (at + slot.capacity) * 3)

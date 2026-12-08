@@ -111,7 +111,15 @@ function ScenePoints({
   })
 
   return (
-    <points geometry={gpu.geometry} material={gpu.material} frustumCulled={false} renderOrder={1} />
+    <>
+      <points
+        geometry={gpu.geometry}
+        material={gpu.material}
+        frustumCulled={false}
+        renderOrder={1}
+      />
+      {gpu.mesh && <primitive object={gpu.mesh} renderOrder={1} />}
+    </>
   )
 }
 

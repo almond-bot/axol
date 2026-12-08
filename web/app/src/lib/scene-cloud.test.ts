@@ -231,6 +231,42 @@ describe("SceneCloud", () => {
     expect(cloud.normals[128 * 3 + 1]).toBe(127)
   })
 
+  it("meshes fitted chunks and keeps the triangles with their points", () => {
+    const fitter = new LaterFitter()
+    const cloud = new SceneCloud(512, undefined, fitter, { mesh: true })
+    // Triangles (not degenerate) among the indices of points [start, start + n).
+    const tris = (start: number, n: number) => {
+      let count = 0
+      for (let i = start * 6; i < (start + n) * 6; i += 3)
+        if (cloud.indices[i] !== cloud.indices[i + 1]) count++
+      return count
+    }
+    const within = (start: number, n: number, lo: number, hi: number) =>
+      cloud.indices.slice(start * 6, (start + n) * 6).every((v) => v >= lo && v < hi)
+    for (let i = 0; i < 4; i++) cloud.apply(mk({ key: [i, 0, 0], n: 100 }))
+    // Raw cells: no triangles, every disc shows.
+    expect(tris(0, 512)).toBe(0)
+    expect(cloud.meshed.every((v) => v === 0)).toBe(true)
+    // A floor's fit: rows of 32 cells, joined into quads.
+    fitter.answer(fitter.jobs[3], [0, 0, 1], 0, [4, 4, 4])
+    const n3 = tris(384, 128)
+    expect(n3).toBeGreaterThan(100)
+    expect(within(384, 128, 384, 484)).toBe(true)
+    expect(cloud.meshed.slice(384, 484).some((v) => v === 1)).toBe(true)
+    // A compaction slides them down with their points (chunk 3: 384 to 128).
+    cloud.apply(mk({ key: [0, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 2 }))
+    cloud.apply(mk({ key: [2, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 2 }))
+    cloud.apply(mk({ key: [9, 0, 0], n: 200 }))
+    expect(tris(128, 128)).toBe(n3)
+    expect(within(128, 128, 128, 228)).toBe(true)
+    // A deleted chunk's triangles and hidden discs go with it.
+    cloud.apply(mk({ key: [3, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 3 }))
+    expect(tris(128, 128)).toBe(0)
+    expect(cloud.meshed.slice(128, 256).every((v) => v === 0)).toBe(true)
+    // Without mesh, no index buffer at all.
+    expect(new SceneCloud(64).indices.length).toBe(0)
+  })
+
   it("fits in this thread without a worker, and refits neighbours on settle", () => {
     const cloud = new SceneCloud(20_000, undefined, new SurfaceModel())
     // A floor at z = 0 across two chunks: 32 x 32 cells each.

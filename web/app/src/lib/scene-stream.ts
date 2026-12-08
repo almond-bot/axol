@@ -365,7 +365,11 @@ export function sceneSocketUrl(): string {
  */
 export function useSceneStream(enabled: boolean, capacity = PANEL_POINT_BUDGET) {
   const stream = useMemo(
-    () => new SceneStream({ url: sceneSocketUrl(), cloud: new SceneCloud(capacity) }),
+    () =>
+      new SceneStream({
+        url: sceneSocketUrl(),
+        cloud: new SceneCloud(capacity, undefined, undefined, { mesh: true }),
+      }),
     [capacity]
   )
   useEffect(() => {
