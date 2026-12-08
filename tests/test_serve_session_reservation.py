@@ -354,6 +354,9 @@ class _Runner:
     def holder(self) -> str | None:
         return self.held_by
 
+    def hardware_cleanup_lockout(self) -> bool:
+        return False
+
     def start(
         self,
         command: str,
@@ -594,6 +597,75 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
         runner.held_by = "The agent"
         with self.assertRaisesRegex(RuntimeError, "The agent is using the robot"):
             await asyncio.to_thread(hardware.claim)
+
+    def _agent_hardware(self, runner: _Runner, robot: _Robot) -> Any:
+        holders: list[Any] = []
+        register = app_module.register_agent_routes
+
+        def capture(app: Any, services: dict[str, Any]) -> Any:
+            holders.append(register(app, services))
+            return holders[-1]
+
+        with patch.object(app_module, "register_agent_routes", side_effect=capture):
+            app = _test_app(_Manager(), runner, robot)
+        hardware = holders[0].services["robot_hardware"]
+        hardware.loop = asyncio.get_running_loop()
+        return app, hardware
+
+    async def test_the_agent_connects_arms_that_are_down(self) -> None:
+        robot = _Robot(state="disconnected", last_ping=None)
+        runner = _Runner()
+        held: list[Any] = []
+        runner.robot_config = lambda args: "config"  # type: ignore[attr-defined]
+        runner.hold_hardware = (  # type: ignore[attr-defined]
+            lambda label, robot, on_lost: held.append((label, robot)) or "hold"
+        )
+        _app, hardware = self._agent_hardware(runner, robot)
+        with (
+            patch.object(
+                app_module,
+                "_list_can_interfaces",
+                return_value=[
+                    {"name": "can-left", "up": True},
+                    {"name": "can-right", "up": True},
+                ],
+            ),
+            patch.object(app_module, "_attached_hub_state", return_value=_hub_state()),
+        ):
+            claimed = await asyncio.to_thread(hardware.claim)
+
+        self.assertEqual(robot.connects, 1)
+        self.assertEqual(claimed, ("hold", "config"))
+        self.assertEqual(held, [("The agent", True)])
+
+    async def test_the_agent_leaves_arms_the_operator_disconnected(self) -> None:
+        robot = _Robot(channels=("can-left", "can-right"), profile="axol")
+        app, hardware = self._agent_hardware(_Runner(), robot)
+        transport = httpx.ASGITransport(app=app)
+        with (
+            patch.object(
+                app_module,
+                "_list_can_interfaces",
+                return_value=[
+                    {"name": "can-left", "up": True},
+                    {"name": "can-right", "up": True},
+                ],
+            ),
+            patch.object(app_module, "_attached_hub_state", return_value=_hub_state()),
+        ):
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                await client.post("/api/robot/disconnect")
+            with self.assertRaises(RuntimeError) as caught:
+                await asyncio.to_thread(hardware.claim)
+
+        self.assertEqual(
+            str(caught.exception),
+            "The arms were disconnected on the control panel. Connect them on the "
+            "Devices page, then try again.",
+        )
+        self.assertEqual(robot.connects, 0)
 
     async def test_can_inventory_reports_configured_profile_presence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

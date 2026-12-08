@@ -3810,8 +3810,48 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 raise RuntimeError("The control panel server is still starting.")
             return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
 
+        def _needs_arms(self) -> bool:
+            cmd = COMMANDS["teleop"]
+            args = normalize_boolean_args(
+                "teleop",
+                settings.merged_args("teleop", {"sim": False, "mantis": False}),
+            )
+            flags = {
+                flag: flag_value(args.get(flag), flag_default(cmd, flag))
+                for flag in safety_flags(cmd)
+            }
+            return not is_robot_free(cmd, flags)
+
+        async def _connect_arms(self) -> None:
+            """Connect the idle arm link if it is down, as the control panel
+            does when it opens: an automatic connect checks the motors
+            without torque, and leaves alone arms the operator disconnected."""
+            if robot.status().get("state") == "connected":
+                return
+            result = await robot_connect(RobotConnectRequest(automatic=True))
+            if not isinstance(result, JSONResponse):
+                return
+            error = str(json.loads(bytes(result.body)).get("error") or "")
+            if "manual disconnect" in error:
+                raise RuntimeError(
+                    "The arms were disconnected on the control panel. Connect them "
+                    "on the Devices page, then try again."
+                )
+            raise RuntimeError(
+                f"The arms did not connect ({error}). Check them on the Devices "
+                "page, then try again."
+            )
+
         async def _claim(self, on_lost: Any) -> tuple[Any, Any]:
             cmd = COMMANDS["teleop"]
+            holder = runner.holder()
+            if holder is not None:
+                raise RuntimeError(held_text(holder))
+            reason = self.busy()
+            if reason is not None:
+                raise RuntimeError(reason)
+            if self._needs_arms():
+                await self._connect_arms()
             async with camera_reservation, session_launch_reservation:
                 holder = runner.holder()
                 if holder is not None:
