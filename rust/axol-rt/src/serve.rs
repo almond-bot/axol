@@ -349,6 +349,13 @@ const LIMP_KD: f64 = 0.25;
 /// absolute sleep. The rest is valid reply time; the old 80% window discarded
 /// delayed USB-CAN replies despite there still being cycle headroom.
 const REPLY_GUARD: Duration = Duration::from_micros(150);
+/// Spacing of the temperature lane's 0x9C status reads (one MyActuator motor
+/// per read, round-robin). MIT feedback carries no temperature, so without
+/// these reads nothing on the wire reports a MyActuator joint's temperature
+/// while the core runs, and the serve link's passive observer (which decodes
+/// the 0x9C replies) has nothing to chart. Five joints at 200 ms each come
+/// round about once a second, the serve link's own idle sweep rate.
+const TEMP_READ_INTERVAL: Duration = Duration::from_millis(200);
 /// A tick starting more than this far past its deadline is phase-degraded. Its
 /// host damping is suppressed even when feedback itself is fresh.
 const LATE_TICK: Duration = Duration::from_micros(500);
@@ -3579,6 +3586,17 @@ fn bus_loop(
                 .join(", ")
         );
     }
+    // Temperature lane (see `TEMP_READ_INTERVAL`): every MyActuator motor. The
+    // replies are not waited for: they land on 0x240 + id with 0x9C in byte
+    // 0, which the reply loop below drops without counting as a sample.
+    let temp_lane: Vec<usize> = motors
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.vendor == Vendor::MyActuator)
+        .map(|(i, _)| i)
+        .collect();
+    let mut temp_turn: usize = 0;
+    let mut next_temp_read = Instant::now() + TEMP_READ_INTERVAL;
     // Which motors this tick tried to command (a thinned motor's off-tick
     // is not a missed reply; a dropped send still is).
     let mut attempted = vec![false; motors.len()];
@@ -4447,6 +4465,20 @@ fn bus_loop(
                 )? {
                     enc2_wait = true;
                 }
+            }
+
+            // Temperature lane: one 0x9C status read every TEMP_READ_INTERVAL,
+            // sent behind this tick's commands so it never delays them.
+            if !temp_lane.is_empty() && began >= next_temp_read {
+                next_temp_read = began + TEMP_READ_INTERVAL;
+                let idx = temp_lane[temp_turn % temp_lane.len()];
+                temp_turn = temp_turn.wrapping_add(1);
+                let _ = guarded_send(
+                    &sock,
+                    proto::MA_REQ + motors[idx].id as u16,
+                    &proto::ma_cmd(proto::MA_MOTOR_STATUS_2),
+                    &mut enobufs_since,
+                )?;
             }
 
             // Collect replies. The
