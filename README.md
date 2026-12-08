@@ -177,6 +177,7 @@ Each operation can be driven from the web control panel or the CLI:
 - [`diag.teleop-jitter`](https://docs.almond.bot/cli/diag-teleop-jitter)
 - [`diag.offline`](https://docs.almond.bot/cli/diag-offline)
 - [`diag.lift-cycle`](https://docs.almond.bot/cli/diag-lift-cycle)
+- [`diag.base-cycle`](https://docs.almond.bot/cli/diag-base-cycle) — drive Jelly and its lift through repeated moves
 - [`diag.zed-cable`](https://docs.almond.bot/cli/diag-zed-cable)
 - [`motor.set-can-id`](https://docs.almond.bot/cli/motor-set-can-id)
 - [`motor.set-zero-pos`](https://docs.almond.bot/cli/motor-set-zero-pos)

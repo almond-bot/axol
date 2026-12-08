@@ -37,13 +37,13 @@ from .checks import (
     Rig,
     arm_accuracy,
     camera_errors,
-    fit_stereo,
-    stereo_change,
     cross_camera,
+    fit_stereo,
     intrinsics_validation,
     judge,
     lens_errors,
     placements,
+    stereo_change,
     view_counts,
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
