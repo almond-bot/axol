@@ -1415,6 +1415,14 @@ def _run(
     )
     robot = AxolRobot(cfg.robot_config, **robot_options)
     teleop = DaggerVRTeleop(cfg.teleop_config)
+    # DaggerVRTeleop has resolved the Axol version its IK runs. The arms are
+    # built at connect, so they clip commands to the same version's joint
+    # limits.
+    teleop_model = getattr(
+        getattr(cfg.teleop_config, "kinematics_config", None), "robot_model", None
+    )
+    if isinstance(cfg.robot_config, AxolRobotConfig) and teleop_model is not None:
+        cfg.robot_config.axol_config.robot_model = teleop_model
     teleop.set_hold_to_intervene(cfg.hold_to_intervene)
     from ..recording.datasets import (
         dataset_features_for_robot,

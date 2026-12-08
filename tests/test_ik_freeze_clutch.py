@@ -277,7 +277,10 @@ class FreezeClutchStepTest(unittest.TestCase):
         right_snap_ctrl = tuple(value.copy() for value in worker._snap_ctrl["right"])
         right_snap_fk = tuple(value.copy() for value in worker._snap_fk["right"])
         right_posture = worker._solver.posture_pose[7:].copy()
+        # Elbows bent, as in teleop: one at straight would be walked back to
+        # the bent side (IKWorker._keep_elbows_bent) and never look stalled.
         q0 = np.zeros(14, np.float32)
+        q0[3], q0[10] = 0.5, -0.5
 
         with patch(
             "almond_axol.teleop.worker.time.monotonic", side_effect=(20.0, 20.51)
