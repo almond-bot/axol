@@ -24,7 +24,7 @@ Every chat runs in one of two modes. Pick it with the **Sim** and **Robot** swit
 | Mode | What the agent drives | What it asks before |
 |---|---|---|
 | **Sim** | A simulated Axol in a 3D room on the **Sim** tab | Changing the robot's settings, and controlling another service |
-| **Robot** | The real Axol, which the agent starts when a request needs it | Every motion, every settings change and any code it runs |
+| **Robot** | The real Axol, which the agent turns on when a task needs it | Turning the robot on and off, every motion, every settings change and any code it runs |
 
 Start in sim. Try a task there, let the agent save it as a skill, then run the skill on the robot.
 
@@ -32,18 +32,30 @@ In sim, arm moves go around everything in the world: the table, the items on it,
 
 ### Use the real robot
 
+The agent drives the robot itself. No operation has to run on the control panel.
+
 1. On the **Agent** page, switch the chat to **Robot** and confirm.
-2. Send a request. If the robot isn't running, the agent starts it. The chat shows **Starting the robot** until the arms connect.
-3. Stay next to the robot with the stop in reach.
+2. Send a request. The robot starts off, so the agent asks to turn it on first.
+3. Press **Allow**. The motors hold the arms where they are, Jelly connects and the cameras open. The chat shows **Turning on the robot** until the arms answer.
+4. Stay next to the robot with the stop in reach.
 
-The agent drives the robot with the same controls as the **Teleop** page, and their safety applies:
+While the agent has the robot on, the control panel can't start an operation. Press **Turn off robot** on the **Agent** page to give it back. The arms move to rest, then the motors turn off.
 
-- Arm moves keep clear of Axol's body and the other arm. They don't know where the table is, so watch every move.
-- The base stops for obstacles and for the E-Stop. It drives at half speed under the agent, and one drive to a goal covers at most 2 m.
+The robot also turns off by itself in these cases:
 
-If **Teleop** is already running, the agent uses it. If another operation is running, the chat says which one. Stop it on the control panel, then send the request again.
+- No chat has used it for 10 minutes.
+- You switch the last **Robot** chat back to **Sim**.
+- Motor power goes away, for example when you press the E-Stop.
 
-The agent stops the robot it started when you switch the chat back to **Sim**, or when no chat has used it for 10 minutes. Stopping returns the arms to rest first.
+If something keeps the robot from turning on, such as a running operation or a motor fault, the chat says what it is. Fix it on the control panel, then send the request again.
+
+### Obstacles on the robot
+
+Before each arm move, the agent looks with the head camera's depth. The table, what stands on it and anything else in reach become boxes that the arms go around. The arms also keep clear of Axol's body and the other arm. The item the gripper reaches for is not an obstacle for that move.
+
+- The head camera sees only what faces it. Something behind another item, or hidden by an arm, can be missed. Watch every move.
+- When the head camera gives no depth, arm moves avoid only Axol itself, and the chat says so. Check the head camera under **Settings**, then **Cameras**.
+- On Jelly with a lidar, the base stops for anything in its way. Without a lidar, nothing watches the way, so the agent drives in short steps. The base drives at half speed under the agent, and one drive to a goal covers at most 2 m.
 
 ### Stop the agent
 

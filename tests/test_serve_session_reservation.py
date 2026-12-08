@@ -346,9 +346,13 @@ class _Runner:
         self.running = running
         self.session: Session | None = None
         self.starts = 0
+        self.held_by: str | None = None
 
     def is_running(self) -> bool:
         return self.running
+
+    def holder(self) -> str | None:
+        return self.held_by
 
     def start(
         self,
@@ -548,6 +552,48 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 409)
         self.assertIn("setup or diagnostics session", response.json()["error"])
         self.assertEqual(runner.starts, 0)
+
+    async def test_operation_refuses_while_the_agent_holds_the_robot(self) -> None:
+        runner = _Runner()
+        runner.held_by = "The agent"
+        async with await self._client(_Manager(), runner) as client:
+            response = await client.post(
+                "/api/op/start", json={"op": "teleop", "args": {"sim": True}}
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json()["error"],
+            "The agent is using the robot. Press Turn off robot on the Agent page, "
+            "then try again.",
+        )
+        self.assertEqual(runner.starts, 0)
+
+    async def test_the_agent_cannot_take_the_robot_from_an_operation(self) -> None:
+        holders: list[Any] = []
+        register = app_module.register_agent_routes
+
+        def capture(app: Any, services: dict[str, Any]) -> Any:
+            holders.append(register(app, services))
+            return holders[-1]
+
+        runner = _Runner(running=True)
+        runner.session = Session("teleop", {})
+        runner.session.status = "running"
+        with patch.object(app_module, "register_agent_routes", side_effect=capture):
+            _test_app(_Manager(), runner)
+        hardware = holders[0].services["robot_hardware"]
+        hardware.loop = asyncio.get_running_loop()
+
+        busy = "Teleop is running on the robot. Stop it on the control panel, then try again."
+        self.assertEqual(hardware.busy(), busy)
+        with self.assertRaises(RuntimeError) as caught:
+            await asyncio.to_thread(hardware.claim)
+        self.assertEqual(str(caught.exception), busy)
+
+        runner.held_by = "The agent"
+        with self.assertRaisesRegex(RuntimeError, "The agent is using the robot"):
+            await asyncio.to_thread(hardware.claim)
 
     async def test_can_inventory_reports_configured_profile_presence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

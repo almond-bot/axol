@@ -1,9 +1,9 @@
-"""Tests for how the agent reaches the real robot (:mod:`almond_axol.agent.live`).
+"""The agent's real robot (:mod:`almond_axol.agent.live`), without hardware.
 
-The agent needs no operation running: :meth:`LiveRobot.connect` starts
-Teleop through the control panel's robot control, waits for the arms and
-stops it again when no chat needs the robot. A fake control stands in for
-the operation runner, and a fake Teleop command target for the arbiter.
+The robot is lent by a fake ``robot_hardware`` service and driven by a real
+jog session on the simulated arms (:class:`~almond_axol.jog.backends.SimBackend`)
+with the real arm planner. The head camera's depth comes from the sim's
+tabletop world, so obstacle avoidance runs on a realistic picture.
 """
 
 from __future__ import annotations
@@ -11,303 +11,468 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from almond_axol.agent import live as live_module
-from almond_axol.agent.live import IDLE, STARTING, LiveRobot
-from almond_axol.agent.robot import RobotError, Stopped
-from tests.agent_fakes import wait_for
+import numpy as np
+
+from almond_axol.agent import live as live_mod
+from almond_axol.agent.hardware import HEAD_CAMERA, OFF, ON, RobotDriver
+from almond_axol.agent.live import (
+    BLIND,
+    IDLE,
+    IS_OFF,
+    NO_HARDWARE,
+    TURNING_ON,
+    LiveRobot,
+    _BaseGuard,
+)
+from almond_axol.agent.robot import RobotError, Stopped, top_down_quaternion
+
+_SHARED: dict[str, Any] = {}
 
 
-class FakeTeleop:
-    """Teleop's command target, as far as connecting goes."""
+def setUpModule() -> None:
+    from almond_axol.agent.sim import SimRobot
 
-    def __init__(self, ready: bool = True) -> None:
-        self.ready = ready
-        self.cancelled = 0
-
-    def state(self) -> dict[str, Any]:
-        return {
-            "ready": self.ready,
-            "mode": "hardware",
-            "hasArms": True,
-            "base": None,
-            "lift": None,
-            "owner": None,
-        }
-
-    def cancel(self) -> bool:
-        self.cancelled += 1
-        return True
-
-    def release(self, source: str = "page") -> None:
-        pass
+    sim = SimRobot("tabletop", realtime=False)
+    sim.start()
+    _SHARED["sim"] = sim
+    _SHARED["planner"] = sim.controller.planner
+    _SHARED["frame"] = sim.capture(HEAD_CAMERA)
+    table = sim.world.object("table")
+    top = np.append(np.asarray(table.position, float), 1.0)
+    top[2] += table.size[2]  # the position is the table's base
+    _SHARED["table_top"] = float((np.linalg.inv(sim.t_world_torso()) @ top)[2])
 
 
-class FakeControl:
-    """The control panel's robot control: one operation at a time."""
+def tearDownModule() -> None:
+    sim = _SHARED.pop("sim", None)
+    if sim is not None:
+        sim.close()
+
+
+def _planner() -> Any:
+    return _SHARED["planner"]
+
+
+def _wait(predicate: Any, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class FakeHardware:
+    """The control panel's ``robot_hardware`` service."""
 
     def __init__(
         self,
         *,
-        ready_after: float = 0.05,
-        fail: str | None = None,
-        dies: str | None = None,
+        busy: str | None = None,
+        refuse: str | None = None,
+        release_message: str | None = None,
     ) -> None:
-        self.ready_after = ready_after
-        self.fail = fail
-        self.dies = dies
-        self.op: dict[str, Any] | None = None
-        self.teleop: FakeTeleop | None = None
-        self.started: list[str] = []
-        self.stopped: list[str] = []
-        self.results: dict[str, dict[str, Any]] = {}
+        self.busy_text = busy
+        self.refuse = refuse
+        self.release_message = release_message
+        self.claims = 0
+        self.released: list[bool] = []
+        self.on_lost: Any = None
 
-    def session(self) -> FakeTeleop | None:
-        return self.teleop
+    def busy(self) -> str | None:
+        return self.busy_text
 
-    def current(self) -> dict[str, Any] | None:
-        return self.op
+    def claim(self, on_lost: Any) -> tuple[Any, Any]:
+        if self.refuse:
+            raise RuntimeError(self.refuse)
+        self.claims += 1
+        self.on_lost = on_lost
+        return object(), SimpleNamespace(cameras={HEAD_CAMERA: {}})
 
-    def result(self, op_id: str) -> dict[str, Any] | None:
-        return self.results.get(op_id)
-
-    def start(self) -> dict[str, Any]:
-        if self.fail:
-            raise RuntimeError(self.fail)
-        op_id = f"op{len(self.started) + 1}"
-        self.started.append(op_id)
-        self.op = {"id": op_id, "op": "teleop", "label": "Teleop", "status": "starting"}
-
-        def come_up() -> None:
-            time.sleep(self.ready_after)
-            if self.op is None or self.op["id"] != op_id:
-                return
-            if self.dies:
-                self.op = None
-                self.results[op_id] = {"status": "error", "error": self.dies}
-                return
-            self.teleop = FakeTeleop()
-
-        threading.Thread(target=come_up, daemon=True).start()
-        return {"id": op_id, "status": "starting"}
-
-    def stop(self, op_id: str) -> None:
-        self.stopped.append(op_id)
-        if self.op is not None and self.op["id"] == op_id:
-            self.op = None
-            self.teleop = None
+    def release(self, hold: Any, *, cleanup_uncertain: bool = False) -> str | None:
+        self.released.append(cleanup_uncertain)
+        return self.release_message
 
 
-def _robot(control: FakeControl, **kwargs: Any) -> LiveRobot:
-    return LiveRobot(session_getter=control.session, control=control, **kwargs)
+class FakeCameras:
+    """The cameras set to stream, with the sim's head camera picture."""
+
+    def __init__(self, frame: Any = None, depth_error: str | None = None) -> None:
+        self.slots = [HEAD_CAMERA]
+        self.opened = True
+        self.error = None
+        self.frame = frame
+        self.no_depth = depth_error
+        self.reads = 0
+        self.closed = False
+
+    def wait(self, timeout: float = 0.0, cancel: Any = None) -> None:
+        return None
+
+    def depth_error(self, slot: str) -> str | None:
+        if slot != HEAD_CAMERA:
+            return f"The {slot} camera gives no depth."
+        return self.no_depth
+
+    def read_depth(self, slot: str, cancel: Any = None) -> Any:
+        self.reads += 1
+        if self.no_depth:
+            raise RobotError(self.no_depth)
+        frame = self.frame
+        return np.array(frame.depth, copy=True), frame.rgb, frame.K
+
+    def preview(self) -> Any:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
 
 
-class ConnectTest(unittest.TestCase):
-    def test_connect_starts_teleop_and_waits_for_the_arms(self) -> None:
-        control = FakeControl()
-        robot = _robot(control)
-        self.assertEqual(
-            robot.status(), {"connected": False, "starting": False, "message": IDLE}
-        )
+class FakePoser:
+    """Poses the head camera where the sim's head camera is."""
+
+    def __init__(self, T_torso_cam: np.ndarray) -> None:
+        self.T = np.asarray(T_torso_cam, float)
+
+    def has_link(self, link: str) -> bool:
+        return True
+
+    def base_from(self, link: str, *_: Any) -> np.ndarray:
+        return self.T if link == live_mod.CAMERA_LINKS[HEAD_CAMERA] else np.eye(4)
+
+    def robot_mask(self, depth: np.ndarray, *_: Any, **__: Any) -> np.ndarray:
+        return np.zeros(depth.shape, bool)
+
+
+def _session(cfg: Any, planner_gate: threading.Event | None = None) -> Any:
+    from almond_axol.jog.backends import SimBackend
+    from almond_axol.jog.session import JogSession
+
+    def planner() -> Any:
+        if planner_gate is not None:
+            planner_gate.wait(10)
+        return _planner()
+
+    return JogSession(SimBackend("mobile"), planner, rate=200.0)
+
+
+def _robot(
+    hardware: FakeHardware | None = None,
+    *,
+    cameras: FakeCameras | None = None,
+    session_factory: Any = _session,
+    **kwargs: Any,
+) -> LiveRobot:
+    hardware = hardware or FakeHardware()
+    driver = RobotDriver(
+        hardware,
+        session_factory=session_factory,
+        cameras_factory=(lambda cfg: cameras) if cameras is not None else None,
+        realtime=False,
+    )
+    kwargs.setdefault("poser", FakePoser(_SHARED["frame"].T_torso_cam))
+    robot = LiveRobot(driver=driver, **kwargs)
+    return robot
+
+
+class _LiveCase(unittest.TestCase):
+    def turn_on(self, robot: LiveRobot, **kwargs: Any) -> dict[str, Any]:
+        self.addCleanup(robot.release)
+        return robot.enable(**kwargs)
+
+
+class OnOffTest(_LiveCase):
+    def test_the_robot_starts_off_and_says_how_to_turn_it_on(self) -> None:
+        hardware = FakeHardware()
+        robot = _robot(hardware)
+        self.assertEqual(robot.status(), {"on": False, "state": OFF, "message": IDLE})
+        self.assertFalse(robot.state()["on"])
+        info = robot.info()
+        self.assertFalse(info["on"])
+        self.assertEqual(info["message"], IS_OFF)
+        with self.assertRaises(RobotError) as caught:
+            robot.move_tip("left", [0.4, 0.2, 0.1])
+        self.assertEqual(str(caught.exception), IS_OFF)
+        self.assertEqual(hardware.claims, 0)
+
+    def test_turning_on_holds_the_arms_and_turning_off_gives_the_robot_back(
+        self,
+    ) -> None:
+        hardware = FakeHardware()
+        cameras = FakeCameras(_SHARED["frame"])
+        robot = _robot(hardware, cameras=cameras)
         notes: list[str] = []
-        robot.connect(notify=notes.append)
-        self.assertEqual(control.started, ["op1"])
-        self.assertEqual(notes, [STARTING])
-        self.assertTrue(robot.ready())
-        status = robot.status()
-        self.assertTrue(status["connected"])
-        self.assertTrue(status["startedByAgent"])
-
-        # Connecting again uses what runs.
-        robot.connect(notify=notes.append)
-        self.assertEqual(control.started, ["op1"])
-        self.assertEqual(notes, [STARTING])
-
-        robot.release()
-        self.assertEqual(control.stopped, ["op1"])
-        self.assertFalse(robot.status()["connected"])
-        robot.release()
-        self.assertEqual(control.stopped, ["op1"])
-
-    def test_a_teleop_someone_else_started_is_used_and_left_running(self) -> None:
-        control = FakeControl()
-        control.op = {
-            "id": "panel",
-            "op": "teleop",
-            "label": "Teleop",
-            "status": "running",
-        }
-        control.teleop = FakeTeleop()
-        robot = _robot(control)
-        robot.connect()
-        self.assertEqual(control.started, [])
-        self.assertFalse(robot.status()["startedByAgent"])
-        robot.release()
-        self.assertEqual(control.stopped, [])
-
-    def test_a_starting_teleop_is_waited_for(self) -> None:
-        control = FakeControl()
-        control.op = {
-            "id": "panel",
-            "op": "teleop",
-            "label": "Teleop",
-            "status": "starting",
-        }
-        teleop = FakeTeleop(ready=False)
-        control.teleop = teleop
-        robot = _robot(control)
-        self.assertTrue(robot.status()["starting"])
-        threading.Timer(0.1, lambda: setattr(teleop, "ready", True)).start()
-        robot.connect()
-        self.assertEqual(control.started, [])
-        self.assertTrue(robot.status()["connected"])
-
-    def test_another_operation_holding_the_robot_is_named(self) -> None:
-        control = FakeControl()
-        control.op = {
-            "id": "g",
-            "op": "gravity-comp",
-            "label": "Gravity compensation",
-            "status": "running",
-        }
-        robot = _robot(control)
-        text = (
-            "Gravity compensation is running on the robot. Stop it on the control "
-            "panel, then try again."
-        )
-        with self.assertRaises(RobotError) as caught:
-            robot.connect()
-        self.assertEqual(str(caught.exception), text)
-        self.assertEqual(control.started, [])
-        status = robot.status()
-        self.assertEqual(status["busy"], "Gravity compensation")
-        self.assertEqual(status["message"], text)
-
-    def test_a_failed_start_is_reported(self) -> None:
-        control = FakeControl(fail="Left arm not found on can_alm_axol_l.")
-        robot = _robot(control)
-        with self.assertRaises(RobotError) as caught:
-            robot.connect()
-        text = "The robot did not start: Left arm not found on can_alm_axol_l."
-        self.assertEqual(str(caught.exception), text)
-        self.assertEqual(robot.status()["error"], text)
-
-    def test_teleop_ending_while_it_starts_is_reported(self) -> None:
-        control = FakeControl(dies="The IK solver failed to start.")
-        robot = _robot(control)
-        with self.assertRaises(RobotError) as caught:
-            robot.connect()
+        status = self.turn_on(robot, notify=notes.append)
+        self.assertEqual(notes, [TURNING_ON])
+        self.assertTrue(status["on"])
+        self.assertEqual(status["state"], ON)
+        self.assertTrue(status["arms"])
+        self.assertTrue(status["base"])
         self.assertEqual(
-            str(caught.exception),
-            "The robot did not start: The IK solver failed to start.",
+            status["cameras"], {"open": True, "error": None, "depth": True}
         )
+        self.assertEqual(hardware.claims, 1)
+        state = robot.state()
+        self.assertTrue(state["on"])
+        self.assertEqual(len(state["joints"]["left"]), 7)
+        self.assertEqual(robot.cameras(), [HEAD_CAMERA])
 
-    def test_stop_while_starting(self) -> None:
-        control = FakeControl(ready_after=30.0)
-        robot = _robot(control)
+        # Turning on again keeps the same robot.
+        robot.enable()
+        self.assertEqual(hardware.claims, 1)
+
+        status = robot.disable()
+        self.assertFalse(status["on"])
+        self.assertEqual(status["message"], IDLE)
+        self.assertEqual(hardware.released, [False])
+        self.assertTrue(cameras.closed)
+        with self.assertRaises(RobotError):
+            robot.rest()
+
+    def test_without_the_control_panel_there_is_nothing_to_turn_on(self) -> None:
+        robot = LiveRobot()
+        self.assertEqual(robot.status()["message"], NO_HARDWARE)
+        with self.assertRaises(RobotError) as caught:
+            robot.enable()
+        self.assertEqual(str(caught.exception), NO_HARDWARE)
+
+    def test_a_refused_claim_says_why(self) -> None:
+        hardware = FakeHardware(refuse="Teleop is running. Stop it, then try again.")
+        robot = _robot(hardware)
+        with self.assertRaises(RobotError) as caught:
+            robot.enable()
+        self.assertEqual(
+            str(caught.exception), "Teleop is running. Stop it, then try again."
+        )
+        status = robot.status()
+        self.assertFalse(status["on"])
+        self.assertEqual(status["error"], "Teleop is running. Stop it, then try again.")
+        self.assertEqual(hardware.released, [])
+        # Tools name the reason too.
+        with self.assertRaises(RobotError) as caught:
+            robot.rest()
+        self.assertTrue(str(caught.exception).endswith(IS_OFF))
+        self.assertIn("Teleop is running", str(caught.exception))
+
+    def test_what_keeps_the_robot_from_turning_on_shows_while_it_is_off(
+        self,
+    ) -> None:
+        robot = _robot(FakeHardware(busy="Calibrate is running."))
+        status = robot.status()
+        self.assertEqual(status["busy"], "Calibrate is running.")
+        self.assertEqual(status["message"], "Calibrate is running.")
+
+    def test_stop_while_turning_on_gives_the_robot_back(self) -> None:
+        hardware = FakeHardware()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        robot = _robot(
+            hardware, session_factory=lambda cfg: _session(cfg, planner_gate=gate)
+        )
         cancel = threading.Event()
-        threading.Timer(0.1, cancel.set).start()
+        threading.Timer(0.3, cancel.set).start()
         with self.assertRaises(Stopped):
-            robot.connect(cancel=cancel)
-        # The start stays the agent's to stop.
-        robot.release()
-        self.assertEqual(control.stopped, ["op1"])
+            robot.enable(cancel=cancel)
+        self.assertTrue(_wait(lambda: robot.driver.state == OFF))
+        self.assertEqual(hardware.released, [False])
+        self.assertNotIn("error", robot.status())
 
-    def test_commands_after_the_robot_stopped_say_how_to_go_on(self) -> None:
-        control = FakeControl()
-        robot = _robot(control)
+    def test_a_motor_power_loss_turns_the_robot_off(self) -> None:
+        hardware = FakeHardware()
+        robot = _robot(hardware)
+        self.turn_on(robot)
+        hardware.on_lost("The arms lost motor power.")
+        self.assertTrue(_wait(lambda: robot.driver.state == OFF))
+        status = robot.status()
+        self.assertEqual(
+            status["error"], "The arms lost motor power. The robot turned off."
+        )
+        self.assertEqual(hardware.released, [False])
         with self.assertRaises(RobotError) as caught:
-            robot.joints("left")
+            robot.move_joints("left", [0.0] * 7)
         self.assertEqual(
             str(caught.exception),
-            "The robot stopped. Send the request again to start it.",
+            f"The arms lost motor power. The robot turned off. {IS_OFF}",
         )
 
-    def test_without_a_control_the_operator_starts_teleop(self) -> None:
-        robot = LiveRobot(session_getter=lambda: None)
+    def test_motors_not_shown_off_keep_the_robot_reserved(self) -> None:
+        message = "The motors may still be on. Power-cycle the robot."
+        robot = _robot(FakeHardware(release_message=message))
+        robot.enable()
         with self.assertRaises(RobotError) as caught:
-            robot.connect()
-        self.assertIn("Start Teleop on the control panel", str(caught.exception))
+            robot.disable()
+        self.assertEqual(str(caught.exception), message)
+        self.assertEqual(robot.status()["error"], message)
+
+    def test_a_robot_nobody_uses_turns_off(self) -> None:
+        in_use = [True]
+        hardware = FakeHardware()
+        robot = _robot(hardware, in_use=lambda: in_use[0], idle_off_s=0.2)
+        with mock.patch.object(live_mod, "IDLE_CHECK_S", 0.05):
+            self.turn_on(robot)
+            # A chat using it keeps it on.
+            time.sleep(0.5)
+            self.assertTrue(robot.is_on())
+            in_use[0] = False
+            self.assertTrue(_wait(lambda: robot.driver.state == OFF))
+        self.assertEqual(hardware.released, [False])
 
 
-class IdleReleaseTest(unittest.TestCase):
+class ObstacleTest(_LiveCase):
+    """Arm moves avoid what the head camera sees."""
+
     def setUp(self) -> None:
-        patch = mock.patch.object(live_module, "IDLE_CHECK_S", 0.02)
-        patch.start()
-        self.addCleanup(patch.stop)
+        self.cameras = FakeCameras(_SHARED["frame"])
+        self.robot = _robot(cameras=self.cameras)
+        self.turn_on(self.robot)
+        self.boxes = self.robot.scene_obstacles()
+        self.table = next(b for b in self.boxes if b.name == "table")
+        self.top = float(self.table.centre[2] + self.table.half[2])
 
-    def test_teleop_the_agent_started_stops_when_unused(self) -> None:
-        control = FakeControl()
-        busy = {"chat": True}
-        robot = _robot(control, in_use=lambda: busy["chat"], idle_release_s=0.1)
-        robot.connect()
-        time.sleep(0.3)
-        self.assertEqual(control.stopped, [], "stopped while a chat used it")
-        busy["chat"] = False
-        wait_for(lambda: control.stopped == ["op1"], "the idle stop")
-        self.assertFalse(robot.status()["connected"])
+    def controller(self) -> Any:
+        return self.robot.driver.session.controller
 
-    def test_teleop_stopped_on_the_panel_is_forgotten(self) -> None:
-        control = FakeControl()
-        robot = _robot(control, idle_release_s=60.0)
-        robot.connect()
-        control.op = None
-        control.teleop = None
-        wait_for(lambda: not robot.status()["connected"], "the panel's stop")
-        time.sleep(0.1)
-        robot.release()
-        self.assertEqual(control.stopped, [])
+    def test_the_head_camera_finds_the_table_and_what_stands_on_it(self) -> None:
+        kinds = {b.kind for b in self.boxes}
+        self.assertIn("surface", kinds)
+        self.assertIn("object", kinds)
+        self.assertAlmostEqual(self.top, _SHARED["table_top"], delta=0.02)
+        objects = [b for b in self.boxes if b.kind == "object"]
+        for box in objects:
+            self.assertGreater(box.centre[2] + box.half[2], self.top)
+        self.assertIsNotNone(self.robot.scene_frame().depth)
+
+    def test_a_move_into_the_table_comes_back_blocked(self) -> None:
+        target = np.array([0.45, 0.1, self.top - 0.04])
+        self.assertTrue(self.table.contains(target))
+        quat = top_down_quaternion()
+        reach = self.robot.check_reach("left", target, quat)
+        self.assertFalse(reach["reachable"])
+        self.assertIn("table", reach["blockedBy"])
+        result = self.robot.move_tip("left", target, quat)
+        self.assertEqual(result.status, "unreachable")
+        self.assertIn("inside table", result.message)
+        # The arm stops at the closest pose clear of the table.
+        tip = self.robot.tip_pose("left").position
+        self.assertFalse(self.table.contains(tip))
+
+    def test_a_move_above_the_table_goes_around_what_it_sees(self) -> None:
+        target = np.array([0.45, 0.2, self.top + 0.15])
+        result = self.robot.move_tip("left", target, top_down_quaternion())
+        self.assertEqual(result.status, "done", result.message)
+        names = self.controller().obstacles.names
+        self.assertIn("table", names)
+        tip = self.robot.tip_pose("left").position
+        self.assertLess(float(np.linalg.norm(tip - target)), 0.02)
+
+    def test_an_object_the_gripper_reaches_into_is_not_an_obstacle(self) -> None:
+        box = next(b for b in self.boxes if b.kind == "object")
+        target = box.centre + np.array([0.0, 0.0, box.half[2] - 0.02])
+        self.robot.check_reach("left", target, top_down_quaternion())
+        names = self.controller().obstacles.names
+        self.assertNotIn(box.name, names)
+        self.assertIn("table", names)
+
+    def test_without_depth_a_move_avoids_only_the_robot_and_says_so(self) -> None:
+        self.robot._scene = None  # noqa: SLF001 - no earlier look to reuse
+        self.cameras.no_depth = "The overhead camera's depth is not ready yet."
+        result = self.robot.rest()
+        self.assertEqual(result.status, "done")
+        self.assertEqual(
+            result.message,
+            BLIND.format(reason="The overhead camera's depth is not ready yet."),
+        )
+        self.assertIsNone(self.controller().obstacles)
+
+    def test_a_recent_look_is_reused_when_the_camera_cannot_look(self) -> None:
+        self.cameras.no_depth = "No depth came from the overhead camera. Try again."
+        reach = self.robot.check_reach(
+            "left", [0.45, 0.2, self.top + 0.15], top_down_quaternion()
+        )
+        self.assertIn("used the last look", reach["note"])
+        self.assertIn("table", self.controller().obstacles.names)
+
+
+class FakeHub:
+    """The control panel's lidar hub, with a fixed scan (base frame)."""
+
+    def __init__(self, scan: np.ndarray | None) -> None:
+        self.scan = scan
+        self.subscribed = 0
+        self.unsubscribed = 0
+
+    def subscribe_internal(self, *, map: bool = True) -> object:
+        self.subscribed += 1
+        return object()
+
+    def unsubscribe(self, sub: Any) -> None:
+        self.unsubscribed += 1
+
+    def last_scan(self, max_age: float = 0.5) -> np.ndarray | None:
+        return self.scan
+
+    def latest_scan(self, timeout: float = 3.0) -> np.ndarray | None:
+        return self.scan
+
+
+def _wall(x: float) -> np.ndarray:
+    """A wall across the way at ``x`` m in front of the base."""
+    ys, zs = np.meshgrid(np.linspace(-0.5, 0.5, 21), np.linspace(0.1, 0.6, 6))
+    return np.column_stack([np.full(ys.size, x), ys.ravel(), zs.ravel()])
+
+
+class BaseGuardTest(_LiveCase):
+    def test_without_a_lidar_the_move_says_nothing_watched(self) -> None:
+        with _BaseGuard(None, threading.Event()) as guard:
+            self.assertIsNone(guard.check(0.3, 0.0))
+        self.assertIn("no lidar", guard.note)
+
+    def test_something_in_the_way_stops_the_base(self) -> None:
+        hub = FakeHub(_wall(0.5))
+        with _BaseGuard(hub, threading.Event()) as guard:
+            blocked = guard.check(0.3, 0.0)
+            # Driving away from it is fine.
+            self.assertIsNone(guard.check(-0.3, 0.0))
+        self.assertIsNotNone(blocked)
+        self.assertIn("in the way, so the base stopped", blocked)
+        self.assertIsNone(guard.note)
+        self.assertEqual((hub.subscribed, hub.unsubscribed), (1, 1))
+
+    def test_no_scan_keeps_the_base_still(self) -> None:
+        hub = FakeHub(None)
+        with self.assertRaises(RobotError) as caught:
+            _BaseGuard(hub, threading.Event()).__enter__()
+        self.assertIn("No scan came from the lidar", str(caught.exception))
+        self.assertEqual(hub.unsubscribed, 1)
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(Stopped):
+            _BaseGuard(hub, cancel).__enter__()
+        self.assertEqual(hub.unsubscribed, 2)
+
+    def test_a_drive_toward_a_wall_comes_back_blocked(self) -> None:
+        hub = FakeHub(_wall(0.5))
+        robot = _robot(lidar_hub=hub, lidar_present=lambda: True)
+        self.turn_on(robot)
+        start = robot.base_pose()
+        out = robot.drive(0.3, 0.0, 0.0, 1.0)
+        self.assertEqual(out["status"], "blocked")
+        self.assertIn("in the way", out["message"])
+        self.assertLess(out["movedM"], 0.01)
+        self.assertAlmostEqual(robot.base_pose()[0], start[0], delta=0.01)
+
+    def test_a_drive_without_a_lidar_runs_and_says_so(self) -> None:
+        robot = _robot()
+        self.turn_on(robot)
+        out = robot.drive(0.2, 0.0, 0.0, 0.5)
+        self.assertEqual(out["status"], "done")
+        self.assertIn("no lidar", out["note"])
+        self.assertGreater(out["movedM"], 0.01)
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ControlPanelTest(unittest.TestCase):
-    """The control panel's robot control, through the real app: a Robot chat
-    asks the panel's Start for Teleop, and gets its refusal back."""
-
-    def test_a_robot_chat_starts_teleop_through_the_panel(self) -> None:
-        import tempfile
-        from pathlib import Path
-
-        from fastapi.testclient import TestClient
-
-        from almond_axol.serve import app as app_module
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        env = mock.patch.dict("os.environ", {"ALMOND_HOME": tmp.name})
-        env.start()
-        self.addCleanup(env.stop)
-        static = Path(tmp.name) / "dist"
-        static.mkdir()
-        (static / "index.html").write_text("<html>app</html>")
-        with TestClient(app_module.create_app(static_dir=static)) as client:
-            robot = client.get("/api/agent/status").json()["robot"]
-            self.assertEqual(robot["message"], IDLE)
-            chat = client.post("/api/agent/sessions", json={"mode": "robot"}).json()
-            url = f"/api/agent/sessions/{chat['id']}"
-            sent = client.post(f"{url}/messages", json={"text": "Wave"})
-            self.assertEqual(sent.status_code, 200, sent.text)
-            wait_for(
-                lambda: client.get(url).json()["state"]["status"] == "idle",
-                "the turn to end",
-                timeout=60.0,
-            )
-            notices = [
-                i for i in client.get(url).json()["items"] if i["kind"] == "notice"
-            ]
-            # No robot here: the panel's Start refuses, and the chat says why.
-            self.assertEqual(notices[0]["text"], STARTING)
-            self.assertEqual(notices[-1]["level"], "error")
-            self.assertTrue(
-                notices[-1]["text"].startswith("The robot did not start: "),
-                notices[-1]["text"],
-            )
-            self.assertNotIn("still starting", notices[-1]["text"])
-            self.assertFalse(client.get("/api/op/status").json()["running"])
-            robot = client.get("/api/agent/status").json()["robot"]
-            self.assertEqual(robot["error"], notices[-1]["text"])

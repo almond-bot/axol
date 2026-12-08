@@ -1272,47 +1272,62 @@ class ManagerTest(AgentTestCase):
             self.assertEqual(manager.set_key(None)["source"], "environment")
         self.assertFalse((self.home / "agent" / "api_key").exists())
 
-    def test_robot_mode_without_an_operation_says_what_to_do(self) -> None:
+    def test_robot_mode_needs_nothing_running_first(self) -> None:
+        from almond_axol.agent.live import NO_HARDWARE
+
         session = self.manager.create("robot")
-        self.addCleanup(shut_down, session)
-        self.run_turn(session, "Wave")
-        notice = self.notices(session)[-1]
-        self.assertEqual(notice["level"], "error")
-        self.assertEqual(
-            notice["text"],
-            "No operation is driving the robot. Start Teleop on the control panel, then try again.",
-        )
-        self.assertEqual(self.fake.requests, [])
-        # Without the control panel's robot control there is nothing to start.
-        with self.assertRaises(RobotError):
-            self.manager.robot_for("robot").require_connection()
-
-    def test_robot_mode_starts_the_robot_and_stops_it_after(self) -> None:
-        from almond_axol.agent.live import STARTING
-        from tests.test_agent_live import FakeControl
-
-        control = FakeControl()
-        patch = mock.patch("almond_axol.jog.session.active_session", control.session)
-        patch.start()
-        self.addCleanup(patch.stop)
-        manager = self.manager_cls({"robot_control": control}, load_plugins=False)
-        manager.client = lambda: self.fake
-        self.addCleanup(manager.close)
-        session = manager.create("robot")
         self.addCleanup(shut_down, session)
         self.fake.turns = [[("text", "Ready.")]]
         self.run_turn(session, "Are you there?")
-        self.assertEqual(control.started, ["op1"])
-        self.assertEqual([n["text"] for n in self.notices(session)], [STARTING])
+        self.assertEqual(self.notices(session), [])
         self.assertEqual(len(self.fake.requests), 1)
-        self.assertTrue(manager.status()["robot"]["connected"])
+        status = self.manager.status()["robot"]
+        self.assertFalse(status["on"])
+        # Without the control panel there is no robot to turn on.
+        self.assertEqual(status["message"], NO_HARDWARE)
+        with self.assertRaises(RobotError):
+            self.manager.robot_for("robot").require_connection()
 
-        # A chat in Robot mode keeps it running; switching it to sim stops it.
+    def test_robot_enable_turns_the_robot_on_and_it_turns_off_after(self) -> None:
+        from almond_axol.agent.hardware import RobotDriver
+        from almond_axol.agent.live import TURNING_ON, LiveRobot
+        from almond_axol.jog.backends import SimBackend
+        from almond_axol.jog.session import JogSession
+        from tests.test_agent_live import FakeHardware
+        from tests.test_jog import _FakePlanner
+
+        hardware = FakeHardware()
+        manager = self.manager
+        manager._live = LiveRobot(  # noqa: SLF001 - a robot without hardware
+            driver=RobotDriver(
+                hardware,
+                session_factory=lambda cfg: JogSession(
+                    SimBackend("mobile"), _FakePlanner, rate=200.0
+                ),
+                cameras_factory=None,
+                realtime=False,
+            ),
+            in_use=manager._robot_in_use,  # noqa: SLF001
+        )
+        self.addCleanup(manager._live.release)  # noqa: SLF001
+        session = manager.create("robot")
+        self.addCleanup(shut_down, session)
+        session.configure(approvals="auto")
+        self.fake.turns = [[("tool", "robot_enable", {})], [("text", "On.")]]
+        self.run_turn(session, "Turn on")
+        item = self.tool_items(session, "robot_enable")[0]
+        self.assertEqual(item["status"], "done", item)
+        self.assertIn(TURNING_ON, item["progress"])
+        self.assertEqual(hardware.claims, 1)
+        self.assertTrue(manager.status()["robot"]["on"])
+
+        # A chat in Robot mode keeps it on; switching it to sim turns it off.
         manager.release_robot_if_unused()
-        self.assertEqual(control.stopped, [])
+        self.assertTrue(manager.status()["robot"]["on"])
         session.configure(mode="sim")
         manager.release_robot_if_unused()
-        self.assertEqual(control.stopped, ["op1"])
+        self.assertFalse(manager.status()["robot"]["on"])
+        self.assertEqual(hardware.released, [False])
 
     def test_stop_all_stops_the_running_chat(self) -> None:
         self.manager.robot_for = self.robot_for

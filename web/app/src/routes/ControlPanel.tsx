@@ -395,6 +395,7 @@ export default function ControlPanel() {
   // The server could not confirm an operation disabled the motors and keeps
   // the robot reserved until the motors are proven torque-free (or it restarts).
   const [lockout, setLockout] = useState(false)
+  const [heldBy, setHeldBy] = useState<string | null>(null)
   const [lockoutBusy, setLockoutBusy] = useState(false)
   // The server's own view of whether the runner is busy (`op.running`). It
   // outlives the session's live status: the worker is still tearing down after
@@ -607,6 +608,7 @@ export default function ControlPanel() {
           }
           setPolicy(op.running ? op.policy : null)
           setLockout(op.lockout === true)
+          setHeldBy(op.heldBy ?? null)
           setOpBusy(op.running)
         })
         .catch(() => {})
@@ -1781,6 +1783,7 @@ export default function ControlPanel() {
           if (op.session) setSession(op.session)
           setPolicy(op.running ? op.policy : null)
           setLockout(op.lockout === true)
+          setHeldBy(op.heldBy ?? null)
           setOpBusy(op.running)
         })
         .catch(() => {})
@@ -2297,6 +2300,26 @@ export default function ControlPanel() {
 
       {mismatch && !updating && !update?.updateAvailable && (
         <VersionMismatchBanner mismatch={mismatch} />
+      )}
+
+      {heldBy && !lockout && (
+        <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.03] p-3 text-xs text-white/70 sm:flex-row sm:items-center sm:justify-between">
+          <p>
+            {heldBy === "The agent"
+              ? "The agent is using the robot. To start an operation, press Turn off robot on the Agent page."
+              : `${heldBy} is using the robot. Stop it before you start an operation.`}
+          </p>
+          {heldBy === "The agent" && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="shrink-0"
+              onClick={() => navigate("/agent")}
+            >
+              Open Agent page
+            </Button>
+          )}
+        </div>
       )}
 
       {lockout && (

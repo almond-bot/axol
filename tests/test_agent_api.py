@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from almond_axol.agent import store, worlds
+from almond_axol.agent.live import NO_HARDWARE, LiveRobot
 from almond_axol.agent.manager import AgentManager
 from almond_axol.agent.session import AgentSession
 from almond_axol.agent.tools import ToolContext, ToolOutput
@@ -198,8 +199,8 @@ class AgentApiTest(unittest.TestCase):
         )
         self.assertEqual(body["sim"]["running"], False)
         self.assertEqual(body["sim"]["starting"], False)
-        self.assertFalse(body["robot"]["connected"])
-        self.assertIn("Start Teleop", body["robot"]["message"])
+        self.assertFalse(body["robot"]["on"])
+        self.assertEqual(body["robot"]["message"], NO_HARDWARE)
         self.assertIsNone(body["running"])
         self.assertEqual(body["pluginErrors"], [])
 
@@ -629,6 +630,32 @@ class AgentApiTest(unittest.TestCase):
         # With nothing running it is still fine, and it never starts the simulator.
         self.assertEqual(self.http.post("/api/agent/stop").json(), {"stopped": True})
         self.assertIsNone(self.manager.sim(start=False))
+
+    def test_turn_off_robot(self) -> None:
+        response = self.http.post("/api/agent/robot/off")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["on"])
+
+        class Driver:
+            state = "on"
+            error = None
+            session = None
+            cameras = None
+
+            def busy_reason(self) -> None:
+                return None
+
+            def stop(self) -> str:
+                self.state = "off"
+                self.error = "The motors may still be on. Power-cycle the robot."
+                return self.error
+
+        self.manager._live = LiveRobot(driver=Driver())  # noqa: SLF001
+        self.assert_error(
+            self.http.post("/api/agent/robot/off"),
+            409,
+            "The motors may still be on. Power-cycle the robot.",
+        )
 
     def test_deleting_a_running_chat_keeps_it_deleted(self) -> None:
         """A chat deleted while its turn runs stays deleted after the turn

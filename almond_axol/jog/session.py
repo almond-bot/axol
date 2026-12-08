@@ -175,6 +175,11 @@ class JogSession:
         )
         self._stop = threading.Event()
 
+    @property
+    def backend(self) -> JogBackend:
+        """The simulator or the robot this session drives."""
+        return self._backend
+
     # -- requests from the serve app (any thread) --------------------------
 
     def hold(

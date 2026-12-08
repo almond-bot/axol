@@ -1213,6 +1213,8 @@ export interface OpStatus {
    *  own probe afterwards could not prove them torque-free either, so it
    *  keeps the robot reserved (older hosts omit this). */
   lockout?: boolean
+  /** Who has the robot outside an operation ("The agent"), or null. */
+  heldBy?: string | null
 }
 
 export async function fetchOpStatus(): Promise<OpStatus> {

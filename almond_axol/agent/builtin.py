@@ -401,6 +401,22 @@ def register(registry: ToolRegistry) -> None:  # noqa: C901 - one block per tool
         (in sim) what each gripper holds."""
         return _call(_robot(ctx).state)
 
+    @registry.tool("robot_enable", group="system", effect="act", modes={"robot"})
+    def robot_enable(ctx: ToolContext, args: NoArgs) -> Any:
+        """Turn the real robot on: the motors hold the arms where they are,
+        Jelly connects, and the cameras open with the head camera's depth.
+        Call it before anything that moves or looks on the robot. It takes a
+        few seconds. The robot turns off by itself after 10 minutes unused."""
+        robot = _robot(ctx)
+        return _call(robot.enable, cancel=ctx.cancel, notify=ctx.progress)
+
+    @registry.tool("robot_disable", group="system", effect="act", modes={"robot"})
+    def robot_disable(ctx: ToolContext, args: NoArgs) -> Any:
+        """Turn the real robot off: the arms move to rest, then the motors turn
+        off and the cameras close. Call it when the task is done and nothing
+        else needs the robot."""
+        return _call(_robot(ctx).disable)
+
     @registry.tool("wait", group="system", effect="read")
     def wait(ctx: ToolContext, args: WaitArgs) -> str:
         """Wait a number of seconds (for something to settle or finish)."""
@@ -621,6 +637,35 @@ def register(registry: ToolRegistry) -> None:  # noqa: C901 - one block per tool
                 (b["pixel"][0], b["pixel"][1], str(i + 1)) for i, b in enumerate(blobs)
             ]
             out.add_image(encode_jpeg(mark_points(frame.rgb, marks)))
+        return out
+
+    @registry.tool("scene_obstacles", group="perception", effect="read")
+    def scene_obstacles(ctx: ToolContext, args: NoArgs) -> ToolOutput:
+        """Show the obstacles planned arm moves keep clear of, as boxes in the
+        torso frame (centre, size, top height), drawn on the head camera's
+        picture. On the robot this looks with the head camera's depth: the
+        table, what stands on it, and anything else in reach. Arm moves look
+        again by themselves before they plan, so use this to check what they
+        will avoid, or why a target is blocked."""
+        robot = _robot(ctx)
+        boxes = _call(robot.scene_obstacles)
+        out = ToolOutput.json(
+            {"obstacles": [b.to_dict() for b in boxes]},
+            f"{len(boxes)} obstacles (torso frame):",
+        )
+        frame = None
+        last = getattr(robot, "scene_frame", None)
+        if callable(last):
+            frame = last()
+        if frame is None:
+            try:
+                frame = _frame(ctx, "overhead", fresh=True)
+            except ToolError:
+                frame = None
+        if frame is not None and frame.T_torso_cam is not None:
+            from .obstacles import draw_boxes
+
+            out.add_image(encode_jpeg(draw_boxes(frame, boxes)))
         return out
 
     @registry.tool("lidar_scan", group="perception", effect="read")

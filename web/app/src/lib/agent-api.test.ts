@@ -155,6 +155,8 @@ describe("toolSummary", () => {
 describe("toolLabel", () => {
   it("uses the known label or turns the name into words", () => {
     expect(toolLabel("camera_capture")).toBe("Take picture")
+    expect(toolLabel("robot_enable")).toBe("Turn on robot")
+    expect(toolLabel("scene_obstacles")).toBe("Find obstacles")
     expect(toolLabel("my_plugin_tool")).toBe("My plugin tool")
   })
 })

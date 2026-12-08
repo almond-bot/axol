@@ -28,6 +28,12 @@ built-in five:
 
 Before a hardware operation starts the runner releases the robot link's CAN
 bus; when the operation ends it hands the bus back.
+
+Something that is not an operation can hold the hardware the same way: the
+robot agent drives the arms and Jelly itself (:mod:`almond_axol.agent.hardware`)
+and takes the buses with :meth:`OperationRunner.hold_hardware`. While a hold
+is out no operation starts, and the buses come back through the same checks
+as an operation's end (:meth:`OperationRunner.release_hardware`).
 """
 
 from __future__ import annotations
@@ -106,6 +112,56 @@ _BRIDGE_STOP_TIMEOUT_S = 4.0
 # stall that recovers on its own does not end a healthy run.
 _STALL_POLL_S = 0.25
 STALL_STOP_ERROR = "motor power lost"
+HOLD_POWER_LOST = "Motor power was lost: no motor is answering on the CAN bus."
+
+
+class _LogEmitter:
+    """Stands in for a session's log where there is no operation."""
+
+    def emit(self, line: str) -> None:
+        _logger.info("%s", line.removeprefix("[serve] "))
+
+
+def held_text(label: str) -> str:
+    """Why an operation can't start while ``label`` holds the robot."""
+    if label == "The agent":
+        return (
+            "The agent is using the robot. Press Turn off robot on the Agent page, "
+            "then try again."
+        )
+    return f"{label} is using the robot. Stop it first, then try again."
+
+
+class HardwareHold:
+    """The robot's CAN buses lent to something that is not an operation.
+
+    From :meth:`OperationRunner.hold_hardware`; give it back with
+    :meth:`OperationRunner.release_hardware`. ``lost`` is set (and
+    ``on_lost`` called with the reason) when motor power goes away while the
+    hold is out: the holder should stop driving and release it.
+    """
+
+    def __init__(
+        self,
+        label: str,
+        *,
+        robot: bool,
+        jelly: bool,
+        on_lost: Any = None,
+    ) -> None:
+        self.label = label
+        """Who holds the robot, for refusals ("The agent")."""
+        self.robot = robot
+        """Whether the idle robot link was released for this hold."""
+        self.jelly = jelly
+        """Whether the idle Jelly link was released for this hold."""
+        self.on_lost = on_lost
+        self.lost = threading.Event()
+        self.lost_reason: str | None = None
+        self.power_lost: frozenset[str] = frozenset()
+        self.released = False
+        self._stop = threading.Event()
+
 
 # Loggers whose records we never forward to the UI: webserver lifecycle,
 # access logs, low-level asyncio chatter. We still want the underlying ops'
@@ -738,6 +794,9 @@ class OperationRunner:
         # probe accepts a power-cycled arm on them (prove_motors_torque_free).
         self._run_power_lost: frozenset[str] = frozenset()
         self._lockout_power_lost: frozenset[str] = frozenset()
+        # The hardware lent out to something that is not an operation (the
+        # robot agent), see hold_hardware.
+        self._hold: HardwareHold | None = None
 
     # -- lookup / subscribe (mirrors SessionManager so app.py can reuse it) --
 
@@ -778,7 +837,8 @@ class OperationRunner:
         # exist to end it — host power, and the lockout clear itself — pass
         # ``ignore_cleanup_lockout`` so they see only live work.
         locked_out = self._hardware_cleanup_uncertain and not ignore_cleanup_lockout
-        return active_status or worker_alive or bridge_owned or locked_out
+        held = self._hold is not None
+        return active_status or worker_alive or bridge_owned or locked_out or held
 
     def hardware_cleanup_lockout(self) -> bool:
         """Whether an unverified hardware teardown is still reserving the robot."""
@@ -797,6 +857,153 @@ class OperationRunner:
     def lockout_power_lost(self) -> frozenset[str]:
         """The CAN channels that lost motor power in the run that locked out."""
         return self._lockout_power_lost
+
+    # -- the hardware lent out (not an operation) ----------------------------
+
+    def holder(self) -> str | None:
+        """Who holds the robot outside an operation ("The agent"), or None."""
+        hold = self._hold
+        return None if hold is None else hold.label
+
+    def hold_hardware(
+        self, label: str, *, robot: bool = True, on_lost: Any = None
+    ) -> HardwareHold:
+        """Lend the robot's CAN buses to ``label``, which drives them itself.
+
+        Releases the idle robot link (``robot``) and Jelly's idle links, as
+        :meth:`start` does for a hardware operation, and watches the arm
+        buses for a motor power loss. No operation starts until
+        :meth:`release_hardware`. Raises :class:`RuntimeError` when an
+        operation runs, the robot is locked out or another hold is out.
+
+        The caller makes the checks an operation's start makes first (motor
+        faults, the CAN link survey), holding the server's launch
+        reservation.
+        """
+        with self._lock:
+            if self._hold is not None:
+                raise RuntimeError(held_text(self._hold.label))
+            if self._hardware_cleanup_uncertain:
+                raise RuntimeError(
+                    "The robot is locked out: an earlier run could not confirm the "
+                    "motors are off. Cut motor power, then press Re-check motors on "
+                    "the control panel."
+                )
+            if self.is_running():
+                raise RuntimeError("An operation is running on the robot.")
+            release_robot = (
+                robot
+                and self._robot_link is not None
+                and self._robot_link.profile() == "axol"
+            )
+            hold = HardwareHold(label, robot=False, jelly=False, on_lost=on_lost)
+            self._hold = hold
+        try:
+            if release_robot:
+                self._robot_link.release()
+                hold.robot = True
+            if self._jelly_link is not None:
+                # A failed Jelly release reopens what it closed itself.
+                self._jelly_link.release()
+                hold.jelly = True
+        except Exception:
+            hold.released = True
+            self._give_back(hold)
+            with self._lock:
+                self._hold = None
+            raise
+        if hold.robot:
+            threading.Thread(
+                target=self._watch_hold_stall,
+                args=(hold,),
+                name="axol-hold-stall",
+                daemon=True,
+            ).start()
+        return hold
+
+    def release_hardware(
+        self, hold: HardwareHold, *, cleanup_uncertain: bool = False
+    ) -> str | None:
+        """Take the buses back from ``hold``. Returns a lockout message or None.
+
+        ``cleanup_uncertain``: the holder could not confirm it turned the
+        motors off. As for an operation, the motors are probed, and the robot
+        stays reserved (the lockout) unless they read torque-free.
+        """
+        with self._lock:
+            if hold.released:
+                return None
+            hold.released = True
+            hold._stop.set()
+        message: str | None = None
+        if cleanup_uncertain:
+            refusal = (
+                "no robot link to probe the motors with"
+                if self._robot_link is None
+                else prove_motors_torque_free(self._robot_link, hold.power_lost)
+            )
+            if refusal is not None:
+                message = (
+                    f"{refusal}. The robot stays reserved. Cut motor power, then "
+                    "press Re-check motors on the control panel."
+                )
+                with self._lock:
+                    self._hardware_cleanup_uncertain = True
+                    self._lockout_power_lost = hold.power_lost
+                    if self._hold is hold:
+                        self._hold = None
+                _logger.warning("hardware hold ended in a lockout: %s", refusal)
+                return message
+        try:
+            self._give_back(hold)
+        finally:
+            with self._lock:
+                if self._hold is hold:
+                    self._hold = None
+        return message
+
+    def _give_back(self, hold: HardwareHold) -> None:
+        """Reacquire the idle links a hold released."""
+        if hold.robot and self._robot_link is not None:
+            try:
+                self._robot_link.reacquire()
+            except Exception as exc:  # noqa: BLE001 - the link shows its error
+                _logger.warning("robot reacquire after a hold failed: %s", exc)
+        if hold.jelly and self._jelly_link is not None:
+            try:
+                self._jelly_link.reacquire()
+            except Exception as exc:  # noqa: BLE001 - devices left in error state
+                _logger.warning("Jelly reacquire after a hold failed: %s", exc)
+
+    def _watch_hold_stall(self, hold: HardwareHold) -> None:
+        """Tell the holder when its arm buses stay stalled: motor power is gone.
+
+        The same test as an operation's (:meth:`_watch_bus_stall`).
+        """
+        inherited = stalled_channels()
+        stalled_since: float | None = None
+        while not hold._stop.wait(_STALL_POLL_S):
+            current = stalled_channels()
+            inherited &= current
+            if not current - inherited:
+                stalled_since = None
+                continue
+            now = time.monotonic()
+            if stalled_since is None:
+                stalled_since = now
+            elif now - stalled_since >= STALL_DETECT_S:
+                _logger.warning("motor power lost while %s held the robot", hold.label)
+                hold.power_lost = frozenset(current - inherited)
+                hold.lost_reason = HOLD_POWER_LOST
+                hold.lost.set()
+                if hold.on_lost is not None:
+                    try:
+                        hold.on_lost(HOLD_POWER_LOST)
+                    except Exception:  # noqa: BLE001 - the holder sees ``lost``
+                        _logger.warning(
+                            "hold power-loss callback failed", exc_info=True
+                        )
+                return
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -822,6 +1029,9 @@ class OperationRunner:
             op_id = cmd.alias_of
             cmd = COMMANDS[op_id]
         with self._lock:
+            hold = self._hold
+            if hold is not None:
+                raise RuntimeError(held_text(hold.label))
             if self.is_running():
                 raise RuntimeError("an operation is already running")
             session = Session(op_id, args)
@@ -1654,6 +1864,29 @@ class OperationRunner:
             f"[serve] {op_id}: streaming cameras to {viewer} "
             f"({', '.join(sorted(cam_map))}){stereo_note}{resolution_note}"
         )
+
+    def robot_config(self, args: dict[str, Any]) -> Any:
+        """Teleop's config for ``args`` on the robot, cameras attached.
+
+        The robot agent drives the hardware with the same settings Teleop
+        starts with (arm channels and gains, Jelly, kinematics, the cameras
+        set to stream), without running Teleop.
+        """
+        if self._settings is not None:
+            args = self._settings.merged_args("teleop", args)
+        args = normalize_boolean_args("teleop", args)
+        cfg = self._build_config("teleop", args)
+        cameras = self._settings.cameras() if self._settings is not None else None
+        try:
+            self._attach_cameras_to_teleop(
+                cfg,
+                self._camera_spec_for_profile(cameras, mantis=False),
+                _LogEmitter(),
+                "teleop",
+            )
+        except Exception as exc:  # noqa: BLE001 - the robot works without cameras
+            _logger.warning("robot cameras unavailable: %s", exc)
+        return cfg
 
     def _build_config(self, op_id: str, args: dict[str, Any]) -> Any:
         from ..cli.config import parse

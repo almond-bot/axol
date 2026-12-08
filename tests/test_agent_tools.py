@@ -228,9 +228,18 @@ class ApprovalTest(_AlmondHomeCase):
                 if tool.effect not in T.GATED_EFFECTS:
                     self.assertFalse(tool.needs_approval("robot"))
                 if tool.modes != T.MODES:
-                    # Only the sim group has sim-only tools.
-                    self.assertEqual((tool.group, set(tool.modes)), ("sim", {"sim"}))
+                    # Only the sim group has sim-only tools, and only turning
+                    # the real robot on and off is robot-only.
+                    expected = (
+                        ("system", {"robot"})
+                        if tool.name in ("robot_enable", "robot_disable")
+                        else ("sim", {"sim"})
+                    )
+                    self.assertEqual((tool.group, set(tool.modes)), expected)
         self.assertNotIn("sim_add_object", [t.name for t in reg.tools("robot")])
+        self.assertNotIn("robot_enable", [t.name for t in reg.tools("sim")])
+        self.assertTrue(reg.get("robot_enable").needs_approval("robot"))
+        self.assertFalse(reg.get("scene_obstacles").needs_approval("robot"))
         for defn in reg.definitions_all():
             self.assertIs(defn["eager_input_streaming"], True)
 

@@ -546,6 +546,17 @@ class LidarHub:
         finally:
             self.unsubscribe(sub)
 
+    def last_scan(self, max_age: float = 0.5) -> np.ndarray | None:
+        """The newest scan (base frame) if it is at most ``max_age`` s old.
+
+        Only while something is subscribed (an internal subscriber, see
+        :meth:`subscribe_internal`) do scans keep arriving.
+        """
+        last = self._last_scan
+        if last is None or time.monotonic() - last[0] > max_age:
+            return None
+        return last[1]
+
     @property
     def map_epoch(self) -> int | None:
         """The live map's epoch while it runs, else None."""

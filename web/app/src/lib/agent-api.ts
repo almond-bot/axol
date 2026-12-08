@@ -87,18 +87,18 @@ export interface AgentStatus {
     info?: { cameras: string[]; base: boolean; lift: boolean; lidar: boolean; world: string } | null
   }
   robot: {
-    connected: boolean
-    /** Teleop is starting for the agent, or its arms are still connecting. */
-    starting?: boolean
-    /** Another operation holds the robot (its name). */
-    busy?: string
-    /** Why the robot didn't start the last time. */
-    error?: string
+    /** The agent has the real robot on: the arms hold and the cameras are open. */
+    on: boolean
+    state: "off" | "starting" | "on" | "stopping"
     message?: string
-    simulated?: boolean
-    ready?: boolean
-    owner?: string | null
-    startedByAgent?: boolean
+    /** What keeps the robot from turning on (a running operation, a lockout). */
+    busy?: string
+    /** Why the robot last failed to turn on, or turned off by itself. */
+    error?: string
+    arms?: boolean
+    base?: boolean
+    lift?: boolean
+    cameras?: { open: boolean; error: string | null; depth: boolean }
   }
   running: string | null
   pluginErrors: { source: string; error: string }[]
@@ -183,6 +183,7 @@ export const agentApi = {
   setKey: (key: string | null) => send<AgentStatus["key"]>("PUT", "/api/agent/key", { key }),
   testKey: () => send<{ ok: boolean; message: string }>("POST", "/api/agent/key/test"),
   stopAll: () => send<{ stopped: boolean }>("POST", "/api/agent/stop"),
+  turnOffRobot: () => send<AgentStatus["robot"]>("POST", "/api/agent/robot/off"),
   tools: () =>
     call<{ tools: ToolInfo[]; pluginErrors: AgentStatus["pluginErrors"] }>("/api/agent/tools"),
 
@@ -305,6 +306,9 @@ export const MODEL_LABELS: Record<string, string> = {
 const TOOL_LABELS: Record<string, string> = {
   robot_info: "Read robot info",
   robot_state: "Read robot state",
+  robot_enable: "Turn on robot",
+  robot_disable: "Turn off robot",
+  scene_obstacles: "Find obstacles",
   wait: "Wait",
   stop: "Stop motion",
   arm_move_to: "Move arm",

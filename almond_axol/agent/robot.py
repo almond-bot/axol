@@ -243,6 +243,19 @@ class Robot(abc.ABC):
     def close(self) -> None:  # noqa: B027 - optional hook
         """Stop loops and release resources."""
 
+    def enable(
+        self,
+        *,
+        cancel: threading.Event | None = None,
+        notify: Any = None,
+    ) -> dict[str, Any]:
+        """Turn the robot on (the real robot; the sim is always on)."""
+        return {"on": True}
+
+    def disable(self) -> dict[str, Any]:
+        """Turn the robot off, arms parked first (the real robot)."""
+        return {"on": True}
+
     def check(self) -> None:
         """Raise :class:`Stopped` when the operator stopped the agent."""
         if self.cancel.is_set():
@@ -352,6 +365,12 @@ class Robot(abc.ABC):
 
     def lidar(self) -> LidarScan:
         raise RobotError("This robot has no lidar.")
+
+    def scene_obstacles(self, refresh: bool = True) -> list[Any]:
+        """The obstacles planned arm moves keep clear of, as
+        :class:`~.obstacles.SceneBox` es in the torso frame. ``refresh``
+        looks again where the robot sees them with a camera."""
+        raise RobotError("This robot can't see obstacles.")
 
     # -- helpers built on the above ------------------------------------------
 

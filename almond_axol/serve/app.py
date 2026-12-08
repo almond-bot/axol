@@ -70,7 +70,7 @@ from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .lidar_link import DEFAULT_POINTS, LidarHub, lidar_configured
 from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
-from .runner import OperationRunner, prove_motors_torque_free
+from .runner import OperationRunner, held_text, prove_motors_torque_free
 from .safety_link import SafetyLink
 from .scene_link import SceneHub
 from .settings import SettingsStore, advanced_schema, settings_schema
@@ -3568,6 +3568,8 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             "session": session.to_dict() if session else None,
             "policy": runner.policy_state(),
             "lockout": runner.hardware_cleanup_lockout(),
+            # Who holds the robot outside an operation ("The agent"), or None.
+            "heldBy": runner.holder(),
         }
 
     @app.post("/api/op/clear-lockout")
@@ -3599,6 +3601,9 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 {"error": f"unknown operation: {req.op}"}, status_code=400
             )
         async with camera_reservation, session_launch_reservation:
+            holder = runner.holder()
+            if holder is not None:
+                return JSONResponse({"error": held_text(holder)}, status_code=409)
             if _diagnostic_session_active():
                 return JSONResponse(
                     {
@@ -3749,40 +3754,43 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             return JSONResponse({"error": "no operation running"}, status_code=404)
         return JSONResponse(session.to_dict())
 
-    class _AgentRobotControl:
-        """Starts and stops Teleop for the Agent page's Robot mode.
+    class _AgentHardware:
+        """Lends the robot to the Agent page's Robot mode.
 
-        The agent drives the real robot through Teleop's command target
-        (:mod:`almond_axol.agent.live`). When no operation is running, it
-        starts Teleop on its own, through the same checks as the control
-        panel's Start (motor faults, the CAN links), and stops it again
-        through Stop, which parks the arms. Called from the agent's threads.
+        The agent drives the arms, grippers and Jelly itself
+        (:mod:`almond_axol.agent.hardware`), not through an operation. It
+        takes the robot through the same checks as the control panel's Start
+        (a setup or diagnostics session, the CAN link survey, motor faults),
+        then holds the buses (:meth:`OperationRunner.hold_hardware`) until it
+        turns the robot off. Called from the agent's threads.
         """
 
         def __init__(self) -> None:
             self.loop: asyncio.AbstractEventLoop | None = None
 
-        def current(self) -> dict[str, Any] | None:
-            """The operation running now, or None."""
+        def busy(self) -> str | None:
+            """What keeps the agent from taking the robot now, or None."""
             session = runner.current()
-            if session is None or session.status not in (
+            if session is not None and session.status in (
                 "starting",
                 "running",
                 "stopping",
             ):
-                return None
-            cmd = COMMANDS.get(session.command_id)
-            return {
-                "id": session.id,
-                "op": session.command_id,
-                "label": cmd.label if cmd is not None else session.command_id,
-                "status": session.status,
-            }
-
-        def result(self, session_id: str) -> dict[str, Any] | None:
-            """How an operation started here went (``Session.to_dict``)."""
-            session = runner.get(session_id)
-            return None if session is None else session.to_dict()
+                cmd = COMMANDS.get(session.command_id)
+                label = cmd.label if cmd is not None else session.command_id
+                return (
+                    f"{label} is running on the robot. Stop it on the control "
+                    "panel, then try again."
+                )
+            if runner.hardware_cleanup_lockout():
+                return (
+                    "The robot is locked out: an earlier run could not confirm the "
+                    "motors are off. Cut motor power, then press Re-check motors "
+                    "on the control panel."
+                )
+            if _diagnostic_session_active():
+                return "A setup or diagnostics session is running. Stop it first."
+            return None
 
         def _call(self, coro: Any, timeout: float) -> Any:
             loop = self.loop
@@ -3791,29 +3799,63 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 raise RuntimeError("The control panel server is still starting.")
             return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
 
-        def start(self) -> dict[str, Any]:
-            """Start Teleop on the robot (not sim). Raises with the reason."""
-            response = self._call(
-                op_start(OpStartRequest(op="teleop", args={"sim": False})), 60.0
-            )
-            body = json.loads(bytes(response.body))
-            if response.status_code != 200 or body.get("status") == "error":
-                raise RuntimeError(body.get("error") or "Teleop did not start.")
-            return body
+        async def _claim(self, on_lost: Any) -> tuple[Any, Any]:
+            cmd = COMMANDS["teleop"]
+            async with camera_reservation, session_launch_reservation:
+                holder = runner.holder()
+                if holder is not None:
+                    raise RuntimeError(held_text(holder))
+                reason = self.busy()
+                if reason is not None:
+                    raise RuntimeError(reason)
+                args = normalize_boolean_args(
+                    "teleop",
+                    settings.merged_args("teleop", {"sim": False, "mantis": False}),
+                )
+                flags = {
+                    flag: flag_value(args.get(flag), flag_default(cmd, flag))
+                    for flag in safety_flags(cmd)
+                }
+                arms = not is_robot_free(cmd, flags)
+                if arms:
+                    channels = settings.effective_axol_can_channels("teleop", args)
+                    args, link_error = _prepare_operation_launch_args(
+                        "teleop",
+                        robot.status(),
+                        args,
+                        channels,
+                        expected_profile="axol",
+                    )
+                    if link_error is not None:
+                        raise RuntimeError(link_error)
+                    faults = await _motor_fault_response()
+                    if faults is not None:
+                        raise RuntimeError(json.loads(bytes(faults.body))["error"])
+                cfg = await asyncio.to_thread(runner.robot_config, args)
+                hold = await asyncio.to_thread(
+                    runner.hold_hardware, "The agent", robot=arms, on_lost=on_lost
+                )
+                return hold, cfg
 
-        def stop(self, session_id: str) -> None:
-            """Stop the operation ``session_id`` if it is still running."""
-            current = runner.current()
-            if current is None or current.id != session_id:
-                return
-            self._call(op_stop(None), 90.0)
+        def claim(self, on_lost: Any = None) -> tuple[Any, Any]:
+            """Take the robot: ``(hold, config)``. Raises with the reason.
 
-    agent_robot = _AgentRobotControl()
-    agent.services["robot_control"] = agent_robot
+            ``config`` is the robot's Teleop config (arm channels and gains,
+            Jelly, kinematics, cameras), from the same settings as Teleop.
+            ``on_lost`` is called with the reason when motor power goes away.
+            """
+            return self._call(self._claim(on_lost), 60.0)
+
+        def release(self, hold: Any, *, cleanup_uncertain: bool = False) -> str | None:
+            """Give the robot back. Returns a lockout message, or None."""
+            return runner.release_hardware(hold, cleanup_uncertain=cleanup_uncertain)
+
+    agent_hardware = _AgentHardware()
+    agent.services["robot_hardware"] = agent_hardware
 
     @app.on_event("startup")
-    async def _agent_robot_loop() -> None:
-        agent_robot.loop = asyncio.get_running_loop()
+    async def _agent_hardware_loop() -> None:
+        agent_hardware.loop = asyncio.get_running_loop()
 
     @app.post("/api/op/episode")
     async def op_episode(req: EpisodeRequest) -> JSONResponse:

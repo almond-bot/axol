@@ -168,18 +168,20 @@ function ModeToggle({
         <span
           className={cn(
             "size-1.5 rounded-full",
-            robot?.connected
+            robot?.on
               ? "bg-emerald-400"
-              : robot?.starting
+              : robot?.state === "starting" || robot?.state === "stopping"
                 ? "animate-pulse bg-amber-300"
                 : "bg-white/25"
           )}
           title={
-            robot?.connected
-              ? "The robot is ready"
-              : robot?.starting
-                ? "Starting the robot"
-                : "The robot starts when you send a request"
+            robot?.on
+              ? "The robot is on"
+              : robot?.state === "starting"
+                ? "Turning on the robot"
+                : robot?.state === "stopping"
+                  ? "Turning off the robot"
+                  : "The robot is off"
           }
         />
       )}
@@ -394,13 +396,17 @@ function RobotNotice({
   robot,
   approvals,
   onOpen,
+  onTurnOff,
 }: {
   robot: AgentStatus["robot"] | null
   approvals: ChatState["approvals"]
   onOpen: () => void
+  onTurnOff: () => Promise<void>
 }) {
+  const [turningOff, setTurningOff] = useState(false)
   if (!robot) return null
-  if (!robot.connected && (robot.busy || robot.error)) {
+  const changing = robot.state === "starting" || robot.state === "stopping" || turningOff
+  if (robot.state === "off" && (robot.busy || robot.error)) {
     return (
       <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.05] px-3 py-2">
         <AlertTriangle className="size-4 shrink-0 text-amber-300" />
@@ -411,33 +417,57 @@ function RobotNotice({
       </div>
     )
   }
-  if (!robot.connected) {
+  if (!robot.on || changing) {
     return (
       <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-white/65">
-        {robot.starting ? (
+        {changing ? (
           <Loader2 className="size-4 shrink-0 animate-spin" />
         ) : (
           <Cpu className="size-4 shrink-0" />
         )}
-        {robot.starting
-          ? "Starting the robot. Wait for the arms to connect."
-          : "The agent starts the robot when you send a request. It asks before each motion."}
+        {robot.state === "starting"
+          ? "Turning on the robot. The arms hold where they are."
+          : changing
+            ? "Turning off the robot. The arms move to rest first."
+            : approvals === "auto"
+              ? "The robot is off. The agent turns it on when a task needs it."
+              : "The robot is off. The agent asks before it turns it on."}
       </div>
     )
+  }
+  const turnOff = async () => {
+    setTurningOff(true)
+    try {
+      await onTurnOff()
+    } finally {
+      setTurningOff(false)
+    }
   }
   return (
     <div
       className={cn(
-        "flex items-center gap-2 rounded-xl border px-3 py-2 text-xs",
+        "flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border px-3 py-2 text-xs",
         approvals === "auto"
           ? "border-red-400/25 bg-red-400/[0.05] text-red-100/85"
           : "border-emerald-400/20 bg-emerald-400/[0.04] text-emerald-100/80"
       )}
     >
       <Cpu className="size-4 shrink-0" />
-      {approvals === "auto"
-        ? "The agent moves the real robot without asking. Stay near it and keep the stop in reach."
-        : "The agent drives the real robot. It asks before each motion."}
+      <div className="min-w-0 flex-1">
+        <p>
+          {approvals === "auto"
+            ? "The robot is on. The agent moves it without asking. Stay near it and keep the stop in reach."
+            : "The robot is on. The agent asks before each motion."}
+        </p>
+        {robot.cameras && !robot.cameras.depth && (
+          <p className="mt-0.5 text-amber-200/80">
+            The head camera gives no depth, so arm moves avoid only the robot itself.
+          </p>
+        )}
+      </div>
+      <Button size="sm" variant="outline" onClick={() => void turnOff()}>
+        Turn off robot
+      </Button>
     </div>
   )
 }
@@ -589,6 +619,17 @@ export default function Agent() {
     }
   }
 
+  const turnOffRobot = async () => {
+    try {
+      await agentApi.turnOffRobot()
+      toast.info("Turned off the robot.")
+    } catch (e) {
+      toast.error(errText(e))
+    } finally {
+      refreshStatus()
+    }
+  }
+
   const stopAll = async () => {
     try {
       await agentApi.stopAll()
@@ -733,6 +774,7 @@ export default function Agent() {
             robot={status?.robot ?? null}
             approvals={chat?.approvals ?? "ask"}
             onOpen={() => navigate("/control/operations")}
+            onTurnOff={turnOffRobot}
           />
         )}
         {busyElsewhere && (

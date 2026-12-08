@@ -896,6 +896,19 @@ class ArmKinematics:
     def tips(self, q: np.ndarray) -> tuple[Pose, Pose]:
         return self.tip(q, "left"), self.tip(q, "right")
 
+    def capsules(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Both arms' collision capsules at a ``(14,)`` joint vector, fingers
+        included: ``(a, b, radius)``, the axis ends ``(c, 3)`` in the torso
+        frame and the radii ``(c,)``."""
+        q = np.asarray(q, dtype=np.float64)
+        ends_a, ends_b, radii = [], [], []
+        for side in ("left", "right"):
+            frames = self.frames(q[self.indices(side)], side)
+            ends_a.append(frames.cap_a)
+            ends_b.append(frames.cap_b)
+            radii.append(np.asarray(self._arm_radius[side], np.float64))
+        return np.concatenate(ends_a), np.concatenate(ends_b), np.concatenate(radii)
+
     # -- clearance ---------------------------------------------------------
 
     def _geometry(

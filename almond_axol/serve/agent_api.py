@@ -120,6 +120,19 @@ def register_agent_routes(app: FastAPI, services: dict[str, Any]) -> _Holder:
     async def agent_status() -> dict[str, Any]:
         return await asyncio.to_thread(lambda: mgr().status())
 
+    @app.post("/api/agent/robot/off", response_model=None)
+    async def agent_robot_off() -> Any:
+        """Turn the real robot off: park the arms, motors off, cameras closed.
+
+        Stops every chat's motion first.
+        """
+        manager = mgr()
+        await asyncio.to_thread(manager.stop_all)
+        try:
+            return await asyncio.to_thread(manager.live().disable)
+        except Exception as exc:  # noqa: BLE001 - shown to the operator
+            return _error(exc, 409)
+
     @app.put("/api/agent/config", response_model=None)
     async def agent_config(body: ConfigBody) -> Any:
         values = body.model_dump(exclude_none=True)
@@ -184,10 +197,9 @@ def register_agent_routes(app: FastAPI, services: dict[str, Any]) -> _Holder:
         return {"state": session.state(), "items": list(session.items)}
 
     def release_robot() -> None:
-        """Stop the Teleop the agent started if no chat needs the robot.
+        """Turn the real robot off if no chat needs it.
 
-        On a thread of its own: Stop parks the arms first, and it runs on
-        this event loop.
+        On a thread of its own: turning off parks the arms first.
         """
         threading.Thread(
             target=mgr().release_robot_if_unused, name="agent-release", daemon=True

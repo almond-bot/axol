@@ -1,28 +1,27 @@
-"""The real robot, for the agent: Teleop's command target.
+"""The real robot, for the agent.
 
-The agent sends its commands to the command target of the running Teleop
-operation, the same one the Teleop page's arm and base controls use
-(:func:`almond_axol.jog.session.active_session`). So the operation's safety
-applies to the agent too: arm moves are planned collision-aware paths, the
-base obeys the obstacle stop and the software E-stop, and the arms return
-to rest when the operation stops.
+The agent drives the robot itself; no operation runs. It turns the robot on
+with :meth:`LiveRobot.enable` (the ``robot_enable`` tool) and off with
+:meth:`LiveRobot.disable`, through :class:`~.hardware.RobotDriver`: the
+control panel lends it the CAN buses, the arms hold where they are, and the
+cameras set to stream open with the head camera's depth. A robot the agent
+turned on turns off again (parking the arms) when no chat has used it for
+:data:`IDLE_OFF_S`, or when the last Robot chat goes back to sim.
 
-The agent needs no one to start it. :meth:`LiveRobot.connect` starts Teleop
-when nothing is running (through the control panel's own Start, see
-``robot_control`` in :mod:`almond_axol.serve.app`) and waits for the arms.
-Teleop it started this way it stops again (which parks the arms) when no
-chat has used the robot for :data:`IDLE_RELEASE_S`, or when
-:meth:`LiveRobot.release` is called (the last Robot chat switched to sim).
-A Teleop someone else started is used as it is and left running.
+Obstacles are part of every move:
 
-Limits the agent adds on top:
+- **Arms.** Before each planned move the head camera looks, and what it
+  sees becomes boxes the planner keeps the arms clear of
+  (:mod:`.obstacles`): the table, what stands on it, and anything else in
+  reach. The robot's own body is masked out of the depth first. An object
+  the gripper reaches into is not an obstacle for that move. Without depth
+  the move avoids only the robot's own body, and its result says so.
+- **Base.** Drives stop for anything the lidar sees in the way
+  (:class:`~almond_axol.nav.safety.ObstacleMonitor`). They run at
+  :data:`BASE_SPEED_SCALE` of full speed, and one ``go_to`` covers at most
+  :data:`MAX_GO_TO_M`.
 
-- base drives run at :data:`BASE_SPEED_SCALE` of full speed, and one
-  ``go_to`` covers at most :data:`MAX_GO_TO_M`;
-- every call checks the session's stop flag; Stop cancels the move.
-
-The head camera comes from the operation's video relay (its preview), with
-no depth. Lidar scans come from the control panel's lidar hub.
+Every call checks the session's stop flag; Stop cancels the move.
 """
 
 from __future__ import annotations
@@ -36,6 +35,8 @@ from typing import Any
 
 import numpy as np
 
+from .hardware import HEAD_CAMERA, OFF, ON, STARTING, STOPPING, RobotDriver
+from .obstacles import SceneBox, boxes_from_frame, to_obstacles
 from .robot import (
     ARMS,
     Arm,
@@ -55,18 +56,27 @@ BASE_SPEED_SCALE = 0.5
 MAX_GO_TO_M = 2.0
 HOLD_PERIOD_S = 0.08
 MOVE_SLACK_S = 4.0
-# Starting Teleop: how long the arms and the IK solver may take.
-START_TIMEOUT_S = 240.0
-# Teleop the agent started stops after this long unused (s).
-IDLE_RELEASE_S = 600.0
+# The robot the agent turned on turns off after this long unused (s).
+IDLE_OFF_S = 600.0
 IDLE_CHECK_S = 15.0
-STARTING = "Starting the robot. Wait for the arms to connect."
-NOT_RUNNING = "The robot stopped. Send the request again to start it."
-NO_CONTROL = (
-    "No operation is driving the robot. Start Teleop on the control panel, then "
-    "try again."
+# Obstacles seen this recently are reused when the camera can't look, as
+# long as the base and the lift have not moved since.
+SCENE_REUSE_S = 60.0
+
+TURNING_ON = "Turning on the robot."
+IS_OFF = "The robot is off. Turn it on with robot_enable, then try again."
+IDLE = "The robot is off. The agent turns it on when a task needs it."
+NO_HARDWARE = "This computer can't lend the robot to the agent."
+BLIND = (
+    "The head camera gave no depth, so this move avoided only the robot's own "
+    "body: {reason}"
 )
-IDLE = "The agent starts the robot when you send a request."
+
+CAMERA_LINKS = {
+    HEAD_CAMERA: "head_camera_left_optical",
+    "left_arm": "left_wrist_nano_left_optical",
+    "right_arm": "right_wrist_nano_left_optical",
+}
 
 
 class LiveRobot(Robot):
@@ -77,206 +87,174 @@ class LiveRobot(Robot):
         *,
         settings: Any = None,
         lidar_hub: Any = None,
-        session_getter: Any = None,
-        control: Any = None,
+        hardware: Any = None,
+        driver: Any = None,
         in_use: Callable[[], bool] | None = None,
-        idle_release_s: float = IDLE_RELEASE_S,
+        idle_off_s: float = IDLE_OFF_S,
+        poser: Any = None,
+        lidar_present: Callable[[], bool] | None = None,
     ) -> None:
         """
         Args:
-            settings:       The control panel's settings store.
-            lidar_hub:      The control panel's lidar hub, for scans.
-            session_getter: The running command target (tests replace it).
-            control:        Starts and stops Teleop (``robot_control`` in
-                            :mod:`almond_axol.serve.app`); None leaves
-                            starting the robot to the operator.
-            in_use:         Whether a chat is using the robot right now.
-            idle_release_s: Stop Teleop the agent started after this long
-                            unused.
+            settings:      The control panel's settings store.
+            lidar_hub:     The control panel's lidar hub, for scans.
+            hardware:      Lends the robot (``robot_hardware`` in
+                           :mod:`almond_axol.serve.app`).
+            driver:        The :class:`~.hardware.RobotDriver` to use
+                           (tests); built from ``hardware`` otherwise.
+            in_use:        Whether a chat is using the robot right now.
+            idle_off_s:    Turn the robot off after this long unused.
+            poser:         Poses the robot's links (tests); built from the
+                           robot's URDF otherwise.
+            lidar_present: Whether this robot has a lidar set up.
         """
         super().__init__()
         self._settings = settings
         self._lidar_hub = lidar_hub
-        if session_getter is None:
-            from ..jog.session import active_session
-
-            session_getter = active_session
-        self._session_getter = session_getter
-        self._control = control
+        if driver is None and hardware is not None:
+            driver = RobotDriver(hardware)
+        self.driver = driver
         self._in_use = in_use
-        self._idle_release_s = float(idle_release_s)
-        self._connect_lock = threading.Lock()
-        self._owned: str | None = None  # the operation the agent started
-        self._starting = False
-        self._last_error: str | None = None
+        self._idle_off_s = float(idle_off_s)
+        self._poser = poser
+        self._lidar_present = lidar_present
+        self._enable_lock = threading.Lock()
         self._last_used = time.monotonic()
-        self._poser: Any = None
-        self._camera_mount: Any = None
-        self._preview: Any = None
+        self._generation = 0
+        self._scene: dict[str, Any] | None = None
 
-    # -- the target ---------------------------------------------------------------
+    # -- on and off ----------------------------------------------------------------
+
+    def _require_driver(self) -> Any:
+        if self.driver is None:
+            raise RobotError(NO_HARDWARE)
+        return self.driver
+
+    def is_on(self) -> bool:
+        driver = self.driver
+        return driver is not None and driver.state == ON
+
+    def enable(
+        self,
+        *,
+        cancel: threading.Event | None = None,
+        notify: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Turn the robot on: the arms hold where they are and the cameras
+        open. Blocks until the arms answer. Raises :class:`RobotError` with
+        the reason, :class:`Stopped` when ``cancel`` is set."""
+        driver = self._require_driver()
+        with self._enable_lock:
+            if driver.state == ON:
+                self._last_used = time.monotonic()
+                return self.status()
+            if notify is not None:
+                notify(TURNING_ON)
+            driver.start(cancel=cancel)
+            self._last_used = time.monotonic()
+            self._scene = None
+            self._generation += 1
+            threading.Thread(
+                target=self._watch_idle,
+                args=(self._generation,),
+                name="agent-robot-idle",
+                daemon=True,
+            ).start()
+            _logger.info("agent: the robot is on")
+        return self.status()
+
+    def disable(self) -> dict[str, Any]:
+        """Turn the robot off: park the arms at rest, motors off, cameras
+        closed. Raises :class:`RobotError` when the motors could not be
+        shown off (the robot then stays reserved)."""
+        driver = self.driver
+        if driver is None or driver.state == OFF:
+            return self.status()
+        self._generation += 1
+        lockout = driver.stop()
+        self._scene = None
+        if lockout:
+            raise RobotError(lockout)
+        return self.status()
+
+    def release(self) -> None:
+        """Turn the robot off if it is on (no chat needs it)."""
+        try:
+            self.disable()
+        except RobotError as exc:
+            _logger.warning("agent: turning the robot off: %s", exc)
+
+    def _watch_idle(self, generation: int) -> None:
+        """Turn the robot off once no chat has used it for a while."""
+        while self._generation == generation:
+            time.sleep(IDLE_CHECK_S)
+            if self._generation != generation or not self.is_on():
+                return
+            if self._in_use is not None and self._in_use():
+                self._last_used = time.monotonic()
+                continue
+            if time.monotonic() - self._last_used >= self._idle_off_s:
+                _logger.info("agent: turning the robot off after it sat unused")
+                self.release()
+                return
+
+    def status(self) -> dict[str, Any]:
+        driver = self.driver
+        if driver is None:
+            return {"on": False, "state": OFF, "message": NO_HARDWARE}
+        state = driver.state
+        out: dict[str, Any] = {"on": state == ON, "state": state}
+        if state == STARTING:
+            out["message"] = TURNING_ON
+        elif state == STOPPING:
+            out["message"] = "Turning off the robot."
+        elif state == OFF:
+            busy = driver.busy_reason()
+            if busy:
+                out["busy"] = busy
+                out["message"] = busy
+            elif driver.error:
+                out["error"] = driver.error
+                out["message"] = driver.error
+            else:
+                out["message"] = IDLE
+        session = driver.session if state == ON else None
+        if session is not None:
+            try:
+                snapshot = session.state()
+                backend = session.backend
+                out.update(
+                    arms=bool(snapshot.get("hasArms")),
+                    base=bool(backend.has_base),
+                    lift=bool(backend.has_lift),
+                )
+            except Exception:  # noqa: BLE001 - turning off under us
+                pass
+            cameras = driver.cameras
+            if cameras is not None:
+                out["cameras"] = {
+                    "open": cameras.opened,
+                    "error": cameras.error,
+                    "depth": cameras.opened and not cameras.depth_error(HEAD_CAMERA),
+                }
+        return out
+
+    # -- the control loop ---------------------------------------------------------
 
     def _session(self) -> Any:
-        session = self._session_getter()
+        driver = self.driver
+        session = driver.session if driver is not None and driver.state == ON else None
         if session is None:
-            raise RobotError(NOT_RUNNING if self._control is not None else NO_CONTROL)
+            if driver is None:
+                raise RobotError(NO_HARDWARE)
+            if driver.error and driver.state == OFF:
+                raise RobotError(f"{driver.error} {IS_OFF}")
+            raise RobotError(IS_OFF)
         self._last_used = time.monotonic()
         return session
 
     def require_connection(self) -> None:
         self._session()
-
-    def _ready(self, session: Any) -> bool:
-        try:
-            return bool(session.state().get("ready"))
-        except Exception:  # noqa: BLE001 - a session shutting down
-            return False
-
-    def ready(self) -> bool:
-        """Whether the robot is running and its IK solver is up."""
-        session = self._session_getter()
-        return session is not None and self._ready(session)
-
-    def connect(
-        self,
-        *,
-        cancel: threading.Event | None = None,
-        notify: Callable[[str], None] | None = None,
-    ) -> None:
-        """Make sure the robot is running, starting Teleop if nothing is.
-
-        Blocks until the arms and the IK solver are up. ``notify`` gets a
-        line for the operator when the robot has to start. Raises
-        :class:`RobotError` when another operation holds the robot or Teleop
-        fails to start, and :class:`Stopped` when ``cancel`` is set.
-        """
-        if self.ready():
-            self._last_used = time.monotonic()
-            return
-        control = self._control
-        if control is None:
-            self.require_connection()
-            return
-        with self._connect_lock:
-            if self.ready():
-                self._last_used = time.monotonic()
-                return
-            self._last_error = None
-            current = control.current()
-            if current is not None and current["op"] != "teleop":
-                raise RobotError(_busy_text(current["label"]))
-            op_id = None if current is None else current["id"]
-            self._starting = True
-            try:
-                if current is None:
-                    if notify is not None:
-                        notify(STARTING)
-                    try:
-                        op_id = str(control.start()["id"])
-                    except Exception as exc:  # noqa: BLE001 - shown to the operator
-                        raise RobotError(f"The robot did not start: {exc}") from None
-                    self._owned = op_id
-                    _logger.info("agent: started Teleop to drive the robot")
-                    threading.Thread(
-                        target=self._watch_idle,
-                        args=(op_id,),
-                        name="agent-robot-idle",
-                        daemon=True,
-                    ).start()
-                self._wait_ready(control, op_id, cancel)
-            except RobotError as exc:
-                self._last_error = str(exc)
-                raise
-            finally:
-                self._starting = False
-            self._last_used = time.monotonic()
-
-    def _wait_ready(self, control: Any, op_id: str | None, cancel: Any) -> None:
-        deadline = time.monotonic() + START_TIMEOUT_S
-        while True:
-            session = self._session_getter()
-            if session is not None and self._ready(session):
-                return
-            current = control.current()
-            if current is None or (op_id is not None and current["id"] != op_id):
-                result = control.result(op_id) if op_id is not None else None
-                error = (result or {}).get(
-                    "error"
-                ) or "Teleop stopped while it started."
-                raise RobotError(f"The robot did not start: {error}")
-            if cancel is not None and cancel.is_set():
-                raise Stopped("Stopped while the robot was starting.")
-            if time.monotonic() > deadline:
-                raise RobotError(
-                    "The robot took too long to start. Check Teleop's log on the "
-                    "control panel."
-                )
-            time.sleep(0.25)
-
-    def release(self) -> None:
-        """Stop the Teleop the agent started, if it still runs (parks the arms)."""
-        owned, self._owned = self._owned, None
-        if owned is None or self._control is None:
-            return
-        _logger.info("agent: stopping the Teleop it started")
-        try:
-            self._control.stop(owned)
-        except Exception:  # noqa: BLE001 - the operator can still stop it
-            _logger.warning("agent: stopping Teleop failed", exc_info=True)
-
-    def _watch_idle(self, op_id: str) -> None:
-        """Stop the Teleop the agent started once no chat has used it for a while."""
-        while self._owned == op_id:
-            time.sleep(IDLE_CHECK_S)
-            if self._owned != op_id:
-                return
-            current = self._control.current() if self._control is not None else None
-            if current is None or current["id"] != op_id:
-                # Someone stopped it, or it ended on its own.
-                if self._owned == op_id:
-                    self._owned = None
-                return
-            if self._in_use is not None and self._in_use():
-                self._last_used = time.monotonic()
-                continue
-            if time.monotonic() - self._last_used >= self._idle_release_s:
-                self.release()
-                return
-
-    def status(self) -> dict[str, Any]:
-        session = self._session_getter()
-        if session is None:
-            out: dict[str, Any] = {"connected": False, "starting": self._starting}
-            control = self._control
-            current = control.current() if control is not None else None
-            if self._starting:
-                out["message"] = STARTING
-            elif current is not None and current["op"] != "teleop":
-                out["busy"] = current["label"]
-                out["message"] = _busy_text(current["label"])
-            elif self._last_error:
-                out["error"] = self._last_error
-                out["message"] = self._last_error
-            else:
-                out["message"] = IDLE if control is not None else NO_CONTROL
-            return out
-        try:
-            state = session.state()
-        except Exception as exc:  # noqa: BLE001
-            return {"connected": False, "message": str(exc)}
-        ready = bool(state.get("ready"))
-        return {
-            "connected": ready,
-            "starting": self._starting or not ready,
-            "simulated": state.get("mode") != "hardware",
-            "ready": ready,
-            "arms": bool(state.get("hasArms")),
-            "base": state.get("base") is not None,
-            "lift": state.get("lift") is not None,
-            "owner": state.get("owner"),
-            "startedByAgent": self._owned is not None,
-            **({} if ready else {"message": STARTING}),
-        }
 
     def _state(self) -> dict[str, Any]:
         return self._session().state()
@@ -292,7 +270,6 @@ class LiveRobot(Robot):
     # -- description and state ------------------------------------------------------
 
     def info(self) -> dict[str, Any]:
-        state = self._state()
         model = None
         try:
             from ..settings import resolve_robot_model
@@ -300,25 +277,34 @@ class LiveRobot(Robot):
             model = resolve_robot_model().value
         except Exception:  # noqa: BLE001 - a guess is fine for the description
             pass
-        return {
+        out: dict[str, Any] = {
             "mode": "robot",
             "model": model,
-            "simulatedHardware": state.get("mode") != "hardware",
-            "arms": bool(state.get("hasArms")),
-            "base": state.get("base") is not None,
-            "lift": state.get("lift") is not None,
-            "lidar": self._lidar_hub is not None,
-            "cameras": self.cameras(),
+            "on": self.is_on(),
+            "lidar": self._has_lidar(),
             "gripperMaxOpeningM": 0.095,
-            "owner": state.get("owner"),
         }
+        if self.is_on():
+            status = self.status()
+            out.update(
+                arms=status.get("arms"),
+                base=status.get("base"),
+                lift=status.get("lift"),
+                cameras=self.cameras(),
+            )
+        else:
+            out["message"] = IS_OFF
+        return out
 
     def state(self) -> dict[str, Any]:
+        if not self.is_on():
+            return {"mode": "robot", "on": False, **self.status()}
         state = self._state()
         arms = state.get("arms") or {}
         tips = state.get("tips") or {}
         out: dict[str, Any] = {
             "mode": "robot",
+            "on": True,
             "joints": {a: [round(float(v), 4) for v in arms.get(a, [])] for a in ARMS},
             "grippers": {
                 a: round(float(g), 3) for a, g in zip(ARMS, state.get("grip") or [0, 0])
@@ -346,9 +332,93 @@ class LiveRobot(Robot):
         lift = state.get("lift")
         if isinstance(lift, dict):
             out["lift"] = lift.get("raised")
-        if state.get("owner"):
-            out["armsDrivenBy"] = state["owner"]
         return out
+
+    # -- obstacles --------------------------------------------------------------------
+
+    def _poser_for(self) -> Any:
+        if self._poser is None:
+            from ..scene.posing import RobotPoser
+
+            self._poser = RobotPoser.for_robot()
+        return self._poser
+
+    def _where(self) -> tuple[tuple[float, float, float] | None, float | None]:
+        session = self._session()
+        return self.base_pose(), session.lift_raised()
+
+    def scene_obstacles(self, refresh: bool = True) -> list[SceneBox]:
+        """What the head camera sees, as obstacle boxes (torso frame).
+
+        ``refresh`` looks again; otherwise the last look is returned.
+        """
+        if not refresh and self._scene is not None:
+            return list(self._scene["boxes"])
+        frame = self._head_frame(mask_robot=True)
+        session = self._session()
+        planner = getattr(session.controller, "planner", None)
+        q = self._q()
+        capsules = tips = None
+        if planner is not None:
+            capsules = planner.kinematics.capsules(q)
+            left, right = planner.tips(q)
+            tips = [np.asarray(left[0], float), np.asarray(right[0], float)]
+        boxes = boxes_from_frame(frame, capsules=capsules, tips=tips)
+        base, lift = self._where()
+        self._scene = {
+            "t": time.monotonic(),
+            "boxes": boxes,
+            "frame": frame,
+            "base": base,
+            "lift": lift,
+        }
+        return list(boxes)
+
+    def scene_frame(self) -> CameraFrame | None:
+        """The head camera frame of the last look for obstacles, or None."""
+        scene = self._scene
+        return None if scene is None else scene["frame"]
+
+    def _recent_scene(self) -> list[SceneBox] | None:
+        scene = self._scene
+        if scene is None or time.monotonic() - scene["t"] > SCENE_REUSE_S:
+            return None
+        base, lift = self._where()
+        moved_base = (
+            base is not None
+            and scene["base"] is not None
+            and (
+                math.hypot(base[0] - scene["base"][0], base[1] - scene["base"][1])
+                > 0.01
+                or abs(math.remainder(base[2] - scene["base"][2], 2 * math.pi)) > 0.01
+            )
+        )
+        moved_lift = (
+            lift is not None
+            and scene["lift"] is not None
+            and abs(lift - scene["lift"]) > 0.005
+        )
+        return None if moved_base or moved_lift else list(scene["boxes"])
+
+    def _avoid(self, target: np.ndarray | None) -> str | None:
+        """Point the planner at the obstacles in reach. Returns a note for the
+        result when the head camera couldn't look."""
+        controller = self._session().controller
+        note = None
+        try:
+            boxes = self.scene_obstacles()
+        except Stopped:
+            raise
+        except RobotError as exc:
+            boxes = self._recent_scene()
+            if boxes is None:
+                controller.set_obstacles(None)
+                return BLIND.format(reason=str(exc))
+            note = (
+                "The head camera couldn't look again, so this move used the last look."
+            )
+        controller.set_obstacles(to_obstacles(boxes, target))
+        return note
 
     # -- arms -------------------------------------------------------------------------
 
@@ -404,6 +474,19 @@ class LiveRobot(Robot):
                 raise RobotError(f"Timed out waiting for {what}.")
             time.sleep(0.05)
 
+    @staticmethod
+    def _blocked_text(plan: dict[str, Any]) -> str:
+        blocked = plan.get("blockedBy")
+        if blocked:
+            return (
+                f"The target is inside {', '.join(blocked)}, so the arm went to the "
+                "closest pose clear of it."
+            )
+        return (
+            "The target is out of reach or blocked, so the arm went to the closest "
+            "pose it can reach."
+        )
+
     def move_tip(
         self,
         arm: Arm,
@@ -419,6 +502,7 @@ class LiveRobot(Robot):
         if quaternion is None:
             quaternion = self.tip_pose(arm).quaternion
         quaternion = as_vector(quaternion, 4, "A quaternion")
+        note = self._avoid(position)
         session = self._session()
         plan = self._ctl(session.plan, arm, position.tolist(), quaternion.tolist())
         result = MoveResult(
@@ -427,16 +511,18 @@ class LiveRobot(Robot):
             orientation_error=float(plan["orientationError"]),
             duration=float(plan["duration"]),
         )
+        messages = [note] if note else []
         if not plan["reachable"]:
             result.status = "unreachable"
-            result.message = "The target is out of reach or blocked; the arm went to the closest pose it can reach."
+            messages.append(self._blocked_text(plan))
         start = self._ctl(session.execute, plan["id"])
+        result.message = " ".join(messages)
         if not wait:
             return result
         done = self._wait_move(start, f"the {arm} arm")
         if done.status != "done":
             result.status = done.status
-            result.message = done.message
+            result.message = " ".join([*messages, done.message])
         result.duration = done.duration
         return result
 
@@ -447,10 +533,11 @@ class LiveRobot(Robot):
         if quaternion is None:
             quaternion = self.tip_pose(arm).quaternion
         quaternion = as_vector(quaternion, 4, "A quaternion")
+        note = self._avoid(position)
         out = self._ctl(
             self._session().preview, arm, position.tolist(), quaternion.tolist()
         )
-        return {
+        result = {
             "reachable": bool(out["reachable"]),
             "positionErrorM": round(float(out["positionError"]), 4),
             "orientationErrorDeg": round(
@@ -458,36 +545,61 @@ class LiveRobot(Robot):
             ),
             "closestPosition": [round(float(v), 4) for v in out["reached"]["position"]],
         }
+        if out.get("blockedBy"):
+            result["blockedBy"] = list(out["blockedBy"])
+        if note:
+            result["note"] = note
+        return result
 
     def move_joints(self, arm: Arm, joints: Any, *, wait: bool = True) -> MoveResult:
         self.check()
         if arm not in ARMS:
             raise RobotError("Choose the left or right arm.")
         target = as_vector(joints, 7, "Arm joints")
+        q = self._q()
+        if arm == "left":
+            q[:7] = target
+        else:
+            q[7:14] = target
+        tip = None
+        try:
+            left, right = self._planner().tips(q)
+            tip = np.asarray((left if arm == "left" else right)[0], float)
+        except RobotError:
+            pass
+        note = self._avoid(tip)
         start = self._ctl(self._session().go_to_joints, arm, target.tolist())
         result = MoveResult("done", duration=float(start.get("duration") or 0.0))
+        messages = [note] if note else []
         if not start.get("reached", True):
             gap = float(np.max(np.abs(np.asarray(start["end"]) - target)))
             result.status = "unreachable"
-            result.message = (
-                "Going there would hit the body or the other arm, so the arm stops "
+            messages.append(
+                "Going there would hit the robot or an obstacle, so the arm stops "
                 f"short (up to {gap:.2f} rad from the angles asked for)."
             )
+        result.message = " ".join(messages)
         if not wait:
             return result
         done = self._wait_move(start, f"the {arm} arm")
         if done.status != "done":
             result.status = done.status
-            result.message = done.message
+            result.message = " ".join([*messages, done.message])
         result.duration = done.duration
         return result
 
     def rest(self, *, wait: bool = True) -> MoveResult:
         self.check()
+        note = self._avoid(None)
         start = self._ctl(self._session().go_to_rest)
         if not wait:
-            return MoveResult("done", duration=float(start.get("duration") or 0.0))
-        return self._wait_move(start, "the arms to reach rest")
+            return MoveResult(
+                "done", duration=float(start.get("duration") or 0.0), message=note or ""
+            )
+        result = self._wait_move(start, "the arms to reach rest")
+        if note:
+            result.message = " ".join(m for m in (note, result.message) if m)
+        return result
 
     def set_gripper(self, arm: Arm, opening: float, *, wait: bool = True) -> None:
         self.check()
@@ -506,7 +618,8 @@ class LiveRobot(Robot):
         raise RobotError(f"Timed out waiting for the {arm} gripper.")
 
     def stop(self) -> None:
-        session = self._session_getter()
+        driver = self.driver
+        session = driver.session if driver is not None else None
         if session is None:
             return
         try:
@@ -521,19 +634,13 @@ class LiveRobot(Robot):
     # -- base and lift -------------------------------------------------------------------
 
     def has_base(self) -> bool:
-        return self._state().get("base") is not None
+        return bool(self._session().backend.has_base)
 
     def base_pose(self) -> tuple[float, float, float] | None:
-        session = self._session()
-        getter = getattr(session, "base_pose", None)
-        pose = getter() if callable(getter) else None
-        if pose is None:
-            base = session.state().get("base")
-            if isinstance(base, dict) and {"x", "y", "yaw"} <= set(base):
-                pose = (base["x"], base["y"], base["yaw"])
-        if pose is None:
-            return None
-        return float(pose[0]), float(pose[1]), float(pose[2])
+        base = self._session().state().get("base")
+        if isinstance(base, dict) and {"x", "y", "yaw"} <= set(base):
+            return float(base["x"]), float(base["y"]), float(base["yaw"])
+        return None
 
     def _speeds(self) -> tuple[float, float]:
         speed = self._session().base_speed()
@@ -543,6 +650,25 @@ class LiveRobot(Robot):
             )
         return float(speed[0]), float(speed[1])
 
+    def _has_lidar(self) -> bool:
+        if self._lidar_hub is None:
+            return False
+        present = self._lidar_present
+        if present is None:
+            try:
+                from ..serve.lidar_link import lidar_configured
+
+                present = lidar_configured
+            except Exception:  # noqa: BLE001
+                return False
+        try:
+            return bool(present())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _guard(self) -> _BaseGuard:
+        return _BaseGuard(self._lidar_hub if self._has_lidar() else None, self.cancel)
+
     def _hold_for(
         self,
         vx: float,
@@ -551,7 +677,11 @@ class LiveRobot(Robot):
         lift: int,
         seconds: float,
         done: Any = None,
-    ) -> None:
+        guard: _BaseGuard | None = None,
+        velocity: tuple[float, float] = (0.0, 0.0),
+    ) -> str | None:
+        """Hold a base and lift command for a while. Returns why the lidar
+        stopped it, or None."""
         session = self._session()
         end = time.monotonic() + seconds
         try:
@@ -560,6 +690,10 @@ class LiveRobot(Robot):
                     raise Stopped()
                 if done is not None and done():
                     break
+                if guard is not None:
+                    blocked = guard.check(*velocity)
+                    if blocked:
+                        return blocked
                 self._ctl(session.hold, vx, vy, wz, lift, "agent")
                 time.sleep(HOLD_PERIOD_S)
         finally:
@@ -567,6 +701,7 @@ class LiveRobot(Robot):
                 session.release("agent")
             except Exception:  # noqa: BLE001
                 pass
+        return None
 
     def drive(self, vx: float, vy: float, wz: float, seconds: float) -> dict[str, Any]:
         self.check()
@@ -578,10 +713,24 @@ class LiveRobot(Robot):
             float(np.clip(wz / angular, -cap, cap)),
         )
         start = self.base_pose()
-        self._hold_for(*cmd, 0, float(min(max(seconds, 0.0), 10.0)))
+        with self._guard() as guard:
+            blocked = self._hold_for(
+                *cmd,
+                0,
+                float(min(max(seconds, 0.0), 10.0)),
+                guard=guard,
+                velocity=(cmd[0] * linear, cmd[1] * linear),
+            )
         time.sleep(0.5)
         end = self.base_pose()
-        out: dict[str, Any] = {"command": [round(c, 2) for c in cmd]}
+        out: dict[str, Any] = {
+            "status": "blocked" if blocked else "done",
+            "command": [round(c, 2) for c in cmd],
+        }
+        if blocked:
+            out["message"] = blocked
+        elif guard.note:
+            out["note"] = guard.note
         if start is not None and end is not None:
             out["movedM"] = round(math.hypot(end[0] - start[0], end[1] - start[1]), 3)
             out["turnedDeg"] = round(
@@ -600,53 +749,57 @@ class LiveRobot(Robot):
         self.check()
         start = self.base_pose()
         if start is None:
-            raise RobotError(
-                "The base pose is unknown. Load a map on the Sensors page so the robot can localize."
-            )
+            raise RobotError("The base pose is unknown.")
         if math.hypot(x - start[0], y - start[1]) > MAX_GO_TO_M:
             raise RobotError(
-                f"That goal is more than {MAX_GO_TO_M:.0f} m away. Drive there in shorter steps, "
-                "or use Go to on the map."
+                f"That goal is more than {MAX_GO_TO_M:.0f} m away. Drive there in "
+                "shorter steps."
             )
         linear, angular = self._speeds()
         goal_yaw = start[2] if yaw is None else float(yaw)
         session = self._session()
         status = "done"
+        message = None
         t0 = time.monotonic()
-        try:
-            while True:
-                if self.cancel.is_set():
-                    raise Stopped()
-                pose = self.base_pose() or start
-                dx, dy = x - pose[0], y - pose[1]
-                dist = math.hypot(dx, dy)
-                dyaw = math.remainder(goal_yaw - pose[2], 2 * math.pi)
-                if dist <= tolerance and abs(dyaw) <= math.radians(3):
-                    break
-                if time.monotonic() - t0 > 60.0:
-                    status = "timeout"
-                    break
-                c, s = math.cos(pose[2]), math.sin(pose[2])
-                ex, ey = c * dx + s * dy, -s * dx + c * dy
-                speed = min(linear * BASE_SPEED_SCALE, 1.0 * dist)
-                vx = ex / dist * speed if dist > tolerance / 2 else 0.0
-                vy = ey / dist * speed if dist > tolerance / 2 else 0.0
-                wz = float(
-                    np.clip(
-                        1.5 * dyaw,
-                        -angular * BASE_SPEED_SCALE,
-                        angular * BASE_SPEED_SCALE,
-                    )
-                )
-                self._ctl(
-                    session.hold, vx / linear, vy / linear, wz / angular, 0, "agent"
-                )
-                time.sleep(HOLD_PERIOD_S)
-        finally:
+        with self._guard() as guard:
             try:
-                session.release("agent")
-            except Exception:  # noqa: BLE001
-                pass
+                while True:
+                    if self.cancel.is_set():
+                        raise Stopped()
+                    pose = self.base_pose() or start
+                    dx, dy = x - pose[0], y - pose[1]
+                    dist = math.hypot(dx, dy)
+                    dyaw = math.remainder(goal_yaw - pose[2], 2 * math.pi)
+                    if dist <= tolerance and abs(dyaw) <= math.radians(3):
+                        break
+                    if time.monotonic() - t0 > 60.0:
+                        status = "timeout"
+                        break
+                    c, s = math.cos(pose[2]), math.sin(pose[2])
+                    ex, ey = c * dx + s * dy, -s * dx + c * dy
+                    speed = min(linear * BASE_SPEED_SCALE, 1.0 * dist)
+                    vx = ex / dist * speed if dist > tolerance / 2 else 0.0
+                    vy = ey / dist * speed if dist > tolerance / 2 else 0.0
+                    wz = float(
+                        np.clip(
+                            1.5 * dyaw,
+                            -angular * BASE_SPEED_SCALE,
+                            angular * BASE_SPEED_SCALE,
+                        )
+                    )
+                    blocked = guard.check(vx, vy)
+                    if blocked:
+                        status, message = "blocked", blocked
+                        break
+                    self._ctl(
+                        session.hold, vx / linear, vy / linear, wz / angular, 0, "agent"
+                    )
+                    time.sleep(HOLD_PERIOD_S)
+            finally:
+                try:
+                    session.release("agent")
+                except Exception:  # noqa: BLE001
+                    pass
         end = self.base_pose() or start
         out: dict[str, Any] = {
             "status": status,
@@ -657,9 +810,10 @@ class LiveRobot(Robot):
             ],
             "distanceLeftM": round(math.hypot(x - end[0], y - end[1]), 3),
         }
-        blocker = getattr(session, "navigation_blocker", None)
-        if callable(blocker) and blocker():
-            out["message"] = blocker()
+        if message:
+            out["message"] = message
+        elif guard.note:
+            out["note"] = guard.note
         return out
 
     def set_lift(self, raised: float) -> dict[str, Any]:
@@ -680,28 +834,115 @@ class LiveRobot(Robot):
 
     # -- sensors --------------------------------------------------------------------------
 
-    def cameras(self) -> list[str]:
-        from ..video import preview as camera_preview
+    def _cameras(self) -> Any:
+        self._session()
+        cameras = self.driver.cameras
+        if cameras is None:
+            raise RobotError(
+                "No camera is open. Turn on Stream for the cameras under Settings, "
+                "then Cameras, and turn the robot on again."
+            )
+        cameras.wait(cancel=self.cancel)
+        return cameras
 
-        state = camera_preview.current()
-        return ["overhead"] if state.status == camera_preview.READY else []
+    def cameras(self) -> list[str]:
+        driver = self.driver
+        cameras = driver.cameras if driver is not None and driver.state == ON else None
+        if cameras is None:
+            return []
+        out = []
+        for slot in cameras.slots:
+            if slot == HEAD_CAMERA or not cameras.depth_error(slot):
+                out.append(slot)
+        return out
+
+    def _camera_pose(self, camera: str) -> np.ndarray | None:
+        """The camera's optical frame in the torso frame, or None."""
+        link = CAMERA_LINKS.get(camera)
+        try:
+            poser = self._poser_for()
+            if link is None or not poser.has_link(link):
+                return None
+            q = self._q()
+            lift = self._session().lift_raised()
+            T_base_cam = poser.base_from(link, q[:7], q[7:14], lift)
+            T_base_torso = poser.base_from("root", q[:7], q[7:14], lift)
+            return np.linalg.inv(T_base_torso) @ T_base_cam
+        except RobotError:
+            raise
+        except Exception:  # noqa: BLE001 - the picture still helps without a pose
+            _logger.debug("agent: no pose for the %s camera", camera, exc_info=True)
+            return None
+
+    def _head_frame(self, *, mask_robot: bool) -> CameraFrame:
+        """A fresh head camera frame with depth; the robot's own body masked
+        out of the depth when ``mask_robot``."""
+        cameras = self._cameras()
+        depth, rgb, K = cameras.read_depth(HEAD_CAMERA, cancel=self.cancel)
+        T_torso_cam = self._camera_pose(HEAD_CAMERA)
+        if T_torso_cam is None:
+            raise RobotError("This robot model doesn't say where the head camera is.")
+        if mask_robot:
+            depth = self._mask_robot(depth, K)
+        return CameraFrame(
+            camera=HEAD_CAMERA,
+            rgb=np.ascontiguousarray(rgb[..., :3]).astype(np.uint8),
+            K=K,
+            depth=depth,
+            T_torso_cam=T_torso_cam,
+        )
+
+    def _mask_robot(
+        self, depth: np.ndarray, K: tuple[float, float, float, float]
+    ) -> np.ndarray:
+        try:
+            poser = self._poser_for()
+            q = self._q()
+            lift = self._session().lift_raised()
+            T_base_cam = poser.base_from(
+                CAMERA_LINKS[HEAD_CAMERA], q[:7], q[7:14], lift
+            )
+            mask = poser.robot_mask(depth, K, T_base_cam, q[:7], q[7:14], lift, step=2)
+        except RobotError:
+            raise
+        except Exception:  # noqa: BLE001 - the capsule filter still applies
+            _logger.debug("agent: no robot mask", exc_info=True)
+            return depth
+        out = np.array(depth, dtype=np.float32, copy=True)
+        out[mask] = 0.0
+        return out
 
     def capture(self, camera: str) -> CameraFrame:
         self.check()
-        from ..video import preview as camera_preview
+        cameras = self._cameras()
+        if camera not in cameras.slots:
+            raise RobotError(
+                f"The {camera} camera is not streaming. Turn on Stream for it under "
+                "Settings, then Cameras."
+            )
+        if not cameras.depth_error(camera):
+            depth, rgb, K = cameras.read_depth(camera, cancel=self.cancel)
+            return CameraFrame(
+                camera=camera,
+                rgb=np.ascontiguousarray(rgb[..., :3]).astype(np.uint8),
+                K=K,
+                depth=depth,
+                T_torso_cam=self._camera_pose(camera),
+            )
+        if camera != HEAD_CAMERA:
+            raise RobotError(
+                cameras.depth_error(camera) or f"The {camera} camera gives no image."
+            )
+        return self._preview_frame(cameras)
 
-        if camera != "overhead":
+    def _preview_frame(self, cameras: Any) -> CameraFrame:
+        """The head camera's preview picture, without depth."""
+        source = cameras.preview()
+        if source is None:
             raise RobotError(
-                "On the robot the agent can see through the overhead camera only."
+                cameras.depth_error(HEAD_CAMERA)
+                or "The head camera gives no picture. Check it under Settings, then Cameras."
             )
-        state = camera_preview.current()
-        if state.status != camera_preview.READY or state.source is None:
-            raise RobotError(
-                state.message
-                or "The head camera is not streaming. Assign it under Settings, then "
-                "Cameras, and turn on streaming for it."
-            )
-        source = state.source
         source.request()
         try:
             image = None
@@ -725,7 +966,6 @@ class LiveRobot(Robot):
         rgb = np.ascontiguousarray(np.asarray(image)[..., :3]).astype(np.uint8)
         h, w = rgb.shape[:2]
         K = (w / 2.0, w / 2.0, w / 2.0, h / 2.0)
-        T_torso_cam = None
         try:
             from ..serve.lidar_color import read_zed_intrinsics
 
@@ -733,50 +973,20 @@ class LiveRobot(Robot):
                 source.serial, source.resolution, source.eye
             ).scaled(w, h)
             K = (lens.fx, lens.fy, lens.cx, lens.cy)
-            T_torso_cam = self._torso_from_camera()
-        except Exception:  # noqa: BLE001 - the picture still helps without a pose
-            _logger.debug("agent: no camera calibration or pose", exc_info=True)
+        except Exception:  # noqa: BLE001
+            _logger.debug("agent: no camera calibration", exc_info=True)
         return CameraFrame(
-            camera=camera, rgb=rgb, K=K, depth=None, T_torso_cam=T_torso_cam
-        )
-
-    def _torso_from_camera(self) -> np.ndarray:
-        from ..constants import AxolModel, urdf_path
-        from ..scene.posing import RobotPoser
-        from ..settings import (
-            resolve_gripper,
-            resolve_jelly_design,
-            resolve_robot_model,
-        )
-
-        if self._poser is None:
-            model = resolve_robot_model()
-            mobile = model is AxolModel.MOBILE
-            self._poser = RobotPoser.from_urdf(
-                urdf_path(
-                    model,
-                    gripper=resolve_gripper(None) if mobile else "parallel",
-                    jelly=resolve_jelly_design(None) if mobile else "standard",
-                )
-            )
-        q = self._q()
-        lift = self._session().lift_raised()
-        T_base_cam = self._poser.base_from(
-            "head_camera_left_optical", q[:7], q[7:14], lift
-        )
-        T_base_torso = self._poser.base_from("root", q[:7], q[7:14], lift)
-        return np.linalg.inv(T_base_torso) @ T_base_cam
-
-    def pixel_to_point(self, camera: str, u: float, v: float) -> np.ndarray:
-        raise RobotError(
-            "The head camera has no depth on the robot yet. Estimate the point from the "
-            "picture and check it with arm_check_reach, or move a wrist above it and look."
+            camera=HEAD_CAMERA,
+            rgb=rgb,
+            K=K,
+            depth=None,
+            T_torso_cam=self._camera_pose(HEAD_CAMERA),
         )
 
     def lidar(self) -> LidarScan:
         self.check()
         hub = self._lidar_hub
-        if hub is None:
+        if hub is None or not self._has_lidar():
             raise RobotError("No lidar is set up on this robot.")
         points = hub.latest_scan(3.0)
         if points is None:
@@ -786,5 +996,71 @@ class LiveRobot(Robot):
         return LidarScan(points=points)
 
 
-def _busy_text(label: str) -> str:
-    return f"{label} is running on the robot. Stop it on the control panel, then try again."
+class _BaseGuard:
+    """Stops a base move for something the lidar sees in the way.
+
+    Each check looks at the newest scan with the navigation's obstacle
+    monitor (the base's footprint plus a margin, stretched along the
+    direction of travel). Without a lidar every check passes, and
+    :attr:`note` says the move was not watched.
+    """
+
+    def __init__(self, hub: Any, cancel: threading.Event) -> None:
+        self.hub = hub
+        self.cancel = cancel
+        self.note: str | None = None
+        self._sub: Any = None
+        self._monitor: Any = None
+        self._self_box: Any = None
+
+    def __enter__(self) -> _BaseGuard:
+        if self.hub is None:
+            self.note = (
+                "This robot has no lidar, so nothing watched for obstacles on the way."
+            )
+            return self
+        from ..nav.odometry import OdometryConfig
+        from ..nav.safety import ObstacleMonitor
+
+        self._monitor = ObstacleMonitor()
+        self._self_box = OdometryConfig().self_box
+        self._sub = self.hub.subscribe_internal(map=False)
+        deadline = time.monotonic() + 3.0
+        while self.hub.last_scan(0.5) is None:
+            if self.cancel.is_set():
+                self.__exit__(None, None, None)
+                raise Stopped()
+            if time.monotonic() > deadline:
+                self.__exit__(None, None, None)
+                raise RobotError(
+                    "No scan came from the lidar, so the base did not move. Check it "
+                    "on the Sensors page."
+                )
+            time.sleep(0.05)
+        return self
+
+    def check(self, vx: float, vy: float) -> str | None:
+        """Why the base must stop for this motion (m/s, base frame), or None."""
+        if self.hub is None:
+            return None
+        from ..nav.odometry import crop_box
+
+        scan = self.hub.last_scan(0.5)
+        if scan is None:
+            return "The lidar stopped sending scans, so the base stopped."
+        points = crop_box(np.asarray(scan, np.float64), self._self_box)
+        verdict = self._monitor.check(points, vx, vy)
+        if verdict.stop:
+            return (
+                f"Something is {max(0.0, verdict.nearest):.2f} m from the base in "
+                "the way, so the base stopped."
+            )
+        return None
+
+    def __exit__(self, *_: object) -> None:
+        sub, self._sub = self._sub, None
+        if sub is not None:
+            try:
+                self.hub.unsubscribe(sub)
+            except Exception:  # noqa: BLE001
+                pass

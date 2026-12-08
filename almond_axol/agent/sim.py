@@ -43,6 +43,7 @@ from ..nav.geometry import Pose2D, planar_matrix
 from ..nav.sim import SimLidar
 from ..scene.posing import SIM_WRIST_LINKS, RobotPoser
 from ..scene.sim import WorldRenderer, pinhole
+from .obstacles import SceneBox
 from .robot import (
     ARMS,
     Arm,
@@ -419,12 +420,23 @@ class SimRobot(Robot):
         holds and a movable object ``target_world`` (a tip target, world
         frame) is inside of, give or take :data:`REACH_INTO_MARGIN`.
         """
+        boxes = self._room_boxes(target_world)
+        return Obstacles.from_boxes(
+            [(b.name, b.centre, b.rotation, b.half) for b in boxes]
+        )
+
+    def scene_obstacles(self, refresh: bool = True) -> list[SceneBox]:
+        """The obstacles the planner keeps the arms clear of (torso frame):
+        the world's objects, walls and floor, except what a gripper holds."""
+        return self._room_boxes(None)
+
+    def _room_boxes(self, target_world: Any | None) -> list[SceneBox]:
         with self._lock:
             T = np.linalg.inv(self._t_world_link("root"))
             r, t = T[:3, :3], T[:3, 3]
             held = {h[0] for h in self._held.values() if h is not None}
             target = None if target_world is None else np.asarray(target_world, float)
-            boxes: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+            boxes: list[SceneBox] = []
             for obj in self._world.objects:
                 if obj.name in held:
                     continue
@@ -436,7 +448,15 @@ class SimRobot(Robot):
                     and np.all(target <= hi + REACH_INTO_MARGIN)
                 ):
                     continue
-                boxes.append((obj.name, r @ ((lo + hi) / 2) + t, r, (hi - lo) / 2))
+                boxes.append(
+                    SceneBox(
+                        obj.name,
+                        "object" if obj.movable else "structure",
+                        r @ ((lo + hi) / 2) + t,
+                        r.copy(),
+                        (hi - lo) / 2,
+                    )
+                )
             for wall in self._world.walls:
                 (x1, y1), (x2, y2) = wall.start, wall.end
                 length = math.hypot(x2 - x1, y2 - y1)
@@ -446,12 +466,14 @@ class SimRobot(Robot):
                 axes = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
                 centre = np.array([(x1 + x2) / 2, (y1 + y2) / 2, wall.height / 2])
                 half = np.array([length / 2, WALL_THICKNESS / 2, wall.height / 2])
-                boxes.append(("wall", r @ centre + t, r @ axes, half))
+                boxes.append(
+                    SceneBox("wall", "structure", r @ centre + t, r @ axes, half)
+                )
             base = self._t_world_base()[:3, 3]
             slab = np.asarray(FLOOR_SLAB) / 2
             floor = np.array([base[0], base[1], -slab[2]])
-            boxes.append(("floor", r @ floor + t, r, slab))
-        return Obstacles.from_boxes(boxes)
+            boxes.append(SceneBox("floor", "surface", r @ floor + t, r.copy(), slab))
+        return boxes
 
     def _avoid(self, target_world: Any | None = None) -> None:
         """Point the planner at the world as it is now (see room_obstacles)."""
