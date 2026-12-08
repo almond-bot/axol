@@ -46,6 +46,8 @@ MAX_JOINT_GAP_S = 0.03
 BASE_HOLD_S = 0.25
 """How far past the newest base pose it is held while the base stands still."""
 
+# base_predict carries the newest base pose forward at most this far (s).
+PREDICT_MAX_S = 0.4
 BASE_STILL_MPS = 0.02
 BASE_STILL_RADPS = 0.05
 
@@ -217,6 +219,37 @@ class RobotHistory:
         return "ok", BaseState(
             interpolate_pose(a.T_world_base, b.T_world_base, f), b.source, b.epoch
         )
+
+    def base_predict(
+        self, t: float, max_ahead: float = PREDICT_MAX_S
+    ) -> BaseState | None:
+        """The base pose at ``t`` without waiting: :meth:`base_at` when it has
+        it, else the newest pose carried forward at the base's latest velocity
+        (at most ``max_ahead`` seconds). None with no base pose at all.
+
+        For showing a frame now (the live view); fusion waits for the real pose.
+        """
+        status, base = self.base_at(t)
+        if base is not None:
+            return base
+        if status != "pending" or not self._bs:
+            return None
+        b = self._bs[-1]
+        if len(self._bs) < 2:
+            return _state(b)
+        a = self._bs[-2]
+        dt = b.t - a.t
+        ahead = min(t - b.t, max_ahead)
+        if dt <= 1e-6 or ahead <= 0:
+            return _state(b)
+        delta = np.linalg.inv(a.T_world_base) @ b.T_world_base
+        s = ahead / dt
+        step = np.eye(4)
+        step[:3, :3] = Rotation.from_rotvec(
+            Rotation.from_matrix(delta[:3, :3]).as_rotvec() * s
+        ).as_matrix()
+        step[:3, 3] = delta[:3, 3] * s
+        return BaseState(b.T_world_base @ step, b.source, b.epoch)
 
     def base_motion(self, t0: float, t1: float) -> tuple[float, float] | None:
         """``(metres, radians)`` the base moved over ``[t0, t1]``, or None."""

@@ -42,8 +42,8 @@ from ..constants import urdf_arm_joint_names
 from ..lidar.config import pose_matrix
 from ..serve.lidar_color import BASE_LINKS, LIFT_JOINT, UrdfChain, _travel_from_xml
 from .history import RobotHistory, pose_distance
+from .types import HEAD_SLOT
 
-HEAD_SLOT = "overhead"
 SLOT_LINKS: dict[str, str] = {
     HEAD_SLOT: "head_camera_left_optical",
     "left_arm": "left_wrist_nano_left_optical",

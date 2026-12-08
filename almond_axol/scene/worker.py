@@ -127,7 +127,13 @@ from .fine import MAX_VOXELS as FINE_MAX_VOXELS
 from .fine import RANGE_M as FINE_RANGE_M
 from .fine import REACH_M as FINE_REACH_M
 from .floor import FloorAnchor
-from .history import RobotHistory, load_scene, pose_distance, save_scene
+from .history import (
+    JointState,
+    RobotHistory,
+    load_scene,
+    pose_distance,
+    save_scene,
+)
 from .live import LivePublisher
 from .live import frame_setup as live_frame_setup
 from .live import message_kind as live_kind
@@ -158,6 +164,11 @@ DEFAULT_FPS = 3.0
 MOVING_RANGE_M = 2.0
 # Frames held while their pose arrives (lidar poses come ~0.1-0.2 s late).
 QUEUE_LEN = 8
+# Frames are fused at most this often (Hz). The camera may compute depth
+# faster: every frame still goes to the live view at once.
+FUSE_HZ = 10.0
+# How often a camera is checked for a new depth map (s).
+POLL_S = 0.01
 # Points this far below the fitted floor are dropped (m): depth noise only.
 FLOOR_GUARD_M = 0.04
 # The floor fit samples about this many pixels across the map.
@@ -231,7 +242,14 @@ class _Cam:
     sdk: Any = None
     sim: Any = None
     queue: deque = field(default_factory=lambda: deque(maxlen=QUEUE_LEN))
+    """``_Pending`` frames waiting for their pose, oldest first."""
     last_t: float = -math.inf
+    queued_t: float = -math.inf
+    """Fusion slot clock: the time the newest queued frame was counted at."""
+    live_t: float = -math.inf
+    """Capture time of the newest frame sent to the live view."""
+    live: deque = field(default_factory=lambda: deque(maxlen=64))
+    """``(now, age_s)`` per frame sent to the live view."""
     fuse_range: float = 4.0
     next_poll: float = 0.0
     fused: deque = field(default_factory=lambda: deque(maxlen=64))
@@ -249,6 +267,29 @@ class _Cam:
     @property
     def slot(self) -> str:
         return self.spec.slot
+
+
+def _live_status(cam: _Cam, now: float) -> dict[str, Any]:
+    """``liveFps`` and ``liveAgeMs`` (median capture-to-send time) over the
+    last ``FPS_WINDOW_S``, for a camera with a live view."""
+    recent = [(t, age) for t, age in cam.live if now - t <= FPS_WINDOW_S]
+    if not recent:
+        return {}
+    fps = (
+        (len(recent) - 1) / (recent[-1][0] - recent[0][0])
+        if len(recent) >= 2 and recent[-1][0] > recent[0][0]
+        else 0.0
+    )
+    ages = sorted(age for _t, age in recent)
+    return {"liveFps": round(fps, 2), "liveAgeMs": round(ages[len(ages) // 2] * 1e3)}
+
+
+@dataclass
+class _Pending:
+    frame: DepthFrame
+    masked: np.ndarray | None = None
+    """``frame.depth`` with the robot cut out, when already worked out with
+    the joints at the frame's time (the live view did it)."""
 
 
 def _is_nano(spec: DepthSourceSpec) -> bool:
@@ -303,6 +344,7 @@ class SceneEngine:
         self._frames = 0
         self._last_frame_ms = 0.0
         self._last_step_ms = 0.0
+        self._last_live_ms = 0.0
         # Depth pixels cut out because they landed on the robot.
         self.masked_px = 0
         # Depth pixels cut out because they landed below the fitted floor.
@@ -421,29 +463,96 @@ class SceneEngine:
         if cam.sim is not None:
             return self._step_sim(cam, now)
         if now >= cam.next_poll:
-            cam.next_poll = now + 1.0 / (2.0 * max(cam.fps_target, 0.5))
+            cam.next_poll = now + POLL_S
             got = self._read_depth(cam)
-            newest = cam.queue[-1][2] if cam.queue else cam.last_t
-            if got is not None and got[2] > newest:
-                cam.queue.append(got)
+            if got is not None:
+                self._accept(cam, *got, now)
         # Oldest first: a frame waiting for its pose (the lidar's comes late)
         # is never replaced by a newer frame that would wait even longer.
         while True:
             if not cam.queue:
                 return 0
-            depth, rgb, t = cam.queue[0]
-            verdict = self._judge(cam, t, now)
+            item = cam.queue[0]
+            verdict = self._judge(cam, item.frame.t, now)
             if verdict is None:
                 return 0
             cam.queue.popleft()
-            cam.last_t = t
+            cam.last_t = item.frame.t
             if verdict[0] == "ok":
                 break
         start = time.perf_counter()
-        frame = self._sdk_for(cam).frame(cam.slot, t, depth, rgb, cam.sdk_K)
-        fused = self._fuse(cam, frame, verdict[1], now)
-        self._last_step_ms = cam.read_ms + (time.perf_counter() - start) * 1e3
+        fused = self._fuse(cam, item.frame, verdict[1], now, masked=item.masked)
+        self._last_step_ms = (time.perf_counter() - start) * 1e3
         return fused
+
+    def _accept(
+        self, cam: _Cam, depth: np.ndarray, rgb: np.ndarray, t: float, now: float
+    ) -> None:
+        """A new depth map: show it in the live view now, and queue it for
+        fusion (at most ``FUSE_HZ``) to wait for its pose."""
+        newest = cam.queue[-1].frame.t if cam.queue else cam.last_t
+        if t <= max(newest, cam.live_t):
+            return
+        start = time.perf_counter()
+        frame = self._sdk_for(cam).frame(cam.slot, t, depth, rgb, cam.sdk_K)
+        masked = self._publish_live(cam, frame, now)
+        self._last_live_ms = cam.read_ms + (time.perf_counter() - start) * 1e3
+        gap = 1.0 / FUSE_HZ
+        if t - cam.queued_t >= 0.9 * gap:
+            # Count the slot from where it was due, so a 15 Hz camera fuses
+            # two frames in three (10 Hz), not every other one.
+            cam.queued_t = max(cam.queued_t + gap, t - gap)
+            cam.queue.append(_Pending(frame, masked))
+
+    def _publish_live(
+        self, cam: _Cam, frame: DepthFrame, now: float
+    ) -> np.ndarray | None:
+        """Send ``frame`` to the live view without waiting for its pose: the
+        joints at its time (or the newest), and the base pose carried forward
+        from the newest one (:meth:`RobotHistory.base_predict`). The robot is
+        cut out and the floor guard applied as in fusion (with the floor fit
+        as it stands). Returns the depth with the robot cut out when the
+        joints at the frame's time were known, for fusion to reuse."""
+        live = self.live
+        if live is None or cam.slot not in live.slots or cam.link is None:
+            return None
+        if self.pose_lost and self.history.base_source == "lidar":
+            return None
+        _js, joints = self.history.joints_at(frame.t)
+        exact = joints is not None
+        if joints is None:
+            joints = self.history.latest_joints()
+            if joints is None and not self.poser.is_static(cam.link):
+                return None
+        base = self.history.base_predict(frame.t)
+        if base is None:
+            return None
+        T_base_cam = self._base_cam(cam, joints)
+        masked = self._mask_robot_base(frame, T_base_cam, joints)
+        depth = masked
+        T_base_fixed = T_base_cam
+        anchor = cam.anchor
+        if anchor is not None and anchor.active:
+            T_base_fixed = anchor.matrix(T_base_cam[:2, 3]) @ T_base_cam
+            guard = _below(frame.depth, frame.K, T_base_fixed, -FLOOR_GUARD_M)
+            if np.any(guard):
+                depth = np.where(guard, np.float32(0.0), depth)
+        T_world_cam = base.T_world_base @ T_base_fixed
+        if live.publish(
+            cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch
+        ):
+            cam.live_t = frame.t
+            cam.live.append((now, now - frame.t))
+        return masked if exact else None
+
+    def _base_cam(self, cam: _Cam, joints: JointState | None) -> np.ndarray:
+        """The camera's pose on the robot (``T_base_cam``) at ``joints``."""
+        assert cam.link is not None
+        if self.poser.is_static(cam.link) or joints is None:
+            return self.poser.base_from(cam.link)
+        return self.poser.base_from(
+            cam.link, joints.q_left, joints.q_right, joints.lift_raised
+        )
 
     def _anchor_floor(
         self, cam: _Cam, frame: DepthFrame, T_world_cam: np.ndarray
@@ -578,11 +687,16 @@ class SceneEngine:
         cam.last_verdict, cam.last_verdict_at = verdict, now
 
     def _fuse(
-        self, cam: _Cam, frame: DepthFrame, T_world_cam: np.ndarray, now: float
+        self,
+        cam: _Cam,
+        frame: DepthFrame,
+        T_world_cam: np.ndarray,
+        now: float,
+        masked: np.ndarray | None = None,
     ) -> int:
         start = time.perf_counter()
         T_world_cam, guard = self._anchor_floor(cam, frame, T_world_cam)
-        depth = self._mask_robot(frame, T_world_cam)
+        depth = masked if masked is not None else self._mask_robot(frame, T_world_cam)
         if guard is not None:
             dropped = int(np.count_nonzero(guard))
             if dropped:
@@ -591,10 +705,14 @@ class SceneEngine:
                 depth[guard] = 0.0
                 self.floor_dropped_px += dropped
         # ``depth`` is the frame as fused: robot and below-floor pixels at 0.
-        if self.live is not None:
-            self.live.publish(
+        # A frame the live view didn't get on arrival (a sim camera's) goes
+        # to it now.
+        if self.live is not None and frame.t > cam.live_t:
+            if self.live.publish(
                 cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch
-            )
+            ):
+                cam.live_t = frame.t
+                cam.live.append((now, now - frame.t))
         self.scene.integrate(
             depth,
             frame.rgb,
@@ -665,6 +783,14 @@ class SceneEngine:
         _s, base = self.history.base_at(frame.t)
         T_world_base = base.T_world_base if base is not None else np.eye(4)
         T_base_cam = np.linalg.inv(T_world_base) @ np.asarray(T_world_cam, float)
+        return self._mask_robot_base(frame, T_base_cam, joints)
+
+    def _mask_robot_base(
+        self, frame: DepthFrame, T_base_cam: np.ndarray, joints: JointState | None
+    ) -> np.ndarray:
+        """``frame.depth`` with the robot cut out, the camera at ``T_base_cam``."""
+        if not self.poser.shapes:
+            return frame.depth
         mask = self.poser.robot_mask(
             frame.depth,
             frame.K,
@@ -754,6 +880,7 @@ class SceneEngine:
                     "state": state,
                     "message": cam.message,
                     "fps": round(fps, 2),
+                    **_live_status(cam, now),
                     "skipped": dict(cam.skipped),
                     "mapSize": list(cam.map_size) if cam.map_size else None,
                 }
@@ -815,6 +942,7 @@ class SceneEngine:
             "backend": backend,
             "frameMs": round(self._last_frame_ms, 1),
             "stepMs": round(self._last_step_ms, 1),
+            "liveStepMs": round(self._last_live_ms, 1),
             "floor": self._floor_status(),
             "fineVoxel": self.fine.voxel if self.fine is not None else None,
             "fineMs": round(self._last_fine_ms, 1),

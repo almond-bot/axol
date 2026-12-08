@@ -195,7 +195,7 @@ _BAND_M = scn.CHUNK * scn.VOXEL * 2
 # two frames to a viewer (s).
 LIVE_STALE_S = 0.5
 LIVE_SHARE = 0.5
-LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.2}
+LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.1}
 
 _HEADER = struct.Struct("<4sIIhhhbBII")
 _EPOCH = struct.Struct("<I")

@@ -24,7 +24,7 @@
  * drawn over the points as a surface colored from the head camera's video
  * (`lib/live-mesh.ts`), every second grid cell so it stays one small draw
  * call. The video texture is refreshed at most ten times a second, and the
- * server sends at most five frames a second to a headset. The surface hides
+ * server sends at most ten frames a second to a headset. The surface hides
  * when its depth or video is older than half a second.
  */
 import { useEffect, useMemo, useRef, type RefObject } from "react"

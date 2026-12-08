@@ -200,7 +200,7 @@ def test_the_depth_map_follows_the_capture_size() -> None:
 
 def test_the_depth_rate_follows_the_jetson() -> None:
     fps = depth_specs.depth_fps
-    assert fps("NVIDIA Jetson AGX Thor Developer Kit") == 10
+    assert fps("NVIDIA Jetson AGX Thor Developer Kit") == 15
     assert fps("NVIDIA Jetson AGX Orin Developer Kit") == 6
     assert fps("NVIDIA Jetson Orin NX Engineering Reference") == depth_specs.DEPTH_FPS
     assert fps("") == depth_specs.DEPTH_FPS

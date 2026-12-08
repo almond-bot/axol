@@ -5,10 +5,13 @@ live view adds the newest depth map on top of them as a mesh, colored in the
 browser from the head camera's video at full resolution, so text, labels and
 edges look as sharp as the camera image.
 
-For each fused head-camera frame the worker hands the depth it fused (the
-robot's arms cut out, below-floor pixels dropped) and the pose it fused it
-with (after the floor correction) to a :class:`LivePublisher`. The
-publisher samples the depth onto a small grid (at most :data:`GRID_WIDTH`
+For each head-camera frame, as soon as it arrives, the worker hands its depth
+(the robot's arms cut out, below-floor pixels dropped) and its pose to a
+:class:`LivePublisher`. It doesn't wait for the lidar pose at the frame's
+time as fusion does (that comes 0.1-0.2 s late): the base pose is the newest
+one carried forward at the base's velocity
+(:meth:`~almond_axol.scene.history.RobotHistory.base_predict`), so the
+surface keeps up with the video it is colored from. The publisher samples the depth onto a small grid (at most :data:`GRID_WIDTH`
 columns), and emits two binary messages, both little-endian:
 
 ``LVS1``: live view setup (once per camera and grid)::
@@ -27,7 +30,7 @@ outside the eye. The streamed video is the sensor's unrectified image
 sides agree on. A client showing a side-by-side stereo track takes the
 left half (``u / 2``).
 
-``LVF1``: live view frame (each fused frame)::
+``LVF1``: live view frame (each head-camera frame)::
 
     b"LVF1" | setup u32 | epoch u32 | seq u32 | w u16 | h u16 | t f64
             | m f32[12] | nbytes u32 | zlib(u16 depth)[nbytes]
@@ -36,8 +39,8 @@ left half (``u / 2``).
 it doesn't hold). ``epoch`` is the scene epoch (the hub restamps it). ``t``
 is the capture time (host ``perf_counter`` seconds). ``m`` is the camera
 pose in the scene frame, ``T_scene_cam`` (top three rows of the 4x4,
-row-major, optical frame: +X right, +Y down, +Z forward), exactly as the
-voxels were fused. The depth is in millimetres along +Z (0: none).
+row-major, optical frame: +X right, +Y down, +Z forward), held steady by
+:class:`LiveSteady`. The depth is in millimetres along +Z (0: none).
 
 Both u16 payloads are coded before zlib (RFC 1950, a browser's
 ``DecompressionStream("deflate")``) with the gradient predictor: each value
@@ -76,7 +79,7 @@ from typing import Any
 import numpy as np
 
 from .history import interpolate_pose, pose_distance
-from .posing import HEAD_SLOT
+from .types import HEAD_SLOT
 
 _logger = logging.getLogger(__name__)
 
@@ -538,7 +541,7 @@ def fit_alignment(
 class LiveSteady:
     """Holds one camera's live surface still while the camera is still.
 
-    Each fused frame comes with its own pose (lidar map pose, joints, floor
+    Each frame comes with its own pose (lidar map pose, joints, floor
     fit) and its own depth noise, so drawn as is the surface jitters by a
     few millimetres to a centimetre and shimmers ten times a second even
     with the robot parked. Here a pose change smaller than ``STEADY_M`` /
@@ -584,8 +587,8 @@ class _Setup:
 class LivePublisher:
     """Turns fused frames into live view messages (see the module docstring).
 
-    One per scene engine. :meth:`publish` runs on the worker's thread after a
-    frame is fused; :meth:`take` hands out what is new: a setup message when a
+    One per scene engine. :meth:`publish` runs on the worker's thread as a
+    frame arrives; :meth:`take` hands out what is new: a setup message when a
     camera's grid changes, then that camera's newest frame (older ones that
     were never taken are dropped).
     """
