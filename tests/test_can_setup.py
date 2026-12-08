@@ -551,6 +551,8 @@ class CanSetupAssignmentTest(unittest.TestCase):
             ):
                 (net / name).mkdir(parents=True)
                 (net / name / "flags").write_text(f"{flags}\n")
+                # USB adapters: a device behind each (a bridged vcan has none).
+                (net / name / "device").mkdir()
             bin_dir = root / "bin"
             bin_dir.mkdir()
             log = root / "ip.log"
@@ -1606,7 +1608,7 @@ class CanDriverIdentityTest(unittest.TestCase):
                 expected = driver._attached_driver_devices()
                 self.assertEqual(
                     expected,
-                    (("1-2", "1d50", "606f", ((0,), (0, 1))),),
+                    (("1-2", "1d50", "606f", ((0,), (0, 1), (0, 1, 2), (0, 1, 2, 3))),),
                 )
                 driver._verify_attached_driver_devices(expected, timeout=0)
 
