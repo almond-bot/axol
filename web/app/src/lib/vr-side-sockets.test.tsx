@@ -208,12 +208,14 @@ describe("useVrSideSockets", () => {
     expect(stream.cloud.capacity).toBe(VR_SCENE_CAPACITY)
     act(() => scene.onmessage!({ data: chunk({ cells: [1, 2] }) } as MessageEvent))
     expect(stream.cloud.count).toBe(2)
-    stream.setView({ lod: 1, budget: 200_000, focus: [1, 0, 0] })
+    stream.setView({ lod: 1, budget: 200_000, focus: [1, 0, 0], fine: true })
     expect(JSON.parse(scene.sent.at(-1)!)).toEqual({
       type: "view",
       lod: 1,
       budget: 200_000,
       focus: [1, 0, 0],
+      fine: true,
+      live: false,
     })
     act(() =>
       scene.onmessage!({

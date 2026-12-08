@@ -391,7 +391,12 @@ export function OperationPanel({
   const showFeeds = meta.usesHeadset && !isSim && !armsOff && !(mantisMode && meta.id === "teleop")
   // Live session settings come from the VR server, which every headset run
   // starts (sim and arms-off included) except grippers-only Mantis teleop.
-  const showSettings = meta.usesHeadset && !(mantisMode && meta.id === "teleop")
+  // Teleop's workspace keeps them behind its own Session settings button,
+  // which works in its full-screen view too.
+  const showSettings =
+    meta.usesHeadset &&
+    !(mantisMode && meta.id === "teleop") &&
+    !(workspace && meta.id === "teleop")
   const camCount = recordingCameraCount(cameras, mantisMode)
   const currentTrackerReadinessState =
     trackerReadinessSource === mantisSource ? trackerReadinessState : "loading"
@@ -607,6 +612,8 @@ export function OperationPanel({
               // A workspace (Teleop's) shows the feeds itself.
               showFeeds={showFeeds && !workspace}
               showSettings={showSettings}
+              // Teleop's workspace draws the lidar map in its own 3D view.
+              showLidarCard={!workspace}
               policy={policy}
               onEpisode={onEpisode}
               host={host}
@@ -951,6 +958,7 @@ function OperatorDeck({
   episodeControl,
   showFeeds,
   showSettings,
+  showLidarCard,
   policy,
   onEpisode,
   host,
@@ -962,6 +970,7 @@ function OperatorDeck({
   episodeControl: boolean
   showFeeds: boolean
   showSettings: boolean
+  showLidarCard: boolean
   policy: PolicyState | null
   onEpisode: (command: string) => void
   host: string
@@ -979,7 +988,8 @@ function OperatorDeck({
   // Without the feed card (sim, arms-off) the settings card connects itself.
   const ownSocket = useVrSocket(host, vrPort, showSettings && !showFeeds)
   // A sim run has its own viewer; the lidar shows the real robot's space.
-  const showLidar = useLidarConfigured() === true && !sim
+  const lidarConfigured = useLidarConfigured() === true
+  const showLidar = showLidarCard && lidarConfigured && !sim
 
   function toggleFullscreen() {
     const next = !fullscreen

@@ -8,6 +8,7 @@ import {
   parseSceneChunk,
   parseSceneMessage,
   parseSceneStatus,
+  SCENE_FINE_LOD,
   SCENE_FLAG_DELETE_CHUNK,
   SCENE_FLAG_REPLACE_ALL,
   sceneChunkPositions,
@@ -20,6 +21,7 @@ interface ChunkInput {
   flags?: number
   key?: [number, number, number]
   lod?: number
+  sub?: number
   version?: number
   idx?: number[]
   rgb?: number[]
@@ -41,7 +43,8 @@ function chunk(c: ChunkInput = {}): ArrayBuffer {
   view.setInt16(12, cx, true)
   view.setInt16(14, cy, true)
   view.setInt16(16, cz, true)
-  view.setUint8(18, c.lod ?? 0)
+  view.setInt8(18, c.lod ?? 0)
+  view.setUint8(19, c.sub ?? 0)
   view.setUint32(20, c.version ?? 1, true)
   view.setUint32(24, n, true)
   idx.forEach((v, i) => view.setUint16(28 + i * 2, v, true))
@@ -87,6 +90,24 @@ describe("parseSceneChunk", () => {
     expect(d.count).toBe(0)
     const clear = parseSceneChunk(chunk({ flags: 3 }))!
     expect(clear.replaceAll && clear.deleteChunk).toBe(true)
+  })
+
+  it("reads a fine octant", () => {
+    const c = parseSceneChunk(
+      chunk({ key: [1, -1, 0], lod: -1, sub: 5, idx: [1], rgb: [1, 2, 3], seen: [4] })
+    )!
+    expect(c.lod).toBe(SCENE_FINE_LOD)
+    expect(c.sub).toBe(5)
+    // Octant 5 is +x and +z: half a chunk (0.32 m) along each.
+    const [ox, oy, oz] = chunkOrigin(1, -1, 0, 0.02, -1, 5)
+    expect([ox, oy, oz].map((v) => Math.round(v * 100) / 100)).toEqual([0.96, -0.64, 0.32])
+    const p = Array.from(sceneChunkPositions(c))
+    const expected = [0.96 + 0.015, -0.64 + 0.005, 0.32 + 0.005]
+    p.forEach((v, i) => expect(v).toBeCloseTo(expected[i], 5))
+    // A coarse chunk has no octant.
+    expect(parseSceneChunk(chunk({ lod: 0, sub: 1 }))).toBeNull()
+    expect(parseSceneChunk(chunk({ lod: -1, sub: 8 }))).toBeNull()
+    expect(parseSceneChunk(chunk({ lod: -2 }))).toBeNull()
   })
 
   it("accepts an empty chunk", () => {
@@ -155,6 +176,7 @@ describe("scene JSON", () => {
       epoch: 3,
       mapEpoch: 3,
       voxel: 0.02,
+      fineVoxel: 0.01,
       chunk: 32,
       voxels: 1000,
       memoryMB: 1.5,
@@ -175,6 +197,8 @@ describe("scene JSON", () => {
     })!
     expect(s.state).toBe("live")
     expect(s.sessionS).toBe(61.5)
+    expect(s.fineVoxel).toBe(0.01)
+    expect(parseSceneStatus({ type: "status" })!.fineVoxel).toBeNull()
     expect(parseSceneStatus({ type: "status" })!.sessionS).toBeNull()
     expect(s.message).toBeNull()
     expect(s.frame).toBe("map")
@@ -233,7 +257,7 @@ describe("scene JSON", () => {
 
   it("client messages serialize to the documented shape", () => {
     const msgs: SceneClientMessage[] = [
-      { type: "view", lod: 1, budget: 300000, focus: [0, 0, 1] },
+      { type: "view", lod: 1, budget: 300000, focus: [0, 0, 1], fine: true },
       { type: "pick", seq: 1, origin: [0, 0, 1], dir: [1, 0, 0] },
       { type: "reset" },
       { type: "pause", on: true },

@@ -8,8 +8,11 @@
  * Camera poses (2 Hz) stay on the stream object for the render loop too.
  *
  * The page tells the server what it wants with {@link SceneStream.setView}
- * (level of detail, point budget, where the view is looking). Calls are
- * cheap: only a real change goes out, at most a few times a second.
+ * (level of detail, point budget, where the view is looking, whether to
+ * take the 1 cm cells near the grippers, and whether to take the live view).
+ * Calls are cheap: only a real change goes out, at most a few times a second.
+ *
+ * Live view messages (`lib/live-view.ts`) go into {@link SceneStream.live}.
  *
  * A host without the scene socket (an older one, or one with no depth
  * camera) refuses the connection. After two refusals in a row the link
@@ -18,6 +21,7 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react"
 import { wsBaseUrl } from "@/lib/supervisor"
 import { PANEL_POINT_BUDGET, SceneCloud } from "@/lib/scene-cloud"
+import { LiveView } from "@/lib/live-view"
 import {
   isSceneChunk,
   parseSceneChunk,
@@ -41,6 +45,10 @@ export interface SceneView {
   lod: SceneLod
   budget: number
   focus: [number, number, number]
+  /** Take the 1 cm cells near the grippers where the server has them. */
+  fine: boolean
+  /** Take the live view: the head camera's newest depth frame. */
+  live?: boolean
 }
 
 /** The least time between two view messages (ms). */
@@ -65,6 +73,7 @@ export interface SceneStreamOptions {
   cloud: SceneCloud
   /** Opens a socket (tests pass a fake). */
   open?: (url: string) => SocketLike
+  live?: LiveView
   now?: () => number
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (handle: unknown) => void
@@ -78,6 +87,8 @@ export class SceneStream {
   cameras: SceneCameraPose[] = []
   /** Ticks when `cameras` changes. */
   camerasVersion = 0
+  /** The newest live view setup and frame. */
+  readonly live: LiveView
 
   private snapshot: SceneSnapshot = { link: "off", status: null }
   private listeners = new Set<() => void>()
@@ -100,6 +111,7 @@ export class SceneStream {
   constructor(options: SceneStreamOptions) {
     this.url = options.url
     this.cloud = options.cloud
+    this.live = options.live ?? new LiveView()
     this.openSocket = options.open ?? ((url) => new WebSocket(url) as SocketLike)
     this.now = options.now ?? (() => performance.now())
     this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
@@ -141,6 +153,7 @@ export class SceneStream {
     this.cameras = []
     this.camerasVersion += 1
     this.cloud.clear()
+    this.live.clear()
     this.publish({ link: "off", status: null })
   }
 
@@ -205,6 +218,8 @@ export class SceneStream {
       sent &&
       sent.lod === want.lod &&
       sent.budget === want.budget &&
+      sent.fine === want.fine &&
+      Boolean(sent.live) === Boolean(want.live) &&
       Math.hypot(
         sent.focus[0] - want.focus[0],
         sent.focus[1] - want.focus[1],
@@ -226,6 +241,8 @@ export class SceneStream {
       lod: want.lod,
       budget: Math.max(0, Math.round(want.budget)),
       focus: want.focus.map((v) => Math.round(v * 100) / 100) as [number, number, number],
+      fine: want.fine,
+      live: Boolean(want.live),
     }
     this.send(message)
     this.sent = { ...want }
@@ -280,7 +297,10 @@ export class SceneStream {
 
   private receive(data: unknown) {
     if (data instanceof ArrayBuffer) {
-      if (!isSceneChunk(data)) return
+      if (!isSceneChunk(data)) {
+        void this.live.accept(data)
+        return
+      }
       const chunk = parseSceneChunk(data)
       if (chunk) this.cloud.apply(chunk, this.snapshot.status?.voxel)
       return

@@ -3,14 +3,10 @@
 :class:`WorldRenderer` raycasts a :class:`~almond_axol.nav.sim.World` (floor,
 ceiling, walls, solid colored boxes) from a camera pose, one ray per pixel,
 vectorized. Ray directions have optical ``z = 1``, so the hit parameter is the
-depth itself. Surfaces get a fine 2 cm noise texture and face shading, so the
-images have something for stereo matching to lock onto.
+depth itself. Surfaces get a fine 2 cm noise texture and face shading.
 
 :class:`SimDepthSource` turns that into :class:`~almond_axol.scene.types.DepthFrame`
-objects for one camera slot. It renders depth directly by default. With
-``stereo=True`` it renders a left and a right image a baseline apart and runs
-them through :class:`~almond_axol.scene.stereo.StereoDepth` (SGBM or VPI), to
-exercise the real depth path.
+objects for one camera slot, with optional depth noise.
 
 The scene worker owns the sources: for a ``kind="sim"`` depth source it builds
 a :class:`SimDepthSource` from the spec's ``shm_meta`` options
@@ -25,18 +21,15 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-import cv2
 import numpy as np
 
 from ..nav.geometry import planar_matrix
 from ..nav.sim import World, office_world, ray_boxes, tabletop_world, teleop_world
-from .stereo import StereoCalibration, StereoDepth
 from .types import DepthFrame, DepthSourceSpec
 
 SIM_DIMS = (320, 200)
 SIM_HFOV_DEG = 100.0
 SIM_FPS = 3.0
-SIM_BASELINE_M = 0.05
 WORLDS = {"tabletop": tabletop_world, "office": office_world, "teleop": teleop_world}
 
 
@@ -179,8 +172,6 @@ class SimOptions:
     dims: tuple[int, int] = SIM_DIMS
     hfov_deg: float = SIM_HFOV_DEG
     fps: float = SIM_FPS
-    stereo: bool = False
-    baseline: float = SIM_BASELINE_M
     link: str | None = None
     noise: float = 0.0
     origin: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -192,9 +183,9 @@ def sim_options(spec: DepthSourceSpec) -> SimOptions:
     """Options for a ``kind="sim"`` source from its ``shm_meta`` (None = defaults).
 
     Keys: ``world`` (``"tabletop"`` or ``"office"``), ``dims`` ``[w, h]``,
-    ``hfov_deg``, ``fps``, ``stereo`` (bool), ``baseline`` (m), ``link`` (the
-    URDF camera frame, for a sim wrist camera), ``noise`` (depth noise std, m),
-    ``origin`` (``[x, y, yaw]`` of the scene frame in the world).
+    ``hfov_deg``, ``fps``, ``link`` (the URDF camera frame, for a sim wrist
+    camera), ``noise`` (depth noise std, m), ``origin`` (``[x, y, yaw]`` of the
+    scene frame in the world).
     """
     meta: dict[str, Any] = dict(spec.shm_meta or {})
     dims = tuple(int(v) for v in meta.get("dims", SIM_DIMS))
@@ -203,8 +194,6 @@ def sim_options(spec: DepthSourceSpec) -> SimOptions:
         dims=(dims[0], dims[1]),
         hfov_deg=float(meta.get("hfov_deg", SIM_HFOV_DEG)),
         fps=float(meta.get("fps", SIM_FPS)),
-        stereo=bool(meta.get("stereo", False)),
-        baseline=float(meta.get("baseline", SIM_BASELINE_M)),
         link=meta.get("link"),
         noise=float(meta.get("noise", 0.0)),
         origin=tuple(float(v) for v in meta.get("origin", (0.0, 0.0, 0.0)))[:3],  # type: ignore[arg-type]
@@ -248,12 +237,6 @@ class SimDepthSource:
         self.K = pinhole(w, h, self.options.hfov_deg)
         self._rng = np.random.default_rng(seed)
         self._world_from_scene = planar_matrix(*self.options.origin)
-        self._stereo: StereoDepth | None = None
-        if self.options.stereo:
-            calib = StereoCalibration.ideal(w, h, self.K[0], self.options.baseline)
-            self._stereo = StereoDepth(
-                calib, w, h, scale=1.0, min_depth=0.25, backend="auto"
-            )
 
     @classmethod
     def from_spec(cls, spec: DepthSourceSpec) -> SimDepthSource:
@@ -261,22 +244,14 @@ class SimDepthSource:
         factory = WORLDS.get(opts.world, tabletop_world)
         return cls(spec.slot, factory(), opts)
 
-    @property
-    def backend_name(self) -> str:
-        return self._stereo.backend.name if self._stereo is not None else "sim"
+    backend_name = "sim"
 
     def frame(self, t: float, T_world_cam: np.ndarray) -> DepthFrame:
         """Render the camera at ``T_world_cam`` (scene frame)."""
         w, h = self.options.dims
         T_world_cam = self._world_from_scene @ np.asarray(T_world_cam, float)
         depth, rgb = self.renderer.render(T_world_cam, self.K, w, h)
-        if self._stereo is not None:
-            shift = np.eye(4)
-            shift[0, 3] = self.options.baseline
-            _d, rgb_r = self.renderer.render(T_world_cam @ shift, self.K, w, h)
-            gray_r = cv2.cvtColor(rgb_r, cv2.COLOR_RGB2GRAY)
-            depth, rgb = self._stereo.compute(rgb, gray_r)
-        elif self.options.noise > 0:
+        if self.options.noise > 0:
             noisy = depth + self._rng.normal(
                 0.0, self.options.noise, depth.shape
             ).astype(np.float32)

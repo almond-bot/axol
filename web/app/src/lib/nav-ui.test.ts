@@ -9,6 +9,7 @@ import {
   IDLE_NAV,
   localizationView,
   moveItem,
+  navSetupHint,
   nextWaypointName,
   pathSummary,
   progressView,
@@ -114,5 +115,17 @@ describe("nav-ui", () => {
     expect(moveItem(["a", "b"], 0, 5)).toEqual(["a", "b"])
     expect(renameInRoute(["a", "b", "a"], "a", "z")).toEqual(["z", "b", "z"])
     expect(renameInRoute(["a", "b", "a"], "a", null)).toEqual(["b"])
+  })
+})
+
+describe("navSetupHint", () => {
+  it("says how to make a map, finish a new one, or finish an update", () => {
+    expect(navSetupHint({ source: null, updating: false, points: 0 })).toContain("Press Reset map")
+    expect(navSetupHint({ source: null, updating: false, points: 500 })).toContain(
+      "To save the map you're making"
+    )
+    expect(navSetupHint({ source: "office", updating: true, points: 500 })).toContain(
+      "drive slowly past what changed"
+    )
   })
 })

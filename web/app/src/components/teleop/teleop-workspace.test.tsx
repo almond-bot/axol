@@ -1,4 +1,4 @@
-import { act } from "react"
+import { act, type ComponentProps } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -11,6 +11,9 @@ const fake = vi.hoisted(() => ({
   scene: { link: "off", status: null } as SceneSnapshot,
   sceneEnabled: [] as boolean[],
   viewer: null as Record<string, unknown> | null,
+  mapStatus: null as Record<string, unknown> | null,
+  cancelled: 0,
+  feeds: [] as { name: string; stream: MediaStream; leftHalf: boolean }[],
 }))
 
 vi.mock("@/lib/jog", async (importOriginal) => ({
@@ -22,6 +25,9 @@ vi.mock("@/lib/jog", async (importOriginal) => ({
     preview: null,
     requestPreview: () => {},
   }),
+  cancelJogMove: async () => {
+    fake.cancelled += 1
+  },
 }))
 vi.mock("@/lib/scene-stream", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/scene-stream")>()),
@@ -35,7 +41,7 @@ vi.mock("@/lib/lidar-stream", () => ({
     cloud: {},
     status: { state: "connecting", error: null, pointsPerSecond: 0, mount: null, color: null },
     map: {},
-    mapStatus: null,
+    mapStatus: fake.mapStatus,
     send: () => {},
   }),
 }))
@@ -45,7 +51,21 @@ vi.mock("@/components/teleop/teleop-viewer", () => ({
     return <div data-testid="viewer" />
   },
 }))
-vi.mock("@/components/camera-feeds", () => ({ CameraFeeds: () => null }))
+vi.mock("@/components/camera-feeds", () => ({ CameraFeeds: () => null, FeedVideo: () => null }))
+vi.mock("@/lib/camera-feeds", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/camera-feeds")>()),
+  useCameraFeeds: () => ({
+    feeds: fake.feeds,
+    wsOpen: false,
+    videoOff: false,
+    certHint: false,
+    vrOrigin: "https://robot.local:8000",
+  }),
+}))
+vi.mock("@/lib/vr-socket", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/vr-socket")>()),
+  useVrSocket: () => null,
+}))
 vi.mock("@/components/ui/toast", () => ({
   useToast: () => ({ success: vi.fn(), error: vi.fn() }),
 }))
@@ -72,6 +92,9 @@ beforeEach(() => {
   fake.scene = { link: "off", status: null }
   fake.sceneEnabled = []
   fake.viewer = null
+  fake.mapStatus = null
+  fake.cancelled = 0
+  fake.feeds = []
   localStorage.clear()
 })
 
@@ -110,7 +133,7 @@ function liveState(patch: Partial<JogState> = {}): JogState {
   }
 }
 
-async function render(props: { headsetSupported?: boolean; sceneAvailable?: boolean } = {}) {
+async function render(props: Partial<ComponentProps<typeof TeleopWorkspace>> = {}) {
   await act(async () =>
     root.render(
       <TeleopWorkspace
@@ -132,12 +155,14 @@ async function render(props: { headsetSupported?: boolean; sceneAvailable?: bool
 const button = (name: string) =>
   [...container.querySelectorAll("button")].find((b) => b.textContent?.trim().startsWith(name))
 const text = (id: string) => container.querySelector(`[data-testid="${id}"]`)?.textContent
+const openLayers = () => act(async () => button("Layers")!.click())
 
 describe("TeleopWorkspace", () => {
   it("drives from the page with no headset and no scene socket", async () => {
     fake.state = liveState({ owner: "page", headset: headset({ connected: false }) })
     fake.scene = { link: "unavailable", status: null }
     await render({ sceneAvailable: true })
+    await openLayers()
     expect(text("headset-status")).toBe("Not connected")
     expect(text("owner-left")).toBe("Left: This page")
     expect(button("Plan move")).toBeDefined()
@@ -177,6 +202,7 @@ describe("TeleopWorkspace", () => {
         epoch: 1,
         mapEpoch: null,
         voxel: 0.02,
+        fineVoxel: 0.01,
         chunk: 32,
         voxels: 2500,
         memoryMB: 1,
@@ -186,6 +212,7 @@ describe("TeleopWorkspace", () => {
       },
     }
     await render({ sceneAvailable: true })
+    await openLayers()
     expect(fake.sceneEnabled.at(-1)).toBe(true)
     expect(text("scene-status")).toBe("Live from 0 cameras · 3 k points")
     const scene = fake.viewer?.scene as { frame: string; picking: boolean; age: string }
@@ -193,6 +220,46 @@ describe("TeleopWorkspace", () => {
     await act(async () => button("Pick on scene")!.click())
     expect((fake.viewer?.scene as { picking: boolean }).picking).toBe(true)
     expect(button("Stop picking")).toBeDefined()
+  })
+
+  it("draws the live view from the head camera feed, and remembers turning it off", async () => {
+    fake.state = liveState({ owner: "page" })
+    fake.scene = {
+      link: "open",
+      status: {
+        type: "status",
+        state: "live",
+        message: null,
+        frame: "base",
+        epoch: 1,
+        mapEpoch: null,
+        voxel: 0.02,
+        fineVoxel: 0.01,
+        chunk: 32,
+        voxels: 2500,
+        memoryMB: 1,
+        pose: { source: "fixed", quality: "ok" },
+        cameras: [],
+        sessionS: 12,
+      },
+    }
+    const head = { name: "overhead", stream: {} as MediaStream, leftHalf: true }
+    fake.feeds = [{ name: "left_arm", stream: {} as MediaStream, leftHalf: false }, head]
+    await render({ sceneAvailable: true })
+    const scene = () => fake.viewer?.scene as { live: boolean; liveFeed: unknown }
+    expect(scene().live).toBe(true)
+    expect(scene().liveFeed).toBe(head)
+    await openLayers()
+    const chip = button("Live view")!
+    expect(chip.getAttribute("aria-pressed")).toBe("true")
+    await act(async () => chip.click())
+    expect(scene().live).toBe(false)
+    expect(localStorage.getItem("axolTeleopShowLive")).toBe("0")
+    // The choice holds on the next visit.
+    act(() => root.unmount())
+    root = createRoot(container)
+    await render({ sceneAvailable: true })
+    expect(scene().live).toBe(false)
   })
 
   it("is the plain Jog page on a host without the Teleop page", async () => {
@@ -211,5 +278,123 @@ describe("TeleopWorkspace", () => {
     expect(selected?.textContent).toBe("Jog")
     expect(localStorage.getItem("axolTeleopTab")).toBe("jog")
     expect(localStorage.getItem("axolJogTab")).toBeNull()
+  })
+
+  it("keeps Navigate on Axol on Jelly with a lidar, and asks for a saved map", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, json: async () => ({ configured: true, maps: [] }) }))
+    )
+    fake.mapStatus = { source: null, updating: false, points: 0, nav: null, save: null }
+    fake.state = liveState()
+    await render({ simRobot: { model: "mobile", gripper: "parallel", jelly: "standard" } })
+    const tab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (t) => t.textContent === "Navigate"
+    )
+    expect(tab).toBeDefined()
+    await act(async () => tab!.click())
+    expect(text("nav-setup")).toContain("Choose a saved map to drive to waypoints.")
+    expect(text("nav-setup")).toContain("Press Reset map")
+    // Opening Navigate shows the map.
+    expect(localStorage.getItem("axolTeleopShowMap")).toBe("1")
+  })
+
+  it("fills the window in full screen, and Esc still stops motion there", async () => {
+    fake.state = liveState({ owner: "page", execution: { id: 1, arm: "left", progress: 0.3 } })
+    await render()
+    const layout = () => container.querySelector('[data-testid="teleop-layout"]')!
+    expect(layout().getAttribute("data-fullscreen")).toBeNull()
+    // On the page, the headset has its card; Stop motion is on the view.
+    expect(container.querySelector('[data-testid="headset-card"]')).not.toBeNull()
+    expect(button("Stop motion")).toBeDefined()
+
+    await act(async () => button("Full screen")!.click())
+    expect(layout().getAttribute("data-fullscreen")).toBe("true")
+    expect(layout().className).toContain("fixed")
+    expect(document.body.style.overflow).toBe("hidden")
+    // The headset folds to a chip; the controls and Stop motion stay.
+    expect(container.querySelector('[data-testid="headset-card"]')).toBeNull()
+    expect(text("headset-chip")).toBe("Headset: Not connected")
+    expect(button("Stop motion")).toBeDefined()
+    expect(container.querySelector('[role="tablist"][aria-label="Controls"]')).not.toBeNull()
+
+    // Esc stops the move and leaves full screen alone.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
+    })
+    expect(fake.cancelled).toBe(1)
+    expect(layout().getAttribute("data-fullscreen")).toBe("true")
+
+    // The dock folds to its tabs and comes back.
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Hide controls"]')!.click()
+    )
+    expect(button("Plan move")).toBeUndefined()
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Show controls"]')!.click()
+    )
+    expect(button("Plan move")).toBeDefined()
+
+    await act(async () => button("Exit full screen")!.click())
+    expect(layout().getAttribute("data-fullscreen")).toBeNull()
+    expect(document.body.style.overflow).toBe("")
+    expect(container.querySelector('[data-testid="headset-card"]')).not.toBeNull()
+  })
+
+  it("looks from a camera the robot has, and falls back to Free", async () => {
+    localStorage.setItem("axolTeleopViewFrom", "left_wrist")
+    fake.state = liveState()
+    await render()
+    const select = () =>
+      container.querySelector<HTMLSelectElement>('select[aria-label="View from"]')
+    // Until the model has loaded, there are no cameras to look from.
+    expect(select()).toBeNull()
+    expect(fake.viewer?.viewCamera).toBeNull()
+
+    // A model with a head camera only: the remembered wrist isn't offered.
+    await act(async () =>
+      (fake.viewer!.onCameraLinks as (links: string[]) => void)([
+        "root",
+        "head_camera_left_optical",
+      ])
+    )
+    expect([...select()!.options].map((o) => o.textContent)).toEqual(["Free", "Head camera"])
+    expect(select()!.value).toBe("free")
+    expect(fake.viewer?.viewCamera).toBeNull()
+
+    // With the wrist cameras, the remembered choice comes back.
+    await act(async () =>
+      (fake.viewer!.onCameraLinks as (links: string[]) => void)([
+        "head_camera_left_optical",
+        "left_wrist_camera_optical",
+        "right_wrist_camera_optical",
+      ])
+    )
+    expect(select()!.value).toBe("left_wrist")
+    const camera = fake.viewer?.viewCamera as { link: string; fov: () => [number, number] }
+    expect(camera.link).toBe("left_wrist_camera_optical")
+    expect(camera.fov()).toEqual([100, 70])
+
+    // Orbiting by hand goes back to Free, and that is remembered.
+    await act(async () => (fake.viewer!.onViewFree as () => void)())
+    expect(select()!.value).toBe("free")
+    expect(fake.viewer?.viewCamera).toBeNull()
+    expect(localStorage.getItem("axolTeleopViewFrom")).toBe("free")
+  })
+
+  it("offers only the cameras set up on a real robot", async () => {
+    fake.state = liveState({ mode: "hardware" })
+    await render({ sim: false, cameraSlots: ["overhead"] })
+    await act(async () =>
+      (fake.viewer!.onCameraLinks as (links: string[]) => void)([
+        "head_camera_left_optical",
+        "left_wrist_camera_optical",
+        "right_wrist_camera_optical",
+      ])
+    )
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="View from"]')!
+    expect([...select.options].map((o) => o.textContent)).toEqual(["Free", "Head camera"])
+    // No video in the test: the toolbar says the cameras are on their way.
+    expect(container.textContent).toContain("Waiting for cameras")
   })
 })

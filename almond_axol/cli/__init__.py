@@ -59,6 +59,7 @@ from .tune import filter as tune_filter
 from .tune import gravity as tune_gravity
 from .tune import motion as tune_motion
 from .tune import tf as tune_tf
+from .zed import depth_model as zed_depth_model
 from .zed import driver as zed_driver
 from .zed import install as zed_install
 
@@ -202,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     motor_burn_in.add_parser(subparsers)
     zed_install.add_parser(subparsers)
     zed_driver.add_parser(subparsers)
+    zed_depth_model.add_parser(subparsers)
     gst_install.add_parser(subparsers)
     gst_build_zed.add_parser(subparsers)
     rt_install.add_parser(subparsers)

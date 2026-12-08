@@ -116,21 +116,59 @@ describe("SceneStream", () => {
   it("sends a view only when it changes enough, a few times a second", () => {
     const { stream, sockets, advance } = harness()
     stream.start()
-    stream.setView({ lod: 0, budget: 1000, focus: [0, 0, 0] })
+    stream.setView({ lod: 0, budget: 1000, focus: [0, 0, 0], fine: true })
     sockets[0].open()
-    expect(sockets[0].sent).toEqual([{ type: "view", lod: 0, budget: 1000, focus: [0, 0, 0] }])
+    expect(sockets[0].sent).toEqual([
+      { type: "view", lod: 0, budget: 1000, focus: [0, 0, 0], fine: true, live: false },
+    ])
     // A small move of the focus is not worth a message.
-    stream.setView({ lod: 0, budget: 1000, focus: [0.1, 0, 0] })
+    stream.setView({ lod: 0, budget: 1000, focus: [0.1, 0, 0], fine: true })
     advance(1000)
     expect(sockets[0].sent).toHaveLength(1)
     // A real change waits out the interval, and only the latest goes.
-    stream.setView({ lod: 1, budget: 1000, focus: [0, 0, 0] })
+    stream.setView({ lod: 1, budget: 1000, focus: [0, 0, 0], fine: true })
     expect(sockets[0].sent).toHaveLength(2)
-    stream.setView({ lod: 0, budget: 1000, focus: [2, 0, 0] })
-    stream.setView({ lod: 0, budget: 1000, focus: [3, 0, 0] })
+    stream.setView({ lod: 0, budget: 1000, focus: [2, 0, 0], fine: true })
+    stream.setView({ lod: 0, budget: 1000, focus: [3, 0, 0], fine: true })
     expect(sockets[0].sent).toHaveLength(2)
     advance(VIEW_MIN_INTERVAL_MS)
-    expect(sockets[0].sent.at(-1)).toEqual({ type: "view", lod: 0, budget: 1000, focus: [3, 0, 0] })
+    expect(sockets[0].sent.at(-1)).toEqual({
+      type: "view",
+      lod: 0,
+      budget: 1000,
+      focus: [3, 0, 0],
+      fine: true,
+      live: false,
+    })
+    // Turning the fine level off is a change of its own.
+    stream.setView({ lod: 0, budget: 1000, focus: [3, 0, 0], fine: false })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent).toHaveLength(4)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ fine: false })
+  })
+
+  it("asks for the live view, and hands its messages to the live store", async () => {
+    const { stream, sockets, advance } = harness()
+    const taken: ArrayBuffer[] = []
+    stream.live.accept = async (buf: ArrayBuffer) => {
+      taken.push(buf)
+    }
+    stream.start()
+    stream.setView({ lod: 0, budget: 1000, focus: [0, 0, 0], fine: true })
+    sockets[0].open()
+    stream.setView({ lod: 0, budget: 1000, focus: [0, 0, 0], fine: true, live: true })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ type: "view", live: true })
+    const frame = new Uint8Array(80)
+    frame.set([0x4c, 0x56, 0x46, 0x31]) // LVF1
+    sockets[0].message(frame.buffer)
+    sockets[0].message(chunkBuffer(1, 3))
+    expect(taken).toHaveLength(1)
+    expect(stream.cloud.count).toBe(3)
+    // Stop drops the live view.
+    stream.live.frame = {} as never
+    stream.stop()
+    expect(stream.live.frame).toBeNull()
   })
 
   it("answers picks by sequence number, and gives up after a while", async () => {

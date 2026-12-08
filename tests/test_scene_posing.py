@@ -19,6 +19,7 @@ from almond_axol.scene.history import (
     save_scene,
 )
 from almond_axol.scene.posing import (
+    MAX_SPEED_MPS,
     NO_WRIST_LINK,
     SIM_WRIST_LINKS,
     RobotPoser,
@@ -244,12 +245,18 @@ def test_frame_verdicts() -> None:
         fp.T_world_cam, poser.base_from(link, lift_raised=0.5), atol=1e-12
     )
     # Too old by the time it is processed.
-    assert pose_frame(poser, still, link, 1.0, now=1.5).verdict == "stale"
+    assert pose_frame(poser, still, link, 1.0, now=1.6).verdict == "stale"
     # The samples after the frame haven't arrived yet.
     assert pose_frame(poser, still, link, 1.97, now=2.0).verdict == "wait"
-    # The lift moving 0.5 of its travel per second moves the camera 0.3 m/s.
-    moving = _jelly_history(rate=0.5)
-    assert pose_frame(poser, moving, link, 1.0, now=1.1).verdict == "moving"
+    # The lift moving 2x its travel per second moves the camera 1.2 m/s.
+    # (At 0.1 s, while the lift is still inside its travel.)
+    moving = _jelly_history(rate=2.0)
+    fast = pose_frame(poser, moving, link, 0.1, now=0.2)
+    assert fast.verdict == "moving" and fast.speed[0] > MAX_SPEED_MPS
+    # 0.5 of the travel per second (0.3 m/s) is fused, and says how fast.
+    driving = pose_frame(poser, _jelly_history(rate=0.5), link, 0.5, now=0.6)
+    assert driving.verdict == "ok"
+    assert driving.speed[0] == pytest.approx(0.3, abs=0.05)
     # A slow lift is fine.
     slow = _jelly_history(rate=0.1)
     assert pose_frame(poser, slow, link, 1.0, now=1.1).verdict == "ok"
@@ -329,6 +336,35 @@ def test_robot_mask_cuts_the_arms_out_of_head_depth() -> None:
         assert mask[v, u]
     # The wall behind is not the robot.
     assert mask.sum() == len(hits)
+
+
+def test_a_strided_robot_mask_covers_the_full_one() -> None:
+    """Testing every 4th pixel still cuts every robot pixel, outline included."""
+    path = urdf_path(AxolModel.MOBILE, jelly="parcel")
+    poser = RobotPoser.from_urdf(path)
+    T_base_cam = poser.base_from("head_camera_left_optical")
+    w, h = 640, 400
+    K = (200.0, 200.0, (w - 1) / 2, (h - 1) / 2)
+    depth = np.full((h, w), 3.0, np.float32)
+    T_cam_base = np.linalg.inv(T_base_cam)
+    for shape in poser.shapes:
+        if shape.link not in ("left_gripper", "right_gripper"):
+            continue
+        p = (T_cam_base @ poser.base_from(shape.link) @ shape.T_link_shape)[:3, 3]
+        if p[2] <= 0.05:
+            continue
+        u = int(round(K[0] * p[0] / p[2] + K[2]))
+        v = int(round(K[1] * p[1] / p[2] + K[3]))
+        # A 13 x 13 patch on the gripper, at an odd offset from the grid.
+        depth[max(v - 6, 0) : v + 7, max(u - 6, 0) : u + 7] = p[2]
+    full = poser.robot_mask(depth, K, T_base_cam, None, None, 1.0)
+    assert full.sum() > 100
+    for step in (2, 4):
+        strided = poser.robot_mask(depth, K, T_base_cam, None, None, 1.0, step=step)
+        assert strided.shape == full.shape
+        assert not (full & ~strided).any()
+        # It only grows the cut by a thin ring around the robot.
+        assert strided.sum() < 4 * full.sum()
 
 
 def test_engine_drops_robot_pixels_before_fusing() -> None:

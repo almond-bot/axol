@@ -341,13 +341,22 @@ Use **Teleop** to drive Axol from the browser, from a Meta Quest headset, or fro
 
 To drive only Jelly, turn off **Axol arms** on the **Robot** tab of Axol settings. Teleop also runs Jelly alone when Jelly is attached and the arm hub is not.
 
-When Teleop starts, the arms hold their pose. The page shows:
+When Teleop starts, the arms hold their pose. The page shows a 3D view of Axol, and a column beside it with:
 
 - The **Headset** card. It says whether a headset is connected, and whether the page or the headset drives each arm. See [The page and the headset together](/operations/teleop#the-page-and-the-headset-together).
-- **Stop motion** (`Esc`). It stops an arm move or a drive to a goal.
-- A 3D view of Axol, with the camera feeds beside it on the robot.
-- A **Telemetry** panel with both arms' joints, the lift and the base.
 - The controls, in tabs.
+- **Telemetry**, folded to one line with the lift and the base speed. Click it to see both arms' joints, the lift and the base.
+
+The toolbar along the top of the 3D view has:
+
+| Control | What it does |
+|---|---|
+| **View from** | Looks at the scene from **Free** (the view you orbit), the **Head camera**, the **Left wrist** or the **Right wrist**. See [View from a camera](#view-from-a-camera). |
+| **Layers** | Turns the lidar scan, the lidar map and the scene on and off. See [Layers](#layers). |
+| **Show cameras** | Shows the camera feeds as panels on the 3D view. **Hide cameras** hides them all. See [Camera panels](#camera-panels). |
+| **Session settings** | Opens the live settings the headset also shows, such as **Box mode** and grip force. See [Session settings](/guides/vr-interface#session-settings). |
+| **Stop motion** (`Esc`) | Stops an arm move or a drive to a goal. Held controls stop when you let go. |
+| **Full screen** | Fills the window with the 3D view. See [Full screen](#full-screen). |
 
 | Tab | What it does |
 |---|---|
@@ -355,7 +364,7 @@ When Teleop starts, the arms hold their pose. The page shows:
 | **Jog** | Hold a button to move or turn the gripper along one axis. It stops when you let go. Choose **Robot** or **Gripper** axes, and a speed. |
 | **Lift** | Hold **Raise** or **Lower** to move Jelly's lift. Shown on Axol on Jelly. |
 | **Drive** | Hold the drive pad to drive Jelly, and **Turn left** or **Turn right** to turn in place. The 3D view hides the arm target while you drive. Shown on Axol on Jelly. |
-| **Navigate** | Drive to waypoints on a saved lidar map. Shown when the **Map** layer is on and a saved map is chosen. See [Drive to waypoints](/guides/navigation#drive-to-waypoints). |
+| **Navigate** | Drive to waypoints on a saved lidar map. Shown on Axol on Jelly with a lidar. It turns on the **Map** layer and asks you to choose a saved map if none is open. See [Drive to waypoints](/guides/navigation#drive-to-waypoints). |
 
 - In the 3D view, drag the arrows to move the target and the rings to turn it. Drag empty space to orbit, and scroll to zoom.
 - If the target is out of reach, the plan goes to the closest pose it can reach and shows how far off it is.
@@ -380,18 +389,19 @@ To drive with the Quest controllers and the headset off your head, see [Controll
 
 #### Layers
 
-Turn the layers of the 3D view on and off under **Layers**, below the view.
+Press **Layers** on the 3D view to turn its layers on and off. The same panel holds each layer's settings and status.
 
 | Layer | What it shows |
 |---|---|
 | **Scan** | What the lidar sees now. Shown with a lidar. |
 | **Map** | The lidar map. Build a map as you drive, or find the robot on a saved map. Shown with a lidar. |
 | **Scene** | The 3D scene built from the depth cameras. See [Scene](#scene). |
-| **Cameras** | Where each depth camera looks. Shown while **Scene** is on. |
+| **Live view** | What the head camera sees now, as sharp as its video. Shown while **Scene** is on. See [Live view](#live-view). |
+| **View cones** | Where each depth camera looks. Shown while **Scene** is on. |
 
 **Lidar map.** With a [lidar](/hardware-setup/lidar), turn on **Map** to build a map while you drive Jelly. The map draws around the robot, and it is the same map the [Sensors](#sensors) page shows. The **Map**, **Reset map**, **Save map** and **Update map** controls work like they do on Sensors. See [Make a map](/guides/navigation#make-a-map). On a saved map, the **Navigate** tab drives the robot to a point you click or to a saved waypoint.
 
-The view follows the robot as it drives and turns with it, so you keep the angle you chose. Pan away and the view stays where you put it. Press **Follow robot** to center the view on the robot and follow it again.
+The view follows the robot as it drives and turns with it, so you keep the angle you chose. Pan away and the view stays where you put it. Press **Follow robot**, at the bottom left of the view, to center the view on the robot and follow it again.
 
 **Camera color.** Turn on **Camera color** under **Scan** to color the live scan with what the overhead camera sees. Points the camera can't see keep their **Color by** color. Camera color shows the live scan only and saves nothing.
 
@@ -403,13 +413,24 @@ With a depth camera streaming, the **Scene** layer shows a 3D model of what is a
 
 The scene grows as the cameras look around. Where something moves, the scene replaces it with what the cameras see now.
 
+The scene is built from 2 cm cells. Around the grippers, it uses 1 cm cells, so small objects keep their shape. This finer detail reaches about 25 cm from each gripper and up to 1.2 m from the head camera. Zoom out far and the page shows 4 cm cells instead.
+
 | Control | What it does |
 |---|---|
 | **Scene age** | **Live** shows only what the cameras see now. **Last minute** adds what they saw in the last minute. **All** shows everything. Older parts look darker. |
 | **Pause scene** | Stops adding to the scene. **Resume scene** starts again. |
 | **Clear scene** | Forgets the scene and builds it again from what the cameras see now. |
 
-The line under the layers says what the scene is doing, such as how many cameras feed it. On Axol on Jelly without a lidar, the scene pauses while Jelly drives.
+The **Scene** line under **Layers** says what the scene is doing, such as how many cameras feed it. On Axol on Jelly without a lidar, the scene pauses while Jelly drives.
+
+#### Live view
+
+**Live view** draws what the head camera sees now over the scene. Its shape comes from the head camera's latest depth and its color from the head camera's video. Printed text, labels and edges look as sharp as in the camera feed. The scene still shows where the head camera doesn't look, and **Pick on scene** still picks on the scene.
+
+- Live view needs the head camera's video. Turn on **Stream** for the overhead camera in **Axol settings → Cameras**.
+- Live view hides when the head camera's depth or video stops updating, such as while the head turns quickly.
+- While the head camera or Jelly moves, the colors can slide over the surface by a few centimeters. They settle when the motion stops.
+- Turn it off under **Layers**. The page remembers your choice.
 
 #### Pick a point on the scene
 
@@ -420,6 +441,38 @@ The line under the layers says what the scene is doing, such as how many cameras
 5. Press **Plan move**, check the preview, then press **Execute move** or `Space`.
 
 Press **Stop picking** when you are done.
+
+#### View from a camera
+
+Choose a camera under **View from** to see the 3D view as that camera sees it. The view stays with the camera as the arms, the lift and Jelly move. It works with the scene, the lidar and the robot model, so you can line up a pick from the gripper's point of view.
+
+- The list shows only the cameras your robot has. On a real robot, it shows the cameras assigned under **Cameras** in Axol settings.
+- A ZED X One S wrist camera has no depth, but you can still look from it.
+- Drag or scroll the view to go back to **Free**. The view returns to where you left it.
+- The page remembers your choice in this browser.
+
+#### Camera panels
+
+On a real robot, the camera feeds float on the 3D view as panels, one per camera, like the screens in the headset. Sim runs have no camera video.
+
+- Drag a panel to move it. Drag its bottom-right corner to resize it.
+- Press the **×** on a panel to hide it.
+- Press **Hide cameras** to hide them all, and **Show cameras** to bring them all back, hidden ones too.
+- The page remembers each panel's place, size and whether it is hidden, in this browser.
+
+While the video is starting, the toolbar shows **Waiting for cameras**. If it never connects, press **Authorize cameras** to accept the stream's certificate once. **No camera video** means the run isn't streaming. Turn on streaming under **Cameras** in Axol settings.
+
+#### Full screen
+
+Press **Full screen** on the 3D view to fill the browser window with it. Everything you need to drive floats on the view, so you can drive with the keyboard, a game controller or the Quest controllers while you watch the robot.
+
+- The headset status is a chip at the top left. Click it to open the **Headset** card.
+- **View from**, **Layers**, **Show cameras**, **Session settings** and **Stop motion** stay on the toolbar.
+- The control tabs float on the right. Press the arrow beside the tabs to fold them, and click a tab to open them again.
+- **Telemetry** sits under the tabs.
+- The camera panels keep their places on the view.
+
+`Esc` still stops motion in full screen. It doesn't leave full screen. Press **Exit full screen** to go back to the page. To hide the browser's own bars too, press `F11` (`Ctrl`+`Cmd`+`F` on a Mac).
 
 Press **Stop** to end the run. The arms move to the rest pose before the motors turn off. See [`teleop`](/cli/teleop#teleop-page) for the page's speed settings.
 
@@ -479,7 +532,7 @@ Press **Stop** to end an operation. The badge shows **Stopping…** until the op
 
 During **Teleop**, **Collect data** and **Collect DAgger**, the panel shows the same camera feeds as the headset. You can watch the robot's view without wearing the headset. The [camera layout](#cameras) decides what streams. Sim runs and runs with **Axol arms** off show no feeds.
 
-Press the fullscreen button on the camera feeds to fill the screen. Press **Esc** or **Exit fullscreen** to leave. If the feeds never connect, press **Authorize** to accept the stream's self-signed certificate, the same one-time step as in the [VR app](/guides/vr-interface).
+On the **Teleop** page, the feeds float on the 3D view. See [Camera panels](#camera-panels). For **Collect data** and **Collect DAgger**, press the fullscreen button on the camera feeds to fill the screen. Press **Esc** or **Exit fullscreen** to leave. If the feeds never connect, press **Authorize** to accept the stream's self-signed certificate, the same one-time step as in the [VR app](/guides/vr-interface).
 
 ## Episode controls
 

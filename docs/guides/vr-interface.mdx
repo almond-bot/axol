@@ -59,6 +59,7 @@ During Teleop, the headset draws the robot's surroundings around you. With a lid
 - The scene stays fixed in the room, like the camera screens. A ring with an arrow marks where the robot is as it drives.
 - Press **B** to place the scene around you again.
 - Older parts of the scene look darker and greyer.
+- With **Live view** on, what the head camera sees now is drawn over the scene, as sharp as the head camera's video.
 
 Turn the scene off with **Scene** in [session settings](#session-settings). If the headset stutters, set **Scene detail** to `Low`.
 
@@ -320,8 +321,11 @@ You can change these settings during a session. Open them with the **Settings** 
 | **Reach scale** (×) | Hand motion multiplier. Above 1 extends your reach, below 1 gives finer control. |
 | **Arm speed** (rev/s) | Joint speed limit while tracking. Lower it for slow, careful work. |
 | **Scene** | Shows the lidar map and the 3D scene around you. See [The scene around you](#the-scene-around-you). |
-| **Scene detail** | `Low`, `Normal` or `High`. Lower detail keeps the headset smooth. |
+| **Scene detail** | `Low`, `Normal` or `High`. Lower detail keeps the headset smooth. `Low` also hides the 1 cm cells around the grippers. |
+| **Live view** | Shows what the head camera sees now over the scene, in full detail. Needs the head camera's video. |
 | **Controllers only** | Keeps sending the controllers but hides the cameras and the scene. Use it with the [headset off your head](/operations/teleop#controllers-with-the-headset-off). |
+
+On the control panel, click the **Session settings** header to open the card. On the **Teleop** page, press **Session settings** on the 3D view. It files the settings under **Arms**, **Haptics** and **Box mode**. The other box mode settings show while **Box mode** is on. **Body ticks** and **Haptic push** show while **Haptics** is on.
 
 The box mode settings appear only with the parcel gripper. Sessions start with the values from the command line or the control panel's saved settings. Changes made here last for the current session only.
 

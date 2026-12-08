@@ -2184,13 +2184,14 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         lod: int | None = None,
         budget: int | None = None,
         focus: str | None = None,
+        live: str | None = None,
     ) -> None:
-        """Voxel chunks of the fused scene, its status, camera poses and pick
-        replies (see :mod:`.scene_link`)."""
+        """Voxel chunks of the fused scene, its status, camera poses, pick
+        replies and, with ``live=1``, the live view (see :mod:`.scene_link`)."""
         await scene_socket(
             ws,
             scene_hub,
-            {"lod": lod, "budget": budget, "focus": focus},
+            {"lod": lod, "budget": budget, "focus": focus, "live": live},
             client="panel",
         )
 

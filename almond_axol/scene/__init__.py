@@ -10,8 +10,9 @@ Modules
     feed        Process-level registry: joint, base-pose and depth-source samples
                 published by the running operation, read by the scene worker
 
-The fusion engine, stereo depth and worker subprocess live in sibling modules
-(``voxels``, ``stereo``, ``posing``, ``history``, ``worker``, ``sim``). Import
+The fusion engine, depth cleaning and worker subprocess live in sibling modules
+(``voxels``, ``fine``, ``sdk_depth``, ``posing``, ``history``, ``worker``,
+``sim``). Import
 the submodule you need; nothing is re-exported here so importing the package
 stays cheap.
 """

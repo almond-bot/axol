@@ -6,7 +6,7 @@
  * Binary messages are "SCN1" voxel chunks. Each replaces everything the
  * client holds for that chunk key. All little-endian:
  *
- *     "SCN1" | epoch u32 | flags u32 | cx i16 | cy i16 | cz i16 | lod u8 | pad u8
+ *     "SCN1" | epoch u32 | flags u32 | cx i16 | cy i16 | cz i16 | lod i8 | sub u8
  *            | version u32 | n u32 | idx u16[n] | rgb u8[n*3] | seen u16[n]
  *
  * - A chunk key is the same at every LOD: the chunk's corner is
@@ -17,6 +17,17 @@
  *   observed.
  * - Flag 1 (replace-all): drop every chunk first. Flag 2 (delete-chunk): drop
  *   this chunk (no cells). Both with no cells clears the scene.
+ *
+ * The fine level (LOD -1, only when the view asks with `fine: true`; the
+ * status's `fineVoxel` says the server has it): 1 cm cells near the
+ * grippers. One message carries one octant of a chunk, `sub = ox + 2*oy +
+ * 4*oz`: 32 cells per side of `voxel / 2`, starting at the chunk's corner
+ * plus `(ox, oy, oz) * 16 * voxel`. A chunk is then held as its coarse cells
+ * plus up to 8 octants, which never overlap:
+ * - an LOD 0/1 message replaces the coarse cells and keeps the octants;
+ * - an LOD 0/1 delete drops the chunk, octants included;
+ * - an LOD -1 message replaces its octant; an empty one or a delete drops it.
+ * `sub` is 0 at LOD 0 and 1. See `almond_axol/scene/protocol.py`.
  *
  * JSON messages are the status, camera poses and pick replies below.
  */
@@ -29,9 +40,16 @@ export const SCENE_CHUNK = 32
 /** LOD-0 cell size (m). */
 export const SCENE_VOXEL = 0.02
 export const SCENE_MAX_LOD = 1
+/** The fine level: one octant of a chunk at half the LOD-0 cell size. */
+export const SCENE_FINE_LOD = -1
+/** Octants per chunk at the fine level. */
+export const SCENE_SUBS = 8
 export const SCENE_HEADER = 28
 
+/** The level of detail a view asks for. */
 export type SceneLod = 0 | 1
+/** The level of detail of one chunk message. */
+export type SceneChunkLod = SceneLod | -1
 
 /** One decoded SCN1 chunk. */
 export interface SceneChunk {
@@ -44,7 +62,9 @@ export interface SceneChunk {
   cx: number
   cy: number
   cz: number
-  lod: SceneLod
+  lod: SceneChunkLod
+  /** The octant at LOD -1 (0..7), else 0. */
+  sub: number
   version: number
   count: number
   /** Cell index per cell, `x + S*y + S*S*z`. */
@@ -60,53 +80,66 @@ export function isSceneChunk(buf: ArrayBuffer): boolean {
   return buf.byteLength >= 4 && new DataView(buf).getUint32(0, true) === SCENE_MAGIC
 }
 
-/** Cells per chunk side at `lod`. */
-export function sceneSide(lod: SceneLod): number {
-  return SCENE_CHUNK >> lod
+/** Cells per side of one message's cube at `lod` (32 at LOD 0 and -1, 16 at LOD 1). */
+export function sceneSide(lod: SceneChunkLod): number {
+  return SCENE_CHUNK >> Math.max(lod, 0)
 }
 
-/** Edge length of one cell at `lod` (m). */
-export function sceneCellSize(lod: SceneLod, voxel = SCENE_VOXEL): number {
-  return voxel * (1 << lod)
+/** Edge length of one cell at `lod` (m): `voxel * 2^lod`. */
+export function sceneCellSize(lod: SceneChunkLod, voxel = SCENE_VOXEL): number {
+  return voxel * 2 ** lod
 }
 
-/** Scene-frame corner of a chunk (m). The same at every LOD. */
+/**
+ * Scene-frame corner of a chunk (m). The same at LOD 0 and 1; at LOD -1, the
+ * corner of octant `sub`.
+ */
 export function chunkOrigin(
   cx: number,
   cy: number,
   cz: number,
-  voxel = SCENE_VOXEL
+  voxel = SCENE_VOXEL,
+  lod: SceneChunkLod = 0,
+  sub = 0
 ): [number, number, number] {
   const size = SCENE_CHUNK * voxel
-  return [cx * size, cy * size, cz * size]
+  const half = lod === SCENE_FINE_LOD ? size / 2 : 0
+  return [
+    cx * size + (sub & 1) * half,
+    cy * size + ((sub >> 1) & 1) * half,
+    cz * size + ((sub >> 2) & 1) * half,
+  ]
 }
 
 /** Integer cell coordinates of a cell index at `lod`. */
-export function idxToXyz(idx: number, lod: SceneLod): [number, number, number] {
+export function idxToXyz(idx: number, lod: SceneChunkLod): [number, number, number] {
   const s = sceneSide(lod)
   return [idx % s, Math.floor(idx / s) % s, Math.floor(idx / (s * s))]
 }
 
 /** Cell index of integer cell coordinates at `lod`. */
-export function xyzToIdx(x: number, y: number, z: number, lod: SceneLod): number {
+export function xyzToIdx(x: number, y: number, z: number, lod: SceneChunkLod): number {
   const s = sceneSide(lod)
   return x + s * y + s * s * z
 }
 
 /**
  * Decode one binary message, or null when it isn't a well-formed SCN1 chunk:
- * wrong magic, a length that isn't exactly `28 + 7n`, an unknown LOD, a cell
- * index outside the chunk, or a delete that carries cells. The arrays are
- * copies, safe to keep after the buffer is reused.
+ * wrong magic, a length that isn't exactly `28 + 7n`, an unknown LOD, an
+ * octant that doesn't fit the LOD, a cell index outside the chunk, or a
+ * delete that carries cells. The arrays are copies, safe to keep after the
+ * buffer is reused.
  */
 export function parseSceneChunk(buf: ArrayBuffer): SceneChunk | null {
   if (buf.byteLength < SCENE_HEADER) return null
   const view = new DataView(buf)
   if (view.getUint32(0, true) !== SCENE_MAGIC) return null
   const flags = view.getUint32(8, true)
-  const lod = view.getUint8(18)
+  const lod = view.getInt8(18)
+  const sub = view.getUint8(19)
   const count = view.getUint32(24, true)
-  if (lod > SCENE_MAX_LOD) return null
+  if (lod < SCENE_FINE_LOD || lod > SCENE_MAX_LOD) return null
+  if (sub !== 0 && (lod !== SCENE_FINE_LOD || sub >= SCENE_SUBS)) return null
   if (buf.byteLength !== SCENE_HEADER + count * 7) return null
   const deleteChunk = (flags & SCENE_FLAG_DELETE_CHUNK) !== 0
   if (deleteChunk && count > 0) return null
@@ -115,7 +148,7 @@ export function parseSceneChunk(buf: ArrayBuffer): SceneChunk | null {
   const idx = new Uint16Array(count)
   const seen = new Uint16Array(count)
   const seenAt = SCENE_HEADER + count * 5
-  const cells = sceneSide(lod as SceneLod) ** 3
+  const cells = sceneSide(lod as SceneChunkLod) ** 3
   for (let i = 0; i < count; i++) {
     const v = view.getUint16(SCENE_HEADER + i * 2, true)
     if (v >= cells) return null
@@ -131,7 +164,8 @@ export function parseSceneChunk(buf: ArrayBuffer): SceneChunk | null {
     cx: view.getInt16(12, true),
     cy: view.getInt16(14, true),
     cz: view.getInt16(16, true),
-    lod: lod as SceneLod,
+    lod: lod as SceneChunkLod,
+    sub,
     version: view.getUint32(20, true),
     count,
     idx,
@@ -142,7 +176,7 @@ export function parseSceneChunk(buf: ArrayBuffer): SceneChunk | null {
 
 /** Scene-frame centres of a chunk's cells (m), 3 floats per cell. */
 export function sceneChunkPositions(chunk: SceneChunk, voxel = SCENE_VOXEL): Float32Array {
-  const [ox, oy, oz] = chunkOrigin(chunk.cx, chunk.cy, chunk.cz, voxel)
+  const [ox, oy, oz] = chunkOrigin(chunk.cx, chunk.cy, chunk.cz, voxel, chunk.lod, chunk.sub)
   const s = sceneSide(chunk.lod)
   const cell = sceneCellSize(chunk.lod, voxel)
   const out = new Float32Array(chunk.count * 3)
@@ -188,6 +222,8 @@ export interface SceneStatus {
   mapEpoch: number | null
   voxel: number
   chunk: number
+  /** Cell size of the fine level (m) when the server offers it, else null. */
+  fineVoxel: number | null
   voxels: number
   memoryMB: number
   pose: { source: string; quality: ScenePoseQuality }
@@ -234,12 +270,18 @@ export interface PickReply {
 
 export type SceneServerMessage = SceneStatus | SceneCameras | PickReply
 
-/** Ask for a level of detail, a point budget, and where to send detail first. */
+/**
+ * Ask for a level of detail, a point budget, where to send detail first, and
+ * whether to take the fine level (LOD -1). A server without it ignores `fine`.
+ */
 export interface SceneViewMessage {
   type: "view"
   lod: SceneLod
   budget: number
   focus: [number, number, number]
+  fine?: boolean
+  /** Take the live view (`lib/live-view.ts`). */
+  live?: boolean
 }
 
 /** Cast a ray into the scene (scene frame, metres). */
@@ -323,6 +365,10 @@ export function parseSceneStatus(msg: unknown): SceneStatus | null {
     mapEpoch: typeof m.mapEpoch === "number" ? m.mapEpoch : null,
     voxel: num(m.voxel, SCENE_VOXEL),
     chunk: num(m.chunk, SCENE_CHUNK),
+    fineVoxel:
+      typeof m.fineVoxel === "number" && Number.isFinite(m.fineVoxel) && m.fineVoxel > 0
+        ? m.fineVoxel
+        : null,
     voxels: num(m.voxels),
     memoryMB: num(m.memoryMB),
     pose: {

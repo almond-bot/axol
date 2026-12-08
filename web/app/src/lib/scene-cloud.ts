@@ -1,8 +1,8 @@
 /**
  * The fused RGB-D scene as point buffers ready for the GPU, built from SCN1
  * chunks (`lib/scene-protocol.ts`). Kept free of three.js so it tests
- * without a renderer: the 3D layer wraps `positions`, `colors` and `seen` in
- * buffer attributes and uploads only the ranges {@link SceneCloud.takeDirty}
+ * without a renderer: the 3D layer wraps `positions`, `colors`, `seen` and
+ * `levels` in buffer attributes and uploads only the ranges {@link SceneCloud.takeDirty}
  * reports.
  *
  * Every chunk owns one contiguous slot in fixed-size buffers, with some
@@ -13,14 +13,21 @@
  * `capacity` points: when a new chunk doesn't fit, the chunks farthest from
  * the view's focus are dropped to make room, or the new chunk is, if it is
  * the farthest.
+ *
+ * With the fine level, a chunk holds a slot for its coarse cells and one per
+ * fine octant (LOD -1), following the rules in `lib/scene-protocol.ts`. Each
+ * point records its level in `levels`, so one draw call sizes 1, 2 and 4 cm
+ * cells correctly.
  */
 import {
+  SCENE_FINE_LOD,
+  SCENE_SUBS,
   SCENE_VOXEL,
   chunkOrigin,
   sceneCellSize,
   sceneSide,
   type SceneChunk,
-  type SceneLod,
+  type SceneChunkLod,
 } from "@/lib/scene-protocol"
 
 /** Where a parked point sits. The shader drops anything beyond {@link PARK_LIMIT}. */
@@ -37,7 +44,9 @@ interface Slot {
   cx: number
   cy: number
   cz: number
-  lod: SceneLod
+  lod: SceneChunkLod
+  /** The octant of a fine slot, else 0. */
+  sub: number
   version: number
   start: number
   capacity: number
@@ -61,6 +70,15 @@ export interface ScenePointHit {
 }
 
 export const chunkKey = (cx: number, cy: number, cz: number) => `${cx},${cy},${cz}`
+/** The slot key of a fine octant. */
+export const fineKey = (cx: number, cy: number, cz: number, sub: number) =>
+  `${cx},${cy},${cz}/${sub}`
+
+/** A point's level as stored in {@link SceneCloud.levels}: its LOD plus one. */
+export const levelCode = (lod: SceneChunkLod) => lod + 1
+
+/** A point's cell size (m) from its level code and the LOD-0 cell size. */
+export const levelCellSize = (code: number, voxel = SCENE_VOXEL) => voxel * 2 ** (code - 1)
 
 export class SceneCloud {
   readonly capacity: number
@@ -69,6 +87,8 @@ export class SceneCloud {
   readonly colors: Uint8Array
   /** Seconds since the session started when each point was last observed. */
   readonly seen: Float32Array
+  /** Each point's level of detail plus one: 0 for 1 cm cells, 1 for 2 cm, 2 for 4 cm. */
+  readonly levels: Uint8Array
   /** Points `[0, used)` may be drawn; parked points among them are dropped. */
   used = 0
   /** Live (not parked) points. */
@@ -82,8 +102,12 @@ export class SceneCloud {
   /** The newest `seen` in the scene, and when (ms) it arrived. */
   latestSeen = 0
   latestSeenAt = 0
-  /** Edge length of the cells drawn (m), from the newest chunk's LOD. */
+  /** Edge length of the coarse cells drawn (m), from the newest coarse chunk's LOD. */
   cellSize = SCENE_VOXEL
+  /** LOD-0 cell size (m), from the server's status. */
+  voxel = SCENE_VOXEL
+  /** Live points at the fine level (LOD -1). */
+  fineCount = 0
 
   private slots = new Map<string, Slot>()
   /** Free ranges below `used`, as `[start, length]`, sorted by start. */
@@ -100,6 +124,7 @@ export class SceneCloud {
     this.positions = new Float32Array(capacity * 3).fill(PARK)
     this.colors = new Uint8Array(capacity * 3)
     this.seen = new Float32Array(capacity)
+    this.levels = new Uint8Array(capacity).fill(levelCode(0))
     this.now = now
   }
 
@@ -156,6 +181,7 @@ export class SceneCloud {
     this.positions.fill(PARK, 0, this.used * 3)
     this.used = 0
     this.count = 0
+    this.fineCount = 0
     this.dirty = []
     this.full = true
     this.latestSeen = 0
@@ -167,6 +193,8 @@ export class SceneCloud {
   /**
    * Apply one decoded chunk. Returns false when it changed nothing: an older
    * or repeated version of a chunk already held, or one dropped for the budget.
+   * A delete or an empty chunk applies whatever its version (it carries no
+   * cells to be stale).
    */
   apply(chunk: SceneChunk, voxel = SCENE_VOXEL): boolean {
     const cleared = chunk.epoch !== this.epoch || chunk.replaceAll
@@ -178,18 +206,32 @@ export class SceneCloud {
       this.changed()
       return true
     }
-    const key = chunkKey(chunk.cx, chunk.cy, chunk.cz)
+    this.voxel = voxel
+    const fine = chunk.lod === SCENE_FINE_LOD
+    const key = fine
+      ? fineKey(chunk.cx, chunk.cy, chunk.cz, chunk.sub)
+      : chunkKey(chunk.cx, chunk.cy, chunk.cz)
     const held = this.slots.get(key)
-    if (held && held.lod === chunk.lod && chunk.version <= held.version) return false
     if (chunk.deleteChunk || chunk.count === 0) {
-      if (!held) {
-        if (cleared) this.changed()
-        return cleared
+      let dropped = false
+      if (held) {
+        this.release(held)
+        dropped = true
       }
-      this.release(held)
-      this.changed()
-      return true
+      // A coarse delete drops the whole chunk, its fine octants included.
+      if (!fine && chunk.deleteChunk) {
+        for (let s = 0; s < SCENE_SUBS; s++) {
+          const octant = this.slots.get(fineKey(chunk.cx, chunk.cy, chunk.cz, s))
+          if (octant) {
+            this.release(octant)
+            dropped = true
+          }
+        }
+      }
+      if (dropped || cleared) this.changed()
+      return dropped || cleared
     }
+    if (held && held.lod === chunk.lod && chunk.version <= held.version) return false
     let slot = held
     if (slot && chunk.count > slot.capacity) {
       this.release(slot)
@@ -209,6 +251,7 @@ export class SceneCloud {
         cy: chunk.cy,
         cz: chunk.cz,
         lod: chunk.lod,
+        sub: chunk.sub,
         version: 0,
         start,
         capacity,
@@ -303,10 +346,11 @@ export class SceneCloud {
   }
 
   private write(slot: Slot, chunk: SceneChunk, voxel: number) {
-    const [ox, oy, oz] = chunkOrigin(chunk.cx, chunk.cy, chunk.cz, voxel)
+    const [ox, oy, oz] = chunkOrigin(chunk.cx, chunk.cy, chunk.cz, voxel, chunk.lod, chunk.sub)
     const s = sceneSide(chunk.lod)
     const cell = sceneCellSize(chunk.lod, voxel)
     const { positions: pos, colors: col, seen } = this
+    this.levels.fill(levelCode(chunk.lod), slot.start, slot.start + chunk.count)
     let newest = 0
     for (let i = 0; i < chunk.count; i++) {
       const v = chunk.idx[i]
@@ -326,10 +370,11 @@ export class SceneCloud {
       pos.fill(PARK, (slot.start + chunk.count) * 3, (slot.start + slot.count) * 3)
     this.markDirty(slot.start, slot.start + Math.max(slot.count, chunk.count))
     this.count += chunk.count - slot.count
+    if (chunk.lod === SCENE_FINE_LOD) this.fineCount += chunk.count - slot.count
     slot.count = chunk.count
     slot.version = chunk.version
     slot.lod = chunk.lod
-    this.cellSize = cell
+    if (chunk.lod !== SCENE_FINE_LOD) this.cellSize = cell
     if (newest >= this.latestSeen) {
       this.latestSeen = newest
       this.latestSeenAt = this.now()
@@ -340,6 +385,7 @@ export class SceneCloud {
     this.positions.fill(PARK, slot.start * 3, (slot.start + slot.count) * 3)
     this.markDirty(slot.start, slot.start + slot.count)
     this.count -= slot.count
+    if (slot.lod === SCENE_FINE_LOD) this.fineCount -= slot.count
     this.slots.delete(slot.key)
     if (slot.start + slot.capacity === this.used) {
       this.used = slot.start
@@ -406,8 +452,10 @@ export class SceneCloud {
   }
 
   private distance(c: { cx: number; cy: number; cz: number }): number {
-    const [x, y, z] = chunkOrigin(c.cx, c.cy, c.cz)
-    const half = (sceneSide(0) * SCENE_VOXEL) / 2
+    // The centre of the whole chunk, so a chunk's coarse cells and its
+    // octants go together.
+    const [x, y, z] = chunkOrigin(c.cx, c.cy, c.cz, this.voxel)
+    const half = (sceneSide(0) * this.voxel) / 2
     return Math.hypot(x + half - this.focus[0], y + half - this.focus[1], z + half - this.focus[2])
   }
 
@@ -433,6 +481,7 @@ export class SceneCloud {
         this.positions.copyWithin(at * 3, slot.start * 3, (slot.start + slot.count) * 3)
         this.colors.copyWithin(at * 3, slot.start * 3, (slot.start + slot.count) * 3)
         this.seen.copyWithin(at, slot.start, slot.start + slot.count)
+        this.levels.copyWithin(at, slot.start, slot.start + slot.count)
         slot.start = at
       }
       this.positions.fill(PARK, (at + slot.count) * 3, (at + slot.capacity) * 3)

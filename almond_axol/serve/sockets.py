@@ -249,13 +249,19 @@ def handle_scene_message(
         lod = _int(message.get("lod")) if "lod" in message else None
         budget = _int(message.get("budget")) if "budget" in message else None
         focus = _vec3(message.get("focus")) if "focus" in message else None
+        fine = message.get("fine")
+        live = message.get("live")
         if lod is not None and lod not in (0, 1):
             return False
         if budget is not None and budget <= 0:
             return False
-        if lod is None and budget is None and focus is None:
+        if fine is not None and not isinstance(fine, bool):
             return False
-        hub.set_view(sub, lod=lod, budget=budget, focus=focus)
+        if live is not None and not isinstance(live, bool):
+            return False
+        if all(v is None for v in (lod, budget, focus, fine, live)):
+            return False
+        hub.set_view(sub, lod=lod, budget=budget, focus=focus, fine=fine, live=live)
         return True
     if kind == "pick":
         seq = _int(message.get("seq"))
@@ -289,9 +295,11 @@ async def scene_socket(
 ) -> None:
     """The fused 3D scene (see :mod:`.scene_link`).
 
-    ``params`` sets the starting view: ``lod``, ``budget`` (points) and
-    ``focus`` (``"x,y,z"`` or a list). ``client`` is ``"panel"`` or ``"vr"``:
-    it sets the byte rate and the defaults, and only the panel may pause.
+    ``params`` sets the starting view: ``lod``, ``budget`` (points),
+    ``focus`` (``"x,y,z"`` or a list), ``fine`` (``1`` for the fine level) and
+    ``live`` (``1`` for the live view).
+    ``client`` is ``"panel"`` or ``"vr"``: it sets the byte rate and the
+    defaults, and only the panel may pause.
     """
     params = params or {}
     await ws.accept()
@@ -300,6 +308,8 @@ async def scene_socket(
         lod=_param_int(params.get("lod")),
         budget=_param_int(params.get("budget")),
         focus=_param_focus(params.get("focus")),
+        fine=_param_bool(params.get("fine")),
+        live=_param_bool(params.get("live")),
     )
     loop = asyncio.get_running_loop()
 

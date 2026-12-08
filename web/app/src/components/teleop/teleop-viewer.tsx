@@ -6,6 +6,10 @@
  * lidar scan and map when the robot has a lidar, and the fused RGB-D scene
  * (see `scene-layer.tsx`) when the host builds one.
  *
+ * **View from** puts the view at one of the robot's cameras instead (see
+ * `CameraView`); orbiting, panning or zooming by hand goes back to the free
+ * view.
+ *
  * Every pose the page exchanges with the jog session is in Axol's torso frame
  * (the URDF's `root` link). The overlay group below follows that link, so
  * target, path and markers sit in the same frame IK uses wherever the lift
@@ -75,7 +79,9 @@ import { type NavLayerInput } from "@/components/nav/use-nav-controller"
 import type { SceneAge, SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
 import type { SceneFrame } from "@/lib/scene-protocol"
+import type { Feed } from "@/lib/camera-feeds"
 import { SceneLayer, type ScenePick } from "@/components/teleop/scene-layer"
+import { opticalToThreeCamera, viewFov } from "@/lib/camera-view"
 
 const PLAN_COLOR = "#ff9a3c"
 const PATH_COLOR = "#eff483"
@@ -351,6 +357,10 @@ export interface TeleopScene {
   age: SceneAge
   /** Draw the depth cameras' view cones. */
   frusta: boolean
+  /** Draw the live view: what the head camera sees now, colored from its feed. */
+  live: boolean
+  /** The head camera's feed (null without video). */
+  liveFeed: Feed | null
   /** A click on the view picks a point on the scene. */
   picking: boolean
   marker: ScenePick | null
@@ -859,6 +869,18 @@ interface SceneInput {
   scene: TeleopScene | null
   /** The gripper the camera follows (the headset is driving it), or null. */
   followArm: JogArm | null
+  /** The robot camera the view looks from, or null for the free view. */
+  viewCamera: ViewCamera | null
+  /** The operator moved the view by hand: back to the free view. */
+  onViewFree: () => void
+}
+
+/** A robot camera to look from: its optical link, and its field of view. */
+export interface ViewCamera {
+  /** The URDF link at the camera's lens (ROS optical convention). */
+  link: string
+  /** Horizontal and vertical field of view (degrees), read every frame. */
+  fov: () => [number, number]
 }
 
 /**
@@ -944,11 +966,126 @@ function SceneOverlay({
       robot={robot}
       age={scene.age}
       frusta={scene.frusta}
+      live={scene.live}
+      liveFeed={scene.liveFeed}
       picking={scene.picking}
       marker={scene.marker}
       onPick={scene.onPick}
     />
   )
+}
+
+// Near plane while looking from a camera (m): clear of the camera's own housing.
+const CAMERA_NEAR = 0.03
+// Pointer travel (px) that turns a press on the view into an orbit or pan.
+const ORBIT_SLOP = 5
+
+/**
+ * Looks from a robot camera: every frame the view camera sits at the
+ * camera's optical link, with its field of view, as the arms, lift and base
+ * move. Orbiting, panning or zooming by hand (not a click, and not a gizmo
+ * drag) hands the view back to the free orbit as the operator left it.
+ */
+function CameraView({ robot, store }: { robot: URDFRobot; store: SceneStore }) {
+  const { viewCamera } = useSyncExternalStore(store.subscribe, store.get)
+  const get = useThree((three) => three.get)
+  const controls = useThree((three) => three.controls) as unknown as {
+    target?: Vector3
+    enabled?: boolean
+  } | null
+  const gl = useThree((three) => three.gl)
+  const s = useMemo(() => ({ pos: new Vector3(), quat: new Quaternion() }), [])
+  const active = viewCamera !== null
+
+  // Keep the free view, and go back to it on leaving: the same lens, and
+  // the same angle and distance to the robot, wherever the base has driven
+  // meanwhile.
+  useEffect(() => {
+    const three = get()
+    const camera = three.camera
+    if (!active || !(camera instanceof PerspectiveCamera)) return
+    const base = robot.links.jelly ?? robot.links.cart ?? robot.links.root
+    const basePose = () => {
+      if (!base) return null
+      base.updateWorldMatrix(true, false)
+      return planarPose(base.matrixWorld)
+    }
+    const controlsNow = three.controls as unknown as { target?: Vector3 } | null
+    const saved = {
+      fov: camera.fov,
+      near: camera.near,
+      position: camera.position.clone(),
+      target: controlsNow?.target?.clone() ?? null,
+      base: basePose(),
+    }
+    invalidate()
+    return () => {
+      const now = basePose()
+      if (saved.base && now) {
+        carryWithBase(saved.position, saved.base, now)
+        if (saved.target) carryWithBase(saved.target, saved.base, now)
+      }
+      camera.position.copy(saved.position)
+      const target = (get().controls as unknown as { target?: Vector3 } | null)?.target
+      if (target && saved.target) target.copy(saved.target)
+      if (target) camera.lookAt(target)
+      camera.fov = saved.fov
+      camera.near = saved.near
+      camera.updateProjectionMatrix()
+      invalidate()
+    }
+  }, [active, get, robot])
+
+  // Hand the view back on the operator's own orbit, pan or zoom.
+  useEffect(() => {
+    if (!active) return
+    const el = gl.domElement
+    let down: [number, number] | null = null
+    const leave = () => {
+      down = null
+      store.get().onViewFree()
+    }
+    const onDown = (e: PointerEvent) => {
+      down = [e.clientX, e.clientY]
+    }
+    const onMove = (e: PointerEvent) => {
+      // A gizmo drag turns the orbit controls off while it lasts.
+      if (!down || controls?.enabled === false) return
+      if (Math.hypot(e.clientX - down[0], e.clientY - down[1]) > ORBIT_SLOP) leave()
+    }
+    const onUp = () => {
+      down = null
+    }
+    el.addEventListener("pointerdown", onDown)
+    el.addEventListener("pointermove", onMove)
+    el.addEventListener("pointerup", onUp)
+    el.addEventListener("wheel", leave, { passive: true })
+    return () => {
+      el.removeEventListener("pointerdown", onDown)
+      el.removeEventListener("pointermove", onMove)
+      el.removeEventListener("pointerup", onUp)
+      el.removeEventListener("wheel", leave)
+    }
+  }, [active, gl, controls, store])
+
+  useFrame((three) => {
+    const camera = three.camera
+    if (!viewCamera || !(camera instanceof PerspectiveCamera)) return
+    const link = robot.links[viewCamera.link]
+    if (!link) return
+    link.updateWorldMatrix(true, false)
+    opticalToThreeCamera(link.matrixWorld, s.pos, s.quat)
+    camera.position.copy(s.pos)
+    camera.quaternion.copy(s.quat)
+    camera.updateMatrixWorld()
+    const fov = viewFov(viewCamera.fov(), three.size.width / Math.max(1, three.size.height))
+    if (Math.abs(camera.fov - fov) > 0.01 || camera.near !== CAMERA_NEAR) {
+      camera.fov = fov
+      camera.near = CAMERA_NEAR
+      camera.updateProjectionMatrix()
+    }
+  })
+  return null
 }
 
 // How the view eases onto the followed gripper (s).
@@ -1002,6 +1139,7 @@ function LiveScene({
     onDragging,
     armControls,
     followArm,
+    viewCamera,
   } = useSyncExternalStore(store.subscribe, store.get)
   const liftTravel = Number(live.robot.joints.lift?.limit?.upper ?? 0)
   const values = useMemo(() => jointValuesFor(state, liftTravel), [state, liftTravel])
@@ -1024,7 +1162,9 @@ function LiveScene({
   return (
     <>
       <BaseEase robots={[live.robot, planned.robot]} target={baseTarget} />
-      {followArm && <FollowGripper robot={live.robot} tip={state?.tips?.[followArm] ?? null} />}
+      {followArm && !viewCamera && (
+        <FollowGripper robot={live.robot} tip={state?.tips?.[followArm] ?? null} />
+      )}
       <primitive object={live.scene} />
       <primitive object={planned.scene} visible={Boolean(shown)} />
       {armControls && (
@@ -1127,6 +1267,8 @@ const SceneCanvas = memo(function SceneCanvas({
         onStop={onStopFollowing}
         snap={snap}
       />
+      {/* After FollowBase, so a camera view has the last word on the pose. */}
+      <CameraView robot={live.robot} store={store} />
     </Canvas>
   )
 })
@@ -1147,6 +1289,9 @@ export default function JogViewer({
   armControls = true,
   scene = null,
   followArm = null,
+  viewCamera = null,
+  onViewFree = () => undefined,
+  onCameraLinks,
 }: {
   robotModel: AxolModel
   gripper: GripperType
@@ -1169,6 +1314,12 @@ export default function JogViewer({
   scene?: TeleopScene | null
   /** The gripper the headset is driving, which the view can follow. */
   followArm?: JogArm | null
+  /** Look from this robot camera instead of the free orbit view. */
+  viewCamera?: ViewCamera | null
+  /** The operator moved the view by hand while it looked from a camera. */
+  onViewFree?: () => void
+  /** The robot model's link names, once it has loaded (which cameras it has). */
+  onCameraLinks?: (links: string[]) => void
 }) {
   const [following, setFollowing] = useState(true)
   const [followGripper, setFollowGripper] = useState(true)
@@ -1190,9 +1341,15 @@ export default function JogViewer({
     armControls,
     scene,
     followArm: gripperFollowed,
+    viewCamera,
+    onViewFree,
   }
   const [store] = useState(() => createSceneStore(input))
   useLayoutEffect(() => store.set(input))
+  const linksCallback = useRef(onCameraLinks)
+  useLayoutEffect(() => {
+    linksCallback.current = onCameraLinks
+  })
 
   useEffect(() => {
     // The page remounts the viewer (key) for another model, so loading
@@ -1207,6 +1364,7 @@ export default function JogViewer({
         styleGhost(ghostScene)
         setLive({ scene, robot })
         setPlanned({ scene: ghostScene, robot: ghostRobot })
+        linksCallback.current?.(Object.keys(robot.links))
       })
       .catch((reason: Error) => {
         if (!cancelled) setError(reason.message)
@@ -1237,45 +1395,48 @@ export default function JogViewer({
         planned={planned}
         store={store}
         lidar={lidar}
-        following={following && !gripperFollowed}
+        following={following && !gripperFollowed && !viewCamera}
         onStopFollowing={stopFollowing}
         snap={snap}
       />
-      {followArm && (
-        <button
-          type="button"
-          aria-pressed={followGripper}
-          onClick={() => {
-            setFollowGripper((on) => !on)
-            invalidate()
-          }}
-          title="Keep the view on the gripper the headset is driving"
-          className={cn(
-            "absolute top-3 left-3 flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs backdrop-blur transition-colors",
-            followGripper
-              ? "border-[#eff483]/50 bg-[#eff483]/15 text-[#eff483]"
-              : "border-white/15 bg-black/60 text-white/80 hover:bg-black/80 hover:text-white"
-          )}
-        >
-          <Crosshair className="size-3.5" />
-          Follow gripper
-        </button>
-      )}
-      {drives && !following && !gripperFollowed && (
-        <button
-          type="button"
-          onClick={() => {
-            snap.current += 1
-            setFollowing(true)
-            invalidate()
-          }}
-          title="Center the view on the robot and follow it"
-          className="absolute top-3 right-3 flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs text-white/80 backdrop-blur transition-colors hover:bg-black/80 hover:text-white"
-        >
-          <LocateFixed className="size-3.5" />
-          Follow robot
-        </button>
-      )}
+      {/* Bottom left, clear of the page's toolbars and panels. */}
+      <div className="pointer-events-none absolute bottom-3 left-3 flex gap-1.5">
+        {followArm && !viewCamera && (
+          <button
+            type="button"
+            aria-pressed={followGripper}
+            onClick={() => {
+              setFollowGripper((on) => !on)
+              invalidate()
+            }}
+            title="Keep the view on the gripper the headset is driving"
+            className={cn(
+              "pointer-events-auto flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs backdrop-blur transition-colors",
+              followGripper
+                ? "border-[#eff483]/50 bg-[#eff483]/15 text-[#eff483]"
+                : "border-white/15 bg-black/60 text-white/80 hover:bg-black/80 hover:text-white"
+            )}
+          >
+            <Crosshair className="size-3.5" />
+            Follow gripper
+          </button>
+        )}
+        {drives && !following && !gripperFollowed && !viewCamera && (
+          <button
+            type="button"
+            onClick={() => {
+              snap.current += 1
+              setFollowing(true)
+              invalidate()
+            }}
+            title="Center the view on the robot and follow it"
+            className="pointer-events-auto flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs text-white/80 backdrop-blur transition-colors hover:bg-black/80 hover:text-white"
+          >
+            <LocateFixed className="size-3.5" />
+            Follow robot
+          </button>
+        )}
+      </div>
     </div>
   )
 }

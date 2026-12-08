@@ -1,4 +1,5 @@
 import io
+import os
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import TestCase
@@ -240,6 +241,7 @@ class CoreGroupsTest(TestCase):
                 "background": {0},
                 "recorder": {0},
                 "camera": set(),
+                "scene": {0},
                 "irq": {0},
             },
         )
@@ -259,6 +261,7 @@ class CoreGroupsTest(TestCase):
                 "background": background,
                 "recorder": recorder,
                 "camera": camera,
+                "scene": recorder,
                 "irq": {0},
             },
             n,
@@ -606,12 +609,12 @@ class DescribeLayoutTest(TestCase):
             (
                 14,
                 "14 cores online: CAN 12-13, control 2, IK 3, relay 4-5, "
-                "recorder 10-11, camera 0-1,5-9",
+                "recorder 10-11, camera 0-1,5-9, scene 10-11",
             ),
             (
                 4,
                 "4 cores online: CAN 2-3, control 1, IK 1, relay 0, "
-                "recorder 0, camera -",
+                "recorder 0, camera -, scene 0",
             ),
             (2, "2 cores online: too few to partition, nothing is pinned"),
         ):
@@ -651,3 +654,19 @@ class OnlineCpusTest(TestCase):
             plain = affinity.core_groups()
         self.assertEqual(self._groups(8, "0-11"), plain)
         self.assertEqual(self._groups(8, "garbage"), plain)
+
+
+class SceneWorkerTest(TestCase):
+    def test_scene_cores_avoid_the_camera_cores_where_there_is_room(self) -> None:
+        for n in (12, 14):
+            with patch.object(affinity.os, "cpu_count", return_value=n):
+                groups = affinity.core_groups()
+            assert groups is not None
+            self.assertFalse(groups["scene"] & groups["camera"], n)
+            self.assertFalse(groups["scene"] & (groups["can"] | groups["ik"]), n)
+
+    def test_limit_blas_threads_never_raises(self) -> None:
+        # True on Linux numpy (OpenBLAS), False where numpy uses Accelerate.
+        self.assertIsInstance(affinity.limit_blas_threads(1), bool)
+        # Back to one thread per core for the rest of the test process.
+        affinity.limit_blas_threads(os.cpu_count() or 1)

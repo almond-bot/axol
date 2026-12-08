@@ -1469,6 +1469,9 @@ _LEGACY_KEYS: dict[str, tuple[str, ...]] = {
     "vr_teleop.tracker_key": ("mantis.quest_tracker_key",),
     # Box mode's tool select, superseded by the robot-wide axol.gripper.
     "teleop.box_tool": (),
+    # The scene's depth source (stereo or neural): the scene always uses
+    # neural depth.
+    "teleop.scene_depth": (),
 }
 
 

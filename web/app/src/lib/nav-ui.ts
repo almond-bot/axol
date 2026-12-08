@@ -180,3 +180,19 @@ export function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
 export function renameInRoute(route: readonly string[], from: string, to: string | null): string[] {
   return to === null ? route.filter((n) => n !== from) : route.map((n) => (n === from ? to : n))
 }
+
+/**
+ * The Navigate tab's hint while no saved map is open: how to finish the map
+ * being made or updated, or how to make one.
+ */
+export function navSetupHint(status: {
+  source: string | null
+  updating: boolean
+  points: number
+}): string {
+  if (status.source !== null && status.updating)
+    return "To finish updating it, drive slowly past what changed, then press Save map."
+  if (status.source === null && status.points > 0)
+    return "To save the map you're making, drive slowly through every area, then press Save map."
+  return "No saved map yet? Press Reset map where the map should start, drive slowly around the space, then press Save map."
+}

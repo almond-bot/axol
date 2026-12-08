@@ -1,11 +1,20 @@
 import { describe, expect, it } from "vitest"
-import { PARK, PARK_LIMIT, SceneCloud, ageShade, mergeRanges } from "./scene-cloud"
 import {
+  PARK,
+  PARK_LIMIT,
+  SceneCloud,
+  ageShade,
+  levelCellSize,
+  levelCode,
+  mergeRanges,
+} from "./scene-cloud"
+import {
+  SCENE_FINE_LOD,
   SCENE_FLAG_DELETE_CHUNK,
   SCENE_FLAG_REPLACE_ALL,
   parseSceneChunk,
   type SceneChunk,
-  type SceneLod,
+  type SceneChunkLod,
 } from "./scene-protocol"
 
 function mk({
@@ -14,7 +23,8 @@ function mk({
   version = 1,
   epoch = 1,
   flags = 0,
-  lod = 0 as SceneLod,
+  lod = 0 as SceneChunkLod,
+  sub = 0,
   seen = 10,
   start = 0,
 }: {
@@ -23,7 +33,8 @@ function mk({
   version?: number
   epoch?: number
   flags?: number
-  lod?: SceneLod
+  lod?: SceneChunkLod
+  sub?: number
   seen?: number
   start?: number
 } = {}): SceneChunk {
@@ -44,6 +55,7 @@ function mk({
     cy: key[1],
     cz: key[2],
     lod,
+    sub,
     version,
     count: n,
     idx,
@@ -159,6 +171,48 @@ describe("SceneCloud", () => {
     expect(cloud.chunkCount).toBe(0)
     expect(cloud.count).toBe(0)
     expect(cloud.used).toBe(0)
+  })
+
+  it("applies deletes whatever their version", () => {
+    const cloud = new SceneCloud(1000)
+    cloud.apply(mk({ key: [0, 0, 0], n: 10, version: 9 }))
+    const del = mk({ key: [0, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 0 })
+    expect(cloud.apply(del)).toBe(true)
+    expect(cloud.count).toBe(0)
+  })
+
+  it("holds fine octants beside their chunk's coarse cells", () => {
+    const cloud = new SceneCloud(10_000)
+    cloud.apply(mk({ key: [1, 0, 0], n: 10 }))
+    // Octant 3 (+x, +y) of chunk (1, 0, 0): 1 cm cells, 0.32 m on a side.
+    expect(cloud.apply(mk({ key: [1, 0, 0], lod: SCENE_FINE_LOD, sub: 3, n: 4 }))).toBe(true)
+    expect(cloud.apply(mk({ key: [1, 0, 0], lod: SCENE_FINE_LOD, sub: 4, n: 2 }))).toBe(true)
+    expect(cloud.count).toBe(16)
+    expect(cloud.fineCount).toBe(6)
+    expect(cloud.chunkCount).toBe(3)
+    // A fine point sits in its octant, at 1 cm cells.
+    const i = Array.from(cloud.levels.slice(0, cloud.used)).indexOf(levelCode(SCENE_FINE_LOD))
+    expect(i).toBeGreaterThanOrEqual(0)
+    const at = Array.from(cloud.positions.slice(i * 3, i * 3 + 3))
+    const expected = [0.64 + 0.32 + 0.005, 0.32 + 0.005, 0.005]
+    at.forEach((v, k) => expect(v).toBeCloseTo(expected[k], 5))
+    // The coarse cells keep their 2 cm size.
+    expect(cloud.cellSize).toBeCloseTo(0.02)
+    expect(levelCellSize(levelCode(SCENE_FINE_LOD))).toBeCloseTo(0.01)
+    expect(levelCellSize(levelCode(0))).toBeCloseTo(0.02)
+    expect(levelCellSize(levelCode(1))).toBeCloseTo(0.04)
+    // A new coarse version keeps the octants.
+    cloud.apply(mk({ key: [1, 0, 0], n: 8, version: 2 }))
+    expect(cloud.fineCount).toBe(6)
+    // An empty octant drops that octant only.
+    cloud.apply(mk({ key: [1, 0, 0], lod: SCENE_FINE_LOD, sub: 4, n: 0, version: 2 }))
+    expect(cloud.fineCount).toBe(4)
+    expect(cloud.count).toBe(12)
+    // A coarse delete drops the whole chunk, octants included.
+    cloud.apply(mk({ key: [1, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 3 }))
+    expect(cloud.count).toBe(0)
+    expect(cloud.fineCount).toBe(0)
+    expect(cloud.chunkCount).toBe(0)
   })
 
   it("clears on replace-all, on the clear message and on a new epoch", () => {

@@ -1,0 +1,149 @@
+"""
+axol zed.depth-model
+
+Optimizes the ZED SDK's neural depth model for this computer's GPU, so
+Teleop's 3D scene can start its depth cameras. The SDK builds that optimized
+copy the first time a camera opens with the model, which takes minutes; the
+camera relay refuses to wait that long and the scene says the model isn't
+prepared instead (:func:`almond_axol.video.depth_specs.neural_depth_ready`).
+``axol provision`` runs it (:func:`ensure`), so a robot normally never needs
+it by hand.
+
+Needs pyzed (``axol zed.install``) and no camera: the SDK optimizes the model
+file on its own. Run it as the account that owns ``/usr/local/zed/resources``
+(root on a robot).
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from typing import Any
+
+from ...video.depth_specs import SDK_DEPTH_MODE, ZED_RESOURCES, neural_depth_ready
+
+# zedsrc depth mode -> pyzed AI_MODELS names, newest SDK spelling first.
+_AI_MODEL_NAMES: dict[str, tuple[str, ...]] = {
+    "NEURAL_LIGHT": ("NEURAL_LIGHT_DEPTH",),
+    "NEURAL": ("NEURAL_DEPTH",),
+    "NEURAL_PLUS": ("NEURAL_PLUS_DEPTH",),
+}
+
+
+def _ai_model(sl: Any, mode: str) -> Any:
+    """The pyzed ``AI_MODELS`` member for a zedsrc depth mode, or None."""
+    models = getattr(sl, "AI_MODELS", None)
+    for name in _AI_MODEL_NAMES.get(mode, ()):
+        member = getattr(models, name, None)
+        if member is not None:
+            return member
+    return None
+
+
+def _optimized(sl: Any, model: Any) -> bool:
+    status = sl.check_ai_model_status(model)
+    return bool(getattr(status, "optimized", False))
+
+
+def optimize(mode: str = SDK_DEPTH_MODE, *, sl: Any = None) -> bool:
+    """Optimize ``mode``'s depth model; True once it is ready to load.
+
+    ``sl`` is the ``pyzed.sl`` module (imported when None).
+    """
+    if neural_depth_ready(mode):
+        print(f"The {mode} depth model is already optimized for this computer.")
+        return True
+    if sl is None:
+        try:
+            import pyzed.sl as sl  # type: ignore[import-not-found, no-redef]
+        except ImportError:
+            print(
+                "ERROR: pyzed isn't installed. Run 'axol zed.install', then "
+                "run this command again.",
+                file=sys.stderr,
+            )
+            return False
+    model = _ai_model(sl, mode)
+    if model is None or not hasattr(sl, "optimize_ai_model"):
+        print(
+            f"ERROR: this ZED SDK can't optimize the {mode} depth model. "
+            "Update the ZED SDK, then run this command again.",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        if _optimized(sl, model):
+            print(f"The {mode} depth model is already optimized for this computer.")
+            return True
+    except Exception:  # noqa: BLE001 - older SDKs: just optimize
+        pass
+    print(
+        f"Optimizing the {mode} depth model for this GPU. This takes a few "
+        "minutes and keeps the GPU busy."
+    )
+    start = time.monotonic()
+    err = sl.optimize_ai_model(model, 0)
+    if str(err).split(".")[-1] != "SUCCESS":
+        print(
+            f"ERROR: the ZED SDK couldn't optimize the model ({err}). Check that "
+            f"you can write to {ZED_RESOURCES} (run it with sudo), then try again.",
+            file=sys.stderr,
+        )
+        return False
+    print(f"Done in {time.monotonic() - start:.0f} s.")
+    return True
+
+
+# Optimizing takes a few minutes on a Jetson; bound it so a stuck SDK can't
+# hold up provisioning (whose own ceiling is longer).
+_OPTIMIZE_TIMEOUT_S = 20 * 60.0
+
+
+def ensure(mode: str = SDK_DEPTH_MODE) -> None:
+    """``axol provision``'s step: optimize ``mode``'s model unless it is ready.
+
+    Returns at once when the model is already optimized, and quietly when the
+    host has no ZED SDK resources (nothing to optimize). Otherwise runs
+    :func:`optimize` in a fresh interpreter, bounded by a timeout, through
+    ``sudo -n`` when this account can't write the SDK's resources, and
+    raises when it fails.
+    """
+    if neural_depth_ready(mode):
+        return
+    if not ZED_RESOURCES.is_dir():
+        print(f"No ZED SDK resources at {ZED_RESOURCES}; skipping the depth model.")
+        return
+    cmd = [
+        sys.executable,
+        "-c",
+        "import sys; from almond_axol.cli.zed.depth_model import optimize; "
+        f"sys.exit(0 if optimize({mode!r}) else 1)",
+    ]
+    if os.geteuid() != 0 and not os.access(ZED_RESOURCES, os.W_OK):
+        cmd = ["sudo", "-n", *cmd]
+    result = subprocess.run(cmd, timeout=_OPTIMIZE_TIMEOUT_S, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"zed.depth-model exited with {result.returncode}")
+
+
+def add_parser(subparsers) -> None:  # type: ignore[type-arg]
+    """Register the ``zed.depth-model`` subcommand."""
+    parser = subparsers.add_parser(
+        "zed.depth-model",
+        help="Prepare the ZED SDK's neural depth for the 3D scene (takes minutes).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=sorted(_AI_MODEL_NAMES),
+        default=SDK_DEPTH_MODE,
+        help="Depth model to prepare.",
+    )
+    parser.set_defaults(func=run)
+
+
+def run(args: object = None) -> None:
+    """Optimize the neural depth model, exiting non-zero on failure."""
+    if not optimize(getattr(args, "mode", None) or SDK_DEPTH_MODE):
+        sys.exit(1)

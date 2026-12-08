@@ -7,6 +7,7 @@
 import { useEffect, useState } from "react"
 import { ChevronDown, EyeOff, Glasses, Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { OverlayPopover } from "@/components/teleop/overlay"
 import { useToast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
 import {
@@ -191,5 +192,41 @@ export function HeadsetCard({
         </>
       )}
     </section>
+  )
+}
+
+/**
+ * The headset's status as one small toolbar chip, for the full-screen view:
+ * its colour says how the headset stands, and pressing it opens the headset
+ * card.
+ */
+export function HeadsetPopover({
+  headset,
+  owner,
+  running,
+  open,
+  onOpenChange,
+}: {
+  headset: HeadsetState | null
+  owner: ArmOwner
+  running: boolean
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const summary = headsetSummary(running ? headset : null)
+  return (
+    <OverlayPopover
+      label={
+        <span data-testid="headset-chip">{running ? `Headset: ${summary.label}` : "Headset"}</span>
+      }
+      icon={<Glasses />}
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Show the headset's status"
+      buttonClassName={cn(TONE[summary.tone], "bg-black/65")}
+      panelClassName="w-[min(26rem,calc(100vw-2rem))] p-0"
+    >
+      <HeadsetCard headset={headset} owner={owner} running={running} />
+    </OverlayPopover>
   )
 }

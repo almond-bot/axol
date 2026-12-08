@@ -54,7 +54,7 @@ _CPU_ONLINE = "/sys/devices/system/cpu/online"
 
 def core_groups() -> dict[str, set[int]] | None:
     """Role → core set: ``can``, ``realtime``, ``ik``, ``relay``, ``background``,
-    ``recorder``, ``camera`` and ``irq``.
+    ``recorder``, ``camera``, ``scene`` and ``irq``.
 
     Based on the machine's *physical* core count, NOT the process's current
     affinity: the control process pins itself before spawning the relay/recorder,
@@ -146,6 +146,13 @@ def core_groups() -> dict[str, set[int]] | None:
     recorder preserves the WebRTC/control isolation without creating that
     single-core bottleneck.
 
+    ``scene`` is where Teleop's 3D scene worker runs
+    (:func:`pin_scene`): the recorder's pair where it has one (12+ cores), no
+    ``SCHED_FIFO`` camera thread is ever scheduled there and only
+    ``collect-data``'s recorder (which runs no scene) uses it; the background
+    cores elsewhere, where the camera threads' FIFO class keeps them ahead of
+    the worker.
+
     Below 8 cores there's no room to dedicate an IK core, so ``ik`` shares the
     control group; on 4-5 cores the relay also shares the background group (still
     kept off the control cores). ``None`` when partitioning isn't applicable.
@@ -211,6 +218,7 @@ def core_groups() -> dict[str, set[int]] | None:
     camera = (relay | bg) - relay_py
     if recorder != bg:
         camera -= recorder
+    scene = recorder
     ids = _online_cpus(n)
     groups = {
         "can": can,
@@ -220,6 +228,7 @@ def core_groups() -> dict[str, set[int]] | None:
         "background": bg,
         "recorder": recorder,
         "camera": camera,
+        "scene": scene,
         "irq": irq,
     }
     return {role: {ids[i] for i in cores} for role, cores in groups.items()}
@@ -257,6 +266,7 @@ def describe_layout() -> str:
         ("relay", "relay"),
         ("recorder", "recorder"),
         ("camera", "camera"),
+        ("scene", "scene"),
     )
     parts = [f"{label} {_cpu_ranges(groups[key]) or '-'}" for key, label in labels]
     return f"{n} cores online: " + ", ".join(parts)
@@ -396,6 +406,62 @@ def pin_relay() -> bool:
 def pin_background() -> bool:
     """Pin the calling process to the background (throughput) cores."""
     return _pin("background")
+
+
+def pin_scene() -> bool:
+    """Pin the calling process to the scene cores (Teleop's 3D scene worker).
+
+    Off the cores where camera capture runs ``SCHED_FIFO`` wherever the host
+    has spare ones (see :func:`core_groups`).
+    """
+    return _pin("scene")
+
+
+def limit_blas_threads(n: int = 1) -> bool:
+    """Cap the OpenBLAS thread pools loaded into this process at ``n``.
+
+    numpy's OpenBLAS starts one thread per core and lets them spin after
+    every large matrix product, so a process that multiplies big arrays a few
+    times a second keeps several cores busy doing nothing. Environment
+    variables only work before numpy loads; this works after. Finds each
+    loaded OpenBLAS by its file name (Linux) and calls its
+    ``*openblas_set_num_threads*``. Returns whether one was capped; a no-op
+    elsewhere (macOS numpy uses Accelerate).
+    """
+    import ctypes  # noqa: PLC0415
+
+    try:
+        maps = Path("/proc/self/maps").read_text()
+    except OSError:
+        return False
+    paths = sorted(
+        {
+            line.split(None, 5)[-1]
+            for line in maps.splitlines()
+            if "openblas" in line.lower() and line.count(" ") >= 5
+        }
+    )
+    capped = False
+    for path in paths:
+        try:
+            lib = ctypes.CDLL(path)
+        except OSError:
+            continue
+        for name in (
+            "scipy_openblas_set_num_threads64_",
+            "scipy_openblas_set_num_threads",
+            "openblas_set_num_threads64_",
+            "openblas_set_num_threads",
+        ):
+            fn = getattr(lib, name, None)
+            if fn is None:
+                continue
+            fn.argtypes = [ctypes.c_int]
+            fn.restype = None
+            fn(int(n))
+            capped = True
+            break
+    return capped
 
 
 def pin_recorder() -> bool:

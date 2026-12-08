@@ -18,7 +18,10 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
-DepthSourceKind = Literal["stereo-shm", "sim"]
+DepthSourceKind = Literal["depth-shm", "sim"]
+
+HEAD_SLOT = "overhead"
+"""The head camera's slot name."""
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -70,18 +73,18 @@ class DepthSourceSpec:
     """Product name for the operator ("ZED X Mini", "ZED X Nano")."""
 
     kind: DepthSourceKind
-    """``"stereo-shm"``: a rectifiable stereo pair in shared memory, read with
-    :class:`almond_axol.video.depth_frames.StereoPairReader`. ``"sim"``: the
-    simulator produces :class:`DepthFrame` directly (``shm_meta`` is None)."""
+    """``"depth-shm"``: the ZED SDK's depth and rectified left eye in shared
+    memory, read with :class:`almond_axol.video.depth_frames.DepthMapReader`
+    (``shm_meta["error"]`` instead says why the camera gives none). ``"sim"``:
+    the simulator produces :class:`DepthFrame` directly."""
 
     shm_meta: dict[str, Any] | None
-    """What :class:`~almond_axol.video.depth_frames.StereoPairReader` needs to
-    attach (picklable; passed to the worker subprocess as is). None for sim."""
+    """What the shared-memory reader needs to attach (picklable; passed to the
+    worker subprocess as is). None for sim."""
 
     calib_resolution: str
-    """The camera's capture resolution name (``"HD1200"``, ``"HD1080"``, ...),
-    which selects the calibration section in ``SN<serial>.conf``. The shared
-    pair is a downscale of this resolution, so intrinsics scale with it."""
+    """The camera's capture resolution name (``"HD1200"``, ``"HD1080"``, ...).
+    The depth map is a downscale of it."""
 
 
 @dataclass(frozen=True, slots=True, eq=False)

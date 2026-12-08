@@ -117,6 +117,10 @@ class CameraIntrinsics:
         )
 
 
+# OpenCV's order for the rational lens model the ZED SDK calibrates.
+_DIST_KEYS = ("k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6")
+
+
 def read_zed_intrinsics(
     serial: int,
     resolution: str,
@@ -144,11 +148,17 @@ def read_zed_intrinsics(
         if parser.has_section(section):
             values = parser[section]
             width, height = _ZED_DIMS.get(resolution, (0, 0))
+            # The SDK keeps each eye's distortion in its own section
+            # ([LEFT_DISTO] / [RIGHT_DISTO], [DISTO] for a mono camera); a
+            # resolution section may carry it too.
+            terms = values
+            if not any(k in values for k in _DIST_KEYS):
+                for name in (f"{side}_DISTO", "DISTO"):
+                    if parser.has_section(name):
+                        terms = parser[name]
+                        break
             try:
-                dist = tuple(
-                    float(values.get(k, "0"))
-                    for k in ("k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6")
-                )
+                dist = tuple(float(terms.get(k, "0")) for k in _DIST_KEYS)
                 return CameraIntrinsics(
                     width,
                     height,
