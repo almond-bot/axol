@@ -23,7 +23,9 @@ map are never mixed: the file is per map name.
 from __future__ import annotations
 
 import bisect
+import functools
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -69,12 +71,29 @@ class BaseState:
     epoch: int
 
 
+def _locked(method):  # noqa: ANN001, ANN202
+    """Run ``method`` holding the history's lock."""
+
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return run
+
+
 class RobotHistory:
-    """Joint and base samples, interpolated at any time inside the window."""
+    """Joint and base samples, interpolated at any time inside the window.
+
+    Safe to share between threads: the worker adds samples on its main
+    thread while fusion reads poses on its own (every public method holds
+    one re-entrant lock).
+    """
 
     def __init__(
         self, keep_s: float = KEEP_S, max_gap: float = MAX_JOINT_GAP_S
     ) -> None:
+        self._lock = threading.RLock()
         self.keep_s = keep_s
         self.max_gap = max_gap
         self._jt: list[float] = []
@@ -86,12 +105,14 @@ class RobotHistory:
 
     # -- input ---------------------------------------------------------------
 
+    @_locked
     def add(self, batch: FeedBatch) -> None:
         for s in batch.joints:
             self.add_joint(s)
         for b in batch.base:
             self.add_base(b)
 
+    @_locked
     def add_joint(self, s: JointSample) -> None:
         t = float(s.t)
         item = (
@@ -108,6 +129,7 @@ class RobotHistory:
             self._jq.insert(i, item)
         self._trim_joints()
 
+    @_locked
     def add_base(self, s: BaseSample) -> None:
         if self.epoch is not None and s.epoch < self.epoch:
             return
@@ -127,11 +149,13 @@ class RobotHistory:
             del self._bt[:k]
             del self._bs[:k]
 
+    @_locked
     def take_epoch_change(self) -> bool:
         """Whether the base moved to a new map epoch since the last call."""
         changed, self.epoch_changed = self.epoch_changed, False
         return changed
 
+    @_locked
     def clear(self) -> None:
         self._jt.clear()
         self._jq.clear()
@@ -150,23 +174,28 @@ class RobotHistory:
     # -- queries -------------------------------------------------------------
 
     @property
+    @_locked
     def newest_joint_t(self) -> float | None:
         return self._jt[-1] if self._jt else None
 
     @property
+    @_locked
     def newest_base_t(self) -> float | None:
         return self._bt[-1] if self._bt else None
 
     @property
+    @_locked
     def base_source(self) -> BaseSource:
         return self._bs[-1].source if self._bs else "fixed"
 
+    @_locked
     def latest_joints(self) -> JointState | None:
         if not self._jq:
             return None
         ql, qr, lift = self._jq[-1]
         return JointState(ql, qr, lift)
 
+    @_locked
     def joints_at(self, t: float) -> tuple[Status, JointState | None]:
         """Joints interpolated at ``t``.
 
@@ -194,6 +223,7 @@ class RobotHistory:
             a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, lift
         )
 
+    @_locked
     def base_at(self, t: float) -> tuple[Status, BaseState | None]:
         """The base pose at ``t`` (see the module docstring for the rules)."""
         if not self._bs:
@@ -220,6 +250,7 @@ class RobotHistory:
             interpolate_pose(a.T_world_base, b.T_world_base, f), b.source, b.epoch
         )
 
+    @_locked
     def base_predict(
         self, t: float, max_ahead: float = PREDICT_MAX_S
     ) -> BaseState | None:
@@ -251,6 +282,7 @@ class RobotHistory:
         step[:3, 3] = delta[:3, 3] * s
         return BaseState(b.T_world_base @ step, b.source, b.epoch)
 
+    @_locked
     def base_motion(self, t0: float, t1: float) -> tuple[float, float] | None:
         """``(metres, radians)`` the base moved over ``[t0, t1]``, or None."""
         s0, a = self.base_at(t0)

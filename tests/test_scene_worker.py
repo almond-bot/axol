@@ -20,6 +20,7 @@ from almond_axol.scene.fine import (
     ZONE_HYSTERESIS_M,
     FineLevel,
 )
+from almond_axol.scene.live import message_kind
 from almond_axol.scene.posing import NO_WRIST_LINK, RobotPoser
 from almond_axol.scene.protocol import (
     FINE_LOD,
@@ -580,6 +581,54 @@ def test_a_fast_camera_fuses_at_fuse_hz_and_shows_every_frame(
     cam = engine.status()["cameras"][0]
     assert cam["liveFps"] == pytest.approx(15.0, abs=1.0)
     assert cam["fps"] == pytest.approx(worker_mod.FUSE_HZ, abs=1.0)
+
+
+def test_fusion_on_its_own_thread_never_holds_up_the_live_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With fusion on a thread, step() only polls and publishes: every map
+    still reaches the live view on time, fusion catches up behind it, and
+    the scene reaches take_updates() without step() collecting it."""
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    _plain_lens(monkeypatch, engine)
+    engine.start_fusion()
+    fake = engine.cams["overhead"]
+    seq = 0
+    updates: list[bytes] = []
+    live = 0
+    try:
+        for _ in range(200):
+            seq += 1
+            engine.feed(
+                FeedBatch(
+                    (JointSample(seq, clock["now"], np.zeros(8), np.zeros(8), 1.0),),
+                    (BaseSample(seq, clock["now"], np.eye(4), "fixed", 0),),
+                )
+            )
+            if fake.reader is not None:
+                fake.reader.hz = 15.0
+            engine.step()
+            live += sum(1 for m in engine.take_live() if message_kind(m) == "frame")
+            updates += engine.take_updates()
+            clock["now"] = round(clock["now"] + 0.01, 3)
+            time.sleep(0.005)
+        deadline = time.perf_counter() + 5.0
+        while (
+            engine.status()["cameras"][0]["fps"] == 0 and time.perf_counter() < deadline
+        ):
+            time.sleep(0.05)
+        time.sleep(0.3)
+        updates += engine.take_updates()
+        cam = engine.status()["cameras"][0]
+    finally:
+        engine.close()
+    assert engine._fusion is None
+    # 2 s of 15 Hz maps, every one shown.
+    assert live >= 28
+    assert cam["liveFps"] == pytest.approx(15.0, abs=1.0)
+    assert cam["fps"] > 0
+    assert updates
 
 
 def test_frames_fuse_while_driving_at_a_shorter_range() -> None:
