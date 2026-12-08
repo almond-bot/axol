@@ -1,10 +1,12 @@
-"""Ask the video relay for a low-rate stereo pair from each depth camera.
+"""Ask the video relay for the ZED SDK's neural depth from each depth camera.
 
 The relay subprocess owns the cameras (:mod:`almond_axol.video.video_proc`).
-A camera spec with a ``"depth"`` key gets an extra branch that writes both
-eyes, downscaled, into shared memory for the scene worker
-(:mod:`almond_axol.video.depth_frames`). Only stereo cameras with depth (head
-ZED X Mini, ZED X Nano wrists) get one; mono cameras never do.
+A camera spec with a ``"depth"`` key opens with the patched ``zedsrc``
+computing the SDK's neural depth (:data:`SDK_DEPTH_MODE`) on the GPU. The
+camera writes each map, with the rectified left eye it belongs to, into a
+:class:`~almond_axol.video.depth_frames.DepthMapWriter` block for the scene
+worker. Only stereo cameras with depth (head ZED X Mini, ZED X Nano wrists)
+get one; mono cameras never do.
 
 Turning depth on is opt-in, per relay start:
 
@@ -15,28 +17,23 @@ Turning depth on is opt-in, per relay start:
    then the ``list[DepthSourceSpec]`` to hand to
    :func:`almond_axol.scene.feed.set_depth_sources`.
 
-The branch is also demand-gated: it runs only while a
-:class:`~almond_axol.video.depth_frames.StereoPairReader` keeps reading, so a
+The camera computes depth only while a
+:class:`~almond_axol.video.depth_frames.DepthMapReader` keeps reading, so a
 relay started with depth costs nothing until the scene worker attaches.
 
-ZED SDK depth
--------------
-With ``sdk_mode`` (:data:`SDK_DEPTH_MODE`), :func:`apply_depth_specs` asks the
-relay for the ZED SDK's own depth instead of the stereo pair. The patched
-``zedsrc`` computes it on the GPU for a few frames a second and writes it,
-with the rectified left eye, into a
-:class:`~almond_axol.video.depth_frames.DepthMapWriter` block. Those sources
-have kind ``"depth-shm"``. The relay falls back to the stereo pair, per
-camera, when the installed ``zedsrc`` lacks the patch, the SDK's depth model
-is not optimized for this computer yet (:func:`neural_depth_ready`), or the
-camera writes no depth map after it opens.
+A camera that can't give neural depth still streams video. Its depth source
+then carries an ``"error"`` (one of the ``NO_*`` messages below) instead of a
+block, and the scene shows that message: the installed ``zedsrc`` lacks the
+patch, the SDK's depth model is not optimized for this computer yet
+(:func:`neural_depth_ready`), the camera writes no depth map after it opens,
+or the camera could only open without GStreamer.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Iterable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,35 +41,17 @@ from ..scene.types import DepthSourceSpec
 
 _logger = logging.getLogger(__name__)
 
-DEPTH_DIMS: tuple[int, int] = (640, 400)
-"""Per-eye width and height of the shared stereo pair (pixels).
-
-The height is for a 16:10 capture (HD1200, SVGA). The relay keeps the eye's
-shape, so an HD1080 capture gets 640 x 360 (:func:`pair_dims`)."""
+DEPTH_MAX_WIDTH = 960
+"""Widest depth map the camera writes (pixels). The map is the capture eye
+divided by the smallest whole number that brings it to this width or less:
+half the eye at HD1200 and HD1080, the whole eye at SVGA (:func:`depth_dims`)."""
 
 DEPTH_FPS = 3
-"""Rate the depth branch writes pairs at (Hz) on a host without a profile
-(:func:`host_profile`): an Orin NX, or a computer that isn't a Jetson."""
+"""Rate the camera computes depth at (Hz) on a host without a faster rate
+(:func:`depth_fps`): an Orin NX, or a computer that isn't a Jetson."""
 
-
-@dataclass(frozen=True, slots=True)
-class DepthProfile:
-    """How hard this host can push the scene's stereo depth."""
-
-    fps: int
-    """Rate the relay shares pairs at, and the scene fuses them (Hz)."""
-    match_scale: float
-    """Stereo matching size relative to the shared pair (1: full size)."""
-
-
-_SLOW = DepthProfile(DEPTH_FPS, 0.5)
-# Measured on a Jetson AGX Thor: OpenCV SGBM on a 640x400 pair takes 21 ms on
-# two cores, a whole frame (match, robot mask, fusion) well under 100 ms.
-# The AGX Orin's cores are about half as fast.
-_PROFILES: tuple[tuple[str, DepthProfile], ...] = (
-    ("THOR", DepthProfile(10, 1.0)),
-    ("AGX ORIN", DepthProfile(6, 1.0)),
-)
+# Device-tree model substring -> depth rate (Hz).
+_RATES: tuple[tuple[str, int], ...] = (("THOR", 10), ("AGX ORIN", 6))
 _MODEL_PATH = Path("/proc/device-tree/model")
 
 SDK_DEPTH_MODE = "NEURAL_LIGHT"
@@ -88,12 +67,28 @@ _NEURAL_MODELS = {
     "NEURAL_PLUS": "neural_depth_plus_",
 }
 
+# Why a depth camera gives the scene nothing (shown on the Teleop page and in
+# the headset).
+NO_ZEDSRC_DEPTH = (
+    "This computer's camera plugin can't share neural depth. "
+    "Run `axol gst.build-zed`, then restart Teleop."
+)
+NO_DEPTH_MODEL = (
+    "The neural depth model isn't prepared on this computer. "
+    "Run `axol zed.depth-model`, then restart Teleop."
+)
+NO_DEPTH_MAP = "This camera sent no depth. Restart Teleop."
+NO_GSTREAMER = (
+    "Neural depth needs the GStreamer camera pipeline. "
+    "Run `axol gst.install` and `axol gst.build-zed`, then restart Teleop."
+)
 
-def host_profile(model: str | None = None) -> DepthProfile:
-    """The depth rate and matching size for this host's Jetson module.
+
+def depth_fps(model: str | None = None) -> int:
+    """The rate the cameras compute depth at on this host's Jetson module.
 
     ``model`` is the device-tree model string (read from the host when
-    None). Unknown hosts get the slow profile.
+    None). Unknown hosts get :data:`DEPTH_FPS`.
     """
     if model is None:
         try:
@@ -101,13 +96,26 @@ def host_profile(model: str | None = None) -> DepthProfile:
         except OSError:
             model = ""
     key = model.upper()
-    for name, profile in _PROFILES:
+    for name, fps in _RATES:
         if name in key:
-            return profile
-    return _SLOW
+            return fps
+    return DEPTH_FPS
 
 
-def neural_depth_ready(mode: str, resources: Path = ZED_RESOURCES) -> bool:
+def depth_dims(eye_width: int, eye_height: int) -> tuple[int, int]:
+    """The depth map size for a ``eye_width`` x ``eye_height`` capture.
+
+    The eye divided by the smallest whole number that makes it at most
+    :data:`DEPTH_MAX_WIDTH` wide, both sides even. The SDK resizes on the GPU.
+    """
+    w, h = max(2, int(eye_width)), max(2, int(eye_height))
+    k = max(1, math.ceil(w / DEPTH_MAX_WIDTH))
+    return max(2, w // k // 2 * 2), max(2, h // k // 2 * 2)
+
+
+def neural_depth_ready(
+    mode: str = SDK_DEPTH_MODE, resources: Path = ZED_RESOURCES
+) -> bool:
     """Whether the ZED SDK can load ``mode``'s depth model without building it.
 
     The SDK optimizes a neural depth model for the GPU the first time a
@@ -135,32 +143,21 @@ def neural_depth_ready(mode: str, resources: Path = ZED_RESOURCES) -> bool:
 
 
 def apply_depth_specs(
-    specs: dict[str, dict[str, Any]],
-    depth_slots: Iterable[str],
-    *,
-    sdk_mode: str | None = None,
-    sdk_slots: Iterable[str] | None = None,
+    specs: dict[str, dict[str, Any]], depth_slots: Iterable[str]
 ) -> None:
     """Mark the relay camera specs that should also publish depth.
 
     ``specs`` is the relay's ``{slot: spec}`` dict (as built by
     ``cli/teleop.py::_start_video_relay``); it is changed in place. For each
     slot in ``depth_slots`` that is in ``specs`` and is a stereo camera
-    (``spec["stereo"]``), sets ``spec["depth"] = {"dims": DEPTH_DIMS, "fps":
-    fps}``, with this host's rate (:func:`host_profile`). Other slots are
-    left alone; unknown or mono slots are skipped. A spec whose ``"model"``
-    names a camera without depth is skipped too.
-
-    ``sdk_mode`` (a ZED SDK depth mode such as :data:`SDK_DEPTH_MODE`) adds
-    ``"sdk": sdk_mode``: the relay then shares the SDK's depth where it can,
-    and the stereo pair elsewhere (see the module docstring). ``sdk_slots``
-    limits that to some cameras (None: every depth camera).
+    (``spec["stereo"]``), sets ``spec["depth"] = {"fps": fps, "mode":
+    SDK_DEPTH_MODE}``, with this host's rate (:func:`depth_fps`). Other slots
+    are left alone; unknown or mono slots are skipped. A spec whose
+    ``"model"`` names a camera without depth is skipped too.
     """
     from ..zed.models import camera_info
 
-    fps = host_profile().fps
-    sdk_only = None if sdk_slots is None else set(sdk_slots)
-
+    fps = depth_fps()
     for slot in depth_slots:
         spec = specs.get(slot)
         if spec is None or not spec.get("stereo"):
@@ -168,45 +165,25 @@ def apply_depth_specs(
         model = spec.get("model")
         if model is not None and not camera_info(model, "stereo").depth:
             continue
-        spec["depth"] = {"dims": DEPTH_DIMS, "fps": fps}
-        if sdk_mode and (sdk_only is None or slot in sdk_only):
-            spec["depth"]["sdk"] = sdk_mode
-
-
-def pair_dims(
-    eye_width: int, eye_height: int, dims: tuple[int, int] = DEPTH_DIMS
-) -> tuple[int, int]:
-    """Per-eye pair size for a ``eye_width`` x ``eye_height`` capture.
-
-    Keeps ``dims``' width and the eye's shape; both sides even (the VIC
-    scaler and NV12 want even sizes).
-    """
-    width = max(2, int(dims[0]) // 2 * 2)
-    if eye_width <= 0 or eye_height <= 0:
-        return width, max(2, int(dims[1]) // 2 * 2)
-    height = max(2, int(round(width * eye_height / eye_width / 2)) * 2)
-    return width, height
+        spec["depth"] = {"fps": fps, "mode": SDK_DEPTH_MODE}
 
 
 def depth_sources_from_meta(
     depth_meta: Iterable[dict[str, Any]],
 ) -> list[DepthSourceSpec]:
-    """One :class:`DepthSourceSpec` per depth camera the relay opened.
+    """One :class:`DepthSourceSpec` (kind ``"depth-shm"``) per depth camera.
 
     ``depth_meta`` is the relay's ready-message list: each entry is the
-    :attr:`StereoPairWriter.meta` (kind ``"stereo-shm"``) or
-    :attr:`DepthMapWriter.meta` (``"format": "depth"``, kind ``"depth-shm"``)
-    plus the camera's ``serial``, ``resolution`` and (when the caller knew it)
-    ``model``. The returned
-    spec's ``shm_meta`` is that dict, plus what the capture side knows about
-    the camera:
+    :attr:`~almond_axol.video.depth_frames.DepthMapWriter.meta` plus the
+    camera's ``serial``, ``resolution`` and (when the caller knew it)
+    ``model``. A camera that can't give depth has an ``"error"`` (a ``NO_*``
+    message) and no block. The returned spec's ``shm_meta`` is that dict,
+    plus what the capture side knows about the camera:
 
     * ``model``: product name ("ZED X Mini").
     * ``mount_link``: URDF optical frame of the left lens, or None.
     * ``baseline_m``: lens spacing (m), from the factory calibration when
       readable, else the model's nominal value, else None.
-    * ``K``: unrectified left-eye ``[fx, fy, cx, cy]`` at the pair size, from
-      the factory calibration, or None.
     * ``min_depth_m`` / ``max_depth_m``: the depth range to fuse (m).
 
     The model name comes from the spec's ``model``, else this process's last
@@ -226,7 +203,8 @@ def depth_sources_from_meta(
             slot = str(meta["slot"])
             serial = int(meta["serial"])
             resolution = str(meta.get("resolution") or "HD1200")
-            width, height = int(meta["width"]), int(meta["height"])
+            if not meta.get("error"):
+                int(meta["width"]), int(meta["height"])
         except (KeyError, TypeError, ValueError) as exc:
             _logger.warning("depth source meta is incomplete (%s): %r", exc, meta)
             continue
@@ -248,7 +226,6 @@ def depth_sources_from_meta(
                 "model": info.name,
                 "mount_link": mount_link(slot),
                 "baseline_m": calib.baseline_m if calib else info.baseline_m,
-                "K": list(calib.scaled_K(width, height)) if calib else None,
                 "min_depth_m": info.min_depth_m,
                 "max_depth_m": info.max_depth_m,
             }
@@ -258,7 +235,7 @@ def depth_sources_from_meta(
                 slot=slot,
                 serial=serial,
                 model_name=info.name,
-                kind="depth-shm" if meta.get("format") == "depth" else "stereo-shm",
+                kind="depth-shm",
                 shm_meta=shm_meta,
                 calib_resolution=resolution,
             )

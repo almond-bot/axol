@@ -5,18 +5,18 @@ idle. It opens the head camera the way the camera relay does (stream-type 7,
 one side-by-side NVENC stream at 30 fps from a 60 fps capture) and stops when
 an operation starts.
 
-    # Each run is one mode. Compare sdk against base and pair.
+    # Each run is one mode. Compare sdk against base.
     timeout 60 python scripts/scene_depth_bench.py run base 30 HD1200 out/base --serial S
-    timeout 60 python scripts/scene_depth_bench.py run pair 30 HD1200 out/pair --serial S
     timeout 60 python scripts/scene_depth_bench.py run sdk 30 HD1200 out/sdk --serial S
 
-    # Depth quality: SGBM on the saved pairs against the saved SDK maps.
-    python scripts/scene_depth_bench.py quality out/pair out/sdk --serial S --res HD1200
+    # Depth quality of the saved SDK maps.
+    python scripts/scene_depth_bench.py quality out/sdk
 
-Modes: ``base`` is the headset stream alone, ``pair`` adds the stereo-pair
-branch the scene's SGBM reads, ``sdk`` adds zedsrc's depth-shm export. To test
-a scratch build of the patched plugin, set ``GST_PLUGIN_PATH`` to its folder
-and ``GST_REGISTRY_1_0`` to a scratch registry file.
+Modes: ``base`` is the headset stream alone, ``sdk`` adds zedsrc's depth-shm
+export at the size the relay asks for
+(:func:`~almond_axol.video.depth_specs.depth_dims`). To test a scratch build
+of the patched plugin, set ``GST_PLUGIN_PATH`` to its folder and
+``GST_REGISTRY_1_0`` to a scratch registry file.
 
 ``run`` prints one JSON line (and writes ``<out>.json``):
 
@@ -28,11 +28,10 @@ and ``GST_REGISTRY_1_0`` to a scratch registry file.
 * ``proc_cpu_pct`` and ``gr3d_pct_*`` (GPU load: nvidia-smi where it reports
   the integrated GPU, as on Thor, else tegrastats' GR3D_FREQ).
 
-``quality`` puts each depth map through the scene's own path (SGBM via
-:class:`~almond_axol.scene.stereo.StereoDepth`, SDK maps via
-:class:`~almond_axol.scene.sdk_depth.SdkDepth`), fits the floor plane in the
+``quality`` puts each depth map through the scene's own cleaning
+(:class:`~almond_axol.scene.sdk_depth.SdkDepth`), fits the floor plane in the
 camera frame, and reports fill, points below the floor and floor flatness.
-It needs no camera pose, so the two runs only need the same view.
+It needs no camera pose.
 """
 
 from __future__ import annotations
@@ -171,17 +170,12 @@ def run(args: argparse.Namespace) -> int:
         print("The robot is running an operation. Try again when it is idle.")
         return 2
     from almond_axol.video import gst_zed
-    from almond_axol.video.depth_frames import (
-        DepthMapReader,
-        DepthMapWriter,
-        StereoPairReader,
-        StereoPairWriter,
-    )
-    from almond_axol.video.depth_specs import pair_dims
+    from almond_axol.video.depth_frames import DepthMapReader, DepthMapWriter
+    from almond_axol.video.depth_specs import depth_dims
 
     out = args.out
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    dims = pair_dims(*gst_zed._RESOLUTION_DIMS[args.res])
+    dims = depth_dims(*gst_zed._RESOLUTION_DIMS[args.res])
     kw: dict[str, Any] = {}
     writer: Any = None
     if args.mode == "sdk":
@@ -191,13 +185,6 @@ def run(args: argparse.Namespace) -> int:
             "sdk_depth": writer,
             "sdk_depth_fps": args.depth_fps,
             "sdk_depth_mode": args.depth_mode,
-        }
-    elif args.mode == "pair":
-        writer = StereoPairWriter("overhead", *dims)
-        kw = {
-            "depth_sink": writer.publish,
-            "depth_dims": dims,
-            "depth_fps": args.depth_fps,
         }
 
     tegra = subprocess.Popen(
@@ -276,9 +263,7 @@ def run(args: argparse.Namespace) -> int:
         def depth_reader() -> None:
             if writer is None:
                 return
-            reader = (DepthMapReader if args.mode == "sdk" else StereoPairReader)(
-                writer.meta
-            )
+            reader = DepthMapReader(writer.meta)
             last = 0
             while not stop.is_set():
                 reader.request()
@@ -291,18 +276,14 @@ def run(args: argparse.Namespace) -> int:
                         continue
                     last = reader.seq
                     depth_lat.append(now - cap)
-                    if args.mode == "sdk":
-                        compute.append(reader.compute_ms)
+                    compute.append(reader.compute_ms)
                     if len(saved) < 12 and len(depth_lat) % 5 == 0:
                         saved.append((a.copy(), b.copy(), cap))
                 time.sleep(0.002)
-            if args.mode == "sdk":
-                np.save(out + "_K.npy", np.array(reader.K or (0, 0, 0, 0)))
+            np.save(out + "_K.npy", np.array(reader.K or (0, 0, 0, 0)))
 
         reader_thread = threading.Thread(target=depth_reader, daemon=True)
         reader_thread.start()
-        if args.mode == "pair":
-            cam.set_depth_enabled(True)
 
         ru0 = os.times()
         t0 = time.perf_counter()
@@ -439,39 +420,16 @@ def _mean(rows: list[dict[str, float]]) -> dict[str, float]:
 
 def quality(args: argparse.Namespace) -> int:
     from almond_axol.scene.sdk_depth import SdkDepth
-    from almond_axol.scene.stereo import StereoDepth, read_zed_stereo
-    from almond_axol.scene.worker import INSERT_W
-
-    report: dict[str, Any] = {}
-    pairs = np.load(args.pair + "_frames.npz")
-    left, right = pairs["a"], pairs["b"]
-    h, w = left.shape[1:3]
-    stereo = StereoDepth(
-        read_zed_stereo(args.serial, args.res),
-        w,
-        h,
-        scale=args.scale,
-        max_depth=args.max_depth,
-        backend="sgbm",
-        decimate=2 if args.scale * w >= 2 * INSERT_W else 1,
-    )
-    rows = [
-        depth_quality(stereo.compute(a, b)[0], stereo.K) for a, b in zip(left, right)
-    ]
-    rows = [r for r in rows if r]
-    report["sgbm"] = _mean(rows) if rows else None
 
     maps = np.load(args.sdk + "_frames.npz")
     K = tuple(float(v) for v in np.load(args.sdk + "_K.npy"))
-    dw = maps["a"].shape[2]
-    sdk = SdkDepth(max_depth=args.max_depth, decimate=2 if dw >= 2 * INSERT_W else 1)
+    sdk = SdkDepth(max_depth=args.max_depth)
     rows = []
     for depth, rgb in zip(maps["a"], maps["b"]):
         f = sdk.frame("overhead", 0.0, depth, rgb, K)
         rows.append(depth_quality(f.depth, f.K))
     rows = [r for r in rows if r]
-    report["sdk"] = _mean(rows) if rows else None
-    print(json.dumps(report, indent=1))
+    print(json.dumps({"sdk": _mean(rows) if rows else None}, indent=1))
     return 0
 
 
@@ -479,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="Measure one mode on the head camera.")
-    r.add_argument("mode", choices=("base", "pair", "sdk"))
+    r.add_argument("mode", choices=("base", "sdk"))
     r.add_argument("seconds", type=float)
     r.add_argument("res", help="Capture resolution, such as HD1200 or SVGA.")
     r.add_argument("out", help="Output path prefix.")
@@ -487,12 +445,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--depth-fps", type=int, default=10)
     r.add_argument("--depth-mode", default="NEURAL_LIGHT")
     r.set_defaults(func=run)
-    q = sub.add_parser("quality", help="Compare SGBM and SDK depth from two runs.")
-    q.add_argument("pair", help="Output prefix of a pair run.")
+    q = sub.add_parser("quality", help="Depth quality of an sdk run's saved maps.")
     q.add_argument("sdk", help="Output prefix of an sdk run.")
-    q.add_argument("--serial", type=int, required=True)
-    q.add_argument("--res", default="HD1200")
-    q.add_argument("--scale", type=float, default=1.0, help="SGBM match scale.")
     q.add_argument("--max-depth", type=float, default=6.0)
     q.set_defaults(func=quality)
     args = p.parse_args(argv)

@@ -210,3 +210,54 @@ def test_seen_saturates() -> None:
     scene = ChunkedScene()
     scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 1e9)
     assert all((decode_chunk(m).seen == 65535).all() for m in scene.snapshot())
+
+
+def test_near_pixels_are_thinned_without_losing_a_cell() -> None:
+    # At 0.5 m a pixel is 6 mm: every 2nd one each way still puts more than
+    # one sample on each side of a 2 cm cell.
+    thin, full = ChunkedScene(), ChunkedScene(insert_per_cell=None)
+    a = thin.integrate(_wall(0.5), _rgb(), K, LOOK_X, 1.0)
+    b = full.integrate(_wall(0.5), _rgb(), K, LOOK_X, 1.0)
+    assert b.inserted == W * H and a.inserted < W * H / 3
+    assert thin.voxel_count == full.voxel_count
+    cells = {tuple(np.round(p, 3)) for p in _points(thin)}
+    assert cells == {tuple(np.round(p, 3)) for p in _points(full)}
+
+
+def test_insert_thresholds_keep_the_coarse_grid_and_far_pixels() -> None:
+    from almond_axol.scene.voxels import MAX_INSERT_STRIDE, insert_thresholds
+
+    z = insert_thresholds(64, 40, 100.0, 0.02, 2.0)
+    s = MAX_INSERT_STRIDE
+    assert (z[::s, ::s] == 0).all()  # always inserted
+    # An odd pixel is needed once one pixel spans a quarter of a cell.
+    assert z[1, 1] == pytest.approx(0.02 * 100.0 / (2.0 * 2))
+    assert z[2, 2] == pytest.approx(z[1, 1] / 2)
+    assert not z.flags.writeable
+
+
+def test_the_fine_level_reads_only_the_part_of_the_frame_its_zone_covers() -> None:
+    from almond_axol.scene.fine import FineLevel
+
+    def fused(crop: bool) -> tuple[int, set]:
+        fine = FineLevel(0.02)
+        fine.update_zone([np.array([0.6, 0.1, 0.0])], np.zeros(3))
+        if not crop:
+            fine.window = lambda K, T, w, h: (0, w, 0, h, 10.0)  # type: ignore[method-assign]
+        fine.integrate(
+            _wall(0.62), _rgb(), K, LOOK_X, 1.0, min_range=0.1, max_range=4.0
+        )
+        msgs = [decode_chunk(m) for m in fine.scene.snapshot()]
+        pts = {tuple(np.round(p, 4)) for m in msgs if m.n for p in chunk_points(m)}
+        return fine.voxel_count, pts
+
+    count, pts = fused(True)
+    assert count > 0 and (count, pts) == fused(False)
+    # A gripper up and to the left: only the top left of the frame is read.
+    box = FineLevel(0.02)
+    box.update_zone([np.array([0.9, 0.5, 0.3])], np.zeros(3))
+    u0, u1, v0, v1, far = box.window(K, LOOK_X, W, H)
+    assert (u0, v0) == (0, 0) and u1 < 0.6 * W and v1 < 0.6 * H
+    assert far == pytest.approx(0.96)
+    # A zone behind the camera is out of view.
+    assert box.window(K, LOOK_X @ np.diag([-1.0, 1.0, -1.0, 1.0]), W, H) is None

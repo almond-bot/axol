@@ -152,18 +152,20 @@ With depth cameras, Teleop builds a 3D scene of what is around Axol. The scene s
 
 On Axol on Jelly with a lidar, the scene lines up with the lidar map, so it stays in place as Jelly drives. While Jelly drives or turns quickly, the scene adds only what is within 2 m of the head camera. Without a lidar, the scene pauses while Jelly moves.
 
-How often the head camera updates the scene depends on the [Compute](https://almond.bot/compute) module: up to 10 times a second on Thor, 6 on AGX Orin and 3 on Orin NX. On Thor and AGX Orin, Axol also uses the floor the head camera sees to place the camera, so the floor and the objects on it sit at their real height.
+How often the head camera updates the scene depends on the [Compute](https://almond.bot/compute) module: up to 10 times a second on Thor, 6 on AGX Orin and 3 on Orin NX. Axol also uses the floor the head camera sees to place the camera, so the floor and the objects on it sit at their real height.
 
-### Scene depth
+### Neural depth
 
-**Scene depth** in **Axol settings → Teleop & VR** picks how the head camera measures depth for the scene:
+The scene measures depth with the ZED SDK's neural depth, which runs on the GPU. Its model must be prepared once for each computer. [`axol provision`](/cli/provision) does this, and the one-command install and each update run it. The first time takes a few minutes.
 
-| Option | What it does |
+When a depth camera can't give depth, it still streams video. The scene's status line on the **Teleop** page says why:
+
+| Message | What to do |
 |---|---|
-| **stereo** (default) | Matches the left and right images on the computer's processor. |
-| **neural** | Uses the ZED SDK's neural depth on the GPU. It also fills blank floors and walls. |
-
-Use **neural** on Thor. Prepare its model once with [`zed.depth-model`](/cli/zed-depth-model). If the computer can't run it, Teleop uses stereo. The setting takes effect the next time Teleop starts.
+| The neural depth model isn't prepared on this computer. | Run [`axol zed.depth-model`](/cli/zed-depth-model), then restart Teleop. |
+| This computer's camera plugin can't share neural depth. | Run [`axol gst.build-zed`](/cli/gst-build-zed), then restart Teleop. |
+| Neural depth needs the GStreamer camera pipeline. | Run [`axol gst.install`](/cli/gst-install) and `axol gst.build-zed`, then restart Teleop. |
+| This camera sent no depth. | Restart Teleop. |
 
 ## Quest controller layout
 

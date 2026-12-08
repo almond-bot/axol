@@ -26,6 +26,7 @@ Steps that don't apply to the computer, such as camera steps on a computer witho
 | [`zed.install`](/cli/zed-install) | Installs the pyzed bindings for the ZED SDK. |
 | [`gst.install`](/cli/gst-install) | Installs GStreamer and PyGObject for the camera relay. |
 | [`gst.build-zed`](/cli/gst-build-zed) | Builds the patched ZED GStreamer plugins, so camera images line up with joint data. |
+| [`zed.depth-model`](/cli/zed-depth-model) | Prepares the neural depth model for Teleop's 3D scene. Takes a few minutes the first time and keeps the GPU busy. |
 | [`rt.install`](/cli/rt-install) | Builds and installs the `axol-rt` control core. **Required.** |
 | [`ik.warm`](/cli/ik-warm) | Compiles the IK solver ahead of time, so your first session doesn't wait about a minute. |
 | **Shared install permissions** | On a hosted install (`/opt/axol`), keeps `axol` runnable from your login after a control panel update. |

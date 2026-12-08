@@ -1,4 +1,4 @@
-"""The scene worker: stereo pairs plus robot poses in, SCN1 voxel chunks out.
+"""The scene worker: depth maps plus robot poses in, SCN1 voxel chunks out.
 
 :class:`SceneWorkerHandle` is what the serve side (:mod:`almond_axol.serve.scene_link`)
 holds. It runs a :class:`SceneEngine` in a subprocess (``mode="process"``, the
@@ -18,7 +18,7 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     the settings). ``lods``: the levels of detail produced for every change
     (the hub wants LOD 0 only and builds LOD 1 itself).
     ``options``: :class:`EngineOptions` fields as a dict (voxel size, voxel
-    budget, stereo backend, ``calib_dir``, ``autosave``...).
+    budget, ``autosave``...).
 ``start(sources: list[DepthSourceSpec]) -> None``
     Start the worker if needed and use these depth cameras. Called again on
     a running handle it switches cameras and keeps the fused scene (an empty
@@ -78,13 +78,26 @@ The scene frame is the lidar map's frame when the base pose comes from the
 lidar (``frame: "map"``), else the base's odometry or fixed frame
 (``frame: "base"``). A new map epoch from the base samples clears the scene.
 
-Rules the engine applies per frame (plan section 2.4): only ``stereo-shm``,
-``depth-shm`` (the ZED SDK's depth, :mod:`almond_axol.scene.sdk_depth`) and
-``sim`` sources; skip when the camera moves faster than 0.15 m/s or
+Rules the engine applies per frame (plan section 2.4): only ``depth-shm``
+(the ZED SDK's neural depth, :mod:`almond_axol.scene.sdk_depth`) and ``sim``
+sources; a ``depth-shm`` source whose ``shm_meta`` has an ``"error"`` shows
+that message instead; skip when the camera moves faster than 0.15 m/s or
 0.5 rad/s, when joint samples have a gap, or when the frame is older than
 0.3 s when processed; on odometry (Jelly without lidar) skip while the base
 moves and for 0.5 s after, and clear the scene after more than 5 cm of
 travel since the last fused frame.
+
+Cost
+────
+The worker runs in its own process at ``nice`` 10, on the cores no real-time
+camera thread uses where the host has them
+(:func:`almond_axol.utils.affinity.pin_scene`), with one OpenCV thread and
+one BLAS thread. A frame's work is all NumPy and OpenCV on the full depth map:
+cleaning, the floor fit (on a grid about ``FLOOR_GRID_W`` wide), the robot
+mask (on a grid about ``MASK_GRID_W`` wide), and the fusion, which picks its
+own samples (:meth:`~almond_axol.scene.voxels.ChunkedScene.integrate`). A
+960 x 600 map costs about 55 ms on one core of an x86 cloud host, so 10 maps
+a second take about half a core.
 """
 
 from __future__ import annotations
@@ -125,7 +138,7 @@ from .posing import (
 )
 from .protocol import CHUNK, FINE_LOD, encode_clear
 from .types import DepthFrame, DepthSourceSpec, PickHit
-from .voxels import INSERT_RAYS, ChunkedScene
+from .voxels import ChunkedScene
 
 _logger = logging.getLogger(__name__)
 
@@ -138,10 +151,15 @@ DEFAULT_FPS = 3.0
 MOVING_RANGE_M = 2.0
 # Frames held while their pose arrives (lidar poses come ~0.1-0.2 s late).
 QUEUE_LEN = 8
-# Points this far below the fitted floor are dropped (m): stereo noise only.
+# Points this far below the fitted floor are dropped (m): depth noise only.
 FLOOR_GUARD_M = 0.04
-INSERT_W = INSERT_RAYS[0]
+# The floor fit samples about this many pixels across the map.
+FLOOR_GRID_W = 160
+# The robot mask tests a grid about this many pixels wide.
+MASK_GRID_W = 240
 STEP_S = 0.01
+# The worker subprocess's name (its comm on Linux).
+WORKER_NAME = "axol-scene"
 STATUS_S = 0.5
 FPS_WINDOW_S = 5.0
 # Odometry (no lidar): the base must be still this long before a frame.
@@ -158,32 +176,19 @@ PAUSED = "Scene paused."
 LOST = "The robot is lost on its map. Set its position to resume the scene."
 CAMERA_WAITING = "Waiting for images."
 CAMERA_UNSUPPORTED = "This camera has no depth."
-CALIBRATION_FAILED = "Can't read this camera's calibration. Restart Teleop."
 
 
 @dataclass
 class EngineOptions:
     voxel: float = 0.02
     max_voxels: int = 2_000_000
-    backend: str = "auto"
-    """Stereo backend: ``"auto"`` (VPI if available, else SGBM), ``"vpi"``, ``"sgbm"``."""
-    depth_scale: float | None = None
-    """Stereo matching size relative to the shared pair. None: full size with
-    VPI, else this host's profile
-    (:func:`almond_axol.video.depth_specs.host_profile`): full size on an AGX
-    Thor or AGX Orin, half (320x200) elsewhere. A full-size match is fused at
-    half size (2x2 blocks whose depths agree), which also drops the pixels
-    straddling an edge."""
     floor_anchor: bool = True
     """Fit the floor the head camera sees and correct its pose so the floor
-    sits at ``z = 0`` (:mod:`almond_axol.scene.floor`). Only with depth
-    matched at full size."""
-    calib_dir: str | None = None
-    """Folder with ``SN<serial>.conf`` (None: the ZED SDK's settings folder)."""
+    sits at ``z = 0`` (:mod:`almond_axol.scene.floor`)."""
     autosave: str | None = None
     """Scene file loaded at start and written at stop (None: no autosave)."""
-    threads: int = 2
-    """OpenCV threads in the worker."""
+    threads: int = 1
+    """OpenCV and BLAS threads in the worker process."""
     stale_s: float = STALE_S
     fine: bool = True
     """Also fuse ``voxel / 2`` cells near the grippers (SCN1 LOD -1,
@@ -206,7 +211,6 @@ class _Cam:
     max_range: float = 4.0
     fps_target: float = DEFAULT_FPS
     reader: Any = None
-    stereo: Any = None
     sdk: Any = None
     sim: Any = None
     queue: deque = field(default_factory=lambda: deque(maxlen=QUEUE_LEN))
@@ -221,6 +225,9 @@ class _Cam:
     last_verdict_at: float = -math.inf
     anchor: FloorAnchor | None = None
     sdk_K: tuple[float, float, float, float] | None = None
+    read_ms: float = 0.0
+    map_size: tuple[int, int] | None = None
+    """``(w, h)`` of the newest depth map read."""
 
     @property
     def slot(self) -> str:
@@ -271,6 +278,7 @@ class SceneEngine:
         self._odom_anchor: np.ndarray | None = None
         self._frames = 0
         self._last_frame_ms = 0.0
+        self._last_step_ms = 0.0
         # Depth pixels cut out because they landed on the robot.
         self.masked_px = 0
         # Depth pixels cut out because they landed below the fitted floor.
@@ -308,8 +316,13 @@ class SceneEngine:
             override = cam.sim.options.link or SIM_WRIST_LINKS.get(spec.slot)
             cam.fps_target = cam.sim.options.fps
             cam.K, cam.dims = cam.sim.K, cam.sim.options.dims
-        elif spec.kind in ("stereo-shm", "depth-shm"):
+        elif spec.kind == "depth-shm":
             meta = spec.shm_meta or {}
+            if meta.get("error"):
+                # The camera streams video but gives no depth (see
+                # almond_axol.video.depth_specs): say why.
+                cam.state, cam.message = "unavailable", str(meta["error"])
+                return cam
             cam.fps_target = float(meta.get("fps", DEFAULT_FPS))
         else:
             cam.state, cam.message = "unavailable", CAMERA_UNSUPPORTED
@@ -383,19 +396,18 @@ class SceneEngine:
     def _step_cam(self, cam: _Cam, now: float) -> int:
         if cam.sim is not None:
             return self._step_sim(cam, now)
-        sdk = cam.spec.kind == "depth-shm"
         if now >= cam.next_poll:
             cam.next_poll = now + 1.0 / (2.0 * max(cam.fps_target, 0.5))
-            pair = self._read_depth(cam) if sdk else self._read_pair(cam)
+            got = self._read_depth(cam)
             newest = cam.queue[-1][2] if cam.queue else cam.last_t
-            if pair is not None and pair[2] > newest:
-                cam.queue.append(pair)
+            if got is not None and got[2] > newest:
+                cam.queue.append(got)
         # Oldest first: a frame waiting for its pose (the lidar's comes late)
         # is never replaced by a newer frame that would wait even longer.
         while True:
             if not cam.queue:
                 return 0
-            left, right, t = cam.queue[0]
+            depth, rgb, t = cam.queue[0]
             verdict = self._judge(cam, t, now)
             if verdict is None:
                 return 0
@@ -403,16 +415,11 @@ class SceneEngine:
             cam.last_t = t
             if verdict[0] == "ok":
                 break
-        if sdk:
-            # ``left`` is the depth map, ``right`` its rectified RGB eye.
-            frame = self._sdk_for(cam).frame(cam.slot, t, left, right, cam.sdk_K)
-            return self._fuse(cam, frame, verdict[1], now)
-        stereo = self._stereo_for(cam, left)
-        if stereo is None:
-            return 0
-        frame = stereo.frame(cam.slot, t, left, right)
-        T = verdict[1] @ stereo.left_from_rect
-        return self._fuse(cam, frame, T, now)
+        start = time.perf_counter()
+        frame = self._sdk_for(cam).frame(cam.slot, t, depth, rgb, cam.sdk_K)
+        fused = self._fuse(cam, frame, verdict[1], now)
+        self._last_step_ms = cam.read_ms + (time.perf_counter() - start) * 1e3
+        return fused
 
     def _anchor_floor(
         self, cam: _Cam, frame: DepthFrame, T_world_cam: np.ndarray
@@ -424,9 +431,7 @@ class SceneEngine:
         has been fitted, so a camera that never sees the floor loses nothing.
         """
         anchor = cam.anchor
-        # Depth matched at half size is too coarse on the floor (a few
-        # pixels of disparity): its plane can be centimetres off.
-        if anchor is None or (cam.stereo is not None and cam.stereo.scale < 1.0):
+        if anchor is None:
             return T_world_cam, None
         _s, base = self.history.base_at(frame.t)
         T_world_base = base.T_world_base if base is not None else np.eye(4)
@@ -434,17 +439,17 @@ class SceneEngine:
         _js, joints = self.history.joints_at(frame.t)
         lift = joints.lift_raised if joints is not None else None
         cam_xy = T_base_cam[:2, 3]
-        depth = np.where(frame.depth <= cam.max_range, frame.depth, 0.0)
-        pts, _idx = _depth_points(depth, frame.K, T_base_cam, step=2)
+        # The fit wants a few thousand points: a grid about FLOOR_GRID_W wide.
+        step = max(1, round(frame.w / FLOOR_GRID_W))
+        sub = frame.depth[::step, ::step]
+        sub = np.where(sub <= cam.max_range, sub, np.float32(0.0))
+        pts, _idx = _depth_points(sub, _sub_K(frame.K, step), T_base_cam)
         anchor.update(pts, cam_xy, lift)
         if not anchor.active:
             return T_world_cam, None
         C = anchor.matrix(cam_xy)
         T_base_fixed = C @ T_base_cam
-        full, fidx = _depth_points(frame.depth, frame.K, T_base_fixed, step=1)
-        guard = np.zeros(frame.depth.shape, bool)
-        low = full[:, 2] < -FLOOR_GUARD_M
-        guard[fidx[0][low], fidx[1][low]] = True
+        guard = _below(frame.depth, frame.K, T_base_fixed, -FLOOR_GUARD_M)
         return T_world_base @ T_base_fixed, guard
 
     def _step_sim(self, cam: _Cam, now: float) -> int:
@@ -473,22 +478,6 @@ class SceneEngine:
         frame = cam.sim.frame(t, verdict[1])
         return self._fuse(cam, frame, verdict[1], now)
 
-    def _read_pair(self, cam: _Cam) -> tuple[np.ndarray, np.ndarray, float] | None:
-        if cam.reader is None:
-            from ..video.depth_frames import StereoPairReader  # noqa: PLC0415
-
-            try:
-                cam.reader = StereoPairReader(cam.spec.shm_meta or {})
-            except Exception as exc:  # noqa: BLE001 - relay not ready yet
-                _logger.debug("scene: %s reader: %s", cam.slot, exc)
-                cam.message = CAMERA_WAITING
-                return None
-        try:
-            left, right, ts = cam.reader.read_latest()
-        except RuntimeError:
-            return None
-        return left, right, float(ts)
-
     def _read_depth(self, cam: _Cam) -> tuple[np.ndarray, np.ndarray, float] | None:
         """``(depth, rgb, t)``: the camera's newest ZED SDK depth map."""
         if cam.reader is None:
@@ -500,11 +489,18 @@ class SceneEngine:
                 _logger.debug("scene: %s reader: %s", cam.slot, exc)
                 cam.message = CAMERA_WAITING
                 return None
+        reader = cam.reader
+        if reader.seq and reader.latest_seq() == reader.seq:
+            reader.request()  # nothing new: keep the camera computing depth
+            return None
+        start = time.perf_counter()
         try:
-            depth, rgb, ts = cam.reader.read_latest()
+            depth, rgb, ts = reader.read_latest()
         except RuntimeError:
             return None
-        K = cam.reader.K
+        cam.read_ms = (time.perf_counter() - start) * 1e3
+        cam.map_size = (int(depth.shape[1]), int(depth.shape[0]))
+        K = reader.K
         if K is None:
             return None
         cam.sdk_K = K
@@ -514,59 +510,8 @@ class SceneEngine:
         if cam.sdk is None:
             from .sdk_depth import SdkDepth  # noqa: PLC0415
 
-            w = cam.reader.width if cam.reader is not None else 0
-            cam.sdk = SdkDepth(
-                min_depth=cam.min_range,
-                max_depth=cam.max_range * 1.5,
-                # Like stereo: a full-size map is fused at half size.
-                decimate=2 if w >= 2 * INSERT_W else 1,
-            )
+            cam.sdk = SdkDepth(min_depth=cam.min_range, max_depth=cam.max_range * 1.5)
         return cam.sdk
-
-    def _stereo_for(self, cam: _Cam, left: np.ndarray) -> Any:
-        h, w = left.shape[:2]
-        if cam.stereo is not None:
-            rect = cam.stereo.rectifier
-            if (rect.width, rect.height) == (w, h):
-                return cam.stereo
-        from ..serve.lidar_color import CalibrationError  # noqa: PLC0415
-        from .stereo import StereoDepth, read_zed_stereo  # noqa: PLC0415
-
-        try:
-            calib_dir = Path(self.options.calib_dir) if self.options.calib_dir else None
-            calib = read_zed_stereo(
-                cam.spec.serial, cam.spec.calib_resolution, calib_dir
-            )
-        except (CalibrationError, OSError) as exc:
-            _logger.warning("scene: %s calibration: %s", cam.slot, exc)
-            cam.state, cam.message = "unavailable", CALIBRATION_FAILED
-            return None
-        scale = self._depth_scale()
-        cam.stereo = StereoDepth(
-            calib,
-            w,
-            h,
-            scale=scale,
-            min_depth=cam.min_range,
-            max_depth=cam.max_range * 1.5,
-            backend=self.options.backend,
-            # A full-size match is fused at half size: the scene's rays are
-            # about 2 cm apart at 3 m either way, and the 2x2 agreement test
-            # drops edge pixels.
-            decimate=2 if scale * w >= 2 * INSERT_W else 1,
-        )
-        cam.dims = (w, h)
-        cam.K = cam.stereo.K
-        return cam.stereo
-
-    def _depth_scale(self) -> float:
-        if self.options.depth_scale is not None:
-            return float(self.options.depth_scale)
-        from ..video.depth_specs import host_profile  # noqa: PLC0415
-        from .stereo import vpi_available  # noqa: PLC0415
-
-        hardware = self.options.backend in ("auto", "vpi") and vpi_available()
-        return 1.0 if hardware else host_profile().match_scale
 
     def _judge(
         self, cam: _Cam, t: float, now: float
@@ -614,11 +559,14 @@ class SceneEngine:
         start = time.perf_counter()
         T_world_cam, guard = self._anchor_floor(cam, frame, T_world_cam)
         depth = self._mask_robot(frame, T_world_cam)
-        if guard is not None and guard.any():
-            if depth is frame.depth:
-                depth = np.array(depth, dtype=np.float32, copy=True)
-            depth[guard] = 0.0
-            self.floor_dropped_px += int(guard.sum())
+        if guard is not None:
+            dropped = int(np.count_nonzero(guard))
+            if dropped:
+                if depth is frame.depth:
+                    depth = depth.copy()
+                depth[guard] = 0.0
+                self.floor_dropped_px += dropped
+        # ``depth`` is the frame as fused: robot and below-floor pixels at 0.
         self.scene.integrate(
             depth,
             frame.rgb,
@@ -696,12 +644,13 @@ class SceneEngine:
             joints.q_left if joints is not None else None,
             joints.q_right if joints is not None else None,
             joints.lift_raised if joints is not None else None,
+            step=max(1, frame.w // MASK_GRID_W),
         )
-        if not mask.any():
+        n = int(np.count_nonzero(mask))
+        if not n:
             return frame.depth
-        depth = np.array(frame.depth, dtype=np.float32, copy=True)
-        depth[mask] = 0.0
-        self.masked_px += int(mask.sum())
+        depth = np.where(mask, np.float32(0.0), frame.depth)
+        self.masked_px += n
         return depth
 
     def _collect(self) -> None:
@@ -775,6 +724,7 @@ class SceneEngine:
                     "message": cam.message,
                     "fps": round(fps, 2),
                     "skipped": dict(cam.skipped),
+                    "mapSize": list(cam.map_size) if cam.map_size else None,
                 }
             )
         usable = [c for c in self.cams.values() if c.state != "unavailable"]
@@ -802,15 +752,12 @@ class SceneEngine:
         ):
             quality = "moving"
         backend = next(
-            (c.stereo.backend.name for c in self.cams.values() if c.stereo is not None),
-            next(
-                (
-                    c.sdk.backend_name if c.sdk is not None else c.sim.backend_name
-                    for c in self.cams.values()
-                    if c.sdk is not None or c.sim is not None
-                ),
-                None,
+            (
+                c.sdk.backend_name if c.sdk is not None else c.sim.backend_name
+                for c in self.cams.values()
+                if c.sdk is not None or c.sim is not None
             ),
+            None,
         )
         return {
             "state": state,
@@ -836,6 +783,7 @@ class SceneEngine:
             "sessionS": round(now - self.t0, 2),
             "backend": backend,
             "frameMs": round(self._last_frame_ms, 1),
+            "stepMs": round(self._last_step_ms, 1),
             "floor": self._floor_status(),
             "fineVoxel": self.fine.voxel if self.fine is not None else None,
             "fineMs": round(self._last_fine_ms, 1),
@@ -915,19 +863,47 @@ def _depth_points(
     depth: np.ndarray,
     K: tuple[float, float, float, float],
     T: np.ndarray,
-    step: int = 1,
 ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
-    """Valid depth pixels (every ``step``-th) as points through ``T``, with
-    their ``(rows, cols)``."""
+    """Valid depth pixels as ``(n, 3)`` points through ``T``, with their
+    ``(rows, cols)``."""
     fx, fy, cx, cy = (float(v) for v in K)
-    sub = np.asarray(depth)[::step, ::step]
-    vv, uu = np.nonzero(sub > 0)
-    z = sub[vv, uu].astype(np.float64)
-    vv, uu = vv * step, uu * step
-    p = np.stack([(uu - cx) / fx * z, (vv - cy) / fy * z, z], axis=1)
-    with np.errstate(all="ignore"):
-        out = p @ np.asarray(T, float)[:3, :3].T + np.asarray(T, float)[:3, 3]
+    vv, uu = np.nonzero(depth > 0)
+    z = depth[vv, uu].astype(np.float64)
+    x = (uu - cx) * (z / fx)
+    y = (vv - cy) * (z / fy)
+    T = np.asarray(T, float)
+    out = np.empty((len(z), 3))
+    for i in range(3):
+        out[:, i] = T[i, 0] * x + T[i, 1] * y + T[i, 2] * z + T[i, 3]
     return out, (vv, uu)
+
+
+def _sub_K(
+    K: tuple[float, float, float, float], step: int
+) -> tuple[float, float, float, float]:
+    """Intrinsics of ``depth[::step, ::step]``."""
+    fx, fy, cx, cy = (float(v) for v in K)
+    return fx / step, fy / step, cx / step, cy / step
+
+
+def _below(
+    depth: np.ndarray,
+    K: tuple[float, float, float, float],
+    T: np.ndarray,
+    z_min: float,
+) -> np.ndarray:
+    """Pixels whose point lands below ``z = z_min`` through ``T``.
+
+    A pixel's ``z`` after ``T`` is ``depth * (a u + b v + c) + T[2, 3]``, so
+    this needs no point cloud: one row and one column term per frame.
+    """
+    fx, fy, cx, cy = (float(v) for v in K)
+    h, w = depth.shape
+    r = np.asarray(T, float)[2]
+    col = ((np.arange(w) - cx) * (r[0] / fx)).astype(np.float32)
+    row = ((np.arange(h) - cy) * (r[1] / fy) + r[2]).astype(np.float32)
+    ray_z = row[:, None] + col[None, :]
+    return (depth > 0) & (depth * ray_z < np.float32(z_min - r[3]))
 
 
 def _rows12(T: np.ndarray) -> list[float]:
@@ -985,16 +961,25 @@ def _worker_main(
     conn: Any, urdf: str | None, options: dict[str, Any], lods: tuple[int, ...]
 ) -> None:
     """Subprocess entry: run the engine until told to stop or the pipe closes."""
+    threads = max(1, int(options.get("threads", 1)))
     with contextlib.suppress(Exception):
-        from ..utils.affinity import pin_background  # noqa: PLC0415
+        import ctypes  # noqa: PLC0415
 
-        pin_background()
+        # ``axol-scene`` in ps / top / pidstat (Linux's PR_SET_NAME).
+        ctypes.CDLL(None).prctl(15, WORKER_NAME.encode(), 0, 0, 0)
+    with contextlib.suppress(Exception):
+        from ..utils.affinity import limit_blas_threads, pin_scene  # noqa: PLC0415
+
+        pin_scene()
+        # numpy's OpenBLAS starts a thread per core and keeps them spinning
+        # after each large product: that alone cost the worker 2-3 cores.
+        limit_blas_threads(threads)
     with contextlib.suppress(OSError, AttributeError):
         os.nice(10)
     try:
         import cv2  # noqa: PLC0415
 
-        cv2.setNumThreads(int(options.get("threads", 2)))
+        cv2.setNumThreads(threads)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -1148,7 +1133,7 @@ class SceneWorkerHandle:
         self._proc = ctx.Process(
             target=_worker_main,
             args=(child, self.urdf, self.options, self.lods),
-            name="axol-scene",
+            name=WORKER_NAME,
             daemon=True,
         )
         self._proc.start()

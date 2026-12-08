@@ -3,7 +3,7 @@ title: "zed.depth-model"
 description: "Prepare the ZED SDK's neural depth so the 3D scene can use it."
 ---
 
-Prepares the ZED SDK's neural depth model for this computer's GPU. The 3D scene needs it when **Scene depth** is set to **neural** (see [The 3D scene](/operations/teleop#the-3d-scene)). Run it once on the robot, and again after a ZED SDK update.
+Prepares the ZED SDK's neural depth model for this computer's GPU. Teleop's 3D scene needs it (see [Neural depth](/operations/teleop#neural-depth)). [`axol provision`](/cli/provision) runs it for you, so you only need it by hand after a ZED SDK update or when the scene says the model isn't prepared.
 
 ```bash
 axol zed.depth-model
@@ -18,5 +18,5 @@ When the model is ready, the command says so and exits. If it reports that it ca
 | `--mode` | The depth model to prepare: `NEURAL_LIGHT` (the default, used by the 3D scene), `NEURAL` or `NEURAL_PLUS`. |
 
 <Note>
-  Run [`zed.install`](/cli/zed-install) first. The command needs `pyzed`. Until the model is ready, Teleop builds the scene with stereo depth.
+  Run [`zed.install`](/cli/zed-install) first. The command needs `pyzed`. Until the model is ready, the head camera streams video but adds nothing to the scene.
 </Note>

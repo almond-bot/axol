@@ -38,6 +38,7 @@ def _relay_specs(depth: bool | None) -> dict[str, dict[str, Any]]:
 def test_teleop_asks_the_relay_for_depth_from_stereo_cameras_only() -> None:
     specs = _relay_specs(True)
     assert specs["overhead"]["depth"]["fps"] > 0
+    assert specs["overhead"]["depth"]["mode"] == "NEURAL_LIGHT"
     assert "depth" not in specs["left_arm"]  # a mono wrist adds nothing
 
 

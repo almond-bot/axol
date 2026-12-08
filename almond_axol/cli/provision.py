@@ -20,6 +20,10 @@ The single idempotent provisioning path for the pieces ``uv tool install`` /
                       dropped on every ``uv tool upgrade``).
 * ``gst.build-zed`` — the patched zedxonesrc/zedsrc plugins (sensor-accurate
                       PTS so collected images line up with joint samples).
+* ``zed.depth-model`` — the ZED SDK's neural depth model optimized for this
+                      GPU, which Teleop's 3D scene needs (a few minutes the
+                      first time, a quick check after; see
+                      :mod:`almond_axol.cli.zed.depth_model`).
 * ``gyro.install``  — group access to the carrier board's BMI088 sampling
                       timer, Jelly heading hold's yaw reference (see
                       :mod:`almond_axol.robot.gyro`).
@@ -118,6 +122,7 @@ from ..zed import calibration as zed_calibration
 from . import tracker_install
 from .gst import build_zed as gst_build_zed
 from .gst import install as gst_install
+from .zed import depth_model as zed_depth_model
 from .zed import driver as zed_driver
 from .zed import install as zed_install
 
@@ -486,6 +491,10 @@ def _run_locked() -> None:
     step("GStreamer + PyGObject (gst.install)", gst_install.run)
     if have_sdk:
         step("patched zed-gstreamer plugins (gst.build-zed)", gst_build_zed.run)
+        # The 3D scene's neural depth model, optimized for this GPU. Minutes
+        # the first time, then a file check; without it the scene reports the
+        # model isn't prepared.
+        step("ZED neural depth model (zed.depth-model)", zed_depth_model.ensure)
     # The required axol-rt hardware control core: rustup toolchain if needed,
     # then build from the in-repo crate (dev checkout) or from the sources
     # at the installed package's exact ref (tool installs). Like every other

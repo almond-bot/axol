@@ -20,8 +20,11 @@ its occupied cells, as parallel arrays sorted by cell index:
    This is how new data replaces old: a moved object's old cells fade within
    a few frames of looking at where it was.
 2. **Insert.** Depth pixels in ``[min_range, max_range]`` add a hit and their
-   color to their cell. A depth image larger than ``INSERT_RAYS`` (320 x 200)
-   is sampled down to about that by striding, which bounds the cost.
+   color to their cell. Where pixels are much finer than the cells (near the
+   camera), only every 2nd, 4th or 8th pixel each way is used, still
+   ``INSERT_PER_CELL`` samples along each side of a cell; farther away every
+   pixel is (:func:`insert_thresholds`). That bounds the cost of a large map
+   without losing a cell the full map would fill.
 
 Each changed chunk takes a new version (a scene-wide counter) and goes into
 the dirty set that :meth:`ChunkedScene.take_dirty` drains. Past
@@ -35,6 +38,8 @@ The class works at any cell size: the fine level near the grippers
 margin, and an ``insert_filter`` that keeps it to its zone.
 
 Everything is vectorized NumPy; Python loops run over touched chunks only.
+Large arrays are worked on per axis in float32, with no matrix products, so
+nothing wakes the BLAS thread pool.
 """
 
 from __future__ import annotations
@@ -42,6 +47,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -63,7 +69,10 @@ CARVE_MARGIN_M = 0.03
 CARVE_MARGIN_FRAC = 0.02
 MAX_VOXELS = 2_000_000
 CARVE_RAYS = (160, 100)
-INSERT_RAYS = (320, 200)
+# Samples kept along each side of a cell where the pixels are finer than that.
+INSERT_PER_CELL = 1.5
+# The widest pixel stride used near the camera (a power of 2).
+MAX_INSERT_STRIDE = 8
 
 _S = CHUNK
 _S3 = CHUNK**3
@@ -128,10 +137,61 @@ def _chunk_unkey(cp: np.ndarray) -> np.ndarray:
     )
 
 
-def _mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """``a @ b`` without the spurious FP flags macOS Accelerate's matmul raises."""
-    with np.errstate(all="ignore"):
-        return a @ b
+def _cell_key3(vx: np.ndarray, vy: np.ndarray, vz: np.ndarray) -> np.ndarray:
+    """:func:`_cell_key` of three int64 coordinate arrays."""
+    key = ((vx >> 5) + _COFF) << (2 * _CBITS)
+    key |= ((vy >> 5) + _COFF) << _CBITS
+    key |= (vz >> 5) + _COFF
+    key <<= 15
+    key |= (vx & (_S - 1)) + _S * (vy & (_S - 1)) + (_S * _S) * (vz & (_S - 1))
+    return key
+
+
+def _to_cam(p: np.ndarray, R: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """World points ``(n, 3)`` into a camera at ``(R, t)``: ``R^T (p - t)``."""
+    q = p - t
+    out = np.empty_like(q)
+    for i in range(3):
+        out[:, i] = q[:, 0] * R[0, i] + q[:, 1] * R[1, i] + q[:, 2] * R[2, i]
+    return out
+
+
+@lru_cache(maxsize=8)
+def _pixel_rays(
+    K: tuple[float, float, float, float], w: int, h: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """``((u - cx) / fx for each column, (v - cy) / fy for each row)``, float32."""
+    fx, fy, cx, cy = K
+    rx = ((np.arange(w) - cx) / fx).astype(np.float32)
+    ry = ((np.arange(h) - cy) / fy).astype(np.float32)
+    rx.flags.writeable = False
+    ry.flags.writeable = False
+    return rx, ry
+
+
+@lru_cache(maxsize=8)
+def insert_thresholds(
+    w: int, h: int, f: float, voxel: float, per_cell: float
+) -> np.ndarray:
+    """``f32[h, w]``: the depth past which each pixel is inserted.
+
+    A pixel on the stride-``s`` grid (both coordinates multiples of ``s``) is
+    needed once ``s`` pixels span more than ``voxel / per_cell`` at its depth,
+    i.e. past ``voxel * f / (per_cell * 2 s)``, where ``s`` is the widest
+    power-of-2 grid it is on (up to :data:`MAX_INSERT_STRIDE`, whose pixels
+    are always inserted). ``f`` is the focal length in pixels.
+    """
+    levels = int(math.log2(MAX_INSERT_STRIDE))
+    u = np.arange(w)
+    v = np.arange(h)
+    g = np.full((h, w), levels, np.int64)
+    for k in range(levels):
+        on = ((u % (2 << k)) == 0)[None, :] & ((v % (2 << k)) == 0)[:, None]
+        g = np.where(on, g, np.minimum(g, k))
+    base = voxel * f / per_cell
+    zmin = np.where(g >= levels, 0.0, base / (2.0 ** (g + 1))).astype(np.float32)
+    zmin.flags.writeable = False
+    return zmin
 
 
 def _local_xyz(idx: np.ndarray) -> np.ndarray:
@@ -150,7 +210,7 @@ class ChunkedScene:
         hits_max: int = HITS_MAX,
         carve_step: int = CARVE_STEP,
         carve_rays: tuple[int, int] = CARVE_RAYS,
-        insert_rays: tuple[int, int] = INSERT_RAYS,
+        insert_per_cell: float | None = INSERT_PER_CELL,
         carve_margin: float = CARVE_MARGIN_M,
         epoch: int = 1,
     ) -> None:
@@ -160,7 +220,8 @@ class ChunkedScene:
         self.carve_step = int(carve_step)
         self.carve_margin = float(carve_margin)
         self.carve_rays = carve_rays
-        self.insert_rays = insert_rays
+        self.insert_per_cell = insert_per_cell
+        """Samples kept along each side of a cell (None: every pixel)."""
         self.epoch = int(epoch)
         self._chunks: dict[tuple[int, int, int], _Chunk] = {}
         self._version = 0
@@ -250,57 +311,86 @@ class ChunkedScene:
         *,
         min_range: float = 0.3,
         max_range: float = 4.0,
-        insert_filter: Callable[[np.ndarray], np.ndarray] | None = None,
+        insert_filter: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]
+        | None = None,
     ) -> IntegrateStats:
         """Fuse one depth frame (metres, optical frame) taken at ``T_world_cam``.
 
         ``seen_s`` is the frame's time in seconds since the session started.
-        ``insert_filter(cells)`` (``cells``: ``(n, 3)`` int64 cell coordinates)
-        returns which samples to insert; carving still uses the whole frame.
+        ``insert_filter(vx, vy, vz)`` (int64 cell coordinates) returns which
+        samples to insert; carving still uses the whole frame.
         """
         h, w = depth.shape
         fx, fy, cx, cy = (float(v) for v in K)
         R = np.asarray(T_world_cam[:3, :3], np.float64)
         t = np.asarray(T_world_cam[:3, 3], np.float64)
-        d = np.nan_to_num(np.asarray(depth, np.float32), nan=0.0, posinf=0.0)
+        d = np.ascontiguousarray(depth, np.float32)
         seen = int(min(max(seen_s, 0.0), SEEN_MAX))
 
         carved, removed, touched = self._carve(
             d, (fx, fy, cx, cy), R, t, seen_s, min_range, max_range
         )
 
-        step = max(1, min(w // self.insert_rays[0], h // self.insert_rays[1]))
-        sub = d[::step, ::step]
-        vv, uu = np.nonzero((sub >= min_range) & (sub <= max_range))
-        z = sub[vv, uu].astype(np.float64)
-        vv, uu = vv * step, uu * step
-        if z.size == 0:
+        def done(inserted: int) -> IntegrateStats:
             if self._voxels > self.max_voxels:
                 self._evict()
-            return IntegrateStats(0, carved, removed, len(touched))
-        x = (uu - cx) / fx * z
-        y = (vv - cy) / fy * z
-        pw = _mul(np.stack([x, y, z], axis=1), R.T) + t
-        colors = np.asarray(rgb)[vv, uu, :3]
-        vox = np.floor(pw / self.voxel).astype(np.int64)
+            return IntegrateStats(inserted, carved, removed, len(touched))
+
+        # NaN fails both tests.
+        keep = (d >= np.float32(min_range)) & (d <= np.float32(max_range))
+        if self.insert_per_cell:
+            keep &= d > insert_thresholds(
+                w, h, round(min(fx, fy), 3), self.voxel, float(self.insert_per_cell)
+            )
+        idx = np.flatnonzero(keep)
+        if idx.size == 0:
+            return done(0)
+        z = d.ravel()[idx]
+        vv, uu = np.divmod(idx, w)
+        rx, ry = _pixel_rays((fx, fy, cx, cy), w, h)
+        x = rx[uu] * z
+        y = ry[vv] * z
+        inv = 1.0 / self.voxel
+        cells = []
+        for i in range(3):
+            c = (
+                np.float32(R[i, 0] * inv) * x
+                + np.float32(R[i, 1] * inv) * y
+                + np.float32(R[i, 2] * inv) * z
+            )
+            c += np.float32(t[i] * inv)
+            cells.append(np.floor(c, out=c).astype(np.int64))
+        colors = np.asarray(rgb).reshape(h * w, -1)[idx, :3]
         if insert_filter is not None:
-            keep = np.asarray(insert_filter(vox), bool)
-            vox, colors = vox[keep], colors[keep]
-            if not len(vox):
-                if self._voxels > self.max_voxels:
-                    self._evict()
-                return IntegrateStats(0, carved, removed, len(touched))
+            ok = np.asarray(insert_filter(*cells), bool)
+            if not ok.any():
+                return done(0)
+            cells = [c[ok] for c in cells]
+            colors = colors[ok]
+        raw = _cell_key3(*cells)
+        n = len(raw)
+        # Neighbouring pixels of a row often share a cell: sum those runs
+        # first, so the sort below has fewer keys. Same means either way.
+        run = np.flatnonzero(raw[1:] != raw[:-1]) + 1
+        if len(run) < 0.75 * n:
+            starts = np.r_[0, run]
+            weight = np.diff(np.r_[starts, n]).astype(np.float64)
+            colsum = np.add.reduceat(colors, starts, axis=0, dtype=np.float64)
+            raw = raw[starts]
+        else:
+            weight = None
+            colsum = colors.astype(np.float64)
         # One sort groups cells by chunk with cell indices ascending inside.
-        raw = _cell_key(vox)
         order = np.argsort(raw)  # introsort: much faster than unique()'s stable sort
         raw = raw[order]
         starts = np.flatnonzero(np.r_[True, raw[1:] != raw[:-1]])
         keys = raw[starts]
-        counts = np.diff(np.r_[starts, len(raw)]).astype(np.float64)
-        mean = (
-            np.add.reduceat(colors[order].astype(np.float64), starts, axis=0)
-            / counts[:, None]
-        )
+        sums = np.add.reduceat(colsum[order], starts, axis=0)
+        if weight is None:
+            counts = np.diff(np.r_[starts, len(raw)]).astype(np.float64)
+        else:
+            counts = np.add.reduceat(weight[order], starts)
+        mean = sums / counts[:, None]
         cpack = keys >> 15
         lidx = (keys & (_S3 - 1)).astype(np.uint16)
         first = np.r_[True, cpack[1:] != cpack[:-1]]
@@ -308,9 +398,7 @@ class ChunkedScene:
         ckeys = [tuple(int(v) for v in k) for k in _chunk_unkey(cpack[first])]
         self._merge(ckeys, rank, lidx, mean, seen, seen_s)
         touched.update(ckeys)
-        if self._voxels > self.max_voxels:
-            self._evict()
-        return IntegrateStats(len(vox), carved, removed, len(touched))
+        return done(n)
 
     def _merge(
         self,
@@ -405,7 +493,7 @@ class ChunkedScene:
         keys = np.array(list(self._chunks), dtype=np.int64)
         size = _S * self.voxel
         centres = (keys + 0.5) * size
-        pc = _mul(centres - t, R)  # world to camera: R^T (p - t)
+        pc = _to_cam(centres, R, t)
         rad = size * math.sqrt(3) / 2
         zc = pc[:, 2]
         cand = (zc > -rad) & (zc < max_range + rad)
@@ -425,8 +513,7 @@ class ChunkedScene:
             return 0, 0, touched
         local = _local_xyz(np.concatenate([c.idx for c in chunks]))
         base = np.repeat(keys[sel] * _S, counts, axis=0)
-        pw = (base + local + 0.5) * self.voxel
-        p = _mul(pw - t, R)
+        p = _to_cam((base + local + 0.5) * self.voxel, R, t)
         z = p[:, 2]
         front = z > 0.05
         zf = np.where(front, z, 1.0)
