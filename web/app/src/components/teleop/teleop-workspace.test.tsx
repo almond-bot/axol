@@ -39,7 +39,7 @@ vi.mock("@/lib/scene-stream", async (importOriginal) => ({
 vi.mock("@/lib/lidar-stream", () => ({
   useLidarStream: () => ({
     cloud: {},
-    status: { state: "connecting", error: null, pointsPerSecond: 0, mount: null, color: null },
+    status: { state: "connecting", error: null, pointsPerSecond: 0, mount: null },
     map: {},
     mapStatus: fake.mapStatus,
     send: () => {},

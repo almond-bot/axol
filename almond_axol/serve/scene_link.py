@@ -153,7 +153,7 @@ import numpy as np
 from ..scene import feed as scene_feed
 from ..scene import live as live_view
 from ..scene import protocol as scn
-from .lidar_color import LIFT_JOINT
+from ..scene.urdf_chain import LIFT_JOINT
 
 if TYPE_CHECKING:
     from ..scene.feed import FeedBatch
@@ -476,7 +476,7 @@ class _TorsoPose:
         try:
             from pathlib import Path
 
-            from .lidar_color import BASE_LINKS, UrdfChain, _travel_from_xml
+            from ..scene.urdf_chain import BASE_LINKS, UrdfChain, lift_travel
 
             path = source_urdf(scene_feed.current_sources())
             if path is None:
@@ -502,7 +502,7 @@ class _TorsoPose:
             if self.TORSO_LINK not in chain.links:
                 raise LookupError("the URDF has no torso link")
             self._chain, self._base = chain, base
-            self._travel = _travel_from_xml(path)
+            self._travel = lift_travel(path)
             return True
         except Exception:  # noqa: BLE001 - fall back to the base frame
             _logger.exception("scene: can't place the torso; picks use the base frame")

@@ -188,7 +188,7 @@ def _opencv_rectification(
     """OpenCV's left rectification ``R1`` and rectified ``K`` at ``size``,
     from the recorder's own reading of the factory file (not the live view's).
     """
-    from almond_axol.serve.lidar_color import read_zed_intrinsics
+    from almond_axol.scene.zed_lens import read_zed_intrinsics
 
     left = read_zed_intrinsics(SERIAL, "HD1200", "left", calib)
     right = read_zed_intrinsics(SERIAL, "HD1200", "right", calib)

@@ -319,7 +319,7 @@ def raw_uv_map(
 ) -> np.ndarray:
     """Where each rectified pixel of a ``size`` grid lands in the raw left eye.
 
-    ``lens`` is the raw left lens (:class:`~almond_axol.serve.lidar_color.
+    ``lens`` is the raw left lens (:class:`~almond_axol.scene.zed_lens.
     CameraIntrinsics` at the capture resolution, with its distortion).
     ``R_lens_rect`` rotates rectified-frame rays into the lens's frame.
     Returns ``[h, w, 2]`` float32 fractions of the lens image's width and
@@ -327,7 +327,7 @@ def raw_uv_map(
     """
     import cv2  # noqa: PLC0415
 
-    from ..serve.lidar_color import max_valid_r2  # noqa: PLC0415
+    from .zed_lens import max_valid_r2  # noqa: PLC0415
 
     w, h = int(size[0]), int(size[1])
     fx, fy, cx, cy = (float(v) for v in K_rect)
@@ -375,8 +375,8 @@ def _stereo_extrinsics(
 
     import cv2  # noqa: PLC0415
 
-    from ..serve.lidar_color import (  # noqa: PLC0415
-        _ZED_SECTIONS,
+    from .zed_lens import (  # noqa: PLC0415
+        ZED_SECTIONS,
         ZED_SETTINGS_DIR,
         CalibrationError,
     )
@@ -396,7 +396,7 @@ def _stereo_extrinsics(
     st = parser["STEREO"]
 
     def get(key: str, bare: bool = False) -> float:
-        names = [f"{key}_{n}" for n in _ZED_SECTIONS.get(resolution, (resolution,))]
+        names = [f"{key}_{n}" for n in ZED_SECTIONS.get(resolution, (resolution,))]
         if bare:
             names.append(key)
         for k in names:
@@ -424,18 +424,18 @@ def rectification_rotation(
     holds for any depth map size. ``align`` is an extra rotation vector
     (rad) the rectified frame is turned by (the ZED SDK's self calibration),
     as :func:`fit_alignment` returns. Raises
-    :class:`~almond_axol.serve.lidar_color.CalibrationError` or ``OSError``
+    :class:`~almond_axol.scene.zed_lens.CalibrationError` or ``OSError``
     when the file can't be read.
     """
     import cv2  # noqa: PLC0415
 
-    from ..serve.lidar_color import _ZED_DIMS, read_zed_intrinsics  # noqa: PLC0415
+    from .zed_lens import ZED_DIMS, read_zed_intrinsics  # noqa: PLC0415
 
     folder = Path(calib_dir) if calib_dir else None
     left = read_zed_intrinsics(serial, resolution, "left", folder)
     right = read_zed_intrinsics(serial, resolution, "right", folder)
     if not left.width:
-        w, h = _ZED_DIMS[resolution]
+        w, h = ZED_DIMS[resolution]
         left = type(left)(w, h, left.fx, left.fy, left.cx, left.cy, left.dist)
         right = type(right)(w, h, right.fx, right.fy, right.cx, right.cy, right.dist)
     R_lr, T_lr = _stereo_extrinsics(serial, resolution, folder)

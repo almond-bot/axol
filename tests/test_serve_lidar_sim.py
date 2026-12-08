@@ -184,7 +184,9 @@ def test_hub_reads_the_sim_lidar_without_a_real_one(
     app = app_module.create_app()
     with TestClient(app) as client:
         assert client.get("/api/lidar/status").json() == {"configured": True}
-        with client.websocket_connect("/api/lidar/ws?points=3000") as ws:
+        # A client that still asks for colored scans gets plain ones.
+        with client.websocket_connect("/api/lidar/ws?points=3000&color=1") as ws:
+            ws.send_text(json.dumps({"type": "color", "on": True}))
             frame = None
             status = None
             for _ in range(200):
@@ -199,6 +201,7 @@ def test_hub_reads_the_sim_lidar_without_a_real_one(
                     break
             assert frame is not None and status["state"] == "streaming"
             assert status["mount"]["z"] == pytest.approx(SIM_MOUNT.z)
+            assert "color" not in status and frame[:4] == b"LDR1"
             _, xyz, _ = decode_frame(frame)
             assert 100 < len(xyz) <= 3000
 
@@ -302,8 +305,7 @@ def test_internal_subscriber_keeps_the_map_and_feeds_the_scene() -> None:
         assert abs(sample.t - feed.now()) < 1.0
         # An internal subscriber is never sent anything.
         hub._broadcast({"type": "status"})
-        hub.set_color(sub, True)
-        assert not sub.color
+        assert sub.queue is None or sub.queue.empty()
     finally:
         hub.unsubscribe(sub)
     # With nobody left, the map stops after its linger.

@@ -2168,18 +2168,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         ws: WebSocket,
         points: int = DEFAULT_POINTS,
         map: bool = False,
-        color: bool = False,
     ) -> None:
         """Live lidar frames in the base frame (see :mod:`.lidar_link`).
 
         ``points`` caps the points per frame (about 10 frames a second).
-        ``map`` adds the live map and the robot's pose on it. ``color`` colors
-        the scans with the overhead camera (also switched by a ``color``
-        message).
+        ``map`` adds the live map and the robot's pose on it.
         """
-        await lidar_socket(
-            ws, lidar_hub, {"points": points, "map": map, "color": color}
-        )
+        await lidar_socket(ws, lidar_hub, {"points": points, "map": map})
 
     # -- the fused 3D scene (see .scene_link) ---------------------------------
 

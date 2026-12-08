@@ -1373,8 +1373,7 @@ class _RawCameraStub:
 class RelayPreview:
     """Parent-side handle on the relay's live preview of one camera.
 
-    Implements :class:`almond_axol.video.preview.CameraPreview`. The relay
-    keeps the preview open while :meth:`request` was called within the last
+    The relay keeps the preview open while :meth:`request` was called within the last
     couple of seconds; the frames are a :class:`RawFrameReader` over its
     shared-memory ring (RGB, ``width`` x ``height``, ``fps`` per second).
     """

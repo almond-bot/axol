@@ -4,8 +4,8 @@ The operation that owns the robot (Teleop) publishes here: the arm joints and
 lift state every control tick, where the base is in the world, and which
 cameras have depth. The scene side (:mod:`almond_axol.serve.scene_link`) reads
 it to pose each depth frame at its capture time and to know when there are
-cameras to fuse. Same pattern as :mod:`almond_axol.video.preview`: one
-process-level state behind a lock, no dependencies beyond numpy.
+cameras to fuse. One process-level state behind a lock, no dependencies
+beyond numpy.
 
 Publishers
 ──────────

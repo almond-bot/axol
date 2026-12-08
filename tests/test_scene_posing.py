@@ -27,8 +27,8 @@ from almond_axol.scene.posing import (
     camera_link,
     pose_frame,
 )
+from almond_axol.scene.urdf_chain import UrdfChain
 from almond_axol.scene.voxels import ChunkedScene
-from almond_axol.serve.lidar_color import UrdfChain
 
 _ARM_URDF = """
 <robot name="t">
