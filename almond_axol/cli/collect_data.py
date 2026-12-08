@@ -2005,6 +2005,14 @@ def _run_session(
     )
     robot.configure_control_trace(trace_prefix)
     teleop = AxolVRTeleop(cfg.teleop_config)
+    # AxolVRTeleop has resolved the Axol version its IK runs. The arms are
+    # built at connect, so they clip commands to the same version's joint
+    # limits.
+    teleop_model = getattr(
+        getattr(cfg.teleop_config, "kinematics_config", None), "robot_model", None
+    )
+    if not mantis_mode and teleop_model is not None:
+        cfg.robot_config.axol_config.robot_model = teleop_model
     if mcap_mode:
         # MCAP episodes record each part's hardware ID and firmware, read at
         # bring-up. Other sessions skip the extra CAN reads.
