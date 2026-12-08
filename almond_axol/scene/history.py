@@ -8,7 +8,9 @@ capture time, which is usually a little older than the newest sample:
   wider than ``max_gap`` between them (a stalled control loop) gives no pose.
 * Base poses may arrive late and out of order (a lidar pose lags its scan).
   They are kept sorted and interpolated (translation linearly, rotation along
-  the shortest arc). Shortly past the newest base pose, the newest one is held
+  the shortest arc). Lidar poses are steadied first
+  (:class:`~almond_axol.scene.base_filter.BasePoseFilter`); once the base is
+  on the lidar, odometry samples only tell that filter how the base moves. Shortly past the newest base pose, the newest one is held
   if the base was standing still. A sample from a newer map epoch drops every
   older-epoch sample and raises :attr:`RobotHistory.epoch_changed` once.
 * With no base sample at all the base is taken as fixed at the origin (an Owl
@@ -26,12 +28,14 @@ import bisect
 import functools
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
+
+from .base_filter import BasePoseFilter
 
 if TYPE_CHECKING:
     from .feed import BaseSample, FeedBatch, JointSample
@@ -102,6 +106,7 @@ class RobotHistory:
         self._bs: list[BaseSample] = []
         self.epoch: int | None = None
         self.epoch_changed = False
+        self.steady = BasePoseFilter()
 
     # -- input ---------------------------------------------------------------
 
@@ -131,14 +136,30 @@ class RobotHistory:
 
     @_locked
     def add_base(self, s: BaseSample) -> None:
+        if s.source == "odometry":
+            self.steady.odometry(s.t, s.T_world_base)
+            if self._bs and self._bs[-1].source == "lidar":
+                # Another world frame: only its motion is used (above).
+                return
         if self.epoch is not None and s.epoch < self.epoch:
             return
-        if self.epoch is None or s.epoch > self.epoch:
+        on_lidar = bool(self._bs) and self._bs[-1].source == "lidar"
+        if (
+            self.epoch is None
+            or s.epoch > self.epoch
+            or (s.source == "lidar" and self._bs and not on_lidar)
+        ):
             if self.epoch is not None:
                 self.epoch_changed = True
             self.epoch = int(s.epoch)
             self._bt.clear()
             self._bs.clear()
+            self.steady.reset()
+        if s.source == "lidar":
+            steadied = self.steady.update(s.t, s.T_world_base)
+            if steadied is None:
+                return  # older than the newest lidar pose
+            s = replace(s, T_world_base=steadied)
         i = bisect.bisect_right(self._bt, float(s.t))
         self._bt.insert(i, float(s.t))
         self._bs.insert(i, s)
@@ -163,6 +184,7 @@ class RobotHistory:
         self._bs.clear()
         self.epoch = None
         self.epoch_changed = False
+        self.steady = BasePoseFilter()
 
     def _trim_joints(self) -> None:
         cutoff = self._jt[-1] - self.keep_s
@@ -266,7 +288,7 @@ class RobotHistory:
         if status != "pending" or not self._bs:
             return None
         b = self._bs[-1]
-        if len(self._bs) < 2:
+        if len(self._bs) < 2 or (b.source == "lidar" and self.steady.still(t)):
             return _state(b)
         a = self._bs[-2]
         dt = b.t - a.t

@@ -202,7 +202,7 @@ export class DepthShading {
 }
 
 /** How much of a surface's color the light takes away when it faces off the light. */
-export const SURFACE_LIGHT = 0.4
+export const SURFACE_LIGHT = 0.15
 /** The light's direction in view space: from above and a little left of the eye. */
 export const SURFACE_LIGHT_DIR: readonly [number, number, number] = [-0.3, 0.55, 0.78]
 

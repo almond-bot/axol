@@ -582,8 +582,9 @@ class SceneEngine:
             if np.any(guard):
                 depth = np.where(guard, np.float32(0.0), depth)
         T_world_cam = base.T_world_base @ T_base_fixed
+        cut = (frame.depth > 0) & (masked <= 0)
         if live.publish(
-            cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch
+            cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch, cut
         ):
             cam.live_t = frame.t
             cam.live.append((now, now - frame.t))

@@ -90,6 +90,7 @@ GRID_WIDTH = 320
 UV_SCALE = 65534
 UV_NONE = 0xFFFF
 ZLIB_LEVEL = 1
+"""zlib level: 1 is three times faster than 6 for 15 % more bytes."""
 # Steadying (see LiveSteady): a pose change under these (m, rad) between two
 # frames is mostly lidar/fit jitter and is followed only part of the way; a
 # larger one is real motion and is followed at once.
@@ -101,7 +102,15 @@ STEADY_FOLLOW = 0.15
 # this weight; a larger change (something moved) replaces it.
 STEADY_DEPTH_M = 0.03
 STEADY_DEPTH_WEIGHT = 0.3
-"""zlib level: 1 is three times faster than 6 for 15 % more bytes."""
+# A grid cell that loses its depth (the depth map's own gaps, the floor
+# guard) keeps the held one for this many frames (about half a second).
+STEADY_HOLD_FRAMES = 8
+# A cell without depth whose neighbours agree within this share of their
+# depth takes their median (hairline cracks on one surface), at least this
+# many of its 8 neighbours having depth.
+CRACK_REL = 0.03
+CRACK_NEIGHBOURS = 5
+CRACK_PASSES = 2
 
 _SETUP = struct.Struct("<4sIHH4f16sI")
 _FRAME = struct.Struct("<4sIIIHHd12fI")
@@ -309,6 +318,46 @@ def grid_depth(
     sx, sy = gw / w, gh / h
     Kg = (fx * sx, fy * sy, (cx + 0.5) * sx - 0.5, (cy + 0.5) * sy - 0.5)
     return np.ascontiguousarray(d[ys][:, xs]), Kg
+
+
+def fill_cracks(grid: np.ndarray, keep_empty: np.ndarray | None = None) -> np.ndarray:
+    """``grid`` with hairline gaps on a surface filled (a new array).
+
+    A cell without depth takes the median of its 8 neighbours when at least
+    ``CRACK_NEIGHBOURS`` of them have depth and they agree within
+    ``CRACK_REL``: the gap sits inside one surface, not on a depth step.
+    ``CRACK_PASSES`` passes close gaps a few cells wide. Cells in
+    ``keep_empty`` (the robot, cut out) stay empty.
+    """
+    out = np.asarray(grid, np.float32).copy()
+    h, w = out.shape
+    if h < 3 or w < 3:
+        return out
+    for _ in range(CRACK_PASSES):
+        pad = np.pad(out, 1)
+        nb = np.stack(
+            [
+                pad[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+                for dy in (-1, 0, 1)
+                for dx in (-1, 0, 1)
+                if dy or dx
+            ]
+        )
+        has = nb > 0
+        count = has.sum(axis=0)
+        hole = (out <= 0) & (count >= CRACK_NEIGHBOURS)
+        if keep_empty is not None:
+            hole &= ~keep_empty
+        if not hole.any():
+            break
+        vals = np.where(has, nb, np.nan)[:, hole]
+        with np.errstate(all="ignore"):
+            lo, hi = np.nanmin(vals, axis=0), np.nanmax(vals, axis=0)
+            mid = np.nanmedian(vals, axis=0)
+        ok = (hi - lo) <= CRACK_REL * mid
+        idx = np.flatnonzero(hole)[ok]
+        out.flat[idx] = mid[ok]
+    return out
 
 
 def raw_uv_map(
@@ -547,32 +596,54 @@ class LiveSteady:
     with the robot parked. Here a pose change smaller than ``STEADY_M`` /
     ``STEADY_RAD`` moves the held pose only part of the way towards it (in
     proportion to its size, at least ``STEADY_FOLLOW``), and grid depths that
-    agree with the held ones within ``STEADY_DEPTH_M`` are averaged. A larger
-    change, or a new grid size, is followed at once.
+    agree with the held ones within ``STEADY_DEPTH_M`` are averaged. A cell
+    that loses its depth keeps the held one for ``STEADY_HOLD_FRAMES``
+    frames, so the surface doesn't blink where the depth map's gaps come and
+    go, except where ``cut`` says the robot now is. A larger change, or a
+    new grid size, is followed at once.
     """
 
     def __init__(self) -> None:
         self.T: np.ndarray | None = None
         self.depth: np.ndarray | None = None
+        self.age: np.ndarray | None = None
+
+    def _restart(
+        self, T: np.ndarray, grid: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self.T, self.depth = T.copy(), grid.astype(np.float32, copy=True)
+        self.age = np.zeros(grid.shape, np.uint8)
+        return self.T, self.depth
 
     def update(
-        self, T_scene_cam: np.ndarray, grid: np.ndarray
+        self,
+        T_scene_cam: np.ndarray,
+        grid: np.ndarray,
+        cut: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         T = np.asarray(T_scene_cam, float)
-        if self.T is None or self.depth is None or self.depth.shape != grid.shape:
-            self.T, self.depth = T.copy(), grid.astype(np.float32, copy=True)
-            return self.T, self.depth
+        if (
+            self.T is None
+            or self.depth is None
+            or self.age is None
+            or self.depth.shape != grid.shape
+        ):
+            return self._restart(T, grid)
         lin, ang = pose_distance(self.T, T)
         f = max(lin / STEADY_M, ang / STEADY_RAD)
         if f >= 1.0:
-            self.T, self.depth = T.copy(), grid.astype(np.float32, copy=True)
-            return self.T, self.depth
+            return self._restart(T, grid)
         self.T = interpolate_pose(self.T, T, max(STEADY_FOLLOW, f))
         held = self.depth
         new = np.asarray(grid, np.float32)
         near = (held > 0) & (new > 0) & (np.abs(new - held) < STEADY_DEPTH_M)
         out = new.copy()
         out[near] = held[near] + STEADY_DEPTH_WEIGHT * (new[near] - held[near])
+        keep = (new <= 0) & (held > 0) & (self.age < STEADY_HOLD_FRAMES)
+        if cut is not None:
+            keep &= ~cut
+        out[keep] = held[keep]
+        self.age = np.where(keep, self.age + 1, 0).astype(np.uint8)
         self.depth = out
         return self.T, self.depth
 
@@ -624,16 +695,26 @@ class LivePublisher:
         T_scene_cam: np.ndarray,
         t: float,
         epoch: int,
+        cut: np.ndarray | None = None,
     ) -> bool:
-        """Queue a frame from ``spec``'s camera. False when it has no live view."""
+        """Queue a frame from ``spec``'s camera. False when it has no live view.
+
+        ``cut``: the depth map's pixels where the robot was cut out (they stay
+        empty; other gaps may be filled from the frames before).
+        """
         if spec.slot not in self.slots:
             return False
         grid, Kg = grid_depth(depth, K, self.max_width)
         setup = self._setup_for(spec, Kg, (grid.shape[1], grid.shape[0]))
         if setup is None:
             return False
+        cut_grid = None
+        if cut is not None:
+            cut_grid = grid_depth(np.asarray(cut, np.float32), K, self.max_width)[0]
+            cut_grid = cut_grid > 0.5
+        grid = fill_cracks(grid, cut_grid)
         steady = self._steady.setdefault(spec.slot, LiveSteady())
-        T_shown, grid = steady.update(T_scene_cam, grid)
+        T_shown, grid = steady.update(T_scene_cam, grid, cut_grid)
         self._seq += 1
         self._frames[spec.slot] = encode_frame(
             setup.setup, epoch, self._seq, t, T_shown, grid

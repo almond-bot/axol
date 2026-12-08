@@ -15,8 +15,11 @@ the plane onto ``z = 0``:
 
 ``T_base_cam_corrected = C @ T_base_cam``
 
-The correction is smoothed over frames and kept while the floor is out of
-view. It is only trusted inside ``MAX_OFFSET_M`` and ``MAX_TILT_DEG``: past
+The correction is the mean of the first ``SETTLE_FITS`` fits, then follows
+new fits slowly (``SMOOTHING``): the mount doesn't move while the lift holds,
+so a fit that differs from the last is mostly noise, and a correction that
+followed it would tilt the whole view a little every frame. It is kept while
+the floor is out of view. It is only trusted inside ``MAX_OFFSET_M`` and ``MAX_TILT_DEG``: past
 that the plane is something else (a low table, a ramp), and the frame is
 fused uncorrected. A lift move larger than ``LIFT_RESET`` restarts the fit.
 """
@@ -40,8 +43,10 @@ MIN_SHARE = 0.25
 INLIER_M = 0.015
 # Points farther than this from the camera (horizontally) aren't used (m).
 MAX_RANGE_M = 3.5
-# Weight of a new fit in the running correction.
-SMOOTHING = 0.3
+# Fits averaged before the correction settles, and the weight of a new fit
+# after that.
+SETTLE_FITS = 20
+SMOOTHING = 0.03
 # Lift change (fraction of travel) that restarts the fit.
 LIFT_RESET = 0.02
 SAMPLES = 6000
@@ -201,7 +206,8 @@ class FloorAnchor:
         if not self.fits:
             self.offset, self.tilt = -fit.height, nxy.copy()
         else:
-            self.offset += SMOOTHING * (-fit.height - self.offset)
-            self.tilt = self.tilt + SMOOTHING * (nxy - self.tilt)
+            w = max(1.0 / (self.fits + 1), SMOOTHING)
+            self.offset += w * (-fit.height - self.offset)
+            self.tilt = self.tilt + w * (nxy - self.tilt)
         self.fits += 1
         return True

@@ -173,14 +173,24 @@ def test_base_poses_interpolate_out_of_order_and_hold_when_still() -> None:
     h = RobotHistory()
     status, b = h.base_at(5.0)
     assert status == "ok" and b.source == "fixed"  # no samples: fixed origin
-    h.add(FeedBatch((), (_base(2, 1.1, 1.0, 0.2), _base(1, 1.0, 0.0, 0.0))))
+    # Odometry poses are used as they come (lidar poses are steadied first,
+    # see test_scene_base_filter.py).
+    h.add(
+        FeedBatch(
+            (),
+            (
+                _base(2, 1.1, 1.0, 0.2, source="odometry"),
+                _base(1, 1.0, 0.0, 0.0, source="odometry"),
+            ),
+        )
+    )
     status, b = h.base_at(1.05)
     assert status == "ok"
     assert b.T_world_base[0, 3] == pytest.approx(0.5)
     assert pose_distance(np.eye(4), b.T_world_base)[1] == pytest.approx(0.1)
     # Moving fast: no holding past the newest pose.
     assert h.base_at(1.15)[0] == "pending"
-    h.add_base(_base(3, 1.2, 1.0, 0.2))  # stood still from 1.1 to 1.2
+    h.add_base(_base(3, 1.2, 1.0, 0.2, source="odometry"))  # still from 1.1
     assert h.base_at(1.3)[0] == "ok"
     assert h.base_at(1.6)[0] == "pending"
 
@@ -189,7 +199,10 @@ def test_base_predict_carries_the_newest_pose_forward() -> None:
     h = RobotHistory()
     assert h.base_predict(1.0).source == "fixed"
     # Driving straight at 1 m/s while turning at 0.5 rad/s.
-    h.add(FeedBatch((), (_base(1, 1.0, 0.0, 0.0), _base(2, 1.1, 0.1, 0.05))))
+    odom = "odometry"
+    h.add(
+        FeedBatch((), (_base(1, 1.0, 0.0, 0.0, odom), _base(2, 1.1, 0.1, 0.05, odom)))
+    )
     # Known times: the same pose as base_at.
     assert h.base_predict(1.05).T_world_base[0, 3] == pytest.approx(0.05)
     newest = h.base_at(1.1)[1].T_world_base
@@ -199,8 +212,8 @@ def test_base_predict_carries_the_newest_pose_forward() -> None:
     lin, _ang = pose_distance(newest, h.base_predict(9.0).T_world_base)
     assert lin == pytest.approx(PREDICT_MAX_S, abs=1e-2)
     # Parked: the newest pose.
-    h.add_base(_base(3, 1.2, 0.2, 0.1))
-    h.add_base(_base(4, 1.3, 0.2, 0.1))
+    h.add_base(_base(3, 1.2, 0.2, 0.1, odom))
+    h.add_base(_base(4, 1.3, 0.2, 0.1, odom))
     T = h.base_predict(1.45).T_world_base
     assert pose_distance(h.base_at(1.3)[1].T_world_base, T)[0] < 1e-9
 

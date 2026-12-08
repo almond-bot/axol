@@ -743,3 +743,41 @@ def test_steady_holds_a_still_camera_and_follows_real_motion() -> None:
     hand[5:10, 5:10] = 0.6
     _T, d_out = steady.update(moved, hand)
     assert np.allclose(d_out[5:10, 5:10], 0.6)
+
+
+def test_steady_holds_dropped_depth_briefly_but_never_where_the_robot_is() -> None:
+    from almond_axol.scene.live import STEADY_HOLD_FRAMES, LiveSteady
+
+    steady = LiveSteady()
+    T = np.eye(4)
+    flat = np.full((10, 10), 1.5, np.float32)
+    steady.update(T, flat)
+    gap = flat.copy()
+    gap[2:4, 2:4] = 0.0  # the depth map's own gap
+    gap[6:8, 6:8] = 0.0  # the arm, cut out
+    cut = np.zeros(flat.shape, bool)
+    cut[6:8, 6:8] = True
+    for _ in range(STEADY_HOLD_FRAMES):
+        _T, d = steady.update(T, gap, cut)
+        assert np.allclose(d[2:4, 2:4], 1.5)
+        assert np.all(d[6:8, 6:8] == 0.0)
+    # A gap that stays is a gap after a while.
+    _T, d = steady.update(T, gap, cut)
+    assert np.all(d[2:4, 2:4] == 0.0)
+
+
+def test_cracks_on_a_surface_fill_but_depth_steps_stay_open() -> None:
+    from almond_axol.scene.live import fill_cracks
+
+    g = np.full((12, 12), 2.0, np.float32)
+    g[:, 6:] = 1.0  # a box edge: 1 m step
+    g[3, :] = 0.0  # a hairline crack across both surfaces
+    g[:, 5] = 0.0  # the edge itself has no depth
+    out = fill_cracks(g)
+    assert np.allclose(out[3, :4], 2.0)
+    assert np.allclose(out[3, 8:], 1.0)
+    # Across the step nothing is filled: the neighbours disagree.
+    assert np.all(out[4:10, 5] == 0.0)
+    keep = np.zeros(g.shape, bool)
+    keep[3, 1] = True
+    assert fill_cracks(g, keep)[3, 1] == 0.0

@@ -50,9 +50,13 @@ def test_the_anchor_smooths_and_restarts_when_the_lift_moves() -> None:
     np.testing.assert_allclose(anchor.matrix(CAM_XY), np.eye(4))
     assert anchor.update(_floor(-0.09), CAM_XY, lift=0.75)
     assert anchor.offset == pytest.approx(0.09, abs=0.005)
-    # A noisy frame moves it only part of the way.
-    assert anchor.update(_floor(-0.03, seed=1), CAM_XY, lift=0.75)
-    assert 0.06 < anchor.offset < 0.085
+    # The first fits are averaged ...
+    for seed in range(1, 20):
+        assert anchor.update(_floor(-0.09, seed=seed), CAM_XY, lift=0.75)
+    assert anchor.offset == pytest.approx(0.09, abs=0.003)
+    # ... and once settled, a stray fit barely moves it.
+    assert anchor.update(_floor(-0.03, seed=40), CAM_XY, lift=0.75)
+    assert 0.086 < anchor.offset < 0.09
     # No floor in view: the correction is kept.
     assert not anchor.update(_floor(0.6), CAM_XY, lift=0.75)
     assert anchor.active
