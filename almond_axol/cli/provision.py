@@ -27,6 +27,10 @@ The single idempotent provisioning path for the pieces ``uv tool install`` /
                       via rustup if needed; sources fetched at the installed
                       package's ref for tool installs), required by hardware
                       control (see :mod:`almond_axol.rt`).
+* ``web.install``   — the control panel and VR app, built at the installed
+                      commit for a git (main channel) install; release
+                      wheels ship them prebuilt (see
+                      :mod:`almond_axol.cli.web_install`).
 * ``ik.warm``       — the IK solver's first compile for this robot's model
                       (Jelly if attached, else its saved mount), so the
                       first session after an update starts without the ~1 min
@@ -115,7 +119,7 @@ from ..utils.host_update_lock import (
 from ..utils.state_files import privileged_service_active, spawned_by_serve
 from ..utils.sudo import prime_sudo, run_root
 from ..zed import calibration as zed_calibration
-from . import tracker_install
+from . import tracker_install, web_install
 from .gst import build_zed as gst_build_zed
 from .gst import install as gst_install
 from .zed import driver as zed_driver
@@ -247,7 +251,8 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
         help=(
             "Install/refresh the non-PyPI + system pieces "
             "(cameras, adb, Lighthouse tracking, board access, the operator's "
-            "real-time scheduling grant, and the axol-rt control core), then "
+            "real-time scheduling grant, the axol-rt control core, and the "
+            "control panel on a main-channel install), then "
             "apply this host's real-time tuning (Jetson clocks, CAN interrupt)."
         ),
     )
@@ -492,6 +497,10 @@ def _run_locked() -> None:
     # step it is reported rather than aborting the run, and any failure makes
     # the command exit non-zero below.
     step(_RT_STEP, rt_install.run)
+    # The control panel + VR app for a git (main channel) install, whose wheel
+    # has no prebuilt UI. A no-op for release installs. Optional: without it
+    # the host still serves the API, and the hosted UI drives it.
+    step("control panel build (web.install)", web_install.run)
     # The IK's first compile for this robot's model (~1 min on a Jetson),
     # done now rather than while the operator waits for the first session
     # after the update. In its own process: the IK's XLA flags must be set

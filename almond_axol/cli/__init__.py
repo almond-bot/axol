@@ -27,6 +27,7 @@ from . import provision as provision_cmd
 from . import safety as safety_cmd
 from . import safety_update as safety_update_cmd
 from . import serve as serve_cmd
+from . import web_install as web_install_cmd
 from .can import driver as can_driver
 from .can import enable as can_enable
 from .can import setup as can_setup
@@ -199,6 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     gst_install.add_parser(subparsers)
     gst_build_zed.add_parser(subparsers)
     rt_install.add_parser(subparsers)
+    web_install_cmd.add_parser(subparsers)
     provision_cmd.add_parser(subparsers)
     ik_warm.add_parser(subparsers)
     jetson_setup.add_parser(subparsers)
