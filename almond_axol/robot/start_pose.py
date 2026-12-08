@@ -18,9 +18,11 @@ naturally settle, so it says nothing about whether they are where they
 should be at power-up.
 
 The check runs right after the robot is enabled, before anything is
-commanded: enabling only holds the measured pose, and the flow's normal
-startup-failure teardown then torques the arms back off where they are. It
-can't run earlier — on a merely ``connect()``-ed bus the MyActuator joints
+commanded: enabling only holds the measured pose. A refusal then leaves the
+motors on, holding that pose: arms that far from zero may be raised (a
+shutdown park that stopped early leaves them held up), and turning the
+motors off would drop them. The operator moves them back under Gravity comp.
+It can't run earlier — on a merely ``connect()``-ed bus the MyActuator joints
 have not been through the realtime core's prep reset yet, so their
 multi-turn positions are not trustworthy.
 """
@@ -99,6 +101,7 @@ def check_start_pose(
         f"refusing to start: {len(deviations)} arm joint(s) more than "
         f"{tolerance_deg:g}° from zero:\n"
         + "\n".join(lines)
-        + "\nMove the arms back to their natural resting pose by hand (e.g. "
-        "under `axol gravity-comp`) and start again."
+        + "\nThe motors stay on and hold the arms where they are. Start Gravity "
+        "comp (`axol gravity-comp`), guide the arms down to their natural "
+        "resting pose by hand, then start again."
     )

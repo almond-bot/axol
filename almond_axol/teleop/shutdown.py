@@ -11,14 +11,20 @@ through both legs (:meth:`VRTeleopCore.begin_park`).
 Native ``axol teleop`` (``VRTeleop._park_arms``) and ``collect-data``
 (``_park_before_disconnect``) both run :func:`park_arms`, so the sequencing
 cannot drift between them. Each caller supplies its own robot hooks and
-decides what to log; every outcome other than ``"done"`` leaves the arms
-where they are for the torque-off that follows, which is what happened before
-the park existed.
+decides what to log. Every outcome other than ``"done"`` leaves the arms
+somewhere a torque-off could drop them from, so :func:`park_arms` first
+re-targets the command stream to the measured pose
+(:meth:`VRTeleopCore.hold_measured_pose`), and the caller (see
+:func:`park_held`) then releases the robot with the motors still holding
+instead of disabling them. A false contact trip on a heavily loaded move must never
+turn into a fall; the operator lowers the arms under Gravity comp.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import logging
 import signal
 import threading
 import time
@@ -29,17 +35,37 @@ import numpy as np
 
 from ..constants import PARK_TIMEOUT_S, PARK_ZERO_TIMEOUT_S
 
+_logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from .core import VRTeleopCore
 
 # What each non-``done`` outcome means for the operator, worded for the
-# warning the flows log before torquing the arms off where they are.
+# warning the flows log before they release the robot with the arms held
+# where they stopped (motors on). Followed by :data:`HELD_HINT`.
 OUTCOME_MESSAGES: dict[str, str] = {
-    "contact": "the park stopped on contact; disabling the arms where they are",
-    "timeout": "the park ran out of time; disabling the arms where they are",
-    "aborted": "the park was aborted (second Ctrl+C); disabling the arms where they are",
-    "failed": "the park's plan was refused; disabling the arms where they are",
+    "contact": "The park stopped on contact. The arms are holding where they "
+    "stopped, with the motors on.",
+    "timeout": "The park ran out of time. The arms are holding where they "
+    "stopped, with the motors on.",
+    "aborted": "The park was stopped by a second Ctrl+C. The arms are holding "
+    "where they stopped, with the motors on.",
+    "failed": "The path for the park was refused. The arms are holding where "
+    "they stopped, with the motors on.",
 }
+
+# What the operator does next with arms left holding after a park that did
+# not finish.
+HELD_HINT = "To lower the arms, start Gravity comp and guide them down by hand."
+
+# How long a park that stopped early streams the measured-pose hold before
+# returning, so the command the motors keep after release is that hold.
+_HOLD_SETTLE_S = 0.2
+
+
+def park_held(outcome: str) -> bool:
+    """Whether a park that ended with ``outcome`` must leave the motors on."""
+    return outcome != "done"
 
 
 # What the operator chose for the arms when a teleop session stops (see
@@ -148,13 +174,19 @@ async def park_arms(
     are already home and no reset is playing — a stop that lands mid-reset
     finishes that move), then the zero leg when ``park_to_zero``. A leg
     that ends on contact, its cap, an abort, or a refused plan ends the park
-    there: nobody is left to hand-guide the arms and press reset, so a limp
-    hold would only delay the same torque-off. Tracking is blocked for the
-    whole park; the grips and the headset's reset button are ignored.
+    there: nobody is left in the headset to hand-guide the arms and press
+    reset, so the limp contact hold is skipped and the arms hold where they
+    stopped instead. Tracking is blocked for the whole park; the grips and
+    the headset's reset button are ignored.
 
     Returns ``"done"``, ``"contact"``, ``"timeout"``, ``"aborted"`` or
-    ``"failed"`` (see :data:`OUTCOME_MESSAGES`). Hook arguments are those of
-    :meth:`VRTeleopCore.guarded_return`; ``abort`` is polled every cycle.
+    ``"failed"`` (see :data:`OUTCOME_MESSAGES`). On any outcome but
+    ``"done"`` the arms are left commanded to hold their measured pose
+    (:meth:`VRTeleopCore.hold_measured_pose`, streamed for
+    :data:`_HOLD_SETTLE_S`), and the caller must release the robot with the
+    motors on (:func:`park_held`) rather than disable it. Hook arguments are
+    those of :meth:`VRTeleopCore.guarded_return`; ``abort`` is polled every
+    cycle.
     """
     legs: list[tuple[str, float]] = []
     if not (core.at_rest and not core.is_resetting):
@@ -165,50 +197,102 @@ async def park_arms(
         return "done"
     core.block_engage()
     core.begin_park()
+
+    async def _hold_where_they_are() -> None:
+        reset_command_state()
+        left, right = get_positions()
+        core.hold_measured_pose(left, right)
+        interval = 1.0 / float(core.config.frequency)
+        for _ in range(max(1, round(_HOLD_SETTLE_S / interval))):
+            await send_step()
+            await asyncio.sleep(interval)
+
     try:
-        for goal, timeout in legs:
-            contact = False
-            deadline = time.perf_counter() + timeout
-
-            def _on_contact() -> None:
-                nonlocal contact
-                contact = True
-
-            def _stopped() -> bool:
-                return (
-                    contact
-                    or time.perf_counter() >= deadline
-                    or (abort is not None and abort())
-                )
-
-            core.reset_error = None
-            if goal == "zero":
-                announce("Parking the arms at zero before torque-off.")
-                core.request_zero()
-            else:
-                announce("Returning the arms to rest before torque-off.")
-                if not core.is_resetting:
-                    core.request_reset()
-            await core.guarded_return(
+        try:
+            outcome = await _play_legs(
+                core,
+                legs,
                 send_step=send_step,
                 gravity_step=gravity_step,
                 torque_residuals=torque_residuals,
                 reset_command_state=reset_command_state,
                 get_positions=get_positions,
-                stopped=_stopped,
-                # The hold's "press reset" prompt has no one to read it here.
-                announce=lambda msg: None if contact else announce(msg),
-                on_contact=_on_contact,
-                move_timeout_s=timeout,
+                announce=announce,
+                abort=abort,
             )
-            if contact:
-                return "contact"
-            if abort is not None and abort():
-                return "aborted"
-            if time.perf_counter() >= deadline:
-                return "timeout"
-            if core.reset_error is not None:
-                return "failed"
-        return "done"
+        except BaseException:
+            # A leg raised partway: the last command is a point on the
+            # abandoned path. Re-target the hold to where the arms are before
+            # the caller releases the robot with the motors on.
+            try:
+                await _hold_where_they_are()
+            except BaseException:  # keep the original error
+                _logger.warning(
+                    "could not re-target the held arms to their measured pose",
+                    exc_info=True,
+                )
+            raise
+        if park_held(outcome):
+            await _hold_where_they_are()
+        return outcome
     finally:
         core.unblock_engage()
+
+
+async def _play_legs(
+    core: VRTeleopCore,
+    legs: list[tuple[str, float]],
+    *,
+    send_step: Callable[[], Awaitable[object]],
+    gravity_step: Callable[[], Awaitable[object]],
+    torque_residuals: Callable[[], tuple[object, object]],
+    reset_command_state: Callable[[], None],
+    get_positions: Callable[[], tuple[np.ndarray, np.ndarray]],
+    announce: Callable[[str], None],
+    abort: Callable[[], bool] | None,
+) -> str:
+    """Play the park's legs in order; the first non-``done`` outcome ends it."""
+    for goal, timeout in legs:
+        contact = False
+        deadline = time.perf_counter() + timeout
+
+        def _on_contact() -> None:
+            nonlocal contact
+            contact = True
+
+        def _stopped() -> bool:
+            return (
+                contact
+                or time.perf_counter() >= deadline
+                or (abort is not None and abort())
+            )
+
+        core.reset_error = None
+        if goal == "zero":
+            announce("Parking the arms at zero before torque-off.")
+            core.request_zero()
+        else:
+            announce("Returning the arms to rest before torque-off.")
+            if not core.is_resetting:
+                core.request_reset()
+        await core.guarded_return(
+            send_step=send_step,
+            gravity_step=gravity_step,
+            torque_residuals=torque_residuals,
+            reset_command_state=reset_command_state,
+            get_positions=get_positions,
+            stopped=_stopped,
+            # The hold's "press reset" prompt has no one to read it here.
+            announce=lambda msg: None if contact else announce(msg),
+            on_contact=_on_contact,
+            move_timeout_s=timeout,
+        )
+        if contact:
+            return "contact"
+        if abort is not None and abort():
+            return "aborted"
+        if time.perf_counter() >= deadline:
+            return "timeout"
+        if core.reset_error is not None:
+            return "failed"
+    return "done"

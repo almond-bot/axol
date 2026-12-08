@@ -759,6 +759,30 @@ class VRTeleopCore:
         )
         self.seed_filters(cur_left, cur_right)
 
+    def hold_measured_pose(
+        self, cur_left: np.ndarray | None, cur_right: np.ndarray | None
+    ) -> None:
+        """Make the next commands hold the measured pose (a park that stopped early).
+
+        A shutdown park that ends on contact, its cap, an abort or a refused
+        plan leaves the arms wherever they stopped, and the owner then
+        releases the robot with the motors still holding instead of torquing
+        them off (raised arms would fall). This re-targets the command stream
+        to where the arms *are*, so the held command does not keep pressing
+        toward the abandoned path (into whatever the arms hit): IK paused,
+        any reset dropped, target and filters re-seeded at the measured
+        joints. In shutdown-park mode the grippers keep the grasp snapshotted
+        when the park began, so a held object is not let go. Arguments as in
+        :meth:`resync_to_positions`. Safe from any thread.
+        """
+        self.pause_ik()
+        self.cancel_reset()
+        grips = self._park_grippers if self._parking else None
+        self.resync_to_positions(cur_left, cur_right)
+        if grips is not None:
+            self.set_initial_grips(*grips)
+            self.seed_filters(cur_left, cur_right)
+
     # ------------------------------------------------------------------
     # Reset control
     # ------------------------------------------------------------------

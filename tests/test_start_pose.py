@@ -122,6 +122,45 @@ class TeleopStartupRefusalTest(unittest.IsolatedAsyncioTestCase):
         get_context.assert_not_called()
         teleop._robot.disable.assert_awaited_once()
 
+    async def test_a_refused_start_keeps_the_motors_holding_the_arms(self) -> None:
+        # Arms far from zero may be raised (a park that stopped early leaves
+        # them held up): the refusal must not turn the motors off beneath
+        # them, so the startup teardown releases the robot still holding.
+        teleop = object.__new__(VRTeleop)
+        teleop._vr_server = SimpleNamespace(enable=AsyncMock(), disable=AsyncMock())
+        teleop._vr_thread = None
+        teleop._vr_loop = None
+        teleop._vr_stop = threading.Event()
+        teleop._vr_ready = threading.Event()
+        teleop._vr_start_error = None
+        teleop._vr_cleanup_error = None
+        teleop._ik_thread = None
+        teleop._ik_stop = threading.Event()
+        teleop._parent_conn = None
+        teleop._ik_process = None
+        teleop._jelly = None
+        teleop._live = SimpleNamespace(announce=Mock(), apply=Mock())
+        teleop._robot = SimpleNamespace(
+            enable=AsyncMock(),
+            disable=AsyncMock(),
+            disconnect=AsyncMock(),
+            torque_residuals=Mock(),
+            gravity_compensate=AsyncMock(),
+            reset_command_state=Mock(),
+            get_positions=AsyncMock(return_value=(_arm(90, 0, 0, 0), _arm(-90))),
+        )
+
+        with (
+            patch("almond_axol.teleop.teleop.multiprocessing.get_context", Mock()),
+            self.assertRaisesRegex(StartPoseError, "motors stay on"),
+        ):
+            async with asyncio.timeout(1.0):
+                await VRTeleop.__aenter__(teleop)
+
+        teleop._robot.disconnect.assert_awaited_once()
+        teleop._robot.disable.assert_not_awaited()
+        self.assertFalse(teleop._hold_on_disable)
+
 
 if __name__ == "__main__":
     unittest.main()

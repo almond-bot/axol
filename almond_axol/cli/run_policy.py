@@ -53,7 +53,7 @@ from ..recording import (
 )
 from ..robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
 from ..robot.control import ContactWatchdog
-from ..robot.start_pose import check_start_pose
+from ..robot.start_pose import StartPoseError, check_start_pose
 from ..teleop.config import VRTeleopConfig
 from ..teleop.filter import TrapezoidalFilter
 from ..utils.logquiet import quiet_noisy_loggers
@@ -3133,7 +3133,8 @@ def _run(
                     torque_threshold=cfg.reset_torque_threshold,
                     gravity_comp_kd=cfg.reset_gravity_comp_kd,
                     # A contact trip ends the park at once rather than holding
-                    # limp until the deadline: the torque-off follows anyway.
+                    # limp until the deadline: the caller then holds the arms
+                    # where they stopped (hold_where_stopped).
                     stopped=lambda: (
                         contact.is_set() or time.perf_counter() >= deadline
                     ),
@@ -3225,7 +3226,13 @@ def _run(
         robot.connect()
         robot_connected = True
         # The first return to rest plays unsupervised; refuse it from far away.
-        check_start_pose(robot.positions)
+        # Arms that far from zero may be raised, so a refusal keeps the
+        # motors holding them through the teardown.
+        try:
+            check_start_pose(robot.positions)
+        except StartPoseError:
+            robot.hold_on_disconnect()
+            raise
 
         # A Cartesian-action policy resolves each action to joints via IK in
         # send_action. Build that solver now, before the control loop, so its
@@ -3726,8 +3733,11 @@ def _run(
         #
         # Bounded by the deadline ``final=True`` installs, polled once per
         # control cycle whose own robot call the driver caps at 1 s. Every
-        # failure is swallowed, so the disconnect below happens either way and
-        # a lost park costs only what was lost before it existed.
+        # failure is swallowed, so the disconnect below happens either way. A
+        # park that started but did not finish leaves the arms holding where
+        # they stopped, and the disconnect keeps the motors on: turning them
+        # off would drop raised arms.
+        park_started = False
         try:
             if (
                 episode_workers_stopped
@@ -3741,9 +3751,13 @@ def _run(
                 _logger.info(
                     "Parking the arms (rest pose, then zero) before disabling them."
                 )
-                _return_to_rest_guarded(final=True)
+                park_started = True
+                if not _return_to_rest_guarded(final=True):
+                    reset_controller.hold_where_stopped(robot)
         except BaseException:
             _logger.exception("return to rest before disconnect failed")
+            if park_started and reset_controller is not None:
+                reset_controller.hold_where_stopped(robot)
 
         # ``disconnect()`` is null-safe and idempotent; always call it so a
         # ``connect()`` that bailed mid-enable doesn't leak the asyncio

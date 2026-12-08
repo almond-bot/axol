@@ -36,7 +36,7 @@ import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Callable
 
-from ..constants import ARM_JOINTS
+from ..constants import ARM_JOINTS, Joint
 from ..robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
 
 if TYPE_CHECKING:
@@ -597,6 +597,57 @@ class IKResetController:
             t0 = time.perf_counter()
             robot.gravity_compensate(kd=gravity_comp_kd)
             time.sleep(max(0.0, period - (time.perf_counter() - t0)))
+
+    def hold_where_stopped(self, robot: "AxolRobot", *, settle_s: float = 0.2) -> None:
+        """A teardown park that did not finish: hold the arms, keep the motors on.
+
+        The park ended on contact, its deadline, or a refused plan, so the
+        arms may be raised; turning the motors off would drop them. Marks the
+        robot so its next ``disconnect()`` leaves every motor on its last
+        command (:meth:`AxolRobot.hold_on_disconnect`), then streams the
+        measured pose for ``settle_s`` so that last command holds where the
+        arms *are* rather than pressing on toward the abandoned path. The
+        grippers keep their commanded grasp. The pose comes from
+        :meth:`AxolRobot.parking_positions`, so stale feedback, a fault or a
+        limp core skips the re-target and leaves the last command in place.
+        Never raises: the motors stay on even if the re-targeted hold cannot
+        be sent.
+        """
+        from ..teleop.shutdown import HELD_HINT
+
+        robot.hold_on_disconnect()
+        _logger.warning(
+            "The park did not finish. The arms are holding where they stopped, "
+            "with the motors on. %s",
+            HELD_HINT,
+        )
+        try:
+            # The same freshness, fault and limp checks as the park: a stale
+            # or untrusted reading keeps the last command instead.
+            left, right = robot.parking_positions()
+            robot.reset_command_state()
+            try:
+                l_grip, r_grip = robot.parking_gripper_hold()
+            except Exception:  # noqa: BLE001 - fall back to the measured grasp
+                l_grip, r_grip = float(left[7]), float(right[7])
+            action: dict[str, float] = {}
+            for j in Joint:
+                if j in ARM_JOINTS:
+                    ai = ARM_JOINTS.index(j)
+                    action[f"left_{j.value}.pos"] = float(left[ai])
+                    action[f"right_{j.value}.pos"] = float(right[ai])
+                else:
+                    action[f"left_{j.value}.pos"] = float(l_grip)
+                    action[f"right_{j.value}.pos"] = float(r_grip)
+            period = 1.0 / float(self._vr_cfg.frequency)
+            for _ in range(max(1, round(settle_s / period))):
+                robot.send_action(action)
+                time.sleep(period)
+        except Exception:  # noqa: BLE001 - the motors stay on regardless
+            _logger.warning(
+                "could not re-target the held arms to their measured pose",
+                exc_info=True,
+            )
 
     def stop(self) -> None:
         """Signal shutdown, close the pipe, and prove subprocess exit.

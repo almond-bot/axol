@@ -52,7 +52,7 @@ from ..robot.base import (
 )
 from ..robot.control import ContactWatchdog
 from ..robot.jelly import Jelly
-from ..robot.start_pose import check_start_pose
+from ..robot.start_pose import StartPoseError, check_start_pose
 from ..teleop_activity import TeleopActivityMarker
 from ..utils.jetson_diag import TegraStatsDiag
 from ..utils.proc_diag import SystemDiag
@@ -63,9 +63,11 @@ from .core import VRTeleopCore, measured_arms, wait_for_ik_ready
 from .live import LiveSettings
 from .recorder import make as _recorder_make
 from .shutdown import (
+    HELD_HINT,
     OUTCOME_MESSAGES,
     abort_on_sigint,
     park_arms,
+    park_held,
     register_arms_probe,
     take_stop_choice,
 )
@@ -258,6 +260,9 @@ class VRTeleop:
         self._ik_process: multiprocessing.context.SpawnProcess | None = None
         self._ik_thread: threading.Thread | None = None
         self._ik_stop: threading.Event = threading.Event()
+        # Set when enable() refused to start with the arms far from zero: they
+        # may be raised and held there, so teardown leaves the motors on.
+        self._hold_on_disable = False
         # Stashed only so the CPU diag can label the relay subprocess.
         self._video_manager: object | None = None
 
@@ -426,8 +431,14 @@ class VRTeleop:
         await self._robot.enable()
         pos_l, pos_r = await self._robot.get_positions()
         # The startup trajectory plays from here to rest unsupervised; refuse
-        # it from far away. __aenter__'s teardown torques the arms back off.
-        check_start_pose((pos_l, pos_r))
+        # it from far away. Arms that far from zero may be raised (a park that
+        # stopped early leaves them held up), so __aenter__'s teardown leaves
+        # the motors holding them rather than turning them off.
+        try:
+            check_start_pose((pos_l, pos_r))
+        except StartPoseError:
+            self._hold_on_disable = True
+            raise
         if self._jelly is not None:
             # After the arms so a Jelly failure (missing CAN interface, GPIO
             # chip) surfaces before the IK worker spins up; its command task
@@ -513,14 +524,20 @@ class VRTeleop:
         # What the operator chose for the arms at Stop (the control panel
         # asks when they are away from rest): park them, or leave every motor
         # holding its last command. Ctrl+C and the CLI always park.
-        hold = take_stop_choice() == "hold" and self._can_hold_on_stop()
+        hold_on_disable = getattr(self, "_hold_on_disable", False)
+        self._hold_on_disable = False
+        hold = (
+            take_stop_choice() == "hold" or hold_on_disable
+        ) and self._can_hold_on_stop()
         if hold:
             _logger.info("Leaving the arms holding where they are; the motors stay on.")
         else:
             # Park before anything is torn down: the return-to-rest is planned
             # by the IK worker and played by the IK dispatch thread, both of
-            # which the shutdown below stops.
-            await self._park_arms()
+            # which the shutdown below stops. A park that stopped early left
+            # the arms holding where they are: release them with the motors
+            # on rather than drop them.
+            hold = await self._park_arms() and self._can_hold_on_stop()
 
         # Stop new work first, then turn the hardware off before waiting on
         # background workers.  A wedged IK reader must not delay torque-off.
@@ -839,8 +856,13 @@ class VRTeleop:
             return False
         return bool(self._core.is_resetting or not self._core.at_rest)
 
-    async def _park_arms(self) -> None:
+    async def _park_arms(self) -> bool:
         """Park the arms — rest, then zero — before the torque comes off.
+
+        Returns ``True`` when the park started but did not finish: the arms
+        are then holding wherever they stopped, and :meth:`_disable` must
+        release the robot with the motors on instead of disabling it.
+        ``False`` when the park finished or was skipped.
 
         Raised arms drop under gravity the moment they are disabled, so
         teardown parks them first: the guarded return to rest, then (with
@@ -855,31 +877,40 @@ class VRTeleop:
         that move instead of starting a new one.
 
         Each leg is capped (:data:`PARK_TIMEOUT_S`, :data:`PARK_ZERO_TIMEOUT_S`)
-        and every failure is swallowed, so the torque-off that follows is never
-        skipped. A contact trip, a second Ctrl+C or a refused plan ends the
-        park at once: nobody is left to hand-guide the arms and press reset,
-        so waiting out the cap in a limp hold would only delay the same
-        torque-off. Losing the park costs only what was already lost before it
-        existed.
+        and every failure is swallowed, so teardown always continues. A
+        contact trip, the cap, a second Ctrl+C or a refused plan ends the park
+        at once with the arms holding their measured pose (see
+        :func:`~almond_axol.teleop.shutdown.park_arms`); so does a park that
+        raised. Turning the motors off there would drop raised arms (a false
+        contact trip on a heavily loaded move is enough), so the motors stay
+        on and the operator lowers the arms under Gravity comp.
         """
         if not self._guard_supported():
-            return
+            return False
         if self._core.ik_paused:
-            return
+            return False
         park_to_zero = bool(self._config.park_to_zero)
         if self._core.at_rest and not self._core.is_resetting and not park_to_zero:
-            return
+            return False
         if self._ik_process is None or not self._ik_process.is_alive():
-            return
+            return False
         if self._ik_thread is None or not self._ik_thread.is_alive():
-            return
+            return False
         abort = threading.Event()
         try:
             left, right = await asyncio.wait_for(
                 self._robot.get_positions(), timeout=_BUS_PROBE_TIMEOUT_S
             )
             if left is None and right is None:
-                return
+                return False
+        except BaseException:
+            # The bus no longer reports a pose: nothing to plan a park from.
+            _logger.warning(
+                "The arm positions could not be read, so the arms were not parked.",
+                exc_info=True,
+            )
+            return False
+        try:
             with abort_on_sigint(abort):
                 outcome = await park_arms(
                     self._core,
@@ -894,14 +925,18 @@ class VRTeleop:
                     rest_timeout_s=PARK_TIMEOUT_S,
                     zero_timeout_s=PARK_ZERO_TIMEOUT_S,
                 )
-            if outcome != "done":
-                _logger.warning("%s", OUTCOME_MESSAGES.get(outcome, outcome))
         except BaseException:
             _logger.warning(
-                "the park before torque-off did not finish; disabling the arms "
-                "where they are",
+                "The park did not finish. The arms are holding where they "
+                "stopped, with the motors on. %s",
+                HELD_HINT,
                 exc_info=True,
             )
+            return True
+        if not park_held(outcome):
+            return False
+        _logger.warning("%s %s", OUTCOME_MESSAGES.get(outcome, outcome), HELD_HINT)
+        return True
 
     # ------------------------------------------------------------------
     # Main loop
