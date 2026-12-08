@@ -172,7 +172,9 @@ class EnsureFirmwareTest(unittest.TestCase):
             hub_fw, "flash", return_value=hub_fw.FIRMWARE_VERSION
         ) as flash:
             flashed = hub_fw.ensure_hub_firmware([CAN_LEFT], sysfs=self.sysfs.root)
-        flash.assert_called_once_with("1-3", sysfs=self.sysfs.root)
+        flash.assert_called_once_with(
+            "1-3", model=hub_fw.AXOL_HUB, sysfs=self.sysfs.root
+        )
         self.assertEqual([h.port for h in flashed], ["1-3"])
         hub_fw._wait_for_channels.assert_called_once_with([CAN_LEFT])
 
