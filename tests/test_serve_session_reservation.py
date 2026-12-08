@@ -662,8 +662,8 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             str(caught.exception),
-            "The arms were disconnected on the control panel. Connect them on the "
-            "Devices page, then try again.",
+            "The arms were disconnected on the control panel. Press Connect on "
+            "the Axol card under Devices, then try again.",
         )
         self.assertEqual(robot.connects, 0)
 

@@ -3834,8 +3834,8 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             error = str(json.loads(bytes(result.body)).get("error") or "")
             if "manual disconnect" in error:
                 raise RuntimeError(
-                    "The arms were disconnected on the control panel. Connect them "
-                    "on the Devices page, then try again."
+                    "The arms were disconnected on the control panel. Press "
+                    "Connect on the Axol card under Devices, then try again."
                 )
             raise RuntimeError(
                 f"The arms did not connect ({error}). Check them on the Devices "
