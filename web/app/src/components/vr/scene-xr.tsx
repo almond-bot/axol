@@ -18,7 +18,10 @@
  * the points that fits the budget from `lib/vr-scene-lod.ts`, thinned again
  * with distance. The budget is capped for the Quest and lowered when frames
  * run long. Uploads pause while the head moves fast. Points fade darker and
- * greyer as they age, as on the control panel's Teleop page.
+ * greyer as they age, as on the control panel's Teleop page. Their positions
+ * and colors come from the cloud's surface fit, like the panel's, but they
+ * stay square sprites: the panel's disc splats (`lib/scene-splat.ts`) discard
+ * pixels, which costs a tiled mobile GPU its early depth test.
  *
  * Live view. With **Live view** on, the head camera's newest depth frame is
  * drawn over the points as a surface colored from the head camera's video
