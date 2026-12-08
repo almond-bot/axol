@@ -685,20 +685,28 @@ def test_websocket_streams_the_scene(
     depth_source,  # noqa: ANN001
 ) -> None:
     worker = FakeWorker([chunk((0, 0, 0), 64), chunk((3, 0, 0), 8)])
-    monkeypatch.setattr(
-        app_module,
-        "SceneHub",
-        lambda lidar: SceneHub(
-            lidar=lidar,
-            worker_factory=lambda: worker,
-            lidar_present=lambda: False,
-            torso_from_scene=lambda frame: np.eye(4),
-            tick=0.02,
-            linger=0.1,
-        ),
-    )
+    hubs: list[SceneHub] = []
+
+    def make_hub(lidar):  # noqa: ANN001, ANN202
+        hubs.append(
+            SceneHub(
+                lidar=lidar,
+                worker_factory=lambda: worker,
+                lidar_present=lambda: False,
+                torso_from_scene=lambda frame: np.eye(4),
+                tick=0.02,
+                linger=0.1,
+            )
+        )
+        return hubs[-1]
+
+    monkeypatch.setattr(app_module, "SceneHub", make_hub)
     app = app_module.create_app()
     with TestClient(app) as client:
+        # The live view is asked for on the URL too.
+        with client.websocket_connect("/api/scene/ws?live=1") as ws:
+            assert ws.receive_json()["type"] == "status"
+            assert [sub.live for sub in hubs[0]._subs] == [True]
         info = client.get("/api/info").json()
         assert "scene" in info["features"]
         assert client.get("/api/scene/status").json()["type"] == "status"
