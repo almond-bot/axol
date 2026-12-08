@@ -13,6 +13,13 @@
  * The surface is pulled a little toward the viewer, so it draws over the
  * scene's points where it has data and the points show everywhere else.
  * `stride` draws every n-th grid cell (the headset uses 2).
+ *
+ * The scene's points are cell-sized squares at cell centres, which sit up to
+ * a cell in front of the surface they belong to, so some still poke through
+ * the surface as dots. While the surface shows, the scene's point shader
+ * hides every point the head camera sees on or behind the surface
+ * ({@link LIVE_HIDE_GLSL}, fed by {@link LiveHideUniforms}): the points show
+ * only around the live view and in its holes.
  */
 import {
   DataTexture,
@@ -26,7 +33,10 @@ import {
   RedFormat,
   RGFormat,
   ShaderMaterial,
+  Matrix4,
   type Texture,
+  Vector2,
+  Vector4,
 } from "three"
 import { LIVE_JUMP, type LiveFrame, type LiveSetup, type LiveView } from "@/lib/live-view"
 
@@ -38,6 +48,60 @@ export interface HeadVideo {
 
 /** How far (m) the surface is drawn toward the viewer, over the scene's 2 cm points. */
 export const LIVE_LIFT = 0.015
+/**
+ * A scene point up to this far (m) in front of the live surface still counts
+ * as on it and is hidden: half a 2 cm cell, the depth noise at 1-2 m and a
+ * little pose disagreement between the scene and the live frame.
+ */
+export const LIVE_HIDE_MARGIN = 0.04
+
+/** The uniforms a scene point shader needs to hide what the live view covers. */
+export interface LiveHideUniforms {
+  [name: string]: { value: unknown }
+  uLiveOn: { value: number }
+  uLiveDepth: { value: DataTexture | null }
+  uLiveFromScene: { value: Matrix4 }
+  uLiveK: { value: Vector4 }
+  uLiveSize: { value: Vector2 }
+  uLiveMargin: { value: number }
+}
+
+/** A fresh set of {@link LiveHideUniforms}, hiding nothing. */
+export function liveHideUniforms(): LiveHideUniforms {
+  return {
+    uLiveOn: { value: 0 },
+    uLiveDepth: { value: null },
+    uLiveFromScene: { value: new Matrix4() },
+    uLiveK: { value: new Vector4(1, 1, 0, 0) },
+    uLiveSize: { value: new Vector2(1, 1) },
+    uLiveMargin: { value: LIVE_HIDE_MARGIN },
+  }
+}
+
+/**
+ * GLSL for a scene point shader (with {@link LiveHideUniforms}):
+ * `liveHides(p)` is true for a point `p` (in the scene frame, the frame the
+ * live mesh's matrix is in) that the head camera sees on or behind the live
+ * surface.
+ */
+export const LIVE_HIDE_GLSL = /* glsl */ `
+  uniform float uLiveOn;
+  uniform sampler2D uLiveDepth;
+  uniform mat4 uLiveFromScene;
+  uniform vec4 uLiveK;
+  uniform vec2 uLiveSize;
+  uniform float uLiveMargin;
+  bool liveHides(vec3 p) {
+    if (uLiveOn < 0.5) return false;
+    vec4 c = uLiveFromScene * vec4(p, 1.0);
+    if (c.z < 0.05) return false;
+    vec2 px = vec2(uLiveK.x * c.x / c.z + uLiveK.z, uLiveK.y * c.y / c.z + uLiveK.w);
+    if (px.x < -0.5 || px.y < -0.5 || px.x > uLiveSize.x - 0.5 || px.y > uLiveSize.y - 0.5)
+      return false;
+    float d = texture2D(uLiveDepth, (px + 0.5) / uLiveSize).r;
+    return d > 0.0 && c.z > d - uLiveMargin;
+  }
+`
 
 const vertexShader = /* glsl */ `
   uniform sampler2D uDepth;
@@ -100,14 +164,17 @@ function noRaycast() {
 export class LiveMesh {
   readonly mesh: Mesh<InstancedBufferGeometry, ShaderMaterial>
   readonly stride: number
+  /** Shared with the scene's point shader, see {@link LIVE_HIDE_GLSL}. */
+  readonly hide: LiveHideUniforms
   private depthTex: DataTexture | null = null
   private uvTex: DataTexture | null = null
   private setupId = -1
   private frameSeq = -1
   private liveVersion = -1
 
-  constructor(stride = 1) {
+  constructor(stride = 1, hide: LiveHideUniforms = liveHideUniforms()) {
     this.stride = Math.max(1, Math.round(stride))
+    this.hide = hide
     const geometry = new InstancedBufferGeometry()
     geometry.setAttribute("position", new Float32BufferAttribute(CORNERS, 3))
     geometry.instanceCount = 0
@@ -157,6 +224,9 @@ export class LiveMesh {
     u.uDepth.value = this.depthTex
     u.uK.value = [...setup.K]
     u.uCols.value = cols
+    this.hide.uLiveDepth.value = this.depthTex
+    this.hide.uLiveK.value.set(setup.K[0], setup.K[1], setup.K[2], setup.K[3])
+    this.hide.uLiveSize.value.set(setup.width, setup.height)
     this.mesh.geometry.instanceCount = cols * rows
   }
 
@@ -187,6 +257,7 @@ export class LiveMesh {
       1
     )
     this.mesh.matrixWorldNeedsUpdate = true
+    this.hide.uLiveFromScene.value.copy(this.mesh.matrix).invert()
   }
 
   /**
@@ -210,6 +281,7 @@ export class LiveMesh {
   /** Draw the surface when `want` and it has a frame and a video. */
   show(want: boolean) {
     this.mesh.visible = want && this.ready
+    this.hide.uLiveOn.value = this.mesh.visible ? 1 : 0
   }
 
   get ready(): boolean {
@@ -217,6 +289,8 @@ export class LiveMesh {
   }
 
   dispose() {
+    this.hide.uLiveOn.value = 0
+    this.hide.uLiveDepth.value = null
     this.mesh.removeFromParent()
     this.mesh.geometry.dispose()
     this.mesh.material.dispose()

@@ -75,6 +75,7 @@ from typing import Any
 
 import numpy as np
 
+from .history import interpolate_pose, pose_distance
 from .types import HEAD_SLOT
 
 _logger = logging.getLogger(__name__)
@@ -86,6 +87,17 @@ GRID_WIDTH = 320
 UV_SCALE = 65534
 UV_NONE = 0xFFFF
 ZLIB_LEVEL = 1
+# Steadying (see LiveSteady): a pose change under these (m, rad) between two
+# frames is mostly lidar/fit jitter and is followed only part of the way; a
+# larger one is real motion and is followed at once.
+STEADY_M = 0.03
+STEADY_RAD = 0.017
+# Share of a jitter-sized change taken per frame (1 for real motion).
+STEADY_FOLLOW = 0.15
+# A grid depth within this of the held one (m) is averaged into it, with
+# this weight; a larger change (something moved) replaces it.
+STEADY_DEPTH_M = 0.03
+STEADY_DEPTH_WEIGHT = 0.3
 """zlib level: 1 is three times faster than 6 for 15 % more bytes."""
 
 _SETUP = struct.Struct("<4sIHH4f16sI")
@@ -523,6 +535,45 @@ def fit_alignment(
 # -- the worker side --------------------------------------------------------------
 
 
+class LiveSteady:
+    """Holds one camera's live surface still while the camera is still.
+
+    Each fused frame comes with its own pose (lidar map pose, joints, floor
+    fit) and its own depth noise, so drawn as is the surface jitters by a
+    few millimetres to a centimetre and shimmers ten times a second even
+    with the robot parked. Here a pose change smaller than ``STEADY_M`` /
+    ``STEADY_RAD`` moves the held pose only part of the way towards it (in
+    proportion to its size, at least ``STEADY_FOLLOW``), and grid depths that
+    agree with the held ones within ``STEADY_DEPTH_M`` are averaged. A larger
+    change, or a new grid size, is followed at once.
+    """
+
+    def __init__(self) -> None:
+        self.T: np.ndarray | None = None
+        self.depth: np.ndarray | None = None
+
+    def update(
+        self, T_scene_cam: np.ndarray, grid: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        T = np.asarray(T_scene_cam, float)
+        if self.T is None or self.depth is None or self.depth.shape != grid.shape:
+            self.T, self.depth = T.copy(), grid.astype(np.float32, copy=True)
+            return self.T, self.depth
+        lin, ang = pose_distance(self.T, T)
+        f = max(lin / STEADY_M, ang / STEADY_RAD)
+        if f >= 1.0:
+            self.T, self.depth = T.copy(), grid.astype(np.float32, copy=True)
+            return self.T, self.depth
+        self.T = interpolate_pose(self.T, T, max(STEADY_FOLLOW, f))
+        held = self.depth
+        new = np.asarray(grid, np.float32)
+        near = (held > 0) & (new > 0) & (np.abs(new - held) < STEADY_DEPTH_M)
+        out = new.copy()
+        out[near] = held[near] + STEADY_DEPTH_WEIGHT * (new[near] - held[near])
+        self.depth = out
+        return self.T, self.depth
+
+
 @dataclass
 class _Setup:
     key: tuple[Any, ...]
@@ -560,6 +611,7 @@ class LivePublisher:
         self._next_id = secrets.randbits(30) + 1
         self._seq = 0
         self.frames = 0
+        self._steady: dict[str, LiveSteady] = {}
 
     def publish(
         self,
@@ -577,9 +629,11 @@ class LivePublisher:
         setup = self._setup_for(spec, Kg, (grid.shape[1], grid.shape[0]))
         if setup is None:
             return False
+        steady = self._steady.setdefault(spec.slot, LiveSteady())
+        T_shown, grid = steady.update(T_scene_cam, grid)
         self._seq += 1
         self._frames[spec.slot] = encode_frame(
-            setup.setup, epoch, self._seq, t, T_scene_cam, grid
+            setup.setup, epoch, self._seq, t, T_shown, grid
         )
         self.frames += 1
         return True

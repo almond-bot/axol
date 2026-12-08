@@ -649,3 +649,43 @@ def test_the_scene_socket_streams_the_live_view_in_the_sim() -> None:
         publisher.join(timeout=2.0)
         feed.clear(owner)
         feed.clear_history()
+
+
+def test_steady_holds_a_still_camera_and_follows_real_motion() -> None:
+    from almond_axol.scene.history import pose_distance
+    from almond_axol.scene.live import STEADY_DEPTH_M, LiveSteady
+
+    rng = np.random.default_rng(1)
+    steady = LiveSteady()
+    base = np.eye(4)
+    base[:3, 3] = (0.2, 0.0, 1.3)
+    flat = np.full((20, 32), 1.0, np.float32)
+    flat[0, 0] = 0.0
+    shown = []
+    for _ in range(40):
+        T = base.copy()
+        T[:3, 3] += rng.normal(0.0, 0.004, 3)  # lidar-sized jitter
+        noisy = np.where(flat > 0, flat + rng.normal(0, 0.005, flat.shape), 0.0)
+        T_out, d_out = steady.update(T, noisy.astype(np.float32))
+        shown.append(T_out[:3, 3].copy())
+    # The shown pose moves far less from frame to frame than the input.
+    steps = np.linalg.norm(np.diff(shown[10:], axis=0), axis=1)
+    assert np.median(steps) < 0.002
+    assert pose_distance(T_out, base)[0] < 0.004
+    # Depth noise is averaged down; a hole stays a hole.
+    assert np.std(d_out[1:, 1:]) < 0.004
+    assert d_out[0, 0] == 0.0
+
+    # A real move (5 cm) is followed at once, depth and all.
+    moved = base.copy()
+    moved[0, 3] += 0.05
+    near = flat + 2 * STEADY_DEPTH_M
+    T_out, d_out = steady.update(moved, near)
+    np.testing.assert_allclose(T_out, moved)
+    np.testing.assert_allclose(d_out, near)
+
+    # Something moving in front of a still camera replaces the held depth.
+    hand = near.copy()
+    hand[5:10, 5:10] = 0.6
+    _T, d_out = steady.update(moved, hand)
+    assert np.allclose(d_out[5:10, 5:10], 0.6)
