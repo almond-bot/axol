@@ -18,6 +18,7 @@ import { LidarControls } from "@/components/lidar/lidar-controls"
 import { useJointPose, useJointPush } from "@/components/lidar/joint-push"
 import { useLidarStream } from "@/lib/lidar-stream"
 import {
+  floorAboveBase,
   lidarStatusLine,
   loadLidarSettings,
   saveLidarSettings,
@@ -50,7 +51,17 @@ function RobotAtPose({
     const link = BASE_LINKS.map((name) => model.robot.links[name]).find(Boolean)
     if (!link) return null
     model.scene.updateWorldMatrix(true, true)
-    return link.getWorldPosition(new Vector3()).negate()
+    // Scans have their origin on the floor, which need not be the link's.
+    const floor = model.robot.links.floor
+    const origin = link.getWorldPosition(new Vector3())
+    if (floor) {
+      const up = new Vector3().setFromMatrixColumn(link.matrixWorld, 2).normalize()
+      origin.addScaledVector(
+        up,
+        floorAboveBase(link.matrixWorld.elements, floor.matrixWorld.elements)
+      )
+    }
+    return origin.negate()
   }, [model])
   useJointPose(model?.robot ?? null, joints)
 

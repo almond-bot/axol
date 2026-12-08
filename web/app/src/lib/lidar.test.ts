@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   DEFAULT_LIDAR_SETTINGS,
+  floorAboveBase,
   LidarCloud,
   parseLidarFrame,
   parseLidarStatus,
@@ -81,5 +82,20 @@ describe("lidar status and settings", () => {
   it("ignores settings it doesn't know", () => {
     const saved = { ...DEFAULT_LIDAR_SETTINGS, cameraColor: true } as typeof DEFAULT_LIDAR_SETTINGS
     expect(sanitizeLidarSettings(saved)).toEqual(DEFAULT_LIDAR_SETTINGS)
+  })
+})
+
+describe("floorAboveBase", () => {
+  it("measures the floor along the base's up axis", () => {
+    // A base turned 90 degrees about z at (1, 2, -0.46), the floor 1 cm above it.
+    const base = [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 1, 2, -0.46, 1]
+    const floor = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, -0.45, 1]
+    expect(floorAboveBase(base, floor)).toBeCloseTo(0.01, 9)
+  })
+
+  it("ignores where the floor sits along the floor itself", () => {
+    const base = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    const floor = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.3, -0.2, 0.01, 1]
+    expect(floorAboveBase(base, floor)).toBeCloseTo(0.01, 9)
   })
 })

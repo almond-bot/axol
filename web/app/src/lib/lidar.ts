@@ -320,3 +320,17 @@ export function sanitizeLidarSettings(s: Partial<LidarSettings>): LidarSettings 
     colorBy: s.colorBy === "reflectivity" ? "reflectivity" : "height",
   }
 }
+
+/**
+ * How far above the base link's origin the floor sits, along the base's up
+ * axis (m). Scans arrive with their origin on the floor, while a base link's
+ * origin need not be there (the parcel Jelly's is 1 cm below it). `base` and
+ * `floor` are the two links' world matrices (column-major, as three.js keeps
+ * them); the base's rotation must be rigid.
+ */
+export function floorAboveBase(base: ArrayLike<number>, floor: ArrayLike<number>): number {
+  const dx = floor[12] - base[12]
+  const dy = floor[13] - base[13]
+  const dz = floor[14] - base[14]
+  return base[8] * dx + base[9] * dy + base[10] * dz
+}

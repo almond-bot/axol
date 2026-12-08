@@ -78,14 +78,14 @@ class StowClearsTheDeckTest(unittest.TestCase):
 
     def test_stows_at_shoulder_height_when_the_set_height_is_too_close(self) -> None:
         # Ask for more room than the set height leaves with the lift down
-        # (it keeps about 3 cm): the planner falls back to shoulder height,
+        # (it keeps about 5 cm): the planner falls back to shoulder height,
         # where the arms clear it.
-        clear = 0.05
+        clear = 0.065
         self.worker.set_lift(0.0)
         mid = self.worker._shoulder_mid()
         with (
             mock.patch("almond_axol.teleop.worker._STOW_DECK_CLEAR_M", clear),
-            mock.patch("almond_axol.teleop.worker._STOW_DECK_NEAR_M", 0.08),
+            mock.patch("almond_axol.teleop.worker._STOW_DECK_NEAR_M", 0.095),
             self.assertLogs("almond_axol.teleop.worker", "INFO") as logs,
         ):
             center, q = self._plan()

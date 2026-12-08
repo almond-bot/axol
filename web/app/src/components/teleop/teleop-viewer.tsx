@@ -71,7 +71,7 @@ import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
 import { MapGrid } from "@/components/lidar/map-grid"
 import { MapPoints } from "@/components/lidar/map-points"
 import { ObstacleCells } from "@/components/lidar/obstacle-cells"
-import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
+import { floorAboveBase, type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
 import { carryWithBase, planarPose, type PlanarPose } from "@/lib/follow-base"
 import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
 import { NavLayer } from "@/components/nav/nav-layer"
@@ -383,6 +383,7 @@ const MAP_SNAP_DOT = 0.015
 function MapLayer({
   map,
   base,
+  floor = null,
   hideAbove,
   nav = null,
   showPoints = true,
@@ -390,6 +391,8 @@ function MapLayer({
 }: {
   map: LidarMap
   base: Object3D
+  /** The floor link, when the base link's origin isn't on the floor. */
+  floor?: Object3D | null
   hideAbove: number
   nav?: NavLayerInput | null
   /** Draw the map's points, grid and obstacles. */
@@ -403,6 +406,8 @@ function MapLayer({
     last: null as LidarMap["pose"],
     pose: new Matrix4(),
     target: new Matrix4(),
+    frame: new Matrix4(),
+    lift: new Matrix4(),
     tPos: new Vector3(),
     tQuat: new Quaternion(),
     scale: new Vector3(),
@@ -425,11 +430,14 @@ function MapLayer({
       return
     }
     base.updateWorldMatrix(true, false)
+    // The map's base frame has its origin on the floor.
+    const up = floor ? floorAboveBase(base.matrixWorld.elements, floor.matrixWorld.elements) : 0
+    s.frame.copy(base.matrixWorld).multiply(s.lift.makeTranslation(0, 0, up))
     if (pose !== s.last) {
       s.last = pose
       // The map in the scene: T_world_base · T_base_map (the pose's inverse).
       poseMatrix(pose.m, s.pose).invert()
-      s.target.copy(base.matrixWorld).multiply(s.pose)
+      s.target.copy(s.frame).multiply(s.pose)
       s.target.decompose(s.tPos, s.tQuat, s.scale)
       const far =
         s.pos.distanceToSquared(s.tPos) > MAP_SNAP_M ** 2 ||
@@ -449,8 +457,8 @@ function MapLayer({
     g.matrix.compose(s.pos, s.quat, s.one)
     g.matrixWorldNeedsUpdate = true
     // Keep the map below Hide above, measured from the base's floor.
-    s.up.setFromMatrixColumn(base.matrixWorld, 2).normalize()
-    s.point.setFromMatrixPosition(base.matrixWorld).addScaledVector(s.up, hideAbove)
+    s.up.setFromMatrixColumn(s.frame, 2).normalize()
+    s.point.setFromMatrixPosition(s.frame).addScaledVector(s.up, hideAbove)
     clip[0].setFromNormalAndCoplanarPoint(s.up.negate(), s.point)
   })
   return (
@@ -484,10 +492,14 @@ function LidarLayer({
 }) {
   const group = useRef<Group>(null)
   const base = robot.links.jelly ?? robot.links.cart
+  const floor = robot.links.floor
+  const lift = useMemo(() => new Matrix4(), [])
   useFrame(() => {
     const g = group.current
     if (!base || !g) return
-    g.matrix.copy(base.matrixWorld)
+    // Scans have their origin on the floor, which need not be the base link's.
+    const up = floor ? floorAboveBase(base.matrixWorld.elements, floor.matrixWorld.elements) : 0
+    g.matrix.copy(base.matrixWorld).multiply(lift.makeTranslation(0, 0, up))
     g.matrixWorldNeedsUpdate = true
   })
   if (!base) return null
@@ -497,6 +509,7 @@ function LidarLayer({
         <MapLayer
           map={lidar.map}
           base={base}
+          floor={floor}
           hideAbove={lidar.settings.hideAbove}
           nav={lidar.nav}
           showPoints={lidar.showMap !== false}

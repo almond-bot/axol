@@ -8,7 +8,7 @@ const jelly: LiveRobotJoints = {
     right_e1_0: {},
     left_finger_1_joint: { limit: { upper: 0.0588 } },
     right_finger_1_joint: { limit: { upper: "0.0588" } },
-    lift: { limit: { upper: 0.305 } },
+    lift: { limit: { upper: 0.3335 } },
   },
 }
 
@@ -33,7 +33,7 @@ describe("liveRobotTargets", () => {
 
   it("lowers the lift from fully raised", () => {
     expect(liveRobotTargets({ ...sample, lift: 1 }, jelly).lift).toBe(0)
-    expect(liveRobotTargets({ ...sample, lift: 0.25 }, jelly).lift).toBeCloseTo(0.22875)
+    expect(liveRobotTargets({ ...sample, lift: 0.25 }, jelly).lift).toBeCloseTo(0.250125)
     expect(liveRobotTargets({ ...sample, lift: null }, jelly).lift).toBe(0)
   })
 
