@@ -41,11 +41,13 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 
 from ..constants import ARM_JOINTS, AxolModel, Joint, is_parcel_gripper, urdf_path
+from ..kinematics.gripper_joints import GripperJoints, gripper_joints
 from ..robot.control import ContactWatchdog
 from ..robot.gravity import GravityCompensator
 from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
@@ -121,6 +123,20 @@ class ArmHandover(Protocol):
     def handover_failed(self) -> None:
         """The core could not seat itself; the other source keeps the arms."""
         ...
+
+
+def _load_gripper_joints(
+    path: Path, logger: logging.Logger | None
+) -> GripperJoints | None:
+    """The URDF's gripper joints, or None when they can't be read (the
+    joints push then carries none and the viewers keep the fingers still)."""
+    try:
+        return gripper_joints(path)
+    except Exception:  # noqa: BLE001 - a missing pose must not stop teleop
+        (logger or logging.getLogger(__name__)).exception(
+            "teleop: couldn't read the gripper joints of %s", path.name
+        )
+        return None
 
 
 def measured_arms(robot: object) -> MeasuredArms | None:
@@ -383,11 +399,15 @@ class VRTeleopCore:
         # Resolved here, not per broadcast: it may read the settings file.
         model = resolve_robot_model(robot_model)
         mobile = model is AxolModel.MOBILE
-        self._urdf_file = urdf_path(
+        urdf = urdf_path(
             model,
             gripper=resolve_gripper(config.gripper) if mobile else "parallel",
             jelly=resolve_jelly_design(jelly_design) if mobile else "standard",
-        ).name
+        )
+        self._urdf_file = urdf.name
+        # The URDF's gripper joints, posed from each opening in the joints
+        # push (fingers or the parcel gripper's plate).
+        self._gripper_joints = _load_gripper_joints(urdf, logger)
         self._logger = logger
         self._broadcast = broadcast_tracking
         self._broadcast_mode = broadcast_mode
@@ -3251,6 +3271,16 @@ class VRTeleopCore:
                     "q": q,
                     "l_grip": round(float(left[7]), 3),
                     "r_grip": round(float(right[7]), 3),
+                    "grip_joints": (
+                        {
+                            name: round(v, 4)
+                            for name, v in self._gripper_joints.values(
+                                float(left[7]), float(right[7])
+                            ).items()
+                        }
+                        if self._gripper_joints is not None
+                        else {}
+                    ),
                     "engaged": self.teleop_enabled,
                     "urdf": self._urdf_file,
                     "lift": (

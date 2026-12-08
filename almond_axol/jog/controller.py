@@ -56,10 +56,31 @@ from typing import Any, Protocol
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from ..constants import urdf_path
+from ..kinematics.gripper_joints import GripperJoints, gripper_joints
 from .planner import Arm, JogPlan, JogPlanner, Pose, next_move_id
 from .servo import FRAMES, ArmJog, Frame, JogLimits
 
 _logger = logging.getLogger(__name__)
+
+
+def _model_gripper_joints(kinematics: object) -> GripperJoints | None:
+    """The gripper joints of the URDF ``kinematics`` solves for, or None
+    (a stand-in without a model, or a URDF that can't be read)."""
+    model = getattr(kinematics, "robot_model", None)
+    if model is None:
+        return None
+    try:
+        path = urdf_path(
+            model,
+            gripper=getattr(kinematics, "gripper", "parallel"),
+            jelly=getattr(kinematics, "jelly", "standard"),
+        )
+        return gripper_joints(path)
+    except Exception:  # noqa: BLE001 - the view keeps the fingers still
+        _logger.exception("jog: couldn't read the gripper joints")
+        return None
+
 
 # Seconds without a hold command before a source counts as gone. The page
 # sends one every 50 ms; this rides out a dropped frame or two.
@@ -273,6 +294,8 @@ class JogController:
         self._last_result: dict[str, Any] | None = None
         self._tips: dict[str, Any] | None = None
         self._planner: JogPlanner | None = None
+        # The model's gripper joints, for the page's 3D view (see state()).
+        self._gripper_joints: GripperJoints | None = None
         self._planner_error: str | None = None
         self._planner_ready = threading.Event()
         self._planner_factory = planner_factory
@@ -305,6 +328,7 @@ class JogController:
                 self._jogs = {
                     side: ArmJog(kinematics, side, self._jog_limits) for side in SIDES
                 }
+                self._gripper_joints = _model_gripper_joints(kinematics)
             self._planner = planner
         except Exception as exc:  # noqa: BLE001 - reported to the page
             _logger.exception("jog: IK solver failed to start")
@@ -826,6 +850,13 @@ class JogController:
             "hasArms": robot.has_arms,
             "arms": arms,
             "grip": list(self._grip),
+            # URDF joint values for the openings (fingers, or the parcel
+            # gripper's plate), so the 3D view shows each gripper as it is.
+            "gripJoints": (
+                {}
+                if self._gripper_joints is None
+                else self._gripper_joints.values(*self._grip)
+            ),
             "tips": tips,
             "lift": robot.lift_state(),
             "base": robot.base_state(),

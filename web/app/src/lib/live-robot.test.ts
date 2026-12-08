@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { liveRobotTargets, type LiveRobotJoints } from "./live-robot"
+import { gripJointValues, liveRobotTargets, type LiveRobotJoints } from "./live-robot"
 
 const jelly: LiveRobotJoints = {
   joints: {
@@ -40,5 +40,29 @@ describe("liveRobotTargets", () => {
   it("skips the fingers and lift on a model without them", () => {
     const out = liveRobotTargets({ ...sample, lift: 0.5 }, { joints: { left_s1_0: {} } })
     expect(out).toEqual({})
+  })
+})
+
+describe("liveRobotTargets grippers", () => {
+  const parcel = {
+    joints: { left_plate_joint: {}, right_plate_joint: {}, left_s1_0: {} },
+  }
+  const sample = { q: {}, l_grip: 1, r_grip: 0, lift: null }
+
+  it("takes the server's gripper joints, the parcel plate included", () => {
+    const out = liveRobotTargets(
+      { ...sample, grip_joints: { left_plate_joint: -3.14159, right_plate_joint: 0, other: 1 } },
+      parcel
+    )
+    expect(out).toEqual({ left_plate_joint: -3.14159, right_plate_joint: 0 })
+  })
+
+  it("leaves the plate alone without them (an older server)", () => {
+    expect(liveRobotTargets(sample, parcel)).toEqual({})
+  })
+
+  it("keeps only finite numbers from a push", () => {
+    expect(gripJointValues({ a: 1, b: "2", c: Number.NaN })).toEqual({ a: 1 })
+    expect(gripJointValues(null)).toEqual({})
   })
 })

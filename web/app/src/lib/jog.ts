@@ -54,6 +54,11 @@ export interface JogState {
   solverError?: string | null
   hasArms?: boolean
   arms?: { left: number[]; right: number[] } | null
+  /** Each gripper's opening, 0 closed to 1 open: left, right. */
+  grip?: [number, number] | null
+  /** URDF joint values for those openings: the fingers, or the parcel
+   *  gripper's plate. Absent from an older server or before the model loads. */
+  gripJoints?: Record<string, number> | null
   tips?: { left: JogPose; right: JogPose } | null
   lift?: JogLiftState | null
   base?: JogBaseState | null
@@ -468,6 +473,9 @@ export function jointValuesFor(
     JOINT_SUFFIXES.forEach((suffix, i) => {
       values[`${plan.arm}_${suffix}`] = plan.joints[i] ?? 0
     })
+  }
+  for (const [name, value] of Object.entries(state?.gripJoints ?? {})) {
+    if (Number.isFinite(value)) values[name] = value
   }
   const lift = liftJointValue(state?.lift?.raised, liftTravel)
   values.lift = lift

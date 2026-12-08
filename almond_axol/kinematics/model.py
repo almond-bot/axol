@@ -40,7 +40,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pyroki as pk
-import trimesh
 import yourdfpy
 
 from ..constants import (
@@ -51,6 +50,7 @@ from ..constants import (
 )
 from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
 from .collision import ArmBodyCollision
+from .gripper_joints import finger_gap
 
 _logger = logging.getLogger(__name__)
 
@@ -267,26 +267,6 @@ def finger_slide(
         return _finger_slide[key]
 
 
-def _finger_gap(full: yourdfpy.URDF, root: Path, driver: str, q: float) -> float:
-    """How far apart the left gripper's fingers' part hulls are (centroid to
-    centroid, m) with the finger joint ``driver`` at ``q``."""
-    cfg = {n: 0.0 for n in full.actuated_joint_names}
-    cfg[driver] = q
-    full.update_cfg(cfg)
-    centres = []
-    for link in ("left_finger_1", "left_finger_2"):
-        pts = []
-        for col in full.link_map[link].collisions:
-            mesh = trimesh.load(root / col.geometry.mesh.filename, force="mesh")
-            pose = np.eye(4) if col.origin is None else np.asarray(col.origin)
-            pts.append(
-                trimesh.transform_points(mesh.vertices, full.get_transform(link) @ pose)
-            )
-        centres.append(np.vstack(pts).mean(axis=0))
-    full.update_cfg({n: 0.0 for n in full.actuated_joint_names})
-    return float(np.linalg.norm(centres[0] - centres[1]))
-
-
 def _measure_finger_slide(
     path: Path, names: list[str]
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
@@ -316,7 +296,7 @@ def _measure_finger_slide(
     # The closed end: the limit where the fingers' hulls come together.
     ends = (float(driver.limit.lower), float(driver.limit.upper))
     closed, opened = sorted(
-        ends, key=lambda q: _finger_gap(full, path.parent, driver.name, q)
+        ends, key=lambda q: finger_gap(full, path.parent, driver.name, q)
     )
     return axis, side, closed, opened - closed
 

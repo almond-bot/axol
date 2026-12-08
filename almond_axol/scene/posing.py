@@ -31,6 +31,7 @@ simulator, which renders from those frames, passes them explicitly.
 
 from __future__ import annotations
 
+import logging
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,7 @@ from typing import Literal
 import numpy as np
 
 from ..constants import urdf_arm_joint_names
+from ..kinematics.gripper_joints import GripperJoints, gripper_joints
 from ..lidar.config import pose_matrix
 from .history import RobotHistory, pose_distance
 from .types import HEAD_SLOT
@@ -70,6 +72,15 @@ NO_CAMERA_LINK = "This robot model doesn't say where this camera is mounted."
 
 _LEFT = urdf_arm_joint_names(is_left=True)
 _RIGHT = urdf_arm_joint_names(is_left=False)
+
+_logger = logging.getLogger(__name__)
+
+
+def _grip(q: np.ndarray | None) -> float | None:
+    """The gripper opening an ``(8,)`` arm sample carries, or None."""
+    if q is None or len(q) < 8:
+        return None
+    return float(q[7])
 
 
 # Extra room around the robot's collision shapes when masking it out of depth
@@ -130,8 +141,11 @@ class RobotPoser:
         travel: float,
         base: str | None = None,
         shapes: list[Shape] | None = None,
+        grippers: GripperJoints | None = None,
     ) -> None:
         self.chain = chain
+        # How each gripper's joints follow its opening (None: kept closed).
+        self.grippers = grippers
         self.shapes = [s for s in (shapes or []) if s.link in chain.links]
         self.travel = travel if LIFT_JOINT in chain.joints else 0.0
         self.base = base or next((b for b in BASE_LINKS if b in chain.links), None)
@@ -147,7 +161,19 @@ class RobotPoser:
     def from_urdf(cls, path: Path | str) -> RobotPoser:
         path = Path(path)
         xml = path.read_text()
-        return cls(UrdfChain(xml), lift_travel(path), shapes=collision_shapes(xml))
+        try:
+            grippers = gripper_joints(path)
+        except Exception:  # noqa: BLE001 - the mask keeps the grippers closed
+            _logger.exception(
+                "scene: couldn't read the gripper joints of %s", path.name
+            )
+            grippers = None
+        return cls(
+            UrdfChain(xml),
+            lift_travel(path),
+            shapes=collision_shapes(xml),
+            grippers=grippers,
+        )
 
     @classmethod
     def for_robot(cls) -> RobotPoser:
@@ -177,9 +203,12 @@ class RobotPoser:
         q_right: np.ndarray | None,
         lift_raised: float | None,
     ) -> dict[str, float]:
-        """URDF joint values: arm joints (rad) and the lift (fraction to metres).
+        """URDF joint values: arm joints (rad), the grippers and the lift
+        (fraction to metres).
 
-        An unknown lift height (None) is taken as fully raised, as the 3D view
+        An arm given as ``(8,)`` carries its gripper opening last (0 closed,
+        1 open), which poses its fingers or the parcel gripper's plate. An
+        unknown lift height (None) is taken as fully raised, as the 3D view
         draws it.
         """
         out: dict[str, float] = {}
@@ -187,6 +216,8 @@ class RobotPoser:
             out.update(zip(_LEFT, (float(v) for v in q_left[:7]), strict=True))
         if q_right is not None:
             out.update(zip(_RIGHT, (float(v) for v in q_right[:7]), strict=True))
+        if self.grippers is not None:
+            out.update(self.grippers.values(_grip(q_left), _grip(q_right)))
         r = 1.0 if lift_raised is None else min(max(float(lift_raised), 0.0), 1.0)
         out[LIFT_JOINT] = (1.0 - r) * self.travel
         return out

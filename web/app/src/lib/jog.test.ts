@@ -340,6 +340,22 @@ describe("the lift height the view draws", () => {
     expect(reportedLiftRaised(null, jelly(75))).toBeCloseTo(0.75)
   })
 
+  it("opens each gripper as the server reports it", () => {
+    const state = {
+      running: true,
+      arms: { left: [0, 0, 0, 0, 0, 0, 0], right: [0, 0, 0, 0, 0, 0, 0] },
+      grip: [1, 0.5] as [number, number],
+      gripJoints: { left_plate_joint: -3.14159, right_plate_joint: 1.5708 },
+    }
+    const values = jointValuesFor(state, 0.3335)
+    expect(values.left_plate_joint).toBeCloseTo(-3.14159)
+    expect(values.right_plate_joint).toBeCloseTo(1.5708)
+    // An older server sends none: the grippers stay as the model has them.
+    expect(jointValuesFor({ ...state, gripJoints: undefined }, 0.3335).left_plate_joint).toBe(
+      undefined
+    )
+  })
+
   it("stands the model at the real lift with no session, not fully raised", () => {
     // Jelly's URDF: two stages of 0.3335 m. A lift down by a quarter must
     // lower both, or the arms float above their own lidar scan.

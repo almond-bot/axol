@@ -153,7 +153,9 @@ export type AxolSettings = {
  * Live joint state the teleop server pushes ~20x/s as
  * `{"type":"joints","value":AxolJointState}` — drives the headset's live
  * robot model and the HUD's box-mode readout. `q` maps URDF joint names (e.g.
- * `left_s1_0`) to radians; grips are normalised 0 (closed) – 1 (open). `urdf`
+ * `left_s1_0`) to radians; grips are normalised 0 (closed) – 1 (open), and
+ * `grip_joints` holds the URDF joint values they put each gripper at (its
+ * fingers, or the parcel gripper's plate; empty from an older server). `urdf`
  * names this Axol's model under the server's `/urdf` mount and `lift` is
  * Jelly's lift height as a fraction of its travel (1 = fully raised; null
  * without a lift); both are null from an older server. `pair` is the gripper-pair geometry from
@@ -171,6 +173,7 @@ export type AxolJointState = {
   q: Record<string, number>
   l_grip: number
   r_grip: number
+  grip_joints: Record<string, number>
   engaged: boolean
   urdf: string | null
   lift: number | null

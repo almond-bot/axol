@@ -6,7 +6,7 @@
 import { useEffect, useRef, type RefObject } from "react"
 import { useFrame } from "@react-three/fiber"
 import { type URDFRobot } from "urdf-loader"
-import { liveRobotTargets, type LiveRobotSample } from "@/lib/live-robot"
+import { gripJointValues, liveRobotTargets, type LiveRobotSample } from "@/lib/live-robot"
 
 const SMOOTHING_TAU = 0.06
 
@@ -26,6 +26,7 @@ export function useJointPush(socket: WebSocket | null): RefObject<LiveRobotSampl
           q: v.q,
           l_grip: typeof v.l_grip === "number" ? v.l_grip : 1,
           r_grip: typeof v.r_grip === "number" ? v.r_grip : 1,
+          grip_joints: gripJointValues(v.grip_joints),
           lift: typeof v.lift === "number" ? v.lift : null,
         }
       } catch {

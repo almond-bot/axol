@@ -15,7 +15,20 @@ export interface LiveRobotSample {
   q: Record<string, number>
   l_grip: number
   r_grip: number
+  /** URDF joint values for the grippers' openings, from the server: the
+   *  fingers, or the parcel gripper's plate. Empty from an older server. */
+  grip_joints?: Record<string, number>
   lift: number | null
+}
+
+/** The finite numbers in a pushed name-to-value map (empty if it isn't one). */
+export function gripJointValues(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!raw || typeof raw !== "object") return out
+  for (const [name, value] of Object.entries(raw)) {
+    if (typeof value === "number" && Number.isFinite(value)) out[name] = value
+  }
+  return out
 }
 
 /** The joints a loaded URDF has, with their travel. */
@@ -26,9 +39,10 @@ export interface LiveRobotJoints {
 /**
  * Target URDF joint values for a joint push.
  *
- * Arms come through as is. Each gripper's 0 (closed) – 1 (open) drives its
- * first finger joint across its travel (the second finger mimics it in the
- * URDF). Jelly's lift height (1 = fully raised, null without a lift) drives
+ * Arms come through as is. The grippers take the server's `grip_joints`
+ * (fingers or the parcel gripper's plate, each at its real opening). From an
+ * older server without them, each gripper's 0 (closed) – 1 (open) drives
+ * its first finger joint from 0 to its upper limit. Jelly's lift height (1 = fully raised, null without a lift) drives
  * the `lift` joint, which counts down from fully raised (`lift_2` mimics it).
  * Joints the model doesn't have are skipped.
  */
@@ -37,12 +51,17 @@ export function liveRobotTargets(
   robot: LiveRobotJoints
 ): Record<string, number> {
   const out: Record<string, number> = {}
+  const gripJoints = Object.entries(sample.grip_joints ?? {})
+  for (const [name, value] of gripJoints) {
+    if (robot.joints[name] && Number.isFinite(value)) out[name] = value
+  }
   for (const side of ["left", "right"] as const) {
     for (const suffix of ARM_JOINTS) {
       const name = `${side}_${suffix}`
       const value = sample.q[name]
       if (robot.joints[name] && Number.isFinite(value)) out[name] = value
     }
+    if (gripJoints.length) continue
     const finger = robot.joints[`${side}_finger_1_joint`]
     const grip = side === "left" ? sample.l_grip : sample.r_grip
     const travel = Number(finger?.limit?.upper ?? 0)
