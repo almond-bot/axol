@@ -25,7 +25,9 @@ const PLAIN_HTTP = process.env.AXOL_DEV_PLAIN_HTTP === "1"
  * identical to `installed_commit()` in almond_axol/serve/update.py.
  */
 function buildCommit(): string | null {
-  const fromEnv = process.env.VERCEL_GIT_COMMIT_SHA
+  // AXOL_BUILD_COMMIT: set by `axol web.install`, which builds a git install's
+  // UI at the commit the backend reports.
+  const fromEnv = process.env.AXOL_BUILD_COMMIT || process.env.VERCEL_GIT_COMMIT_SHA
   if (fromEnv) return fromEnv
   // Run from the repo root — the backend computes its identity there, and
   // status/diff output must be byte-identical for the hashes to agree.

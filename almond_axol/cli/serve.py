@@ -146,8 +146,9 @@ def run(args: argparse.Namespace) -> None:
     if static_dir is None:
         print(
             "  (no web UI found, serving the API only. Open "
-            "https://axol.almond.bot to drive this computer, or run "
-            "`npm install && npm run build` in web/ to serve the UI here)"
+            "https://axol.almond.bot to drive this computer. To serve the UI "
+            "here, run `axol web.install`, or `npm ci && npm run build` in "
+            "web/ in a checkout)"
         )
 
     if args.open:

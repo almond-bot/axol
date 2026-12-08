@@ -152,6 +152,7 @@
                   "cli/serve",
                   "cli/provision",
                   "cli/rt-install",
+                  "cli/web-install",
                   "cli/ik-warm",
                   "cli/jetson-setup"
                 ]
