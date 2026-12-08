@@ -147,6 +147,20 @@ class BasePoseFilter:
                 return True
         return False
 
+    def carry(
+        self, T_world_base: np.ndarray, t0: float, t1: float
+    ) -> np.ndarray | None:
+        """``T_world_base`` at ``t0`` moved on by the odometry to ``t1``, or None
+        without odometry covering it."""
+        delta = self._odom_delta(t0, t1)
+        if delta is None:
+            return None
+        step = np.eye(4)
+        c, s = math.cos(delta[2]), math.sin(delta[2])
+        step[:2, :2] = [[c, -s], [s, c]]
+        step[:2, 3] = delta[:2]
+        return np.asarray(T_world_base, float) @ step
+
     # -- lidar ------------------------------------------------------------------
 
     def still(self, t: float) -> bool:

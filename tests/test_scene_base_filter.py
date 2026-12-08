@@ -144,3 +144,33 @@ def test_lidar_replaces_odometry_poses_of_the_same_epoch() -> None:
     _s, base = h.base_at(0.2)
     assert base is not None and base.source == "lidar"
     assert base.T_world_base[0, 3] == 1.0
+
+
+def test_the_live_pose_follows_the_odometry_and_stops_when_the_base_stops() -> None:
+    h = RobotHistory()
+    seq = 0
+
+    def odom(t: float, x: float) -> None:
+        nonlocal seq
+        seq += 1
+        h.add_base(_sample(seq, t, _odom(10.0 + x, 0.0, 0.0), "odometry", 0))
+
+    def lidar(t: float, x: float) -> None:
+        nonlocal seq
+        seq += 1
+        h.add_base(_sample(seq, t, _odom(x, 0.0, 0.0), "lidar"))
+
+    # Drives at 0.5 m/s until 2.0 s, then stops.
+    for i in range(41):
+        t = i * 0.05
+        odom(t, 0.5 * min(t, 2.0))
+    for i in range(20):
+        lidar(i * 0.1, 0.5 * i * 0.1)
+    # The lidar lags: its newest pose is at 1.9 s; the frame is at 2.0 s.
+    ahead = h.base_predict(2.0)
+    assert ahead is not None and abs(ahead.T_world_base[0, 3] - 1.0) < 0.005
+    # Stopped at 2.0 s: later frames don't run on past it.
+    for i in range(41, 50):
+        odom(i * 0.05, 1.0)
+    later = h.base_predict(2.3)
+    assert later is not None and abs(later.T_world_base[0, 3] - 1.0) < 0.005

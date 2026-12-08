@@ -705,8 +705,7 @@ def test_the_scene_socket_streams_the_live_view_in_the_sim() -> None:
         feed.clear_history()
 
 
-def test_steady_holds_a_still_camera_and_follows_real_motion() -> None:
-    from almond_axol.scene.history import pose_distance
+def test_steady_averages_a_still_camera_and_follows_motion_at_once() -> None:
     from almond_axol.scene.live import STEADY_DEPTH_M, LiveSteady
 
     rng = np.random.default_rng(1)
@@ -715,33 +714,32 @@ def test_steady_holds_a_still_camera_and_follows_real_motion() -> None:
     base[:3, 3] = (0.2, 0.0, 1.3)
     flat = np.full((20, 32), 1.0, np.float32)
     flat[0, 0] = 0.0
-    shown = []
     for _ in range(40):
         T = base.copy()
-        T[:3, 3] += rng.normal(0.0, 0.004, 3)  # lidar-sized jitter
+        T[:3, 3] += rng.normal(0.0, 0.0005, 3)  # a steadied pose, parked
         noisy = np.where(flat > 0, flat + rng.normal(0, 0.005, flat.shape), 0.0)
         T_out, d_out = steady.update(T, noisy.astype(np.float32))
-        shown.append(T_out[:3, 3].copy())
-    # The shown pose moves far less from frame to frame than the input.
-    steps = np.linalg.norm(np.diff(shown[10:], axis=0), axis=1)
-    assert np.median(steps) < 0.002
-    assert pose_distance(T_out, base)[0] < 0.004
+        # The pose is shown as it comes: the base pose is steadied upstream.
+        np.testing.assert_allclose(T_out, T)
     # Depth noise is averaged down; a hole stays a hole.
     assert np.std(d_out[1:, 1:]) < 0.004
     assert d_out[0, 0] == 0.0
 
-    # A real move (5 cm) is followed at once, depth and all.
-    moved = base.copy()
-    moved[0, 3] += 0.05
+    # Turning slowly (0.3 degrees a frame) is motion: depth as it comes, so
+    # nothing seen from the frame before is mixed in.
+    turned = T_out.copy()
+    c, s_ = np.cos(np.radians(0.3)), np.sin(np.radians(0.3))
+    turned[:3, :3] = turned[:3, :3] @ np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1]])
     near = flat + 2 * STEADY_DEPTH_M
-    T_out, d_out = steady.update(moved, near)
-    np.testing.assert_allclose(T_out, moved)
+    near[3, 3] = 0.0
+    T_out, d_out = steady.update(turned, near)
+    np.testing.assert_allclose(T_out, turned)
     np.testing.assert_allclose(d_out, near)
 
     # Something moving in front of a still camera replaces the held depth.
     hand = near.copy()
     hand[5:10, 5:10] = 0.6
-    _T, d_out = steady.update(moved, hand)
+    _T, d_out = steady.update(turned, hand)
     assert np.allclose(d_out[5:10, 5:10], 0.6)
 
 

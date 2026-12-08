@@ -78,7 +78,7 @@ from typing import Any
 
 import numpy as np
 
-from .history import interpolate_pose, pose_distance
+from .history import pose_distance
 from .types import HEAD_SLOT
 
 _logger = logging.getLogger(__name__)
@@ -91,13 +91,10 @@ UV_SCALE = 65534
 UV_NONE = 0xFFFF
 ZLIB_LEVEL = 1
 """zlib level: 1 is three times faster than 6 for 15 % more bytes."""
-# Steadying (see LiveSteady): a pose change under these (m, rad) between two
-# frames is mostly lidar/fit jitter and is followed only part of the way; a
-# larger one is real motion and is followed at once.
-STEADY_M = 0.03
-STEADY_RAD = 0.017
-# Share of a jitter-sized change taken per frame (1 for real motion).
-STEADY_FOLLOW = 0.15
+# Steadying (see LiveSteady): a camera whose pose changed less than this
+# (m, rad) since the frame before stands still, and its depth is steadied.
+STILL_M = 0.003
+STILL_RAD = 0.0026
 # A grid depth within this of the held one (m) is averaged into it, with
 # this weight; a larger change (something moved) replaces it.
 STEADY_DEPTH_M = 0.03
@@ -588,19 +585,18 @@ def fit_alignment(
 
 
 class LiveSteady:
-    """Holds one camera's live surface still while the camera is still.
+    """Steadies one camera's live depth while the camera stands still.
 
-    Each frame comes with its own pose (lidar map pose, joints, floor
-    fit) and its own depth noise, so drawn as is the surface jitters by a
-    few millimetres to a centimetre and shimmers ten times a second even
-    with the robot parked. Here a pose change smaller than ``STEADY_M`` /
-    ``STEADY_RAD`` moves the held pose only part of the way towards it (in
-    proportion to its size, at least ``STEADY_FOLLOW``), and grid depths that
-    agree with the held ones within ``STEADY_DEPTH_M`` are averaged. A cell
-    that loses its depth keeps the held one for ``STEADY_HOLD_FRAMES``
+    The pose is shown as it comes: the base pose is already steadied
+    (:mod:`almond_axol.scene.base_filter`). Each frame's depth has its own
+    noise, so while the camera stands still (its pose moved less than
+    ``STILL_M`` / ``STILL_RAD`` since the frame before), grid depths that
+    agree with the held ones within ``STEADY_DEPTH_M`` are averaged, and a
+    cell that loses its depth keeps the held one for ``STEADY_HOLD_FRAMES``
     frames, so the surface doesn't blink where the depth map's gaps come and
-    go, except where ``cut`` says the robot now is. A larger change, or a
-    new grid size, is followed at once.
+    go (except where ``cut`` says the robot now is). Once the camera moves,
+    each cell looks at another spot, so a moving camera's depth is shown as
+    it comes.
     """
 
     def __init__(self) -> None:
@@ -630,10 +626,9 @@ class LiveSteady:
         ):
             return self._restart(T, grid)
         lin, ang = pose_distance(self.T, T)
-        f = max(lin / STEADY_M, ang / STEADY_RAD)
-        if f >= 1.0:
+        if lin > STILL_M or ang > STILL_RAD:
             return self._restart(T, grid)
-        self.T = interpolate_pose(self.T, T, max(STEADY_FOLLOW, f))
+        self.T = T.copy()
         held = self.depth
         new = np.asarray(grid, np.float32)
         near = (held > 0) & (new > 0) & (np.abs(new - held) < STEADY_DEPTH_M)

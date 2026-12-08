@@ -277,8 +277,10 @@ class RobotHistory:
         self, t: float, max_ahead: float = PREDICT_MAX_S
     ) -> BaseState | None:
         """The base pose at ``t`` without waiting: :meth:`base_at` when it has
-        it, else the newest pose carried forward at the base's latest velocity
-        (at most ``max_ahead`` seconds). None with no base pose at all.
+        it, else the newest pose carried forward (at most ``max_ahead``
+        seconds): held while the base stands still, moved by the base's
+        odometry when there is some, else at its latest velocity. None with no
+        base pose at all.
 
         For showing a frame now (the live view); fusion waits for the real pose.
         """
@@ -288,7 +290,15 @@ class RobotHistory:
         if status != "pending" or not self._bs:
             return None
         b = self._bs[-1]
-        if len(self._bs) < 2 or (b.source == "lidar" and self.steady.still(t)):
+        if b.source == "lidar":
+            # The base's odometry says at once when it starts and stops, where
+            # the speed between two lidar poses would carry on past a stop.
+            if self.steady.still(t):
+                return _state(b)
+            carried = self.steady.carry(b.T_world_base, b.t, min(t, b.t + max_ahead))
+            if carried is not None:
+                return BaseState(carried, b.source, b.epoch)
+        if len(self._bs) < 2:
             return _state(b)
         a = self._bs[-2]
         dt = b.t - a.t
