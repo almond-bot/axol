@@ -39,7 +39,8 @@ Messages on the socket:
      "map": None | {"source": str | None, "updating": bool, "epoch": int,
                     "error": str | None, "state": str, "points": int,
                     "distance": float, "full": bool, "canSave": bool,
-                    "save": None | {...}}}
+                    "save": None | {...},
+                    "found": None | {"name": str, "match": float}}}
 
 A viewer that connects with ``?color=1``, or sends ``{"type": "color", "on":
 true}``, gets each scan colored by the overhead camera (:mod:`.lidar_color`),
@@ -79,6 +80,15 @@ the updated saved map, for ``axol nav.run``). Saving an update switches back
 to driving on the saved map. The map is shared, so these change it for every
 viewer.
 
+A live map that nobody chose (the map starts live) looks for the saved map
+the robot is on: after its first second of scans, a thread searches each
+saved map (:func:`~almond_axol.nav.localization.find_map`), and on a good
+match the hub switches to localizing on that map, starting from where the
+match put the robot. The map status's ``"found"`` then names it. Choosing a
+map (``map-source``, live included) or resetting the map turns this off
+until the map stops.
+:meth:`LidarHub.delete_map` deletes a saved map that isn't in use.
+
 On a saved map, a running Jog session can drive the robot to goals
 (:attr:`LiveMap.nav <.lidar_map.LiveMap.nav>`, steering through
 :meth:`JogSession.set_autopilot <almond_axol.jog.session.JogSession.set_autopilot>`).
@@ -94,6 +104,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import shutil
 import struct
 import threading
 import time
@@ -422,6 +433,10 @@ def _map_error(exc: BaseException, source: str | None) -> str:
     return str(exc) or type(exc).__name__
 
 
+class MapInUseError(RuntimeError):
+    """The saved map can't be deleted: the robot is using it."""
+
+
 class LidarHub:
     """Reads the lidar on demand and fans frames out to viewers."""
 
@@ -478,6 +493,17 @@ class LidarHub:
         # A save the map thread should do, and how the last one went.
         self._map_save_request: tuple[str, bool] | None = None
         self._map_save: dict[str, Any] | None = None
+        # Finding the saved map the robot is on (see the module docs): on
+        # until someone chooses a map; the epoch it was tried for; the thread
+        # and its answer (epoch, match, odometry pose of the scans).
+        self._auto_match = True
+        self._match_tried: int | None = None
+        self._match_thread: threading.Thread | None = None
+        self._match_result: tuple[int, Any, np.ndarray] | None = None
+        # Where the next saved map should look for the robot first, and the
+        # map found automatically (shown in the status).
+        self._map_guess: Any = None
+        self._map_found: dict[str, Any] | None = None
         # Driving to goals on a saved map (see the module docs).
         self._nav = NavApi(lambda: _jog_session())
         self._obstacles_sent: int | None = None
@@ -582,10 +608,14 @@ class LidarHub:
                     map_path(source)
                 except ValueError:
                     return
+            # Someone chose a map: stop choosing one for them.
+            self._auto_match = False
             if source == self._map_source:
                 return
             self._map_source = source
             self._map_update = False
+            self._map_guess = None
+            self._map_found = None
         elif kind == "update-map":
             update = message.get("update") is True
             if update and self._map_source is None:
@@ -602,6 +632,9 @@ class LidarHub:
             return
         elif kind != "reset-map":
             return
+        else:
+            # A new map from here: leave it live.
+            self._auto_match = False
         self._map_rebuild = True
         self._map_wake.set()
 
@@ -727,6 +760,7 @@ class LidarHub:
             "full": False,
             "canSave": False,
             "save": self._map_save,
+            "found": self._found_status(),
         }
         if live is not None:
             info.update(live.summary())
@@ -735,6 +769,41 @@ class LidarHub:
         elif self._map_error:
             info["state"] = "error"
         return info
+
+    def _found_status(self) -> dict[str, Any] | None:
+        found = self._map_found
+        if found is None or found.get("name") != self._map_source:
+            return None
+        return dict(found)
+
+    def delete_map(self, name: str) -> None:
+        """Delete saved map ``name``.
+
+        Raises ``ValueError`` for a name that isn't a map name,
+        ``FileNotFoundError`` when there is no such map and
+        ``MapInUseError`` for the map the live map localizes on, updates or
+        is saving to. The messages are for the operator.
+        """
+        from ..nav.mapping import list_maps, map_path
+
+        try:
+            path = map_path(name)
+        except ValueError:
+            raise ValueError("That isn't a map name.") from None
+        if name not in list_maps():
+            raise FileNotFoundError(f"There is no saved map named {name}.")
+        thread = self._map_thread
+        running = thread is not None and thread.is_alive()
+        saving = self._map_save_request
+        if (running and self._map_source == name) or (
+            saving is not None and saving[0] == name
+        ):
+            raise MapInUseError(
+                f"The robot is using the map {name}. "
+                "Choose Live map in the map list, then delete it."
+            )
+        shutil.rmtree(path)
+        _logger.info("deleted the saved map %s", name)
 
     def shutdown(self) -> None:
         self._closed = True
@@ -858,10 +927,13 @@ class LidarHub:
                         continue
                     if self._nav_changed(live):
                         self._broadcast(self.status(), droppable=False)
+                    self._find_map(live)
                 self._send_map(live)
                 if self._map_save_request is not None:
                     self._do_save(live)
         finally:
+            self._match_result = None
+            self._auto_match = True
             self._drop_autopilot("Stopped: nobody is watching the map.")
             if self._map_save_request is not None:
                 self._do_save(None)
@@ -869,6 +941,86 @@ class LidarHub:
             self._map_error = None
             self._map_seq = None
             self._map_rebuild = True
+
+    def _find_map(self, live: LiveMap) -> None:
+        """On a live map nobody chose, find the saved map the robot is on
+        (see the module docs). Runs on the map thread; the search runs on its
+        own thread and its answer is taken here on a later frame."""
+        result, self._match_result = self._match_result, None
+        if result is not None:
+            self._take_match(live, *result)
+            return
+        if (
+            not self._auto_match
+            or self._map_source is not None
+            or self._match_tried == self._map_epoch
+            or (self._match_thread is not None and self._match_thread.is_alive())
+        ):
+            return
+        scans = getattr(live, "match_scans", lambda: None)()
+        if scans is None:
+            return
+        self._match_tried = self._map_epoch
+        # Loaded here, on the map thread, not first on the search's own.
+        from ..nav.localization import find_map, maps_by_use
+
+        names = maps_by_use()
+        if not names:
+            return
+        points, level, odom_pose = scans
+        epoch = self._map_epoch
+        mount = self._mount.copy()
+
+        def search() -> None:
+            try:
+                match = find_map(
+                    points,
+                    level,
+                    mount,
+                    names,
+                    stop=lambda: self._closed or epoch != self._map_epoch,
+                )
+            except Exception:  # noqa: BLE001 - keep the live map
+                _logger.exception("looking for a saved map failed")
+                return
+            self._match_result = (epoch, match, odom_pose)
+            self._map_wake.set()
+
+        self._match_thread = threading.Thread(
+            target=search, name="lidar-map-find", daemon=True
+        )
+        self._match_thread.start()
+
+    def _take_match(
+        self, live: LiveMap, epoch: int, match: Any, odom_pose: np.ndarray
+    ) -> None:
+        """Switch to the saved map the search found, if it still applies."""
+        if (
+            match is None
+            or epoch != self._map_epoch
+            or not self._auto_match
+            or self._map_source is not None
+            or self._map_save_request is not None
+        ):
+            return
+        from ..nav.geometry import inverse, pose2d
+
+        # Carry the match forward to where the robot is now.
+        now = getattr(live, "odom_pose", None)
+        pose = match.pose
+        if now is not None:
+            pose = pose @ inverse(odom_pose) @ now
+        _logger.info(
+            "the robot is on the saved map %s (match %.0f%%)",
+            match.name,
+            match.match * 100,
+        )
+        self._map_source = match.name
+        self._map_update = False
+        self._map_guess = pose2d(pose)
+        self._map_found = {"name": match.name, "match": round(match.match, 3)}
+        self._map_rebuild = True
+        self._map_wake.set()
 
     def _rebuild_map(self) -> None:
         self._map_rebuild = False
@@ -884,8 +1036,11 @@ class LidarHub:
             for sub in self._subs:
                 sub.fresh = True
         source = self._map_source
+        guess, self._map_guess = self._map_guess, None
         try:
-            if self._map_update and source is not None:
+            if guess is not None and source is not None and not self._map_update:
+                self._map = self._map_factory(self._mount.copy(), source, guess=guess)
+            elif self._map_update and source is not None:
                 self._map = self._map_factory(self._mount.copy(), source, update=True)
             elif source is None and self._stream_source is not None:
                 # A simulated lidar: start the new map where the sim base is,

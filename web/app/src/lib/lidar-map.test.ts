@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
+  deleteSavedMap,
   isMapChunk,
   LidarMap,
   mapStatusLine,
@@ -216,5 +217,51 @@ describe("lidar map", () => {
     map.apply({ epoch: 3, replace: true, positions: new Float32Array(0) })
     expect(map.obstacles.length).toBe(0)
     expect(map.obstacleRevision).toBeGreaterThan(revision)
+  })
+
+  it("reads the saved map the robot was found on", () => {
+    expect(parseMapStatus({ found: { name: "office", match: 0.91 } })!.found).toEqual({
+      name: "office",
+      match: 0.91,
+    })
+    expect(parseMapStatus({ found: null })!.found).toBeNull()
+    expect(parseMapStatus({ found: { match: 1 } })!.found).toBeNull()
+  })
+})
+
+describe("deleteSavedMap", () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("returns the maps left", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ maps: ["lab"] }), { status: 200 })
+    )
+    vi.stubGlobal("fetch", fetchMock)
+    expect(await deleteSavedMap("/api/lidar/maps", "my map")).toEqual({ maps: ["lab"] })
+    expect(fetchMock).toHaveBeenCalledWith("/api/lidar/maps/my%20map", { method: "DELETE" })
+  })
+
+  it("returns the reason it wasn't deleted", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "In use." }), { status: 409 }))
+    )
+    expect(await deleteSavedMap("/api/lidar/maps", "office")).toEqual({ error: "In use." })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("", { status: 500 }))
+    )
+    expect(await deleteSavedMap("/api/lidar/maps", "office")).toEqual({
+      error: "The map office wasn't deleted.",
+    })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new TypeError("offline")
+      })
+    )
+    expect(await deleteSavedMap("/api/lidar/maps", "office")).toEqual({
+      error: "The robot didn't answer. Check the connection, then try again.",
+    })
   })
 })

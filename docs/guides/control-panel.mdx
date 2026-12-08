@@ -484,6 +484,9 @@ With a [lidar](/hardware-setup/lidar), the page shows a 3D map with the robot mo
 - **Live map** builds a map from where the robot is now, and grows it as you drive. Drive the robot with Teleop in another tab, or build the map on the **Teleop** page. **Reset map** clears it and starts again from where the robot is.
 - **Saved** maps are the ones made with **Save map** or [`nav.map`](/guides/navigation#make-a-map). The page finds the robot on the map, which takes a few seconds. If it can't, drive back to an area the map covers, or press **Find robot** to search again.
 - **Update map** adds what the robot sees now to a saved map, for example after furniture moved. See [Update a map](/guides/navigation#update-a-map).
+- **Delete map** removes a saved map. See [Delete a map](/guides/navigation#delete-a-map).
+
+When the lidar starts on **Live map**, the robot checks whether it is on one of your saved maps. If it finds one, it switches to that map and says **Found the robot on the saved map** with the map's name. Choose another map or press **Reset map** to stay on a live map.
 
 On a saved map, pink squares show things the robot sees that aren't on the map. When Teleop drives the robot to a goal, it plans around them.
 

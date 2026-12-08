@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import math
 import struct
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,8 @@ _TRAIL_STEP = 0.1
 _TRAIL_MAX = 20_000
 # Frames between attempts to find the robot again once it is lost.
 _RELOCALIZE_EVERY = 50
+# Scans of a live map kept for finding which saved map the robot is on.
+MATCH_SCANS = 10
 # Most remembered obstacles sent to the panel.
 _OBSTACLES_MAX = 20_000
 # Map states whose pose is good enough to place other sensors' data (the 3D
@@ -118,6 +121,9 @@ class LiveMap:
         navigator: Builds the navigation for a saved map from ``(map, mount,
             localizer)``. Defaults to a ``NavSession`` when the map and
             localizer are the real ones, else none.
+        guess: On a saved map, where to look for the robot first (a
+            ``Pose2D``), such as where :func:`~almond_axol.nav.localization.find_map`
+            found it. Default: where it was last localized on the map.
     """
 
     def __init__(
@@ -134,6 +140,7 @@ class LiveMap:
         navigator: Callable[[Any, np.ndarray, Any], Any] | None = None,
         update: bool = False,
         start: np.ndarray | None = None,
+        guess: Any = None,
     ) -> None:
         self.source = source
         # A new map's frame: where the robot is in it at the first scan
@@ -169,6 +176,11 @@ class LiveMap:
         # T_map_odom once an update has found the robot.
         self._offset: np.ndarray | None = None
         self._mapped_pose = np.eye(4)
+        self._guess = guess if source is not None else None
+        # A live map's latest odometry pose (T_odom_base) and recent scans
+        # (pose, points in the base frame), for :meth:`match_scans`.
+        self.odom_pose: np.ndarray | None = None
+        self._recent: deque[tuple[np.ndarray, np.ndarray]] = deque(maxlen=MATCH_SCANS)
         if source is None:
             if odometry is None:
                 from ..nav.odometry import LidarOdometry
@@ -279,6 +291,9 @@ class LiveMap:
         """Odometry on one frame, added to the map being built."""
         result = self._odometry.update(frame, imu)
         pose = np.asarray(result.pose, float)
+        self.odom_pose = pose
+        if not self.updating and len(result.points):
+            self._recent.append((pose, np.asarray(result.points, np.float32)))
         if self._start is not None:
             pose = self._start @ pose
         if self.updating:
@@ -306,7 +321,11 @@ class LiveMap:
                 loc.observe(frame, imu)
                 self.state = "initializing"
                 return loc.guess().matrix()
-            fix = loc.initialize(frame, imu)
+            if self._guess is not None:
+                fix = loc.initialize(frame, imu, guess=self._guess)
+                self._guess = None
+            else:
+                fix = loc.initialize(frame, imu)
         elif loc.state == "lost":
             self._lost_frames += 1
             if self._lost_frames % _RELOCALIZE_EVERY == 0:
@@ -325,6 +344,31 @@ class LiveMap:
                 logging.getLogger(__name__).exception("navigation step failed")
                 self.nav.cancel(f"Navigation stopped: {exc}")
         return fix.pose
+
+    def match_scans(self) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """A live map's last :data:`MATCH_SCANS` scans, for finding the saved
+        map the robot is on: ``(points, level, odom_pose)``, or None before
+        it has them.
+
+        ``points`` are the scans stacked in the base frame at the newest one,
+        ``level`` that pose's orientation (its roll and pitch come from the
+        IMU) and ``odom_pose`` the pose itself (``T_odom_base``), to carry a
+        match found later forward to where the robot is by then.
+        """
+        if self.source is not None or len(self._recent) < MATCH_SCANS:
+            return None
+        from ..nav.geometry import inverse, transform_points
+        from ..nav.mapping import voxel_downsample
+
+        pose = self._recent[-1][0]
+        to_base = inverse(pose)
+        stacked = np.concatenate(
+            [transform_points(to_base @ p, pts) for p, pts in self._recent]
+        )
+        points = voxel_downsample(stacked, 0.05).astype(np.float64)
+        level = pose.copy()
+        level[:3, 3] = 0.0
+        return points, level, pose.copy()
 
     def _should_insert(self, pose: np.ndarray) -> bool:
         last = self._last_insert

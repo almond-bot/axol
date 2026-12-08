@@ -65,7 +65,7 @@ from .commands import (
     safety_flags,
 )
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
-from .lidar_link import DEFAULT_POINTS, LidarHub, lidar_configured
+from .lidar_link import DEFAULT_POINTS, LidarHub, MapInUseError, lidar_configured
 from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
 from .runner import OperationRunner, prove_motors_torque_free
@@ -2144,6 +2144,22 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     async def lidar_maps() -> dict[str, Any]:
         """Saved maps (``axol nav.map``) the Sensors page can show."""
         from ..nav.mapping import list_maps
+
+        return {"maps": await asyncio.to_thread(list_maps)}
+
+    @app.delete("/api/lidar/maps/{name}", response_model=None)
+    async def delete_lidar_map(name: str) -> dict[str, Any] | JSONResponse:
+        """Delete a saved map, unless the robot is using it."""
+        from ..nav.mapping import list_maps
+
+        try:
+            await asyncio.to_thread(lidar_hub.delete_map, name)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except MapInUseError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
 
         return {"maps": await asyncio.to_thread(list_maps)}
 

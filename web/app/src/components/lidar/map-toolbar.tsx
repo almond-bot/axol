@@ -1,15 +1,18 @@
 /**
  * The lidar map's controls, shared by the Sensors page and Teleop: pick the live
- * map or a saved one, reset it, save the live map for navigation, and update
- * a saved map with what the robot sees now. The map is shared by everyone
- * viewing it, so these act on the same map on both pages.
+ * map or a saved one, reset it, save the live map for navigation, update
+ * a saved map with what the robot sees now, and delete saved maps. The map is
+ * shared by everyone viewing it, so these act on the same map on both pages.
+ *
+ * When the lidar starts, the robot looks for a saved map it is on and
+ * switches to it; the toolbar then says which map it found.
  */
 import { useEffect, useState, type ReactNode } from "react"
 import { AlertTriangle, Check, Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectOption } from "@/components/ui/select"
-import { fetchSavedMaps, type LidarMapStatus } from "@/lib/lidar-map"
+import { deleteSavedMap, fetchSavedMaps, type LidarMapStatus } from "@/lib/lidar-map"
 import { type LidarMapCommand } from "@/lib/lidar-stream"
 import { apiUrl } from "@/lib/supervisor"
 
@@ -34,6 +37,9 @@ export function MapToolbar({
   const [savedMaps, setSavedMaps] = useState<string[]>([])
   const [naming, setNaming] = useState(false)
   const [mapName, setMapName] = useState("")
+  const [deleting, setDeleting] = useState(false)
+  const [toDelete, setToDelete] = useState("")
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const save = mapStatus?.save ?? null
   const source = mapStatus?.source ?? null
   const updating = source !== null && (mapStatus?.updating ?? false)
@@ -55,6 +61,24 @@ export function MapToolbar({
       cancelled = true
     }
   }, [enabled, savedName])
+
+  // The map in use can't be deleted.
+  const deletable = savedMaps.filter((name) => name !== source)
+  const target = deletable.includes(toDelete) ? toDelete : (deletable[0] ?? "")
+  const found = mapStatus?.found && mapStatus.found.name === source ? mapStatus.found : null
+
+  const deleteMap = async () => {
+    if (!target) return
+    if (!window.confirm(`Delete the map ${target}? This can't be undone.`)) return
+    const result = await deleteSavedMap(apiUrl("/api/lidar/maps"), target)
+    if ("error" in result) {
+      setDeleteError(result.error)
+      return
+    }
+    setSavedMaps(result.maps)
+    setDeleteError(null)
+    setDeleting(false)
+  }
 
   const saveMap = (overwrite = false) => {
     const name = mapName.trim()
@@ -129,6 +153,19 @@ export function MapToolbar({
                   Save map
                 </Button>
               )}
+              {savedMaps.length > 0 && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setDeleteError(null)
+                    setDeleting((v) => !v)
+                  }}
+                  title="Delete a saved map"
+                >
+                  Delete map
+                </Button>
+              )}
               {updating && (
                 <Button
                   variant="ghost"
@@ -148,6 +185,47 @@ export function MapToolbar({
         </div>
         {children}
       </div>
+
+      {enabled && found && (
+        <div className="flex items-center gap-1 text-xs text-emerald-300">
+          <Check className="size-3.5" />
+          Found the robot on the saved map {found.name}.
+        </div>
+      )}
+
+      {enabled && deleting && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {deletable.length > 0 ? (
+            <>
+              <Select
+                aria-label="Map to delete"
+                value={target}
+                onChange={(e) => setToDelete(e.target.value)}
+                className="h-8 w-48"
+              >
+                {deletable.map((name) => (
+                  <SelectOption key={name} value={name} label={name} />
+                ))}
+              </Select>
+              <Button variant="destructive" size="sm" onClick={() => void deleteMap()}>
+                Delete
+              </Button>
+            </>
+          ) : null}
+          <Button variant="ghost" size="sm" onClick={() => setDeleting(false)}>
+            Cancel
+          </Button>
+          {source && (
+            <span className="text-white/45">To delete {source}, choose Live map first.</span>
+          )}
+          {deleteError && (
+            <span className="flex items-center gap-1 text-amber-300">
+              <AlertTriangle className="size-3.5" />
+              {deleteError}
+            </span>
+          )}
+        </div>
+      )}
 
       {enabled && canEdit && naming && (
         <form

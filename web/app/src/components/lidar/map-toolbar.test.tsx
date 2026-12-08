@@ -145,4 +145,74 @@ describe("MapToolbar", () => {
     await act(async () => button("Cancel update")!.click())
     expect(send).toHaveBeenCalledWith({ type: "update-map", update: false })
   })
+
+  it("deletes a saved map after the operator confirms", async () => {
+    maps = ["office", "lab"]
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal("confirm", confirm)
+    await render(status())
+    await act(async () => button("Delete map")!.click())
+    const select = container.querySelector<HTMLSelectElement>('[aria-label="Map to delete"]')!
+    expect([...select.options].map((o) => o.value)).toEqual(["office", "lab"])
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ maps: ["lab"] }), { status: 200 })
+    )
+    vi.stubGlobal("fetch", fetchMock)
+    await act(async () => button("Delete")!.click())
+    expect(confirm).toHaveBeenCalledWith("Delete the map office? This can't be undone.")
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toMatch(/\/api\/lidar\/maps\/office$/)
+    expect(init.method).toBe("DELETE")
+    expect(options()).toEqual(["Live map", "Saved: lab"])
+    expect(container.querySelector('[aria-label="Map to delete"]')).toBeNull()
+  })
+
+  it("keeps the map when the operator cancels the confirm", async () => {
+    vi.stubGlobal(
+      "confirm",
+      vi.fn(() => false)
+    )
+    await render(status())
+    await act(async () => button("Delete map")!.click())
+    const fetchMock = vi.fn()
+    vi.stubGlobal("fetch", fetchMock)
+    await act(async () => button("Delete")!.click())
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("won't offer the map in use and shows why a delete failed", async () => {
+    maps = ["office", "lab"]
+    vi.stubGlobal(
+      "confirm",
+      vi.fn(() => true)
+    )
+    await render({ ...status(), source: "office", state: "ok" })
+    await act(async () => button("Delete map")!.click())
+    const select = container.querySelector<HTMLSelectElement>('[aria-label="Map to delete"]')!
+    expect([...select.options].map((o) => o.value)).toEqual(["lab"])
+    expect(container.textContent).toContain("To delete office, choose Live map first.")
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: "The robot is using the map lab." }), {
+            status: 409,
+          })
+      )
+    )
+    await act(async () => button("Delete")!.click())
+    expect(container.textContent).toContain("The robot is using the map lab.")
+  })
+
+  it("says which saved map the robot was found on", async () => {
+    await render({
+      ...status(),
+      source: "office",
+      state: "ok",
+      found: { name: "office", match: 0.93 },
+    })
+    expect(container.textContent).toContain("Found the robot on the saved map office.")
+    await render({ ...status(), found: { name: "office", match: 0.93 } })
+    expect(container.textContent).not.toContain("Found the robot")
+  })
 })

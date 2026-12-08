@@ -24,7 +24,9 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -35,7 +37,7 @@ from scipy.spatial import cKDTree
 from ..lidar.stream import ImuSample, LidarFrame
 from ..utils.state_files import secure_atomic_write_json, secure_read_text
 from .geometry import Pose2D, inverse, planar_matrix, pose2d, transform_points
-from .mapping import FREE, Map, map_path, voxel_downsample
+from .mapping import FREE, Map, list_maps, map_path, voxel_downsample
 from .odometry import LidarOdometry, OdometryConfig, OdometryResult, _gicp
 
 _logger = logging.getLogger(__name__)
@@ -247,14 +249,43 @@ class Localizer:
         360/:attr:`~LocalizerConfig.yaw_steps` degrees of heading. Returns a
         fix whose ``state`` is ``ok`` when the best match is trustworthy.
         """
-        cfg = self.config
         guess = guess or self.guess()
         odo = self.observe(frame, imu)
         # The odometry frame is levelled from the IMU; keep that roll/pitch.
         level = odo.pose.copy()
         level[:3, 3] = 0.0
         pts = self._stacked(odo)
-        source = self._source(pts if len(pts) else frame.xyz)
+        best = self.locate(pts if len(pts) else frame.xyz, level, guess, know_heading)
+        t_map_base, ratio = best
+        self.t_map_odom = t_map_base @ inverse(odo.pose)
+        self.state = self._state_for(ratio)
+        self._poor = 0
+        fix = Fix(odo.stamp, t_map_base, self.state, ratio, odo)
+        self.last = fix
+        _logger.info(
+            "localized at %s (match %.0f%%, %s)", fix.pose2d, ratio * 100, self.state
+        )
+        return fix
+
+    def locate(
+        self,
+        pts: np.ndarray,
+        level: np.ndarray,
+        guess: Pose2D | None = None,
+        know_heading: bool = False,
+    ) -> tuple[np.ndarray, float]:
+        """Where scan ``pts`` (base frame) was taken on the map, and how well
+        it matches (see :meth:`score`). Doesn't change the localizer.
+
+        ``level`` is the base's orientation with roll and pitch from the IMU
+        (any heading, no translation); a candidate pose is ``planar_matrix(x,
+        y, yaw) @ level``. The search is :meth:`initialize`'s: around
+        ``guess`` (default :meth:`guess`), then over the whole map.
+        """
+        cfg = self.config
+        guess = guess or self.guess()
+        pts = np.asarray(pts, np.float64)
+        source = self._source(pts)
         yaws = (
             [guess.yaw]
             if know_heading
@@ -297,16 +328,7 @@ class Localizer:
                 far = np.linalg.norm(t[:2, 3] - near[0][:2, 3]) > 0.5
                 if s > best[1] and (not far or s > near[1] + cfg.global_margin):
                     best = (t, s)
-        t_map_base, ratio = best
-        self.t_map_odom = t_map_base @ inverse(odo.pose)
-        self.state = self._state_for(ratio)
-        self._poor = 0
-        fix = Fix(odo.stamp, t_map_base, self.state, ratio, odo)
-        self.last = fix
-        _logger.info(
-            "localized at %s (match %.0f%%, %s)", fix.pose2d, ratio * 100, self.state
-        )
-        return fix
+        return best
 
     def _refine(
         self, source, t: np.ndarray, pts: np.ndarray
@@ -488,3 +510,74 @@ def load_last_pose(map_name: str) -> Pose2D | None:
         return Pose2D(float(d["x"]), float(d["y"]), float(d["yaw"]))
     except (OSError, ValueError, KeyError):
         return None
+
+
+# -- which saved map is the robot on? -----------------------------------------
+
+#: Share of wall-height points that must land on a saved map for
+#: :func:`find_map` to take it: stricter than a trusted fix
+#: (:attr:`LocalizerConfig.good_ratio`), since a wrong map is worse than none.
+FIND_MAP_RATIO = 0.7
+#: How long (s) :func:`find_map` keeps trying maps.
+FIND_MAP_BUDGET_S = 20.0
+
+
+@dataclass
+class MapMatch:
+    """A saved map the robot is on, from :func:`find_map`."""
+
+    name: str
+    #: ``T_map_base`` when the scans were taken.
+    pose: np.ndarray
+    #: The match's score (see :meth:`Localizer.score`).
+    match: float
+
+
+def maps_by_use() -> list[str]:
+    """Saved maps, the one localized on most recently first."""
+
+    def last_used(name: str) -> float:
+        try:
+            return _last_pose_path(name).stat().st_mtime
+        except (OSError, ValueError):
+            return 0.0
+
+    return sorted(list_maps(), key=lambda name: (-last_used(name), name))
+
+
+def find_map(
+    points_base: np.ndarray,
+    level: np.ndarray,
+    t_base_lidar: np.ndarray,
+    names: Iterable[str] | None = None,
+    *,
+    min_match: float = FIND_MAP_RATIO,
+    budget_s: float = FIND_MAP_BUDGET_S,
+    load: Callable[[str], Map] = Map.load,
+    localizer: Callable[[Map, np.ndarray], Localizer] = Localizer,
+    stop: Callable[[], bool] = lambda: False,
+) -> MapMatch | None:
+    """The saved map the robot is on, from a scan, or None.
+
+    ``points_base`` is about a second of scans stacked in the base frame and
+    ``level`` the base's IMU-levelled orientation (see :meth:`Localizer.locate`).
+    Each map (``names``, default :func:`maps_by_use`) is searched around
+    where the robot was last on it and then whole; the best match at or above
+    ``min_match`` wins. Stops trying more maps after ``budget_s`` or once
+    ``stop()`` is true.
+    """
+    start = time.monotonic()
+    best: MapMatch | None = None
+    for name in maps_by_use() if names is None else names:
+        if stop() or time.monotonic() - start > budget_s:
+            break
+        try:
+            loc = localizer(load(name), t_base_lidar)
+            pose, score = loc.locate(points_base, level)
+        except Exception:  # noqa: BLE001 - a broken map is skipped
+            _logger.warning("could not try map %s", name, exc_info=True)
+            continue
+        _logger.info("map %s matches %.0f%%", name, score * 100)
+        if score >= min_match and (best is None or score > best.match):
+            best = MapMatch(name, np.asarray(pose, float), float(score))
+    return best
