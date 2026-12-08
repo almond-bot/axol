@@ -15,6 +15,7 @@ export type { AxolUrdfBase, AxolUrdfState } from "./useAxolUrdfState"
 export { axolWsUrl, axolHttpsOrigin, resolveAuthority } from "./serverUrl"
 export { AxolConnectionStatus, AxolState } from "./types"
 export type {
+  AxolArmsEngaged,
   AxolPoseData,
   AxolJointState,
   AxolMode,

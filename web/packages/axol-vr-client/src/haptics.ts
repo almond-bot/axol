@@ -142,8 +142,8 @@ export type TrackingLoss = { since: number | null; engagedAt: number | null }
  * Whether to play the tracking-lost buzz for one hand this frame.
  *
  * Buzzes once the controller has been out of view for `LOST_ONSET_MS` while
- * teleop is engaged, and for up to `LOST_LATCH_MS` after teleop disengages
- * during the loss. A controller lost while teleop is off stays quiet, so
+ * its arm is engaged, and for up to `LOST_LATCH_MS` after the arm disengages
+ * during the loss. A controller lost while its arm is frozen stays quiet, so
  * resting the controllers out of view between episodes doesn't buzz. Call
  * once per XR frame; `loss` carries the state between calls.
  */

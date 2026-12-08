@@ -12,6 +12,12 @@ import {
   type HapticClock,
   type TrackingLoss,
 } from "./haptics"
+import type { AxolArmsEngaged } from "./types"
+import { parseArmsEngaged } from "./useAxolJoints"
+
+// Per-arm engage from `joints` pushes (~20x/s) older than this is ignored and
+// the whole-session `engagedRef` is used instead.
+const ARMS_STALE_MS = 500
 
 /**
  * Plays the teleop server's haptics on the Quest controllers.
@@ -23,8 +29,10 @@ import {
  * older server that never pushes haptics leaves the controllers alone.
  *
  * With `engagedRef` (from `useAxolTracking`), it also plays a double buzz on a
- * controller that leaves the headset cameras' view while teleop is engaged
- * (see `stepTrackingLoss`). This needs no server support. The session's
+ * controller that leaves the headset cameras' view while its arm is engaged
+ * (see `stepTrackingLoss`). Per-arm engage comes from the `joints` push's
+ * `arms`; a server that doesn't send it falls back to `engagedRef` (either
+ * arm engaged buzzes both controllers). The session's
  * **Haptics** switch (live setting `haptics`) turns it off along with the rest.
  *
  * A `message` *listener* is added (not `ws.onmessage`) so this coexists with
@@ -46,6 +54,9 @@ export function useAxolHaptics(
   })
   // The session's Haptics switch (from the server's settings pushes).
   const enabledRef = useRef(true)
+  // Per-arm engage from the joints push, and when it arrived.
+  const armsRef = useRef<AxolArmsEngaged | null>(null)
+  const armsAtRef = useRef(0)
   const lossRef = useRef<Record<"left" | "right", TrackingLoss>>({
     left: { since: null, engagedAt: null },
     right: { since: null, engagedAt: null },
@@ -75,6 +86,7 @@ export function useAxolHaptics(
       listenerRef.current = null
       levelsRef.current = null
       enabledRef.current = true
+      armsRef.current = null
       if (ws) {
         const onMessage = (event: MessageEvent) => {
           if (wsRef.current !== ws) return
@@ -84,6 +96,14 @@ export function useAxolHaptics(
               // The session's Haptics switch also silences the tracking buzz.
               const values = (msg.value as { values?: Record<string, unknown> } | null)?.values
               if (values && typeof values.haptics === "boolean") enabledRef.current = values.haptics
+              return
+            }
+            if (msg.type === "joints") {
+              const arms = parseArmsEngaged((msg.value as { arms?: unknown } | null)?.arms)
+              if (arms) {
+                armsRef.current = arms
+                armsAtRef.current = performance.now()
+              }
               return
             }
             if (msg.type !== "haptics") return
@@ -106,7 +126,8 @@ export function useAxolHaptics(
     const levels = now - receivedAtRef.current > HAPTICS_STALE_MS ? null : levelsRef.current
     const frame = gl.xr.getFrame()
     const refSpace = gl.xr.getReferenceSpace()
-    const engaged = engagedRef?.current ?? false
+    const arms = now - armsAtRef.current > ARMS_STALE_MS ? null : armsRef.current
+    const anyEngaged = engagedRef?.current ?? false
     for (const source of session.inputSources) {
       const hand = source.handedness
       if (hand !== "left" && hand !== "right") continue
@@ -117,6 +138,7 @@ export function useAxolHaptics(
         // lost too. Same test AxolVRClient uses for l_tracked / r_tracked.
         const pose = frame.getPose(source.targetRaySpace, refSpace)
         const tracked = pose != null && pose.emulatedPosition !== true
+        const engaged = arms ? arms[hand] : anyEngaged
         lost = stepTrackingLoss(lossRef.current[hand], tracked, engaged, now)
       }
       const pulse = nextHapticPulse(levels?.[hand] ?? SILENT, clocksRef.current[hand], now, lost)

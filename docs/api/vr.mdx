@@ -141,12 +141,14 @@ The `joints` message has this shape:
     "l_grip": 0.0,
     "r_grip": 0.0,
     "engaged": false,
+    "arms": {"left": false, "right": false},
     "pair": {"aligned": false, "width": 0.3, "tilt": 0.0, "grasp": "straight"}
   }
 }
 ```
 
 - `q` holds measured joint positions in radians when the robot reports them, and commanded targets otherwise. `l_grip` and `r_grip` run from `0` to `1`.
+- `engaged` is true while either arm is engaged. `arms` says which ones are, since one arm can be frozen while the other drives.
 - `pair` is the gripper pair geometry from `IKWorker.pair_status()`, or `null`.
   - `aligned` is true when the grippers already form a box-mode pair. The **Box** button then reads *(aligned)*, since switching to [box mode](/guides/vr-interface#box-mode) needs no blend.
   - `width` is the grip width in metres, between the contact faces.
@@ -170,7 +172,7 @@ The `joints` message has this shape:
 - `near` is how close the arm is to the IK's arm/body collision boundary, from the solver's `collision_proximity()`. It is `0` unless `haptic_near` is on. It is `1` where the IK holds the arm off the body instead of following the target. A pose as clear as the rest pose reads `0`.
 - `force` is how far the arm's largest torque residual (measured minus modeled gravity, low-passed over about 80 ms, less a held object's weight) is past `haptic_torque`. It reaches `1` at 2.5 times `haptic_torque`. A joint under a box-mode torque cap starts at 80% of its cap if that is lower, and reaches `1` at the cap. It is always `0` in sim.
 - `useAxolHaptics(wsRef)` in `@almond/axol-vr-client` plays them: `near` as ticks that speed up, and `force` as throbs that get stronger and faster with it, up to a steady rumble at `1`. The throbs take over from the ticks. It stops if the messages stop for 300 ms.
-- Pass `useAxolHaptics(wsRef, { engagedRef })`, with `engagedRef` from `useAxolTracking(wsRef)`, to also double-buzz a controller whose pose has `emulatedPosition` set (out of the headset cameras' view) for 100 ms while teleop is engaged. The buzz takes over from the ticks and throbs, and keeps going for up to 1.5 s if teleop disengages during the loss. The `haptics` live setting turns it off. The server sends nothing for it.
+- Pass `useAxolHaptics(wsRef, { engagedRef })`, with `engagedRef` from `useAxolTracking(wsRef)`, to also double-buzz a controller whose pose has `emulatedPosition` set (out of the headset cameras' view) for 100 ms while its arm is engaged. It reads which arms are engaged from the `joints` message's `arms`. Without `arms` (an older server), it buzzes both controllers while either arm is engaged. The buzz takes over from the ticks and throbs, and keeps going for up to 1.5 s if the arm disengages during the loss. The `haptics` live setting turns it off.
 
 The server also serves the robot model under `/urdf/` (`axol.urdf` and `meshes/*.stl`).
 

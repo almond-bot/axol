@@ -3084,6 +3084,12 @@ class VRTeleopCore:
                     "l_grip": round(float(left[7]), 3),
                     "r_grip": round(float(right[7]), 3),
                     "engaged": self.teleop_enabled,
+                    # Per-arm engage: one arm can be frozen while the other
+                    # drives. The headset gates its tracking-lost buzz on it.
+                    "arms": {
+                        "left": bool(self.left_enabled),
+                        "right": bool(self.right_enabled),
+                    },
                     "urdf": self._urdf_file,
                     "lift": (
                         round(float(lift), 4)
