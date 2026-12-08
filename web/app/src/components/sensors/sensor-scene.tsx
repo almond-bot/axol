@@ -32,7 +32,7 @@ import { LidarMarker, LidarPoints } from "@/components/lidar/lidar-points"
 import { MapPoints } from "@/components/lidar/map-points"
 import { ObstacleCells } from "@/components/lidar/obstacle-cells"
 import { useJointPose } from "@/components/lidar/joint-push"
-import { type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
+import { floorAboveBase, type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
 import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
 import { type LiveRobotSample } from "@/lib/live-robot"
 import { type AxolModel, type GripperType, type JellyDesign } from "@/lib/supervisor"
@@ -98,6 +98,12 @@ function RobotModel({
     const link = BASE_LINKS.map((name) => robot.links[name]).find(Boolean)
     if (!link) return new Matrix4()
     const rel = new Matrix4().copy(robot.matrixWorld).invert().multiply(link.matrixWorld)
+    // Scans have their origin on the floor, which need not be the link's.
+    const floor = robot.links.floor
+    if (floor) {
+      const up = floorAboveBase(link.matrixWorld.elements, floor.matrixWorld.elements)
+      rel.multiply(new Matrix4().makeTranslation(0, 0, up))
+    }
     return rel.invert()
   }, [robot])
   useJointPose(robot, joints)

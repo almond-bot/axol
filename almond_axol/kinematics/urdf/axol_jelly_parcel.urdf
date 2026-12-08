@@ -6,7 +6,7 @@
      limits and meshes are the export's. One model for IK, the viewers and
      physics simulators. Moving: the 14 arm joints, the Jelly base in the
      plane (base_x, base_y, base_yaw about the Jelly centre, in the world
-     frame), the lift (lift, 0 = fully raised, 0.305 m = fully lowered,
+     frame), the lift (lift, 0 = fully raised, 0.3335 m = fully lowered,
      lowering each of the two stages; lift_2 mimics it, so the torso lowers
      twice the lift value), the four wheels (continuous), each gripper's
      hinged plate (left_plate_joint / right_plate_joint, revolute over the
@@ -1042,7 +1042,7 @@
     <link name="world" />
     <link name="floor" />
     <joint name="floor_0" type="fixed">
-        <origin xyz="-0.112228 5.36873e-06 -0.469551" rpy="0 0 0" />
+        <origin xyz="-0.112228 5.36873e-06 -0.543551" rpy="0 0 0" />
         <parent link="world" />
         <child link="floor" />
     </joint>
@@ -1061,7 +1061,7 @@
         </inertial>
     </link>
     <joint name="base_x" type="prismatic">
-        <origin xyz="-0.112228 5.36873e-06 -0.46944" rpy="0 0 0" />
+        <origin xyz="-0.112228 5.36873e-06 -0.54344" rpy="0 0 0" />
         <parent link="world" />
         <child link="base_x_link" />
         <axis xyz="1 0 0" />
@@ -1082,18 +1082,18 @@
         <limit effort="1000" velocity="1" lower="-6.28319" upper="6.28319" />
     </joint>
     <joint name="lift" type="prismatic">
-        <origin xyz="0 0 0" rpy="0 0 0" />
+        <origin xyz="0 0 0.037" rpy="0 0 0" />
         <parent link="jelly" />
         <child link="lift_stage" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.02" lower="0" upper="0.305" />
+        <limit effort="1000" velocity="0.02" lower="0" upper="0.3335" />
     </joint>
     <joint name="lift_2" type="prismatic">
-        <origin xyz="0.112228 -5.36873e-06 0.46944" rpy="0 0 0" />
+        <origin xyz="0.112228 -5.36873e-06 0.50644" rpy="0 0 0" />
         <parent link="lift_stage" />
         <child link="root" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.02" lower="0" upper="0.305" />
+        <limit effort="1000" velocity="0.02" lower="0" upper="0.3335" />
         <mimic joint="lift" multiplier="1" offset="0" />
     </joint>
     <joint name="left_plate_joint" type="revolute">

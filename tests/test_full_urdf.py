@@ -120,12 +120,12 @@ class JellyFullUrdfTest(unittest.TestCase):
                     )
 
     def test_the_lift_lowers_the_torso(self) -> None:
-        # Two equal stages: 610 mm of travel, so 305 mm each. The velocity
+        # Two equal stages: 667 mm of travel, so 333.5 mm each. The velocity
         # limit is the desk legs' 20 mm/s rating per stage (the firmware runs
         # them at ~16.7 mm/s).
         for name in ("lift", "lift_2"):
             limit = self.sim.joint_map[name].limit
-            self.assertEqual((limit.lower, limit.upper), (0.0, 0.305))
+            self.assertEqual((limit.lower, limit.upper), (0.0, 0.3335))
             self.assertAlmostEqual(limit.velocity, 0.02)
         # The torso lowers twice the lift value.
         self.sim.update_cfg(self.zero)
@@ -278,7 +278,7 @@ class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
         for joint in ("lift", "lift_2"):
             limit = self.sim.joint_map[joint].limit
             self.assertAlmostEqual(float(limit.lower), 0.0)
-            self.assertAlmostEqual(float(limit.upper), 0.305)
+            self.assertAlmostEqual(float(limit.upper), 0.3335)
 
     def test_a_smaller_base_under_a_lower_torso(self) -> None:
         # The wheels sit 183.5 mm from the base centre along x and y (the
@@ -288,7 +288,7 @@ class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
             wheel = self.sim.get_transform(f"wheel_{k}_link", "jelly")[:3, 3]
             np.testing.assert_allclose(np.abs(wheel[:2]), 0.1835, atol=1e-3)
         floor = self.sim.get_transform("floor", "world")[2, 3]
-        self.assertAlmostEqual(float(floor), -0.3726, places=3)
+        self.assertAlmostEqual(float(floor), -0.4466, places=3)
 
     def test_above_the_body_it_is_the_parcel_gripper_model(self) -> None:
         # The shoulder bar, head camera, arms and grippers are the parcel

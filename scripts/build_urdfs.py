@@ -218,10 +218,15 @@ class Body:
         None
     )
 
-    # The lift's full travel (m) and full speed (m/s) at the torso, from the
-    # product spec, split evenly over the stages. None keeps the export's
-    # travel and SIM_LIMITS' speed.
+    # The lift's full travel (m) and full speed (m/s) at the torso, split
+    # evenly over the stages. None keeps the export's travel and SIM_LIMITS'
+    # speed.
     lift_spec: tuple[float, float] | None = None
+    # How far (m) the torso sits above where the export puts it with the
+    # lift fully raised, measured on the robot. Split evenly over the stages,
+    # and the base and floor move down by it, so the torso root stays the
+    # world origin with every body joint at zero.
+    lift_rise: float = 0.0
 
     @property
     def links(self) -> frozenset[str]:
@@ -260,10 +265,19 @@ class Body:
 
 _TORSO_MASSES = {"s1": 3.0, "head": 0.3}
 
-# Jelly's lift at the torso: 610 mm of travel at 40 mm/s
-# (https://almond.bot/jelly-mobile), so each of its two stages travels
-# 305 mm at 20 mm/s. The export's stages are the CAD's (340 mm each).
-JELLY_LIFT_SPEC = (0.61, 0.04)
+# Jelly's lift at the torso: 667 mm from 0 to 100 % as the lift reports it,
+# measured with a tape on a parcel Jelly (floor to the head camera's lenses:
+# 885 mm at 25 %, 1385 mm at 100 %; the head camera's floor fit agrees at
+# 75 %), at 40 mm/s (https://almond.bot/jelly-mobile). Each of its two
+# stages travels 333.5 mm at 20 mm/s. The export's stages are the CAD's
+# (340 mm each).
+JELLY_LIFT_SPEC = (0.667, 0.04)
+# Fully raised, the lift holds the torso 74 mm higher than the exports, which
+# stack its three 345 mm sections end to end: on the parcel Jelly the head
+# camera's lenses sit 1385 mm above the floor at 100 %, the export puts them
+# at 1311 mm. Both Jellys carry the same lift (their exports differ only in
+# the base under it), so both take it.
+JELLY_LIFT_RISE = 0.074
 
 JELLY = Body(
     key="mobile",
@@ -344,6 +358,7 @@ JELLY = Body(
     planar=True,
     wheel_offset=0.2158,
     lift_spec=JELLY_LIFT_SPEC,
+    lift_rise=JELLY_LIFT_RISE,
 )
 
 # The parcel Jelly: a smaller base (500 mm square, wheels 183.5 mm from the
@@ -406,7 +421,7 @@ PARCEL_JELLY = replace(
     ),
     wheel_offset=0.1835,
     # The export leaves the stages unbounded; they are Jelly's.
-    lift_travel=0.305,
+    lift_travel=0.3335,
     # The Mid-360 at the front of the deck, centred, its dome through the
     # deck plate, which tilts it 8 degrees front down. It sits turned 90
     # degrees right on that plate (its +x to the right, +y forward): about
@@ -580,7 +595,7 @@ BODY_JOINTS_NOTE = {
     "mobile": (
         "the Jelly base in the plane (base_x, base_y, base_yaw about the "
         "Jelly centre, in the world frame), the lift (lift, 0 = fully raised, "
-        "0.305 m = fully lowered, lowering each of the two stages; lift_2 "
+        "0.3335 m = fully lowered, lowering each of the two stages; lift_2 "
         "mimics it, so the torso lowers twice the lift value), the four "
         "wheels (continuous), "
     ),
@@ -2096,10 +2111,15 @@ def write_urdf(
     # body joint's zero, "root" is the world origin.
     if body.lift_links:
         base_link = body.lift_links[0]
+        # The base and the floor sit the measured rise lower under the torso
+        # than the export has them (Body.lift_rise).
+        lowered = np.array([0.0, 0.0, body.lift_rise])
         link("world")
         if frames.floor is not None:
             link(FLOOR_LINK)
-            _joint(robot, f"{FLOOR_LINK}_0", "fixed", "world", FLOOR_LINK, frames.floor)
+            floor = frames.floor.copy()
+            floor[:3, 3] -= lowered
+            _joint(robot, f"{FLOOR_LINK}_0", "fixed", "world", FLOOR_LINK, floor)
         if body.planar:
             for name in ("base_x_link", "base_y_link"):
                 link(name)
@@ -2111,7 +2131,7 @@ def write_urdf(
                 "prismatic",
                 "world",
                 "base_x_link",
-                _translation(centre),
+                _translation(centre - lowered),
                 np.array([1.0, 0, 0]),
                 travel,
                 effort_velocity=planar,
@@ -2145,9 +2165,11 @@ def write_urdf(
                 "fixed",
                 "world",
                 base_link,
-                _translation(centre),
+                _translation(centre - lowered),
             )
         stages = list(zip(body.lift_links, body.lift_links[1:]))
+        # Each stage rises its share of the measured rise (Body.lift_rise).
+        rise = np.array([0.0, 0.0, body.lift_rise / len(stages)])
         for k, (parent, child) in enumerate(stages):
             _joint(
                 robot,
@@ -2155,7 +2177,7 @@ def write_urdf(
                 "prismatic",
                 parent,
                 child,
-                _translation(-centre) if child == "root" else None,
+                _translation(-centre + rise) if child == "root" else _translation(rise),
                 np.array([0, 0, -1.0]),
                 (0.0, lift_travel),
                 mimic="lift" if k else None,
