@@ -39,7 +39,7 @@ import type { URDFRobot } from "urdf-loader"
 import { SCENE_AGE_LIMIT, type SceneAge, type SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
 import type { Feed } from "@/lib/camera-feeds"
-import { LiveMesh } from "@/lib/live-mesh"
+import { LIVE_HIDE_GLSL, LiveMesh, liveHideUniforms, type LiveHideUniforms } from "@/lib/live-mesh"
 import { LIVE_STALE_MS, type LiveView } from "@/lib/live-view"
 import { estimateNormal, relativePose12 } from "@/lib/grasp"
 import type { Vec3 } from "@/lib/jog"
@@ -74,11 +74,12 @@ const vertexShader = /* glsl */ `
   uniform float uScale;
   uniform float uVoxel;
   varying vec3 vColor;
+  ${LIVE_HIDE_GLSL}
   void main() {
     float age = max(0.0, uNow - seen);
-    // Parked points (see PARK_LIMIT in lib/scene-cloud.ts) and points
-    // older than Scene age allows are dropped.
-    if (position.x > 1.0e8 || age > uMaxAge) {
+    // Parked points (see PARK_LIMIT in lib/scene-cloud.ts), points older
+    // than Scene age allows and points under the live view are dropped.
+    if (position.x > 1.0e8 || age > uMaxAge || liveHides(position)) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       gl_PointSize = 0.0;
       return;
@@ -114,7 +115,7 @@ class ScenePointsGpu {
   // the dirty ranges, or the buffers are new to this geometry).
   private uploaded = -1
 
-  constructor(cloud: SceneCloud) {
+  constructor(cloud: SceneCloud, hide: LiveHideUniforms) {
     const position = new BufferAttribute(cloud.positions, 3)
     const rgb = new BufferAttribute(cloud.colors, 3, true)
     const seen = new BufferAttribute(cloud.seen, 1)
@@ -139,6 +140,7 @@ class ScenePointsGpu {
         uMaxAge: { value: Infinity },
         uScale: { value: 500 },
         uVoxel: { value: cloud.voxel },
+        ...hide,
       },
     })
   }
@@ -176,8 +178,16 @@ class ScenePointsGpu {
 }
 
 /** The point cloud itself. */
-function ScenePoints({ cloud, age }: { cloud: SceneCloud; age: SceneAge }) {
-  const gpu = useMemo(() => new ScenePointsGpu(cloud), [cloud])
+function ScenePoints({
+  cloud,
+  age,
+  hide,
+}: {
+  cloud: SceneCloud
+  age: SceneAge
+  hide: LiveHideUniforms
+}) {
+  const gpu = useMemo(() => new ScenePointsGpu(cloud, hide), [cloud, hide])
   useEffect(() => () => gpu.dispose(), [gpu])
   useEffect(() => cloud.subscribe(() => invalidate()), [cloud])
   useEffect(() => {
@@ -291,8 +301,16 @@ class LiveVideo {
  * The live view: the head camera's newest depth frame as a surface, colored
  * from the head camera's feed (the same stream the camera panels play).
  */
-function LiveLayer({ live, feed }: { live: LiveView; feed: Feed | null }) {
-  const mesh = useMemo(() => new LiveMesh(1), [])
+function LiveLayer({
+  live,
+  feed,
+  hide,
+}: {
+  live: LiveView
+  feed: Feed | null
+  hide: LiveHideUniforms
+}) {
+  const mesh = useMemo(() => new LiveMesh(1, hide), [hide])
   useEffect(() => () => mesh.dispose(), [mesh])
   const stream = feed?.stream ?? null
   const leftHalf = feed?.leftHalf ?? false
@@ -581,10 +599,12 @@ export function SceneLayer({
     setPending(null)
   }
   const shown = pending ?? marker
+  // Shared by the points and the live view: the points hide under it.
+  const hide = useMemo(() => liveHideUniforms(), [])
   return (
     <group ref={frame}>
-      <ScenePoints cloud={cloud} age={age} />
-      {live && liveFeed && <LiveLayer live={stream.live} feed={liveFeed} />}
+      <ScenePoints cloud={cloud} age={age} hide={hide} />
+      {live && liveFeed && <LiveLayer live={stream.live} feed={liveFeed} hide={hide} />}
       {frusta && <CameraFrusta stream={stream} />}
       {shown && <PickMarker pick={shown} />}
       <ViewReporter cloud={cloud} stream={stream} frame={frame} live={live && liveFeed !== null} />

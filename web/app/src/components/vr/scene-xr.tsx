@@ -48,7 +48,13 @@ import {
   type SceneDetail,
 } from "@/lib/vr-scene-lod"
 import type { VrSideSockets } from "@/lib/vr-side-sockets"
-import { LiveMesh, type HeadVideo } from "@/lib/live-mesh"
+import {
+  LIVE_HIDE_GLSL,
+  LiveMesh,
+  liveHideUniforms,
+  type HeadVideo,
+  type LiveHideUniforms,
+} from "@/lib/live-mesh"
 import { LIVE_STALE_MS } from "@/lib/live-view"
 
 /** Seconds between map point rebuilds. */
@@ -74,6 +80,7 @@ const sceneVertexShader = /* glsl */ `
   uniform float uVoxel;
   uniform float uHalfHeight;
   varying vec3 vColor;
+  ${LIVE_HIDE_GLSL}
   float keepHash(uint h) {
     h ^= h >> 16u;
     h *= 0x7feb352du;
@@ -87,8 +94,9 @@ const sceneVertexShader = /* glsl */ `
     gl_PointSize = 0.0;
   }
   void main() {
-    // Parked points (PARK_LIMIT in lib/scene-cloud.ts) are dropped.
-    if (position.x > 1.0e8) { drop(); return; }
+    // Parked points (PARK_LIMIT in lib/scene-cloud.ts) and points under
+    // the live view are dropped.
+    if (position.x > 1.0e8 || liveHides(position)) { drop(); return; }
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     float d = length(mv.xyz);
     float stride = d < 2.5 ? 1.0 : d < 5.0 ? 2.0 : d < 10.0 ? 4.0 : 8.0;
@@ -125,7 +133,7 @@ class VrScenePoints {
 
   readonly cloud: SceneCloud
 
-  constructor(cloud: SceneCloud) {
+  constructor(cloud: SceneCloud, hide: LiveHideUniforms) {
     this.cloud = cloud
     const geometry = new THREE.BufferGeometry()
     const position = new THREE.BufferAttribute(cloud.positions, 3)
@@ -152,6 +160,7 @@ class VrScenePoints {
         uKeep: { value: 1 },
         uVoxel: { value: cloud.voxel },
         uHalfHeight: { value: 800 },
+        ...hide,
       },
     })
     this.points = new THREE.Points(geometry, material)
@@ -221,6 +230,8 @@ export function SceneXR({
   const gateRef = useRef<MotionGate | null>(null)
   const scenePointsRef = useRef<VrScenePoints | null>(null)
   const liveRef = useRef<{ mesh: LiveMesh; texture: THREE.Texture | null } | null>(null)
+  // Shared by the scene's points and the live view: the points hide under it.
+  const liveHide = useMemo(() => liveHideUniforms(), [])
 
   // Per-session state the frame loop reads and writes.
   const live = useRef({
@@ -356,7 +367,7 @@ export function SceneXR({
       scenePoints = scenePointsRef.current = null
     }
     if (!scenePoints && cloud) {
-      scenePoints = scenePointsRef.current = new VrScenePoints(cloud)
+      scenePoints = scenePointsRef.current = new VrScenePoints(cloud, liveHide)
       sceneGroup.add(scenePoints.points)
     }
     if (scenePoints && cloud) {
@@ -372,7 +383,7 @@ export function SceneXR({
     let lv = liveRef.current
     if (head && liveView) {
       if (!lv) {
-        lv = liveRef.current = { mesh: new LiveMesh(LIVE_STRIDE), texture: null }
+        lv = liveRef.current = { mesh: new LiveMesh(LIVE_STRIDE, liveHide), texture: null }
         sceneGroup.add(lv.mesh.mesh)
       }
       if (lv.texture?.image !== head.video) {

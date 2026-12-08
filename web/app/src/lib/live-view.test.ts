@@ -14,7 +14,8 @@ import {
   type LiveFrame,
   type LiveSetup,
 } from "./live-view"
-import { LiveMesh } from "./live-mesh"
+import { Matrix4 } from "three"
+import { LIVE_HIDE_GLSL, LiveMesh, liveHideUniforms } from "./live-mesh"
 
 // From almond_axol.scene.live.encode_setup / encode_frame: a 6 x 4 grid with
 // K = (5, 5, 2.5, 1.5), cell-center UVs and no UV at (0, 0); a frame at 1 m
@@ -196,5 +197,31 @@ describe("live mesh", () => {
     expect(half.mesh.geometry.instanceCount).toBe(2 * 1)
     live.dispose()
     half.dispose()
+  })
+
+  it("tells the scene's points where the live view hides them", async () => {
+    const [setup, frame] = await decoded()
+    const hide = liveHideUniforms()
+    const live = new LiveMesh(1, hide)
+    live.setSetup(setup)
+    live.setFrame(frame)
+    expect(hide.uLiveDepth.value).not.toBeNull()
+    expect(hide.uLiveSize.value.toArray()).toEqual([setup.width, setup.height])
+    expect(hide.uLiveK.value.toArray()).toEqual([...setup.K])
+    // The scene-to-camera matrix undoes the frame's pose.
+    const round = new Matrix4().multiplyMatrices(hide.uLiveFromScene.value, live.mesh.matrix)
+    round.elements.forEach((v, i) => expect(v).toBeCloseTo(new Matrix4().elements[i], 6))
+    // Points hide only while the surface shows.
+    live.show(true)
+    expect(hide.uLiveOn.value).toBe(0)
+    live.setVideo({} as never, false)
+    live.show(true)
+    expect(hide.uLiveOn.value).toBe(1)
+    live.show(false)
+    expect(hide.uLiveOn.value).toBe(0)
+    live.show(true)
+    live.dispose()
+    expect(hide.uLiveOn.value).toBe(0)
+    expect(LIVE_HIDE_GLSL).toContain("bool liveHides(vec3 p)")
   })
 })
