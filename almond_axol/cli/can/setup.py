@@ -38,6 +38,28 @@ where both answer is the shared wheel+lift bus; a bus where nothing answers
 built-in system CAN controller (mttcan) has no USB serial and is never
 touched.
 
+The arm hub comes in two boards, told apart by their USB product string
+(:mod:`almond_axol.hub.models`); both enumerate as 1d50:606f:
+
+  - The Axol hub (rev 1): the two channels above, one USB serial.
+  - The Almond CAN Hub rev 2: four channels under one USB serial.
+      channels 0/1 -> the arm buses, exactly like the rev 1 hub's two
+                      (Axol arms or Mantis grippers, decided by probing)
+      channel 2    -> the head bus. can.setup never renames, brings up,
+                      probes, flaps or resets it: it keeps its kernel name.
+      channel 3    -> the port marked "Jelly". It is treated exactly like a
+                      single-channel adapter (probed for the wheels, the
+                      lift or both, then named can_alm_axol_b or _c).
+    Every single-bus assignment is keyed by USB serial; the Jelly port is
+    keyed ``<serial>#3`` (``#`` cannot occur in a USB serial here), and its
+    udev rule matches that serial plus ``dev_id`` 0x3. When the Jelly port
+    answers for a role, it takes that role over a separate single-channel
+    adapter answering for the same one. A rev 2 hub showing any channel set
+    other than exactly 0-3 is left unresolved. The rev 2 firmware drops what
+    it queued for a channel when the channel closes, so its arm channels are
+    recovered with a down/up cycle and the hub is never USB-reset (that
+    would also drop its head and Jelly buses).
+
 On Raspberry Pi 5 hosts the setup additionally raises the RP1 USB
 controllers' EMI tolerance (see :func:`_setup_rp1_usb_quirk`), which targets
 the disconnects at their source; the hotplug bring-up covers whatever still
@@ -85,11 +107,20 @@ from ...constants import (
     CAN_RIGHT,
     Joint,
 )
+from ...hub.models import (
+    CAN_HUB_REV2,
+    REV2_HEAD_CHANNEL,
+    REV2_JELLY_CHANNEL,
+    HubModel,
+    model_for,
+    model_of_interface,
+    model_of_usb_device,
+)
 from ...robot.identity import select_hub_serial
 from ...tracker.trigger import TRIGGER_CAN_ID, decode_trigger_payload
 from ...utils.paths import almond_path
 from ...utils.sudo import run_root
-from . import driver
+from . import driver, ethernet
 
 _VID = "1d50"
 _PID = "606f"
@@ -262,6 +293,70 @@ def _validated_usb_serial(serial: str) -> str:
     return serial
 
 
+# Single-bus keys. A single-channel adapter's bus is keyed by its USB serial;
+# the Jelly port (channel 3) of an Almond CAN Hub rev 2 by "<serial>#3". "#"
+# is outside _USB_SERIAL_RE, so a key can never collide with a real serial.
+_BUS_KEY_SEPARATOR = "#"
+
+
+def _jelly_port_key(serial: str) -> str:
+    """Bus key of the Jelly port of the rev 2 hub with USB ``serial``."""
+    return f"{_validated_usb_serial(serial)}{_BUS_KEY_SEPARATOR}{REV2_JELLY_CHANNEL}"
+
+
+def _split_bus_key(key: str) -> tuple[str, int | None]:
+    """``(USB serial, hub channel)`` of a single-bus key.
+
+    The channel is None for a whole single-channel adapter keyed by its
+    serial. Raises ValueError for anything that is not a valid key.
+    """
+    if not isinstance(key, str):
+        raise ValueError("CAN adapter serial is not a supported safe ASCII identifier")
+    serial, separator, channel = key.partition(_BUS_KEY_SEPARATOR)
+    if not separator:
+        return _validated_usb_serial(serial), None
+    if channel != str(REV2_JELLY_CHANNEL):
+        raise ValueError("CAN bus key names an unsupported hub channel")
+    return _validated_usb_serial(serial), REV2_JELLY_CHANNEL
+
+
+def _validated_bus_key(key: str) -> str:
+    """Return one single-bus key safe for generated udev syntax and comments."""
+    _split_bus_key(key)
+    return key
+
+
+def _is_hub_port_key(key: object) -> bool:
+    """True for a rev 2 hub's Jelly port key (not a whole adapter's serial)."""
+    return isinstance(key, str) and _BUS_KEY_SEPARATOR in key
+
+
+def _usb_serial_of_key(key: str) -> str:
+    """USB serial of the device carrying single bus ``key`` (no validation)."""
+    return key.partition(_BUS_KEY_SEPARATOR)[0]
+
+
+def _bus_label(key: str) -> str:
+    """How a single-bus key reads in setup output."""
+    if _is_hub_port_key(key):
+        return f"{_usb_serial_of_key(key)} (Jelly port)"
+    return key
+
+
+def _prefer_hub_ports(matches: list[str]) -> list[str]:
+    """Narrow same-role responders to rev 2 Jelly ports when any answered.
+
+    A hub's Jelly port that answers for a role takes it over a separate
+    single-channel adapter answering for the same role.
+    """
+    return [key for key in matches if _is_hub_port_key(key)] or matches
+
+
+def _hub_model_of_interface(iface: str) -> HubModel | None:
+    """The hub model behind CAN netdev ``iface`` (sysfs), if it is a hub."""
+    return model_of_interface(iface)
+
+
 def _validate_root_directory(path: Path) -> None:
     """Require every existing component of ``path`` to be root controlled."""
     current = Path(path.anchor)
@@ -389,53 +484,156 @@ def _interface_usb_device_identity(iface_path: Path) -> tuple[str, str] | None:
     return None
 
 
-def _scan_adapters() -> dict[str, dict]:
-    """Every attached gs_usb CAN adapter: serial -> {vid, pid, dev_ids}.
+class _BusChannel(NamedTuple):
+    """One serial-bearing CAN netdev and the bus it belongs to.
 
-    Dual-channel boards (the Axol arm hub, the Mantis) show up as one
-    serial with dev_ids {0, 1}; a single-channel adapter (Jelly's
-    wheel-bus CANable) as one serial with {0}. Matched on the gs_usb driver
-    rather than a VID/PID so CANable firmware variants that don't use the
-    candlelight 1d50:606f IDs still count; the Jetson's built-in mttcan
-    controller has no USB serial and is excluded either way.
+    ``key`` is what the adapter and role logic assigns: the USB serial for a
+    whole adapter (a hub's arm pair, a single-channel adapter), or
+    ``<serial>#3`` for a rev 2 hub's Jelly port. ``channel`` is the channel
+    within that key (0/1 of an arm pair, 0 of a single bus). A rev 2 head
+    channel has ``key`` None: axol never touches it. ``resolved`` is False for
+    every channel of a rev 2 hub that does not show exactly channels 0-3.
     """
-    adapters: dict[str, dict] = {}
+
+    path: Path
+    name: str
+    serial: str
+    dev_id: int
+    key: str | None
+    channel: int
+    vid: str
+    pid: str
+    gs_usb: bool
+    model: HubModel | None
+    resolved: bool
+
+
+def _scan_bus_channels() -> list[_BusChannel]:
+    """Classify every serial-bearing ``can*`` netdev into its bus.
+
+    The single netdev scan the role logic shares. A rev 2 hub showing
+    exactly channels 0-3 splits into its arm pair (channels 0/1, keyed by the
+    serial), its Jelly port (channel 3, keyed ``<serial>#3``) and its head
+    channel (2, no key). Every other device keeps its serial as the key and
+    its ``dev_id`` as the channel, exactly as before the rev 2 hub existed. A
+    rev 2 hub with any other channel set keeps that layout too but is marked
+    unresolved, so no role is assigned from it.
+    """
+    raw: list[tuple[Path, str, int, str, str, bool, HubModel | None]] = []
+    # A hub set up over Ethernet (`axol can.ethernet`) may also be on USB;
+    # its USB channels keep their kernel names and get no role.
+    bridged = ethernet.bridged_serial()
     for iface_path in Path("/sys/class/net").glob("can*"):
         info = subprocess.run(
             ["udevadm", "info", "-a", "-p", str(iface_path)],
             capture_output=True,
             text=True,
         ).stdout
-        vid = _udev_attr(info, "ATTRS{idVendor}").lower()
-        pid = _udev_attr(info, "ATTRS{idProduct}").lower()
-        if 'DRIVERS=="gs_usb"' not in info and (vid, pid) != (_VID, _PID):
-            continue
         serial = _udev_attr(info, "ATTRS{serial}")
         try:
             serial = _validated_usb_serial(serial)
         except ValueError:
             continue
+        if serial == bridged:
+            continue
         try:
             dev_id = int(_udev_attr(info, "ATTR{dev_id}"), 16)
         except ValueError:
             continue
+        vid = _udev_attr(info, "ATTRS{idVendor}").lower()
+        pid = _udev_attr(info, "ATTRS{idProduct}").lower()
+        model = (
+            model_for(
+                _udev_attr(info, "ATTRS{manufacturer}") or None,
+                _udev_attr(info, "ATTRS{product}") or None,
+            )
+            if (vid, pid) == (_VID, _PID)
+            else None
+        )
+        raw.append(
+            (iface_path, serial, dev_id, vid, pid, 'DRIVERS=="gs_usb"' in info, model)
+        )
+
+    rev2_dev_ids: dict[str, list[int]] = {}
+    for _path, serial, dev_id, _vid, _pid, _gs_usb, model in raw:
+        if model is CAN_HUB_REV2:
+            rev2_dev_ids.setdefault(serial, []).append(dev_id)
+    complete_rev2 = {
+        serial
+        for serial, dev_ids in rev2_dev_ids.items()
+        if sorted(dev_ids) == list(range(CAN_HUB_REV2.channels))
+    }
+
+    channels: list[_BusChannel] = []
+    for path, serial, dev_id, vid, pid, gs_usb, model in raw:
+        key: str | None = serial
+        channel = dev_id
+        resolved = True
+        if model is CAN_HUB_REV2:
+            resolved = serial in complete_rev2
+            if dev_id == REV2_HEAD_CHANNEL:
+                key = None
+            elif resolved and dev_id == REV2_JELLY_CHANNEL:
+                key, channel = _jelly_port_key(serial), 0
+        channels.append(
+            _BusChannel(
+                path=path,
+                name=path.name,
+                serial=serial,
+                dev_id=dev_id,
+                key=key,
+                channel=channel,
+                vid=vid,
+                pid=pid,
+                gs_usb=gs_usb,
+                model=model,
+                resolved=resolved,
+            )
+        )
+    return channels
+
+
+def _scan_adapters() -> dict[str, dict]:
+    """Every attached gs_usb CAN bus: key -> {vid, pid, dev_ids, ...}.
+
+    Dual-channel boards (the Axol arm hub, the Mantis) show up as one
+    serial with dev_ids {0, 1}; a single-channel adapter (Jelly's
+    wheel-bus CANable) as one serial with {0}. An Almond CAN Hub rev 2 shows
+    up as its serial with {0, 1} (the arm pair) plus ``<serial>#3`` with {0}
+    (its Jelly port); its head channel is left out. Matched on the gs_usb
+    driver rather than a VID/PID so CANable firmware variants that don't use
+    the candlelight 1d50:606f IDs still count; the Jetson's built-in mttcan
+    controller has no USB serial and is excluded either way. An unresolved
+    rev 2 hub is flagged ``unresolved`` and has no physical identity, so no
+    exact-topology check accepts it.
+    """
+    adapters: dict[str, dict] = {}
+    for bus in _scan_bus_channels():
+        if bus.key is None:
+            continue
+        if not bus.gs_usb and (bus.vid, bus.pid) != (_VID, _PID):
+            continue
         entry = adapters.setdefault(
-            serial,
+            bus.key,
             {
-                "vid": vid,
-                "pid": pid,
+                "vid": bus.vid,
+                "pid": bus.pid,
                 "dev_ids": set(),
                 "interfaces": [],
                 "physical_identities": [],
             },
         )
-        entry["dev_ids"].add(dev_id)
-        entry["interfaces"].append((iface_path.name, dev_id))
-        physical = _interface_usb_device_identity(iface_path)
+        if bus.model is not None:
+            entry["model"] = bus.model.key
+        if not bus.resolved:
+            entry["unresolved"] = True
+        entry["dev_ids"].add(bus.channel)
+        entry["interfaces"].append((bus.name, bus.channel))
+        physical = _interface_usb_device_identity(bus.path) if bus.resolved else None
         entry["physical_identities"].append(
-            (iface_path.name, dev_id, physical[0])
-            if physical is not None and physical[1] == serial
-            else (iface_path.name, dev_id, None)
+            (bus.name, bus.channel, physical[0])
+            if physical is not None and physical[1] == bus.serial
+            else (bus.name, bus.channel, None)
         )
     return adapters
 
@@ -462,6 +660,8 @@ def _adapter_channel_records(adapter: dict) -> tuple[tuple[str, int], ...]:
 
 def _adapter_has_exact_channels(adapter: dict, expected: tuple[int, ...]) -> bool:
     """True only for one non-duplicated netdev record per expected channel."""
+    if adapter.get("unresolved"):
+        return False
     records = _adapter_channel_records(adapter)
     observed = tuple(dev_id for _name, dev_id in records)
     return observed == expected and set(adapter.get("dev_ids", set())) == set(expected)
@@ -521,7 +721,11 @@ def _detect_serials() -> list[str]:
 
 
 def _detect_single_serials(exclude: set[str]) -> list[str]:
-    """Serials of attached single-channel adapters — wheel/chest bus candidates."""
+    """Keys of attached single buses: wheel/chest bus candidates.
+
+    A single-channel adapter by its serial, a rev 2 hub's Jelly port by
+    ``<serial>#3`` (excluding the hub's serial does not exclude its port).
+    """
     physical = _attached_supported_usb_devices()
     physical_counts = Counter(serial for _identity, serial in physical)
     physical_by_serial = {serial: identity for identity, serial in physical}
@@ -579,20 +783,44 @@ def _serial_of_interface(iface: str) -> str | None:
 
 
 def _rules_serial_for(name: str, rules_file: Path | None = None) -> str | None:
-    """The serial pinned to interface ``name`` in a profile's udev rules."""
+    """The serial pinned to interface ``name`` in a profile's udev rules.
+
+    For the wheel and chest names, a rule that also matches ``dev_id`` 0x3
+    pins a rev 2 hub's Jelly port and reads back as its ``<serial>#3`` key.
+    """
     try:
         rules = (rules_file or _UDEV_RULES_FILE).read_text()
     except OSError:
         return None
     match = re.search(
-        r'ATTRS\{serial\}=="([^"]+)"[^\n]*NAME="' + re.escape(name) + '"', rules
+        r'ATTRS\{serial\}=="([^"]+)"([^\n]*)NAME="' + re.escape(name) + '"', rules
     )
     if match is None:
         return None
     try:
-        return _validated_usb_serial(match.group(1))
+        serial = _validated_usb_serial(match.group(1))
     except ValueError:
         return None
+    jelly_port = f'ATTR{{dev_id}}=="{REV2_JELLY_CHANNEL:#x}"'
+    if name in (_CAN_B, _CAN_C) and jelly_port in match.group(2):
+        return _jelly_port_key(serial)
+    return serial
+
+
+def _bus_key_of_interface(iface: str) -> str | None:
+    """The single-bus key behind a named CAN interface, or None if absent.
+
+    The USB serial, as :func:`_serial_of_interface` reports it, except that a
+    rev 2 hub's Jelly port reads as ``<serial>#3`` and its head channel as
+    None.
+    """
+    serial = _serial_of_interface(iface)
+    if serial is None:
+        return None
+    for bus in _scan_bus_channels():
+        if bus.name == iface and bus.serial == serial:
+            return bus.key
+    return serial
 
 
 def _dual_channel_rule_serial(
@@ -660,8 +888,14 @@ def _attached_supported_usb_devices() -> tuple[tuple[str, str], ...]:
     devices reporting the same serial must not collapse into one trusted hub.
     The 1d50:606f USB identity is visible before ``gs_usb`` is loaded, although
     only the driver-created netdev topology can later prove it has two channels.
+
+    An Almond CAN Hub rev 2 (known from its USB product string, also before
+    ``gs_usb`` is loaded) carries two buses axol assigns separately, so it is
+    listed twice with the same physical identity: once by its serial (the arm
+    pair) and once by its Jelly port key ``<serial>#3``.
     """
     devices: list[tuple[str, str]] = []
+    bridged = ethernet.bridged_serial()
     for vendor_file in _USB_DEVICES.glob("*/idVendor"):
         device = vendor_file.parent
         try:
@@ -676,12 +910,16 @@ def _attached_supported_usb_devices() -> tuple[tuple[str, str], ...]:
             serial = _validated_usb_serial(serial)
         except ValueError:
             continue
+        if serial == bridged:
+            continue  # set up over Ethernet (axol can.ethernet)
         try:
             devnum = device.joinpath("devnum").read_text().strip()
         except OSError:
             devnum = ""
         identity = f"{device.name}@dev{devnum}" if devnum.isdecimal() else device.name
         devices.append((identity, serial))
+        if model_of_usb_device(device) is CAN_HUB_REV2:
+            devices.append((identity, _jelly_port_key(serial)))
     return tuple(sorted(devices))
 
 
@@ -716,8 +954,11 @@ def attached_hub_state() -> AttachedHubState:
     Candidates are physical devices not covered by one exact, non-conflicting
     generated claim: an unclaimed dual-channel hub (Axol or Mantis) and an
     unclaimed single-channel adapter (Jelly's wheel bus or the chest/lift bus)
-    both start hosted discovery. Their identities remain process-local and are
-    used only to advance the API's opaque generation counter.
+    both start hosted discovery. An Almond CAN Hub rev 2 is two candidates on
+    one physical device: its arm pair, keyed by its serial, and its Jelly
+    port, keyed ``<serial>#3`` like a single-channel adapter. Their identities
+    remain process-local and are used only to advance the API's opaque
+    generation counter.
     """
     devices = _attached_supported_usb_devices()
     claims = _configured_profile_usb_serials()
@@ -874,15 +1115,23 @@ def _wait_for_dual_channel_serial(
     ``modprobe`` may return before the USB probe and udev add events have
     exposed both channels. Polling the exact persisted serial avoids a blind
     delay and, crucially, cannot mistake another newly-enumerated hub for the
-    requested Axol/Mantis profile.
+    requested Axol/Mantis profile. For an Almond CAN Hub rev 2 it also waits
+    for the Jelly port, which only counts once all four channels are present.
     """
     deadline = time.monotonic() + timeout
     while True:
-        adapter = _scan_adapters().get(serial)
+        adapters = _scan_adapters()
+        adapter = adapters.get(serial)
         if (
             adapter is not None
             and (adapter.get("vid"), adapter.get("pid")) == (_VID, _PID)
             and _adapter_has_exact_channels(adapter, (0, 1))
+            and (
+                adapter.get("model") != CAN_HUB_REV2.key
+                or _adapter_has_exact_channels(
+                    adapters.get(_jelly_port_key(serial), {}), (0,)
+                )
+            )
         ):
             return True
         remaining = deadline - time.monotonic()
@@ -966,7 +1215,8 @@ def _configured_named_serial(name: str) -> str | None:
     # stale hub rename, a dual-channel interface can temporarily own a
     # wheel/chest managed name; treating that occupant as the saved auxiliary
     # adapter would erase the real unplugged pin on the next rewrite.
-    return _rules_serial_for(name) or _serial_of_interface(name)
+    # A rev 2 hub's Jelly port reads back as its "<serial>#3" key.
+    return _rules_serial_for(name) or _bus_key_of_interface(name)
 
 
 def _resolve_hub_serial() -> str | None:
@@ -1047,7 +1297,15 @@ def _find_dual_serials(*, interactive: bool = True) -> tuple[str | None, str | N
     # Role-specific scans deliberately exclude other CAN topologies. Keep the
     # full set too so a serial that now enumerates as (say) a wheel adapter is
     # not retained as an allegedly unplugged Axol hub as well.
-    all_attached = set(_scan_adapters()) | attached
+    scanned = _scan_adapters()
+    all_attached = set(scanned) | attached
+    for serial, adapter in sorted(scanned.items()):
+        if adapter.get("model") == CAN_HUB_REV2.key and adapter.get("unresolved"):
+            print(
+                f"  {serial}: this {CAN_HUB_REV2.label} does not show all four "
+                "CAN channels, so it was skipped. Set it to four USB CAN "
+                "channels, then run `axol can.setup` again."
+            )
     strict_before = _configured_profile_usb_serials()
     configured_axol = strict_before.get("axol") or _configured_serial(_AXOL_PROFILE)
     configured_mantis = strict_before.get("mantis") or _configured_serial(
@@ -1504,31 +1762,19 @@ def _normalize_mantis_gripper_ids(profile: _Profile) -> None:
 
 
 def _ifaces_for_serial(serial: str) -> list[str]:
-    """Every live CAN interface belonging to ``serial``, ordered by dev_id."""
+    """The arm-pair CAN interfaces of hub ``serial``, ordered by channel.
+
+    Exactly channels 0 and 1, or empty. A rev 2 hub's head channel and Jelly
+    port are separate buses and never part of its pair.
+    """
     try:
         serial = _validated_usb_serial(serial)
     except ValueError:
         return []
-    found: list[tuple[int, str]] = []
-    for iface_path in Path("/sys/class/net").glob("can*"):
-        info = subprocess.run(
-            ["udevadm", "info", "-a", "-p", str(iface_path)],
-            capture_output=True,
-            text=True,
-        ).stdout
-        observed_serial = _udev_attr(info, "ATTRS{serial}")
-        try:
-            observed_serial = _validated_usb_serial(observed_serial)
-        except ValueError:
-            continue
-        if observed_serial != serial:
-            continue
-        try:
-            dev_id = int(_udev_attr(info, "ATTR{dev_id}"), 16)
-        except ValueError:
-            continue
-        found.append((dev_id, iface_path.name))
-    found.sort()
+    records = [bus for bus in _scan_bus_channels() if bus.key == serial]
+    if not all(bus.resolved for bus in records):
+        return []
+    found = sorted((bus.channel, bus.name) for bus in records)
     if [dev_id for dev_id, _name in found] != [0, 1]:
         return []
     if len({name for _dev_id, name in found}) != 2:
@@ -1590,25 +1836,14 @@ def _identify_dual_adapter(serial: str, *, reset: bool = False) -> DualHubIdenti
 
 
 def _iface_for_serial(serial: str) -> str | None:
-    """The current interface name of a single-channel adapter, or None."""
+    """The current interface name of a single bus (adapter or Jelly port)."""
     try:
-        serial = _validated_usb_serial(serial)
+        serial = _validated_bus_key(serial)
     except ValueError:
         return None
-    found: list[str] = []
-    for iface_path in Path("/sys/class/net").glob("can*"):
-        info = subprocess.run(
-            ["udevadm", "info", "-a", "-p", str(iface_path)],
-            capture_output=True,
-            text=True,
-        ).stdout
-        observed_serial = _udev_attr(info, "ATTRS{serial}")
-        try:
-            observed_serial = _validated_usb_serial(observed_serial)
-        except ValueError:
-            continue
-        if observed_serial == serial:
-            found.append(iface_path.name)
+    found = [
+        bus.name for bus in _scan_bus_channels() if bus.key == serial and bus.resolved
+    ]
     return found[0] if len(found) == 1 else None
 
 
@@ -1747,27 +1982,44 @@ def _write_udev_rules(
     profile: _Profile = _AXOL_PROFILE,
 ) -> None:
     print(f"Writing udev rules to {profile.rules_file} (requires sudo)...")
-    for serial in (hub_serial, wheels_serial, chest_serial):
-        if serial is not None:
-            _validated_usb_serial(serial)
+    if hub_serial is not None:
+        _validated_usb_serial(hub_serial)
+    for key in (wheels_serial, chest_serial):
+        if key is not None:
+            _validated_bus_key(key)
     content = ""
+    hotplug_serials: set[str] = set()
     if hub_serial:
         content += _dual_channel_rules(hub_serial, profile)
+        hotplug_serials.add(hub_serial)
     # Single-channel adapters, matched by serial alone: CANable firmware
     # variants ship various VID/PIDs, and the serial already identifies the
-    # exact adapter.
-    for label, name, serial in (
+    # exact adapter. A rev 2 hub's Jelly port shares its serial with three
+    # other channels, so its rule also matches the hub's VID/PID and dev_id.
+    for label, name, key in (
         ("Jelly wheel bus", _CAN_B, wheels_serial),
         ("Chest bus (Jelly lift controller)", _CAN_C, chest_serial),
     ):
-        if not serial:
+        if not key:
             continue
-        content += (
-            f"# {label} (single-channel adapter)\n"
-            f"# Adapter serial: {serial}\n"
-            f'SUBSYSTEM=="net", ACTION=="add", ATTRS{{serial}}=="{serial}", NAME="{name}"\n'
-            f'SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", ACTION=="add", ATTR{{serial}}=="{serial}", TAG+="systemd", ENV{{SYSTEMD_WANTS}}+="{profile.hotplug_unit}"\n'
-        )
+        serial, channel = _split_bus_key(key)
+        if channel is None:
+            content += (
+                f"# {label} (single-channel adapter)\n"
+                f"# Adapter serial: {serial}\n"
+                f'SUBSYSTEM=="net", ACTION=="add", ATTRS{{serial}}=="{serial}", NAME="{name}"\n'
+            )
+        else:
+            content += (
+                f"# {label} ({CAN_HUB_REV2.label} Jelly port, channel {channel})\n"
+                f"# Adapter serial: {serial}\n"
+                f'SUBSYSTEM=="net", ACTION=="add", ATTRS{{idVendor}}=="{_VID}", ATTRS{{idProduct}}=="{_PID}", ATTRS{{serial}}=="{serial}", ATTR{{dev_id}}=="{channel:#x}", NAME="{name}"\n'
+            )
+        if serial in hotplug_serials:
+            # The hub's arm-pair rules above already pull in the unit.
+            continue
+        hotplug_serials.add(serial)
+        content += f'SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", ACTION=="add", ATTR{{serial}}=="{serial}", TAG+="systemd", ENV{{SYSTEMD_WANTS}}+="{profile.hotplug_unit}"\n'
     _publish_privileged_text(profile.rules_file, content)
     print("  Done.")
 
@@ -1777,6 +2029,41 @@ def _reload_udev() -> None:
     run_root(["udevadm", "control", "--reload-rules"], check=True)
     run_root(["systemctl", "restart", "systemd-udevd"], check=True)
     print("  Done.")
+
+
+def _without_bridged_roles(
+    hub_serial: str | None, wheels_serial: str | None, chest_serial: str | None
+) -> tuple[str | None, str | None, str | None]:
+    """The USB assignments left once the Ethernet bridge's roles are removed.
+
+    A name the bridge (``axol can.ethernet``) owns is its virtual interface;
+    no USB adapter may be renamed to it.
+    """
+    bridged = ethernet.bridged_interfaces()
+    if _CAN_L in bridged or _CAN_R in bridged:
+        hub_serial = None
+    if _CAN_B in bridged:
+        wheels_serial = None
+    if _CAN_C in bridged:
+        chest_serial = None
+    return hub_serial, wheels_serial, chest_serial
+
+
+def drop_bridged_usb_rules() -> None:
+    """Remove the USB naming rules of the roles the Ethernet bridge took over.
+
+    An adapter that once held a role (say an old wheel-bus adapter) would
+    otherwise keep a rule naming it after the bridge's interface.
+    """
+    configured = (
+        _configured_serial(_AXOL_PROFILE),
+        _configured_named_serial(_CAN_B),
+        _configured_named_serial(_CAN_C),
+    )
+    kept = _without_bridged_roles(*configured)
+    if kept != configured:
+        _write_udev_rules(*kept)
+        _reload_udev()
 
 
 def _interface_rename_plan(
@@ -1858,11 +2145,16 @@ def _validate_adapter_assignments(
     ):
         if not serial:
             continue
-        _validated_usb_serial(serial)
+        if role == "arm hub":
+            _validated_usb_serial(serial)
+        else:
+            # A rev 2 hub's Jelly port is its own bus: the hub's serial may
+            # carry the arms while "<serial>#3" carries Jelly.
+            _validated_bus_key(serial)
         previous_role = seen.get(serial)
         if previous_role:
             raise RuntimeError(
-                f"Adapter {serial} cannot be assigned to both the "
+                f"Adapter {_bus_label(serial)} cannot be assigned to both the "
                 f"{previous_role} and {role}."
             )
         seen[serial] = role
@@ -1884,8 +2176,9 @@ def _rename_interfaces(
     print("Renaming CAN interfaces (requires sudo)...")
     _validate_adapter_assignments(hub_serial, wheels_serial, chest_serial)
 
-    # (adapter serial, channel dev_id) -> persistent name. The wheel/chest
-    # adapters are single-channel, so their only interface is dev_id 0.
+    # (bus key, channel within it) -> persistent name. The wheel/chest buses
+    # are single-channel (an adapter or a rev 2 Jelly port), so their only
+    # interface is channel 0 of their key.
     target: dict[tuple[str, int], str] = {}
     if hub_serial:
         target[(hub_serial, 0)] = profile.left
@@ -1898,26 +2191,17 @@ def _rename_interfaces(
     net_dir = Path("/sys/class/net")
     records: list[tuple[str, str, int]] = []
     physical_records: dict[tuple[str, str, int], tuple[str, str] | None] = {}
-    for iface_path in list(net_dir.glob("can*")):
-        iface = iface_path.name
-        info = subprocess.run(
-            ["udevadm", "info", "-a", "-p", str(iface_path)],
-            capture_output=True,
-            text=True,
-        ).stdout
-
-        iface_serial = _udev_attr(info, "ATTRS{serial}")
-        try:
-            iface_serial = _validated_usb_serial(iface_serial)
-        except ValueError:
+    for bus in _scan_bus_channels():
+        if bus.key is None:
+            # A rev 2 head channel keeps its kernel name: never renamed,
+            # staged or evicted.
             continue
-        try:
-            dev_id = int(_udev_attr(info, "ATTR{dev_id}"), 16)
-        except ValueError:
-            continue
-        record = (iface, iface_serial, dev_id)
+        record = (bus.name, bus.key, bus.channel)
         records.append(record)
-        physical_records[record] = _interface_usb_device_identity(iface_path)
+        # An unresolved rev 2 hub has no trusted physical topology.
+        physical_records[record] = (
+            _interface_usb_device_identity(bus.path) if bus.resolved else None
+        )
 
     record_counts = Counter((serial, dev_id) for _name, serial, dev_id in records)
     duplicated_targets = {
@@ -1945,7 +2229,7 @@ def _rename_interfaces(
             or len(matched) != len(expected_ids)
             or len(physical) != 1
             or None in physical
-            or next(iter(physical))[1] != serial
+            or next(iter(physical))[1] != _usb_serial_of_key(serial)
         ):
             raise RuntimeError(
                 f"The configured {role} does not have one unambiguous physical "
@@ -2027,6 +2311,12 @@ def _write_cron_script(profile: _Profile = _AXOL_PROFILE) -> None:
     print(f"Writing CAN startup script to {profile.cron_script}...")
     _ensure_root_lock_file(_GLOBAL_LOCK_FILE)
     _ensure_root_lock_file(profile.lock_file)
+    _install_privileged_script(profile.cron_script, _cron_script_text(profile))
+    print("  Done.")
+
+
+def _cron_script_text(profile: _Profile = _AXOL_PROFILE) -> str:
+    """The bring-up script :func:`_write_cron_script` installs for ``profile``."""
     script = (
         f"#!/bin/bash\n"
         f"# Bring up {profile.label} CAN interfaces\n"
@@ -2042,6 +2332,12 @@ def _write_cron_script(profile: _Profile = _AXOL_PROFILE) -> None:
         f"# delivered. Skipped entirely when the adapter is unplugged (other\n"
         f"# buses below must still come up).\n"
         f"set -euo pipefail\n\n"
+        f"# A bus bridged over Ethernet (axol can.ethernet) is a virtual\n"
+        f"# interface with no device behind it. The bridge owns it: nothing\n"
+        f"# here configures or cycles it.\n"
+        f"is_bridged() {{\n"
+        f'    [ -e "/sys/class/net/$1" ] && [ ! -e "/sys/class/net/$1/device" ]\n'
+        f"}}\n\n"
         f"# Every setup/hotplug profile takes the global lock first, then its\n"
         f"# profile lock. A Python setup that already owns the global lock marks\n"
         f"# that inherited fact explicitly before invoking this script.\n"
@@ -2062,16 +2358,20 @@ def _write_cron_script(profile: _Profile = _AXOL_PROFILE) -> None:
         f"done\n\n"
         f"if ip link show {profile.left} >/dev/null 2>&1 "
         f"&& ip link show {profile.right} >/dev/null 2>&1; then\n"
-        f"    for IFACE in {profile.left} {profile.right}; do\n"
-        f'        ip link set "${{IFACE}}" down 2>/dev/null || true\n'
-        f"    done\n"
-        f"    for IFACE in {profile.left} {profile.right}; do\n"
-        f'        ip link set "${{IFACE}}" type can bitrate {_BITRATE}\n'
-        f'        ip link set "${{IFACE}}" txqueuelen {_TXQUEUELEN}\n'
-        f"    done\n"
-        f"    for IFACE in {profile.left} {profile.right}; do\n"
-        f'        ip link set "${{IFACE}}" up\n'
-        f"    done\n"
+        f"    if is_bridged {profile.left} || is_bridged {profile.right}; then\n"
+        f'        echo "{profile.left}/{profile.right} bridged over Ethernet — left alone"\n'
+        f"    else\n"
+        f"        for IFACE in {profile.left} {profile.right}; do\n"
+        f'            ip link set "${{IFACE}}" down 2>/dev/null || true\n'
+        f"        done\n"
+        f"        for IFACE in {profile.left} {profile.right}; do\n"
+        f'            ip link set "${{IFACE}}" type can bitrate {_BITRATE}\n'
+        f'            ip link set "${{IFACE}}" txqueuelen {_TXQUEUELEN}\n'
+        f"        done\n"
+        f"        for IFACE in {profile.left} {profile.right}; do\n"
+        f'            ip link set "${{IFACE}}" up\n'
+        f"        done\n"
+        f"    fi\n"
         f"else\n"
         f'    echo "{profile.left}/{profile.right} not present — skipping bring-up"\n'
         f"fi\n"
@@ -2083,6 +2383,10 @@ def _write_cron_script(profile: _Profile = _AXOL_PROFILE) -> None:
             f"# unplugged adapter never blocks the others' bring-up.\n"
             f"for IFACE in {_CAN_B} {_CAN_C}; do\n"
             f'    if ip link show "${{IFACE}}" >/dev/null 2>&1; then\n'
+            f'        if is_bridged "${{IFACE}}"; then\n'
+            f'            echo "${{IFACE}} bridged over Ethernet — left alone"\n'
+            f"            continue\n"
+            f"        fi\n"
             f'        ip link set "${{IFACE}}" down 2>/dev/null || true\n'
             f'        ip link set "${{IFACE}}" type can bitrate {_BITRATE}\n'
             f'        ip link set "${{IFACE}}" txqueuelen {_TXQUEUELEN}\n'
@@ -2090,8 +2394,7 @@ def _write_cron_script(profile: _Profile = _AXOL_PROFILE) -> None:
             f"    fi\n"
             f"done\n"
         )
-    _install_privileged_script(profile.cron_script, script)
-    print("  Done.")
+    return script
 
 
 def _reset_script_text() -> str:
@@ -2106,6 +2409,12 @@ def _reset_script_text() -> str:
     reset re-enumerates the hub; the bring-up script then configures the
     fresh interfaces. Only the arm hub is reset — the single-channel wheel
     and chest adapters keep the plain flap the bring-up script gives them.
+
+    The script reads the product string of the hub behind the arm channels.
+    An Almond CAN Hub rev 2 drops everything queued for a channel when the
+    channel closes, and a USB reset would also drop its head bus and its
+    Jelly port. So for rev 2 the script only takes the two arm channels down,
+    and the bring-up then configures them and brings them back up together.
     """
     left, right = _AXOL_PROFILE.left, _AXOL_PROFILE.right
     return (
@@ -2129,7 +2438,19 @@ def _reset_script_text() -> str:
         f"        break\n"
         f"    fi\n"
         f"done\n\n"
-        f'if [ -n "${{HUB}}" ] && [ -f "${{HUB}}/busnum" ]; then\n'
+        f"# The {CAN_HUB_REV2.label} drops what it queued for a channel when\n"
+        f"# the channel closes, so cycling its arm channels clears it. A USB\n"
+        f"# reset would also drop its head and Jelly buses: never reset it.\n"
+        f"PRODUCT=\n"
+        f'if [ -n "${{HUB}}" ] && [ -f "${{HUB}}/product" ]; then\n'
+        f'    PRODUCT=$(cat "${{HUB}}/product" 2>/dev/null || true)\n'
+        f"fi\n\n"
+        f'if [ "${{PRODUCT}}" = "{CAN_HUB_REV2.product}" ]; then\n'
+        f"    for IFACE in {left} {right}; do\n"
+        f'        ip link set "${{IFACE}}" down 2>/dev/null || true\n'
+        f"    done\n"
+        f'    echo "arm hub ${{HUB##*/}}: {CAN_HUB_REV2.label}, arm channels cycled"\n'
+        f'elif [ -n "${{HUB}}" ] && [ -f "${{HUB}}/busnum" ]; then\n'
         f'    BUS=$(cat "${{HUB}}/busnum")\n'
         f'    DEV=$(cat "${{HUB}}/devnum")\n'
         f"    if command -v usbreset >/dev/null 2>&1 && "
@@ -2189,7 +2510,14 @@ def _recover_hub_pair(channels: list[str]) -> None:
     arm drove to the stalled session's last pose during ``can.setup``). The
     reset script clears them first; other hubs, and hosts that have not been
     set up with it yet, keep the paired down/up cycle.
+
+    An Almond CAN Hub rev 2 is never USB-reset: its firmware drops what it
+    queued for a channel when the channel closes, so the pair cycle is enough,
+    and a reset would also drop its head bus and its Jelly port.
     """
+    if any(_hub_model_of_interface(channel) is CAN_HUB_REV2 for channel in channels):
+        bring_up_interfaces(channels, force_cycle=True)
+        return
     if CAN_RESET_SCRIPT.exists() and set(channels) == {_CAN_L, _CAN_R}:
         print("  Arm hub: USB reset (drops frames the adapter still holds)...")
         run_root(_root_script_command(CAN_RESET_SCRIPT), check=True)
@@ -2470,9 +2798,29 @@ def _bring_up_can_locked(profile: _Profile = _AXOL_PROFILE) -> None:
         # the global flock while this thread owns it would deadlock.
         script_command = ["env", f"{_GLOBAL_LOCK_ENV}=1", *script_command]
     noun = "arm" if profile is _AXOL_PROFILE else "gripper"
+    if ethernet.bridged_interfaces() and not ethernet.start_bridge():
+        print(
+            f"  WARNING: the Ethernet bridge did not come up. See "
+            f"`journalctl -u {ethernet.UNIT}`."
+        )
     adapter_present = (Path("/sys/class/net") / profile.left).exists() and (
         Path("/sys/class/net") / profile.right
     ).exists()
+    if adapter_present and ethernet.is_virtual(profile.left):
+        # Bridged over Ethernet: the script leaves these alone and there is
+        # no gs_usb RX wedge to recover from. Report what answers.
+        run_root(script_command, check=True)
+        left, right = rx_alive_per_arm(profile)
+        silent = [side for side, ok in (("left", left), ("right", right)) if not ok]
+        if not silent:
+            print(f"  Done — motors responding on both {noun}s (Ethernet).")
+        else:
+            print(
+                f"  WARNING: no motor answered on the {' and '.join(silent)} "
+                f"{noun} (Ethernet). Check that it is powered and its CAN "
+                "connection is intact."
+            )
+        return
     if not adapter_present:
         # Adapter-less host state: the script still brings up the wheel/chest
         # buses; the RX-wedge probe/re-flap is adapter-specific, so there's
@@ -2537,8 +2885,22 @@ def _bring_up_interfaces_locked(
     fix.
     """
     missing = [ch for ch in channels if not (Path("/sys/class/net") / ch).exists()]
+    if missing and set(missing) <= ethernet.bridged_interfaces():
+        ethernet.start_bridge()
+        missing = [ch for ch in missing if not (Path("/sys/class/net") / ch).exists()]
     if missing:
         raise RuntimeError(f"CAN interface not found: {', '.join(missing)}")
+    # Buses bridged over Ethernet are virtual interfaces the bridge owns: no
+    # bit rate to set, and the hub drops a stalled bus's frames itself.
+    bridged = [ch for ch in channels if ethernet.is_virtual(ch)]
+    for channel in bridged:
+        if not iface_up(channel):
+            run_root(["ip", "link", "set", channel, "up"], check=True)
+        print(f"  {channel}: up (bridged over Ethernet).")
+    channels = [ch for ch in channels if ch not in bridged]
+    if not channels:
+        print("  Done.")
+        return
     if force_cycle:
         reset_label = "paired CAN recovery" if len(channels) > 1 else "CAN recovery"
         for channel in channels:
@@ -2631,6 +2993,8 @@ def _flap_for_purge(channels: list[str]) -> None:
     ):
         # Frames on the arm hub may also be parked inside the adapter, where
         # only a USB reset reaches them; the script then runs the bring-up.
+        # Behind an Almond CAN Hub rev 2 the script cycles the arm channels
+        # instead (its firmware drops queued frames on close).
         run_root(["bash", str(CAN_RESET_SCRIPT)], check=True)
         return
     if CAN_BRINGUP_SCRIPT.exists() and set(channels) <= _SCRIPT_MANAGED_CHANNELS:
@@ -2787,11 +3151,28 @@ def _ensure_setup_locked(
     chest_serial: str | None,
 ) -> None:
     """Implementation of :func:`ensure_setup` with the global lock held."""
+    bridged = ethernet.bridged_interfaces()
+    arms_bridged = {_CAN_L, _CAN_R} <= bridged
+    if bridged:
+        if not ethernet.start_bridge():
+            raise RuntimeError(
+                "The Ethernet bridge to the CAN hub did not come up. Check the "
+                f"hub's power and cable, and `journalctl -u {ethernet.UNIT}`."
+            )
+        if arms_bridged and (
+            {_CAN_B, _CAN_C} & bridged or not _attached_supported_usb_devices()
+        ):
+            # Everything this robot uses comes over Ethernet.
+            return
     driver.ensure_driver()
     configured_usb = _attached_configured_hub_serials().get("axol")
-    if configured_usb is not None:
+    if configured_usb is not None and not arms_bridged:
         _wait_for_dual_channel_serial(configured_usb)
-    hub_serial = hub_serial or _resolve_hub_serial()
+    if not arms_bridged:
+        hub_serial = hub_serial or _resolve_hub_serial()
+    else:
+        # USB adapters may still carry the Jelly buses the bridge does not.
+        hub_serial = None
     if wheels_serial is None and chest_serial is None:
         wheels_serial, chest_serial, _lift_on_wheel_bus = _find_single_serials(
             hub_serial, _configured_serial(_MANTIS_PROFILE), interactive=False
@@ -2800,6 +3181,8 @@ def _ensure_setup_locked(
         wheels_serial = wheels_serial or _configured_named_serial(_CAN_B)
         chest_serial = chest_serial or _configured_named_serial(_CAN_C)
     if not (hub_serial or wheels_serial or chest_serial):
+        if arms_bridged:
+            return
         raise RuntimeError("Robot not detected")
     _apply_setup(hub_serial, wheels_serial, chest_serial)
     if hub_serial:
@@ -2995,6 +3378,11 @@ def _resolve_headless_single_roles(
     win the wheel role (a silent attached wheel pin keeps it) proves nothing
     about the chest bus and leaves it alone, exactly as the interactive flow
     does.
+
+    A rev 2 hub's Jelly port that answers for a role takes it over a separate
+    adapter answering for the same role, even one pinned to it. The separate
+    adapter can still take the other role. A silent Jelly port is treated
+    like a silent single-channel adapter.
     """
     configured = {"wheels": configured_wheels, "chest": configured_chest}
     selected: dict[str, str | None] = {"wheels": None, "chest": None}
@@ -3009,9 +3397,10 @@ def _resolve_headless_single_roles(
             )
         wanted = _SINGLE_ROLE_IDENTITIES[role]
         opposite = _SINGLE_ROLE_IDENTITIES["chest" if role == "wheels" else "wheels"]
-        matches = sorted(
-            serial for serial, found in observed.items() if found in wanted
+        matches = _prefer_hub_ports(
+            sorted(serial for serial, found in observed.items() if found in wanted)
         )
+        hub_ports = [serial for serial in matches if _is_hub_port_key(serial)]
         previous = configured[role]
         previous_observed = observed.get(previous) if previous is not None else None
 
@@ -3021,6 +3410,10 @@ def _resolve_headless_single_roles(
             # The lift has provably moved onto the wheel bus; only a board
             # that positively answered on its own adapter keeps a chest pin.
             selected[role] = matches[0] if len(matches) == 1 else None
+        elif len(hub_ports) == 1:
+            # A Jelly port's positive answer outranks a pinned or answering
+            # separate adapter.
+            selected[role] = hub_ports[0]
         elif (
             previous is not None
             and previous in attached_serials
@@ -3035,7 +3428,7 @@ def _resolve_headless_single_roles(
     wheels, chest = selected["wheels"], selected["chest"]
     if wheels is not None and wheels == chest:
         raise RuntimeError(
-            f"Adapter {wheels} is pinned as both the wheel and chest buses and "
+            f"Adapter {_bus_label(wheels)} is pinned as both the wheel and chest buses and "
             "no device answered to resolve it; power the Jelly hardware and "
             "retry, or run `axol can.setup` to reassign it"
         )
@@ -3062,16 +3455,19 @@ def _setup_detected_hubs_locked() -> HeadlessHubSetupResult:
     """Implementation of :func:`setup_detected_hubs` with the global lock held."""
     before_driver = _attached_supported_usb_devices()
     for _identity, serial in before_driver:
-        _validated_usb_serial(serial)
+        _validated_bus_key(serial)
 
     driver.ensure_driver()
-    for serial in sorted({serial for _identity, serial in before_driver}):
+    # A rev 2 Jelly port is waited for with its hub's serial.
+    for serial in sorted(
+        {serial for _identity, serial in before_driver if not _is_hub_port_key(serial)}
+    ):
         _wait_for_dual_channel_serial(serial)
 
     topology_before = _headless_topology_snapshot()
     usb_devices, adapter_topology = topology_before
     for _identity, serial in usb_devices:
-        _validated_usb_serial(serial)
+        _validated_bus_key(serial)
     serial_counts = Counter(serial for _identity, serial in usb_devices)
     physical_by_serial = {serial: identity for identity, serial in usb_devices}
     eligible: dict[str, tuple[str, str]] = {}
@@ -3096,14 +3492,12 @@ def _setup_detected_hubs_locked() -> HeadlessHubSetupResult:
     )
     configured_wheels = _configured_named_serial(_CAN_B)
     configured_chest = _configured_named_serial(_CAN_C)
-    for serial in (
-        configured_axol,
-        configured_mantis,
-        configured_wheels,
-        configured_chest,
-    ):
+    for serial in (configured_axol, configured_mantis):
         if serial is not None:
             _validated_usb_serial(serial)
+    for key in (configured_wheels, configured_chest):
+        if key is not None:
+            _validated_bus_key(key)
 
     # Classify structural ambiguity before probing or publishing anything.
     # An exact raw single channel is a legitimate wheel/chest-class adapter;
@@ -3119,9 +3513,11 @@ def _setup_detected_hubs_locked() -> HeadlessHubSetupResult:
     persisted_dual = {
         serial for serial in (configured_axol, configured_mantis) if serial is not None
     }
-    # Exact single-channel adapters (serial -> live netdev name): wheel-bus /
-    # chest-bus candidates, probed for the Damiao motors and the jelly_legs
-    # board below.
+    # Exact single buses (key -> live netdev name): single-channel adapters
+    # and rev 2 Jelly ports, the wheel-bus / chest-bus candidates probed for
+    # the Damiao motors and the jelly_legs board below. A rev 2 hub showing
+    # its four channels lists as its arm pair (above) plus its Jelly port;
+    # one showing any other channel set fails here as ambiguous.
     eligible_single: dict[str, str] = {}
     for identity, serial in usb_devices:
         records = topology_by_serial.get(serial, ())
@@ -3188,7 +3584,7 @@ def _setup_detected_hubs_locked() -> HeadlessHubSetupResult:
     # pass, so unrelated hardware is never flapped merely for being attached.
     observed_single: dict[str, SingleBusIdentity | None] = {}
     for serial in sorted(eligible_single):
-        print(f"  {serial}: probing wheel drive / Jelly lift controller...")
+        print(f"  {_bus_label(serial)}: probing wheel drive / Jelly lift controller...")
         known = serial in {configured_wheels, configured_chest}
         observed_single[serial] = (
             _identify_adapter(serial)
@@ -3421,7 +3817,7 @@ def _find_single_serials(
         )
     detected: dict[str, SingleBusIdentity | None] = {}
     for serial in attached:
-        print(f"  {serial}: probing wheel drive / Jelly lift controller...")
+        print(f"  {_bus_label(serial)}: probing wheel drive / Jelly lift controller...")
         known = serial in configured.values()
         detected[serial] = (
             _identify_adapter(serial, reset=True)
@@ -3435,7 +3831,7 @@ def _find_single_serials(
         live_roles = {role for role in detected.values() if role is not None}
         if observed is None and not live_roles:
             _die(
-                f"Adapter {conflicting} is pinned as both the wheel and chest "
+                f"Adapter {_bus_label(conflicting)} is pinned as both the wheel and chest "
                 "buses, and no device answered to resolve the conflict. Power "
                 "the Jelly hardware or remove the conflicting CAN udev rule, "
                 "then re-run setup."
@@ -3456,8 +3852,11 @@ def _find_single_serials(
         )
         if not matches:
             return None
+        # A rev 2 hub's Jelly port that answered takes the role over a
+        # separate adapter answering for it, even one pinned to it.
+        preferred = _prefer_hub_ports(matches)
         configured_serial = configured[role]
-        selected = configured_serial if configured_serial in matches else matches[0]
+        selected = configured_serial if configured_serial in preferred else preferred[0]
         if detected[selected] == "shared":
             label = "Damiao wheel motors and the Jelly lift controller"
             target = f"{_CAN_B} (shared wheel + lift bus)"
@@ -3465,12 +3864,12 @@ def _find_single_serials(
             label, target = "Damiao wheel motors", _CAN_B
         else:
             label, target = "Jelly lift controller", _CAN_C
-        print(f"  {selected}: {label} answered -> {target}")
+        print(f"  {_bus_label(selected)}: {label} answered -> {target}")
         for serial in matches:
             if serial != selected:
                 print(
-                    f"  {serial}: also identified as the {role} bus, but that "
-                    "role is already assigned — skipping."
+                    f"  {_bus_label(serial)}: also identified as the {role} bus, "
+                    "but that role is already assigned — skipping."
                 )
         return selected
 
@@ -3486,7 +3885,7 @@ def _find_single_serials(
     )
     if lift_on_wheel_bus and assigned["chest"] is not None:
         print(
-            f"  WARNING: a second Jelly lift controller answered on {assigned['chest']} "
+            f"  WARNING: a second Jelly lift controller answered on {_bus_label(assigned['chest'])} "
             f"as well; the lift driver prefers {_CAN_C} over the shared wheel bus."
         )
 
@@ -3506,7 +3905,7 @@ def _find_single_serials(
             # onto an empty bus — the day that adapter is plugged back in.
             print(
                 f"  {label}: the lift controller answered on the wheel bus; "
-                f"dropping the configured chest adapter {old_serial}."
+                f"dropping the configured chest adapter {_bus_label(old_serial)}."
             )
             continue
         # Do not preserve a single-bus pin when that serial is currently
@@ -3523,11 +3922,11 @@ def _find_single_serials(
         if old_serial in detected:
             print(
                 f"  {label}: no identifying device answered; keeping "
-                f"configured adapter (serial {old_serial}) unverified."
+                f"configured adapter (serial {_bus_label(old_serial)}) unverified."
             )
         else:
             print(
-                f"  {label}: configured adapter {old_serial} is not attached; "
+                f"  {label}: configured adapter {_bus_label(old_serial)} is not attached; "
                 "keeping its assignment for when it returns."
             )
 
@@ -3537,7 +3936,7 @@ def _find_single_serials(
         if role is None and serial not in assigned.values()
     ]
     for serial in unidentified:
-        print(f"  {serial}: nothing answered on this adapter's bus.")
+        print(f"  {_bus_label(serial)}: nothing answered on this adapter's bus.")
         if not interactive:
             print(
                 "    Skipping — power the wheel motors / chest board and "
@@ -3563,7 +3962,8 @@ def _find_single_serials(
             continue
         if previous is not None:
             print(
-                f"    Replacing unverified configured adapter {previous} with {serial}."
+                f"    Replacing unverified configured adapter {_bus_label(previous)} "
+                f"with {_bus_label(serial)}."
             )
         assigned[selected_role] = serial
         source[selected_role] = "operator"
@@ -3571,7 +3971,10 @@ def _find_single_serials(
     wheels = assigned["wheels"]
     chest = assigned["chest"]
     if wheels and wheels == chest:
-        _die(f"Adapter {wheels} cannot be assigned to both wheel and chest buses.")
+        _die(
+            f"Adapter {_bus_label(wheels)} cannot be assigned to both wheel and "
+            "chest buses."
+        )
     return SingleBusRoles(wheels, chest, lift_on_wheel_bus)
 
 
@@ -3638,6 +4041,22 @@ def _run_locked(args: object = None) -> None:
     wheels_serial, chest_serial, lift_on_wheel_bus = _find_single_serials(
         hub_serial, mantis_serial, interactive=interactive
     )
+    bridged = ethernet.bridged_interfaces()
+    if bridged:
+        hub_serial, wheels_serial, chest_serial = _without_bridged_roles(
+            hub_serial, wheels_serial, chest_serial
+        )
+        print(
+            f"{', '.join(sorted(bridged))} run over Ethernet "
+            "(`axol can.ethernet --status`); left out of the USB setup."
+        )
+        if not (hub_serial or mantis_serial or wheels_serial or chest_serial):
+            drop_bridged_usb_rules()
+            print(
+                "Nothing else to set up over USB. To run the hub over USB "
+                "instead, run `axol can.ethernet --remove`, then `axol can.setup`."
+            )
+            return
     if not (hub_serial or mantis_serial or wheels_serial or chest_serial):
         _die(
             "No CAN adapters found or configured. Connect the Axol/Mantis hub, "
