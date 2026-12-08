@@ -4,6 +4,7 @@ import {
   PARK_LIMIT,
   SceneCloud,
   ageShade,
+  AGE_SHADE_FLOOR,
   levelCellSize,
   levelCode,
   mergeRanges,
@@ -472,7 +473,7 @@ describe("ageShade", () => {
     expect(ageShade(0)).toBe(1)
     expect(ageShade(3)).toBe(1)
     expect(ageShade(90)).toBeLessThan(1)
-    expect(ageShade(90)).toBeGreaterThan(0.35)
-    expect(ageShade(1000)).toBeCloseTo(0.35)
+    expect(ageShade(90)).toBeGreaterThan(AGE_SHADE_FLOOR)
+    expect(ageShade(1000)).toBeCloseTo(AGE_SHADE_FLOOR)
   })
 })

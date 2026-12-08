@@ -516,6 +516,60 @@ def test_only_viewers_that_ask_get_the_live_view(depth_source: Any) -> None:  # 
     asyncio.run(main())
 
 
+def test_frames_go_on_between_pump_steps(depth_source: Any) -> None:  # noqa: ARG001
+    """A frame reaches a watching viewer within LIVE_POLL_S, not at the next step."""
+    worker = _LiveWorker()
+    taken: list[float] = []
+    take = worker.take_live
+
+    def timed_take() -> list[bytes]:
+        out = take()
+        if out:
+            taken.append(time.monotonic())
+        return out
+
+    worker.take_live = timed_take  # type: ignore[method-assign]
+
+    async def main() -> None:
+        hub = SceneHub(
+            worker_factory=lambda: worker,
+            lidar_present=lambda: False,
+            torso_from_scene=lambda frame: np.eye(4),
+            tick=0.5,
+        )
+        hub._thread = SimpleNamespace(is_alive=lambda: True)  # type: ignore[assignment]
+        sub = hub.subscribe("panel", live=True)
+        hub._step()
+        pushed: list[float] = []
+
+        def push() -> None:
+            time.sleep(0.05)
+            pushed.append(time.monotonic())
+            worker.live = [SETUP, _frame(1)]
+
+        # (Subscribing woke the pump; this test is the pump.)
+        hub._wake.clear()
+        pusher = threading.Thread(target=push)
+        pusher.start()
+        start = time.monotonic()
+        hub._wait()
+        pusher.join()
+        # The wait ran its whole tick and took the frame shortly after it came.
+        assert time.monotonic() - start >= 0.45
+        assert taken and taken[0] - pushed[0] < 0.05
+        assert [live.message_kind(m) for m in _live_msgs(hub, sub)] == [
+            "setup",
+            "frame",
+        ]
+        # Nobody watching: the pump doesn't ask the worker between steps.
+        hub.unsubscribe(sub)
+        worker.live = [_frame(2)]
+        hub._wait()
+        assert worker.live != []
+
+    asyncio.run(main())
+
+
 def test_frames_are_never_queued_and_stale_ones_are_dropped(depth_source: Any) -> None:  # noqa: ARG001
     worker = _LiveWorker()
 

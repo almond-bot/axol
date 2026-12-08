@@ -3,9 +3,10 @@
  * (`components/teleop/scene-layer.tsx`): attributes over the cloud's own
  * buffers and the point shader. Uploads only the ranges that changed.
  *
- * Each point is drawn as a surface splat (`lib/scene-splat.ts`). Fresh
+ * Each point is drawn as a surface splat (`lib/scene-splat.ts`), lit from
+ * its fitted normal (`surfaceLight` in `lib/depth-shading.ts`). Fresh
  * points (seen in the last few seconds) are drawn in full color; older ones
- * fade darker and greyer (mirrors `ageShade` in `lib/scene-cloud.ts`).
+ * fade a little darker and greyer (mirrors `ageShade` in `lib/scene-cloud.ts`).
  * Points older than **Scene age** allows, parked points and points under the
  * live view (`LIVE_HIDE_GLSL`) are dropped in the vertex shader.
  */
@@ -13,7 +14,9 @@ import { BufferAttribute, BufferGeometry, DynamicDrawUsage, ShaderMaterial } fro
 import type { SceneCloud } from "@/lib/scene-cloud"
 import { LIVE_HIDE_GLSL, type LiveHideUniforms } from "@/lib/live-mesh"
 import { SPLAT_FRAGMENT_GLSL, SPLAT_MAX_POINT, SPLAT_VERTEX_GLSL } from "@/lib/scene-splat"
+import { SURFACE_LIGHT_GLSL } from "@/lib/depth-shading"
 import { MAX_GRADIENT } from "@/lib/scene-surface"
+import { AGE_SHADE_FLOOR } from "@/lib/scene-cloud"
 
 const vertexShader = /* glsl */ `
   attribute vec3 rgb;
@@ -45,7 +48,7 @@ const vertexShader = /* glsl */ `
     gl_PointSize = splatVertex(mv.xyz, normal, gradient, cell, 1.0);
     // Mirrors ageShade() in lib/scene-cloud.ts.
     float t = clamp((age - 3.0) / 177.0, 0.0, 1.0);
-    float shade = 1.0 - 0.65 * t * t * (3.0 - 2.0 * t);
+    float shade = 1.0 - ${(1 - AGE_SHADE_FLOOR).toFixed(4)} * t * t * (3.0 - 2.0 * t);
     float grey = dot(rgb, vec3(0.299, 0.587, 0.114));
     vColor = mix(vec3(grey), rgb, 0.3 + 0.7 * shade) * shade;
     vShade = shade;
@@ -56,10 +59,11 @@ const fragmentShader = /* glsl */ `
   varying vec3 vColor;
   varying float vShade;
   ${SPLAT_FRAGMENT_GLSL}
+  ${SURFACE_LIGHT_GLSL}
   void main() {
     // The brightness change across the splat carries over the age fade.
     float lift = splatFragment();
-    gl_FragColor = vec4(vColor + vShade * lift, 1.0);
+    gl_FragColor = vec4((vColor + vShade * lift) * surfaceLight(vSplatN), 1.0);
   }
 `
 

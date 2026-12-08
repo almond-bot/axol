@@ -686,11 +686,17 @@ export const SCENE_AGE_LIMIT: Record<SceneAge, number> = {
 }
 
 /**
+ * The brightness of the oldest points: dim enough to tell from what the
+ * cameras see now, bright enough that the room still reads.
+ */
+export const AGE_SHADE_FLOOR = 0.8
+
+/**
  * How bright a point of age `age` (s) is drawn: full for what the cameras
  * see now, fading to `floor` for what they saw minutes ago. Mirrors the
  * shaders in `lib/scene-points.ts` and `components/vr/scene-xr.tsx`.
  */
-export function ageShade(age: number, floor = 0.35, fresh = 3, old = 180): number {
+export function ageShade(age: number, floor = AGE_SHADE_FLOOR, fresh = 3, old = 180): number {
   if (!(age > fresh)) return 1
   const t = Math.min(1, (age - fresh) / (old - fresh))
   const smooth = t * t * (3 - 2 * t)

@@ -165,6 +165,11 @@ _logger = logging.getLogger(__name__)
 Client = Literal["panel", "vr"]
 
 TICK_S = 0.1
+# How often (s) the pump looks for a new live view frame between steps while
+# a viewer watches it: frames come at the depth rate (15 Hz on Thor), and a
+# frame that waited for the next step would arrive up to a step late, or be
+# replaced by the next one.
+LIVE_POLL_S = 0.01
 STATUS_PERIOD_S = 1.0
 CAMERAS_PERIOD_S = 0.5
 WORKER_STATUS_PERIOD_S = 0.5
@@ -1421,6 +1426,24 @@ class SceneHub:
         if replan:
             self._notify(replan)
 
+    def _wait(self) -> None:
+        """Wait out a tick, handing on live view frames as they arrive."""
+        deadline = time.monotonic() + self._tick
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            live = self._worker is not None and self._watching_live()
+            if self._wake.wait(min(LIVE_POLL_S, left) if live else left):
+                break
+            if live:
+                self._pump_live()
+        self._wake.clear()
+
+    def _watching_live(self) -> bool:
+        with self._lock:
+            return any(s.live for s in self._subs)
+
     def _pump_live(self) -> None:
         """Take the worker's live view messages and wake the viewers of it."""
         take_live = getattr(self._worker, "take_live", None)
@@ -1467,8 +1490,7 @@ class SceneHub:
                 if isinstance(poses, list) and now - last_cameras >= CAMERAS_PERIOD_S:
                     last_cameras = now
                     self._broadcast({"type": "cameras", "items": poses})
-                self._wake.wait(self._tick)
-                self._wake.clear()
+                self._wait()
         finally:
             self._stop_worker()
             self._release_lidar()

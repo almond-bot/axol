@@ -31,7 +31,7 @@ export const SPLAT_RADIUS = 0.75
  * Radius in cells of a round splat (a cell with no normal): stray cells and
  * edges, kept a little smaller so they don't read as blobs.
  */
-export const SPLAT_ROUND = 0.6
+export const SPLAT_ROUND = 0.5
 /** The largest sprite (px) a splat asks for, under the GPU's own limit. */
 export const SPLAT_MAX_POINT = 256
 

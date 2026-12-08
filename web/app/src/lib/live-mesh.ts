@@ -10,6 +10,10 @@
  * video at the vertex UVs from the setup, interpolated across the cell, so
  * the surface shows the camera image at full resolution.
  *
+ * Each vertex is lit from its normal (`surfaceLight` in
+ * `lib/depth-shading.ts`), taken across its neighbours two cells away on
+ * each side, so the shape reads on top of the camera's own shading.
+ *
  * The surface is pulled a little toward the viewer, so it draws over the
  * scene's points where it has data and the points show everywhere else.
  * `stride` draws every n-th grid cell (the headset uses 2).
@@ -39,6 +43,7 @@ import {
   Vector4,
 } from "three"
 import { LIVE_JUMP, type LiveFrame, type LiveSetup, type LiveView } from "@/lib/live-view"
+import { SURFACE_LIGHT_GLSL } from "@/lib/depth-shading"
 
 /** The head camera's video element. `leftHalf`: a side-by-side stereo track. */
 export interface HeadVideo {
@@ -113,8 +118,19 @@ const vertexShader = /* glsl */ `
   uniform float uLift;
   uniform vec4 uUvRect;
   out vec2 vUv;
+  out vec3 vNormal;
   float depthAt(ivec2 p) { return texelFetch(uDepth, p, 0).r; }
   vec2 uvAt(ivec2 p) { return texelFetch(uUv, p, 0).rg; }
+  vec3 gridPoint(ivec2 q, float d) {
+    return vec3((float(q.x) - uK.z) / uK.x * d, (float(q.y) - uK.w) / uK.y * d, d);
+  }
+  // The grid point at q, or p (depth d) when q has no depth or is across a step.
+  vec3 neighbour(ivec2 q, float d, vec3 p) {
+    q = clamp(q, ivec2(0), textureSize(uDepth, 0) - 1);
+    float dq = depthAt(q);
+    if (dq <= 0.0 || abs(dq - d) > 2.0 * uJump * d) return p;
+    return gridPoint(q, dq);
+  }
   void main() {
     ivec2 cell = ivec2(gl_InstanceID % uCols, gl_InstanceID / uCols) * uStride;
     ivec2 s = ivec2(uStride);
@@ -132,10 +148,16 @@ const vertexShader = /* glsl */ `
     if (lo <= 0.0 || hi - lo > uJump * lo || uvLo < 0.0) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       vUv = vec2(0.0);
+      vNormal = vec3(0.0);
       return;
     }
     float d = depthAt(me);
-    vec3 p = vec3((float(me.x) - uK.z) / uK.x * d, (float(me.y) - uK.w) / uK.y * d, d);
+    vec3 p = gridPoint(me, d);
+    ivec2 sx = ivec2(2 * uStride, 0);
+    ivec2 sy = ivec2(0, 2 * uStride);
+    vec3 n = cross(neighbour(me + sx, d, p) - neighbour(me - sx, d, p),
+                   neighbour(me + sy, d, p) - neighbour(me - sy, d, p));
+    vNormal = dot(n, n) > 1.0e-12 ? normalMatrix * normalize(n) : vec3(0.0);
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     mv.xyz *= max(0.0, 1.0 - uLift / max(length(mv.xyz), 1.0e-3));
     gl_Position = projectionMatrix * mv;
@@ -148,9 +170,11 @@ const vertexShader = /* glsl */ `
 const fragmentShader = /* glsl */ `
   uniform sampler2D uVideo;
   in vec2 vUv;
+  in vec3 vNormal;
   out vec4 outColor;
+  ${SURFACE_LIGHT_GLSL}
   void main() {
-    outColor = vec4(texture(uVideo, vUv).rgb, 1.0);
+    outColor = vec4(texture(uVideo, vUv).rgb * surfaceLight(vNormal), 1.0);
   }
 `
 

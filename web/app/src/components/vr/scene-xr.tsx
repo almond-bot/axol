@@ -33,7 +33,7 @@
 import { useEffect, useMemo, useRef, type RefObject } from "react"
 import { useFrame, useThree } from "@react-three/fiber"
 import * as THREE from "three"
-import type { SceneCloud } from "@/lib/scene-cloud"
+import { AGE_SHADE_FLOOR, type SceneCloud } from "@/lib/scene-cloud"
 import {
   anchorMatrix,
   baseRef,
@@ -111,7 +111,7 @@ const sceneVertexShader = /* glsl */ `
     gl_PointSize = clamp(size * projectionMatrix[1][1] * uHalfHeight / max(-mv.z, 0.05), 1.0, 24.0);
     float age = max(0.0, uNow - seen);
     float t = clamp((age - 3.0) / 177.0, 0.0, 1.0);
-    float shade = 1.0 - 0.65 * t * t * (3.0 - 2.0 * t);
+    float shade = 1.0 - ${(1 - AGE_SHADE_FLOOR).toFixed(4)} * t * t * (3.0 - 2.0 * t);
     float grey = dot(rgb, vec3(0.299, 0.587, 0.114));
     vColor = mix(vec3(grey), rgb, 0.3 + 0.7 * shade) * shade;
   }

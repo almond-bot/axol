@@ -6,8 +6,13 @@
  * Each point is drawn as a small disc lying on the surface fitted through
  * its cell and its neighbours (`lib/scene-points.ts`), so floors and walls
  * read as continuous surfaces. Fresh points (seen in the last few seconds)
- * are drawn in full color; older ones fade darker and greyer, so the operator can tell what the
- * cameras see now from what they saw a while ago. **Scene age** hides
+ * are drawn in full color; older ones fade a little darker and greyer, so
+ * the operator can tell what the cameras see now from what they saw a while
+ * ago.
+ *
+ * While the scene shows, the whole view draws with depth shading
+ * (`lib/depth-shading.ts`): edges and depth steps darken, so the operator
+ * can judge what is in front of what without orbiting. **Scene age** hides
  * points older than its limit, in the shader, so switching it costs nothing.
  *
  * Mount it inside a group in the scene frame (the lidar map, or the base's
@@ -42,6 +47,7 @@ import type { Feed } from "@/lib/camera-feeds"
 import { LiveMesh, liveHideUniforms, type LiveHideUniforms } from "@/lib/live-mesh"
 import { LIVE_STALE_MS, type LiveView } from "@/lib/live-view"
 import { ScenePointsGpu } from "@/lib/scene-points"
+import { DepthShading } from "@/lib/depth-shading"
 import { estimateNormal, relativePose12 } from "@/lib/grasp"
 import type { Vec3 } from "@/lib/jog"
 
@@ -107,6 +113,23 @@ function ScenePoints({
   return (
     <points geometry={gpu.geometry} material={gpu.material} frustumCulled={false} renderOrder={1} />
   )
+}
+
+/**
+ * Draws the whole view with depth shading. It takes over the canvas's
+ * drawing while it is mounted (a positive `useFrame` priority).
+ */
+function DepthShade() {
+  const shading = useMemo(() => new DepthShading(), [])
+  useEffect(() => {
+    invalidate()
+    return () => {
+      shading.dispose()
+      invalidate()
+    }
+  }, [shading])
+  useFrame((three) => shading.render(three.gl, three.scene, three.camera), 1)
+  return null
 }
 
 /**
@@ -497,6 +520,7 @@ export function SceneLayer({
   const hide = useMemo(() => liveHideUniforms(), [])
   return (
     <group ref={frame}>
+      <DepthShade />
       <ScenePoints cloud={cloud} age={age} hide={hide} />
       {live && liveFeed && <LiveLayer live={stream.live} feed={liveFeed} hide={hide} />}
       {frusta && <CameraFrusta stream={stream} />}
