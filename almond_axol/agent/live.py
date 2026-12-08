@@ -121,6 +121,7 @@ class LiveRobot(Robot):
         self._enable_lock = threading.Lock()
         self._last_used = time.monotonic()
         self._generation = 0
+        self._idle_wake = threading.Event()
         self._scene: dict[str, Any] | None = None
 
     # -- on and off ----------------------------------------------------------------
@@ -154,9 +155,11 @@ class LiveRobot(Robot):
             self._last_used = time.monotonic()
             self._scene = None
             self._generation += 1
+            self._idle_wake.set()
+            self._idle_wake = threading.Event()
             threading.Thread(
                 target=self._watch_idle,
-                args=(self._generation,),
+                args=(self._generation, self._idle_wake),
                 name="agent-robot-idle",
                 daemon=True,
             ).start()
@@ -168,9 +171,12 @@ class LiveRobot(Robot):
         closed. Raises :class:`RobotError` when the motors could not be
         shown off (the robot then stays reserved)."""
         driver = self.driver
+        # The idle watch ends either way (the robot may have turned off by
+        # itself).
+        self._generation += 1
+        self._idle_wake.set()
         if driver is None or driver.state == OFF:
             return self.status()
-        self._generation += 1
         lockout = driver.stop()
         self._scene = None
         if lockout:
@@ -184,10 +190,10 @@ class LiveRobot(Robot):
         except RobotError as exc:
             _logger.warning("agent: turning the robot off: %s", exc)
 
-    def _watch_idle(self, generation: int) -> None:
+    def _watch_idle(self, generation: int, wake: threading.Event) -> None:
         """Turn the robot off once no chat has used it for a while."""
         while self._generation == generation:
-            time.sleep(IDLE_CHECK_S)
+            wake.wait(IDLE_CHECK_S)
             if self._generation != generation or not self.is_on():
                 return
             if self._in_use is not None and self._in_use():
