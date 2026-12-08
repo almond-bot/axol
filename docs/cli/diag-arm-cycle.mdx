@@ -5,7 +5,7 @@ description: "Run the arm cycle: a range-of-motion soak test that sweeps every j
 
 Enables the motors, moves to home, then sweeps every joint through its range of motion in a loop. It runs for 1 hour by default. In the control panel this test is called **Arm cycle**. `wrist_2` and `wrist_3` stop 5° short of each limit, so their motors are never driven into the ends of travel. Every other joint sweeps to its full limit.
 
-On a full-robot run, the command first asks you to clamp each gripper onto an item, and the grippers hold it for the whole test. When the time is up, the sweep in progress finishes first. When the test finishes, or when you press Ctrl-C, the robot returns home with the item still gripped and the motors still enabled. Run [`diag.arm-cycle-release`](/cli/diag-arm-cycle-release) afterwards to release the item and power down.
+The command first asks you to clamp each gripper onto an item, and the grippers hold it for the whole test. This happens whatever joints you select, as long as the arm has a gripper. When the time is up, the sweep in progress finishes first. When the test finishes, or when you press Ctrl-C, the robot returns home with the item still gripped and the motors still enabled. Run [`diag.arm-cycle-release`](/cli/diag-arm-cycle-release) afterwards to release the item and power down.
 
 The arms run on the same controller as [`teleop`](/cli/teleop), so the test exercises the controller Axol ships with. Joint positions and torques are saved to a CSV under `~/.almond/diagnostics/captures` five times a second. You can chart the run in the [diagnostics dashboard](/guides/diagnostics-dashboard)'s run history.
 
@@ -43,15 +43,15 @@ With `--joints`, the command first checks which motors answer on each bus.
 - A joint you didn't select that doesn't answer is treated as absent and left out. This lets a partly built arm on the bench run, for example `--joints wrist_2,wrist_3,gripper`.
 - Every motor that answers is enabled and held, and the skipped joints are printed at the start. Make sure they really aren't attached, because an unpowered motor looks the same as a missing one.
 
-A full-robot run still needs every motor. A run with `--joints` skips the grip step. If the gripper is selected, it opens and closes with nothing in it.
+A full-robot run still needs every motor. Every arm whose gripper answers runs the grip step, whatever joints you select.
 
 When arm joints are missing, the arm isn't on the robot, so the command drives it with soft gains and turns off gravity, friction, inertia and host damping. These are all set up for a full arm mounted on the robot, and the normal gains vibrate on a wrist clamped to a bench. The command prints `Partial arm — bench gains` when this applies. A fully built arm with only some joints selected keeps the normal gains, and so does a mounted arm whose gripper doesn't answer.
 
 ## Payload
 
-On a full-robot run, `--payload-kg` is the mass of the item each gripper holds. It is added to the gravity model as each gripper closes, so the arms carry the item without sagging.
+`--payload-kg` is the mass of the item each gripper holds. It is added to the gravity model as each gripper closes, so the arms carry the item without sagging.
 
-An item heavier than the setting makes the shoulders sag and buzz when the arm is held out. Set it to the item's real mass, or `0` for none. The dashboard shows it as **Payload kg per gripper**. Runs with `--joints` hold no item and ignore it.
+An item heavier than the setting makes the shoulders sag and buzz when the arm is held out. Set it to the item's real mass, or `0` for none. The dashboard shows it as **Payload kg per gripper**. A partial arm on the bench still grips the item, but its mass is not added because gravity is off.
 
 ## Grip
 

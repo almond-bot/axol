@@ -7,6 +7,8 @@ Releases the items gripped by [`diag.arm-cycle`](/cli/diag-arm-cycle) and disabl
 
 The arms don't move. They hold the pose the test left them in until the final disable.
 
+The command only works with the motors that answer on each bus, so it also releases a partly built arm. It skips an arm that has no gripper. If a gripper doesn't open, the motors stay enabled so the other gripper keeps its item, and the command exits with an error that names the gripper. Check that gripper's power and CAN cable, then run the command again.
+
 After a Mantis gripper test, pass `--target mantis`. The command then addresses only ID 8 on each selected Mantis bus.
 
 ```bash

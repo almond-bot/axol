@@ -56,11 +56,13 @@ point of a bench sweep is only to prove the joint actuates through its
 range, which the soft PD does without exciting anything. See
 :func:`bench_config`.
 
-The grasp-an-item clamp (hold with force, then soak while holding) only runs
-when every joint is selected. Any subset run drops the grasp step and simply
-loops the range-of-motion sweeps for the selected joints; if the gripper is one
-of them it is cycled through its full open↔close range like any other joint
-(holding nothing, at the default gentle torque).
+The grasp-an-item clamp (hold with force, then soak while holding) runs on
+every Axol arm whose gripper answers on the bus, whatever ``--joints``
+selects: the operator places the item, the gripper closes on it, and the
+``--payload-kg`` mass goes into the gravity model while the selected joints
+sweep. A bench run (partial arm, gravity off) still grips the item but leaves
+its mass out of the model. An arm with no gripper on the bus skips the step.
+Mantis grippers never grasp: they sweep open and closed.
 
 ``--web-prompts`` makes each hands-on gripper step emit a ``[prompt] ...``
 marker on stdout and then block on stdin, so the web dashboard can turn the
@@ -172,7 +174,7 @@ SHOULDER_PRE_POSE_ANGLE = -25 * math.pi / 180  # rad
 GRIPPER_TORQUE_LIMIT = 1.2  # Nm — POSITION_FORCE grasp force (output cap)
 GRIPPER_SPEED = 1.0  # normalized [0, 1] per second — open/close speed
 
-# Mass of the item each gripper holds on a full-robot run, added to the gravity
+# Mass of the item each gripper holds during the soak, added to the gravity
 # model at the fingertips once the gripper closes on it. Unmodelled, the
 # soak's 2 kg weights left ~17 Nm on shoulder_2's position spring at the T pose
 # (a ~4.8° sag behind the sweep), and that loaded spring rang the joint at
@@ -191,7 +193,7 @@ class CoreLimp(RuntimeError):
     """The realtime core dropped the arms to gravity comp mid-run."""
 
 
-# Gripper let-go watch (full-robot grasp runs). The realtime core does not
+# Gripper let-go watch (grasp runs). The realtime core does not
 # report a gripper motor's fault flags while armed, so a gripper that cuts out
 # (over-temperature, overload) is seen only as its torque collapsing while
 # the command is still "closed". Without this watch the soak kept sweeping
@@ -738,7 +740,7 @@ async def run_rom_cycle(
 
     When ``sweep_gripper`` is set the gripper is cycled through its full
     open↔close range at the end (holding nothing). This is left off for a
-    full-robot grasp run, where the gripper is instead clamped on the item.
+    grasp run, where the gripper is instead clamped on the item.
     """
     arm_sel = "both" if run_left and run_right else ("left" if run_left else "right")
 
@@ -934,13 +936,6 @@ async def run_axol(
 ) -> None:
     run_left = not no_left
     run_right = not no_right
-    has_gripper = Joint.GRIPPER in present
-    # The grasp-an-item clamp (hold with force, soak while holding) only runs
-    # when every joint is selected. Any subset that includes the gripper
-    # instead sweeps it through its full open↔close range like any other joint
-    # (holding nothing).
-    grasp = present == set(Joint)
-    sweep_gripper = has_gripper and not grasp
 
     print(f"=== ROM TEST — {target.upper()} ===")
     print("Make sure the area is clear.")
@@ -954,8 +949,7 @@ async def run_axol(
         if present == set(Joint)
         else ", ".join(j.value for j in Joint if j in present)
     )
-    payload_desc = f"  |  item: {payload_kg:g} kg per gripper" if grasp else ""
-    print(f"Running {arms_desc}  |  joints: {joints_desc}{payload_desc}\n")
+    print(f"Running {arms_desc}  |  joints: {joints_desc}\n")
 
     # The gripper type comes from the robot's settings, like every other
     # command (rom.disable included): it sets the close direction and stroke
@@ -964,11 +958,12 @@ async def run_axol(
     config = AxolConfig(
         left_stiffness=1.0, right_stiffness=1.0, gripper=resolve_gripper()
     )
-    if grasp:
-        # Raised grasp force is only needed to hold the item; a bare gripper
-        # ROM sweep keeps the default (gentle) torque cap.
-        config.left.gripper.torque_limit = GRIPPER_TORQUE_LIMIT
-        config.right.gripper.torque_limit = GRIPPER_TORQUE_LIMIT
+    # The sides whose gripper clamps the item for the soak (see the module
+    # docstring): every running Axol arm whose gripper is on the bus,
+    # whatever ``--joints`` selects. Mantis grippers are handheld and only
+    # sweep open/close.
+    grasp_sides: list[str] = []
+    bench = False
     # Production control path: the Rust core owns the buses and runs the
     # 240 Hz loop; this script only streams targets (see the module docstring).
     robot: Axol | Mantis
@@ -1005,13 +1000,25 @@ async def run_axol(
                 )
         # A partial arm is off the robot (a bench kit): the production gains
         # and model feedforwards do not apply there — see bench_config.
-        if is_bench_run(arm_joints, candidates):
+        grasp_sides = [
+            side
+            for side in ("left", "right")
+            if arm_joints[side] is not None and Joint.GRIPPER in arm_joints[side]
+        ]
+        bench = is_bench_run(arm_joints, candidates)
+        if bench:
             config = bench_config(config)
             print(
                 "Partial arm — bench gains: soft PD "
                 f"(stiffness {BENCH_STIFFNESS:g}), no gravity/friction/inertia/"
                 "host-damping feedforward."
             )
+        # Raised grasp force is only needed to hold the item; a gripper that
+        # holds nothing keeps the default (gentle) torque cap.
+        for side in grasp_sides:
+            getattr(config, side).gripper.torque_limit = GRIPPER_TORQUE_LIMIT
+        if grasp_sides:
+            print(f"Item: {payload_kg:g} kg per gripper ({', '.join(grasp_sides)}).")
         robot = Axol(
             config=config,
             left_channel=None if no_left else left_channel,
@@ -1039,10 +1046,16 @@ async def run_axol(
         assert closed_left_q is not None and closed_right_q is not None
         return closed_left_q.copy(), closed_right_q.copy()
 
-    # Only meaningful on a full-robot grasp run, where the gripper is holding an
-    # item: on a normal soak completion or Ctrl-C the motors are left enabled so
-    # the grasp is kept and ``rom.disable`` can release it later. Any subset run
+    # Only meaningful on a grasp run, where a gripper is holding an item: on a
+    # normal soak completion or Ctrl-C the motors are left enabled so the grasp
+    # is kept and ``rom.disable`` can release it later. A run with no gripper
     # holds nothing, so the motors are always disabled in the finally block.
+    grasp = bool(grasp_sides)
+    # A selected gripper that holds nothing (Mantis) sweeps open and closed.
+    sweep_gripper = Joint.GRIPPER in present and not grasp
+    # The item's mass only goes into the gravity model on a mounted arm: a
+    # bench kit runs with gravity off (see bench_config).
+    model_payload = 0.0 if bench else payload_kg
     keep_enabled = False
     grip_lost: GripLost | None = None
 
@@ -1066,11 +1079,10 @@ async def run_axol(
         )
         left_q, right_q = ready_left, ready_right
 
-        # Grasp the item only on a full-robot run; any subset (including one
-        # that contains the gripper) skips the grasp and sweeps the selected
-        # joints instead (see module docstring).
+        # Grasp the item in every gripper on the bus, whatever joints are
+        # selected (see the module docstring).
         if grasp:
-            if run_right:
+            if "right" in grasp_sides:
                 await _confirm(
                     "Position the item in the RIGHT gripper, then close it.",
                     web_prompts,
@@ -1081,8 +1093,8 @@ async def run_axol(
                 left_q, right_q = await move_grippers(
                     robot, left_q, right_q, left_q[gripper_i], 0.0, GRIPPER_SPEED
                 )
-                apply_grasp_payload(robot, "right", payload_kg)
-            if run_left:
+                apply_grasp_payload(robot, "right", model_payload)
+            if "left" in grasp_sides:
                 await _confirm(
                     "Position the item in the LEFT gripper, then close it.",
                     web_prompts,
@@ -1093,7 +1105,7 @@ async def run_axol(
                 left_q, right_q = await move_grippers(
                     robot, left_q, right_q, 0.0, right_q[gripper_i], GRIPPER_SPEED
                 )
-                apply_grasp_payload(robot, "left", payload_kg)
+                apply_grasp_payload(robot, "left", model_payload)
             print("Grippers closed.")
 
         closed_left_q = left_q.copy()
@@ -1101,9 +1113,9 @@ async def run_axol(
 
         print("Starting ROM test in 5 s ...")
         grip_watch: GripWatch | None = None
-        if grasp and target == "axol":
+        if grasp:
             await hold_pose(robot, left_q, right_q, 5.0 - GRIP_HOLD_SAMPLE_SECONDS)
-            sides = [s for s, run in (("left", run_left), ("right", run_right)) if run]
+            sides = grasp_sides
             grip_watch = GripWatch(
                 await measure_grip_hold(robot, left_q, right_q, sides)
             )
@@ -1177,7 +1189,7 @@ async def run_axol(
             AXOL_WAYPOINT_PAUSE,
         )
 
-        # On a full-robot grasp run, leave the robot holding the item with the
+        # On a grasp run, leave the robot holding the item with the
         # motors enabled; the operator runs rom.disable to open the grippers and
         # retrieve it. Otherwise there is nothing to hold and we disable.
         keep_enabled = grasp
@@ -1263,9 +1275,9 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=DEFAULT_PAYLOAD_KG,
         metavar="KG",
-        help="Mass of the item each gripper holds during a full run, from 0 "
+        help="Mass of the item each gripper holds, from 0 "
         f"to {MAX_PAYLOAD_KG:g} kg (default: {DEFAULT_PAYLOAD_KG:g}). Set 0 if "
-        "the grippers hold nothing. Ignored when you sweep only some joints.",
+        "the grippers hold nothing.",
     )
     parser.add_argument(
         "--left-channel",
