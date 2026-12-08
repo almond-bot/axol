@@ -589,10 +589,12 @@ export default function ControlPanel() {
       fetchOpStatus()
         .then((op) => {
           if (generation !== connectionGenerationRef.current) return
-          if (op.running && op.session) {
-            setSession(op.session)
-            setSelectedOp(op.session.command as OperationId)
-          }
+          // Restore the runner's latest session even after it ended, so a
+          // reload or reconnect keeps the last run's log and error on screen
+          // (the server keeps both until the next run starts). Only a live
+          // run takes over the operation selection.
+          if (op.session) setSession(op.session)
+          if (op.running && op.session) setSelectedOp(op.session.command as OperationId)
           setPolicy(op.running ? op.policy : null)
           setLockout(op.lockout === true)
           setOpBusy(op.running)
@@ -2007,8 +2009,8 @@ export default function ControlPanel() {
     const generation = connectionGenerationRef.current
     setBusy(true)
     try {
-      // Teleop with the arms away from rest stops nothing yet: the operator
-      // picks what the arms do first (StopArmsDialog).
+      // Teleop or data collection with the arms away from rest stops nothing
+      // yet: the operator picks what the arms do first (StopArmsDialog).
       const stopped = await stopOperationOrAsk()
       if (generation !== connectionGenerationRef.current) return
       if ("needsChoice" in stopped) {
@@ -2024,11 +2026,13 @@ export default function ControlPanel() {
     }
   }
 
-  // Stop teleop the way the operator chose. Gravity comp leaves the motors
-  // holding, waits for teleop to exit, then starts gravity compensation, so
-  // the arms are never unpowered in between.
+  // Stop the operation the way the operator chose. Gravity comp leaves the
+  // motors holding, waits for the operation to exit, then starts gravity
+  // compensation, so the arms are never unpowered in between. Data collection
+  // can take minutes to finish saving after Stop, so it gets a longer wait.
   async function handleStopChoice(choice: StopArmsChoice) {
     const generation = connectionGenerationRef.current
+    const stopping = session?.command ?? "teleop"
     setStopChoiceOpen(false)
     setBusy(true)
     // Reflect "Stopping…" immediately — the server stop returns right away and
@@ -2039,7 +2043,7 @@ export default function ControlPanel() {
       if (generation !== connectionGenerationRef.current) return
       setSession(stopped)
       if (choice !== "gravity") return
-      const deadline = Date.now() + 60_000
+      const deadline = Date.now() + (stopping === "collect-data" ? 300_000 : 60_000)
       for (;;) {
         await new Promise((r) => setTimeout(r, 500))
         if (generation !== connectionGenerationRef.current) return
@@ -2048,7 +2052,9 @@ export default function ControlPanel() {
         if (op.session) setSession(op.session)
         if (!op.running) break
         if (Date.now() > deadline) {
-          toast.error("Teleop is still stopping. Start Gravity compensation when it ends.")
+          toast.error(
+            `${commandLabel(stopping)} is still stopping. Start Gravity compensation when it ends.`
+          )
           return
         }
       }

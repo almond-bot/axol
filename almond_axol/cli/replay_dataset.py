@@ -42,7 +42,7 @@ from ..lerobot.robot.config_axol import AxolRobotConfig
 from ..mantis.relative import quat_xyzw_to_rotvec
 from ..mantis.smoothing import rotvec_to_quat_xyzw
 from ..robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
-from ..robot.start_pose import check_start_pose
+from ..robot.start_pose import StartPoseError, check_start_pose
 from ..utils.logquiet import quiet_noisy_loggers
 from .config import LogLevel, parse
 
@@ -185,8 +185,9 @@ def _park_before_torque_off(
     instead — the same caps as run-policy's and collect-dagger's parks
     (:data:`PARK_TIMEOUT_S`, plus :data:`PARK_ZERO_TIMEOUT_S` for the zero
     leg). Nobody is left to free the arms from a contact hold, so a contact
-    trip ends the park at once; the torque-off follows either way. Returns
-    whether the park finished.
+    trip ends the park at once. Returns whether the park finished; when it
+    did not, the caller holds the arms where they stopped with the motors on
+    (:meth:`IKResetController.hold_where_stopped`).
     """
     park_to_zero = bool(cfg.park_to_zero)
     deadline = time.perf_counter() + PARK_TIMEOUT_S
@@ -452,7 +453,7 @@ def _run(cfg: ReplayDatasetConfig, stop_event: "threading.Event | None" = None) 
         *,
         final: bool = False,
         startup: bool = False,
-    ) -> None:
+    ) -> bool:
         # Guarded: a sustained torque residual (contact) drops the arms into
         # a limp gravity-comp hold. Replay has no interactive retry channel, so the
         # hold lasts until the run is stopped, and the teardown then leaves the
@@ -464,9 +465,8 @@ def _run(cfg: ReplayDatasetConfig, stop_event: "threading.Event | None" = None) 
         # the stop flag is already set by then.
         _logger.info(message)
         if final:
-            _park_before_torque_off(reset_controller, robot, cfg)
-            return
-        reset_controller.return_to_rest(
+            return _park_before_torque_off(reset_controller, robot, cfg)
+        return reset_controller.return_to_rest(
             robot,
             torque_threshold=cfg.reset_torque_threshold,
             gravity_comp_kd=cfg.reset_gravity_comp_kd,
@@ -621,7 +621,13 @@ def _run(cfg: ReplayDatasetConfig, stop_event: "threading.Event | None" = None) 
         progress.step("arms")
         robot.connect()
         # The first return to rest plays unsupervised; refuse it from far away.
-        check_start_pose(robot.positions)
+        # Arms that far from zero may be raised, so a refusal keeps the
+        # motors holding them through the teardown.
+        try:
+            check_start_pose(robot.positions)
+        except StartPoseError:
+            robot.hold_on_disconnect()
+            raise
 
         # A Cartesian dataset resolves each recorded EE pose to joints via IK in
         # send_action. Build that solver now so its one-time JIT warmup overlaps
@@ -728,12 +734,16 @@ def _run(cfg: ReplayDatasetConfig, stop_event: "threading.Event | None" = None) 
             and not reset_controller.arms_limp
         ):
             try:
-                _go_to_rest(
+                parked = _go_to_rest(
                     "Replay finished. Parking the arms (rest pose, then zero).",
                     final=True,
                 )
             except Exception:  # noqa: BLE001 - best-effort; still tear down
                 _logger.warning("return-to-rest during teardown failed", exc_info=True)
+                parked = False
+            if not parked:
+                # The arms may be raised: keep the motors on, holding them.
+                reset_controller.hold_where_stopped(robot)
 
         _logger.info("Stopping.")
         disconnect_failure = _cleanup_replay_robot(

@@ -9,7 +9,7 @@ Replay drives only the arms. It uses no cameras, teleop or policy server.
 
 1. The arms move to the rest pose along the same collision-aware path [`run-policy`](/cli/run-policy) uses. This first move goes through zero. Episodes are recorded from rest, so playback starts without a jump.
 2. Each frame is sent at the dataset's recorded fps, so the motion keeps its original timing.
-3. At the end the arms park: rest pose, then, with `--park_to_zero` (on by default), the all-zero pose, holding their grasp.
+3. At the end the arms park: rest pose, then, with `--park_to_zero` (on by default), the all-zero pose, holding their grasp. If the park runs out of time or hits something, the arms hold where they stopped and the motors stay on.
 
 With `--interpolate true`, the recorded actions are spread over commands at about 120 Hz for smoother motion. The episode's timing doesn't change.
 

@@ -57,6 +57,18 @@ class AdapterPreservingDisconnectTest(unittest.TestCase):
         runtime.disable.assert_awaited_once_with()
         runtime.disconnect.assert_not_awaited()
 
+    def test_hold_on_disconnect_makes_the_next_disconnect_preserve(self):
+        # A refused start or an unfinished teardown park may leave the arms
+        # raised: the flow's ordinary disconnect must keep the motors on.
+        robot, runtime = self.make_robot()
+
+        robot.hold_on_disconnect()
+        robot.disconnect()
+
+        runtime.disconnect.assert_awaited_once_with()
+        runtime.disable.assert_not_awaited()
+        self.assertFalse(robot._preserve_disconnect_requested)
+
     def test_camera_failure_does_not_skip_preserving_motor_teardown(self):
         error = RuntimeError("camera close failed")
         camera = SimpleNamespace(is_connected=True, disconnect=Mock(side_effect=error))

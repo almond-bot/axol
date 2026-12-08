@@ -135,7 +135,7 @@ The startup move must finish before the first VR Record prompt opens. Whenever t
 
 ## Stopping a session
 
-With a local policy, ending the session parks the arms as in `collect-data`. They go to rest, then to zero holding the grasp, then the motors turn off. Zero applies with `--teleop_config.vr_teleop_config.park_to_zero` (on by default; the control panel's **Park to zero on stop**). The moves are limited to 6 s and 10 s.
+With a local policy, ending the session parks the arms as in `collect-data`. They go to rest, then to zero holding the grasp, then the motors turn off. Zero applies with `--teleop_config.vr_teleop_config.park_to_zero` (on by default; the control panel's **Park to zero on stop**). The moves are limited to 6 s and 10 s. If a move runs out of time or hits something, the arms hold where they stopped and the motors stay on. To lower them, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand.
 
 With a remote policy:
 

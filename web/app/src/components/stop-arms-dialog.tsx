@@ -23,7 +23,7 @@ const CHOICES: { id: StopArmsChoice; label: string; hint: string }[] = [
 ]
 
 /**
- * Asked when teleop stops with the arms away from rest, so they never drop
+ * Asked when teleop or data collection stops with the arms away from rest, so they never drop
  * when the motors turn off.
  */
 export function StopArmsDialog({
@@ -55,7 +55,7 @@ export function StopArmsDialog({
             The arms are not at rest
           </h3>
           <p className="text-sm leading-relaxed text-white/45">
-            Choose what the arms do when teleop stops.
+            Choose what the arms do when the operation stops.
           </p>
         </div>
         <div className="flex flex-col gap-2">
