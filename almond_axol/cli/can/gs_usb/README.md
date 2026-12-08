@@ -52,6 +52,10 @@ module against the running kernel's headers and installs it.
 6. `dev->parent` is set before `register_candev()`. The udev rule installed by
    `axol can.setup` brings an interface up the instant it appears, and
    `gs_can_open()` dereferences the parent.
+7. `GS_MAX_INTF` is 4 (upstream 2 in 5.15, 3 until 6.17, removed in 6.18).
+   The Almond CAN Hub rev 2 has four channels; a driver with a lower limit
+   refuses the whole device ("Driver cannot handle more that 3 CAN
+   interfaces"), so none of its buses appear.
 
 Kernels >= 6.13 ship 1, 2, 5 and the `netif_running` part of 4 in-tree; 3 is
 only in kernels that picked up the Dec 2025 / Jan 2026 stable backports
@@ -63,7 +67,9 @@ module when it advertises every USB ID needed by the adapters currently
 attached (and recognizes `weak-updates` symlinks that resolve back to it).
 Maintained 6.2+ distro kernels that backported endpoint discovery are also kept
 when kmod's imported-symbol metadata proves the capability. Older or
-unverifiable modules are replaced conservatively. The optional
+unverifiable modules are replaced conservatively. While an Almond CAN Hub
+rev 2 is attached, a native module is kept only on kernels >= 6.18 (7); older
+kernels get this module. The optional
 `16d0:117e` alias is required only while such a CANable is plugged in, so an
 unused adapter type cannot cause a working signed desktop module to be
 replaced.

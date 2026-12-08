@@ -5,10 +5,13 @@ live view adds the newest depth map on top of them as a mesh, colored in the
 browser from the head camera's video at full resolution, so text, labels and
 edges look as sharp as the camera image.
 
-For each fused head-camera frame the worker hands the depth it fused (the
-robot's arms cut out, below-floor pixels dropped) and the pose it fused it
-with (after the floor correction) to a :class:`LivePublisher`. The
-publisher samples the depth onto a small grid (at most :data:`GRID_WIDTH`
+For each head-camera frame, as soon as it arrives, the worker hands its depth
+(the robot's arms cut out, below-floor pixels dropped) and its pose to a
+:class:`LivePublisher`. It doesn't wait for the lidar pose at the frame's
+time as fusion does (that comes 0.1-0.2 s late): the base pose is the newest
+one carried forward at the base's velocity
+(:meth:`~almond_axol.scene.history.RobotHistory.base_predict`), so the
+surface keeps up with the video it is colored from. The publisher samples the depth onto a small grid (at most :data:`GRID_WIDTH`
 columns), and emits two binary messages, both little-endian:
 
 ``LVS1``: live view setup (once per camera and grid)::
@@ -27,7 +30,7 @@ outside the eye. The streamed video is the sensor's unrectified image
 sides agree on. A client showing a side-by-side stereo track takes the
 left half (``u / 2``).
 
-``LVF1``: live view frame (each fused frame)::
+``LVF1``: live view frame (each head-camera frame)::
 
     b"LVF1" | setup u32 | epoch u32 | seq u32 | w u16 | h u16 | t f64
             | m f32[12] | nbytes u32 | zlib(u16 depth)[nbytes]
@@ -36,8 +39,8 @@ left half (``u / 2``).
 it doesn't hold). ``epoch`` is the scene epoch (the hub restamps it). ``t``
 is the capture time (host ``perf_counter`` seconds). ``m`` is the camera
 pose in the scene frame, ``T_scene_cam`` (top three rows of the 4x4,
-row-major, optical frame: +X right, +Y down, +Z forward), exactly as the
-voxels were fused. The depth is in millimetres along +Z (0: none).
+row-major, optical frame: +X right, +Y down, +Z forward), held steady by
+:class:`LiveSteady`. The depth is in millimetres along +Z (0: none).
 
 Both u16 payloads are coded before zlib (RFC 1950, a browser's
 ``DecompressionStream("deflate")``) with the gradient predictor: each value
@@ -316,7 +319,7 @@ def raw_uv_map(
 ) -> np.ndarray:
     """Where each rectified pixel of a ``size`` grid lands in the raw left eye.
 
-    ``lens`` is the raw left lens (:class:`~almond_axol.serve.lidar_color.
+    ``lens`` is the raw left lens (:class:`~almond_axol.scene.zed_lens.
     CameraIntrinsics` at the capture resolution, with its distortion).
     ``R_lens_rect`` rotates rectified-frame rays into the lens's frame.
     Returns ``[h, w, 2]`` float32 fractions of the lens image's width and
@@ -324,7 +327,7 @@ def raw_uv_map(
     """
     import cv2  # noqa: PLC0415
 
-    from ..serve.lidar_color import max_valid_r2  # noqa: PLC0415
+    from .zed_lens import max_valid_r2  # noqa: PLC0415
 
     w, h = int(size[0]), int(size[1])
     fx, fy, cx, cy = (float(v) for v in K_rect)
@@ -372,8 +375,8 @@ def _stereo_extrinsics(
 
     import cv2  # noqa: PLC0415
 
-    from ..serve.lidar_color import (  # noqa: PLC0415
-        _ZED_SECTIONS,
+    from .zed_lens import (  # noqa: PLC0415
+        ZED_SECTIONS,
         ZED_SETTINGS_DIR,
         CalibrationError,
     )
@@ -393,7 +396,7 @@ def _stereo_extrinsics(
     st = parser["STEREO"]
 
     def get(key: str, bare: bool = False) -> float:
-        names = [f"{key}_{n}" for n in _ZED_SECTIONS.get(resolution, (resolution,))]
+        names = [f"{key}_{n}" for n in ZED_SECTIONS.get(resolution, (resolution,))]
         if bare:
             names.append(key)
         for k in names:
@@ -421,18 +424,18 @@ def rectification_rotation(
     holds for any depth map size. ``align`` is an extra rotation vector
     (rad) the rectified frame is turned by (the ZED SDK's self calibration),
     as :func:`fit_alignment` returns. Raises
-    :class:`~almond_axol.serve.lidar_color.CalibrationError` or ``OSError``
+    :class:`~almond_axol.scene.zed_lens.CalibrationError` or ``OSError``
     when the file can't be read.
     """
     import cv2  # noqa: PLC0415
 
-    from ..serve.lidar_color import _ZED_DIMS, read_zed_intrinsics  # noqa: PLC0415
+    from .zed_lens import ZED_DIMS, read_zed_intrinsics  # noqa: PLC0415
 
     folder = Path(calib_dir) if calib_dir else None
     left = read_zed_intrinsics(serial, resolution, "left", folder)
     right = read_zed_intrinsics(serial, resolution, "right", folder)
     if not left.width:
-        w, h = _ZED_DIMS[resolution]
+        w, h = ZED_DIMS[resolution]
         left = type(left)(w, h, left.fx, left.fy, left.cx, left.cy, left.dist)
         right = type(right)(w, h, right.fx, right.fy, right.cx, right.cy, right.dist)
     R_lr, T_lr = _stereo_extrinsics(serial, resolution, folder)
@@ -538,7 +541,7 @@ def fit_alignment(
 class LiveSteady:
     """Holds one camera's live surface still while the camera is still.
 
-    Each fused frame comes with its own pose (lidar map pose, joints, floor
+    Each frame comes with its own pose (lidar map pose, joints, floor
     fit) and its own depth noise, so drawn as is the surface jitters by a
     few millimetres to a centimetre and shimmers ten times a second even
     with the robot parked. Here a pose change smaller than ``STEADY_M`` /
@@ -584,8 +587,8 @@ class _Setup:
 class LivePublisher:
     """Turns fused frames into live view messages (see the module docstring).
 
-    One per scene engine. :meth:`publish` runs on the worker's thread after a
-    frame is fused; :meth:`take` hands out what is new: a setup message when a
+    One per scene engine. :meth:`publish` runs on the worker's thread as a
+    frame arrives; :meth:`take` hands out what is new: a setup message when a
     camera's grid changes, then that camera's newest frame (older ones that
     were never taken are dropped).
     """

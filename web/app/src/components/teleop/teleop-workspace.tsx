@@ -54,7 +54,6 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Select, SelectOption } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
-import { CameraColorSwitch } from "@/components/lidar/camera-color-switch"
 import { LidarControls } from "@/components/lidar/lidar-controls"
 import { MapToolbar } from "@/components/lidar/map-toolbar"
 import { NavControls } from "@/components/lidar/nav-controls"
@@ -773,7 +772,6 @@ export default function TeleopWorkspace({
     navReplies,
   } = useLidarStream(lidarAvailable && lidarOn, 12000, {
     map: mapOn || sceneNeedsMap,
-    color: lidarSettings.cameraColor,
   })
   const lidarMount = lidarStatus.mount
   // Driving to places on a saved map: pins, tools and the panel share one controller.
@@ -1362,15 +1360,6 @@ export default function TeleopWorkspace({
               {lidarLine.text}
             </span>
           </div>
-          <CameraColorSwitch
-            checked={lidarSettings.cameraColor}
-            onChange={(on) => {
-              const next = { ...lidarSettings, cameraColor: on }
-              setLidarSettings(next)
-              saveLidarSettings(next)
-            }}
-            status={lidarStatus.color}
-          />
         </section>
       )}
       {lidarAvailable && mapOn && (

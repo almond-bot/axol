@@ -44,7 +44,6 @@ from .. import progress
 from ..utils import affinity
 from ..utils.logquiet import quiet_noisy_loggers
 from ..utils.network import local_ip
-from .camera_stream import HEAD_CAMERA, report_preview, start_preview
 from .config import TeleopCmdConfig, normalize_bool_flags, parse
 
 if TYPE_CHECKING:
@@ -178,7 +177,6 @@ def _stream_eyes_for(cfg: TeleopCmdConfig, name: str) -> tuple[list[str], bool]:
 def _start_video_relay(
     cfg: TeleopCmdConfig,
     stereo_set: set[int],
-    preview: str | None = HEAD_CAMERA,
     *,
     depth: bool = False,
 ) -> Any | None:
@@ -192,9 +190,7 @@ def _start_video_relay(
     the IK rate). Returns ``None`` when the relay can't be used (no cameras, or
     aiortc isn't installed), in which case the caller uses the in-process path.
 
-    ``preview`` names a stereo camera slot that also gets a live preview (the
-    relay's ``preview`` spec key; the Teleop page colors the lidar scan with
-    it). With ``depth`` (Teleop only: nothing else builds a scene), every
+    With ``depth`` (Teleop only: nothing else builds a scene), every
     stereo camera with depth also computes the ZED SDK's neural depth for the
     3D scene (:func:`almond_axol.video.depth_specs.apply_depth_specs`).
     """
@@ -229,8 +225,6 @@ def _start_video_relay(
             # fallback, which can't pack.
             if len(spec["eyes"]) == 2:
                 spec["stream_sbs"] = True
-            if name == preview:
-                spec["preview"] = True
         specs[name] = spec
 
     if depth:
@@ -871,20 +865,16 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         # the camera screens until the operator re-enters VR.
         teleop.set_video_expected(True)
     from ..scene import feed
-    from ..video import preview as camera_preview
 
-    # The overhead camera's live preview colors the lidar scan in the Teleop
-    # page's 3D view; the relay's depth cameras feed its scene.
+    # The relay's depth cameras feed the Teleop page's 3D scene.
     owner = object()
-    head = start_preview(owner, cfg) if not cfg.sim else False
     try:
         if cfg.sim:
             _start_sim_scene(cfg, arbiter, owner)
-        await _run_teleop(cfg, teleop, jelly, arbiter, owner, head)
+        await _run_teleop(cfg, teleop, jelly, arbiter, owner)
     finally:
         if cfg.sim:
             _stop_sim_scene(owner)
-        camera_preview.clear(owner)
         feed.clear(owner)
         feed.clear_history()
 
@@ -895,7 +885,6 @@ async def _run_teleop(
     jelly: Any | None,
     arbiter: "TeleopArbiter",
     owner: object,
-    head: bool,
 ) -> None:
     """Bring the session up, stream the cameras, and run until stopped."""
     from ..scene import feed
@@ -907,14 +896,9 @@ async def _run_teleop(
         if cfg.cameras:
             progress.step("cameras")
         stereo_set = await asyncio.to_thread(_stereo_serials_for, cfg)
-        relay = None
-        try:
-            relay = await asyncio.to_thread(
-                functools.partial(_start_video_relay, cfg, stereo_set, depth=True)
-            )
-        finally:
-            if head:
-                report_preview(owner, cfg, relay, stereo_set)
+        relay = await asyncio.to_thread(
+            functools.partial(_start_video_relay, cfg, stereo_set, depth=True)
+        )
         cameras: list[tuple[str, Any]] = []
         if relay is not None:
             teleop.set_video_manager(relay)

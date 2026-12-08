@@ -11,6 +11,7 @@ import pytest
 from almond_axol.constants import URDF_PATH, AxolModel, urdf_path
 from almond_axol.scene.feed import BaseSample, FeedBatch, JointSample
 from almond_axol.scene.history import (
+    PREDICT_MAX_S,
     RobotHistory,
     autosave_path,
     interpolate_pose,
@@ -26,8 +27,8 @@ from almond_axol.scene.posing import (
     camera_link,
     pose_frame,
 )
+from almond_axol.scene.urdf_chain import UrdfChain
 from almond_axol.scene.voxels import ChunkedScene
-from almond_axol.serve.lidar_color import UrdfChain
 
 _ARM_URDF = """
 <robot name="t">
@@ -182,6 +183,26 @@ def test_base_poses_interpolate_out_of_order_and_hold_when_still() -> None:
     h.add_base(_base(3, 1.2, 1.0, 0.2))  # stood still from 1.1 to 1.2
     assert h.base_at(1.3)[0] == "ok"
     assert h.base_at(1.6)[0] == "pending"
+
+
+def test_base_predict_carries_the_newest_pose_forward() -> None:
+    h = RobotHistory()
+    assert h.base_predict(1.0).source == "fixed"
+    # Driving straight at 1 m/s while turning at 0.5 rad/s.
+    h.add(FeedBatch((), (_base(1, 1.0, 0.0, 0.0), _base(2, 1.1, 0.1, 0.05))))
+    # Known times: the same pose as base_at.
+    assert h.base_predict(1.05).T_world_base[0, 3] == pytest.approx(0.05)
+    newest = h.base_at(1.1)[1].T_world_base
+    lin, ang = pose_distance(newest, h.base_predict(1.2).T_world_base)
+    assert lin == pytest.approx(0.1, abs=1e-3) and ang == pytest.approx(0.05, abs=1e-6)
+    # Never more than PREDICT_MAX_S ahead.
+    lin, _ang = pose_distance(newest, h.base_predict(9.0).T_world_base)
+    assert lin == pytest.approx(PREDICT_MAX_S, abs=1e-2)
+    # Parked: the newest pose.
+    h.add_base(_base(3, 1.2, 0.2, 0.1))
+    h.add_base(_base(4, 1.3, 0.2, 0.1))
+    T = h.base_predict(1.45).T_world_base
+    assert pose_distance(h.base_at(1.3)[1].T_world_base, T)[0] < 1e-9
 
 
 def test_a_new_map_epoch_drops_old_poses_once() -> None:

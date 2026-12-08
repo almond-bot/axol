@@ -153,7 +153,7 @@ import numpy as np
 from ..scene import feed as scene_feed
 from ..scene import live as live_view
 from ..scene import protocol as scn
-from .lidar_color import LIFT_JOINT
+from ..scene.urdf_chain import LIFT_JOINT
 
 if TYPE_CHECKING:
     from ..scene.feed import FeedBatch
@@ -165,6 +165,11 @@ _logger = logging.getLogger(__name__)
 Client = Literal["panel", "vr"]
 
 TICK_S = 0.1
+# How often (s) the pump looks for a new live view frame between steps while
+# a viewer watches it: frames come at the depth rate (15 Hz on Thor), and a
+# frame that waited for the next step would arrive up to a step late, or be
+# replaced by the next one.
+LIVE_POLL_S = 0.01
 STATUS_PERIOD_S = 1.0
 CAMERAS_PERIOD_S = 0.5
 WORKER_STATUS_PERIOD_S = 0.5
@@ -195,7 +200,7 @@ _BAND_M = scn.CHUNK * scn.VOXEL * 2
 # two frames to a viewer (s).
 LIVE_STALE_S = 0.5
 LIVE_SHARE = 0.5
-LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.2}
+LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.1}
 
 _HEADER = struct.Struct("<4sIIhhhbBII")
 _EPOCH = struct.Struct("<I")
@@ -471,7 +476,7 @@ class _TorsoPose:
         try:
             from pathlib import Path
 
-            from .lidar_color import BASE_LINKS, UrdfChain, _travel_from_xml
+            from ..scene.urdf_chain import BASE_LINKS, UrdfChain, lift_travel
 
             path = source_urdf(scene_feed.current_sources())
             if path is None:
@@ -497,7 +502,7 @@ class _TorsoPose:
             if self.TORSO_LINK not in chain.links:
                 raise LookupError("the URDF has no torso link")
             self._chain, self._base = chain, base
-            self._travel = _travel_from_xml(path)
+            self._travel = lift_travel(path)
             return True
         except Exception:  # noqa: BLE001 - fall back to the base frame
             _logger.exception("scene: can't place the torso; picks use the base frame")
@@ -1421,6 +1426,24 @@ class SceneHub:
         if replan:
             self._notify(replan)
 
+    def _wait(self) -> None:
+        """Wait out a tick, handing on live view frames as they arrive."""
+        deadline = time.monotonic() + self._tick
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            live = self._worker is not None and self._watching_live()
+            if self._wake.wait(min(LIVE_POLL_S, left) if live else left):
+                break
+            if live:
+                self._pump_live()
+        self._wake.clear()
+
+    def _watching_live(self) -> bool:
+        with self._lock:
+            return any(s.live for s in self._subs)
+
     def _pump_live(self) -> None:
         """Take the worker's live view messages and wake the viewers of it."""
         take_live = getattr(self._worker, "take_live", None)
@@ -1467,8 +1490,7 @@ class SceneHub:
                 if isinstance(poses, list) and now - last_cameras >= CAMERAS_PERIOD_S:
                     last_cameras = now
                     self._broadcast({"type": "cameras", "items": poses})
-                self._wake.wait(self._tick)
-                self._wake.clear()
+                self._wait()
         finally:
             self._stop_worker()
             self._release_lidar()

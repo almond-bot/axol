@@ -20,6 +20,7 @@ from almond_axol.scene.fine import (
     ZONE_HYSTERESIS_M,
     FineLevel,
 )
+from almond_axol.scene.live import message_kind
 from almond_axol.scene.posing import NO_WRIST_LINK, RobotPoser
 from almond_axol.scene.protocol import (
     FINE_LOD,
@@ -377,21 +378,22 @@ def test_reset_clears_and_bumps_the_epoch() -> None:
 
 
 class _FakeDepthReader:
-    """A :class:`DepthMapReader` serving one rendered map, a new one each 100 ms.
+    """A :class:`DepthMapReader` serving one rendered map, ``hz`` new ones a
+    second (10).
 
-    ``clock`` drives it: the map taken at each 100 ms tick is readable 30 ms
-    later.
+    ``clock`` drives it: the map taken at each tick is readable 30 ms later.
     """
 
     def __init__(self, depth: np.ndarray, rgb: np.ndarray, K: tuple, clock: dict):
         self.depth, self.rgb, self.K, self.clock = depth, rgb, K, clock
         self.seq = 0
+        self.hz = 10.0
 
     def _stamp(self) -> float:
-        return float(np.floor((self.clock["now"] - 0.03) * 10) / 10)
+        return float(np.floor((self.clock["now"] - 0.03) * self.hz) / self.hz)
 
     def latest_seq(self) -> int:
-        return round(self._stamp() * 10)
+        return round(self._stamp() * self.hz)
 
     def request(self) -> None:
         pass
@@ -503,6 +505,130 @@ def test_late_jittery_lidar_poses_keep_the_full_frame_rate(
         clock["now"] = round(now + 0.01, 3)
     assert fused >= 36
     assert engine.status()["cameras"][0]["fps"] > 9
+
+
+def _plain_lens(monkeypatch: pytest.MonkeyPatch, engine: SceneEngine) -> None:
+    """Live view UVs without a factory calibration file (a distortion-free lens)."""
+    from almond_axol.scene.live import ideal_uv_map
+
+    monkeypatch.setattr(
+        engine.live, "_uv_for", lambda _spec, _K, size: ideal_uv_map(size)
+    )
+
+
+def test_the_live_view_goes_out_before_the_lidar_pose_arrives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Lidar poses come 200 ms late; fusion waits for them, the live view
+    # doesn't. Each frame fuses once, later, and reuses the live view's
+    # robot mask.
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    _plain_lens(monkeypatch, engine)
+    masks = []
+    real_mask = engine._mask_robot_base
+    monkeypatch.setattr(
+        engine, "_mask_robot_base", lambda *a: masks.append(1) or real_mask(*a)
+    )
+    seq, fused, late = 0, 0, []
+    for i in range(300):
+        now = clock["now"]
+        seq += 1
+        joints = (JointSample(seq, now, np.zeros(8), np.zeros(8), 1.0),)
+        if i % 10 == 0:
+            late.append((now - 0.05, now + 0.15))
+        base = []
+        for stamp, _due in [s for s in late if s[1] <= now]:
+            seq += 1
+            base.append(BaseSample(seq, stamp, np.eye(4), "lidar", 1))
+        late = [s for s in late if s[1] > now]
+        engine.feed(FeedBatch(joints, tuple(base)))
+        fused += engine.step()
+        engine.take_live()
+        clock["now"] = round(now + 0.01, 3)
+    cam = engine.status()["cameras"][0]
+    # Read 30 ms after capture, and sent on the next step.
+    assert cam["liveAgeMs"] <= 50
+    assert cam["liveFps"] > 9 and cam["fps"] > 9
+    assert fused >= 25
+    assert len(masks) <= engine.live.frames + 2
+    assert engine.status()["liveStepMs"] > 0
+
+
+def test_a_fast_camera_fuses_at_fuse_hz_and_shows_every_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    _plain_lens(monkeypatch, engine)
+    fake = engine.cams["overhead"]
+    reader = None
+    seq = 0
+    for _ in range(300):
+        seq += 1
+        engine.feed(
+            FeedBatch(
+                (JointSample(seq, clock["now"], np.zeros(8), np.zeros(8), 1.0),),
+                (BaseSample(seq, clock["now"], np.eye(4), "fixed", 0),),
+            )
+        )
+        if reader is None and fake.reader is not None:
+            reader = fake.reader
+            reader.hz = 15.0  # 15 maps a second
+        engine.step()
+        engine.take_live()
+        clock["now"] = round(clock["now"] + 0.01, 3)
+    cam = engine.status()["cameras"][0]
+    assert cam["liveFps"] == pytest.approx(15.0, abs=1.0)
+    assert cam["fps"] == pytest.approx(worker_mod.FUSE_HZ, abs=1.0)
+
+
+def test_fusion_on_its_own_thread_never_holds_up_the_live_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With fusion on a thread, step() only polls and publishes: every map
+    still reaches the live view on time, fusion catches up behind it, and
+    the scene reaches take_updates() without step() collecting it."""
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    _plain_lens(monkeypatch, engine)
+    engine.start_fusion()
+    fake = engine.cams["overhead"]
+    seq = 0
+    updates: list[bytes] = []
+    live = 0
+    try:
+        for _ in range(200):
+            seq += 1
+            engine.feed(
+                FeedBatch(
+                    (JointSample(seq, clock["now"], np.zeros(8), np.zeros(8), 1.0),),
+                    (BaseSample(seq, clock["now"], np.eye(4), "fixed", 0),),
+                )
+            )
+            if fake.reader is not None:
+                fake.reader.hz = 15.0
+            engine.step()
+            live += sum(1 for m in engine.take_live() if message_kind(m) == "frame")
+            updates += engine.take_updates()
+            clock["now"] = round(clock["now"] + 0.01, 3)
+            time.sleep(0.005)
+        deadline = time.perf_counter() + 5.0
+        while (
+            engine.status()["cameras"][0]["fps"] == 0 and time.perf_counter() < deadline
+        ):
+            time.sleep(0.05)
+        time.sleep(0.3)
+        updates += engine.take_updates()
+        cam = engine.status()["cameras"][0]
+    finally:
+        engine.close()
+    assert engine._fusion is None
+    # 2 s of 15 Hz maps, every one shown.
+    assert live >= 28
+    assert cam["liveFps"] == pytest.approx(15.0, abs=1.0)
+    assert cam["fps"] > 0
+    assert updates
 
 
 def test_frames_fuse_while_driving_at_a_shorter_range() -> None:

@@ -165,6 +165,7 @@
                   "cli/can-setup",
                   "cli/can-enable",
                   "cli/can-driver",
+                  "cli/can-ethernet",
                   "cli/hub-info",
                   "cli/hub-flash"
                 ]

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { SceneCloud } from "./scene-cloud"
+import { SurfaceModel } from "./scene-surface"
 import { SceneStream, sceneStatusLine, PICK_TIMEOUT_MS, VIEW_MIN_INTERVAL_MS } from "./scene-stream"
 
 class FakeSocket {
@@ -26,14 +27,14 @@ class FakeSocket {
   }
 }
 
-function harness() {
+function harness(cloud = new SceneCloud(1000)) {
   let now = 0
   const timers: { at: number; fn: () => void; id: number }[] = []
   let nextId = 1
   const sockets: FakeSocket[] = []
   const stream = new SceneStream({
     url: "ws://host/api/scene/ws",
-    cloud: new SceneCloud(1000),
+    cloud,
     open: () => {
       const s = new FakeSocket()
       sockets.push(s)
@@ -75,11 +76,12 @@ const status = (patch: Record<string, unknown> = {}) =>
     ...patch,
   })
 
-function chunkBuffer(epoch: number, n: number): ArrayBuffer {
+function chunkBuffer(epoch: number, n: number, cx = 0): ArrayBuffer {
   const buf = new ArrayBuffer(28 + n * 7)
   const v = new DataView(buf)
   ;[0x53, 0x43, 0x4e, 0x31].forEach((b, i) => v.setUint8(i, b))
   v.setUint32(4, epoch, true)
+  v.setInt16(12, cx, true)
   v.setUint32(20, 1, true)
   v.setUint32(24, n, true)
   for (let i = 0; i < n; i++) v.setUint16(28 + i * 2, i, true)
@@ -207,6 +209,19 @@ describe("SceneStream", () => {
     expect(sockets).toHaveLength(3)
     sockets[2].open()
     expect(stream.getSnapshot().link).toBe("open")
+  })
+
+  it("refits the chunks next to new ones a little at a time", () => {
+    const cloud = new SceneCloud(5000, undefined, new SurfaceModel())
+    const { stream, sockets, advance } = harness(cloud)
+    stream.start()
+    sockets[0].open()
+    sockets[0].message(chunkBuffer(1, 1024, 0))
+    sockets[0].message(chunkBuffer(1, 1024, 1))
+    expect(cloud.pendingRefits).toBe(1)
+    advance(200)
+    expect(cloud.pendingRefits).toBe(0)
+    stream.stop()
   })
 
   it("sends reset and pause, and drops everything on stop", () => {

@@ -125,9 +125,6 @@ class FakeCameras:
         frame = self.frame
         return np.array(frame.depth, copy=True), frame.rgb, frame.K
 
-    def preview(self) -> Any:
-        return None
-
     def close(self) -> None:
         self.closed = True
 

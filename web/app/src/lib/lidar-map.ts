@@ -42,6 +42,22 @@ export interface LidarMapStatus {
   save: MapSave | null
   /** Driving to goals, on a saved map; null on a live map. */
   nav: NavStatus | null
+  /** The saved map the robot was found on when the lidar started, while it shows. */
+  found?: MapFound | null
+}
+
+/** A saved map found on its own: the robot's scans matched it. */
+export interface MapFound {
+  name: string
+  /** Share of the scan that landed on the map (0-1). */
+  match: number
+}
+
+function parseFound(raw: unknown): MapFound | null {
+  if (!raw || typeof raw !== "object") return null
+  const f = raw as Record<string, unknown>
+  if (typeof f.name !== "string" || !f.name) return null
+  return { name: f.name, match: finite(f.match) ? f.match : 0 }
 }
 
 // Driving to goals on a saved map: see `@/lib/nav-protocol`.
@@ -98,6 +114,7 @@ export function parseMapStatus(raw: unknown): LidarMapStatus | null {
     canSave: m.canSave === true,
     save: parseSave(m.save),
     nav: parseNavStatus(m.nav),
+    found: parseFound(m.found),
   }
 }
 
@@ -366,6 +383,29 @@ export class LidarMap {
 }
 
 /** The saved maps the host offers (`axol nav.map`). */
+/**
+ * Delete a saved map (`DELETE /api/lidar/maps/<name>`). Returns the maps
+ * left, or the reason it wasn't deleted.
+ */
+export async function deleteSavedMap(
+  base: string,
+  name: string
+): Promise<{ maps: string[] } | { error: string }> {
+  try {
+    const r = await fetch(`${base}/${encodeURIComponent(name)}`, { method: "DELETE" })
+    const body = (await r.json().catch(() => ({}))) as { maps?: unknown; error?: unknown }
+    if (!r.ok) {
+      return {
+        error: typeof body.error === "string" ? body.error : `The map ${name} wasn't deleted.`,
+      }
+    }
+    const maps = Array.isArray(body.maps) ? body.maps.filter((m) => typeof m === "string") : []
+    return { maps }
+  } catch {
+    return { error: "The robot didn't answer. Check the connection, then try again." }
+  }
+}
+
 export async function fetchSavedMaps(url: string): Promise<string[]> {
   try {
     const r = await fetch(url)

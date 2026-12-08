@@ -4,7 +4,7 @@
 host's ``perf_counter`` clock:
 
 * ``T_base_cam`` comes from the robot's URDF (:class:`RobotPoser`, built on
-  :class:`~almond_axol.serve.lidar_color.UrdfChain`), with the arm joints and
+  :class:`~almond_axol.scene.urdf_chain.UrdfChain`), with the arm joints and
   lift interpolated at ``t`` from :class:`~almond_axol.scene.history.RobotHistory`.
   The base frame is the URDF's ``floor`` link (Jelly: on the floor under the
   base centre), else ``jelly`` or ``cart``, else the tree's root link.
@@ -40,9 +40,9 @@ import numpy as np
 
 from ..constants import urdf_arm_joint_names
 from ..lidar.config import pose_matrix
-from ..serve.lidar_color import BASE_LINKS, LIFT_JOINT, UrdfChain, _travel_from_xml
 from .history import RobotHistory, pose_distance
 from .types import HEAD_SLOT
+from .urdf_chain import BASE_LINKS, LIFT_JOINT, UrdfChain, lift_travel
 
 SLOT_LINKS: dict[str, str] = {
     HEAD_SLOT: "head_camera_left_optical",
@@ -147,7 +147,7 @@ class RobotPoser:
     def from_urdf(cls, path: Path | str) -> RobotPoser:
         path = Path(path)
         xml = path.read_text()
-        return cls(UrdfChain(xml), _travel_from_xml(path), shapes=collision_shapes(xml))
+        return cls(UrdfChain(xml), lift_travel(path), shapes=collision_shapes(xml))
 
     @classmethod
     def for_robot(cls) -> RobotPoser:

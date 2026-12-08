@@ -1,9 +1,9 @@
 /**
  * The fused RGB-D scene as point buffers ready for the GPU, built from SCN1
  * chunks (`lib/scene-protocol.ts`). Kept free of three.js so it tests
- * without a renderer: the 3D layer wraps `positions`, `colors`, `seen` and
- * `levels` in buffer attributes and uploads only the ranges {@link SceneCloud.takeDirty}
- * reports.
+ * without a renderer: the 3D layer wraps `positions`, `colors`, `seen`,
+ * `levels`, `normals` and `gradients` in buffer attributes and uploads only
+ * the ranges {@link SceneCloud.takeDirty} reports.
  *
  * Every chunk owns one contiguous slot in fixed-size buffers, with some
  * headroom so a chunk that grows a little is rewritten in place. A freed
@@ -18,6 +18,20 @@
  * fine octant (LOD -1), following the rules in `lib/scene-protocol.ts`. Each
  * point records its level in `levels`, so one draw call sizes 1, 2 and 4 cm
  * cells correctly.
+ *
+ * Each point also gets a surface, fitted from the occupied cells around it
+ * (`lib/scene-surface.ts`, in a worker where the browser has one): a normal,
+ * a position on the fitted surface rather than at its cell's centre (at most
+ * half a cell along the normal), and a color blended with its neighbours'.
+ * The renderer draws it as a disc facing the normal (`lib/scene-splat.ts`).
+ * With `mesh` on, each fitted chunk also gets triangles between its cells
+ * (`lib/scene-mesh.ts`) in `indices`, six per point in a range parallel to
+ * the points, and `meshed` marks the points inside a sheet, whose discs
+ * the renderer hides.
+ * A new chunk shows its raw cells until its fit arrives. A changed chunk
+ * keeps showing its last fit until the new one arrives, so live chunks never
+ * flash back to raw cells. The fit looks into the neighbouring chunks, so
+ * when a chunk arrives or leaves, the chunks next to it are fitted again.
  */
 import {
   SCENE_FINE_LOD,
@@ -29,6 +43,9 @@ import {
   type SceneChunk,
   type SceneChunkLod,
 } from "@/lib/scene-protocol"
+import { MAX_GRADIENT, type SurfaceFitter, type SurfaceResult } from "@/lib/scene-surface"
+import { surfaceFitter } from "@/lib/scene-surface-worker"
+import { MESH_INDICES_PER_CELL, meshCells } from "@/lib/scene-mesh"
 
 /** Where a parked point sits. The shader drops anything beyond {@link PARK_LIMIT}. */
 export const PARK = 1e9
@@ -51,6 +68,18 @@ interface Slot {
   start: number
   capacity: number
   count: number
+  /** The cells as received. */
+  idx: Uint16Array
+  rgb: Uint8Array
+  seenAt: Uint16Array
+  /** Where its cell grid starts (m), its cell size (m) and cells per side. */
+  origin: [number, number, number]
+  cell: number
+  side: number
+  /** The write the fitter was last sent; only a result for it is shown. */
+  seq: number
+  /** Points in the buffers for it now: `count` once its newest write is shown. */
+  shown: number
 }
 
 /** What changed since the last upload. */
@@ -70,6 +99,22 @@ export interface ScenePointHit {
 }
 
 export const chunkKey = (cx: number, cy: number, cz: number) => `${cx},${cy},${cz}`
+
+/**
+ * The cube of cells a slot covers, in cubes of its level, so the fitter
+ * finds the slots next to it. A coarse chunk is cube `(cx, cy, cz)`, a fine
+ * octant is cube `2c + o`.
+ */
+function blockOf(
+  cx: number,
+  cy: number,
+  cz: number,
+  lod: SceneChunkLod,
+  sub: number
+): [number, number, number] {
+  if (lod !== SCENE_FINE_LOD) return [cx, cy, cz]
+  return [2 * cx + (sub & 1), 2 * cy + ((sub >> 1) & 1), 2 * cz + ((sub >> 2) & 1)]
+}
 /** The slot key of a fine octant. */
 export const fineKey = (cx: number, cy: number, cz: number, sub: number) =>
   `${cx},${cy},${cz}/${sub}`
@@ -89,6 +134,21 @@ export class SceneCloud {
   readonly seen: Float32Array
   /** Each point's level of detail plus one: 0 for 1 cm cells, 1 for 2 cm, 2 for 4 cm. */
   readonly levels: Uint8Array
+  /** Each point's surface normal, 3 bytes scaled by 127 (zero: none, see `lib/scene-surface.ts`). */
+  readonly normals: Int8Array
+  /**
+   * How fast each point's brightness changes across its surface, 3 bytes
+   * scaled so 127 is `MAX_GRADIENT` (0-255 per cell), see `lib/scene-surface.ts`.
+   */
+  readonly gradients: Int8Array
+  /**
+   * Triangles between fitted points (with `mesh` on, else empty): each
+   * slot's points `[start, start + capacity)` own indices
+   * `[6 start, 6 (start + capacity))`, unused ones a degenerate triangle.
+   */
+  readonly indices: Uint32Array
+  /** 1 for a point inside a triangle sheet (its disc hides), else 0. */
+  readonly meshed: Uint8Array
   /** Points `[0, used)` may be drawn; parked points among them are dropped. */
   used = 0
   /** Live (not parked) points. */
@@ -118,14 +178,30 @@ export class SceneCloud {
   private focus: [number, number, number] = [0, 0, 0]
   private listeners = new Set<() => void>()
   private readonly now: () => number
+  private readonly fitter: SurfaceFitter
+  /** Numbers every write, so a late fit of an older write is dropped. */
+  private writes = 0
 
-  constructor(capacity = PANEL_POINT_BUDGET, now: () => number = () => performance.now()) {
+  constructor(
+    capacity = PANEL_POINT_BUDGET,
+    now: () => number = () => performance.now(),
+    fitter: SurfaceFitter = surfaceFitter(),
+    options: { mesh?: boolean } = {}
+  ) {
     this.capacity = capacity
     this.positions = new Float32Array(capacity * 3).fill(PARK)
     this.colors = new Uint8Array(capacity * 3)
     this.seen = new Float32Array(capacity)
     this.levels = new Uint8Array(capacity).fill(levelCode(0))
+    this.normals = new Int8Array(capacity * 3)
+    this.gradients = new Int8Array(capacity * 3)
+    this.indices = new Uint32Array(options.mesh ? capacity * MESH_INDICES_PER_CELL : 0)
+    this.meshed = new Uint8Array(capacity)
     this.now = now
+    this.fitter = fitter
+    fitter.onResults = (results) => {
+      if (this.showSurfaces(results)) this.changed()
+    }
   }
 
   get chunkCount(): number {
@@ -174,8 +250,15 @@ export class SceneCloud {
     this.changed()
   }
 
+  /** Drop everything and stop the background fit (it starts again with the next chunk). */
+  dispose() {
+    this.clear()
+    this.fitter.dispose()
+  }
+
   private reset() {
     this.slots.clear()
+    this.fitter.clear()
     this.free = []
     this.freeTotal = 0
     this.positions.fill(PARK, 0, this.used * 3)
@@ -256,6 +339,14 @@ export class SceneCloud {
         start,
         capacity,
         count: 0,
+        idx: chunk.idx,
+        rgb: chunk.rgb,
+        seenAt: chunk.seen,
+        origin: [0, 0, 0],
+        cell: 0,
+        side: 0,
+        seq: 0,
+        shown: 0,
       }
       this.slots.set(key, slot)
       // The GPU copy of a reused range may still hold old points: upload
@@ -346,44 +437,169 @@ export class SceneCloud {
   }
 
   private write(slot: Slot, chunk: SceneChunk, voxel: number) {
-    const [ox, oy, oz] = chunkOrigin(chunk.cx, chunk.cy, chunk.cz, voxel, chunk.lod, chunk.sub)
-    const s = sceneSide(chunk.lod)
-    const cell = sceneCellSize(chunk.lod, voxel)
-    const { positions: pos, colors: col, seen } = this
-    this.levels.fill(levelCode(chunk.lod), slot.start, slot.start + chunk.count)
+    const fresh = slot.shown === 0
+    slot.origin = chunkOrigin(chunk.cx, chunk.cy, chunk.cz, voxel, chunk.lod, chunk.sub)
+    slot.side = sceneSide(chunk.lod)
+    slot.cell = sceneCellSize(chunk.lod, voxel)
+    slot.idx = chunk.idx
+    slot.rgb = chunk.rgb
+    slot.seenAt = chunk.seen
+    slot.seq = ++this.writes
     let newest = 0
-    for (let i = 0; i < chunk.count; i++) {
-      const v = chunk.idx[i]
-      const o = (slot.start + i) * 3
-      pos[o] = ox + ((v % s) + 0.5) * cell
-      pos[o + 1] = oy + ((Math.floor(v / s) % s) + 0.5) * cell
-      pos[o + 2] = oz + (Math.floor(v / (s * s)) + 0.5) * cell
-      col[o] = chunk.rgb[i * 3]
-      col[o + 1] = chunk.rgb[i * 3 + 1]
-      col[o + 2] = chunk.rgb[i * 3 + 2]
-      const t = chunk.seen[i]
-      seen[slot.start + i] = t
-      if (t > newest) newest = t
-    }
-    // Park what the chunk no longer fills.
-    if (slot.count > chunk.count)
-      pos.fill(PARK, (slot.start + chunk.count) * 3, (slot.start + slot.count) * 3)
-    this.markDirty(slot.start, slot.start + Math.max(slot.count, chunk.count))
+    for (let i = 0; i < chunk.count; i++) if (chunk.seen[i] > newest) newest = chunk.seen[i]
     this.count += chunk.count - slot.count
     if (chunk.lod === SCENE_FINE_LOD) this.fineCount += chunk.count - slot.count
     slot.count = chunk.count
     slot.version = chunk.version
     slot.lod = chunk.lod
-    if (chunk.lod !== SCENE_FINE_LOD) this.cellSize = cell
+    if (chunk.lod !== SCENE_FINE_LOD) this.cellSize = slot.cell
     if (newest >= this.latestSeen) {
       this.latestSeen = newest
       this.latestSeenAt = this.now()
     }
+    // Show a new chunk's raw cells at once; a changed one keeps its last fit.
+    if (fresh) this.showRaw(slot)
+    this.fitter.put({
+      key: slot.key,
+      seq: slot.seq,
+      lod: chunk.lod,
+      block: blockOf(chunk.cx, chunk.cy, chunk.cz, chunk.lod, chunk.sub),
+      side: slot.side,
+      idx: chunk.idx,
+      rgb: chunk.rgb,
+    })
+    // A fitter in this thread fits it now (a worker answers later).
+    this.showSurfaces(this.fitter.take(Infinity, false))
+  }
+
+  /** Write a slot's cells at their centres, with their colors as received and no surface. */
+  private showRaw(slot: Slot) {
+    const { positions: pos, colors: col, normals, gradients } = this
+    const [ox, oy, oz] = slot.origin
+    const { cell, side: s, idx, rgb, start, count } = slot
+    for (let i = 0; i < count; i++) {
+      const v = idx[i]
+      const o = (start + i) * 3
+      pos[o] = ox + ((v % s) + 0.5) * cell
+      pos[o + 1] = oy + ((Math.floor(v / s) % s) + 0.5) * cell
+      pos[o + 2] = oz + (Math.floor(v / (s * s)) + 0.5) * cell
+      col[o] = rgb[i * 3]
+      col[o + 1] = rgb[i * 3 + 1]
+      col[o + 2] = rgb[i * 3 + 2]
+    }
+    normals.fill(0, start * 3, (start + count) * 3)
+    gradients.fill(0, start * 3, (start + count) * 3)
+    this.clearMesh(slot)
+    this.showCommon(slot)
+  }
+
+  /** No triangles and no hidden discs for a slot. */
+  private clearMesh(slot: Slot) {
+    this.meshed.fill(0, slot.start, slot.start + slot.capacity)
+    if (!this.indices.length) return
+    const k = MESH_INDICES_PER_CELL
+    this.indices.fill(slot.start, slot.start * k, (slot.start + slot.capacity) * k)
+    this.markDirty(slot.start, slot.start + slot.capacity)
+  }
+
+  /** Triangulate a slot's fitted points (see `lib/scene-mesh.ts`). */
+  private buildMesh(slot: Slot) {
+    if (!this.indices.length) return
+    const k = MESH_INDICES_PER_CELL
+    const { start, count, capacity } = slot
+    const out = this.indices
+    const n = meshCells(
+      slot.idx,
+      count,
+      slot.side,
+      this.normals,
+      start * 3,
+      out,
+      start * k,
+      this.meshed,
+      start
+    )
+    for (let i = start * k; i < start * k + n; i++) out[i] += start
+    out.fill(start, start * k + n, (start + capacity) * k)
+    this.meshed.fill(0, start + count, start + capacity)
+    this.markDirty(start, start + capacity)
+  }
+
+  /** Write a slot's seen times and levels, park what it no longer fills, mark it for upload. */
+  private showCommon(slot: Slot) {
+    const { start, count, seenAt } = slot
+    for (let i = 0; i < count; i++) this.seen[start + i] = seenAt[i]
+    this.levels.fill(levelCode(slot.lod), start, start + count)
+    if (slot.shown > count) this.positions.fill(PARK, (start + count) * 3, (start + slot.shown) * 3)
+    this.markDirty(start, start + Math.max(slot.shown, count))
+    slot.shown = count
+  }
+
+  /**
+   * Write fitted surfaces into their slots: positions on the surface,
+   * normals, blended colors and brightness gradients. Results for a write
+   * that has since been replaced are dropped. Returns whether any showed.
+   */
+  private showSurfaces(results: SurfaceResult[]): boolean {
+    const { positions: pos, colors: col, normals, gradients } = this
+    const gs = 127 / MAX_GRADIENT
+    let any = false
+    for (const r of results) {
+      const slot = this.slots.get(r.key)
+      if (!slot || slot.seq !== r.seq || slot.count !== r.count) continue
+      const [ox, oy, oz] = slot.origin
+      const { cell, side: s, idx, start, count } = slot
+      const fn = r.normals
+      const fg = r.gradients
+      const frgb = r.rgb
+      for (let i = 0; i < count; i++) {
+        const v = idx[i]
+        const o = (start + i) * 3
+        const nx = fn[i * 4]
+        const ny = fn[i * 4 + 1]
+        const nz = fn[i * 4 + 2]
+        // Onto the fitted surface, along the normal.
+        const snap = fn[i * 4 + 3] * cell
+        pos[o] = ox + ((v % s) + 0.5) * cell + nx * snap
+        pos[o + 1] = oy + ((Math.floor(v / s) % s) + 0.5) * cell + ny * snap
+        pos[o + 2] = oz + (Math.floor(v / (s * s)) + 0.5) * cell + nz * snap
+        normals[o] = Math.round(nx * 127)
+        normals[o + 1] = Math.round(ny * 127)
+        normals[o + 2] = Math.round(nz * 127)
+        col[o] = frgb[i * 3]
+        col[o + 1] = frgb[i * 3 + 1]
+        col[o + 2] = frgb[i * 3 + 2]
+        gradients[o] = Math.round(fg[i * 3] * gs)
+        gradients[o + 1] = Math.round(fg[i * 3 + 1] * gs)
+        gradients[o + 2] = Math.round(fg[i * 3 + 2] * gs)
+      }
+      this.buildMesh(slot)
+      this.showCommon(slot)
+      any = true
+    }
+    return any
+  }
+
+  /** Chunks this thread still has to fit again because a neighbouring chunk changed. */
+  get pendingRefits(): number {
+    return this.fitter.pending
+  }
+
+  /**
+   * Fit again in this thread, for up to about `budgetMs`, the chunks whose
+   * neighbours arrived, changed or left since their own fit. Only needed
+   * where the fit can't run in a worker. Returns whether any are left.
+   */
+  settle(budgetMs = 4): boolean {
+    if (this.showSurfaces(this.fitter.take(budgetMs, true))) this.changed()
+    return this.fitter.pending > 0
   }
 
   private release(slot: Slot) {
-    this.positions.fill(PARK, slot.start * 3, (slot.start + slot.count) * 3)
-    this.markDirty(slot.start, slot.start + slot.count)
+    this.fitter.remove(slot.key)
+    this.clearMesh(slot)
+    this.positions.fill(PARK, slot.start * 3, (slot.start + slot.shown) * 3)
+    this.markDirty(slot.start, slot.start + slot.shown)
     this.count -= slot.count
     if (slot.lod === SCENE_FINE_LOD) this.fineCount -= slot.count
     this.slots.delete(slot.key)
@@ -478,13 +694,22 @@ export class SceneCloud {
     let at = 0
     for (const slot of slots) {
       if (slot.start !== at) {
-        this.positions.copyWithin(at * 3, slot.start * 3, (slot.start + slot.count) * 3)
-        this.colors.copyWithin(at * 3, slot.start * 3, (slot.start + slot.count) * 3)
-        this.seen.copyWithin(at, slot.start, slot.start + slot.count)
-        this.levels.copyWithin(at, slot.start, slot.start + slot.count)
+        this.positions.copyWithin(at * 3, slot.start * 3, (slot.start + slot.shown) * 3)
+        this.colors.copyWithin(at * 3, slot.start * 3, (slot.start + slot.shown) * 3)
+        this.normals.copyWithin(at * 3, slot.start * 3, (slot.start + slot.shown) * 3)
+        this.gradients.copyWithin(at * 3, slot.start * 3, (slot.start + slot.shown) * 3)
+        this.seen.copyWithin(at, slot.start, slot.start + slot.shown)
+        this.levels.copyWithin(at, slot.start, slot.start + slot.shown)
+        this.meshed.copyWithin(at, slot.start, slot.start + slot.capacity)
+        if (this.indices.length) {
+          const k = MESH_INDICES_PER_CELL
+          this.indices.copyWithin(at * k, slot.start * k, (slot.start + slot.capacity) * k)
+          const shift = at - slot.start
+          for (let i = at * k; i < (at + slot.capacity) * k; i++) this.indices[i] += shift
+        }
         slot.start = at
       }
-      this.positions.fill(PARK, (at + slot.count) * 3, (at + slot.capacity) * 3)
+      this.positions.fill(PARK, (at + slot.shown) * 3, (at + slot.capacity) * 3)
       at += slot.capacity
     }
     this.positions.fill(PARK, at * 3, this.used * 3)
@@ -519,11 +744,17 @@ export const SCENE_AGE_LIMIT: Record<SceneAge, number> = {
 }
 
 /**
+ * The brightness of the oldest points: dim enough to tell from what the
+ * cameras see now, bright enough that the room still reads.
+ */
+export const AGE_SHADE_FLOOR = 0.8
+
+/**
  * How bright a point of age `age` (s) is drawn: full for what the cameras
  * see now, fading to `floor` for what they saw minutes ago. Mirrors the
- * shader in `scene-layer.tsx`.
+ * shaders in `lib/scene-points.ts` and `components/vr/scene-xr.tsx`.
  */
-export function ageShade(age: number, floor = 0.35, fresh = 3, old = 180): number {
+export function ageShade(age: number, floor = AGE_SHADE_FLOOR, fresh = 3, old = 180): number {
   if (!(age > fresh)) return 1
   const t = Math.min(1, (age - fresh) / (old - fresh))
   const smooth = t * t * (3 - 2 * t)

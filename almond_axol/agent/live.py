@@ -850,11 +850,8 @@ class LiveRobot(Robot):
         cameras = driver.cameras if driver is not None and driver.state == ON else None
         if cameras is None:
             return []
-        out = []
-        for slot in cameras.slots:
-            if slot == HEAD_CAMERA or not cameras.depth_error(slot):
-                out.append(slot)
-        return out
+        # A picture comes with its depth: cameras without depth give none.
+        return [slot for slot in cameras.slots if not cameras.depth_error(slot)]
 
     def _camera_pose(self, camera: str) -> np.ndarray | None:
         """The camera's optical frame in the torso frame, or None."""
@@ -929,58 +926,8 @@ class LiveRobot(Robot):
                 depth=depth,
                 T_torso_cam=self._camera_pose(camera),
             )
-        if camera != HEAD_CAMERA:
-            raise RobotError(
-                cameras.depth_error(camera) or f"The {camera} camera gives no image."
-            )
-        return self._preview_frame(cameras)
-
-    def _preview_frame(self, cameras: Any) -> CameraFrame:
-        """The head camera's preview picture, without depth."""
-        source = cameras.preview()
-        if source is None:
-            raise RobotError(
-                cameras.depth_error(HEAD_CAMERA)
-                or "The head camera gives no picture. Check it under Settings, then Cameras."
-            )
-        source.request()
-        try:
-            image = None
-            deadline = time.monotonic() + 3.0
-            asked = time.time()
-            while time.monotonic() < deadline:
-                try:
-                    image, stamp = source.read_latest()
-                except Exception:  # noqa: BLE001 - nothing yet
-                    image = None
-                if image is not None and stamp >= asked - 0.5:
-                    break
-                time.sleep(0.05)
-            if image is None:
-                raise RobotError("No picture came from the head camera. Try again.")
-        finally:
-            try:
-                source.release()
-            except Exception:  # noqa: BLE001
-                pass
-        rgb = np.ascontiguousarray(np.asarray(image)[..., :3]).astype(np.uint8)
-        h, w = rgb.shape[:2]
-        K = (w / 2.0, w / 2.0, w / 2.0, h / 2.0)
-        try:
-            from ..serve.lidar_color import read_zed_intrinsics
-
-            lens = read_zed_intrinsics(
-                source.serial, source.resolution, source.eye
-            ).scaled(w, h)
-            K = (lens.fx, lens.fy, lens.cx, lens.cy)
-        except Exception:  # noqa: BLE001
-            _logger.debug("agent: no camera calibration", exc_info=True)
-        return CameraFrame(
-            camera=HEAD_CAMERA,
-            rgb=rgb,
-            K=K,
-            depth=None,
-            T_torso_cam=self._camera_pose(HEAD_CAMERA),
+        raise RobotError(
+            cameras.depth_error(camera) or f"The {camera} camera gives no image."
         )
 
     def lidar(self) -> LidarScan:

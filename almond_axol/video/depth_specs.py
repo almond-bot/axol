@@ -51,7 +51,7 @@ DEPTH_FPS = 3
 (:func:`depth_fps`): an Orin NX, or a computer that isn't a Jetson."""
 
 # Device-tree model substring -> depth rate (Hz).
-_RATES: tuple[tuple[str, int], ...] = (("THOR", 10), ("AGX ORIN", 6))
+_RATES: tuple[tuple[str, int], ...] = (("THOR", 15), ("AGX ORIN", 6))
 _MODEL_PATH = Path("/proc/device-tree/model")
 
 SDK_DEPTH_MODE = "NEURAL_LIGHT"

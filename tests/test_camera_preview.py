@@ -1,8 +1,7 @@
-"""The overhead camera's live preview: gst branch, relay, and Jog publishing it."""
+"""A camera's live preview in the video relay: gst branch and relay."""
 
 from __future__ import annotations
 
-import asyncio
 import threading
 import time
 from typing import Any
@@ -10,7 +9,6 @@ from unittest.mock import patch
 
 import pytest
 
-from almond_axol.video import preview as camera_preview
 from almond_axol.video import video_proc
 from almond_axol.video.gst_zed import ZedGstStereoCamera
 
@@ -249,103 +247,3 @@ def test_parent_reads_the_preview_and_asks_for_it() -> None:
     relay.preview = None
     relay._attach_preview(None)
     assert relay.preview is None
-
-
-# -- Jog publishes it ---------------------------------------------------------
-
-
-class _FakeServer:
-    def __init__(self, *_: object) -> None:
-        self.manager = None
-
-    def set_video_expected(self, expected: bool) -> None:
-        pass
-
-    def set_video_manager(self, manager: object) -> None:
-        self.manager = manager
-
-    async def __aenter__(self) -> _FakeServer:
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        pass
-
-
-class _Relay:
-    def __init__(self, preview: object = None) -> None:
-        self.preview = preview
-        self.closed = False
-
-    def shutdown(self) -> None:
-        self.closed = True
-
-
-class _Session:
-    def __init__(self) -> None:
-        self.seen: list[camera_preview.PreviewState] = []
-
-    async def run(self, stop_event: object) -> None:
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            self.seen.append(camera_preview.current())
-
-
-def _jog(cameras: dict[str, int], relay: object, stereo: set[int], **kw: Any):
-    from almond_axol.cli import camera_stream
-    from almond_axol.cli.config import TeleopCmdConfig
-
-    kw.setdefault("preview", kw.get("name") != "sensors")
-
-    session = _Session()
-    started: list[Any] = []
-
-    def start(cfg: Any, stereo_set: set[int], preview: str | None = None):
-        started.append(preview)
-        if isinstance(relay, Exception):
-            raise relay
-        return relay
-
-    with (
-        patch("almond_axol.vr.VRServer", _FakeServer),
-        patch("almond_axol.cli.teleop._stereo_serials_for", return_value=stereo),
-        patch("almond_axol.cli.teleop._start_video_relay", start),
-    ):
-        asyncio.run(
-            camera_stream.run_with_cameras(
-                TeleopCmdConfig(cameras=cameras), session, None, **kw
-            )
-        )
-    return session, started
-
-
-def test_jog_publishes_the_overhead_preview_while_it_runs() -> None:
-    preview = object()
-    relay = _Relay(preview)
-    session, started = _jog({"overhead": 41, "left_arm": 5}, relay, {41})
-    assert started == ["overhead"]
-    assert session.seen[-1].status == camera_preview.READY
-    assert session.seen[-1].source is preview
-    # Gone once Jog stops, before the relay closes.
-    assert camera_preview.current().status == camera_preview.NONE
-    assert relay.closed
-
-
-def test_jog_says_why_there_is_no_preview() -> None:
-    from almond_axol.cli import camera_stream as jog
-
-    session, started = _jog({"left_arm": 5}, _Relay(), set())
-    assert started == [None]
-    assert session.seen[-1].message == jog.NO_HEAD_CAMERA
-    session, _ = _jog({"overhead": 41}, _Relay(), set())
-    assert session.seen[-1].message == jog.MONO_HEAD_CAMERA
-    session, _ = _jog({"overhead": 41}, _Relay(), {41})
-    assert session.seen[-1].message == jog.NO_PREVIEW
-    session, _ = _jog({"overhead": 41}, RuntimeError("no ZED"), {41})
-    assert session.seen[-1].message == jog.CAMERAS_FAILED
-    assert camera_preview.current().status == camera_preview.NONE
-
-
-def test_sensors_streams_without_a_preview() -> None:
-    session, started = _jog({"overhead": 41}, _Relay(object()), {41}, name="sensors")
-    assert started == [None]
-    assert all(s.status == camera_preview.NONE for s in session.seen)

@@ -3,9 +3,16 @@
  * whole point budget, fed from a {@link SceneCloud} without going through
  * React. Each frame uploads only the point ranges that changed.
  *
- * Fresh points (seen in the last few seconds) are drawn in full color;
- * older ones fade darker and greyer, so the operator can tell what the
- * cameras see now from what they saw a while ago. **Scene age** hides
+ * Each point is drawn as a small disc lying on the surface fitted through
+ * its cell and its neighbours (`lib/scene-points.ts`), so floors and walls
+ * read as continuous surfaces. Fresh points (seen in the last few seconds)
+ * are drawn in full color; older ones fade a little darker and greyer, so
+ * the operator can tell what the cameras see now from what they saw a while
+ * ago.
+ *
+ * While the scene shows, the whole view draws with depth shading
+ * (`lib/depth-shading.ts`): edges and depth steps darken, so the operator
+ * can judge what is in front of what without orbiting. **Scene age** hides
  * points older than its limit, in the shader, so switching it costs nothing.
  *
  * Mount it inside a group in the scene frame (the lidar map, or the base's
@@ -28,9 +35,7 @@ import {
   LineBasicMaterial,
   LineSegments,
   Matrix4,
-  PerspectiveCamera,
   Raycaster,
-  ShaderMaterial,
   Vector2,
   Vector3,
   VideoTexture,
@@ -39,8 +44,10 @@ import type { URDFRobot } from "urdf-loader"
 import { SCENE_AGE_LIMIT, type SceneAge, type SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
 import type { Feed } from "@/lib/camera-feeds"
-import { LIVE_HIDE_GLSL, LiveMesh, liveHideUniforms, type LiveHideUniforms } from "@/lib/live-mesh"
+import { LiveMesh, liveHideUniforms, type LiveHideUniforms } from "@/lib/live-mesh"
 import { LIVE_STALE_MS, type LiveView } from "@/lib/live-view"
+import { ScenePointsGpu } from "@/lib/scene-points"
+import { DepthShading } from "@/lib/depth-shading"
 import { estimateNormal, relativePose12 } from "@/lib/grasp"
 import type { Vec3 } from "@/lib/jog"
 
@@ -63,119 +70,6 @@ const CLICK_SLOP = 5
 const FRUSTUM_DEPTH = 0.15
 const MAX_CAMERAS = 6
 const PICK_COLOR = "#eff483"
-
-const vertexShader = /* glsl */ `
-  attribute vec3 rgb;
-  attribute float seen;
-  // The cell's level: its LOD plus one (see levelCode in lib/scene-cloud.ts).
-  attribute float level;
-  uniform float uNow;
-  uniform float uMaxAge;
-  uniform float uScale;
-  uniform float uVoxel;
-  varying vec3 vColor;
-  ${LIVE_HIDE_GLSL}
-  void main() {
-    float age = max(0.0, uNow - seen);
-    // Parked points (see PARK_LIMIT in lib/scene-cloud.ts), points older
-    // than Scene age allows and points under the live view are dropped.
-    if (position.x > 1.0e8 || age > uMaxAge || liveHides(position)) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      gl_PointSize = 0.0;
-      return;
-    }
-    vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_Position = projectionMatrix * mv;
-    float cell = uVoxel * 0.5 * exp2(level);
-    gl_PointSize = clamp(cell * uScale / max(-mv.z, 0.05), 1.0, 28.0);
-    // Mirrors ageShade() in lib/scene-cloud.ts.
-    float t = clamp((age - 3.0) / 177.0, 0.0, 1.0);
-    float shade = 1.0 - 0.65 * t * t * (3.0 - 2.0 * t);
-    float grey = dot(rgb, vec3(0.299, 0.587, 0.114));
-    vColor = mix(vec3(grey), rgb, 0.3 + 0.7 * shade) * shade;
-  }
-`
-
-const fragmentShader = /* glsl */ `
-  varying vec3 vColor;
-  void main() {
-    gl_FragColor = vec4(vColor, 1.0);
-  }
-`
-
-/**
- * The GPU side of a {@link SceneCloud}: attributes over the cloud's own
- * buffers, and the shader's uniforms. Uploads only what changed.
- */
-class ScenePointsGpu {
-  readonly geometry = new BufferGeometry()
-  readonly material: ShaderMaterial
-  private readonly attrs: [BufferAttribute, number][]
-  // -1: upload everything on the first frame (another layer may have taken
-  // the dirty ranges, or the buffers are new to this geometry).
-  private uploaded = -1
-
-  constructor(cloud: SceneCloud, hide: LiveHideUniforms) {
-    const position = new BufferAttribute(cloud.positions, 3)
-    const rgb = new BufferAttribute(cloud.colors, 3, true)
-    const seen = new BufferAttribute(cloud.seen, 1)
-    const level = new BufferAttribute(cloud.levels, 1)
-    this.attrs = [
-      [position, 3],
-      [rgb, 3],
-      [seen, 1],
-      [level, 1],
-    ]
-    for (const [a] of this.attrs) a.setUsage(DynamicDrawUsage)
-    this.geometry.setAttribute("position", position)
-    this.geometry.setAttribute("rgb", rgb)
-    this.geometry.setAttribute("seen", seen)
-    this.geometry.setAttribute("level", level)
-    this.geometry.setDrawRange(0, 0)
-    this.material = new ShaderMaterial({
-      vertexShader,
-      fragmentShader,
-      uniforms: {
-        uNow: { value: 0 },
-        uMaxAge: { value: Infinity },
-        uScale: { value: 500 },
-        uVoxel: { value: cloud.voxel },
-        ...hide,
-      },
-    })
-  }
-
-  setMaxAge(seconds: number) {
-    this.material.uniforms.uMaxAge.value = seconds
-  }
-
-  /** Upload what changed in the cloud since the last frame. */
-  sync(cloud: SceneCloud) {
-    if (this.uploaded === cloud.version) return
-    const dirty = cloud.takeDirty()
-    const all = dirty.full || this.uploaded === -1
-    for (const [attr, size] of this.attrs) {
-      attr.clearUpdateRanges()
-      if (!all) for (const [a, b] of dirty.ranges) attr.addUpdateRange(a * size, (b - a) * size)
-      if (all || dirty.ranges.length) attr.needsUpdate = true
-    }
-    this.geometry.setDrawRange(0, cloud.used)
-    this.uploaded = cloud.version
-  }
-
-  /** The session clock, the LOD 0 cell size and how many pixels a metre covers at 1 m. */
-  setView(now: number, voxel: number, pixelsPerMetre: number) {
-    const u = this.material.uniforms
-    u.uNow.value = now
-    u.uVoxel.value = voxel
-    u.uScale.value = pixelsPerMetre
-  }
-
-  dispose() {
-    this.geometry.dispose()
-    this.material.dispose()
-  }
-}
 
 /** The point cloud itself. */
 function ScenePoints({
@@ -200,19 +94,50 @@ function ScenePoints({
     return () => clearInterval(timer)
   }, [age, cloud, gpu])
 
+  const gl = useThree((three) => three.gl)
+  const maxPoint = useMemo(() => {
+    const range = gl.getContext().getParameter(gl.getContext().ALIASED_POINT_SIZE_RANGE)
+    return range?.[1] > 0 ? Number(range[1]) : 64
+  }, [gl])
+
   useFrame((three) => {
     gpu.sync(cloud)
-    const fov = three.camera instanceof PerspectiveCamera ? three.camera.fov : 50
     gpu.setView(
       cloud.sessionNow(),
       cloud.voxel,
-      (three.size.height * three.viewport.dpr) / (2 * Math.tan((fov * Math.PI) / 360))
+      (three.size.height * three.viewport.dpr) / 2,
+      maxPoint
     )
   })
 
   return (
-    <points geometry={gpu.geometry} material={gpu.material} frustumCulled={false} renderOrder={1} />
+    <>
+      <points
+        geometry={gpu.geometry}
+        material={gpu.material}
+        frustumCulled={false}
+        renderOrder={1}
+      />
+      {gpu.mesh && <primitive object={gpu.mesh} renderOrder={1} />}
+    </>
   )
+}
+
+/**
+ * Draws the whole view with depth shading. It takes over the canvas's
+ * drawing while it is mounted (a positive `useFrame` priority).
+ */
+function DepthShade() {
+  const shading = useMemo(() => new DepthShading(), [])
+  useEffect(() => {
+    invalidate()
+    return () => {
+      shading.dispose()
+      invalidate()
+    }
+  }, [shading])
+  useFrame((three) => shading.render(three.gl, three.scene, three.camera), 1)
+  return null
 }
 
 /**
@@ -603,6 +528,7 @@ export function SceneLayer({
   const hide = useMemo(() => liveHideUniforms(), [])
   return (
     <group ref={frame}>
+      <DepthShade />
       <ScenePoints cloud={cloud} age={age} hide={hide} />
       {live && liveFeed && <LiveLayer live={stream.live} feed={liveFeed} hide={hide} />}
       {frusta && <CameraFrusta stream={stream} />}

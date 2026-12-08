@@ -112,14 +112,12 @@ def build_session(cfg: Any) -> Any:
 class RobotCameras:
     """The cameras set to stream, open in a video relay while the robot is on.
 
-    The head camera also gives the ZED SDK's depth, with the rectified left
-    eye it belongs to. The relay publishes the head camera's live preview,
-    which colors the lidar scan on the control panel.
+    Each stereo camera with depth gives the ZED SDK's depth, with the
+    rectified left eye it belongs to.
     """
 
     def __init__(self, cfg: Any) -> None:
         self._cfg = cfg
-        self.owner = object()
         self.slots: list[str] = sorted((cfg.cameras or {}).keys())
         self.relay: Any = None
         self.error: str | None = None
@@ -145,12 +143,9 @@ class RobotCameras:
         return cameras
 
     def _open(self) -> None:
-        from ..cli.camera_stream import report_preview, start_preview
         from ..cli.teleop import _start_video_relay, _stereo_serials_for
 
-        head = start_preview(self.owner, self._cfg)
         relay = None
-        stereo: set[int] = set()
         try:
             stereo = _stereo_serials_for(self._cfg)
             relay = _start_video_relay(self._cfg, stereo, depth=True)
@@ -161,9 +156,6 @@ class RobotCameras:
         except Exception as exc:  # noqa: BLE001 - the robot works without cameras
             _logger.exception("agent: the cameras did not open")
             self.error = f"The cameras did not open: {exc}"
-        finally:
-            if head:
-                report_preview(self.owner, self._cfg, relay, stereo)
         with self._lock:
             self.relay = relay
             for spec in getattr(relay, "depth_sources", None) or []:
@@ -183,13 +175,6 @@ class RobotCameras:
     @property
     def opened(self) -> bool:
         return self._opened.is_set()
-
-    def preview(self) -> Any:
-        """The head camera's live preview, or None."""
-        from ..video import preview as camera_preview
-
-        state = camera_preview.current()
-        return state.source if state.status == camera_preview.READY else None
 
     def depth_error(self, slot: str) -> str | None:
         """Why ``slot`` gives no depth, or None when it does."""
@@ -243,8 +228,6 @@ class RobotCameras:
         )
 
     def close(self) -> None:
-        from ..video import preview as camera_preview
-
         self._opened.wait(CAMERA_OPEN_TIMEOUT_S)
         with self._lock:
             readers, self._readers = list(self._readers.values()), {}
@@ -254,7 +237,6 @@ class RobotCameras:
                 reader.close()
             except Exception:  # noqa: BLE001
                 pass
-        camera_preview.clear(self.owner)
         if relay is not None:
             try:
                 relay.shutdown()

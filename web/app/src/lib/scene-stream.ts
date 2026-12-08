@@ -57,6 +57,10 @@ export const VIEW_MIN_INTERVAL_MS = 250
 export const VIEW_FOCUS_STEP = 0.25
 /** How long a pick waits for the server's answer (ms). */
 export const PICK_TIMEOUT_MS = 1500
+// Refits of neighbouring chunks when the fit runs in this thread: this
+// much work (ms) this often (ms).
+const SETTLE_BUDGET_MS = 4
+const SETTLE_EVERY_MS = 100
 const RETRY_MS = 2000
 const RETRY_UNAVAILABLE_MS = 15000
 
@@ -97,6 +101,7 @@ export class SceneStream {
   private failures = 0
   private retry: unknown = null
   private viewTimer: unknown = null
+  private settleTimer: unknown = null
   private wanted: SceneView | null = null
   private sent: SceneView | null = null
   private sentAt = -Infinity
@@ -139,8 +144,10 @@ export class SceneStream {
     this.running = false
     if (this.retry !== null) this.clearTimer(this.retry)
     if (this.viewTimer !== null) this.clearTimer(this.viewTimer)
+    if (this.settleTimer !== null) this.clearTimer(this.settleTimer)
     this.retry = null
     this.viewTimer = null
+    this.settleTimer = null
     const ws = this.socket
     this.socket = null
     if (ws) {
@@ -152,7 +159,7 @@ export class SceneStream {
     this.sent = null
     this.cameras = []
     this.camerasVersion += 1
-    this.cloud.clear()
+    this.cloud.dispose()
     this.live.clear()
     this.publish({ link: "off", status: null })
   }
@@ -189,6 +196,20 @@ export class SceneStream {
   /** Pause or resume building the scene. */
   pause(on: boolean) {
     this.send({ type: "pause", on })
+  }
+
+  /**
+   * Where the surface fit runs in this thread, fit the chunks next to new
+   * ones again a little at a time, so it never holds up a frame.
+   */
+  private scheduleSettle() {
+    if (this.settleTimer !== null || !this.cloud.pendingRefits) return
+    this.settleTimer = this.setTimer(() => {
+      this.settleTimer = null
+      if (!this.running) return
+      this.cloud.settle(SETTLE_BUDGET_MS)
+      this.scheduleSettle()
+    }, SETTLE_EVERY_MS)
   }
 
   private isOpen() {
@@ -302,7 +323,10 @@ export class SceneStream {
         return
       }
       const chunk = parseSceneChunk(data)
-      if (chunk) this.cloud.apply(chunk, this.snapshot.status?.voxel)
+      if (chunk) {
+        this.cloud.apply(chunk, this.snapshot.status?.voxel)
+        this.scheduleSettle()
+      }
       return
     }
     if (typeof data !== "string") return
@@ -341,7 +365,11 @@ export function sceneSocketUrl(): string {
  */
 export function useSceneStream(enabled: boolean, capacity = PANEL_POINT_BUDGET) {
   const stream = useMemo(
-    () => new SceneStream({ url: sceneSocketUrl(), cloud: new SceneCloud(capacity) }),
+    () =>
+      new SceneStream({
+        url: sceneSocketUrl(),
+        cloud: new SceneCloud(capacity, undefined, undefined, { mesh: true }),
+      }),
     [capacity]
   )
   useEffect(() => {

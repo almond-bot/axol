@@ -67,7 +67,7 @@ from .commands import (
 )
 from .agent_api import register_agent_routes
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
-from .lidar_link import DEFAULT_POINTS, LidarHub, lidar_configured
+from .lidar_link import DEFAULT_POINTS, LidarHub, MapInUseError, lidar_configured
 from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
 from .runner import OperationRunner, held_text, prove_motors_torque_free
@@ -2153,23 +2153,34 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
         return {"maps": await asyncio.to_thread(list_maps)}
 
+    @app.delete("/api/lidar/maps/{name}", response_model=None)
+    async def delete_lidar_map(name: str) -> dict[str, Any] | JSONResponse:
+        """Delete a saved map, unless the robot is using it."""
+        from ..nav.mapping import list_maps
+
+        try:
+            await asyncio.to_thread(lidar_hub.delete_map, name)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except MapInUseError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+        return {"maps": await asyncio.to_thread(list_maps)}
+
     @app.websocket("/api/lidar/ws")
     async def lidar_ws(
         ws: WebSocket,
         points: int = DEFAULT_POINTS,
         map: bool = False,
-        color: bool = False,
     ) -> None:
         """Live lidar frames in the base frame (see :mod:`.lidar_link`).
 
         ``points`` caps the points per frame (about 10 frames a second).
-        ``map`` adds the live map and the robot's pose on it. ``color`` colors
-        the scans with the overhead camera (also switched by a ``color``
-        message).
+        ``map`` adds the live map and the robot's pose on it.
         """
-        await lidar_socket(
-            ws, lidar_hub, {"points": points, "map": map, "color": color}
-        )
+        await lidar_socket(ws, lidar_hub, {"points": points, "map": map})
 
     # -- the fused 3D scene (see .scene_link) ---------------------------------
 

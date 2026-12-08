@@ -4,6 +4,7 @@ import {
   PARK_LIMIT,
   SceneCloud,
   ageShade,
+  AGE_SHADE_FLOOR,
   levelCellSize,
   levelCode,
   mergeRanges,
@@ -16,6 +17,56 @@ import {
   type SceneChunk,
   type SceneChunkLod,
 } from "./scene-protocol"
+import {
+  MAX_GRADIENT,
+  SurfaceModel,
+  surfaceFit,
+  type SurfaceFitter,
+  type SurfaceJob,
+  type SurfaceResult,
+} from "./scene-surface"
+
+/** A fitter that answers only when the test says, like a worker. */
+class LaterFitter implements SurfaceFitter {
+  onResults: ((results: SurfaceResult[]) => void) | null = null
+  jobs: SurfaceJob[] = []
+  removed: string[] = []
+  cleared = 0
+  disposed = 0
+  readonly pending = 0
+  put(job: SurfaceJob) {
+    this.jobs.push(job)
+  }
+  remove(key: string) {
+    this.removed.push(key)
+  }
+  clear() {
+    this.cleared += 1
+  }
+  take(): SurfaceResult[] {
+    return []
+  }
+  dispose() {
+    this.disposed += 1
+  }
+  /** Answer `job` with one normal, snap (cells), color and gradient for every cell. */
+  answer(
+    job: SurfaceJob,
+    normal: [number, number, number],
+    snap: number,
+    rgb: [number, number, number],
+    gradient: [number, number, number] = [0, 0, 0]
+  ) {
+    const count = job.idx.length
+    const fit = surfaceFit(count)
+    for (let i = 0; i < count; i++) {
+      fit.normals.set([...normal, snap], i * 4)
+      fit.rgb.set(rgb, i * 3)
+      fit.gradients.set(gradient, i * 3)
+    }
+    this.onResults?.([{ key: job.key, seq: job.seq, count, ...fit }])
+  }
+}
 
 function mk({
   key = [0, 0, 0] as [number, number, number],
@@ -73,7 +124,7 @@ function live(cloud: SceneCloud): number {
 
 describe("SceneCloud", () => {
   it("places cells at their voxel centres with colors and seen times", () => {
-    const cloud = new SceneCloud(1000)
+    const cloud = new SceneCloud(1000, undefined, new LaterFitter())
     // idx 1 is x=1; idx 32 is y=1; idx 1024 is z=1 at LOD 0.
     const c = mk({ key: [1, -1, 0], n: 0 })
     const idx = Uint16Array.from([1, 32, 1024])
@@ -102,6 +153,138 @@ describe("SceneCloud", () => {
     expect(Array.from(cloud.colors.slice(0, 9))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
     expect(Array.from(cloud.seen.slice(0, 3))).toEqual([4, 5, 6])
     expect(cloud.latestSeen).toBe(6)
+  })
+
+  it("shows a new chunk's raw cells until its surfaces arrive", () => {
+    const fitter = new LaterFitter()
+    const cloud = new SceneCloud(1000, undefined, fitter)
+    let changes = 0
+    cloud.subscribe(() => changes++)
+    cloud.apply(mk({ key: [1, 0, 0], n: 3 }))
+    const [job] = fitter.jobs
+    expect(job).toMatchObject({ key: "1,0,0", lod: 0, block: [1, 0, 0], side: 32 })
+    expect(cloud.positions[2]).toBeCloseTo(0.01)
+    expect(Array.from(cloud.normals.slice(0, 3))).toEqual([0, 0, 0])
+    cloud.takeDirty()
+    const before = changes
+    fitter.answer(job, [0, 0, 1], 0.25, [9, 8, 7], [0, MAX_GRADIENT, 0])
+    expect(changes).toBe(before + 1)
+    // A quarter cell along +z, the normal at full scale, colors and gradients.
+    expect(cloud.positions[2]).toBeCloseTo(0.015)
+    expect(Array.from(cloud.normals.slice(0, 3))).toEqual([0, 0, 127])
+    expect(Array.from(cloud.colors.slice(0, 3))).toEqual([9, 8, 7])
+    expect(Array.from(cloud.gradients.slice(0, 3))).toEqual([0, 127, 0])
+    expect(cloud.takeDirty()).toEqual({ full: false, ranges: [[0, 3]] })
+  })
+
+  it("keeps a changed chunk's last surfaces until the new ones arrive", () => {
+    const fitter = new LaterFitter()
+    const cloud = new SceneCloud(1000, undefined, fitter)
+    cloud.apply(mk({ n: 10 }))
+    fitter.answer(fitter.jobs[0], [1, 0, 0], 0, [1, 1, 1])
+    cloud.apply(mk({ n: 4, version: 2, seen: 20 }))
+    cloud.apply(mk({ n: 6, version: 3, seen: 30 }))
+    // Still the first fit, all ten cells.
+    expect(live(cloud)).toBe(10)
+    expect(cloud.count).toBe(6)
+    expect(cloud.normals[0]).toBe(127)
+    expect(cloud.seen[0]).toBe(10)
+    // A late answer for version 2 is dropped; version 3's shows and parks the rest.
+    fitter.answer(fitter.jobs[1], [0, 1, 0], 0, [2, 2, 2])
+    expect(cloud.normals[1]).toBe(0)
+    fitter.answer(fitter.jobs[2], [0, 1, 0], 0, [3, 3, 3])
+    expect(live(cloud)).toBe(6)
+    expect(cloud.normals[1]).toBe(127)
+    expect(cloud.seen[0]).toBe(30)
+  })
+
+  it("tells the fitter about removed chunks, clears and stops it", () => {
+    const fitter = new LaterFitter()
+    const cloud = new SceneCloud(1000, undefined, fitter)
+    cloud.apply(mk({ key: [0, 0, 0], n: 10 }))
+    cloud.apply(mk({ key: [0, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 2 }))
+    expect(fitter.removed).toEqual(["0,0,0"])
+    cloud.apply(mk({ key: [1, 0, 0], n: 10 }))
+    const job = fitter.jobs.at(-1)!
+    cloud.dispose()
+    expect(fitter.cleared).toBeGreaterThan(0)
+    expect(fitter.disposed).toBe(1)
+    // An answer for a chunk from before the clear shows nothing.
+    fitter.answer(job, [0, 0, 1], 0, [5, 5, 5])
+    expect(live(cloud)).toBe(0)
+  })
+
+  it("carries surfaces through a compaction", () => {
+    const fitter = new LaterFitter()
+    const cloud = new SceneCloud(512, undefined, fitter)
+    for (let i = 0; i < 4; i++) cloud.apply(mk({ key: [i, 0, 0], n: 100 }))
+    fitter.answer(fitter.jobs[3], [0, 0, -1], 0, [4, 4, 4], [MAX_GRADIENT, 0, 0])
+    cloud.apply(mk({ key: [0, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 2 }))
+    cloud.apply(mk({ key: [2, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 2 }))
+    cloud.apply(mk({ key: [9, 0, 0], n: 200 }))
+    // Chunk 3 slid down from 384 to 128.
+    expect(cloud.normals[128 * 3 + 2]).toBe(-127)
+    expect(cloud.gradients[128 * 3]).toBe(127)
+    expect(cloud.colors[128 * 3]).toBe(4)
+    // An answer after the move lands at the new start.
+    fitter.answer(fitter.jobs[3], [0, 1, 0], 0, [6, 6, 6])
+    expect(cloud.normals[128 * 3 + 1]).toBe(127)
+  })
+
+  it("meshes fitted chunks and keeps the triangles with their points", () => {
+    const fitter = new LaterFitter()
+    const cloud = new SceneCloud(512, undefined, fitter, { mesh: true })
+    // Triangles (not degenerate) among the indices of points [start, start + n).
+    const tris = (start: number, n: number) => {
+      let count = 0
+      for (let i = start * 6; i < (start + n) * 6; i += 3)
+        if (cloud.indices[i] !== cloud.indices[i + 1]) count++
+      return count
+    }
+    const within = (start: number, n: number, lo: number, hi: number) =>
+      cloud.indices.slice(start * 6, (start + n) * 6).every((v) => v >= lo && v < hi)
+    for (let i = 0; i < 4; i++) cloud.apply(mk({ key: [i, 0, 0], n: 100 }))
+    // Raw cells: no triangles, every disc shows.
+    expect(tris(0, 512)).toBe(0)
+    expect(cloud.meshed.every((v) => v === 0)).toBe(true)
+    // A floor's fit: rows of 32 cells, joined into quads.
+    fitter.answer(fitter.jobs[3], [0, 0, 1], 0, [4, 4, 4])
+    const n3 = tris(384, 128)
+    expect(n3).toBeGreaterThan(100)
+    expect(within(384, 128, 384, 484)).toBe(true)
+    expect(cloud.meshed.slice(384, 484).some((v) => v === 1)).toBe(true)
+    // A compaction slides them down with their points (chunk 3: 384 to 128).
+    cloud.apply(mk({ key: [0, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 2 }))
+    cloud.apply(mk({ key: [2, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 2 }))
+    cloud.apply(mk({ key: [9, 0, 0], n: 200 }))
+    expect(tris(128, 128)).toBe(n3)
+    expect(within(128, 128, 128, 228)).toBe(true)
+    // A deleted chunk's triangles and hidden discs go with it.
+    cloud.apply(mk({ key: [3, 0, 0], flags: SCENE_FLAG_DELETE_CHUNK, version: 3 }))
+    expect(tris(128, 128)).toBe(0)
+    expect(cloud.meshed.slice(128, 256).every((v) => v === 0)).toBe(true)
+    // Without mesh, no index buffer at all.
+    expect(new SceneCloud(64).indices.length).toBe(0)
+  })
+
+  it("fits in this thread without a worker, and refits neighbours on settle", () => {
+    const cloud = new SceneCloud(20_000, undefined, new SurfaceModel())
+    // A floor at z = 0 across two chunks: 32 x 32 cells each.
+    const floor = (cx: number) => {
+      const c = mk({ key: [cx, 0, 0], n: 1024 })
+      c.idx.forEach((_, i) => (c.idx[i] = i))
+      return c
+    }
+    cloud.apply(floor(0))
+    for (let i = 0; i < 1024; i++) expect(cloud.normals[i * 3 + 2]).not.toBe(0)
+    cloud.apply(floor(1))
+    // Chunk 0's edge cells were fitted without chunk 1; it waits for a refit.
+    expect(cloud.pendingRefits).toBe(1)
+    let rounds = 0
+    while (cloud.settle(1e9)) rounds++
+    expect(rounds).toBe(0)
+    expect(cloud.pendingRefits).toBe(0)
+    expect(Math.abs(cloud.normals[31 * 3 + 2])).toBe(127)
   })
 
   it("reads LOD 1 cells as 4 cm and decodes straight from the wire", () => {
@@ -326,7 +509,7 @@ describe("ageShade", () => {
     expect(ageShade(0)).toBe(1)
     expect(ageShade(3)).toBe(1)
     expect(ageShade(90)).toBeLessThan(1)
-    expect(ageShade(90)).toBeGreaterThan(0.35)
-    expect(ageShade(1000)).toBeCloseTo(0.35)
+    expect(ageShade(90)).toBeGreaterThan(AGE_SHADE_FLOOR)
+    expect(ageShade(1000)).toBeCloseTo(AGE_SHADE_FLOOR)
   })
 })

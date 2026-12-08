@@ -20,7 +20,6 @@ const CONNECTING: LidarStatus = {
   error: null,
   pointsPerSecond: 0,
   mount: null,
-  color: null,
 }
 
 /**
@@ -69,13 +68,12 @@ export interface LidarStreamResult {
  * Live lidar frames from the host while `enabled`. Frames go into the
  * returned `cloud` (read it from a render loop); `status` re-renders only
  * when the server's status changes. With `map`, the live map and the
- * robot's pose on it go into `map` too. With `color`, the host colors each
- * scan with the overhead camera; switching it doesn't reconnect.
+ * robot's pose on it go into `map` too.
  */
 export function useLidarStream(
   enabled: boolean,
   points = 12000,
-  { map: withMap = false, color = false }: { map?: boolean; color?: boolean } = {}
+  { map: withMap = false }: { map?: boolean } = {}
 ): LidarStreamResult {
   const cloud = useMemo(() => new LidarCloud(), [])
   const map = useMemo(() => new LidarMap(), [])
@@ -83,15 +81,6 @@ export function useLidarStream(
   const [status, setStatus] = useState<LidarStatus>(CONNECTING)
   const [mapStatus, setMapStatus] = useState<LidarMapStatus | null>(null)
   const socket = useRef<WebSocket | null>(null)
-  const wantColor = useRef(color)
-
-  // Ask the open socket for colors, or to stop. A new socket asks in its URL.
-  useEffect(() => {
-    wantColor.current = color
-    const ws = socket.current
-    if (ws && ws.readyState === WebSocket.OPEN)
-      ws.send(JSON.stringify({ type: "color", on: color }))
-  }, [color])
 
   useEffect(() => {
     if (!enabled) return
@@ -101,16 +90,12 @@ export function useLidarStream(
 
     const connect = () => {
       if (closed) return
-      const asked = wantColor.current
-      const query = `points=${points}${withMap ? "&map=1" : ""}${asked ? "&color=1" : ""}`
+      const query = `points=${points}${withMap ? "&map=1" : ""}`
       ws = new WebSocket(`${wsBaseUrl()}/api/lidar/ws?${query}`)
       ws.binaryType = "arraybuffer"
       const open = ws
       ws.onopen = () => {
         socket.current = open
-        // Switched while connecting.
-        if (wantColor.current !== asked)
-          open.send(JSON.stringify({ type: "color", on: wantColor.current }))
       }
       ws.onmessage = (event) => {
         if (event.data instanceof ArrayBuffer) {
@@ -159,8 +144,7 @@ export function useLidarStream(
               prev.state === next.state &&
               prev.error === next.error &&
               Math.abs(prev.pointsPerSecond - next.pointsPerSecond) < 5000 &&
-              (prev.mount === null) === (next.mount === null) &&
-              JSON.stringify(prev.color) === JSON.stringify(next.color)
+              (prev.mount === null) === (next.mount === null)
                 ? prev
                 : next
             )

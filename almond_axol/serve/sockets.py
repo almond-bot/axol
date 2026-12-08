@@ -181,27 +181,21 @@ async def lidar_socket(
     """Live lidar frames in the base frame (see :mod:`.lidar_link`).
 
     ``params``: ``points`` caps the points per frame (about 10 frames a
-    second); ``map`` adds the live map and the robot's pose on it; ``color``
-    colors the scans with the overhead camera (also switched by a ``color``
-    message). Values may be typed or query strings.
+    second); ``map`` adds the live map and the robot's pose on it. Values
+    may be typed or query strings. Other params and messages are ignored.
     """
     params = params or {}
     points = _param_int(params.get("points"))
     want_map = _param_bool(params.get("map", False))
-    color = _param_bool(params.get("color", False))
     await ws.accept()
-    sub = hub.subscribe(
-        DEFAULT_POINTS if points is None else points, map=want_map, color=color
-    )
+    sub = hub.subscribe(DEFAULT_POINTS if points is None else points, map=want_map)
 
     def on_text(text: str) -> None:
         try:
             message = json.loads(text)
         except ValueError:
             return
-        if isinstance(message, dict) and message.get("type") == "color":
-            hub.set_color(sub, message.get("on") is True)
-        elif want_map:
+        if want_map:
             # Nav replies go only to the client that asked.
             hub.command(message, sub)
 

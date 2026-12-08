@@ -34,24 +34,11 @@ Messages on the socket:
     {"type": "status", "state": "starting" | "streaming" | "error",
      "error": str | None, "shared": bool, "pointsPerSecond": float,
      "mount": {"x": .., "y": .., "z": .., "roll": .., "pitch": .., "yaw": ..},
-     "color": None | {"state": "waiting" | "live" | "unavailable",
-                      "message": str | None},
      "map": None | {"source": str | None, "updating": bool, "epoch": int,
                     "error": str | None, "state": str, "points": int,
                     "distance": float, "full": bool, "canSave": bool,
-                    "save": None | {...}}}
-
-A viewer that connects with ``?color=1``, or sends ``{"type": "color", "on":
-true}``, gets each scan colored by the overhead camera (:mod:`.lidar_color`),
-run while at least one viewer asks for it. Its scans come as::
-
-    b"LDC1" | seq u32 | n u32 | nc u32 | xyz int16[n*3] (mm)
-            | reflectivity u8[n] | rgb u8[nc*3]
-
-where the first ``nc`` points have a camera color (sRGB) and the rest have
-none. Without a camera image the scans keep coming, with ``nc`` = 0, and the
-status's ``color`` says why. ``{"type": "color", "on": false}`` goes back to
-plain ``LDR1`` scans.
+                    "save": None | {...},
+                    "found": None | {"name": str, "match": float}}}
 
 A viewer that connects with ``?map=1`` also gets the live map
 (:mod:`.lidar_map`), run while at least one such viewer is connected:
@@ -79,6 +66,15 @@ the updated saved map, for ``axol nav.run``). Saving an update switches back
 to driving on the saved map. The map is shared, so these change it for every
 viewer.
 
+A live map that nobody chose (the map starts live) looks for the saved map
+the robot is on: after its first second of scans, a thread searches each
+saved map (:func:`~almond_axol.nav.localization.find_map`), and on a good
+match the hub switches to localizing on that map, starting from where the
+match put the robot. The map status's ``"found"`` then names it. Choosing a
+map (``map-source``, live included) or resetting the map turns this off
+until the map stops.
+:meth:`LidarHub.delete_map` deletes a saved map that isn't in use.
+
 On a saved map, a running Jog session can drive the robot to goals
 (:attr:`LiveMap.nav <.lidar_map.LiveMap.nav>`, steering through
 :meth:`JogSession.set_autopilot <almond_axol.jog.session.JogSession.set_autopilot>`).
@@ -94,6 +90,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import shutil
 import struct
 import threading
 import time
@@ -105,7 +102,6 @@ import numpy as np
 from ..lidar.config import LidarConfig, LidarMount, config_path
 from ..lidar.stream import LidarFrame, LidarStream, StreamStats
 from ..scene import feed as scene_feed
-from .lidar_color import LidarColorizer
 from .lidar_map import LiveMap, encode_map_chunk
 from .nav_api import NavApi, _MapAutopilot  # noqa: F401 - imported from here too
 
@@ -113,8 +109,6 @@ _logger = logging.getLogger(__name__)
 
 MAGIC = b"LDR1"
 _HEADER = struct.Struct("<4sII")
-COLOR_MAGIC = b"LDC1"
-_COLOR_HEADER = struct.Struct("<4sIII")
 DEFAULT_POINTS = 12_000
 MAX_POINTS = 30_000
 MIN_POINTS = 1_000
@@ -154,49 +148,6 @@ def encode_frame(
     """Pack one base-frame frame into the binary message, thinned to ``max_points``."""
     xyz, refl = thin_frame(xyz_base, reflectivity, max_points)
     return _HEADER.pack(MAGIC, seq & 0xFFFFFFFF, len(xyz)) + _pack_points(xyz, refl)
-
-
-def encode_color_frame(
-    seq: int,
-    xyz: np.ndarray,
-    reflectivity: np.ndarray,
-    rgb: np.ndarray | None = None,
-    mask: np.ndarray | None = None,
-) -> bytes:
-    """Pack already-thinned points with camera colors (``LDC1``).
-
-    ``rgb`` is ``(n, 3)`` uint8 and ``mask`` says which points have a color;
-    those go first, so only their colors are sent. None for either: no
-    colors.
-    """
-    if rgb is None or mask is None or not mask.any():
-        order = np.arange(len(xyz))
-        colors = np.zeros((0, 3), np.uint8)
-    else:
-        order = np.concatenate([np.nonzero(mask)[0], np.nonzero(~mask)[0]])
-        colors = rgb[mask]
-    return (
-        _COLOR_HEADER.pack(COLOR_MAGIC, seq & 0xFFFFFFFF, len(xyz), len(colors))
-        + _pack_points(xyz[order], reflectivity[order])
-        + colors.astype(np.uint8).tobytes()
-    )
-
-
-def decode_color_frame(
-    buf: bytes,
-) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
-    """Inverse of :func:`encode_color_frame`: ``(seq, xyz, refl, rgb)``.
-
-    ``rgb`` holds the colors of the first ``len(rgb)`` points.
-    """
-    magic, seq, n, nc = _COLOR_HEADER.unpack_from(buf)
-    if magic != COLOR_MAGIC:
-        raise ValueError("not a colored lidar frame")
-    off = _COLOR_HEADER.size
-    xyz = np.frombuffer(buf, "<i2", n * 3, off).reshape(n, 3).astype(np.float32) / 1000
-    refl = np.frombuffer(buf, np.uint8, n, off + n * 6)
-    rgb = np.frombuffer(buf, np.uint8, nc * 3, off + n * 7).reshape(nc, 3)
-    return seq, xyz, refl, rgb
 
 
 def decode_frame(buf: bytes) -> tuple[int, np.ndarray, np.ndarray]:
@@ -391,8 +342,6 @@ class LidarSubscriber:
     queue: asyncio.Queue[Any] | None
     max_points: int
     map: bool = False
-    # Wants scans colored by the overhead camera.
-    color: bool = False
     # Needs the whole map before the next update.
     fresh: bool = True
 
@@ -422,6 +371,10 @@ def _map_error(exc: BaseException, source: str | None) -> str:
     return str(exc) or type(exc).__name__
 
 
+class MapInUseError(RuntimeError):
+    """The saved map can't be deleted: the robot is using it."""
+
+
 class LidarHub:
     """Reads the lidar on demand and fans frames out to viewers."""
 
@@ -433,7 +386,6 @@ class LidarHub:
         linger: float = LINGER_S,
         retry: float = RETRY_S,
         map_factory: Callable[..., LiveMap] = LiveMap,
-        colorizer_factory: Callable[[], LidarColorizer] = LidarColorizer,
         sim_stream_factory: Callable[..., Any] = SimLidarStream,
     ) -> None:
         self._load_config = load_config
@@ -442,9 +394,6 @@ class LidarHub:
         self._stream_source: SimLidarSource | None = None
         # The scan seq of the last map pose published to the scene feed.
         self._fed_seq: int | None = None
-        self._colorizer_factory = colorizer_factory
-        # Colors scans while a viewer asks for them (see .lidar_color).
-        self._colorizer: LidarColorizer | None = None
         self._stream_factory = stream_factory
         self._map_factory = map_factory
         self._linger = linger
@@ -480,6 +429,17 @@ class LidarHub:
         # A save the map thread should do, and how the last one went.
         self._map_save_request: tuple[str, bool] | None = None
         self._map_save: dict[str, Any] | None = None
+        # Finding the saved map the robot is on (see the module docs): on
+        # until someone chooses a map; the epoch it was tried for; the thread
+        # and its answer (epoch, match, odometry pose of the scans).
+        self._auto_match = True
+        self._match_tried: int | None = None
+        self._match_thread: threading.Thread | None = None
+        self._match_result: tuple[int, Any, np.ndarray] | None = None
+        # Where the next saved map should look for the robot first, and the
+        # map found automatically (shown in the status).
+        self._map_guess: Any = None
+        self._map_found: dict[str, Any] | None = None
         # Driving to goals on a saved map (see the module docs).
         self._nav = NavApi(lambda: _jog_session())
         self._obstacles_sent: int | None = None
@@ -491,14 +451,12 @@ class LidarHub:
         max_points: int = DEFAULT_POINTS,
         *,
         map: bool = False,
-        color: bool = False,
     ) -> LidarSubscriber:
         sub = LidarSubscriber(
             asyncio.get_running_loop(),
             asyncio.Queue(),
             int(min(max(max_points, MIN_POINTS), MAX_POINTS)),
             map=map,
-            color=color,
         )
         with self._lock:
             self._subs.append(sub)
@@ -569,26 +527,7 @@ class LidarHub:
         with self._lock:
             if sub in self._subs:
                 self._subs.remove(sub)
-        self._release_colors()
         self._wake.set()
-
-    def set_color(self, sub: LidarSubscriber, on: bool) -> None:
-        """Color this viewer's scans with the overhead camera, or stop."""
-        if sub.internal:
-            return
-        with self._lock:
-            sub.color = bool(on)
-        self._release_colors()
-        _offer(sub.queue, self.status(), droppable=False)
-
-    def _release_colors(self) -> None:
-        """Close the camera preview once no viewer wants colors."""
-        with self._lock:
-            if any(s.color for s in self._subs):
-                return
-            colorizer, self._colorizer = self._colorizer, None
-        if colorizer is not None:
-            colorizer.release()
 
     def command(self, message: Any, sub: LidarSubscriber | None = None) -> None:
         """A viewer's request to change the shared map (see the module docs).
@@ -611,10 +550,14 @@ class LidarHub:
                     map_path(source)
                 except ValueError:
                     return
+            # Someone chose a map: stop choosing one for them.
+            self._auto_match = False
             if source == self._map_source:
                 return
             self._map_source = source
             self._map_update = False
+            self._map_guess = None
+            self._map_found = None
         elif kind == "update-map":
             update = message.get("update") is True
             if update and self._map_source is None:
@@ -631,6 +574,9 @@ class LidarHub:
             return
         elif kind != "reset-map":
             return
+        else:
+            # A new map from here: leave it live.
+            self._auto_match = False
         self._map_rebuild = True
         self._map_wake.set()
 
@@ -727,18 +673,8 @@ class LidarHub:
             "shared": bool(stream is not None and stream.shared),
             "pointsPerSecond": pps,
             "mount": self._mount_json,
-            "color": self._color_status(),
             "map": self._map_status(),
         }
-
-    def _color_status(self) -> dict[str, Any] | None:
-        with self._lock:
-            if not any(s.color for s in self._subs):
-                return None
-            colorizer = self._colorizer
-        if colorizer is None:
-            return {"state": "waiting", "message": None}
-        return colorizer.status()
 
     def _map_status(self) -> dict[str, Any] | None:
         thread = self._map_thread
@@ -756,6 +692,7 @@ class LidarHub:
             "full": False,
             "canSave": False,
             "save": self._map_save,
+            "found": self._found_status(),
         }
         if live is not None:
             info.update(live.summary())
@@ -764,6 +701,41 @@ class LidarHub:
         elif self._map_error:
             info["state"] = "error"
         return info
+
+    def _found_status(self) -> dict[str, Any] | None:
+        found = self._map_found
+        if found is None or found.get("name") != self._map_source:
+            return None
+        return dict(found)
+
+    def delete_map(self, name: str) -> None:
+        """Delete saved map ``name``.
+
+        Raises ``ValueError`` for a name that isn't a map name,
+        ``FileNotFoundError`` when there is no such map and
+        ``MapInUseError`` for the map the live map localizes on, updates or
+        is saving to. The messages are for the operator.
+        """
+        from ..nav.mapping import list_maps, map_path
+
+        try:
+            path = map_path(name)
+        except ValueError:
+            raise ValueError("That isn't a map name.") from None
+        if name not in list_maps():
+            raise FileNotFoundError(f"There is no saved map named {name}.")
+        thread = self._map_thread
+        running = thread is not None and thread.is_alive()
+        saving = self._map_save_request
+        if (running and self._map_source == name) or (
+            saving is not None and saving[0] == name
+        ):
+            raise MapInUseError(
+                f"The robot is using the map {name}. "
+                "Choose Live map in the map list, then delete it."
+            )
+        shutil.rmtree(path)
+        _logger.info("deleted the saved map %s", name)
 
     def shutdown(self) -> None:
         self._closed = True
@@ -804,11 +776,7 @@ class LidarHub:
                 return
             cap = max(s.max_points for s in self._subs)
             mapping = any(s.map for s in self._subs)
-            plain = [s for s in self._subs if not s.color and not s.internal]
-            colored = [s for s in self._subs if s.color]
-            if colored and self._colorizer is None:
-                self._colorizer = self._colorizer_factory()
-            colorizer = self._colorizer
+            plain = [s for s in self._subs if not s.internal]
         rot, trans = self._mount[:3, :3], self._mount[:3, 3]
         xyz = frame.xyz @ rot.T.astype(np.float32) + trans.astype(np.float32)
         self._last_scan = (time.monotonic(), xyz)
@@ -817,16 +785,6 @@ class LidarHub:
         if plain:
             message = _HEADER.pack(MAGIC, self._seq & 0xFFFFFFFF, len(thin))
             self._broadcast(message + _pack_points(thin, refl), plain)
-        if colored and colorizer is not None:
-            colors = None
-            try:
-                colors = colorizer.color(thin, frame.stamp, frame.duration)
-            except Exception:  # noqa: BLE001 - the plain scan must keep going
-                _logger.exception("coloring the lidar scan failed")
-            rgb, mask = colors if colors is not None else (None, None)
-            self._broadcast(
-                encode_color_frame(self._seq, thin, refl, rgb, mask), colored
-            )
         if mapping:
             self._map_frame = (self._seq, frame)
             with self._lock:
@@ -888,10 +846,13 @@ class LidarHub:
                         continue
                     if self._nav_changed(live):
                         self._broadcast(self.status(), droppable=False)
+                    self._find_map(live)
                 self._send_map(live)
                 if self._map_save_request is not None:
                     self._do_save(live)
         finally:
+            self._match_result = None
+            self._auto_match = True
             self._drop_autopilot("Stopped: nobody is watching the map.")
             if self._map_save_request is not None:
                 self._do_save(None)
@@ -899,6 +860,86 @@ class LidarHub:
             self._map_error = None
             self._map_seq = None
             self._map_rebuild = True
+
+    def _find_map(self, live: LiveMap) -> None:
+        """On a live map nobody chose, find the saved map the robot is on
+        (see the module docs). Runs on the map thread; the search runs on its
+        own thread and its answer is taken here on a later frame."""
+        result, self._match_result = self._match_result, None
+        if result is not None:
+            self._take_match(live, *result)
+            return
+        if (
+            not self._auto_match
+            or self._map_source is not None
+            or self._match_tried == self._map_epoch
+            or (self._match_thread is not None and self._match_thread.is_alive())
+        ):
+            return
+        scans = getattr(live, "match_scans", lambda: None)()
+        if scans is None:
+            return
+        self._match_tried = self._map_epoch
+        # Loaded here, on the map thread, not first on the search's own.
+        from ..nav.localization import find_map, maps_by_use
+
+        names = maps_by_use()
+        if not names:
+            return
+        points, level, odom_pose = scans
+        epoch = self._map_epoch
+        mount = self._mount.copy()
+
+        def search() -> None:
+            try:
+                match = find_map(
+                    points,
+                    level,
+                    mount,
+                    names,
+                    stop=lambda: self._closed or epoch != self._map_epoch,
+                )
+            except Exception:  # noqa: BLE001 - keep the live map
+                _logger.exception("looking for a saved map failed")
+                return
+            self._match_result = (epoch, match, odom_pose)
+            self._map_wake.set()
+
+        self._match_thread = threading.Thread(
+            target=search, name="lidar-map-find", daemon=True
+        )
+        self._match_thread.start()
+
+    def _take_match(
+        self, live: LiveMap, epoch: int, match: Any, odom_pose: np.ndarray
+    ) -> None:
+        """Switch to the saved map the search found, if it still applies."""
+        if (
+            match is None
+            or epoch != self._map_epoch
+            or not self._auto_match
+            or self._map_source is not None
+            or self._map_save_request is not None
+        ):
+            return
+        from ..nav.geometry import inverse, pose2d
+
+        # Carry the match forward to where the robot is now.
+        now = getattr(live, "odom_pose", None)
+        pose = match.pose
+        if now is not None:
+            pose = pose @ inverse(odom_pose) @ now
+        _logger.info(
+            "the robot is on the saved map %s (match %.0f%%)",
+            match.name,
+            match.match * 100,
+        )
+        self._map_source = match.name
+        self._map_update = False
+        self._map_guess = pose2d(pose)
+        self._map_found = {"name": match.name, "match": round(match.match, 3)}
+        self._map_rebuild = True
+        self._map_wake.set()
 
     def _rebuild_map(self) -> None:
         self._map_rebuild = False
@@ -914,8 +955,11 @@ class LidarHub:
             for sub in self._subs:
                 sub.fresh = True
         source = self._map_source
+        guess, self._map_guess = self._map_guess, None
         try:
-            if self._map_update and source is not None:
+            if guess is not None and source is not None and not self._map_update:
+                self._map = self._map_factory(self._mount.copy(), source, guess=guess)
+            elif self._map_update and source is not None:
                 self._map = self._map_factory(self._mount.copy(), source, update=True)
             elif source is None and self._stream_source is not None:
                 # A simulated lidar: start the new map where the sim base is,
@@ -1031,10 +1075,6 @@ class LidarHub:
         finally:
             self._close_stream()
             self._state, self._error = "starting", None
-            with self._lock:
-                colorizer, self._colorizer = self._colorizer, None
-            if colorizer is not None:
-                colorizer.release()
 
     def _open(self) -> None:
         self._set_state("starting")
