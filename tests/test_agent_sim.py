@@ -40,7 +40,7 @@ SIDEWAYS = math.pi / 2
 LIFT = 0.08
 # A spot on the tabletop world's table (torso x, y) that the left arm can't
 # reach pointing straight down, but can with the fingers leaning forward.
-FAR_SPOT = (0.6, 0.25)
+FAR_SPOT = (0.55, 0.25)
 # The tabletop world's table top (m, world z).
 TABLE_TOP = 0.73
 
