@@ -7,6 +7,7 @@ through fake camera openers.
 
 from __future__ import annotations
 
+import gc
 import multiprocessing
 import threading
 import time
@@ -589,13 +590,20 @@ def test_relay_reports_its_pairs_in_the_ready_message() -> None:
     opened.depth_writer = writer
     opened.depth_meta = video_proc._depth_meta("overhead", SPEC, writer, "gst")
     conn = _Conn()
-    with (
-        patch.object(video_proc, "_open_camera_with_branches", return_value=opened),
-        patch("almond_axol.utils.affinity.pin_relay", return_value=True),
-        patch("almond_axol.utils.affinity.isolate_relay_cpu"),
-        patch("almond_axol.utils.affinity.prioritize_capture_threads"),
-    ):
-        video_proc._relay_main(conn, {"overhead": dict(SPEC)}, 30)
+    # The relay turns the garbage collector off for its process. Here that
+    # is the test worker, whose later tests expect it on.
+    collecting = gc.isenabled()
+    try:
+        with (
+            patch.object(video_proc, "_open_camera_with_branches", return_value=opened),
+            patch("almond_axol.utils.affinity.pin_relay", return_value=True),
+            patch("almond_axol.utils.affinity.isolate_relay_cpu"),
+            patch("almond_axol.utils.affinity.prioritize_capture_threads"),
+        ):
+            video_proc._relay_main(conn, {"overhead": dict(SPEC)}, 30)
+    finally:
+        if collecting:
+            gc.enable()
     ready = conn.sent[0]
     assert ready[0] == "ready" and len(ready) == 6
     (meta,) = ready[5]

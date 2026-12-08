@@ -1595,10 +1595,12 @@ def _free_port() -> int:
 def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
     """Start ``jog`` (Teleop) through serve: plan, execute, lift and drive."""
     import functools
+    import os
 
     from fastapi.testclient import TestClient
 
     from almond_axol import robot as robot_module
+    from almond_axol.utils import affinity
 
     # Free ports for the headset server and the sim viewer: the fixed ones
     # (8000, 8002) are reclaimed from whatever holds them, which must never
@@ -1606,6 +1608,10 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
     sim = functools.partial(robot_module.Sim, port=_free_port())
     with (
         patch.object(robot_module, "Sim", sim),
+        # Teleop refuses to start when the host denies its control thread
+        # SCHED_FIFO, as CI runners do; this is the documented way to run
+        # it without real-time scheduling.
+        patch.dict(os.environ, {affinity.ALLOW_CFS_CONTROL_ENV: "1"}),
         TestClient(_app(tmp_path)) as client,
     ):
         started = client.post(
@@ -1616,8 +1622,8 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
                     "sim": True,
                     "kinematics.robot_model": "mobile",
                     # The page waits for the headset's IK worker. Mink starts
-                    # in seconds; the JAX solver's first compile can take
-                    # minutes on a loaded CI runner without its cache.
+                    # in seconds; the JAX solver compiles first, which takes
+                    # over a minute without its cache.
                     "kinematics.backend": "mink",
                     "vr_server.port": _free_port(),
                 },
@@ -1626,8 +1632,15 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
         assert started.status_code == 200, started.text
         status = client.get("/api/op/status").json()
         assert status["session"]["command"] == "teleop"
+
+        def ready() -> bool:
+            # A Teleop that failed to start fails the test with its error.
+            session = client.get("/api/op/status").json().get("session") or {}
+            assert session.get("status") != "error", session.get("error")
+            return bool(client.get("/api/jog/state").json().get("ready"))
+
         try:
-            assert _wait(lambda: client.get("/api/jog/state").json().get("ready"), 240)
+            assert _wait(ready, 240)
             assert _wait(lambda: client.get("/api/jog/state").json().get("tips"), 60)
             state = client.get("/api/jog/state").json()
             assert state["mode"] == "sim" and state["lift"]["raised"] == 1.0
