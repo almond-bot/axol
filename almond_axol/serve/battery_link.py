@@ -104,6 +104,7 @@ class BatteryLink:
         pairing_path: str | Path | None = None,
         busy: Callable[[], bool] | None = None,
         jelly_present: Callable[[], bool] | None = None,
+        start: bool = True,
     ) -> None:
         self._pairing_path = pairing_path
         self._busy = busy or (lambda: False)
@@ -122,19 +123,38 @@ class BatteryLink:
         self._find_task: asyncio.Task[Any] | None = None
         # Polling pauses while the find test owns the radio.
         self._paused = False
-        self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(
-            target=self._loop.run_forever, name="axol-battery-link", daemon=True
-        )
-        self._thread.start()
-        self._poll_task = asyncio.run_coroutine_threadsafe(
-            self._poll_loop(), self._loop
-        )
-        self._auto_task = (
-            asyncio.run_coroutine_threadsafe(self._auto_loop(), self._loop)
-            if jelly_present is not None
-            else None
-        )
+        # The loop thread starts with start(): at construction by default, or
+        # from the app's startup (start=False), so an app that is built but
+        # never served (tests) leaves no thread behind.
+        self._start_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._poll_task: Any = None
+        self._auto_task: Any = None
+        self._stopped = False
+        if start:
+            self.start()
+
+    def start(self) -> asyncio.AbstractEventLoop:
+        """Start the loop thread, polling and automatic pairing (idempotent)."""
+        with self._start_lock:
+            if self._stopped:
+                raise RuntimeError("The battery link has shut down.")
+            if self._loop is not None:
+                return self._loop
+            loop = asyncio.new_event_loop()
+            self._thread = threading.Thread(
+                target=loop.run_forever, name="axol-battery-link", daemon=True
+            )
+            self._thread.start()
+            self._poll_task = asyncio.run_coroutine_threadsafe(self._poll_loop(), loop)
+            self._auto_task = (
+                asyncio.run_coroutine_threadsafe(self._auto_loop(), loop)
+                if self._jelly_present is not None
+                else None
+            )
+            self._loop = loop
+            return loop
 
     # -- public API (any thread) ----------------------------------------------
 
@@ -167,7 +187,7 @@ class BatteryLink:
 
     def scan(self) -> dict[str, Any]:
         """Every LiTime pack in range, with the paired ones marked."""
-        future = asyncio.run_coroutine_threadsafe(self._scan(), self._loop)
+        future = asyncio.run_coroutine_threadsafe(self._scan(), self.start())
         return future.result(timeout=_SCAN_S + 15.0)
 
     def start_find(self) -> dict[str, Any]:
@@ -185,14 +205,14 @@ class BatteryLink:
                 "progress": 0.0,
                 "startedAt": time.time(),
             }
-        asyncio.run_coroutine_threadsafe(self._start_find_task(), self._loop).result(
+        asyncio.run_coroutine_threadsafe(self._start_find_task(), self.start()).result(
             5.0
         )
         return self.status()
 
     def cancel_find(self) -> dict[str, Any]:
         task = self._find_task
-        if task is not None and not task.done():
+        if task is not None and not task.done() and self._loop is not None:
             self._loop.call_soon_threadsafe(task.cancel)
         return self.status()
 
@@ -212,7 +232,7 @@ class BatteryLink:
                 f"A robot has one or two battery packs, not {len(entries)}."
             )
         asyncio.run_coroutine_threadsafe(
-            self._set_pairing(entries, auto_find=True), self._loop
+            self._set_pairing(entries, auto_find=True), self.start()
         ).result(30.0)
         return self.status()
 
@@ -232,11 +252,17 @@ class BatteryLink:
                     s.pack for s in self._packs.values() if s.pack.address != target
                 ]
         asyncio.run_coroutine_threadsafe(
-            self._set_pairing(keep, auto_find=auto_find), self._loop
+            self._set_pairing(keep, auto_find=auto_find), self.start()
         ).result(30.0)
         return self.status()
 
     def shutdown(self) -> None:
+        with self._start_lock:
+            self._stopped = True
+            loop = self._loop
+        if loop is None:
+            return
+
         async def stop() -> None:
             self._poll_task.cancel()
             if self._auto_task is not None:
@@ -248,11 +274,11 @@ class BatteryLink:
                 await self._drop(state)
 
         try:
-            asyncio.run_coroutine_threadsafe(stop(), self._loop).result(15.0)
+            asyncio.run_coroutine_threadsafe(stop(), loop).result(15.0)
         except Exception as exc:  # noqa: BLE001 - shutting down regardless
             _logger.debug("battery link shutdown: %s", exc)
         finally:
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            loop.call_soon_threadsafe(loop.stop)
 
     # -- helpers ----------------------------------------------------------------
 
@@ -285,16 +311,15 @@ class BatteryLink:
     # -- loop side -----------------------------------------------------------------
 
     async def _poll_loop(self) -> None:
+        loop = asyncio.get_running_loop()
         while True:
-            start = self._loop.time()
+            start = loop.time()
             if not self._paused:
                 for state in list(self._packs.values()):
                     if self._paused:
                         break
                     await self._poll_one(state)
-            await asyncio.sleep(
-                max(0.2, _POLL_INTERVAL_S - (self._loop.time() - start))
-            )
+            await asyncio.sleep(max(0.2, _POLL_INTERVAL_S - (loop.time() - start)))
 
     async def _poll_one(self, state: _PackState) -> None:
         now = time.monotonic()
@@ -356,9 +381,17 @@ class BatteryLink:
             await client.disconnect()
 
     async def _set_pairing(
-        self, entries: list[PairedPack], *, auto_find: bool | None = None
+        self,
+        entries: list[PairedPack],
+        *,
+        auto_find: bool | None = None,
+        find_fields: dict[str, Any] | None = None,
     ) -> None:
-        """Replace the paired packs; ``auto_find`` None keeps the current switch."""
+        """Replace the paired packs; ``auto_find`` None keeps the current switch.
+
+        ``find_fields`` update the find-test status under the same lock, so
+        no status shows the new packs without them.
+        """
         wanted = {p.address: p for p in entries}
         for address, state in list(self._packs.items()):
             if address not in wanted:
@@ -375,6 +408,8 @@ class BatteryLink:
                 packs=list(wanted.values()),
                 auto_find=self._pairing.auto_find if auto_find is None else auto_find,
             )
+            if find_fields:
+                self._find.update(find_fields)
         await asyncio.to_thread(self._pairing.save, self._pairing_path)
 
     async def _scan(self) -> dict[str, Any]:
@@ -484,8 +519,7 @@ class BatteryLink:
         ]
         if matched and len(matched) <= MAX_PACKS and len(union) <= MAX_PACKS:
             if len(union) > len(current):
-                await self._set_pairing(union)
-                self._set_find(autoPaired=True)
+                await self._set_pairing(union, find_fields={"autoPaired": True})
                 _logger.info(
                     "Jelly battery packs: paired %s",
                     ", ".join(p.label for p in union),
