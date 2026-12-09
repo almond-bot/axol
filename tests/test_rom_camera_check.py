@@ -252,6 +252,22 @@ class StartTest(unittest.TestCase):
             self.assertFalse(check.start())
         self.assertIn("couldn't restart the camera service", out[-1])
 
+    def test_a_stop_during_the_service_restart_streams_nothing(self) -> None:
+        devices = [{"serial": A, "kind": "mono", "model": "ZED_XONE_GS"}]
+        check, out = self._check(list_devices=lambda: devices)
+        # The panel's Stop lands while start() is restarting the camera service.
+        check._restart_service = lambda: check.finish()
+        with (
+            patch.object(sc.shutil, "which", return_value="/usr/bin/gst-launch-1.0"),
+            patch.object(sc, "_element_installed", return_value=True),
+            patch.object(sc, "_spawn") as spawn,
+        ):
+            self.assertFalse(check.start())
+        spawn.assert_not_called()
+        self.assertFalse(check.running)
+        self.assertIsNone(check.finish())
+        self.assertIn("stopped before the cameras started streaming", out[-1])
+
     def test_missing_source_element(self) -> None:
         devices = [{"serial": A, "kind": "mono", "model": "ZED_XONE_GS"}]
         check, out = self._check(list_devices=lambda: devices)

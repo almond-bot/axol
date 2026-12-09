@@ -79,6 +79,7 @@ WARMUP_S = 6.0
 _STOP_WAIT_S = 1.5
 # Watchdog check interval.
 _TICK_S = 1.0
+_STOPPED_EARLY = "the test stopped before the cameras started streaming."
 
 _FPS_RE = re.compile(
     r"GstFPSDisplaySink:cam(?P<serial>\d+): last-message = rendered: "
@@ -392,7 +393,8 @@ def format_report(state: StreamState, ended: float) -> list[str]:
             stops_by_camera[serial] += 1
     for serial, cam in sorted(state.cameras.items()):
         device = state.devices.get(serial)
-        name = f"{serial} ({_kind_name(cam.kind)}" + (f", {device})" if device else ")")
+        where = f", {device}" if device else ""
+        name = f"{serial} ({_kind_name(cam.kind)}{where})"
         lowest = (
             f"lowest {cam.lowest_fps:.0f} fps"
             if cam.lowest_fps is not None
@@ -585,12 +587,14 @@ class CameraStreamCheck:
         """Stop streaming, print and save the report, and return its lines.
 
         Idempotent: later calls return the first report without printing it
-        again. Returns None when the check never started.
+        again. Returns None when the check never started. A call while
+        :meth:`start` is still running (a stop during the camera service
+        restart) makes ``start`` give up without streaming.
         """
         with self._lock:
+            self._stopping.set()
             if self._report is not None or self._state is None:
                 return self._report
-            self._stopping.set()
             pipeline, kernel = self._pipeline, self._kernel
             self._pipeline = self._kernel = None
         if pipeline is not None:
@@ -629,6 +633,8 @@ class CameraStreamCheck:
             restart()
         except Exception as exc:  # noqa: BLE001 - report and carry on without it
             return f"couldn't restart the camera service ({exc})."
+        if self._stopping.is_set():
+            return _STOPPED_EARLY
         list_devices = self._list_devices
         if list_devices is None:
             from ...zed.devices import list_zed_devices
@@ -640,6 +646,8 @@ class CameraStreamCheck:
             return "the ZED SDK isn't installed. Run `axol zed.install`."
         except Exception as exc:  # noqa: BLE001
             return f"couldn't list the cameras ({exc})."
+        if self._stopping.is_set():
+            return _STOPPED_EARLY
         if not devices:
             return "no cameras found."
         cameras = [(int(d["serial"]), str(d["kind"])) for d in devices]
@@ -652,13 +660,16 @@ class CameraStreamCheck:
                 )
         self._cameras = cameras
         self._restart_service = restart
-        now = time.time()
         with self._lock:
-            self._state = StreamState(cameras, started=now)
-        self._watchdog = threading.Thread(
-            target=self._watch, name="camera-check", daemon=True
-        )
-        self._watchdog.start()
+            # Checked under the lock finish() takes, so a stop either lands
+            # before this (no stream starts) or after (finish stops it).
+            if self._stopping.is_set():
+                return _STOPPED_EARLY
+            self._state = StreamState(cameras, started=time.time())
+            self._watchdog = threading.Thread(
+                target=self._watch, name="camera-check", daemon=True
+            )
+            self._watchdog.start()
         return None
 
     def _start_kernel_log(self) -> None:
