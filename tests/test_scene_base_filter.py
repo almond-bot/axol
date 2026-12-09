@@ -174,3 +174,36 @@ def test_the_live_pose_follows_the_odometry_and_stops_when_the_base_stops() -> N
         odom(i * 0.05, 1.0)
     later = h.base_predict(2.3)
     assert later is not None and abs(later.T_world_base[0, 3] - 1.0) < 0.005
+
+
+def test_a_turn_moves_the_live_pose_every_frame_between_odometry_batches() -> None:
+    # Measured on a Jelly: odometry at 20 Hz reaches the scene in batches
+    # every 0.1 s, frames come at 15 Hz soon after capture. A frame newer
+    # than the last batch's samples must not stop, and the next one jump.
+    h = RobotHistory()
+    seq = 0
+    rate = math.radians(60.0)
+    odom_t = [i * 0.05 for i in range(80)]
+    lidar_t = [i * 0.1 for i in range(40)]
+    sent_odom = sent_lidar = 0
+    yaws = []
+    for k in range(30, 50):
+        t_frame = k / 15.0
+        now = t_frame + 0.03
+        batch = math.floor(now / 0.1) * 0.1  # the last forwarded batch
+        while sent_odom < len(odom_t) and odom_t[sent_odom] <= batch:
+            seq += 1
+            t = odom_t[sent_odom]
+            h.add_base(_sample(seq, t, _odom(0.0, 0.0, rate * t), "odometry", 0))
+            sent_odom += 1
+        while sent_lidar < len(lidar_t) and lidar_t[sent_lidar] + 0.15 <= batch:
+            seq += 1
+            t = lidar_t[sent_lidar]
+            h.add_base(_sample(seq, t, _odom(0.0, 0.0, rate * t), "lidar"))
+            sent_lidar += 1
+        state = h.base_predict(t_frame)
+        assert state is not None
+        T = state.T_world_base
+        yaws.append(math.atan2(T[1, 0], T[0, 0]))
+    steps = np.degrees(np.diff(np.unwrap(yaws)))
+    assert np.allclose(steps, 4.0, atol=0.3), steps

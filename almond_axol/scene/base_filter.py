@@ -107,7 +107,24 @@ class BasePoseFilter:
         if not odom or t < odom[0][0] or t > odom[-1][0] + ODOM_STALE_S:
             return None
         if t >= odom[-1][0]:
-            return np.array(odom[-1][1:])
+            # Past the newest sample (samples reach the scene in batches,
+            # about 10 a second): carry on at the newest sample's rate, so a
+            # frame between batches doesn't stop and the next one jump.
+            b = odom[-1]
+            if len(odom) < 2 or t == b[0]:
+                return np.array(b[1:])
+            a = odom[-2]
+            dt = b[0] - a[0]
+            if dt <= 0.0 or dt > ODOM_STALE_S:
+                return np.array(b[1:])
+            f = (t - b[0]) / dt
+            return np.array(
+                [
+                    b[1] + (b[1] - a[1]) * f,
+                    b[2] + (b[2] - a[2]) * f,
+                    b[3] + float(_wrap(b[3] - a[3])) * f,
+                ]
+            )
         i = bisect.bisect_left(odom, (t,))
         if i == 0 or odom[i][0] == t:
             return np.array(odom[i][1:])
