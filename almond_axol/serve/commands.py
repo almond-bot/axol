@@ -611,13 +611,17 @@ COMMANDS: dict[str, CommandDef] = {
         "diag.arm-cycle",
         "Arm cycle",
         "Sweep every joint through its full range of motion in a loop, for 1 hour by "
-        "default, and record telemetry for the dashboard.",
+        "default, and record telemetry for the dashboard. Streams every camera during "
+        "the test and reports any camera that stops.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..diagnostics.rom.enable"),
         requires_hardware=True,
         drives_motors=True,
         section="test",
+        # The camera check streams every camera for the whole run, so camera
+        # preview, detection and service restarts wait until it exits.
+        uses_cameras=True,
     ),
     "diag.arm-cycle-release": CommandDef(
         "diag.arm-cycle-release",

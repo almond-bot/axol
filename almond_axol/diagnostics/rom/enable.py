@@ -72,6 +72,13 @@ positions and torques are captured to a CSV under
 ``~/.almond/diagnostics/captures`` for the diagnostics dashboard;
 ``--no-capture`` disables that.
 
+The test also checks the cameras, unless ``--no-camera-check`` is given: it
+restarts the camera service, streams every connected camera for the whole run
+(:mod:`almond_axol.diagnostics.zed.stream_check`), and prints a camera report
+when the test ends, however it ends. A GMSL cable pinched or pulled at a wrist
+stops the stream only at some poses, so the report tags each stop with the
+sweep that was running.
+
 Run via the CLI or directly:
     axol diag.arm-cycle
     uv run -m almond_axol.diagnostics.rom.enable
@@ -84,9 +91,9 @@ import asyncio
 import math
 import sys
 import time
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
 
@@ -113,6 +120,9 @@ from ...robot.gravity import MAX_PAYLOAD_KG
 from ...rt import Axol, Mantis
 from ...settings import resolve_gripper
 from ..telemetry_log import TelemetryCsvLogger
+
+if TYPE_CHECKING:
+    from ..zed.stream_check import CameraStreamCheck
 
 CONTROL_RATE_HZ = 100.0  # Hz
 
@@ -729,6 +739,7 @@ async def run_rom_cycle(
     run_left: bool = True,
     run_right: bool = True,
     sweep_gripper: bool = False,
+    on_step: Callable[[str], None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sweep the selected joints through their ranges on the selected arms.
 
@@ -741,8 +752,16 @@ async def run_rom_cycle(
     When ``sweep_gripper`` is set the gripper is cycled through its full
     open↔close range at the end (holding nothing). This is left off for a
     grasp run, where the gripper is instead clamped on the item.
+
+    ``on_step`` is called with a short label (``"WRIST 2 (right)"``) as each
+    sweep starts, so the camera check can say what the arms were doing when a
+    camera stopped.
     """
     arm_sel = "both" if run_left and run_right else ("left" if run_left else "right")
+
+    def mark(label: str) -> None:
+        if on_step is not None:
+            on_step(f"{label} ({arm_sel})")
 
     async def step(
         joint: Joint,
@@ -773,6 +792,7 @@ async def run_rom_cycle(
             f"  SHOULDER_1  ({arm_sel}, mirrored)  "
             f"[{round(s1_left_high, 3)}, {round(s1_left_low, 3)}] → 0"
         )
+        mark("SHOULDER 1")
         for value in (s1_left_high, s1_left_low, 0.0):
             await step(Joint.SHOULDER_1, value, -value)
 
@@ -782,6 +802,7 @@ async def run_rom_cycle(
         print(
             f"  SHOULDER_2  ({arm_sel})  → [{round(left_low, 3)}, {round(right_high, 3)}] → 0"
         )
+        mark("SHOULDER 2")
         await step(Joint.SHOULDER_2, left_low, right_high)
         await step(Joint.SHOULDER_2, 0.0, 0.0)
 
@@ -794,6 +815,7 @@ async def run_rom_cycle(
                 f"  SHOULDER_3 pre-pose: arms forward "
                 f"{round(math.degrees(SHOULDER_PRE_POSE_ANGLE), 1)}°"
             )
+            mark("SHOULDER 3 pre-pose")
             await step(
                 Joint.SHOULDER_1,
                 -SHOULDER_PRE_POSE_ANGLE,
@@ -804,6 +826,7 @@ async def run_rom_cycle(
         print(f"  SHOULDER_3  ({arm_sel} fwd)  [{round(low, 3)}, {round(high, 3)}] → 0")
         shoulder3_left_low = low if shoulder3_mirror else -low
         shoulder3_left_high = high if shoulder3_mirror else -high
+        mark("SHOULDER 3")
         await step(Joint.SHOULDER_3, shoulder3_left_low, -low)
         await step(Joint.SHOULDER_3, shoulder3_left_high, -high)
         await step(Joint.SHOULDER_3, 0.0, 0.0)
@@ -817,6 +840,7 @@ async def run_rom_cycle(
             f"  ELBOW       ({arm_sel})  "
             f"[{round(elbow_right_low, 3)}, {round(elbow_left_high, 3)}] → 0"
         )
+        mark("ELBOW")
         await step(Joint.ELBOW, elbow_left_high, elbow_right_low)
         await step(Joint.ELBOW, 0.0, 0.0)
 
@@ -828,11 +852,13 @@ async def run_rom_cycle(
     elbow_prepose = Joint.ELBOW in present and bool(wrist_joints)
     if elbow_prepose:
         print("  Pre-pose: elbows at 90°")
+        mark("elbows to 90°")
         await step(Joint.ELBOW, +WRIST_TEST_ELBOW_ANGLE, -WRIST_TEST_ELBOW_ANGLE)
 
     for wrist in wrist_joints:
         low, high = LIMITS[wrist]
         label = f"{wrist.value.replace('_', ' ').upper():<11} ({arm_sel})"
+        mark(wrist.value.replace("_", " ").upper())
         left_q, right_q = await sweep_joint_range(
             robot,
             left_q,
@@ -846,6 +872,7 @@ async def run_rom_cycle(
         )
 
     if elbow_prepose:
+        mark("elbows back")
         await step(Joint.ELBOW, 0.0, 0.0)
 
     # Gripper full range of motion (normalized 1 = open, 0 = closed). Only when
@@ -853,6 +880,7 @@ async def run_rom_cycle(
     # so closing on nothing simply drives gently to the closed stop.
     if sweep_gripper and Joint.GRIPPER in present:
         print(f"  GRIPPER     ({arm_sel})  open ↔ close")
+        mark("GRIPPER")
         await step(Joint.GRIPPER, 0.0, 0.0)
         await step(Joint.GRIPPER, 1.0, 1.0)
 
@@ -933,9 +961,62 @@ async def run_axol(
     target: str = "axol",
     payload_kg: float = DEFAULT_PAYLOAD_KG,
     duration_min: float = DEFAULT_DURATION_MIN,
+    camera_check: bool = False,
+) -> None:
+    """Run the ROM soak; with ``camera_check``, stream the cameras throughout.
+
+    The camera report is printed on every way out: the soak finishing, a stop
+    (Ctrl-C, or the control panel's SIGINT), and any error. The normal and
+    interrupted paths report before returning home, so the panel's stop grace
+    period never cuts the report off.
+    """
+    cameras = None
+    if camera_check:
+        from ..zed.stream_check import CameraStreamCheck
+
+        cameras = CameraStreamCheck()
+    try:
+        await _run_axol(
+            present=present,
+            no_left=no_left,
+            no_right=no_right,
+            web_prompts=web_prompts,
+            capture=capture,
+            left_channel=left_channel,
+            right_channel=right_channel,
+            target=target,
+            payload_kg=payload_kg,
+            duration_min=duration_min,
+            cameras=cameras,
+        )
+    finally:
+        if cameras is not None:
+            await asyncio.to_thread(cameras.finish)
+
+
+async def _run_axol(
+    present: set[Joint],
+    no_left: bool,
+    no_right: bool,
+    web_prompts: bool,
+    capture: bool,
+    left_channel: str,
+    right_channel: str,
+    target: str,
+    payload_kg: float,
+    duration_min: float,
+    cameras: "CameraStreamCheck | None",
 ) -> None:
     run_left = not no_left
     run_right = not no_right
+
+    def note(label: str) -> None:
+        if cameras is not None:
+            cameras.note_step(label)
+
+    async def report_cameras() -> None:
+        if cameras is not None:
+            await asyncio.to_thread(cameras.finish)
 
     print(f"=== ROM TEST — {target.upper()} ===")
     print("Make sure the area is clear.")
@@ -950,6 +1031,9 @@ async def run_axol(
         else ", ".join(j.value for j in Joint if j in present)
     )
     print(f"Running {arms_desc}  |  joints: {joints_desc}\n")
+    if cameras is not None:
+        await asyncio.to_thread(cameras.start)
+        note("getting ready")
 
     # The gripper type comes from the robot's settings, like every other
     # command (rom.disable included): it sets the close direction and stroke
@@ -1145,6 +1229,7 @@ async def run_axol(
                     else "runs until stopped"
                 )
                 print(f"\n--- Cycle {cycle}  ({left}) ---")
+                note(f"cycle {cycle}, starting")
 
                 left_q, right_q = home_with_grippers_closed()
 
@@ -1160,10 +1245,12 @@ async def run_axol(
                     run_left=run_left,
                     run_right=run_right,
                     sweep_gripper=sweep_gripper,
+                    on_step=lambda label, c=cycle: note(f"cycle {c}, {label}"),
                 )
 
                 print(f"\nCycle {cycle} complete.")
                 if time.monotonic() < deadline:
+                    note(f"cycle {cycle}, pause between cycles")
                     print(f"Waiting {CYCLE_PAUSE}s ...")
                     await hold_pose(robot, left_q, right_q, CYCLE_PAUSE)
             return left_q, right_q, cycle
@@ -1177,6 +1264,7 @@ async def run_axol(
 
         print(f"\n2-hour soak complete — {cycle} cycle(s) finished.")
 
+        await report_cameras()
         print("Returning to home position ...")
         home_left, home_right = home_with_grippers_closed()
         left_q, right_q = await sweep_to_target(
@@ -1195,6 +1283,7 @@ async def run_axol(
         keep_enabled = grasp
 
     except (KeyboardInterrupt, asyncio.CancelledError):
+        await report_cameras()
         if robot.limp is not None:
             print(f"\nInterrupted — core is limp ({robot.limp}); not moving.")
         else:
@@ -1305,6 +1394,13 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Skip writing the telemetry CSV capture for the dashboard.",
     )
+    parser.add_argument(
+        "--no-camera-check",
+        action="store_true",
+        help="Don't stream the cameras during the test. By default the test "
+        "restarts the camera service, streams every connected camera while "
+        "the arms move, and reports any camera that stops.",
+    )
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -1347,6 +1443,7 @@ def run_cli(args: argparse.Namespace) -> None:
             target=args.target,
             payload_kg=check_payload_kg(args.payload_kg),
             duration_min=args.duration,
+            camera_check=not args.no_camera_check,
         )
     )
 

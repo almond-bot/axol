@@ -19,6 +19,7 @@ axol diag.arm-cycle --no-right                          # left arm only
 axol diag.arm-cycle --joints wrist_1,wrist_2,wrist_3    # sweep only these joints
 axol diag.arm-cycle --web-prompts                       # dashboard-driven prompts
 axol diag.arm-cycle --no-capture                        # skip the telemetry CSV
+axol diag.arm-cycle --no-camera-check                   # don't stream the cameras
 axol diag.arm-cycle --payload-kg 3                      # each gripper holds a 3 kg item
 axol diag.arm-cycle --no-right --left-channel can0      # one arm on a non-hub CAN adapter
 axol diag.arm-cycle --target mantis                     # both Mantis grippers
@@ -34,6 +35,26 @@ axol diag.arm-cycle --target mantis                     # both Mantis grippers
 | `--left-channel IFACE` / `--right-channel IFACE` | CAN interface for each side (default: set by `--target`). With a single-channel adapter, combine an override with `--no-left` or `--no-right`. |
 | `--web-prompts` | Show each hands-on gripper step as a **Continue** button in the dashboard instead of a terminal prompt. The dashboard sets this for you. |
 | `--no-capture` | Don't save the telemetry CSV |
+| `--no-camera-check` | Don't stream the cameras during the test. See below. |
+
+## Camera check
+
+The test also checks the cameras while the arms move. A camera cable that is pinched or pulled at a wrist can drop the camera at some poses only, and a check on a still robot doesn't catch that.
+
+1. Before the arms move, the test restarts the camera service and finds every connected camera.
+2. It streams all of them at 1920x1200 and 60 fps for the whole test.
+3. When a camera stops sending frames for 10 seconds, the test restarts the camera service and starts the stream again. The arms keep moving.
+
+When the test ends, it prints a camera report. This happens when the time is up, when you press **Stop** or Ctrl-C, and when the test stops on an error. The report lists:
+
+- each camera's frame count and lowest frame rate,
+- each time the stream stopped, which camera stopped first, which joint was sweeping, and how long the camera took to come back,
+- 2-second windows below 54 fps,
+- camera errors from the kernel log, such as `GAIN control error` or a camera IMU `I/O error`.
+
+The report is also saved as `cameras_<time>.txt` under `~/.almond/diagnostics/captures`. If no cameras are found, the test runs without the check and says so. While the test runs, the control panel's camera preview and camera detection wait until it ends.
+
+If a camera stops at the same sweep in every cycle, check that arm's camera cable at that joint. The 5-second [`diag.zed-cable`](/cli/diag-zed-cable) check tests one camera on a still robot.
 
 ## Testing part of an arm
 
