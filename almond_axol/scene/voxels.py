@@ -7,18 +7,25 @@ its occupied cells, as parallel arrays sorted by cell index:
 
 ``idx``  u16  cell index ``x + 32y + 1024z``
 ``rgb``  u8x3 running-average color (weight capped at ``RGB_WEIGHT_CAP``)
-``hits`` u8   confidence: +1 per observation, capped at ``HITS_MAX``
+``hits`` u8   confidence: ``HIT_STEP`` per observation, capped at
+             ``HITS_MAX`` (low 7 bits); the top bit (``SHOWN``) marks a
+             confirmed cell
 ``seen`` u16  whole seconds since the session started, last observed
 
 :meth:`ChunkedScene.integrate` fuses one depth frame:
 
-1. **Carve.** Occupied cells inside the camera's view that lie more than
-   ``max(CARVE_MARGIN_M, CARVE_MARGIN_FRAC * depth)`` in front of the measured
-   surface lose ``CARVE_STEP`` hits; a cell at 0 is removed. The comparison
-   uses the nearest depth in each block of a ~160 x 100 grid, so only space
-   the camera saw through is cleared. Pixels without depth clear nothing.
+1. **Carve.** Occupied cells inside the camera's view that lie more than a
+   margin in front of the measured surface lose ``CARVE_STEP`` hits, and
+   ``CARVE_STRONG`` past twice the margin; a cell at 0 is removed. The margin
+   is the larger of ``CARVE_MARGIN_M``, ``CARVE_MARGIN_FRAC * depth`` and
+   ``CARVE_NOISE * depth**2``: stereo depth error grows with the square of
+   the distance, and a narrower margin lets far surfaces carve themselves.
+   The comparison uses the nearest depth in each block of a ~160 x 100 grid,
+   so only space the camera saw through is cleared. Pixels without depth
+   clear nothing.
    This is how new data replaces old: a moved object's old cells fade within
-   a few frames of looking at where it was.
+   a few frames of looking at where it was, while a cell needs many frames of
+   marginal misses (noise) to go.
 2. **Insert.** Depth pixels in ``[min_range, max_range]`` add a hit and their
    color to their cell. Where pixels are much finer than the cells (near the
    camera), only every 2nd, 4th or 8th pixel each way is used, still
@@ -26,9 +33,21 @@ its occupied cells, as parallel arrays sorted by cell index:
    pixel is (:func:`insert_thresholds`). That bounds the cost of a large map
    without losing a cell the full map would fill.
 
+**Shown cells.** A cell is created by a single depth sample, and depth noise
+near a surface creates and carves such cells every frame. Only confirmed
+cells are sent to viewers: a cell is shown once it reaches ``SHOW_HITS`` hits
+and stays shown until carving removes it, so noise never flickers in and out
+of the view. A cell not yet shown that no sample hits for ``UNCONFIRMED_S``
+is dropped: carving can't reach behind a surface, where stray samples would
+otherwise pile up hits until they show.
+
 Each changed chunk takes a new version (a scene-wide counter) and goes into
-the dirty set that :meth:`ChunkedScene.take_dirty` drains. Past
-``max_voxels``, the least recently changed chunks are evicted (reported as
+the dirty set that :meth:`ChunkedScene.take_dirty` drains.
+:meth:`ChunkedScene.encode_update` turns a dirty chunk into a message only
+when what viewers see of it changed: shown cells added or removed, colors
+moved past ``RESEND_RGB``, or ``RESEND_SEEN_S`` since it was last sent (so its
+age stays fresh). A parked camera otherwise touches every chunk in view each
+frame. Past ``max_voxels``, the least recently changed chunks are evicted (reported as
 deleted). Picking (:meth:`ChunkedScene.pick`) marches a ray through the
 occupied cells and fits a normal to the cells around the hit.
 
@@ -62,11 +81,28 @@ from .protocol import (
 )
 from .types import PickHit
 
-HITS_MAX = 8
+HITS_MAX = 16
+HIT_STEP = 2
+SHOW_HITS = 6
+SHOWN = 0x80
+_LOW = 0x7F
+UNCONFIRMED_S = 2
+# A chunk is sent again when a shown cell's color moved this much (mean, max,
+# 0-255) or this long after it was last sent (s): the panel's "Live" scene age
+# hides cells not seen for 5 s.
+RESEND_RGB = (2.0, 16)
+RESEND_SEEN_S = 3
 RGB_WEIGHT_CAP = 8
-CARVE_STEP = 2
+# Hits a cell loses when the camera sees past it: a little when just past
+# the noise margin (noise does that now and then), a lot when well past it
+# (an object moved away).
+CARVE_STEP = 1
+CARVE_STRONG = 4
 CARVE_MARGIN_M = 0.03
 CARVE_MARGIN_FRAC = 0.02
+# Stereo depth error grows with the square of the distance: on the head
+# camera's neural depth, 99 % of samples fall within this times depth^2 (m).
+CARVE_NOISE = 0.025
 MAX_VOXELS = 2_000_000
 CARVE_RAYS = (160, 100)
 # Samples kept along each side of a cell where the pixels are finer than that.
@@ -209,15 +245,23 @@ class ChunkedScene:
         max_voxels: int = MAX_VOXELS,
         hits_max: int = HITS_MAX,
         carve_step: int = CARVE_STEP,
+        carve_strong: int = CARVE_STRONG,
         carve_rays: tuple[int, int] = CARVE_RAYS,
         insert_per_cell: float | None = INSERT_PER_CELL,
         carve_margin: float = CARVE_MARGIN_M,
         epoch: int = 1,
+        show_hits: int = SHOW_HITS,
+        hit_step: int = HIT_STEP,
+        carve_noise: float = CARVE_NOISE,
     ) -> None:
         self.voxel = float(voxel)
+        self.show_hits = int(show_hits)
+        self.hit_step = int(hit_step)
+        self.carve_noise = float(carve_noise)
         self.max_voxels = int(max_voxels)
         self.hits_max = int(hits_max)
         self.carve_step = int(carve_step)
+        self.carve_strong = max(int(carve_strong), self.carve_step)
         self.carve_margin = float(carve_margin)
         self.carve_rays = carve_rays
         self.insert_per_cell = insert_per_cell
@@ -229,6 +273,11 @@ class ChunkedScene:
         self._deleted: set[tuple[int, int, int]] = set()
         self._voxels = 0
         self._cache: dict[tuple[tuple[int, int, int], int], tuple[int, bytes]] = {}
+        # What viewers were last sent per (chunk, lod): (idx, rgb, newest seen).
+        self._sent: dict[
+            tuple[tuple[int, int, int], int], tuple[np.ndarray, np.ndarray, int]
+        ] = {}
+        self._expired_at = -1
 
     # -- bookkeeping -----------------------------------------------------------
 
@@ -257,6 +306,7 @@ class ChunkedScene:
         self._dirty.clear()
         self._deleted.clear()
         self._cache.clear()
+        self._sent.clear()
         self._voxels = 0
         if new_epoch:
             self.epoch += 1
@@ -276,6 +326,30 @@ class ChunkedScene:
         self._version += 1
         self._dirty.discard(key)
         self._deleted.add(key)
+
+    def _expire_unconfirmed(self, seen: int) -> int:
+        """Drop cells not yet shown that nothing hit for ``UNCONFIRMED_S``."""
+        cutoff = seen - UNCONFIRMED_S
+        if cutoff < 0:
+            return 0
+        dropped = 0
+        for key, chunk in list(self._chunks.items()):
+            if chunk.touched < cutoff - 1:
+                continue  # checked when it was last changed
+            drop = ((chunk.hits & SHOWN) == 0) & (chunk.seen.astype(np.int32) <= cutoff)
+            n = int(drop.sum())
+            if not n:
+                continue
+            keep = ~drop
+            chunk.idx, chunk.rgb = chunk.idx[keep], chunk.rgb[keep]
+            chunk.hits, chunk.seen = chunk.hits[keep], chunk.seen[keep]
+            self._voxels -= n
+            dropped += n
+            if chunk.n == 0:
+                self._drop_empty(key)
+            else:
+                self._bump(key, chunk, chunk.touched)
+        return dropped
 
     def _drop_empty(self, key: tuple[int, int, int]) -> None:
         """Drop a chunk whose cells were already taken off the count."""
@@ -330,6 +404,9 @@ class ChunkedScene:
         carved, removed, touched = self._carve(
             d, (fx, fy, cx, cy), R, t, seen_s, min_range, max_range
         )
+        if seen != self._expired_at:
+            self._expired_at = seen
+            removed += self._expire_unconfirmed(seen)
 
         def done(inserted: int) -> IntegrateStats:
             if self._voxels > self.max_voxels:
@@ -437,11 +514,15 @@ class ChunkedScene:
             found[inside] = e_comp[pos[inside]] == n_comp[inside]
         if found.any():
             p = pos[found]
-            wgt = np.minimum(e_hits[p], RGB_WEIGHT_CAP).astype(np.float64)[:, None]
+            low = (e_hits[p] & _LOW).astype(np.int16)
+            wgt = np.minimum(low // self.hit_step, RGB_WEIGHT_CAP)
+            wgt = wgt.astype(np.float64)[:, None]
             e_rgb[p] = np.clip(
                 np.rint((e_rgb[p] * wgt + color[found]) / (wgt + 1.0)), 0, 255
             ).astype(np.uint8)
-            e_hits[p] = np.minimum(e_hits[p].astype(np.int16) + 1, self.hits_max)
+            low = np.minimum(low + self.hit_step, self.hits_max)
+            shown = (e_hits[p] & SHOWN) | np.where(low >= self.show_hits, SHOWN, 0)
+            e_hits[p] = (low | shown).astype(np.uint8)
             e_seen[p] = seen
         new = ~found
         added = np.bincount(rank[new], minlength=len(chunks))
@@ -451,7 +532,8 @@ class ChunkedScene:
             e_rgb = np.insert(
                 e_rgb, p, np.clip(np.rint(color[new]), 0, 255).astype(np.uint8), axis=0
             )
-            e_hits = np.insert(e_hits, p, np.uint8(1))
+            first = self.hit_step | (SHOWN if self.show_hits <= self.hit_step else 0)
+            e_hits = np.insert(e_hits, p, np.uint8(first))
             e_seen = np.insert(e_seen, p, np.uint16(seen))
             self._voxels += int(new.sum())
         offs = np.r_[0, np.cumsum(old_n + added)]
@@ -526,8 +608,12 @@ class ChunkedScene:
         meas[inside] = near[bv[inside], bu[inside]]
         finite = np.isfinite(meas)
         meas = np.where(finite, meas, 0.0)
-        margin = np.maximum(self.carve_margin, CARVE_MARGIN_FRAC * meas)
+        margin = np.maximum(
+            np.maximum(self.carve_margin, CARVE_MARGIN_FRAC * meas),
+            self.carve_noise * meas * meas,
+        )
         carve = inside & finite & (z < meas - margin)
+        strong = carve & (z < meas - 2.0 * margin)
         n_carved = int(carve.sum())
         if not n_carved:
             return 0, 0, touched
@@ -539,8 +625,13 @@ class ChunkedScene:
         offs = np.r_[0, np.cumsum(counts)]
         mask = np.concatenate([carve[offs[j] : offs[j + 1]] for j in hit_chunks])
         hits = np.concatenate([c.hits for c in sub]).astype(np.int16)
+        shown = hits & SHOWN
+        hits &= _LOW
         hits[mask] -= self.carve_step
+        smask = np.concatenate([strong[offs[j] : offs[j + 1]] for j in hit_chunks])
+        hits[smask] -= self.carve_strong - self.carve_step
         alive = hits > 0
+        hits |= shown
         sub_n = counts[hit_chunks]
         kept_n = np.add.reduceat(
             alive.astype(np.int64), np.r_[0, np.cumsum(sub_n)[:-1]]
@@ -582,18 +673,53 @@ class ChunkedScene:
     def chunk_arrays(
         self, key: tuple[int, int, int], lod: int = 0
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        """``(idx, rgb, seen)`` of a chunk at ``lod``, or None if it is empty."""
+        """``(idx, rgb, seen)`` of a chunk's shown cells at ``lod``, or None
+        if it shows none."""
         chunk = self._chunks.get(key)
         if chunk is None or chunk.n == 0:
             return None
+        keep = (chunk.hits & SHOWN) != 0
+        if not keep.any():
+            return None
+        if keep.all():
+            idx, rgb, seen = chunk.idx, chunk.rgb, chunk.seen
+        else:
+            idx, rgb, seen = chunk.idx[keep], chunk.rgb[keep], chunk.seen[keep]
         if lod == 0:
-            return chunk.idx, chunk.rgb, chunk.seen
-        return downsample(chunk.idx, chunk.rgb, chunk.seen)
+            return idx, rgb, seen
+        return downsample(idx, rgb, seen)
+
+    def encode_update(self, key: tuple[int, int, int], lod: int = 0) -> bytes | None:
+        """The SCN1 message for a dirty chunk, or None when viewers see no
+        change (see the module docstring)."""
+        arrays = self.chunk_arrays(key, lod)
+        sent = self._sent.get((key, lod))
+        if arrays is None:
+            if sent is None:
+                return None
+            del self._sent[(key, lod)]
+            return encode_delete(self.epoch, key, lod, self._version)
+        idx, rgb, seen = arrays
+        newest = int(seen.max())
+        if sent is not None and np.array_equal(sent[0], idx):
+            moved = np.abs(rgb.astype(np.int16) - sent[1])
+            if (
+                float(moved.mean()) <= RESEND_RGB[0]
+                and int(moved.max()) <= RESEND_RGB[1]
+                and newest - sent[2] < RESEND_SEEN_S
+            ):
+                return None
+        self._sent[(key, lod)] = (idx.copy(), rgb.astype(np.int16), newest)
+        return self.encode(key, lod)
+
+    def forget_sent(self) -> None:
+        """Viewers start over (a clear or a snapshot): send every chunk again."""
+        self._sent.clear()
 
     def encode(self, key: tuple[int, int, int], lod: int = 0, flags: int = 0) -> bytes:
-        """The SCN1 message for one chunk (a delete if it no longer exists)."""
+        """The SCN1 message for one chunk (a delete if it shows nothing)."""
         chunk = self._chunks.get(key)
-        if chunk is None or chunk.n == 0:
+        if chunk is None or chunk.n == 0 or not np.any(chunk.hits & SHOWN):
             return encode_delete(self.epoch, key, lod, self._version)
         if not flags:
             hit = self._cache.get((key, lod))
@@ -610,8 +736,9 @@ class ChunkedScene:
         return msg
 
     def snapshot(self, lod: int = 0) -> list[bytes]:
-        """Every chunk, the first flagged replace-all (a clear when empty)."""
-        keys = [k for k, c in self._chunks.items() if c.n]
+        """Every chunk that shows cells, the first flagged replace-all (a clear
+        when none does)."""
+        keys = [k for k, c in self._chunks.items() if np.any(c.hits & SHOWN)]
         if not keys:
             return [encode_clear(self.epoch, lod)]
         out = [self.encode(keys[0], lod, FLAG_REPLACE_ALL)]
@@ -699,9 +826,22 @@ class ChunkedScene:
     # -- persistence ---------------------------------------------------------------
 
     def to_arrays(self) -> dict[str, np.ndarray]:
-        """The scene as flat arrays (for :func:`numpy.savez`)."""
-        keys = [k for k, c in self._chunks.items() if c.n]
-        chunks = [self._chunks[k] for k in keys]
+        """The scene's shown cells as flat arrays (for :func:`numpy.savez`)."""
+        keys, chunks = [], []
+        for k, c in self._chunks.items():
+            keep = (c.hits & SHOWN) != 0
+            if not keep.any():
+                continue
+            if not keep.all():
+                shown = _Chunk()
+                shown.idx, shown.rgb, shown.hits = (
+                    c.idx[keep],
+                    c.rgb[keep],
+                    c.hits[keep],
+                )
+                c = shown
+            keys.append(k)
+            chunks.append(c)
         return {
             "voxel": np.array([self.voxel]),
             "keys": np.array(keys, np.int32).reshape(-1, 3),
@@ -719,7 +859,8 @@ class ChunkedScene:
 
     def from_arrays(self, data: dict[str, np.ndarray]) -> None:
         """Replace the scene with saved arrays. Loaded cells count as seen at
-        the session's start (``seen`` 0), and every chunk is dirty."""
+        the session's start (``seen`` 0) and as shown, and every chunk is
+        dirty."""
         if abs(float(data["voxel"][0]) - self.voxel) > 1e-9:
             raise ValueError("saved scene uses a different voxel size")
         self.clear(new_epoch=True)
@@ -731,7 +872,7 @@ class ChunkedScene:
             chunk = _Chunk()
             chunk.idx = data["idx"][s:e].astype(np.uint16)
             chunk.rgb = data["rgb"][s:e].astype(np.uint8).reshape(-1, 3)
-            chunk.hits = data["hits"][s:e].astype(np.uint8)
+            chunk.hits = data["hits"][s:e].astype(np.uint8) | np.uint8(SHOWN)
             chunk.seen = np.zeros(e - s, np.uint16)
             k = (int(key[0]), int(key[1]), int(key[2]))
             self._chunks[k] = chunk

@@ -326,7 +326,8 @@ def test_autosave_round_trip(tmp_path: Path) -> None:
     depth = np.full((100, 160), 2.0, np.float32)
     rgb = np.full((100, 160, 3), 90, np.uint8)
     look_x = np.array([[0, 0, 1, 0], [-1, 0, 0, 0], [0, -1, 0, 0], [0, 0, 0, 1]], float)
-    scene.integrate(depth, rgb, (80.0, 80.0, 79.5, 49.5), look_x, 3.0)
+    for _ in range(3):  # confirmed cells are saved
+        scene.integrate(depth, rgb, (80.0, 80.0, 79.5, 49.5), look_x, 3.0)
     save_scene(scene, path)
     loaded = ChunkedScene()
     assert load_scene(path, loaded)

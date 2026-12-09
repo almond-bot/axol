@@ -457,9 +457,13 @@ class SceneEngine:
     @_scene_locked
     def _emit_clear(self) -> None:
         self.scene.take_dirty()
+        self.scene.forget_sent()
         out = [encode_clear(self.scene.epoch, lod) for lod in self.lods]
         for key in self.scene.keys():
-            out.extend(self.scene.encode(key, lod) for lod in self.lods)
+            for lod in self.lods:
+                msg = self.scene.encode_update(key, lod)
+                if msg is not None:
+                    out.append(msg)
         if self.fine is not None:
             self.fine.scene.take_dirty()
             out.extend(self.fine.snapshot(self.scene.epoch))
@@ -861,12 +865,11 @@ class SceneEngine:
     def _collect(self) -> None:
         changed, deleted = self.scene.take_dirty()
         out: list[bytes] = []
-        for key in deleted:
+        for key in [*deleted, *changed]:
             for lod in self.lods:
-                out.append(self.scene.encode(key, lod))
-        for key in changed:
-            for lod in self.lods:
-                out.append(self.scene.encode(key, lod))
+                msg = self.scene.encode_update(key, lod)
+                if msg is not None:
+                    out.append(msg)
         if self.fine is not None:
             out.extend(self.fine.take_messages(self.scene.epoch, self.clock()))
         if out:

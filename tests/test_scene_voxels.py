@@ -52,7 +52,7 @@ def test_a_wall_lands_at_its_depth_with_its_color() -> None:
 
 
 def test_depth_outside_the_range_or_missing_adds_nothing() -> None:
-    scene = ChunkedScene()
+    scene = ChunkedScene(show_hits=1)
     depth = _wall(2.0)
     depth[:, :80] = 0.0
     depth[:10] = np.nan
@@ -65,7 +65,7 @@ def test_depth_outside_the_range_or_missing_adds_nothing() -> None:
 
 
 def test_colors_average_up_to_the_weight_cap() -> None:
-    scene = ChunkedScene()
+    scene = ChunkedScene(show_hits=1)
     scene.integrate(_wall(), _rgb((0, 0, 0)), K, LOOK_X, 0.0)
     scene.integrate(_wall(), _rgb((200, 200, 200)), K, LOOK_X, 1.0)
     rgb = np.concatenate([decode_chunk(m).rgb for m in scene.snapshot()])
@@ -139,7 +139,7 @@ def test_changed_chunks_get_new_versions_and_emptied_ones_are_deleted() -> None:
 
 
 def test_snapshot_starts_with_replace_all_and_holds_every_cell() -> None:
-    scene = ChunkedScene()
+    scene = ChunkedScene(show_hits=1)
     assert (
         decode_chunk(scene.snapshot()[0]).flags == FLAG_REPLACE_ALL | FLAG_DELETE_CHUNK
     )
@@ -160,7 +160,7 @@ def test_lod1_averages_two_by_two_by_two_cells() -> None:
     assert list(i1) == [0, 1]
     assert list(c1[0]) == [100, 50, 20]
     assert list(s1) == [8, 30]
-    scene = ChunkedScene()
+    scene = ChunkedScene(show_hits=1)
     scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 3.0)
     lod0 = [decode_chunk(m) for m in scene.snapshot(0)]
     lod1 = [decode_chunk(m) for m in scene.snapshot(1)]
@@ -195,12 +195,19 @@ def test_pick_hits_the_surface_with_a_normal_toward_the_viewer() -> None:
 
 def test_saved_arrays_load_back_as_old_cells() -> None:
     scene = ChunkedScene()
-    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 40.0)
+    for _ in range(3):
+        scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 40.0)
+    speck = np.zeros((H, W), np.float32)
+    speck[50, 80] = 3.0
+    scene.integrate(speck, _rgb(), K, LOOK_X, 40.0)
     data = scene.to_arrays()
+    # The unconfirmed speck is not saved.
+    assert len(data["idx"]) == scene.voxel_count - 1
     other = ChunkedScene()
     other.from_arrays(data)
-    assert other.voxel_count == scene.voxel_count
+    assert other.voxel_count == scene.voxel_count - 1
     msgs = [decode_chunk(m) for m in other.snapshot()]
+    assert sum(m.n for m in msgs) == other.voxel_count
     assert all((m.seen == 0).all() for m in msgs)
     with pytest.raises(ValueError):
         ChunkedScene(voxel=0.04).from_arrays(data)
@@ -261,3 +268,62 @@ def test_the_fine_level_reads_only_the_part_of_the_frame_its_zone_covers() -> No
     assert far == pytest.approx(0.96)
     # A zone behind the camera is out of view.
     assert box.window(K, LOOK_X @ np.diag([-1.0, 1.0, -1.0, 1.0]), W, H) is None
+
+
+def test_a_cell_shows_once_confirmed_and_a_stray_one_expires() -> None:
+    scene = ChunkedScene()
+    speck = np.zeros((H, W), np.float32)
+    speck[50, 80] = 3.0  # one stray sample, behind the wall (never carved)
+    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 0.0)
+    scene.integrate(speck, _rgb(), K, LOOK_X, 0.0)
+    assert scene.voxel_count > 0 and len(_points(scene)) == 0
+    for t in (0.5, 1.0):
+        scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, t)
+    pts = _points(scene)
+    assert len(pts) > 1000 and (np.abs(pts[:, 0] - 2.0) <= 0.02).all()
+    # The speck was never seen again: it goes once UNCONFIRMED_S passed.
+    wall_only = ChunkedScene()
+    wall_only.integrate(_wall(2.0), _rgb(), K, LOOK_X, 0.0)
+    assert scene.voxel_count == wall_only.voxel_count + 1
+    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 2.0)
+    assert scene.voxel_count == wall_only.voxel_count
+
+
+def test_far_depth_noise_does_not_carve_the_surface_it_measures() -> None:
+    rng = np.random.default_rng(1)
+    scene = ChunkedScene()
+
+    def noisy(i: int) -> np.ndarray:
+        # The head camera's noise at 2.5 m (0.8 % of depth^2, 1 sigma).
+        return (2.5 + rng.normal(0.0, 0.008 * 2.5**2, (H, W))).astype(np.float32)
+
+    for i in range(10):
+        scene.integrate(noisy(i), _rgb(), K, LOOK_X, i * 0.1)
+    before = {tuple(p) for p in np.round(_points(scene) / 0.02).astype(int)}
+    removed = 0
+    for i in range(10, 30):
+        removed += scene.integrate(noisy(i), _rgb(), K, LOOK_X, i * 0.1).removed
+    after = {tuple(p) for p in np.round(_points(scene) / 0.02).astype(int)}
+    assert len(before) > 1000
+    assert len(before - after) < 0.01 * len(before)
+
+
+def test_only_changes_a_viewer_can_see_are_sent_again() -> None:
+    scene = ChunkedScene()
+    for i in range(3):
+        scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 0.0)
+    changed, _ = scene.take_dirty()
+    first = [scene.encode_update(k) for k in changed]
+    assert all(m is not None for m in first)
+    # The same wall again: every chunk changed (hits), none looks different.
+    scene.integrate(_wall(2.0), _rgb(), K, LOOK_X, 0.5)
+    changed, _ = scene.take_dirty()
+    assert changed and all(scene.encode_update(k) is None for k in changed)
+    # A new color, or a while later (to keep the cells' age fresh), is sent.
+    for _ in range(4):
+        scene.integrate(_wall(2.0), _rgb((0, 0, 0)), K, LOOK_X, 1.0)
+    changed, _ = scene.take_dirty()
+    assert all(scene.encode_update(k) is not None for k in changed)
+    scene.integrate(_wall(2.0), _rgb((0, 0, 0)), K, LOOK_X, 5.0)
+    changed, _ = scene.take_dirty()
+    assert all(scene.encode_update(k) is not None for k in changed)
