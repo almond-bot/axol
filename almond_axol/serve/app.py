@@ -63,6 +63,7 @@ from .commands import (
     operation_ids,
     safety_flags,
 )
+from .battery_link import BatteryLink
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
@@ -159,6 +160,15 @@ class RobotConnectRequest(BaseModel):
     # Browser startup sets it so a successful manual Disconnect can remain
     # authoritative across every tab connected to this serve process.
     automatic: bool = False
+
+
+class BatteryPackRef(BaseModel):
+    address: str
+    name: str | None = None
+
+
+class BatteryPairRequest(BaseModel):
+    packs: list[BatteryPackRef]
 
 
 class JellyConnectRequest(BaseModel):
@@ -1018,6 +1028,12 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     # work most of all while something is running.
     safety = SafetyLink()
     runner = OperationRunner(robot, settings=settings, jelly_link=jelly)
+    # Jelly's LiTime packs over Bluetooth: idle until packs are paired. The
+    # find-packs test loads the CPU, so it refuses (and stops) while anything
+    # runs.
+    battery = BatteryLink(
+        busy=lambda: runner.is_running() or _diagnostic_session_active()
+    )
     runs = DiagnosticsRunStore(hub)
     # ZED devices are exclusive. Hold this across preview capture and operation
     # startup so both paths make their idle check while owning one reservation.
@@ -1895,6 +1911,55 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             if result[device]["state"] == "disconnected":
                 manually_disconnected_jelly[device] = channel
             return result
+
+    # -- Jelly battery packs (LiTime BMS over Bluetooth) ---------------------
+
+    @app.get("/api/battery/status")
+    async def battery_status() -> dict[str, Any]:
+        """The paired packs' BMS readings, combined, and the find-packs test."""
+        return battery.status()
+
+    @app.post("/api/battery/scan", response_model=None)
+    async def battery_scan() -> dict[str, Any] | JSONResponse:
+        """Every LiTime pack in Bluetooth range (takes about 8 s)."""
+        try:
+            return await asyncio.to_thread(battery.scan)
+        except Exception as exc:  # noqa: BLE001 - shown to the operator
+            return JSONResponse({"error": str(exc)}, status_code=503)
+
+    @app.post("/api/battery/find", response_model=None)
+    async def battery_find() -> dict[str, Any] | JSONResponse:
+        """Start the load test that finds the packs powering this robot."""
+        try:
+            return await asyncio.to_thread(battery.start_find)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.post("/api/battery/find/cancel")
+    async def battery_find_cancel() -> dict[str, Any]:
+        return await asyncio.to_thread(battery.cancel_find)
+
+    @app.post("/api/battery/pair", response_model=None)
+    async def battery_pair(req: BatteryPairRequest) -> dict[str, Any] | JSONResponse:
+        """Pair this robot with these packs (replaces the paired list)."""
+        try:
+            return await asyncio.to_thread(
+                battery.pair, [p.model_dump() for p in req.packs]
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @app.post("/api/battery/unpair", response_model=None)
+    async def battery_unpair(
+        req: BatteryPackRef | None = None,
+    ) -> dict[str, Any] | JSONResponse:
+        """Forget one pack, or every pack with no body."""
+        try:
+            return await asyncio.to_thread(
+                battery.unpair, None if req is None else req.address
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     # -- Jelly safety board (software E-stop) --------------------------------
     #
@@ -3776,6 +3841,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         await asyncio.to_thread(robot.shutdown)
         await asyncio.to_thread(jelly.shutdown)
         await asyncio.to_thread(safety.shutdown)
+        await asyncio.to_thread(battery.shutdown)
 
     if static_dir is not None:
         _mount_spa(app, static_dir)

@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from almond_axol.robot.battery_packs import LoadResponse, LoadTestResult
+from almond_axol.robot.litime import PackAdvert, decode_status
+from almond_axol.serve import battery_link as bl
+from tests.test_litime import FRAME_DISCHARGING, FRAME_IDLE
+
+OURS = "C8:47:80:54:54:C3"
+SHELF = "C8:47:80:54:5B:8B"
+
+
+class _FakeClient:
+    frames = {OURS: FRAME_DISCHARGING, SHELF: FRAME_IDLE}
+    unreachable: set[str] = set()
+
+    def __init__(self, address: str, name: str | None = None) -> None:
+        self.address = address
+        self.name = name
+        self.connected = False
+
+    @property
+    def label(self) -> str:
+        return self.name or self.address
+
+    async def connect(self, timeout: float = 0, device=None) -> None:
+        if self.address in self.unreachable:
+            raise TimeoutError("battery pack not found")
+        self.connected = True
+
+    async def disconnect(self) -> None:
+        self.connected = False
+
+    async def read_status(self):
+        return decode_status(self.frames[self.address])
+
+
+async def _fake_scan(timeout: float = 0):
+    return [
+        (PackAdvert(OURS, "L-24050BNNA70-C01957", -72), object()),
+        (PackAdvert(SHELF, "L-24050BNNA70-C01989", -60), object()),
+    ]
+
+
+async def _fake_load_test(clients, **kwargs):
+    progress = kwargs.get("progress")
+    if progress:
+        progress(1.0)
+    return LoadTestResult(
+        responses=[
+            LoadResponse(OURS, 0.84, 131.0, 1.0, 55, True, -2.7),
+            LoadResponse(SHELF, 0.0, 0.0, 0.0, 55, False, 0.0),
+        ],
+        names={a: c.name for a, c in clients.items()},
+        unreachable={},
+    )
+
+
+def _wait(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition not reached")
+
+
+class BatteryLinkTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "battery_packs.json"
+        self.busy = False
+        patches = [
+            patch.object(bl, "PackClient", _FakeClient),
+            patch.object(bl, "scan_devices", _fake_scan),
+            patch.object(bl, "run_load_test", _fake_load_test),
+            patch.object(bl, "_POLL_INTERVAL_S", 0.05),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        _FakeClient.unreachable = set()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _link(self) -> bl.BatteryLink:
+        link = bl.BatteryLink(pairing_path=self.path, busy=lambda: self.busy)
+        self.addCleanup(link.shutdown)
+        return link
+
+    def test_nothing_paired_is_quiet(self) -> None:
+        status = self._link().status()
+        self.assertFalse(status["paired"])
+        self.assertEqual(status["packs"], [])
+        self.assertIsNone(status["combined"])
+        self.assertEqual(status["find"]["state"], "idle")
+
+    def test_find_then_pair_then_read(self) -> None:
+        link = self._link()
+        link.start_find()
+        _wait(lambda: link.status()["find"]["state"] == "done")
+        results = link.status()["find"]["results"]
+        self.assertEqual([r["address"] for r in results if r["matched"]], [OURS])
+        self.assertEqual(results[0]["unit"], "C01957")
+
+        link.pair([{"address": OURS}])
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(
+            saved["packs"], [{"address": OURS, "name": "L-24050BNNA70-C01957"}]
+        )
+        _wait(lambda: link.status()["allLive"])
+        status = link.status()
+        pack = status["packs"][0]
+        self.assertTrue(pack["live"])
+        self.assertEqual(pack["status"]["soc"], 77)
+        self.assertAlmostEqual(status["combined"]["current"], -2.333)
+
+        link.unpair(OURS)
+        self.assertFalse(link.status()["paired"])
+        self.assertEqual(json.loads(self.path.read_text())["packs"], [])
+
+    def test_pairing_persists_across_restarts(self) -> None:
+        self._link().pair([{"address": OURS.lower(), "name": "L-24050BNNA70-C01957"}])
+        link = self._link()
+        self.assertEqual([p["address"] for p in link.status()["packs"]], [OURS])
+
+    def test_unreachable_pack_reports_error(self) -> None:
+        _FakeClient.unreachable = {OURS}
+        link = self._link()
+        link.pair([{"address": OURS}])
+        _wait(lambda: link.status()["packs"][0]["error"] is not None)
+        status = link.status()
+        self.assertFalse(status["packs"][0]["live"])
+        self.assertFalse(status["allLive"])
+
+    def test_find_refused_while_busy(self) -> None:
+        link = self._link()
+        self.busy = True
+        with self.assertRaises(RuntimeError):
+            link.start_find()
+
+    def test_scan_lists_connected_paired_pack(self) -> None:
+        link = self._link()
+        link.pair([{"address": "C8:47:80:00:00:01", "name": "L-24050BNNA70-C09999"}])
+        packs = link.scan()["packs"]
+        by_address = {p["address"]: p for p in packs}
+        self.assertTrue(by_address["C8:47:80:00:00:01"]["paired"])
+        self.assertFalse(by_address[SHELF]["paired"])
+
+
+if __name__ == "__main__":
+    unittest.main()

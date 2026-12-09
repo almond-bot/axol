@@ -1,0 +1,29 @@
+---
+title: "battery"
+description: "Find Jelly's battery packs, pair Axol with them, and read their charge over Bluetooth."
+---
+
+Jelly's battery packs report their charge, current and temperature over Bluetooth. These commands find the packs that power this robot and read them. The control panel does the same from the **Packs** row on the **Jelly** card. See [Battery packs](/hardware-setup/jelly#battery-packs).
+
+```bash
+axol battery.scan                 # list the battery packs in range
+axol battery.find                 # find the packs that power this robot
+axol battery.find --pair          # find them and pair this robot with them
+axol battery.pair                 # list the paired packs
+axol battery.pair C8:47:80:54:54:C3 C8:47:80:54:5B:3B
+axol battery.pair --clear         # forget every pack
+axol battery.status               # read the paired packs once
+```
+
+| Command | What it does |
+|---|---|
+| `battery.scan` | Lists every LiTime pack in Bluetooth range, with its name, MAC address and signal strength. |
+| `battery.find` | Switches the computer's load on and off for about 40 seconds and reports which packs follow it. Nothing moves. Add `--pair` to pair the robot with the packs it finds. |
+| `battery.pair` | Pairs the robot with packs by MAC address, lists the paired packs, or forgets them with `--clear`. |
+| `battery.status` | Reads each paired pack once: charge, amp-hours, voltage, current, temperature, cycles and health. |
+
+Run `battery.find` with nothing else running on the robot and the charger unplugged. A pack connected to a phone or another computer does not show up, so close the LiTime app first.
+
+<Note>
+  A pack accepts one Bluetooth connection at a time. While the control panel is running, it holds the paired packs, so `battery.find` and `battery.status` can't reach them. Use the **Packs** row on the **Jelly** card instead.
+</Note>

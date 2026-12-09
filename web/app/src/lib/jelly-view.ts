@@ -1,5 +1,8 @@
 import {
   liftFaultLabel,
+  type BatteryFind,
+  type BatteryPackReading,
+  type BatteryPacksStatus,
   wheelFaults,
   type CanDevicePresence,
   type JellyBattery,
@@ -80,8 +83,43 @@ export function formatAge(seconds: number): string {
   return m ? `${h} h ${m} min` : `${h} h`
 }
 
+/**
+ * Jelly's battery from its paired packs' BMS, or null when no pack is paired
+ * or none has been read yet (the panel then falls back to the voltage
+ * estimate). A pack that stopped answering dims the reading.
+ */
+export function packsBattery(status: BatteryPacksStatus | null | undefined): JellyBattery | null {
+  if (!status?.paired || !status.combined) return null
+  const c = status.combined
+  const ages = status.packs.map((p) => p.ageSeconds ?? 0)
+  return {
+    source: "bms",
+    voltage: c.voltage,
+    percent: c.soc,
+    charging: c.charging,
+    underLoad: false,
+    ageSeconds: ages.length ? Math.max(...ages) : 0,
+    live: status.allLive,
+    current: c.current,
+    hoursLeft: c.hoursLeft,
+    protections: c.protections,
+    packsMissing: status.packs.filter((p) => !p.live).length,
+  }
+}
+
+/** "over_discharge" -> "over discharge" */
+export function protectionLabel(name: string): string {
+  return name.replace(/_/g, " ")
+}
+
+/** "2.3 A" */
+function amps(value: number): string {
+  return `${Math.abs(value).toFixed(1)} A`
+}
+
 /** Short headline: "62%", "Charging", "~40%" for a reading taken under load. */
 export function batteryText(battery: JellyBattery): string {
+  if (battery.source === "bms") return `${Math.round(battery.percent)}%`
   if (battery.charging) return "Charging"
   const pct = `${Math.round(battery.percent)}%`
   return battery.underLoad ? `~${pct}` : pct
@@ -89,6 +127,7 @@ export function batteryText(battery: JellyBattery): string {
 
 /** Hover detail: the voltage behind the number and how far to trust it. */
 export function batteryTooltip(battery: JellyBattery): string {
+  if (battery.source === "bms") return packsTooltip(battery)
   const lines = [
     battery.charging
       ? `Battery charging · ${battery.voltage.toFixed(2)} V`
@@ -99,6 +138,38 @@ export function batteryTooltip(battery: JellyBattery): string {
     lines.push("Measured while the lift or wheels were moving, so it reads low")
   lines.push("Estimated from the 24 V battery voltage")
   return lines.join("\n")
+}
+
+function packsTooltip(battery: JellyBattery): string {
+  const pct = Math.round(battery.percent)
+  const lines = [
+    battery.charging
+      ? `Battery charging · ${pct}%`
+      : `Battery ${pct}% · ${battery.voltage.toFixed(2)} V`,
+  ]
+  const current = battery.current ?? 0
+  if (current > 0.05) lines.push(`Charging at ${amps(current)}`)
+  else if (current < -0.05) lines.push(`Drawing ${amps(current)}`)
+  if (battery.hoursLeft != null)
+    lines.push(`About ${formatHours(battery.hoursLeft)} left at this draw`)
+  for (const p of battery.protections ?? []) lines.push(`Pack protection: ${protectionLabel(p)}`)
+  if (battery.packsMissing) {
+    lines.push(
+      battery.packsMissing === 1
+        ? "1 pack is not answering"
+        : `${battery.packsMissing} packs are not answering`
+    )
+  }
+  if (!battery.live) lines.push(`Last reading ${formatAge(battery.ageSeconds)} ago`)
+  lines.push("From the battery packs")
+  return lines.join("\n")
+}
+
+/** "40 min", "3.5 h", "17 h" */
+export function formatHours(hours: number): string {
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} min`
+  if (hours < 10) return `${hours.toFixed(1)} h`
+  return `${Math.round(hours)} h`
 }
 
 export interface JellyDeviceView {
@@ -169,4 +240,74 @@ export function jellyDeviceView(
                 ? "Not detected"
                 : "Disconnected"
   return { state, dot, label, fault }
+}
+
+/** A pack by the code on its label (C01952), else its full name or MAC address. */
+export function packLabel(pack: {
+  address: string
+  name?: string | null
+  unit?: string | null
+}): string {
+  if (pack.unit) return `Pack ${pack.unit}`
+  return pack.name ?? pack.address
+}
+
+/** One pack's reading on a line: charge, volts, amps, temperature, wear. */
+export function batteryPackSummary(s: BatteryPackReading): string {
+  const current =
+    Math.abs(s.current) < 0.05 ? "0 A" : `${s.current > 0 ? "+" : "−"}${amps(s.current)}`
+  return [
+    `${s.remainingAh.toFixed(1)} of ${s.fullCapacityAh.toFixed(1)} Ah`,
+    `${s.voltage.toFixed(2)} V`,
+    current,
+    `${s.cellTemperature} °C`,
+    `${s.cycles} cycles`,
+    `health ${s.soh}%`,
+  ].join(" · ")
+}
+
+/** The find-packs test is under way. */
+export function findRunning(find: BatteryFind): boolean {
+  return find.state === "scanning" || find.state === "connecting" || find.state === "measuring"
+}
+
+/** The packs' status dot: grey unpaired, red on a protection, amber when one is silent. */
+export function packsDot(status: BatteryPacksStatus): StatusDot {
+  if (!status.paired) return "idle"
+  if (status.combined?.protections.length) return "err"
+  return status.allLive ? "ok" : "warn"
+}
+
+/** The packs' one-line status, on the Jelly card and in Diagnostics. */
+export function packsRowText(status: BatteryPacksStatus): string {
+  if (findRunning(status.find)) return "Finding packs…"
+  if (!status.available && status.unavailableReason) return status.unavailableReason
+  if (!status.paired) return "Not paired"
+  const count = status.packs.length
+  const live = status.packs.filter((p) => p.live).length
+  const noun = count === 1 ? "1 pack" : `${count} packs`
+  if (live === 0)
+    return status.packs.some((p) => p.connecting)
+      ? `${noun} · connecting…`
+      : `${noun} · not answering`
+  const c = status.combined
+  const parts = [noun]
+  if (c) {
+    parts.push(`${Math.round(c.soc)}%`)
+    if (c.current < -0.05) parts.push(`${amps(c.current)} draw`)
+    else if (c.current > 0.05) parts.push(`charging ${amps(c.current)}`)
+  }
+  if (live < count) parts.push(`${count - live} not answering`)
+  return parts.join(" · ")
+}
+
+/** What the find-packs test is doing now. */
+export function findStepText(find: BatteryFind): string {
+  if (find.state === "scanning") return "Looking for packs nearby…"
+  if (find.state === "connecting") return "Connecting to each pack…"
+  if (find.state === "measuring") {
+    const left = Math.max(0, Math.round((find.seconds ?? 40) * (1 - (find.progress ?? 0))))
+    return `Switching the load on and off… about ${left} s left`
+  }
+  return ""
 }

@@ -7,6 +7,7 @@ import sys
 from ..rt import install as rt_install
 from ..teleop import warm as ik_warm
 from ..utils.dotenv import load_local_env
+from . import battery as battery_cmd
 from . import calibration as calibration_cmd
 from . import hub as hub_cmd
 from . import (
@@ -184,6 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     lift_goto.add_parser(subparsers)
     lift_update.add_parser(subparsers)
     safety_cmd.add_parser(subparsers)
+    battery_cmd.add_parser(subparsers)
     safety_update_cmd.add_parser(subparsers)
     mantis_update.add_parser(subparsers)
     set_can_id.add_parser(subparsers)
