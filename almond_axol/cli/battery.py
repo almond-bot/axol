@@ -124,7 +124,7 @@ async def _find() -> Any:
 
 def run_find(args: argparse.Namespace) -> None:
     from ..robot.battery_packs import (
-        JELLY_PACK_COUNT,
+        MAX_PACKS,
         BluetoothUnavailable,
         PackPairing,
         PairedPack,
@@ -154,10 +154,10 @@ def run_find(args: argparse.Namespace) -> None:
             "\nNo pack followed this robot's load. Stop anything running on the "
             "robot, unplug the charger, and try again."
         )
-    if len(matched) != JELLY_PACK_COUNT:
-        print(
-            f"\nFound {len(matched)} pack(s); Jelly has {JELLY_PACK_COUNT}. A pack "
-            "out of range or connected to another device is not tested."
+    if len(matched) > MAX_PACKS:
+        _fail(
+            f"\n{len(matched)} packs followed the load, but a robot has one or two. "
+            "Stop anything running on the other robots nearby, then try again."
         )
     if args.pair:
         PackPairing(

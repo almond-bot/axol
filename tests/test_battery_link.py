@@ -140,6 +140,22 @@ class BatteryLinkTest(unittest.TestCase):
         self.assertFalse(status["packs"][0]["live"])
         self.assertFalse(status["allLive"])
 
+    def test_one_or_two_packs_only(self) -> None:
+        link = self._link()
+        link.pair([{"address": OURS}])
+        self.assertEqual(len(link.status()["packs"]), 1)
+        link.pair([{"address": OURS}, {"address": SHELF}])
+        self.assertEqual(len(link.status()["packs"]), 2)
+        with self.assertRaises(ValueError):
+            link.pair(
+                [
+                    {"address": OURS},
+                    {"address": SHELF},
+                    {"address": "C8:47:80:00:00:09"},
+                ]
+            )
+        self.assertEqual(len(link.status()["packs"]), 2)
+
     def test_find_refused_while_busy(self) -> None:
         link = self._link()
         self.busy = True

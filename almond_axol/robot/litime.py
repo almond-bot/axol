@@ -1,7 +1,7 @@
 """LiTime battery packs: the Bluetooth BMS protocol.
 
-Jelly runs from two LiTime 24 V 50 Ah LiFePO4 packs in parallel, and each
-pack's BMS speaks Bluetooth LE. This module is the pure protocol: how a pack
+Jelly runs from one LiTime 24 V 50 Ah LiFePO4 pack or two in parallel,
+and each pack's BMS speaks Bluetooth LE. This module is the pure protocol: how a pack
 advertises, the one status request, and how to decode the reply. The BLE
 transport (bleak) is in :mod:`almond_axol.robot.battery_packs`.
 

@@ -14,8 +14,8 @@ Which packs are ours?
     moves) while it polls every candidate pack, and keeps the packs whose
     discharge current follows the pattern (:func:`score_load_response`).
     A spare pack reads a flat 0 A and a pack in another robot follows that
-    robot's load, so neither matches. The robot's two packs share the extra
-    draw between them.
+    robot's load, so neither matches. A robot runs on one pack or two in
+    parallel; two share the extra draw between them.
 
 Connections
     A pack takes one BLE connection at a time, so while the control panel
@@ -60,8 +60,10 @@ _logger = logging.getLogger(__name__)
 
 PAIRING_FILE = "battery_packs.json"
 
-# Jelly carries two packs in parallel.
-JELLY_PACK_COUNT = 2
+# A robot runs on one pack or two in parallel. More matches than this means
+# the test went wrong (another robot's load happened to line up), so they are
+# never paired.
+MAX_PACKS = 2
 
 _CONNECT_TIMEOUT_S = 20.0
 _READ_TIMEOUT_S = 3.0
@@ -363,7 +365,7 @@ LOAD_PATTERN_S: tuple[float, ...] = (5.0, 5.0, 4.0, 3.0, 5.0, 6.0, 4.0, 4.0, 5.0
 # the BMS's current filter take a moment to settle.
 _SETTLE_S = 1.5
 # What counts as following the load. The extra draw of a busy Jetson splits
-# over two packs: a few hundred mA each, against a ~44 mA reading step.
+# over up to two packs: a few hundred mA each, against a ~44 mA reading step.
 MIN_STEP_A = 0.12
 MIN_SCORE = 6.0
 MIN_CORRELATION = 0.6

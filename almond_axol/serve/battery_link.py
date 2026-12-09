@@ -33,6 +33,7 @@ from typing import Any
 
 from ..robot.battery_packs import (
     LOAD_PATTERN_S,
+    MAX_PACKS,
     BluetoothUnavailable,
     PackClient,
     PackPairing,
@@ -174,6 +175,10 @@ class BatteryLink:
             seen.add(address)
             name = entry.get("name") or self._known_name(address)
             entries.append(PairedPack(address, name))
+        if len(entries) > MAX_PACKS:
+            raise ValueError(
+                f"A robot has one or two battery packs, not {len(entries)}."
+            )
         asyncio.run_coroutine_threadsafe(self._set_pairing(entries), self._loop).result(
             30.0
         )

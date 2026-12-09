@@ -23,6 +23,9 @@ import {
 } from "@/lib/supervisor"
 import { cn } from "@/lib/utils"
 
+/** A robot runs on one battery pack or two (MAX_PACKS in battery_packs.py). */
+const MAX_PACKS = 2
+
 /** Opens the battery packs dialog: "Find packs" before pairing, "Details" after. */
 export function BatteryPacksButton({
   status,
@@ -147,6 +150,9 @@ export function BatteryPacksDialog({
   const finding = findRunning(find)
   const results = find.state === "done" ? (find.results ?? []) : []
   const matched = results.filter((r) => r.matched)
+  // A robot has one pack or two: more matches mean the test went wrong.
+  const tooMany = matched.length > MAX_PACKS
+  const canPair = matched.length > 0 && !tooMany
   const pairedSet = new Set(status.packs.map((p) => p.address))
   const alreadyPaired =
     matched.length > 0 &&
@@ -258,6 +264,12 @@ export function BatteryPacksDialog({
                   <span className="ml-auto text-xs text-white/35">Could not connect</span>
                 </div>
               ))}
+              {tooMany && (
+                <p className="text-sm text-amber-200/80">
+                  {matched.length} packs followed the load, but a robot has one or two. Stop
+                  anything running on the other robots nearby, then try again.
+                </p>
+              )}
               {results.length > 0 && matched.length === 0 && (
                 <p className="text-sm text-amber-200/80">
                   No pack followed the load. Unplug the charger, then try again.
@@ -287,7 +299,7 @@ export function BatteryPacksDialog({
               </Button>
             ) : (
               <Button
-                variant={matched.length && !alreadyPaired ? "ghost" : "default"}
+                variant={canPair && !alreadyPaired ? "ghost" : "default"}
                 size="sm"
                 disabled={busy || opRunning}
                 title={opRunning ? "Stop the running operation first." : undefined}
@@ -297,7 +309,7 @@ export function BatteryPacksDialog({
                 {find.state === "done" || find.state === "error" ? "Find again" : "Find packs"}
               </Button>
             )}
-            {matched.length > 0 && !alreadyPaired && !finding && (
+            {canPair && !alreadyPaired && !finding && (
               <Button
                 size="sm"
                 disabled={busy}
