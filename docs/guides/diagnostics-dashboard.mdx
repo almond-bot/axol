@@ -122,7 +122,7 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 
 | Test | What it does |
 |---|---|
-| **Arm cycle** ([`diag.arm-cycle`](/cli/diag-arm-cycle)) | Moves every joint through its full range of motion in a loop. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. |
+| **Arm cycle** ([`diag.arm-cycle`](/cli/diag-arm-cycle)) | Moves every joint through its full range of motion in a loop. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. It also streams every camera and reports any that stop. |
 | **Lift cycle** ([`diag.lift-cycle`](/cli/diag-lift-cycle)) | Runs the lift up and down on a mounted Axol. Axol only. |
 | **Base cycle** ([`diag.base-cycle`](/cli/diag-base-cycle)) | Drives Jelly up to 0.5 m in each direction, turns it both ways and runs the lift up and down. Jelly only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
