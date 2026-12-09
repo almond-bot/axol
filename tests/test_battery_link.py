@@ -126,6 +126,30 @@ class BatteryLinkTest(unittest.TestCase):
         self.assertFalse(link.status()["paired"])
         self.assertEqual(json.loads(self.path.read_text())["packs"], [])
 
+    def test_deferred_start_runs_no_thread_until_used(self) -> None:
+        link = bl.BatteryLink(pairing_path=self.path, start=False)
+        self.addCleanup(link.shutdown)
+        self.assertIsNone(link._thread)
+        self.assertFalse(link.status()["paired"])
+        self.assertIsNone(link._thread)
+        link.pair([{"address": OURS}])
+        self.assertTrue(link._thread.is_alive())
+        _wait(lambda: link.status()["allLive"])
+
+    def test_shutdown_stops_the_thread(self) -> None:
+        link = bl.BatteryLink(pairing_path=self.path)
+        thread = link._thread
+        link.shutdown()
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        with self.assertRaises(RuntimeError):
+            link.start()
+
+    def test_shutdown_before_start_is_a_no_op(self) -> None:
+        link = bl.BatteryLink(pairing_path=self.path, start=False)
+        link.shutdown()
+        self.assertIsNone(link._thread)
+
     def test_pairing_persists_across_restarts(self) -> None:
         self._link().pair([{"address": OURS.lower(), "name": "L-24050BNNA70-C01957"}])
         link = self._link()

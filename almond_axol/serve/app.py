@@ -47,6 +47,7 @@ from ..utils.can_channels import require_distinct_axol_channels, require_mantis_
 from ..utils.certs import ACCEPT_PAGE_HTML
 from ..utils.state_files import mark_privileged_service
 from ..utils.sudo import prime_sudo
+from .battery_link import BatteryLink
 from .bundle_upload import BundleStore, UploadError
 from .commands import (
     COMMANDS,
@@ -63,7 +64,6 @@ from .commands import (
     operation_ids,
     safety_flags,
 )
-from .battery_link import BatteryLink
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .manager import Session, SessionManager
 from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
@@ -1032,7 +1032,10 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     # finds and pairs them by itself once the robot is idle; elsewhere it sends
     # nothing over the air until packs are paired. The find-packs test loads
     # the CPU, so it refuses (and stops) while anything runs.
+    # Its thread starts with the server (see startup below), so an app that
+    # is built but never served leaves nothing running.
     battery = BatteryLink(
+        start=False,
         busy=lambda: runner.is_running() or _diagnostic_session_active(),
         jelly_present=lambda: any(
             device_presence(device)["present"] for device in JELLY_DEVICES
@@ -3825,6 +3828,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             pass
         finally:
             owner.unsubscribe(session, queue)
+
+    @app.on_event("startup")
+    async def _start_battery_link() -> None:
+        # Poll the paired packs and, on a Jelly, pair them by itself.
+        battery.start()
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
