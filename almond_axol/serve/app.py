@@ -1028,11 +1028,15 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     # work most of all while something is running.
     safety = SafetyLink()
     runner = OperationRunner(robot, settings=settings, jelly_link=jelly)
-    # Jelly's LiTime packs over Bluetooth: idle until packs are paired. The
-    # find-packs test loads the CPU, so it refuses (and stops) while anything
-    # runs.
+    # Jelly's LiTime packs over Bluetooth. On a Jelly with nothing paired it
+    # finds and pairs them by itself once the robot is idle; elsewhere it sends
+    # nothing over the air until packs are paired. The find-packs test loads
+    # the CPU, so it refuses (and stops) while anything runs.
     battery = BatteryLink(
-        busy=lambda: runner.is_running() or _diagnostic_session_active()
+        busy=lambda: runner.is_running() or _diagnostic_session_active(),
+        jelly_present=lambda: any(
+            device_presence(device)["present"] for device in JELLY_DEVICES
+        ),
     )
     runs = DiagnosticsRunStore(hub)
     # ZED devices are exclusive. Hold this across preview capture and operation

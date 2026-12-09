@@ -916,6 +916,10 @@ export interface BatteryFind {
   results?: BatteryFindResult[]
   skipped?: { address: string; name: string | null; reason: string }[]
   error?: string
+  /** Started by the server on a Jelly with nothing paired. */
+  auto?: boolean
+  /** That automatic run paired the packs it found. */
+  autoPaired?: boolean
 }
 
 export interface BatteryPacksStatus {
@@ -929,6 +933,8 @@ export interface BatteryPacksStatus {
   /** Every paired pack read in the last few seconds. */
   allLive: boolean
   find: BatteryFind
+  /** The server finds the packs by itself on a Jelly with none paired. */
+  autoFind?: boolean
 }
 
 export async function fetchBatteryStatus(): Promise<BatteryPacksStatus> {

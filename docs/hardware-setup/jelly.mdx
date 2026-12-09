@@ -150,9 +150,11 @@ Jelly's **2.4 kWh** battery lasts **4 to 10 hours**, depending on how much you d
 
 ### Battery packs
 
-Jelly runs on one LiTime battery pack or two. Each pack reports its charge, current, temperature and health over Bluetooth. Pair Axol with its packs once, and the control panel shows their charge on the **Jelly** card.
+Jelly runs on one LiTime battery pack or two. Each pack reports its charge, current, temperature and health over Bluetooth. Once Axol is paired with its packs, the control panel shows their charge on the **Jelly** card.
 
-A room can hold many packs: spare packs and packs in other robots. To pair the right ones, Axol switches its computer's load on and off and watches which packs follow. Nothing moves.
+A room can hold many packs: spare packs and packs in other robots. To pair the right ones, Axol switches its computer's load on and off for about 40 seconds and watches which packs follow. Nothing moves.
+
+Axol pairs its packs by itself. A few minutes after it starts on Jelly with no packs paired, it runs this test while nothing else is running. If one or two packs follow the load, it pairs them. If it can't tell, it pairs nothing, and you can find the packs yourself:
 
 <Steps>
   <Step title="Get ready">
@@ -170,7 +172,7 @@ Each pack's name ends in a code such as `C01957`, which is printed on the QR lab
 
 After you replace a pack, press **Find again** in the **Details** dialog and pair the new set.
 
-While the control panel holds the packs, the LiTime app can't connect to them. To use the app, press **Forget packs** in the **Details** dialog, or stop the control panel.
+While the control panel holds the packs, the LiTime app can't connect to them. To use the app, press **Forget packs** in the **Details** dialog, or stop the control panel. After you forget the packs, Axol doesn't pair them by itself again until you press **Find packs**.
 
 ## Next steps
 

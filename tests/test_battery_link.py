@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from almond_axol.robot.battery_packs import LoadResponse, LoadTestResult
+from almond_axol.robot.battery_packs import LoadResponse, LoadTestResult, PackPairing
 from almond_axol.robot.litime import PackAdvert, decode_status
 from almond_axol.serve import battery_link as bl
 from tests.test_litime import FRAME_DISCHARGING, FRAME_IDLE
@@ -169,6 +169,105 @@ class BatteryLinkTest(unittest.TestCase):
         by_address = {p["address"]: p for p in packs}
         self.assertTrue(by_address["C8:47:80:00:00:01"]["paired"])
         self.assertFalse(by_address[SHELF]["paired"])
+
+
+class AutoPairTest(unittest.TestCase):
+    """The link finds and pairs the packs by itself on a Jelly with none paired."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "battery_packs.json"
+        self.busy = False
+        self.jelly = True
+        self.tests_run = 0
+        patches = [
+            patch.object(bl, "PackClient", _FakeClient),
+            patch.object(bl, "scan_devices", _fake_scan),
+            patch.object(bl, "run_load_test", self._counting_load_test),
+            patch.object(bl, "_POLL_INTERVAL_S", 0.05),
+            patch.object(bl, "_AUTO_START_DELAY_S", 0.0),
+            patch.object(bl, "_AUTO_JITTER_S", 0.0),
+            patch.object(bl, "_AUTO_CHECK_S", 0.05),
+            patch.object(bl, "_AUTO_RETRY_S", 0.1),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        _FakeClient.unreachable = set()
+
+    async def _counting_load_test(self, clients, **kwargs):
+        self.tests_run += 1
+        return await _fake_load_test(clients, **kwargs)
+
+    def _link(self) -> bl.BatteryLink:
+        link = bl.BatteryLink(
+            pairing_path=self.path,
+            busy=lambda: self.busy,
+            jelly_present=lambda: self.jelly,
+        )
+        self.addCleanup(link.shutdown)
+        return link
+
+    def _wait_paired(self, link: bl.BatteryLink) -> None:
+        # The pairing file is written after the status shows the packs.
+        _wait(lambda: link.status()["paired"] and self.path.exists())
+
+    def test_pairs_the_matched_pack_on_a_jelly(self) -> None:
+        link = self._link()
+        self._wait_paired(link)
+        status = link.status()
+        self.assertEqual([p["address"] for p in status["packs"]], [OURS])
+        self.assertTrue(status["find"].get("auto"))
+        self.assertTrue(status["find"].get("autoPaired"))
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(saved["packs"][0]["address"], OURS)
+        self.assertTrue(saved["auto_find"])
+        # One pack paired and every pack reached: a one-pack robot. No rerun.
+        time.sleep(0.4)
+        self.assertEqual(self.tests_run, 1)
+
+    def test_nothing_without_jelly(self) -> None:
+        self.jelly = False
+        link = self._link()
+        time.sleep(0.4)
+        self.assertEqual(self.tests_run, 0)
+        self.assertFalse(link.status()["paired"])
+
+    def test_waits_while_an_operation_runs(self) -> None:
+        self.busy = True
+        link = self._link()
+        time.sleep(0.4)
+        self.assertEqual(self.tests_run, 0)
+        self.busy = False
+        self._wait_paired(link)
+
+    def test_never_after_the_operator_forgot_the_packs(self) -> None:
+        PackPairing(auto_find=False).save(self.path)
+        link = self._link()
+        time.sleep(0.4)
+        self.assertEqual(self.tests_run, 0)
+        self.assertFalse(link.status()["autoFind"])
+
+    def test_forget_switches_it_off_and_pair_back_on(self) -> None:
+        self.jelly = False
+        link = self._link()
+        link.pair([{"address": OURS}])
+        link.unpair()
+        self.assertFalse(json.loads(self.path.read_text())["auto_find"])
+        link.pair([{"address": OURS}])
+        self.assertTrue(json.loads(self.path.read_text())["auto_find"])
+
+    def test_retries_when_a_pack_was_out_of_reach(self) -> None:
+        _FakeClient.unreachable = {SHELF}
+        link = self._link()
+        self._wait_paired(link)
+        # SHELF could not be reached and only one pack paired: try again later,
+        # up to the run limit, without ever pairing more than matched.
+        _wait(lambda: self.tests_run >= bl._AUTO_MAX_RUNS, timeout=5.0)
+        time.sleep(0.3)
+        self.assertEqual(self.tests_run, bl._AUTO_MAX_RUNS)
+        self.assertEqual([p["address"] for p in link.status()["packs"]], [OURS])
 
 
 if __name__ == "__main__":

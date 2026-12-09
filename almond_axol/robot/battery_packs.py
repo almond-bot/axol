@@ -301,9 +301,16 @@ class PairedPack:
 
 @dataclass
 class PackPairing:
-    """The packs this robot is paired with, persisted as JSON."""
+    """The packs this robot is paired with, persisted as JSON.
+
+    ``auto_find`` lets ``axol serve`` look for the packs by itself on a Jelly
+    with nothing paired. Forgetting every pack switches it off, so the packs
+    an operator released (for the LiTime app, say) are not paired again
+    behind their back; finding packs again switches it back on.
+    """
 
     packs: list[PairedPack] = field(default_factory=list)
+    auto_find: bool = True
 
     @staticmethod
     def default_path() -> Path:
@@ -322,6 +329,7 @@ class PackPairing:
             _logger.warning("ignoring unreadable %s: %s", target, exc)
             return cls()
         packs: list[PairedPack] = []
+        auto_find = not (isinstance(raw, dict) and raw.get("auto_find") is False)
         for entry in raw.get("packs", []) if isinstance(raw, dict) else []:
             try:
                 packs.append(
@@ -332,7 +340,7 @@ class PackPairing:
                 )
             except (KeyError, TypeError, ValueError):
                 continue
-        return cls(packs=packs)
+        return cls(packs=packs, auto_find=auto_find)
 
     def save(self, path: str | Path | None = None) -> None:
         from ..utils.paths import adopt_state_file
@@ -345,7 +353,10 @@ class PackPairing:
         secure_ensure_directory(target.parent)
         secure_atomic_write_json(
             target,
-            {"packs": [{"address": p.address, "name": p.name} for p in self.packs]},
+            {
+                "packs": [{"address": p.address, "name": p.name} for p in self.packs],
+                "auto_find": self.auto_find,
+            },
             mode=0o644,
         )
         adopt_state_file(target)

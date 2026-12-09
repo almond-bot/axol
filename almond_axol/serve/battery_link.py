@@ -14,6 +14,16 @@ are reported as this robot's. The test never moves anything, and it stops
 early when an operation starts. Pairing the packs it found is a separate
 call (:meth:`BatteryLink.pair`), so the operator confirms the result.
 
+Automatic pairing: on a Jelly (its wheel or lift bus present) with nothing
+paired, the link runs the same test by itself a couple of minutes after the
+server starts, once nothing is running, and pairs the result when it is one
+or two packs. Each robot waits a random extra delay, so robots booted
+together do not all test at once (a pack connected to one robot's test is
+out of reach of the others). A run that could not reach every pack and
+found fewer than two is retried later and adds what it finds. It gives up
+after :data:`_AUTO_MAX_RUNS` measured runs per server start, and never runs
+after the operator forgot the packs (``auto_find`` in the pairing file).
+
 Like the Jelly link, the BLE work runs on its own asyncio loop in a daemon
 thread so bleak's D-Bus traffic never touches uvicorn's loop. BLE is not a
 CAN bus: operations do not borrow it, so the link keeps reading while
@@ -24,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import threading
 import time
 from collections.abc import Callable
@@ -55,6 +66,13 @@ _RECONNECT_MIN_S = 5.0
 _RECONNECT_MAX_S = 60.0
 _SCAN_S = 8.0
 
+# Automatic pairing (see the module docstring).
+_AUTO_START_DELAY_S = 90.0
+_AUTO_JITTER_S = 90.0
+_AUTO_CHECK_S = 30.0
+_AUTO_RETRY_S = 600.0
+_AUTO_MAX_RUNS = 3
+
 FIND_IDLE = "idle"
 FIND_SCANNING = "scanning"
 FIND_CONNECTING = "connecting"
@@ -62,6 +80,7 @@ FIND_MEASURING = "measuring"
 FIND_DONE = "done"
 FIND_ERROR = "error"
 _FIND_ACTIVE = {FIND_SCANNING, FIND_CONNECTING, FIND_MEASURING}
+_STOPPED_BY_OPERATION = "An operation started, so the test stopped."
 
 
 @dataclass
@@ -84,9 +103,15 @@ class BatteryLink:
         *,
         pairing_path: str | Path | None = None,
         busy: Callable[[], bool] | None = None,
+        jelly_present: Callable[[], bool] | None = None,
     ) -> None:
         self._pairing_path = pairing_path
         self._busy = busy or (lambda: False)
+        # None disables automatic pairing (tests, and hosts without Jelly).
+        self._jelly_present = jelly_present
+        # The last automatic run could not reach every pack and found fewer
+        # than two: a later run may find the rest.
+        self._auto_incomplete = False
         self._lock = threading.Lock()
         self._pairing = PackPairing.load(pairing_path)
         self._packs: dict[str, _PackState] = {
@@ -105,6 +130,11 @@ class BatteryLink:
         self._poll_task = asyncio.run_coroutine_threadsafe(
             self._poll_loop(), self._loop
         )
+        self._auto_task = (
+            asyncio.run_coroutine_threadsafe(self._auto_loop(), self._loop)
+            if jelly_present is not None
+            else None
+        )
 
     # -- public API (any thread) ----------------------------------------------
 
@@ -121,6 +151,7 @@ class BatteryLink:
             ]
             find = dict(self._find)
             unavailable = self._unavailable
+            auto_find = self._pairing.auto_find
         return {
             "available": unavailable is None,
             "unavailableReason": unavailable,
@@ -131,6 +162,7 @@ class BatteryLink:
             "combined": combine(live),
             "allLive": bool(packs) and len(live) == len(packs),
             "find": find,
+            "autoFind": auto_find,
         }
 
     def scan(self) -> dict[str, Any]:
@@ -179,28 +211,36 @@ class BatteryLink:
             raise ValueError(
                 f"A robot has one or two battery packs, not {len(entries)}."
             )
-        asyncio.run_coroutine_threadsafe(self._set_pairing(entries), self._loop).result(
-            30.0
-        )
+        asyncio.run_coroutine_threadsafe(
+            self._set_pairing(entries, auto_find=True), self._loop
+        ).result(30.0)
         return self.status()
 
     def unpair(self, address: str | None = None) -> dict[str, Any]:
-        """Forget one pack, or every pack when ``address`` is None."""
+        """Forget one pack, or every pack when ``address`` is None.
+
+        Forgetting every pack also stops automatic pairing until the operator
+        finds or pairs packs again.
+        """
         keep: list[PairedPack] = []
+        auto_find: bool | None = False
         if address is not None:
+            auto_find = None
             target = normalize_address(address)
             with self._lock:
                 keep = [
                     s.pack for s in self._packs.values() if s.pack.address != target
                 ]
-        asyncio.run_coroutine_threadsafe(self._set_pairing(keep), self._loop).result(
-            30.0
-        )
+        asyncio.run_coroutine_threadsafe(
+            self._set_pairing(keep, auto_find=auto_find), self._loop
+        ).result(30.0)
         return self.status()
 
     def shutdown(self) -> None:
         async def stop() -> None:
             self._poll_task.cancel()
+            if self._auto_task is not None:
+                self._auto_task.cancel()
             task = self._find_task
             if task is not None:
                 task.cancel()
@@ -315,7 +355,10 @@ class BatteryLink:
         if client is not None:
             await client.disconnect()
 
-    async def _set_pairing(self, entries: list[PairedPack]) -> None:
+    async def _set_pairing(
+        self, entries: list[PairedPack], *, auto_find: bool | None = None
+    ) -> None:
+        """Replace the paired packs; ``auto_find`` None keeps the current switch."""
         wanted = {p.address: p for p in entries}
         for address, state in list(self._packs.items()):
             if address not in wanted:
@@ -328,7 +371,10 @@ class BatteryLink:
                     self._packs[address].pack = pack
                 else:
                     self._packs[address] = _PackState(pack)
-            self._pairing = PackPairing(packs=list(wanted.values()))
+            self._pairing = PackPairing(
+                packs=list(wanted.values()),
+                auto_find=self._pairing.auto_find if auto_find is None else auto_find,
+            )
         await asyncio.to_thread(self._pairing.save, self._pairing_path)
 
     async def _scan(self) -> dict[str, Any]:
@@ -369,6 +415,91 @@ class BatteryLink:
     async def _start_find_task(self) -> None:
         self._find_task = asyncio.ensure_future(self._find_packs())
 
+    # -- automatic pairing ---------------------------------------------------------
+
+    def _auto_wanted(self) -> bool:
+        """Whether an automatic run should start now."""
+        with self._lock:
+            if not self._pairing.auto_find or self._unavailable is not None:
+                return False
+            if self._find.get("state") in _FIND_ACTIVE:
+                return False
+            paired = len(self._packs)
+        if paired >= MAX_PACKS or (paired == 1 and not self._auto_incomplete):
+            return False
+        try:
+            if self._jelly_present is None or not self._jelly_present():
+                return False
+        except Exception:  # noqa: BLE001 - presence unknown: wait
+            return False
+        return not self._busy()
+
+    async def _auto_loop(self) -> None:
+        await asyncio.sleep(_AUTO_START_DELAY_S + random.uniform(0, _AUTO_JITTER_S))
+        runs = 0
+        while runs < _AUTO_MAX_RUNS:
+            if not self._auto_wanted():
+                await asyncio.sleep(_AUTO_CHECK_S)
+                continue
+            _logger.info("Jelly battery packs: none paired; looking for them")
+            with self._lock:
+                self._find = {
+                    "state": FIND_SCANNING,
+                    "progress": 0.0,
+                    "startedAt": time.time(),
+                    "auto": True,
+                }
+            task = asyncio.ensure_future(self._find_packs())
+            self._find_task = task
+            try:
+                await task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+                # The operator stopped this run from the panel.
+            with self._lock:
+                find = dict(self._find)
+            stopped_by_operation = find.get("error") == _STOPPED_BY_OPERATION
+            if find.get("state") == FIND_DONE:
+                runs += 1
+                await self._auto_pair(find)
+            elif not stopped_by_operation and find.get("state") == FIND_ERROR:
+                runs += 1
+            if stopped_by_operation:
+                await asyncio.sleep(_AUTO_CHECK_S)
+            else:
+                await asyncio.sleep(_AUTO_RETRY_S + random.uniform(0, _AUTO_JITTER_S))
+
+    async def _auto_pair(self, find: dict[str, Any]) -> None:
+        """Pair what an automatic run found, when the result is believable."""
+        matched = [r for r in find.get("results", []) if r.get("matched")]
+        with self._lock:
+            current = list(self._pairing.packs)
+        known = {p.address for p in current}
+        union = current + [
+            PairedPack(r["address"], r.get("name"))
+            for r in matched
+            if r["address"] not in known
+        ]
+        if matched and len(matched) <= MAX_PACKS and len(union) <= MAX_PACKS:
+            if len(union) > len(current):
+                await self._set_pairing(union)
+                self._set_find(autoPaired=True)
+                _logger.info(
+                    "Jelly battery packs: paired %s",
+                    ", ".join(p.label for p in union),
+                )
+        elif matched:
+            _logger.warning(
+                "Jelly battery packs: %d packs followed the load; pairing none. "
+                "Use Find packs in the control panel.",
+                len(matched),
+            )
+        else:
+            _logger.info("Jelly battery packs: no pack followed the load")
+        self._auto_incomplete = bool(find.get("skipped")) and len(union) < MAX_PACKS
+
     def _set_find(self, **fields: Any) -> None:
         with self._lock:
             self._find.update(fields)
@@ -406,7 +537,7 @@ class BatteryLink:
                 clients[advert.address] = client
                 temporary[advert.address] = client
             if self._busy():
-                raise RuntimeError("An operation started, so the test stopped.")
+                raise RuntimeError(_STOPPED_BY_OPERATION)
             if not clients:
                 self._set_find(
                     state=FIND_DONE,
@@ -427,7 +558,7 @@ class BatteryLink:
             while not measure.done():
                 if self._busy():
                     measure.cancel()
-                    raise RuntimeError("An operation started, so the test stopped.")
+                    raise RuntimeError(_STOPPED_BY_OPERATION)
                 await asyncio.sleep(0.5)
             result = measure.result()
             for address, reason in result.unreachable.items():

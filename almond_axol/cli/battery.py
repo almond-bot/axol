@@ -175,8 +175,11 @@ def run_pair(args: argparse.Namespace) -> None:
     from ..robot.litime import normalize_address
 
     if args.clear:
-        PackPairing().save()
-        print("Forgot every battery pack.")
+        PackPairing(auto_find=False).save()
+        print(
+            "Forgot every battery pack. The control panel won't look for packs "
+            "again until you run `axol battery.find --pair`."
+        )
         return
     if not args.addresses:
         pairing = PackPairing.load()

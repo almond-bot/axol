@@ -234,6 +234,11 @@ export function BatteryPacksDialog({
           {find.state === "error" && find.error && (
             <p className="text-sm text-red-300/90">{find.error}</p>
           )}
+          {find.state === "done" && find.autoPaired && (
+            <p className="text-sm text-white/60">
+              Axol found its packs by itself after it detected Jelly.
+            </p>
+          )}
           {find.state === "done" && (
             <div className="flex flex-col gap-1.5">
               {results.length === 0 && (
@@ -283,6 +288,7 @@ export function BatteryPacksDialog({
                 variant="ghost"
                 size="sm"
                 disabled={busy}
+                title="Axol won't look for packs again until you press Find packs."
                 onClick={() => void run(() => unpairBatteryPacks())}
               >
                 Forget packs
