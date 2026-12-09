@@ -381,9 +381,17 @@ class BatteryLink:
             await client.disconnect()
 
     async def _set_pairing(
-        self, entries: list[PairedPack], *, auto_find: bool | None = None
+        self,
+        entries: list[PairedPack],
+        *,
+        auto_find: bool | None = None,
+        find_fields: dict[str, Any] | None = None,
     ) -> None:
-        """Replace the paired packs; ``auto_find`` None keeps the current switch."""
+        """Replace the paired packs; ``auto_find`` None keeps the current switch.
+
+        ``find_fields`` update the find-test status under the same lock, so
+        no status shows the new packs without them.
+        """
         wanted = {p.address: p for p in entries}
         for address, state in list(self._packs.items()):
             if address not in wanted:
@@ -400,6 +408,8 @@ class BatteryLink:
                 packs=list(wanted.values()),
                 auto_find=self._pairing.auto_find if auto_find is None else auto_find,
             )
+            if find_fields:
+                self._find.update(find_fields)
         await asyncio.to_thread(self._pairing.save, self._pairing_path)
 
     async def _scan(self) -> dict[str, Any]:
@@ -509,8 +519,7 @@ class BatteryLink:
         ]
         if matched and len(matched) <= MAX_PACKS and len(union) <= MAX_PACKS:
             if len(union) > len(current):
-                await self._set_pairing(union)
-                self._set_find(autoPaired=True)
+                await self._set_pairing(union, find_fields={"autoPaired": True})
                 _logger.info(
                     "Jelly battery packs: paired %s",
                     ", ".join(p.label for p in union),
