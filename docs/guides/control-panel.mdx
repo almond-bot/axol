@@ -177,13 +177,17 @@ The **Jelly** card has one **Connect** button. It connects the wheels and the li
 
 When you switch Jelly off, the wheels and the lift show as not answering. Switch it back on and they reconnect within a few seconds.
 
-While the lift is connected, the card shows the battery charge and pack voltage. The icon is green above 25%, amber at 25% and below, red at 10% and below, and blue while charging.
+The card shows the battery charge and pack voltage. The icon is green above 25%, amber at 25% and below, red at 10% and below, and blue while charging. Hover it for the current draw and the hours left.
+
+The charge comes from the battery packs once Axol is paired with them. The **Packs** row shows how many packs are paired, the charge and the current draw. Press **Find packs** to pair them, or **Details** to see each pack. See [Battery packs](/hardware-setup/jelly#battery-packs).
+
+Before the packs are paired, the card estimates the charge from the battery voltage while the lift is connected:
 
 - A reading with `~` (for example `~40%`) was measured while Jelly was moving, so it reads low.
 - While an operation uses the bus, the last reading stays dimmed. Hover it to see its age.
-- The figure is a rough range, not an exact gauge. For an exact charge, use the batteries' LiTime Bluetooth app.
+- The estimate is a rough range, not an exact gauge.
 
-From Python, [`Jelly.battery`](/api/robot#jelly) returns the same estimate.
+From Python, [`Jelly.battery`](/api/robot#jelly) returns the voltage estimate.
 
 #### Cut power
 

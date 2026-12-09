@@ -31,6 +31,7 @@ import {
   fetchCanInterfaces,
   fetchCommands,
   fetchInfo,
+  fetchBatteryStatus,
   fetchJellyStatus,
   fetchOpStatus,
   fetchRobotStatus,
@@ -75,6 +76,7 @@ import {
   type FormValue,
   type HardwareProfile,
   type JellyDevice,
+  type BatteryPacksStatus,
   type JellyStatus,
   type OperationId,
   type PolicyState,
@@ -302,6 +304,8 @@ export default function ControlPanel() {
   // Mantis one. null until fetched; jellySupported drops to false on a host
   // too old to expose them (404), so their tiles say so instead of failing.
   const [jelly, setJelly] = useState<JellyStatus | null>(null)
+  // Null until fetched, and on a host that predates the battery link.
+  const [batteryPacks, setBatteryPacks] = useState<BatteryPacksStatus | null>(null)
   const [jellySupported, setJellySupported] = useState(true)
   const [jellyBusy, setJellyBusy] = useState<Partial<Record<JellyDevice, boolean>>>({})
   // One automatic connect per (device, interface, server epoch); a manual
@@ -516,6 +520,7 @@ export default function ControlPanel() {
       setCanProfiles(null)
       setCanDevices(null)
       setJelly(null)
+      setBatteryPacks(null)
       setJellySupported(true)
       setJellyBusy({})
       autoJellyAttemptsRef.current.clear()
@@ -687,6 +692,13 @@ export default function ControlPanel() {
           // as unavailable rather than as a disconnected device.
           if (String(error).includes("HTTP 404")) setJellySupported(false)
           setJelly(null)
+        })
+      fetchBatteryStatus()
+        .then((status) => {
+          if (active) setBatteryPacks(status)
+        })
+        .catch(() => {
+          if (active) setBatteryPacks(null)
         })
     }
     poll()
@@ -877,6 +889,7 @@ export default function ControlPanel() {
     setCanProfiles(null)
     setCanDevices(null)
     setJelly(null)
+    setBatteryPacks(null)
     setJellySupported(true)
     setJellyBusy({})
     autoJellyAttemptsRef.current.clear()
@@ -2637,6 +2650,8 @@ export default function ControlPanel() {
               canDevices={canDevices}
               onJellyConnect={(device) => void jellyConnectClick(device)}
               onJellyDisconnect={(device) => void jellyDisconnectClick(device)}
+              batteryPacks={batteryPacks}
+              onBatteryPacks={setBatteryPacks}
               selectedProfile={hardwareProfile}
               onSelectProfile={(profile) => void selectHardwareProfile(profile)}
               selectDisabled={isLive || hardwareProfileSaving}

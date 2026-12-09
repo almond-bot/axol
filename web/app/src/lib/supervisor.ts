@@ -782,6 +782,16 @@ export interface JellyBattery {
   ageSeconds: number
   /** False while a task owns the bus or the board went quiet: last known. */
   live: boolean
+  /** Where the reading comes from: the packs' BMS, or the lift board's voltage estimate (default). */
+  source?: "bms" | "voltage"
+  /** BMS only: amps, positive charging. */
+  current?: number
+  /** BMS only: hours left at the present draw. */
+  hoursLeft?: number | null
+  /** BMS only: active protections reported by a pack. */
+  protections?: string[]
+  /** BMS only: paired packs that are not answering. */
+  packsMissing?: number
 }
 
 export interface JellyLiftStatus extends JellyLinkStatusBase {
@@ -813,6 +823,158 @@ export async function jellyConnect(device: JellyDevice, automatic = false): Prom
 
 export async function jellyDisconnect(device: JellyDevice): Promise<JellyStatus> {
   return json(await fetch(apiUrl(`/api/jelly/${device}/disconnect`), { method: "POST" }))
+}
+
+// ---------------------------------------------------------------------------
+// Jelly's LiTime battery packs (BMS over Bluetooth)
+// ---------------------------------------------------------------------------
+
+/** One pack's BMS reading (almond_axol/robot/battery_packs.py pack_status_dict). */
+export interface BatteryPackReading {
+  /** Volts, sum of the cells. */
+  voltage: number
+  terminalVoltage: number
+  /** Amps, positive charging, negative discharging. */
+  current: number
+  power: number
+  /** The BMS's own state of charge, 0-100. */
+  soc: number
+  /** State of health, %. */
+  soh: number
+  remainingAh: number
+  fullCapacityAh: number
+  cycles: number
+  dischargedAhTotal: number
+  cellTemperature: number
+  bmsTemperature: number
+  cellVoltages: number[]
+  cellSpread: number
+  state: string
+  charging: boolean
+  /** The discharge output was switched off from the LiTime app. */
+  dischargeOff: boolean
+  protections: string[]
+  protectionMask: number
+  failureMask: number
+  balancingMask: number
+}
+
+export interface BatteryPack {
+  address: string
+  /** Advertised name, e.g. L-24050BNNA70-C01952. */
+  name: string | null
+  /** The name's unit code (C01952), printed on the pack's QR label. */
+  unit: string | null
+  connected: boolean
+  connecting: boolean
+  /** Read in the last few seconds. */
+  live: boolean
+  ageSeconds: number | null
+  error: string | null
+  status: BatteryPackReading | null
+}
+
+/** The paired packs as one battery (they run in parallel). */
+export interface BatteryCombined {
+  soc: number
+  remainingAh: number
+  fullCapacityAh: number
+  current: number
+  power: number
+  voltage: number
+  charging: boolean
+  maxTemperature: number
+  minTemperature: number
+  protections: string[]
+  dischargeOff: boolean
+  /** Hours left at the present draw; null unless discharging. */
+  hoursLeft: number | null
+}
+
+export interface BatteryFindResult {
+  address: string
+  name: string | null
+  unit: string | null
+  rssi: number | null
+  /** Its current followed this robot's load: one of this robot's packs. */
+  matched: boolean
+  /** Extra amps the pack supplied while the load was on. */
+  step: number
+  score: number
+  correlation: number
+  meanCurrent: number
+  paired: boolean
+}
+
+export type BatteryFindState = "idle" | "scanning" | "connecting" | "measuring" | "done" | "error"
+
+export interface BatteryFind {
+  state: BatteryFindState
+  progress?: number
+  /** Length of the measuring step. */
+  seconds?: number
+  results?: BatteryFindResult[]
+  skipped?: { address: string; name: string | null; reason: string }[]
+  error?: string
+  /** Started by the server on a Jelly with nothing paired. */
+  auto?: boolean
+  /** That automatic run paired the packs it found. */
+  autoPaired?: boolean
+}
+
+export interface BatteryPacksStatus {
+  /** False when the host has no usable Bluetooth. */
+  available: boolean
+  unavailableReason: string | null
+  paired: boolean
+  packs: BatteryPack[]
+  /** Live packs combined; null before any reading. */
+  combined: BatteryCombined | null
+  /** Every paired pack read in the last few seconds. */
+  allLive: boolean
+  find: BatteryFind
+  /** The server finds the packs by itself on a Jelly with none paired. */
+  autoFind?: boolean
+}
+
+export async function fetchBatteryStatus(): Promise<BatteryPacksStatus> {
+  return json(await fetch(apiUrl("/api/battery/status")))
+}
+
+export async function startBatteryFind(): Promise<BatteryPacksStatus> {
+  return json(await fetch(apiUrl("/api/battery/find"), { method: "POST" }))
+}
+
+export async function cancelBatteryFind(): Promise<BatteryPacksStatus> {
+  return json(await fetch(apiUrl("/api/battery/find/cancel"), { method: "POST" }))
+}
+
+export async function pairBatteryPacks(
+  packs: { address: string; name?: string | null }[]
+): Promise<BatteryPacksStatus> {
+  return json(
+    await fetch(apiUrl("/api/battery/pair"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ packs }),
+    })
+  )
+}
+
+/** Forget one pack, or every pack when `address` is omitted. */
+export async function unpairBatteryPacks(address?: string): Promise<BatteryPacksStatus> {
+  return json(
+    await fetch(
+      apiUrl("/api/battery/unpair"),
+      address
+        ? {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ address }),
+          }
+        : { method: "POST" }
+    )
+  )
 }
 
 // ---------------------------------------------------------------------------

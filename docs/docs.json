@@ -197,6 +197,12 @@
                 ]
               },
               {
+                "group": "Battery",
+                "pages": [
+                  "cli/battery"
+                ]
+              },
+              {
                 "group": "Cameras",
                 "pages": [
                   "cli/zed-install",
