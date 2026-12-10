@@ -34,9 +34,9 @@ Other commands, such as `collect-data`, use the same setting under `robot_config
 
 ## What to expect
 
-- Joint Tracker sends the arm about 30 commands a second, whatever rate your command source uses.
-- If your command source is slower, Joint Tracker repeats the last command to fill the gaps.
-- The arm keeps receiving the last command until you disable or disconnect it, even if the command source stops.
+- Joint Tracker sends a new command each time it finishes compensating the newest command it received. The rate depends on the Host Computer. It can be faster or slower than your command source.
+- If your command source is slower, Joint Tracker keeps compensating the last command it received until a new one arrives.
+- The arm keeps receiving the last command, even if the command source stops. This ends when you disable or disconnect the arm, or when another command takes control of it, such as gravity compensation.
 - The arm follows each command with a short delay.
 - Joint limits still apply to the compensated positions.
 

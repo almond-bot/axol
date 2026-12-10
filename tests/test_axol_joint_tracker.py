@@ -307,7 +307,7 @@ class JointTrackerRealShaperTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(arm._joint_tracker)
         self.assertEqual(len(self.trackers), 1)  # no second shaper was built
         sends_at_close = motor.set_impedance.await_count
-        await asyncio.sleep(0.1)  # about three periods: a live worker would send
+        await asyncio.sleep(0.1)  # a live worker would keep sending
         self.assertEqual(motor.set_impedance.await_count, sends_at_close)
 
 

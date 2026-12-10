@@ -795,7 +795,8 @@ class ArmConfig:
     )
     # Folder with this arm's Joint Tracker models. Unset turns Joint Tracker off.
     joint_tracker_model_dir: str | None = None
-    # Seconds between Joint Tracker solves. Keep the default unless Reforge advises.
+    # Time step [s] that Joint Tracker assumes between commands. It does not set how
+    # often commands are sent. Keep the default unless Reforge advises.
     joint_tracker_sample_time_s: float = 1 / 30
 
     def __post_init__(self) -> None:

@@ -23,8 +23,9 @@ from almond_axol.robot.joint_tracker import JointTrackerShaper
 
 MODEL_DIR = "/models/left"
 SAMPLE_TIME_S = 1.0 / 30.0
-# Short enough that a test sees several cycles quickly, long enough to pace.
-FAST_SAMPLE_TIME_S = 0.01
+# Far longer than any test waits. A worker paced by it could not send five times in
+# time, so the tests that use it show that the worker is not paced.
+LONG_SAMPLE_TIME_S = 5.0
 # The fake stream adds this to every arm joint, so a test can see the compensation.
 COMPENSATION_RAD = 0.1
 TIMEOUT_S = 5.0
@@ -144,7 +145,7 @@ def fake_reforge_core(trackers: list[FakeTracker]) -> dict[str, types.ModuleType
 
 
 class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
-    """Covers the config, the paced worker, errors, reset, aclose and loop changes."""
+    """Covers the config, the worker, errors, reset, aclose and loop changes."""
 
     def setUp(self) -> None:
         """Inject fake reforge-core modules and collect the trackers they build."""
@@ -240,31 +241,59 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(solve_threads)
         self.assertNotIn(threading.get_ident(), solve_threads)
 
-    async def test_with_no_new_target_the_last_one_repeats_each_period(self) -> None:
-        """Solves the last target again each period, until reset stops the worker."""
-        shaper = self.make_shaper(FAST_SAMPLE_TIME_S)
+    async def test_with_no_new_target_the_last_one_repeats_back_to_back(self) -> None:
+        """Re-solves the last target in back-to-back cycles until reset stops them."""
+        shaper = self.make_shaper(LONG_SAMPLE_TIME_S)
         loop = asyncio.get_running_loop()
         sent_at_s: list[float] = []
         self.send_hook = lambda: sent_at_s.append(loop.time())
         target = np.full(8, 0.5)
         shaper.submit(target)
-        for _ in range(3):
+        for _ in range(5):
             await self.next_output()
-        # Sends are paced, not a busy loop. The bound is loose because a loaded
-        # machine can stretch any one wait.
-        self.assertLess(sent_at_s[0], sent_at_s[1])
-        self.assertLess(sent_at_s[1], sent_at_s[2])
-        self.assertGreaterEqual(sent_at_s[2] - sent_at_s[0], FAST_SAMPLE_TIME_S / 2)
+        # Five sends would take 20 s at this period. They take far less.
+        self.assertLess(sent_at_s[4] - sent_at_s[0], LONG_SAMPLE_TIME_S)
         rows = self.tracker.streams[0].rows
-        self.assertGreaterEqual(len(rows), 3)
+        self.assertGreaterEqual(len(rows), 5)
         for row in rows:
             np.testing.assert_array_equal(row, target[:7])
         # After reset, the worker waits for a submit, so nothing more is sent.
         while not self.outbox.empty():
             self.outbox.get_nowait()
         shaper.reset()
-        await asyncio.sleep(5 * FAST_SAMPLE_TIME_S)
+        await asyncio.sleep(0.05)
         self.assertTrue(self.outbox.empty())
+
+    async def test_other_tasks_run_between_back_to_back_cycles(self) -> None:
+        """Lets another task run between every two back-to-back cycles."""
+        shaper = self.make_shaper(LONG_SAMPLE_TIME_S)
+        ticks = 0
+        ticks_at_send: list[int] = []
+
+        async def tick() -> None:
+            """Count turns of the event loop, yielding after each one."""
+            nonlocal ticks
+            while True:
+                ticks += 1
+                await asyncio.sleep(0)
+
+        def record_send() -> None:
+            """Record the ticker's count at this send."""
+            ticks_at_send.append(ticks)
+            # A worker that never yields would starve this test, so stop it instead.
+            if len(ticks_at_send) >= 100 and ticks_at_send[-100] == ticks:
+                raise RuntimeError("the worker never yielded to the event loop")
+
+        ticker = asyncio.create_task(tick())
+        self.send_hook = record_send
+        shaper.submit(np.full(8, 0.5))
+        for _ in range(10):
+            await self.next_output()
+        ticker.cancel()
+        self.send_hook = lambda: None  # the ticker is gone, so stop the guard
+        # The ticker ran between each pair of the first ten sends.
+        pairs = zip(ticks_at_send[:10], ticks_at_send[1:10])
+        self.assertTrue(all(later > earlier for earlier, later in pairs))
 
     async def test_worker_error_is_raised_once_then_the_worker_restarts(self) -> None:
         """Raises a solve or send error once, then restarts the worker on submit."""
@@ -380,8 +409,10 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         shaper.reset()
         await closing
         self.assertEqual(len(self.tracker.streams), 1)  # reset built no new stream
+        rows = self.tracker.streams[0].rows
+        rows_at_close = len(rows)  # the worker may have solved before the close
         self.assertIsNone(shaper._solve(shaper._generation, np.ones(8)))
-        self.assertEqual(len(self.tracker.streams[0].rows), 1)  # nothing appended
+        self.assertEqual(len(rows), rows_at_close)  # nothing appended after close
 
     def test_a_later_event_loop_restarts_the_worker(self) -> None:
         """Keeps sending on a second asyncio.run after the first loop has closed."""

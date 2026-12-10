@@ -1,4 +1,4 @@
-"""Joint Tracker shaping of one arm's position targets on a fixed time base."""
+"""Joint Tracker shaping of one arm's position targets."""
 
 from __future__ import annotations
 
@@ -24,19 +24,18 @@ _N_APPLY_SCALE = 1.0e-9
 
 
 class JointTrackerShaper:
-    """Shape one arm's position targets with Joint Tracker on a fixed time base.
+    """Shape one arm's position targets with Joint Tracker in a back-to-back worker.
 
-    After the first `submit`, a worker sends one compensated target per sample
-    period, whatever rate the caller submits at. Each cycle solves the newest
-    unread target. With none new, it solves the last target again, so Joint
-    Tracker gets one sample per period. Cycles keep to an absolute time base, so
-    the period averages `sample_time_s` while a solve and send fit in it. A
-    longer cycle makes the period max(solve + send time, `sample_time_s`) on
-    average.
+    After the first `submit`, a worker sends one compensated target per cycle,
+    whatever rate the caller submits at. Each cycle solves the newest unread
+    target. With none new, it solves the last target again, so the arm keeps
+    getting commands. A cycle starts as soon as the previous send returns, so the
+    send rate is set by how fast Joint Tracker solves. `sample_time_s` is only the
+    fixed time step that Joint Tracker assumes between commands.
 
-    The worker runs until `reset` or `aclose`. Joint Tracker keeps every point it
-    solves in memory, about 20 MB per hour at 30 Hz. Call `reset` between
-    sessions to free that memory.
+    The worker runs until `reset` or `aclose`. The Python stream keeps a history
+    of every point it appends, so memory grows with each solve until `reset`
+    replaces the stream. Call `reset` between sessions to free that memory.
     """
 
     def __init__(
@@ -51,7 +50,8 @@ class JointTrackerShaper:
 
         Args:
             model_dir: Joint Tracker model bundle directory.
-            sample_time_s: Command sample period [s].
+            sample_time_s: Fixed time step [s] that Joint Tracker assumes between
+                commands. It does not pace the sends.
             send: Coroutine function that receives each compensated target, an
                 8-vector laid out like the submitted target.
             label: Arm name, `"left"` or `"right"`, used in log and error text.
@@ -83,7 +83,6 @@ class JointTrackerShaper:
         # reforge-core is imported lazily, so its types are not available here.
         self._tracker: Any = JointTrackerInterface(config)
         self._buffer: Any = self._tracker.process_trajectory_stream_mode()
-        self._sample_time_s = sample_time_s
         self._send = send
         self._label = label
         # Serializes stream access between the solve thread and reset() or aclose().
@@ -180,16 +179,15 @@ class JointTrackerShaper:
             self._buffer.close()
 
     async def _run(self) -> None:
-        """Run one cycle per sample period until cancelled or a step fails.
+        """Run cycles back to back until cancelled or a step fails.
 
         A cycle takes the newest unread target, or else repeats the held one. It
-        solves in a thread, sends the result, and waits for its tick on the time
-        base. Before the first submit and after `reset`, the worker waits for the
-        next submit, and the time base restarts then. A failure resets the stream,
-        is logged and kept for the next submit, and the worker returns.
+        solves in a thread and sends the result. The next cycle starts as soon as
+        that send returns. Before the first submit and after `reset`, the worker
+        waits for the next submit. A failure resets the stream, is logged and kept
+        for the next submit, and the worker returns.
         """
         loop = asyncio.get_running_loop()
-        next_tick_s = loop.time()
         while True:
             # Take under reset()'s lock, so no reset() can split the take.
             with self._lock:
@@ -200,7 +198,6 @@ class JointTrackerShaper:
             if hold is None:  # no target since the start or the last reset
                 self._wake.clear()  # drop a wake-up left by an earlier submit
                 await self._wake.wait()
-                next_tick_s = loop.time()
                 continue
             try:
                 compensated = await loop.run_in_executor(
@@ -222,11 +219,9 @@ class JointTrackerShaper:
                 self.reset()
                 self._error = exc
                 return
-            # Ticks are absolute, so a slow wake-up does not stretch the period. A
-            # cycle that overran its tick starts the next one at once, with no catch-up.
-            next_tick_s = max(next_tick_s + self._sample_time_s, loop.time())
-            if next_tick_s > loop.time():
-                await asyncio.sleep(next_tick_s - loop.time())
+            # An instant solve can finish before the await, and then the await does
+            # not yield. Yield here so other tasks run between cycles.
+            await asyncio.sleep(0)
 
     def _solve(self, generation: int, target: np.ndarray) -> np.ndarray | None:
         """Solve one raw target on the current stream. Runs in the solve thread.
