@@ -1,0 +1,43 @@
+---
+title: "Joint Tracker"
+description: "Turn on Joint Tracker for each arm with its model folder, then check the arm's motion."
+---
+
+Joint Tracker changes the positions you command for each arm before they reach the motors. Each change comes from a model of that arm, so every arm needs its own model.
+
+## Install
+
+Joint Tracker needs Python 3.12 and a Reforge license. The one-command install uses Python 3.13, so add Joint Tracker to the `axol` tool with the same locations and extras as that install. Run this on the Host Computer:
+
+```bash
+sudo env UV_TOOL_DIR=/opt/axol/uv/tools UV_PYTHON_INSTALL_DIR=/opt/axol/uv/python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install --python 3.12 --force "almond-axol[lerobot,sim,joint-tracker]"
+sudo chmod -R a+rX /opt/axol/uv
+axol provision
+sudo systemctl restart axol
+```
+
+Updating Axol replaces this install with Python 3.13 and no Joint Tracker. Run these commands again after each update.
+
+## Models
+
+Each arm needs its own model folder. Reforge creates the models with reforge-interface, so contact Reforge to get them.
+
+## Turn it on
+
+Joint Tracker is off for an arm until you give it a model folder. On `teleop`, pass the folder for each arm:
+
+```bash
+axol teleop --axol.left.joint_tracker_model_dir ~/joint-tracker/left --axol.right.joint_tracker_model_dir ~/joint-tracker/right
+```
+
+Other commands, such as `collect-data`, use the same setting under `robot_config.axol_config`, for example `--robot_config.axol_config.left.joint_tracker_model_dir`. See [Command configuration](/cli/configuration).
+
+## What to expect
+
+- Joint Tracker sends the arm about 30 commands a second, whatever rate your command source uses.
+- If your command source is slower, Joint Tracker repeats the last command to fill the gaps.
+- The arm keeps receiving the last command until you disable or disconnect it, even if the command source stops.
+- The arm follows each command with a short delay.
+- Joint limits still apply to the compensated positions.
+
+Check the arm's motion on the robot before you run a task with it.
