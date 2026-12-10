@@ -523,7 +523,7 @@ def _scan_bus_channels() -> list[_BusChannel]:
     # A hub set up over Ethernet (`axol can.ethernet`) may also be on USB;
     # its USB channels keep their kernel names and get no role.
     bridged = ethernet.bridged_serial()
-    for iface_path in Path("/sys/class/net").glob("can*"):
+    for iface_path in sorted(Path("/sys/class/net").glob("can*")):
         info = subprocess.run(
             ["udevadm", "info", "-a", "-p", str(iface_path)],
             capture_output=True,
