@@ -2,9 +2,8 @@ import { ExternalLink, GitBranch, Tag } from "lucide-react"
 import { useState } from "react"
 import type { UpdateChannel, UpdateStatus } from "@/lib/supervisor"
 import { describeChange } from "@/lib/update-view"
-import { Button, buttonVariants } from "@/components/ui/button"
+import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { cn } from "@/lib/utils"
 
 /** The confirmation for switching to `target`. */
 function confirmation(target: UpdateChannel): { title: string; body: string; button: string } {
@@ -89,21 +88,22 @@ export function SoftwareChannel({
           >
             <div className="flex flex-col gap-1">
               <h3 className="font-heading text-base font-semibold">{copy.title}</h3>
-              <p className="font-mono text-xs text-white/70">{jump}</p>
+              <div className="flex items-center justify-between gap-3">
+                <p className="min-w-0 truncate font-mono text-xs text-white/70">{jump}</p>
+                <a
+                  href={link}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex shrink-0 items-center gap-1 text-xs text-white/60 hover:text-white [&_svg]:size-3.5"
+                >
+                  {linkLabel}
+                  <ExternalLink />
+                </a>
+              </div>
               <p className="text-sm leading-relaxed whitespace-normal text-white/45">{copy.body}</p>
             </div>
             {blocker && <p className="text-xs whitespace-normal text-amber-200/70">{blocker}</p>}
-            <div className="flex items-center gap-2 pt-1">
-              <a
-                href={link}
-                target="_blank"
-                rel="noreferrer"
-                className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "text-white/60")}
-              >
-                {linkLabel}
-                <ExternalLink />
-              </a>
-              <span className="ml-auto" />
+            <div className="flex items-center justify-end gap-2 pt-1">
               <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
                 Cancel
               </Button>
