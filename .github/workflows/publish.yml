@@ -109,6 +109,14 @@ jobs:
       - name: Build axol-rt
         working-directory: rust/axol-rt
         run: cargo build --release --locked
+      # `pip download` runs meson on the PyGObject and pycairo sdists to read
+      # their metadata, so it needs the headers `axol gst.install` puts on a
+      # robot (almond_axol/cli/gst/install.py _APT_PACKAGES).
+      - name: Install PyGObject build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgirepository1.0-dev gobject-introspection libcairo2-dev pkg-config
       - name: Build the offline bundle
         env:
           AXOL_BUNDLE_SIGNING_KEY: ${{ secrets.AXOL_BUNDLE_SIGNING_KEY }}
