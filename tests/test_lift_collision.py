@@ -32,7 +32,7 @@ _DECK = ("deck",)
 class LiftShiftTest(unittest.TestCase):
     def test_jelly_lift_leaves_the_deck_and_lower_column_behind(self) -> None:
         shift, travel = lift_link_shift("mobile", gripper="parallel")
-        self.assertAlmostEqual(travel, 0.305)
+        self.assertAlmostEqual(travel, 0.336)
         names = list(shared_robot("mobile", gripper="parallel").links.names)
         row = {n: shift[names.index(n)] for n in names}
         # Two equal stages: the deck rises twice as fast as the middle one.
@@ -92,7 +92,7 @@ class SolverLiftTest(unittest.TestCase):
         home = np.zeros(14, np.float32)
         self.assertGreater(self._deck_clearance(home), 0.15)
         self.solver.set_lift(0.5)
-        self.assertAlmostEqual(self.solver.lift_lowered, 0.1525, places=6)
+        self.assertAlmostEqual(self.solver.lift_lowered, 0.168, places=6)
         # Hanging straight down with the lift half lowered, the hands are in
         # the deck (the physics hulls agree).
         self.assertLess(self._deck_clearance(home), 0.0)
@@ -108,7 +108,7 @@ class SolverLiftTest(unittest.TestCase):
         )
         for _ in range(150):
             q = s.ik(q, **targets)
-        # The torso 0.27 m lower (each stage 0.137 m).
+        # The torso 0.30 m lower (each stage 0.151 m).
         s.set_lift(0.55)
         # The lift came down with the hands just over the deck: now in it.
         self.assertLess(self._deck_clearance(q), -0.02)
@@ -191,7 +191,7 @@ class LiftClearanceTest(unittest.TestCase):
         goal = worker.rest_goal()
         self.assertGreater(self._deck_clearance(goal), 0.0)
         # The solver is left as it was.
-        self.assertAlmostEqual(s.lift_lowered, 0.7 * 0.305, places=6)
+        self.assertAlmostEqual(s.lift_lowered, 0.7 * 0.336, places=6)
         np.testing.assert_allclose(s.posture_pose, posture)
         # The planned return ends there.
         np.testing.assert_array_equal(worker.path_goal("rest"), goal)

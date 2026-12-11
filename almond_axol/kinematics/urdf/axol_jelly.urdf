@@ -4,7 +4,7 @@
      exactly; joint limits and meshes are the export's. One model for IK,
      the viewers and physics simulators. Moving: the 14 arm joints, the
      Jelly base in the plane (base_x, base_y, base_yaw about the Jelly
-     centre, in the world frame), the lift (lift, 0 = fully raised, 0.305 m
+     centre, in the world frame), the lift (lift, 0 = fully raised, 0.336 m
      = fully lowered, lowering each of the two stages; lift_2 mimics it, so
      the torso lowers twice the lift value), the four wheels (continuous),
      each gripper's fingers (left_finger_1 / right_finger_1, the second
@@ -275,9 +275,9 @@
     </link>
     <link name="left_w2">
         <inertial>
-            <origin xyz="-0.0289778 0.0156425 -0.0989519" rpy="0 0 0" />
+            <origin xyz="-0.0289691 0.0156043 -0.0991196" rpy="0 0 0" />
             <mass value="0.34" />
-            <inertia ixx="0.00226612" ixy="1.86111e-05" ixz="-6.5802e-05" iyy="0.00223619" iyz="0.000401527" izz="0.00032118" />
+            <inertia ixx="0.00227434" ixy="1.85196e-05" ixz="-6.5777e-05" iyy="0.0022448" iyz="0.000401432" izz="0.000320754" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -499,9 +499,9 @@
     </link>
     <link name="right_w2">
         <inertial>
-            <origin xyz="0.0280221 0.0156438 -0.0989521" rpy="0 0 0" />
+            <origin xyz="0.0280309 0.0156056 -0.0991197" rpy="0 0 0" />
             <mass value="0.34" />
-            <inertia ixx="0.00226614" ixy="-1.35381e-05" ixz="4.12218e-05" iyy="0.00223424" iyz="0.000401562" izz="0.000319232" />
+            <inertia ixx="0.00227437" ixy="-1.35515e-05" ixz="4.15926e-05" iyy="0.00224288" iyz="0.000401467" izz="0.000318842" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -797,6 +797,19 @@
         <parent link="base" />
         <child link="lift_plate" />
     </joint>
+    <link name="deck">
+        <ik_collision>
+            <origin xyz="0 0 0.124" rpy="-3.13744 1.5708 0" />
+            <geometry>
+                <box size="0.21001 0.60801 0.60801" />
+            </geometry>
+        </ik_collision>
+    </link>
+    <joint name="deck_0" type="fixed">
+        <origin xyz="0 0 0" rpy="0 0 0" />
+        <parent link="jelly" />
+        <child link="deck" />
+    </joint>
     <link name="left_wrist_camera">
         <inertial>
             <origin xyz="0.000220498 -0.0665816 -0.0479421" rpy="0 0 0" />
@@ -937,9 +950,9 @@
     </joint>
     <link name="jelly">
         <inertial>
-            <origin xyz="0 0 0.215047" rpy="0 0 0" />
+            <origin xyz="0 0 0.207368" rpy="0 0 0" />
             <mass value="40" />
-            <inertia ixx="1.61664" ixy="4.78699e-05" ixz="-4.81813e-17" iyy="1.59772" iyz="-2.8646e-17" izz="1.98433" />
+            <inertia ixx="1.6053" ixy="-3.54907e-17" ixz="-6.09256e-17" iyy="1.58676" iyz="-1.36485e-18" izz="1.98773" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -963,17 +976,17 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0 0 0.409" rpy="-3.14159 0 -3.14159" />
+            <origin xyz="0 0 0.4" rpy="-3.14159 0 -3.14159" />
             <geometry>
-                <box size="0.082 0.146 0.352" />
+                <box size="0.082 0.146 0.34601" />
             </geometry>
         </ik_collision>
     </link>
     <link name="lift_stage">
         <inertial>
-            <origin xyz="0 0 0.757" rpy="0 0 0" />
+            <origin xyz="0 0 0.744" rpy="0 0 0" />
             <mass value="3" />
-            <inertia ixx="0.034829" ixy="0" ixz="0" iyy="0.031373" iyz="2.94505e-18" izz="0.006344" />
+            <inertia ixx="0.034484" ixy="0" ixz="0" iyy="0.031028" iyz="0" izz="0.006344" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -991,17 +1004,17 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0 0 0.757" rpy="-3.14159 0 -3.14159" />
+            <origin xyz="0 0 0.744" rpy="-3.14159 0 -3.14159" />
             <geometry>
-                <box size="0.078 0.14201 0.34801" />
+                <box size="0.078 0.14201 0.346" />
             </geometry>
         </ik_collision>
     </link>
     <link name="left_finger_1">
         <inertial>
-            <origin xyz="0.0179447 -0.0341337 -0.027018" rpy="0 0 0" />
+            <origin xyz="0.0387828 -0.0301496 -0.0150354" rpy="0 0 0" />
             <mass value="0.04" />
-            <inertia ixx="2.52203e-05" ixy="3.10913e-06" ixz="3.52034e-06" iyy="2.01087e-05" iyz="-3.36175e-06" izz="2.67381e-05" />
+            <inertia ixx="2.50723e-05" ixy="3.32488e-06" ixz="3.62191e-06" iyy="2.03001e-05" iyz="-3.40814e-06" izz="2.67453e-05" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1019,17 +1032,17 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0.0204719 -0.0345397 -0.0339637" rpy="-2.577 1.10215 2.577" />
+            <origin xyz="0.0401264 -0.0384685 -0.012506" rpy="-0.339278 -0.778809 -0.339278" />
             <geometry>
-                <cylinder radius="0.04314" length="0.05683" />
+                <cylinder radius="0.04516" length="0.04409" />
             </geometry>
         </ik_collision>
     </link>
     <link name="left_finger_2">
         <inertial>
-            <origin xyz="0.0180189 -0.0340903 -0.0251935" rpy="0 0 0" />
+            <origin xyz="0.0387828 -0.0301496 -0.0150354" rpy="0 0 0" />
             <mass value="0.04" />
-            <inertia ixx="2.52456e-05" ixy="3.14048e-06" ixz="3.57575e-06" iyy="2.01899e-05" iyz="-3.46161e-06" izz="2.669e-05" />
+            <inertia ixx="2.50723e-05" ixy="3.32488e-06" ixz="3.62191e-06" iyy="2.03001e-05" iyz="-3.40814e-06" izz="2.67453e-05" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1047,17 +1060,17 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0.0196581 -0.0342062 -0.0321382" rpy="-2.56738 1.0723 2.56738" />
+            <origin xyz="0.0401264 -0.0384685 -0.012506" rpy="-0.339278 -0.778809 -0.339278" />
             <geometry>
-                <cylinder radius="0.04323" length="0.05479" />
+                <cylinder radius="0.04516" length="0.04409" />
             </geometry>
         </ik_collision>
     </link>
     <link name="right_finger_1">
         <inertial>
-            <origin xyz="0.0179447 -0.0341337 -0.027018" rpy="0 0 0" />
+            <origin xyz="0.0387828 -0.0301496 -0.0150354" rpy="0 0 0" />
             <mass value="0.04" />
-            <inertia ixx="2.52203e-05" ixy="3.10913e-06" ixz="3.52034e-06" iyy="2.01087e-05" iyz="-3.36175e-06" izz="2.67381e-05" />
+            <inertia ixx="2.50723e-05" ixy="3.32488e-06" ixz="3.62191e-06" iyy="2.03001e-05" iyz="-3.40814e-06" izz="2.67453e-05" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1075,17 +1088,17 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0.0204719 -0.0345397 -0.0339637" rpy="-2.577 1.10215 2.577" />
+            <origin xyz="0.0401264 -0.0384685 -0.012506" rpy="-0.339278 -0.778809 -0.339278" />
             <geometry>
-                <cylinder radius="0.04314" length="0.05683" />
+                <cylinder radius="0.04516" length="0.04409" />
             </geometry>
         </ik_collision>
     </link>
     <link name="right_finger_2">
         <inertial>
-            <origin xyz="0.0180189 -0.0340903 -0.0251935" rpy="0 0 0" />
+            <origin xyz="0.0387828 -0.0301496 -0.0150354" rpy="0 0 0" />
             <mass value="0.04" />
-            <inertia ixx="2.52456e-05" ixy="3.14048e-06" ixz="3.57575e-06" iyy="2.01899e-05" iyz="-3.46161e-06" izz="2.669e-05" />
+            <inertia ixx="2.50723e-05" ixy="3.32488e-06" ixz="3.62191e-06" iyy="2.03001e-05" iyz="-3.40814e-06" izz="2.67453e-05" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1103,9 +1116,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0.0196581 -0.0342062 -0.0321382" rpy="-2.56738 1.0723 2.56738" />
+            <origin xyz="0.0401264 -0.0384685 -0.012506" rpy="-0.339278 -0.778809 -0.339278" />
             <geometry>
-                <cylinder radius="0.04323" length="0.05479" />
+                <cylinder radius="0.04516" length="0.04409" />
             </geometry>
         </ik_collision>
     </link>
@@ -1202,42 +1215,29 @@
     <link name="head_camera_left_optical" />
     <link name="head_camera_right_optical" />
     <joint name="left_wrist_camera_optical_0" type="fixed">
-        <origin xyz="2.45697e-06 -0.0821122 -0.0662075" rpy="2.70526 7.56617e-06 -3.14158" />
+        <origin xyz="2.96137e-06 -0.0821122 -0.0662075" rpy="2.70526 1.52454e-07 -3.14158" />
         <parent link="left_wrist_camera" />
         <child link="left_wrist_camera_optical" />
     </joint>
     <joint name="right_wrist_camera_optical_0" type="fixed">
-        <origin xyz="2.70961e-06 -0.0821178 -0.066207" rpy="2.70526 -6.68623e-06 -3.14159" />
+        <origin xyz="2.10671e-06 -0.0821177 -0.066207" rpy="2.70526 -6.71364e-06 3.14159" />
         <parent link="right_wrist_camera" />
         <child link="right_wrist_camera_optical" />
     </joint>
     <joint name="head_camera_left_optical_0" type="fixed">
-        <origin xyz="0.0250102 -0.104017 0.138461" rpy="-2.61799 -2.03277e-06 -3.14159" />
+        <origin xyz="0.0250102 -0.104017 0.138461" rpy="-2.61799 2.03277e-06 -3.14159" />
         <parent link="head" />
         <child link="head_camera_left_optical" />
     </joint>
     <joint name="head_camera_right_optical_0" type="fixed">
-        <origin xyz="-0.0249784 -0.104017 0.138461" rpy="-2.61799 -2.03277e-06 -3.14159" />
+        <origin xyz="-0.0249784 -0.104017 0.138461" rpy="-2.61799 2.03277e-06 -3.14159" />
         <parent link="head" />
         <child link="head_camera_right_optical" />
-    </joint>
-    <link name="deck">
-        <ik_collision>
-            <origin xyz="0 0 0.13" rpy="-0.00414936 1.5708 0" />
-            <geometry>
-                <box size="0.21 0.60801 0.60801" />
-            </geometry>
-        </ik_collision>
-    </link>
-    <joint name="deck_0" type="fixed">
-        <origin xyz="0 0 0" rpy="0 0 0" />
-        <parent link="jelly" />
-        <child link="deck" />
     </joint>
     <link name="world" />
     <link name="floor" />
     <joint name="floor_0" type="fixed">
-        <origin xyz="-0.112228 5.24549e-06 -0.469551" rpy="0 0 0" />
+        <origin xyz="-0.112228 4.92463e-06 -0.456871" rpy="0 0 0" />
         <parent link="world" />
         <child link="floor" />
     </joint>
@@ -1256,7 +1256,7 @@
         </inertial>
     </link>
     <joint name="base_x" type="prismatic">
-        <origin xyz="-0.112228 5.24549e-06 -0.46944" rpy="0 0 0" />
+        <origin xyz="-0.112228 4.92463e-06 -0.456871" rpy="0 0 0" />
         <parent link="world" />
         <child link="base_x_link" />
         <axis xyz="1 0 0" />
@@ -1281,69 +1281,69 @@
         <parent link="jelly" />
         <child link="lift_stage" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.02" lower="0" upper="0.305" />
+        <limit effort="1000" velocity="0.02" lower="0" upper="0.336" />
     </joint>
     <joint name="lift_2" type="prismatic">
-        <origin xyz="0.112228 -5.24549e-06 0.46944" rpy="0 0 0" />
+        <origin xyz="0.112228 -4.92463e-06 0.456871" rpy="0 0 0" />
         <parent link="lift_stage" />
         <child link="root" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.02" lower="0" upper="0.305" />
+        <limit effort="1000" velocity="0.02" lower="0" upper="0.336" />
         <mimic joint="lift" multiplier="1" offset="0" />
     </joint>
     <joint name="left_finger_1_joint" type="prismatic">
-        <origin xyz="0.0125619 0.0340885 -0.0542893" rpy="1.57079 -2.65359e-06 -3.14159" />
+        <origin xyz="0.0450638 0.0225889 -0.0575393" rpy="1.57079 -2.65357e-06 -3.14158" />
         <parent link="left_gripper" />
         <child link="left_finger_1" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.0475" />
+        <limit effort="50" velocity="0.1" lower="0" upper="0.0475" />
     </joint>
     <joint name="left_finger_2_joint" type="prismatic">
-        <origin xyz="-0.0125578 -0.0324116 -0.0542893" rpy="1.5708 -3.76379e-12 4.69282e-06" />
+        <origin xyz="-0.0450595 -0.022412 -0.0575393" rpy="1.5708 -2.32705e-11 1e-05" />
         <parent link="left_gripper" />
         <child link="left_finger_2" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.0475" />
+        <limit effort="50" velocity="0.1" lower="0" upper="0.0475" />
         <mimic joint="left_finger_1_joint" multiplier="1" offset="0" />
     </joint>
     <joint name="right_finger_1_joint" type="prismatic">
-        <origin xyz="0.0125624 0.0340829 -0.0542888" rpy="1.5708 -1e-05 -3.14159" />
+        <origin xyz="0.0450643 0.0225828 -0.0575391" rpy="1.57079 -9.99998e-06 3.14159" />
         <parent link="right_gripper" />
         <child link="right_finger_1" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15395e-13" upper="0.0475" />
+        <limit effort="50" velocity="0.1" lower="0" upper="0.0475" />
     </joint>
     <joint name="right_finger_2_joint" type="prismatic">
-        <origin xyz="-0.0125574 -0.0324172 -0.0542887" rpy="1.5708 7.34641e-06 3.26795e-06" />
+        <origin xyz="-0.0450596 -0.022417 -0.0575384" rpy="1.5708 7.34639e-06 -2.03923e-06" />
         <parent link="right_gripper" />
         <child link="right_finger_2" />
         <axis xyz="1 0 0" />
-        <limit effort="50" velocity="0.1" lower="-2.15451e-13" upper="0.0475" />
+        <limit effort="50" velocity="0.1" lower="0" upper="0.0475" />
         <mimic joint="right_finger_1_joint" multiplier="1" offset="0" />
     </joint>
     <joint name="wheel_1" type="continuous">
-        <origin xyz="0.215834 0.215832 0.06335" rpy="3.14159 0 0" />
+        <origin xyz="0.215845 0.215844 0.0634611" rpy="3.14159 0 0" />
         <parent link="jelly" />
         <child link="wheel_1_link" />
         <axis xyz="-0.707107 0.707107 0" />
         <limit effort="20" velocity="30" />
     </joint>
     <joint name="wheel_2" type="continuous">
-        <origin xyz="0.215832 -0.215834 0.06335" rpy="0 0 -5.30718e-06" />
+        <origin xyz="0.215843 -0.215845 0.0634611" rpy="0 0 -5.30718e-06" />
         <parent link="jelly" />
         <child link="wheel_2_link" />
         <axis xyz="-0.707107 0.707107 0" />
         <limit effort="20" velocity="30" />
     </joint>
     <joint name="wheel_3" type="continuous">
-        <origin xyz="-0.215832 0.215834 0.06335" rpy="0 0 0" />
+        <origin xyz="-0.215843 0.215846 0.0634611" rpy="0 0 0" />
         <parent link="jelly" />
         <child link="wheel_3_link" />
         <axis xyz="0.707107 -0.707107 0" />
         <limit effort="20" velocity="30" />
     </joint>
     <joint name="wheel_4" type="continuous">
-        <origin xyz="-0.215834 -0.215832 0.06335" rpy="3.14159 0 0" />
+        <origin xyz="-0.215845 -0.215843 0.0634611" rpy="3.14159 0 0" />
         <parent link="jelly" />
         <child link="wheel_4_link" />
         <axis xyz="0.707107 -0.707107 0" />
