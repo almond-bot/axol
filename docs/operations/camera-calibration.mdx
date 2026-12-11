@@ -57,6 +57,8 @@ The arms only move on their own above the table. You lift them above it by hand 
 1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session. On Jelly, the run holds the wheels in place from start to finish. If Jelly's wheels don't start, the run stops before the arms move.
 2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**.
 3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
+   - If the board measures a little off its size, the run asks you to measure it. Measure across the long side with a ruler. If it matches the board picked in **Board**, press **Keep 30 mm** (the button shows the square size you picked). If it doesn't, press **Stop** and pick the right board. The result notes the size the head camera measured.
+   - If the board measures far off its size, the run stops before the arms move.
 4. The arms float. Lift both arms by hand until each gripper is at least 20 cm above the table, clear of the board and away from the robot's head. They stay where you leave them. Press **Continue**. The run checks that they are clear, then moves them to a raised pose.
 5. Stand in front of the robot, facing it. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run panel shows a map of the head camera's view, drawn as you see it facing the robot:
    - The white outline is where the board is now. **Board not seen** means the camera can't see the whole board.
@@ -81,7 +83,7 @@ When the run stops early, the arms float before they turn off:
 |---|---|
 | An arm pushes against something | The arms stop and float. Lower them to the rest pose by hand, then press **Turn off arms**. |
 | A move would come too close to the table | The move doesn't start, and the arms float. Lower them, then press **Turn off arms**. |
-| The board measures a different size from the board picked in **Board** | The run stops before the arms move. Pick the right board, then run it again. |
+| The board measures far off the size of the board picked in **Board** | The run stops before the arms move. Pick the right board, then run it again. |
 | The robot can't save the camera video fast enough | The run stops as soon as the recording does, and the arms float. Lower them, press **Turn off arms**, then run it again. |
 | An error | The arms float. Lower them, then press **Turn off arms**. |
 | You press **Stop** | The arms float for 8 seconds, then turn off. Lower them to the rest pose straight away. |
@@ -131,7 +133,18 @@ Some camera positions are found through the arm's joint angles: each wrist camer
 - repeatability between A and B for each camera's position on the robot;
 - how far the transform between the head camera's eyes, fitted on A, is from the factory value.
 
-Change a limit with `--checks.<name>`. For example:
+To change the limits in the control panel, set **Pass limits** to **Custom** before you press **Run**. You can then change these limits for that run:
+
+| Field | Check |
+|---|---|
+| **Distance from CAD (mm)** and **Angle from CAD (degrees)** | Distance from CAD |
+| **Arm accuracy (mm)** and **Arm accuracy (degrees)** | Arm accuracy |
+| **Joint offset (degrees)** | Joint offset |
+| **Reprojection median (px)** and **Reprojection p95 (px)** | Reprojection error |
+
+The result lists every limit you changed, and so does `package.json` in the evidence package. Loosen a limit only to keep recording while you fix the cause. A calibration that passes with loosened limits places the cameras less accurately.
+
+On the command line, change any limit with `--checks.<name>`. For example:
 
 - `--checks.repeat_deg 0.5 --checks.repeat_mm 2.5` judges each camera position's repeatability;
 - `--checks.wrist_median_px 2 --checks.wrist_p95_px 6` judges the wrist cameras' reprojection error;

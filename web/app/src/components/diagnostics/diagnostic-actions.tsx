@@ -21,6 +21,7 @@ import {
   fetchFieldSuggestions,
   flattenFields,
   missingRequired,
+  shownFields,
   uploadFirmware,
   type CommandSpec,
   type FirmwareBoard,
@@ -556,11 +557,10 @@ export function ActionDialog({
   }
 
   function handleRun() {
-    const formFields = [
-      ...fields,
-      ...(jointsField ? [jointsField] : []),
-      ...(firmwareField ? [firmwareField] : []),
-    ]
+    const formFields = shownFields(
+      [...fields, ...(jointsField ? [jointsField] : []), ...(firmwareField ? [firmwareField] : [])],
+      overrides
+    )
     const miss = missingRequired(formFields, overrides)
     if (busMode && !busValue) miss.unshift(armOnly ? "Arm" : "Bus")
     setMissing(miss)

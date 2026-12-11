@@ -2213,6 +2213,30 @@ export function isModified(field: SchemaField, value: FormValue | undefined): bo
   return String(value) !== defaultString(field)
 }
 
+/** Whether a form field gated by `showWhen` is shown: the controlling
+ * field's staged value (else its default) is a wanted one. */
+export function fieldShown(
+  field: SchemaField,
+  fields: SchemaField[],
+  overrides: Record<string, FormValue>
+): boolean {
+  const when = field.showWhen
+  if (!when) return true
+  const staged = overrides[when.key]
+  const value = staged != null ? staged : fields.find((f) => f.key === when.key)?.default
+  if (when.oneOf) return when.oneOf.some((wanted) => wanted === value)
+  return value === when.equals
+}
+
+/** The fields a form shows now. A value staged in a field that is hidden
+ * again (Custom limits switched back to Standard) must not be sent. */
+export function shownFields(
+  fields: SchemaField[],
+  overrides: Record<string, FormValue>
+): SchemaField[] {
+  return fields.filter((f) => fieldShown(f, fields, overrides))
+}
+
 /** Required fields with no value supplied yet (blocks Start). */
 export function missingRequired(
   fields: SchemaField[],
