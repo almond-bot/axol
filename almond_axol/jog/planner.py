@@ -61,17 +61,46 @@ class IkSolution:
 
 
 @dataclass
-class JogPlan:
-    """A planned move from the current configuration to an IK solution."""
+class ArmMove:
+    """One arm's part of a plan: its target, where it ends and its tip's path."""
 
-    arm: Arm
     target: Pose
     solution: IkSolution
+    path: list[np.ndarray]
+
+
+@dataclass
+class JogPlan:
+    """A planned move of one arm or both, from the current configuration to
+    an IK solution per arm, along one joint-space trajectory."""
+
+    moves: dict[Arm, ArmMove]
     q_from: np.ndarray
     trajectory: list[np.ndarray]
     rate: float
-    path: list[np.ndarray]
     id: int = field(default_factory=lambda: next(_plan_ids))
+
+    @property
+    def arm(self) -> str:
+        """``"left"``, ``"right"`` or ``"both"``."""
+        return next(iter(self.moves)) if len(self.moves) == 1 else "both"
+
+    @property
+    def _first(self) -> ArmMove:
+        return next(iter(self.moves.values()))
+
+    @property
+    def target(self) -> Pose:
+        """The first planned arm's target (the only one for a one-arm plan)."""
+        return self._first.target
+
+    @property
+    def solution(self) -> IkSolution:
+        return self._first.solution
+
+    @property
+    def path(self) -> list[np.ndarray]:
+        return self._first.path
 
     @property
     def duration(self) -> float:
@@ -200,38 +229,86 @@ class JogPlanner:
         grip: tuple[float, float] | None = None,
     ) -> JogPlan:
         """IK to the closest pose, then a collision-aware trajectory to it."""
+        return self.plan_arms(
+            q_now,
+            {arm: target},
+            speed=speed,
+            rate=rate,
+            min_duration=min_duration,
+            lift_raised=lift_raised,
+            seeds={arm: seed},
+            grip=grip,
+        )
+
+    def plan_arms(
+        self,
+        q_now: np.ndarray,
+        targets: dict[Arm, Pose],
+        *,
+        speed: float,
+        rate: float,
+        min_duration: float,
+        lift_raised: float | None = None,
+        seeds: dict[Arm, np.ndarray | None] | None = None,
+        grip: tuple[float, float] | None = None,
+    ) -> JogPlan:
+        """IK for each arm's target, then one collision-aware trajectory
+        that moves them together.
+
+        The arms are solved in turn, each against the other's solution, so
+        the goal pose is clear between them. Joints of an arm without a
+        target hold still.
+        """
+        if not targets:
+            raise ValueError("plan_arms needs at least one target")
         q_now = np.asarray(q_now, dtype=np.float32)
-        target = (
-            np.asarray(target[0], dtype=np.float32),
-            np.asarray(target[1], dtype=np.float32),
-        )
-        solution = self.solve(q_now, arm, target, lift_raised, seed=seed, grip=grip)
+        seeds = seeds or {}
+        goal = q_now.copy()
+        solutions: dict[Arm, IkSolution] = {}
+        poses: dict[Arm, Pose] = {}
+        for arm, target in targets.items():
+            pose = (
+                np.asarray(target[0], dtype=np.float32),
+                np.asarray(target[1], dtype=np.float32),
+            )
+            solution = self.solve(
+                goal, arm, pose, lift_raised, seed=seeds.get(arm), grip=grip
+            )
+            own = self.indices(arm)
+            goal[own] = solution.q[own]
+            solutions[arm] = solution
+            poses[arm] = pose
         trajectory = self.joint_trajectory(
-            q_now, solution.q, speed=speed, rate=rate, min_duration=min_duration
+            q_now, goal, speed=speed, rate=rate, min_duration=min_duration
         )
-        own = self.indices(arm)
-        other = [i for i in range(len(q_now)) if i not in own]
+        moving = [i for arm in targets for i in self.indices(arm)]
+        held = [i for i in range(len(q_now)) if i not in moving]
         for q in trajectory:
-            q[other] = q_now[other]
-        if float(np.max(np.abs(trajectory[-1] - solution.q))) > 1e-4:
+            q[held] = q_now[held]
+        if float(np.max(np.abs(trajectory[-1] - goal))) > 1e-4:
             # The path could not clear the body all the way: the move ends
             # where it stopped, and the plan says so.
-            solution = self._solution(trajectory[-1], arm, target)
+            solutions = {
+                arm: self._solution(trajectory[-1], arm, poses[arm]) for arm in targets
+            }
         else:
-            trajectory[-1] = solution.q.copy()
-        side = 0 if arm == "left" else 1
+            trajectory[-1] = goal.copy()
+            for arm, solution in solutions.items():
+                solution.q = goal.copy()
         picks = np.unique(
             np.linspace(0, len(trajectory) - 1, min(_PATH_POINTS, len(trajectory)))
             .round()
             .astype(int)
         )
-        path = [self.tips(trajectory[i])[side][0] for i in picks]
+        tips = [self.tips(trajectory[i]) for i in picks]
+        moves = {
+            arm: ArmMove(
+                target=poses[arm],
+                solution=solutions[arm],
+                path=[t[0 if arm == "left" else 1][0] for t in tips],
+            )
+            for arm in targets
+        }
         return JogPlan(
-            arm=arm,
-            target=target,
-            solution=solution,
-            q_from=q_now.copy(),
-            trajectory=trajectory,
-            rate=rate,
-            path=path,
+            moves=moves, q_from=q_now.copy(), trajectory=trajectory, rate=rate
         )

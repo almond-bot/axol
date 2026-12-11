@@ -622,6 +622,12 @@ class TeleopArbiter:
         self._require_arms()
         return self.controller.plan(arm, position, quaternion)
 
+    def plan_arms(
+        self, targets: dict[str, tuple[list[float], list[float]]]
+    ) -> dict[str, Any]:
+        self._require_arms()
+        return self.controller.plan_arms(targets)
+
     def preview(
         self, arm: Arm, position: list[float], quaternion: list[float]
     ) -> dict[str, Any]:

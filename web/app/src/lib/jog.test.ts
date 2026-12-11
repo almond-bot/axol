@@ -19,13 +19,17 @@ import {
   liftJointValue,
   NO_TWIST,
   padCommand,
+  planArms,
   planJogMove,
+  planJogMoves,
   PreviewQueue,
   reportedLiftRaised,
   STICK_DEADZONE,
   viewState,
   withArmJog,
   type JogPose,
+  type Quat,
+  type Vec3,
   type JogState,
 } from "./jog"
 import { nudgePose, rpyDegrees } from "./jog-pose"
@@ -230,6 +234,23 @@ describe("PreviewQueue", () => {
     expect(queue.answer(1)).toBe(false)
   })
 
+  it("keeps each arm's latest target and previews both in turn", () => {
+    const queue = new PreviewQueue(1000)
+    queue.request("left", pose(1))
+    expect(queue.next(0)).toMatchObject({ seq: 1, arm: "left" })
+    queue.request("right", pose(2))
+    queue.request("left", pose(3))
+    queue.request("right", pose(4))
+    expect(queue.answer(1)).toBe(true)
+    // The left target waited longest, then the right's latest goes.
+    expect(queue.next(10)).toMatchObject({ seq: 3, arm: "left" })
+    expect(queue.answer(3)).toBe(true)
+    expect(queue.next(20)).toMatchObject({ seq: 4, arm: "right", position: [4, 0, 0] })
+    // Each arm shows its own newest answer.
+    expect(queue.answer(4)).toBe(true)
+    expect(queue.next(30)).toBeNull()
+  })
+
   it("gives up on a lost answer after the timeout, and on a dropped link", () => {
     const queue = new PreviewQueue(100)
     queue.request("right", pose(1))
@@ -280,9 +301,18 @@ describe("jointValuesFor", () => {
   })
 
   it("overlays a plan on its arm only", () => {
-    const values = jointValuesFor(state, 0.34, { arm: "right", joints: [9, 9, 9, 9, 9, 9, 9] })
+    const values = jointValuesFor(state, 0.34, { right: { joints: [9, 9, 9, 9, 9, 9, 9] } })
     expect(values.right_s1_0).toBe(9)
     expect(values.left_s1_0).toBe(1)
+  })
+
+  it("overlays a plan of both arms", () => {
+    const values = jointValuesFor(state, 0.34, {
+      left: { joints: [8, 8, 8, 8, 8, 8, 8] },
+      right: { joints: [9, 9, 9, 9, 9, 9, 9] },
+    })
+    expect(values.left_s1_0).toBe(8)
+    expect(values.right_w2_0).toBe(9)
   })
 
   it("is empty but safe before the session reports anything", () => {
@@ -456,6 +486,47 @@ describe("jog API client", () => {
     })
     await expect(executeJogPlan(4)).rejects.toThrow("That plan is out of date")
     expect((await cancelJogMove()).stopped).toBe(true)
+  })
+
+  it("plans both arms in one request", async () => {
+    const calls: [string, RequestInit | undefined][] = []
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push([url, init])
+        return new Response(JSON.stringify({ id: 5 }), { status: 200 })
+      })
+    )
+    const left = { position: [0.1, 0.2, 0.3] as Vec3, quaternion: [0, 0, 0, 1] as Quat }
+    const right = { position: [0.1, -0.2, 0.3] as Vec3, quaternion: [0, 0, 0, 1] as Quat }
+    await planJogMoves({ left, right })
+    expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ targets: { left, right } })
+  })
+})
+
+describe("planArms", () => {
+  const part = {
+    target: { position: [0, 0, 0] as Vec3, quaternion: [0, 0, 0, 1] as Quat },
+    reached: { position: [0, 0, 0] as Vec3, quaternion: [0, 0, 0, 1] as Quat },
+    reachable: true,
+    positionError: 0,
+    orientationError: 0,
+    joints: [1, 2, 3, 4, 5, 6, 7],
+    start: [0, 0, 0, 0, 0, 0, 0],
+    path: [] as Vec3[],
+  }
+
+  it("reads each arm's part, or a one-arm plan's top level", () => {
+    const both = {
+      ...part,
+      id: 1,
+      arm: "both" as const,
+      duration: 2,
+      arms: { left: part, right: part },
+    }
+    expect(Object.keys(planArms(both))).toEqual(["left", "right"])
+    const old = { ...part, id: 2, arm: "right" as const, duration: 1, arms: {} }
+    expect(Object.keys(planArms(old))).toEqual(["right"])
   })
 })
 

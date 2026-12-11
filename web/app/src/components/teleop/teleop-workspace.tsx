@@ -112,7 +112,8 @@ import {
   NO_DRIVE,
   NO_TWIST,
   padCommand,
-  planJogMove,
+  planArms,
+  planJogMoves,
   reportedLiftRaised,
   useJogLink,
   viewState,
@@ -121,6 +122,7 @@ import {
   type JogFrame,
   type JogHold,
   type JogPlan,
+  type JogPreview,
   type JogPose,
   type JogState,
   type GamepadMode,
@@ -271,6 +273,26 @@ function LayerChip({
 }
 
 type Edits = { epoch: string; poses: Partial<Record<JogArm, JogPose>> }
+
+const NO_TARGETS: Partial<Record<JogArm, JogPose | null>> = {}
+
+/** The arm the jog and target buttons move. The 3D view's gizmos move either. */
+function ArmSelect({ arm, onSelect }: { arm: JogArm; onSelect: (arm: JogArm) => void }) {
+  return (
+    <label className="flex items-center justify-between text-xs text-white/55">
+      Arm
+      <Select
+        aria-label="Arm"
+        className="h-8 w-24"
+        value={arm}
+        onChange={(event) => onSelect(event.target.value as JogArm)}
+      >
+        <SelectOption value="left" label="Left" />
+        <SelectOption value="right" label="Right" />
+      </Select>
+    </label>
+  )
+}
 
 function Kbd({ children }: { children: ReactNode }) {
   return (
@@ -470,6 +492,8 @@ function RobotStatus({
   className?: string
 }) {
   const arms = state?.arms
+  const planParts = plan ? planArms(plan) : {}
+  const planSides = (["left", "right"] as const).filter((side) => planParts[side])
   const lift = state?.lift
   const base = state?.base
   const row = "contents"
@@ -505,17 +529,21 @@ function RobotStatus({
           <div
             className={cn(
               "grid gap-x-3 gap-y-1 text-xs",
-              plan ? "grid-cols-[1fr_auto_auto_auto]" : "grid-cols-[1fr_auto_auto]"
+              planSides.length === 2
+                ? "grid-cols-[1fr_auto_auto_auto_auto]"
+                : planSides.length === 1
+                  ? "grid-cols-[1fr_auto_auto_auto]"
+                  : "grid-cols-[1fr_auto_auto]"
             )}
           >
             <span className={name}>Joint</span>
             <span className={armHeader("left")}>Left</span>
             <span className={armHeader("right")}>Right</span>
-            {plan && (
-              <span className="text-right font-medium text-[#ff9a3c]">
-                Plan {plan.arm === "left" ? "L" : "R"}
+            {planSides.map((side) => (
+              <span key={side} className="text-right font-medium text-[#ff9a3c]">
+                Plan {side === "left" ? "L" : "R"}
               </span>
-            )}
+            ))}
             {JOINT_LABELS.map((label, i) => (
               <div key={label} className={row}>
                 <span className={name}>{label}</span>
@@ -525,11 +553,11 @@ function RobotStatus({
                 <span data-testid={`joint-right-${i}`} className={value}>
                   {arms ? deg(arms.right[i]) : "–"}
                 </span>
-                {plan && (
-                  <span className="text-right font-mono text-[#ff9a3c] tabular-nums">
-                    {deg(plan.joints[i])}
+                {planSides.map((side) => (
+                  <span key={side} className="text-right font-mono text-[#ff9a3c] tabular-nums">
+                    {deg(planParts[side]!.joints[i])}
                   </span>
-                )}
+                ))}
               </div>
             ))}
           </div>
@@ -611,8 +639,8 @@ export default function TeleopWorkspace({
   const [driveSpeed, setDriveSpeed] = useState(0.5)
   const [jogFrame, setJogFrame] = useState<JogFrame>("torso")
   const [jogSpeed, setJogSpeed] = useState(0.5)
-  // The arm and epoch the shown preview was asked for.
-  const [previewFor, setPreviewFor] = useState<{ epoch: string; arm: JogArm } | null>(null)
+  // The epoch each arm's shown preview was asked for.
+  const [previewFor, setPreviewFor] = useState<Partial<Record<JogArm, string>>>({})
 
   const holdRef = useRef<JogHold>({ ...IDLE_HOLD })
   const pad = useRef<Vec3>([0, 0, 0])
@@ -662,7 +690,7 @@ export default function TeleopWorkspace({
     state,
     connected: linkConnected,
     error: linkError,
-    preview,
+    previews,
     requestPreview,
   } = useJogLink(true, holdRef)
 
@@ -817,35 +845,41 @@ export default function TeleopWorkspace({
   // session or finishing a move puts the targets back on the grippers.
   const epoch = `${jogSession?.id ?? ""}:${state?.lastExecution?.id ?? ""}`
   const tips = running ? state?.tips : null
-  const edited = edits.epoch === epoch ? edits.poses[arm] : undefined
-  const target = edited ?? tips?.[arm] ?? null
+  // Each arm's target: where the operator moved it, else on its gripper.
+  const editedPoses: Partial<Record<JogArm, JogPose>> = edits.epoch === epoch ? edits.poses : {}
+  const targets: Record<JogArm, JogPose | null> = {
+    left: editedPoses.left ?? tips?.left ?? null,
+    right: editedPoses.right ?? tips?.right ?? null,
+  }
+  // The arm the jog buttons move, and its target.
+  const target = targets[arm]
   const plan = running && planned?.epoch === epoch ? planned.plan : null
   const setPlan = (next: JogPlan | null) => setPlanned(next ? { epoch, plan: next } : null)
-  // The live preview belongs to an edited target of this arm and session.
-  const shownPreview =
-    running &&
-    edited &&
-    preview?.arm === arm &&
-    previewFor?.arm === arm &&
-    previewFor.epoch === epoch
-      ? preview
-      : null
+  // The live previews belong to edited targets of this session.
+  const shownPreviews: Partial<Record<JogArm, JogPreview>> = {}
+  if (running)
+    for (const side of ["left", "right"] as const) {
+      const answer = previews[side]
+      if (editedPoses[side] && answer && previewFor[side] === epoch) shownPreviews[side] = answer
+    }
+  const previewArms = (["left", "right"] as const).filter((side) => shownPreviews[side])
 
-  const askPreview = (pose: JogPose) => {
+  const askPreview = (side: JogArm, pose: JogPose) => {
     if (!running || !state?.ready) return
-    requestPreview(arm, pose)
-    setPreviewFor((current) =>
-      current?.epoch === epoch && current.arm === arm ? current : { epoch, arm }
-    )
+    requestPreview(side, pose)
+    setPreviewFor((current) => (current[side] === epoch ? current : { ...current, [side]: epoch }))
   }
-  const changeTarget = (pose: JogPose) => {
+  // Move one arm's target (the gizmos move either; the buttons and a
+  // picked point move the jog buttons' arm).
+  const changeTargetOf = (side: JogArm, pose: JogPose) => {
     setEdits((current) => ({
       epoch,
-      poses: { ...(current.epoch === epoch ? current.poses : {}), [arm]: pose },
+      poses: { ...(current.epoch === epoch ? current.poses : {}), [side]: pose },
     }))
     setPlan(null)
-    askPreview(pose)
+    askPreview(side, pose)
   }
+  const changeTarget = (pose: JogPose) => changeTargetOf(arm, pose)
   const releaseArmJog = () => {
     armJog.current = [...NO_TWIST]
     pushHold()
@@ -853,7 +887,6 @@ export default function TeleopWorkspace({
   const selectArm = (next: JogArm) => {
     releaseArmJog()
     setArm(next)
-    setPlan(null)
   }
   const jogArm = (axis: number, sign: 1 | -1, held: boolean) => {
     const twist = [...armJog.current] as JogTwist
@@ -864,20 +897,26 @@ export default function TeleopWorkspace({
     // where the arm stops.
     if (held) {
       setPlan(null)
-      setPreviewFor(null)
-    } else if (edited && !armJog.current.some((v) => v !== 0)) {
-      askPreview(edited)
+      setPreviewFor({})
+    } else if (!armJog.current.some((v) => v !== 0)) {
+      for (const side of ["left", "right"] as const) {
+        const pose = editedPoses[side]
+        if (pose) askPreview(side, pose)
+      }
     }
   }
-  // Back on the gripper: the target follows it again, jogs included.
-  const resetTarget = () => {
-    setEdits((current) => {
-      const poses = { ...(current.epoch === epoch ? current.poses : {}) }
-      delete poses[arm]
-      return { epoch, poses }
-    })
+  // Back on the grippers: both targets follow them again, jogs included.
+  const resetTargets = () => {
+    setEdits({ epoch, poses: {} })
     setPlan(null)
   }
+  // The targets a plan moves: every target moved off its gripper, or the
+  // jog buttons' arm when none was.
+  const planTargets: Partial<Record<JogArm, JogPose>> = Object.keys(editedPoses).length
+    ? editedPoses
+    : target
+      ? { [arm]: target }
+      : {}
 
   const run = async (label: string, action: () => Promise<unknown>) => {
     setBusy(label)
@@ -892,8 +931,8 @@ export default function TeleopWorkspace({
 
   const planMove = () =>
     run("plan", async () => {
-      if (!target) return
-      setPlan(await planJogMove(arm, target))
+      if (!Object.keys(planTargets).length) return
+      setPlan(await planJogMoves(planTargets))
     })
   const execute = () =>
     run("execute", async () => {
@@ -911,8 +950,17 @@ export default function TeleopWorkspace({
     changeTarget(nudgePose(target, kind, axis, amount))
   }
 
-  const planError = plan ? describePlanError(plan) : null
-  const previewError = shownPreview ? describePlanError(shownPreview) : null
+  const planned_ = plan ? planArms(plan) : {}
+  const plannedArms = (["left", "right"] as const).filter((side) => planned_[side])
+  const planShort = plannedArms.flatMap((side) => {
+    const part = planned_[side]!
+    return part.reachable ? [] : [{ side, error: describePlanError(part) }]
+  })
+  const previewShort = previewArms.flatMap((side) => {
+    const part = shownPreviews[side]!
+    return part.reachable ? [] : [{ side, error: describePlanError(part) }]
+  })
+  const armName = (side: JogArm) => (side === "left" ? "Left" : "Right")
   const liftState = state?.lift ?? null
   const baseState = state?.base ?? null
   // The headset drives the arms while either grip is held: the page's arm
@@ -1404,9 +1452,9 @@ export default function TeleopWorkspace({
       ? null
       : driving
         ? "Drag to orbit, scroll to zoom."
-        : "Drag the gizmo arrows to move the target and its rings to turn it. Drag empty space to orbit, scroll to zoom."
+        : "Drag the ball to move the target where you look, and scroll while dragging to push it away or pull it closer. Arrows move it along one axis and rings turn it. Drag empty space to orbit, scroll to zoom."
   const targetShown = target && !driving
-  const footer = (viewHint || targetShown || plan || shownPreview) && (
+  const footer = (viewHint || targetShown || plan || previewArms.length > 0) && (
     <div
       className={cn(
         "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/50",
@@ -1442,29 +1490,41 @@ export default function TeleopWorkspace({
           </span>
         </>
       )}
-      {plan && planError && (
+      {plan && plannedArms.length > 0 && (
         <span
           className={cn(
             !fullScreen && "ml-auto",
-            plan.reachable ? "text-emerald-300" : "text-amber-300"
+            planShort.length ? "text-amber-300" : "text-emerald-300"
           )}
         >
-          {plan.reachable
-            ? `Reaches the target in ${plan.duration.toFixed(1)} s`
-            : `Closest reachable pose: ${planError.mm.toFixed(0)} mm and ${planError.degrees.toFixed(0)}° from the target`}
+          {planShort.length === 0
+            ? `Reaches ${plannedArms.length > 1 ? "both targets" : "the target"} in ${plan.duration.toFixed(1)} s`
+            : planShort
+                .map(
+                  ({ side, error }) =>
+                    `${plannedArms.length > 1 ? `${armName(side)}: closest` : "Closest"} reachable pose is ${error.mm.toFixed(0)} mm and ${error.degrees.toFixed(0)}° from the target`
+                )
+                .join(". ")}
         </span>
       )}
-      {!plan && shownPreview && previewError && (
+      {!plan && previewArms.length > 0 && (
         <span
           data-testid="jog-preview"
           className={cn(
             !fullScreen && "ml-auto",
-            shownPreview.reachable ? "text-emerald-300" : "text-amber-300"
+            previewShort.length ? "text-amber-300" : "text-emerald-300"
           )}
         >
-          {shownPreview.reachable
-            ? "Preview: the gripper reaches the target"
-            : `Preview: closest pose is ${previewError.mm.toFixed(0)} mm and ${previewError.degrees.toFixed(0)}° away`}
+          {previewShort.length === 0
+            ? previewArms.length > 1
+              ? "Preview: both grippers reach their targets"
+              : "Preview: the gripper reaches the target"
+            : previewShort
+                .map(
+                  ({ side, error }) =>
+                    `Preview${previewArms.length > 1 ? ` (${side})` : ""}: closest pose is ${error.mm.toFixed(0)} mm and ${error.degrees.toFixed(0)}° away`
+                )
+                .join(". ")}
         </span>
       )}
     </div>
@@ -1541,10 +1601,10 @@ export default function TeleopWorkspace({
                   jelly={jelly}
                   state={viewerState}
                   plan={plan}
-                  preview={shownPreview}
+                  preview={shownPreviews}
                   activeArm={arm}
-                  target={canMoveArm || plan ? target : null}
-                  onTargetChange={changeTarget}
+                  targets={canMoveArm || plan ? targets : NO_TARGETS}
+                  onTargetChange={changeTargetOf}
                   onSelectArm={selectArm}
                   lidar={jogLidar}
                   armControls={!driving}
@@ -1905,22 +1965,12 @@ export default function TeleopWorkspace({
                         </div>
                       </div>
                     )}
-                    <label className="flex flex-col gap-1 text-xs text-white/55">
-                      Arm
-                      <Select
-                        aria-label="Arm"
-                        value={arm}
-                        onChange={(event) => selectArm(event.target.value as JogArm)}
-                      >
-                        <SelectOption value="left" label="Left" />
-                        <SelectOption value="right" label="Right" />
-                      </Select>
-                    </label>
                     <div className="flex gap-2">
                       <Button
                         className="flex-1"
                         onClick={planMove}
-                        disabled={!canMoveArm || !target || Boolean(busy)}
+                        disabled={!canMoveArm || !Object.keys(planTargets).length || Boolean(busy)}
+                        title="Plan one move for every target you moved. Both arms move together."
                       >
                         {busy === "plan" ? <Loader2 className="animate-spin" /> : <Target />} Plan
                         move
@@ -1956,12 +2006,12 @@ export default function TeleopWorkspace({
                         variant="outline"
                         className="flex-1"
                         onClick={() => {
-                          resetTarget()
+                          resetTargets()
                           setPicked(null)
                         }}
                         disabled={!canMoveArm}
                       >
-                        <RotateCcw /> Reset target
+                        <RotateCcw /> Reset targets
                       </Button>
                       <Button
                         variant="outline"
@@ -1975,6 +2025,7 @@ export default function TeleopWorkspace({
                       </Button>
                     </div>
                     <div className="flex flex-col gap-2 border-t border-white/10 pt-4">
+                      <ArmSelect arm={arm} onSelect={selectArm} />
                       <div className="flex items-center justify-between text-xs text-white/55">
                         <span>Move target</span>
                         <Select
@@ -2043,6 +2094,7 @@ export default function TeleopWorkspace({
                     <p className="text-xs text-white/50">
                       Hold a button to move the {arm} gripper. It stops when you let go.
                     </p>
+                    <ArmSelect arm={arm} onSelect={selectArm} />
                     <div className="grid grid-cols-2 gap-2">
                       <label className="flex flex-col gap-1 text-xs text-white/55">
                         Axes

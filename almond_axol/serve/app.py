@@ -140,10 +140,19 @@ class OpStartRequest(BaseModel):
     cameras: dict[str, Any] | None = None
 
 
-class JogPlanRequest(BaseModel):
-    arm: Literal["left", "right"]
+class JogPoseRequest(BaseModel):
     position: list[float]
     quaternion: list[float]
+
+
+class JogPlanRequest(BaseModel):
+    """One arm's target (``arm``, ``position``, ``quaternion``), or a target
+    per arm in ``targets`` to move both together."""
+
+    arm: Literal["left", "right"] | None = None
+    position: list[float] | None = None
+    quaternion: list[float] | None = None
+    targets: dict[Literal["left", "right"], JogPoseRequest] | None = None
 
 
 class JogExecuteRequest(BaseModel):
@@ -3311,10 +3320,20 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         session = _jog_session()
         if session is None:
             return _jog_not_running()
-        try:
-            return await asyncio.to_thread(
-                session.plan, req.arm, req.position, req.quaternion
+        if req.targets is not None:
+            targets = {
+                arm: (pose.position, pose.quaternion)
+                for arm, pose in req.targets.items()
+            }
+        elif req.arm and req.position is not None and req.quaternion is not None:
+            targets = {req.arm: (req.position, req.quaternion)}
+        else:
+            return JSONResponse(
+                {"error": "Give an arm and its target, or a target per arm."},
+                status_code=422,
             )
+        try:
+            return await asyncio.to_thread(session.plan_arms, targets)
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 

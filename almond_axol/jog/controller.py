@@ -637,22 +637,34 @@ class JogController:
         self, arm: Arm, position: list[float], quaternion: list[float]
     ) -> dict[str, Any]:
         """Plan a move of ``arm``'s tip to a pose. Blocking: run off the event loop."""
-        if arm not in ("left", "right"):
+        return self.plan_arms({arm: (position, quaternion)})
+
+    def plan_arms(
+        self, targets: dict[str, tuple[list[float], list[float]]]
+    ) -> dict[str, Any]:
+        """Plan one move that takes each given arm's tip to its pose, both
+        arms together when both are given. Blocking: run off the event loop.
+        """
+        if not targets:
+            raise JogError("Move a target before planning.")
+        if any(arm not in ("left", "right") for arm in targets):
             raise JogError("Choose the left or right arm.")
         if not self._robot.has_arms:
             raise JogError("The arms are not connected.")
-        target = _pose_from_request(position, quaternion)
+        poses: dict[Arm, Pose] = {
+            arm: _pose_from_request(position, quaternion)
+            for arm, (position, quaternion) in targets.items()
+        }
         planner = self._require_planner()
         q_now = self.current_q()
-        plan = planner.plan(
+        plan = planner.plan_arms(
             q_now,
-            arm,
-            target,
+            poses,
             speed=self._arm_speed,
             rate=self._rate,
             min_duration=self._min_duration,
             lift_raised=self.lift_raised(),
-            seed=self._seed(arm, q_now),
+            seeds={arm: self._seed(arm, q_now) for arm in poses},
             grip=self._grip,
         )
         with self._lock:
@@ -710,19 +722,29 @@ class JogController:
         return seed[1]
 
     def _plan_dict(self, plan: JogPlan, planner: JogPlanner) -> dict[str, Any]:
-        solution = plan.solution
-        own = planner.indices(plan.arm)
+        """The plan for the page: each arm's result under ``arms``, and the
+        first arm's at the top level as well (the only one for a one-arm plan).
+        """
+        arms: dict[str, dict[str, Any]] = {}
+        for arm, move in plan.moves.items():
+            solution = move.solution
+            own = planner.indices(arm)
+            arms[arm] = {
+                "target": _pose_dict(move.target),
+                "reached": _pose_dict(solution.tip),
+                "reachable": solution.reached,
+                "positionError": float(solution.position_error),
+                "orientationError": float(solution.orientation_error),
+                "joints": [float(solution.q[i]) for i in own],
+                "start": [float(plan.q_from[i]) for i in own],
+                "path": [[float(v) for v in p] for p in move.path],
+            }
+        first = next(iter(arms.values()))
         return {
             "id": plan.id,
             "arm": plan.arm,
-            "target": _pose_dict(plan.target),
-            "reached": _pose_dict(solution.tip),
-            "reachable": solution.reached,
-            "positionError": float(solution.position_error),
-            "orientationError": float(solution.orientation_error),
-            "joints": [float(solution.q[i]) for i in own],
-            "start": [float(plan.q_from[i]) for i in own],
-            "path": [[float(v) for v in p] for p in plan.path],
+            **first,
+            "arms": arms,
             "duration": float(plan.duration),
         }
 

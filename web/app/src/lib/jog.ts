@@ -164,9 +164,8 @@ export function armOwnerLabel(arm: JogArm, owner: ArmOwner, headset: HeadsetStat
   return "Free"
 }
 
-export interface JogPlan {
-  id: number
-  arm: JogArm
+/** One arm's part of a plan. */
+export interface JogArmPlan {
   target: JogPose
   reached: JogPose
   reachable: boolean
@@ -175,7 +174,22 @@ export interface JogPlan {
   joints: number[]
   start: number[]
   path: Vec3[]
+}
+
+/** A planned move of one arm or both: each arm's result under `arms`, and
+ * the first arm's at the top level as well. */
+export interface JogPlan extends JogArmPlan {
+  id: number
+  arm: JogArm | "both"
+  arms: Partial<Record<JogArm, JogArmPlan>>
   duration: number
+}
+
+/** Each arm's part of a plan, from `arms` (or the top level of a plan
+ * without it). */
+export function planArms(plan: JogPlan): Partial<Record<JogArm, JogArmPlan>> {
+  if (plan.arms && Object.keys(plan.arms).length) return plan.arms
+  return plan.arm === "both" ? {} : { [plan.arm]: plan }
 }
 
 /** The closest reachable pose for a target, solved live while it is dragged. */
@@ -225,6 +239,17 @@ export const fetchJogState = () => request<JogState>("/api/jog/state")
 
 export const planJogMove = (arm: JogArm, pose: JogPose) =>
   post<JogPlan>("/api/jog/plan", { arm, position: pose.position, quaternion: pose.quaternion })
+
+/** Plan one move taking each given arm to its target, both together. */
+export const planJogMoves = (targets: Partial<Record<JogArm, JogPose>>) =>
+  post<JogPlan>("/api/jog/plan", {
+    targets: Object.fromEntries(
+      Object.entries(targets).map(([arm, pose]) => [
+        arm,
+        { position: pose.position, quaternion: pose.quaternion },
+      ])
+    ),
+  })
 
 export const executeJogPlan = (id: number) =>
   post<{ id: number; duration: number }>("/api/jog/execute", { id })
@@ -459,7 +484,7 @@ const JOINT_SUFFIXES = ["s1_0", "s2_0", "s3_0", "e1_0", "e2_0", "w1_0", "w2_0"]
 export function jointValuesFor(
   state: JogState | null,
   liftTravel: number,
-  plan?: Pick<JogPlan, "arm" | "joints"> | null
+  ghost?: Partial<Record<JogArm, { joints: number[] }>> | null
 ): Record<string, number> {
   const values: Record<string, number> = {}
   for (const side of ["left", "right"] as const) {
@@ -469,9 +494,11 @@ export function jointValuesFor(
       values[`${side}_${suffix}`] = joints[i] ?? 0
     })
   }
-  if (plan) {
+  for (const side of ["left", "right"] as const) {
+    const joints = ghost?.[side]?.joints
+    if (!joints) continue
     JOINT_SUFFIXES.forEach((suffix, i) => {
-      values[`${plan.arm}_${suffix}`] = plan.joints[i] ?? 0
+      values[`${side}_${suffix}`] = joints[i] ?? 0
     })
   }
   for (const [name, value] of Object.entries(state?.gripJoints ?? {})) {
@@ -490,17 +517,20 @@ export function jointValuesFor(
 
 /**
  * Preview requests, latest first: at most one is on the wire, and while it
- * is, newer targets replace each other until its answer comes back (or it
- * times out). Sequence numbers only grow, so the server can drop anything
- * older than what it has seen and the page never shows an older answer
- * over a newer one.
+ * is, newer targets for the same arm replace each other until its answer
+ * comes back (or it times out). Each arm keeps its latest target, and the
+ * arm waiting longest goes next, so dragging both targets previews both.
+ * Sequence numbers only grow, so the server can drop anything older than
+ * what it has seen and the page never shows an older answer over a newer
+ * one for an arm.
  */
 export class PreviewQueue {
   private seq = 0
   private inFlight = 0
   private sentAt = 0
-  private shown = 0
-  private pending: { seq: number; arm: JogArm; pose: JogPose } | null = null
+  private shown: Record<JogArm, number> = { left: 0, right: 0 }
+  private sent = new Map<number, JogArm>()
+  private pending: Partial<Record<JogArm, { seq: number; pose: JogPose }>> = {}
 
   private readonly timeoutMs: number
 
@@ -511,25 +541,30 @@ export class PreviewQueue {
   /** Queue a target, replacing any not yet sent. */
   request(arm: JogArm, pose: JogPose) {
     this.seq += 1
-    this.pending = { seq: this.seq, arm, pose }
+    this.pending[arm] = { seq: this.seq, pose }
   }
 
   /** The preview message to send at time `now` (ms), if one is due. */
   next(now: number) {
-    if (!this.pending) return null
+    const waiting = (["left", "right"] as const).filter((a) => this.pending[a])
+    if (!waiting.length) return null
     if (this.inFlight && now - this.sentAt < this.timeoutMs) return null
-    const { seq, arm, pose } = this.pending
-    this.pending = null
+    const arm = waiting.reduce((a, b) => (this.pending[a]!.seq <= this.pending[b]!.seq ? a : b))
+    const { seq, pose } = this.pending[arm]!
+    delete this.pending[arm]
     this.inFlight = seq
     this.sentAt = now
+    this.sent.set(seq, arm)
     return { type: "preview", seq, arm, position: pose.position, quaternion: pose.quaternion }
   }
 
-  /** An answer arrived; true if it is newer than any shown, so show it. */
+  /** An answer arrived; true if it is newer than any shown for its arm, so show it. */
   answer(seq: number, failed = false) {
     if (seq === this.inFlight) this.inFlight = 0
-    if (failed || seq <= this.shown) return false
-    this.shown = seq
+    const arm = this.sent.get(seq)
+    for (const old of this.sent.keys()) if (old <= seq) this.sent.delete(old)
+    if (failed || !arm || seq <= this.shown[arm]) return false
+    this.shown[arm] = seq
     return true
   }
 
@@ -563,13 +598,13 @@ export function holdMessage(hold: JogHold) {
  * `requestPreview` asks for the IK preview of a target. At most one request
  * is on the wire; while it is, newer targets replace each other and the
  * latest goes out when the answer comes back, so previews keep up with
- * whatever the host can solve. `preview` is the newest answer.
+ * whatever the host can solve. `previews` holds the newest answer per arm.
  */
 export function useJogLink(enabled: boolean, holdRef: { current: JogHold }) {
   const [state, setState] = useState<JogState | null>(null)
   const [connected, setConnected] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [preview, setPreview] = useState<JogPreview | null>(null)
+  const [previews, setPreviews] = useState<Partial<Record<JogArm, JogPreview>>>({})
   const socketRef = useRef<WebSocket | null>(null)
   const queueRef = useRef<PreviewQueue | null>(null)
   const queue = () => (queueRef.current ??= new PreviewQueue())
@@ -618,7 +653,10 @@ export function useJogLink(enabled: boolean, holdRef: { current: JogHold }) {
           setState(next)
         } else if (message.type === "error") setError(message.error)
         else if (message.type === "preview") {
-          if (queue().answer(message.seq, Boolean(message.error))) setPreview(message as JogPreview)
+          if (queue().answer(message.seq, Boolean(message.error))) {
+            const preview = message as JogPreview
+            setPreviews((current) => ({ ...current, [preview.arm]: preview }))
+          }
           flushPreview()
         }
       }
@@ -638,5 +676,5 @@ export function useJogLink(enabled: boolean, holdRef: { current: JogHold }) {
     }
   }, [enabled, holdRef, flushPreview])
 
-  return { state, connected: enabled && connected, error, preview, requestPreview }
+  return { state, connected: enabled && connected, error, previews, requestPreview }
 }

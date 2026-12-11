@@ -223,6 +223,11 @@ class JogSession:
     ) -> dict[str, Any]:
         return self.controller.plan(arm, position, quaternion)
 
+    def plan_arms(
+        self, targets: dict[str, tuple[list[float], list[float]]]
+    ) -> dict[str, Any]:
+        return self.controller.plan_arms(targets)
+
     def preview(
         self, arm: Arm, position: list[float], quaternion: list[float]
     ) -> dict[str, Any]:

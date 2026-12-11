@@ -22,7 +22,7 @@ vi.mock("@/lib/jog", async (importOriginal) => ({
     state: fake.state,
     connected: true,
     error: null,
-    preview: null,
+    previews: {},
     requestPreview: () => {},
   }),
   cancelJogMove: async () => {
@@ -187,7 +187,30 @@ describe("TeleopWorkspace", () => {
     )
     expect(button("Plan move")).toBeUndefined()
     expect(fake.viewer?.followArm).toBe("right")
-    expect(fake.viewer?.target).toBeNull()
+    expect(fake.viewer?.targets).toEqual({})
+  })
+
+  it("shows a gizmo per arm and plans every moved target in one move", async () => {
+    fake.state = liveState({ owner: "page" })
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<unknown>>(async () => ({
+      ok: true,
+      json: async () => ({ configured: false }),
+    }))
+    vi.stubGlobal("fetch", fetchMock)
+    await render()
+    const targets = fake.viewer?.targets as Record<string, JogPose | null>
+    expect(Object.keys(targets)).toEqual(["left", "right"])
+    const moveTarget = fake.viewer?.onTargetChange as (arm: string, pose: JogPose) => void
+    const left: JogPose = { position: [0.4, 0.2, 0.1], quaternion: [0, 0, 0, 1] }
+    const right: JogPose = { position: [0.4, -0.2, 0.1], quaternion: [0, 0, 0, 1] }
+    await act(async () => {
+      moveTarget("left", left)
+      moveTarget("right", right)
+    })
+    expect((fake.viewer?.targets as Record<string, JogPose>).right).toEqual(right)
+    await act(async () => button("Plan move")!.click())
+    const plan = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
+    expect(JSON.parse(String(plan?.[1]?.body))).toEqual({ targets: { left, right } })
   })
 
   it("shows the scene with picking once the socket is live", async () => {

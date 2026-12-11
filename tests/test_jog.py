@@ -251,6 +251,32 @@ def test_plan_starts_at_the_current_pose_and_ends_on_the_solution(planner: Any) 
     np.testing.assert_allclose(plan.path[0], left[0], atol=5e-3)
 
 
+def test_a_two_arm_plan_moves_both_arms_together(planner: Any) -> None:
+    kin = planner.kinematics
+    q = rest_q()
+    left, right = planner.tips(q)
+    targets = {
+        "left": (left[0] + np.array([0.05, 0.0, 0.08], np.float32), left[1]),
+        "right": (right[0] + np.array([0.05, 0.0, 0.08], np.float32), right[1]),
+    }
+    plan = planner.plan_arms(q, targets, speed=0.6, rate=125.0, min_duration=1.0)
+    assert plan.arm == "both" and set(plan.moves) == {"left", "right"}
+    np.testing.assert_allclose(plan.trajectory[0], q, atol=0.03)
+    end = plan.trajectory[-1]
+    tips = planner.tips(end)
+    for side, arm in enumerate(("left", "right")):
+        move = plan.moves[arm]
+        assert move.solution.reached
+        np.testing.assert_array_equal(move.solution.q, end)
+        # Each arm's own joints moved, along one trajectory.
+        own = planner.indices(arm)
+        assert float(np.max(np.abs(end[own] - q[own]))) > 0.01
+        np.testing.assert_allclose(tips[side][0], targets[arm][0], atol=0.01)
+        np.testing.assert_allclose(move.path[-1], tips[side][0], atol=1e-5)
+    for waypoint in plan.trajectory:
+        assert kin.clearances(waypoint).min() > -1e-3
+
+
 def test_planned_path_keeps_the_arms_clear(planner: Any) -> None:
     kin = planner.kinematics
     q = rest_q()
@@ -719,16 +745,20 @@ class _FakePlanner:
         steps = 50
         return [q_from + (q_to - q_from) * (i + 1) / steps for i in range(steps)]
 
-    def plan(self, q_now: np.ndarray, arm: str, target: Any, **kw: Any) -> Any:
+    def plan_arms(self, q_now: np.ndarray, targets: dict, **kw: Any) -> Any:
         self.calls += 1
+        from almond_axol.jog.planner import ArmMove
+
         q_to = q_now.copy()
-        q_to[self.indices(arm)[0]] += 0.2
-        solution = self._solution(q_to, target, 0.0, 0.0)
+        for arm in targets:
+            q_to[self.indices(arm)[0]] += 0.2
         steps = 100  # half a second at the tests' 200 Hz loop
         trajectory = [q_now + (q_to - q_now) * (i + 1) / steps for i in range(steps)]
-        return self._plan(
-            arm, target, solution, q_now.copy(), trajectory, kw["rate"], []
-        )
+        moves = {
+            arm: ArmMove(target, self._solution(q_to, target, 0.0, 0.0), [])
+            for arm, target in targets.items()
+        }
+        return self._plan(moves, q_now.copy(), trajectory, kw["rate"])
 
 
 def _start(session: JogSession) -> tuple[threading.Thread, threading.Event]:
@@ -1361,12 +1391,11 @@ class _StubSession:
     def state(self) -> dict[str, Any]:
         return {"mode": "sim", "ready": True}
 
-    def plan(
-        self, arm: str, position: list[float], quaternion: list[float]
-    ) -> dict[str, Any]:
-        if arm == "right":
+    def plan_arms(self, targets: dict[str, Any]) -> dict[str, Any]:
+        self.planned = targets
+        if "right" in targets:
             raise JogError("The arms are still starting.")
-        return {"id": 7, "arm": arm}
+        return {"id": 7, "arm": next(iter(targets))}
 
     def execute(self, plan_id: int) -> dict[str, Any]:
         if plan_id != 7:
@@ -1445,6 +1474,11 @@ def test_jog_api_routes_to_the_session(tmp_path: Path) -> None:
         assert (
             client.post("/api/jog/plan", json={**body, "arm": "up"}).status_code == 422
         )
+        pose = {"position": [0.1, 0.2, 0.3], "quaternion": QUAT}
+        both = client.post("/api/jog/plan", json={"targets": {"left": pose}})
+        assert both.json()["id"] == 7
+        assert stub.planned == {"left": ([0.1, 0.2, 0.3], QUAT)}
+        assert client.post("/api/jog/plan", json={"arm": "left"}).status_code == 422
         assert client.post("/api/jog/execute", json={"id": 7}).json()["duration"] == 1.0
         assert client.post("/api/jog/execute", json={"id": 3}).status_code == 409
         assert client.post("/api/jog/cancel").json() == {"stopped": True}

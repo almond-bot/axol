@@ -47,15 +47,19 @@ class _FakePlanner:
         steps = 20
         return [q_from + (q_to - q_from) * (i + 1) / steps for i in range(steps)]
 
-    def plan(self, q_now: np.ndarray, arm: str, target: Any, **kw: Any) -> Any:
+    def plan_arms(self, q_now: np.ndarray, targets: dict, **kw: Any) -> Any:
+        from almond_axol.jog.planner import ArmMove
+
         q_to = q_now.copy()
-        q_to[self.indices(arm)[0]] += 0.2
-        solution = self._solution(q_to, target, 0.0, 0.0)
+        for arm in targets:
+            q_to[self.indices(arm)[0]] += 0.2
         steps = 20
         trajectory = [q_now + (q_to - q_now) * (i + 1) / steps for i in range(steps)]
-        return self._plan(
-            arm, target, solution, q_now.copy(), trajectory, kw["rate"], []
-        )
+        moves = {
+            arm: ArmMove(target, self._solution(q_to, target, 0.0, 0.0), [])
+            for arm, target in targets.items()
+        }
+        return self._plan(moves, q_now.copy(), trajectory, kw["rate"])
 
     def preview(self, *args: Any, **kw: Any) -> Any:
         raise AssertionError("not used")

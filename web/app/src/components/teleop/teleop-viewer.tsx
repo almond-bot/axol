@@ -1,8 +1,8 @@
 /**
  * 3D view for the Teleop page: the robot's URDF at its live pose, a combined
- * move-and-turn gizmo on the target gripper pose, and an orange ghost of the arm: the
- * planned move's solution with a dashed path from the gripper, or, before a
- * plan, the live IK preview of the target being dragged. Around it, the
+ * move-and-turn gizmo on each arm's target gripper pose, and an orange ghost
+ * of the arms: the planned move's solution with a dashed path from each
+ * gripper, or, before a plan, the live IK preview of each target moved. Around it, the
  * lidar scan and map when the robot has a lidar, and the fused RGB-D scene
  * (see `scene-layer.tsx`) when the host builds one.
  *
@@ -61,6 +61,7 @@ import {
 } from "@/lib/supervisor"
 import {
   jointValuesFor,
+  planArms,
   type JogArm,
   type JogPlan,
   type JogPose,
@@ -87,8 +88,15 @@ const PLAN_COLOR = "#ff9a3c"
 const PATH_COLOR = "#eff483"
 const EDGE_COLOR = "#0d0f12"
 
-/** What the orange ghost shows: one arm at a solution, and where its tip lands. */
-type Ghost = Pick<JogPreview, "arm" | "joints" | "reached">
+/** What the orange ghost shows: each arm at a solution, and where its tip lands. */
+export type Ghost = Partial<Record<JogArm, Pick<JogPreview, "joints" | "reached">>>
+
+const ARMS = ["left", "right"] as const
+
+/** The arms a ghost shows. */
+function ghostArms(ghost: Ghost | null): JogArm[] {
+  return ghost ? ARMS.filter((arm) => ghost[arm]) : []
+}
 
 interface LoadedRobot {
   /** Z-up URDF wrapped in a Y-up group. */
@@ -201,11 +209,11 @@ function wrap(robot: URDFRobot): Group {
   return scene
 }
 
-/** Show only one arm's links of the planned-pose ghost; true if that changed anything. */
-function showArmOnly(robot: URDFRobot, arm: JogArm): boolean {
+/** Show only these arms' links of the planned-pose ghost; true if that changed anything. */
+function showArmsOnly(robot: URDFRobot, arms: JogArm[]): boolean {
   let changed = false
   for (const [name, link] of Object.entries(robot.links)) {
-    const visible = name.startsWith(`${arm}_`)
+    const visible = arms.some((arm) => name.startsWith(`${arm}_`))
     for (const child of link.children)
       if ((child as { isURDFVisual?: boolean }).isURDFVisual && child.visible !== visible) {
         child.visible = visible
@@ -563,11 +571,7 @@ const TargetGizmo = memo(function TargetGizmo({
   handlers,
 }: {
   matrix: Matrix4
-  handlers: {
-    dragStart: () => void
-    drag: (local: Matrix4) => void
-    dragEnd: () => void
-  }
+  handlers: TargetHandlers
 }) {
   return (
     <PivotControls
@@ -585,13 +589,250 @@ const TargetGizmo = memo(function TargetGizmo({
   )
 })
 
+// The free-move handle's radius on screen (px), and how far one wheel step
+// (deltaY 100, one notch on most mice) pushes it along the view, as a
+// fraction of its distance from the camera.
+const FREE_HANDLE_PX = 11
+const FREE_WHEEL_STEP = 0.06
+const FREE_HANDLE_COLOR = "#eff483"
+const FREE_HANDLE_HOVER = "#ffffff"
+
+/**
+ * The ball at the centre of the gizmo: dragging it moves the target freely
+ * in 3D from where the operator looks. The target slides in the plane facing
+ * the view, through where it was grabbed, so it follows the pointer on
+ * screen; scrolling during the drag pushes it away or pulls it closer along
+ * the view. Orbiting between drags reaches every direction. The turn is kept.
+ * Drawn at a constant size on screen, over everything else.
+ */
+const FreeMoveHandle = memo(function FreeMoveHandle({
+  matrix,
+  handlers,
+}: {
+  matrix: Matrix4
+  handlers: TargetHandlers
+}) {
+  const mesh = useRef<Mesh>(null)
+  const material = useRef<MeshBasicMaterial>(null)
+  const get = useThree((three) => three.get)
+  const drag = useRef({
+    plane: new Plane(),
+    normal: new Vector3(),
+    offset: new Vector3(),
+    hit: new Vector3(),
+    world: new Vector3(),
+    local: new Vector3(),
+    pos: new Vector3(),
+    turn: new Quaternion(),
+    scale: new Vector3(),
+    unit: new Vector3(1, 1, 1),
+    parentInv: new Matrix4(),
+    out: new Matrix4(),
+    pointer: null as number | null,
+  })
+  const orbit = (enabled: boolean) => {
+    const controls = get().controls as unknown as { enabled?: boolean } | null
+    if (controls) controls.enabled = enabled
+  }
+
+  // Follow the target, at a constant size on screen.
+  useFrame((three) => {
+    const m = mesh.current
+    if (!m) return
+    const s = drag.current
+    matrix.decompose(s.pos, s.turn, s.scale)
+    m.position.copy(s.pos)
+    m.updateWorldMatrix(true, false)
+    m.getWorldPosition(s.world)
+    const cam = three.camera
+    const perPx =
+      cam instanceof PerspectiveCamera
+        ? (2 * cam.position.distanceTo(s.world) * Math.tan((cam.fov * Math.PI) / 360)) /
+          Math.max(1, three.size.height)
+        : 1 / Math.max(1, three.size.height)
+    m.scale.setScalar(FREE_HANDLE_PX * perPx)
+  })
+
+  // Move the target so the handle's centre sits at ``world``.
+  const moveTo = (world: Vector3) => {
+    const m = mesh.current
+    if (!m?.parent) return
+    const s = drag.current
+    m.parent.updateWorldMatrix(true, false)
+    s.parentInv.copy(m.parent.matrixWorld).invert()
+    s.local.copy(world).applyMatrix4(s.parentInv)
+    matrix.decompose(s.pos, s.turn, s.scale)
+    s.out.compose(s.local, s.turn, s.unit)
+    handlers.drag(s.out)
+    invalidate()
+  }
+
+  const setHover = (on: boolean) => {
+    if (!material.current) return
+    const lit = on || drag.current.pointer !== null
+    material.current.color.set(lit ? FREE_HANDLE_HOVER : FREE_HANDLE_COLOR)
+    invalidate()
+  }
+
+  const end = (event: ThreeEvent<PointerEvent>) => {
+    const s = drag.current
+    if (s.pointer !== event.pointerId) return
+    event.stopPropagation()
+    ;(event.target as Element | null)?.releasePointerCapture?.(event.pointerId)
+    s.pointer = null
+    orbit(true)
+    setHover(false)
+    handlers.dragEnd()
+  }
+
+  return (
+    <mesh
+      ref={mesh}
+      renderOrder={7}
+      onPointerOver={(event) => {
+        event.stopPropagation()
+        setHover(true)
+      }}
+      onPointerOut={() => setHover(false)}
+      onPointerDown={(event) => {
+        const m = mesh.current
+        if (event.button !== 0 || !m) return
+        event.stopPropagation()
+        ;(event.target as Element | null)?.setPointerCapture?.(event.pointerId)
+        const s = drag.current
+        s.pointer = event.pointerId
+        orbit(false)
+        m.getWorldPosition(s.world)
+        get().camera.getWorldDirection(s.normal)
+        s.plane.setFromNormalAndCoplanarPoint(s.normal, s.world)
+        if (event.ray.intersectPlane(s.plane, s.hit)) s.offset.subVectors(s.world, s.hit)
+        else s.offset.set(0, 0, 0)
+        setHover(true)
+        handlers.dragStart()
+      }}
+      onPointerMove={(event) => {
+        const s = drag.current
+        if (s.pointer !== event.pointerId) return
+        event.stopPropagation()
+        if (!event.ray.intersectPlane(s.plane, s.hit)) return
+        moveTo(s.world.copy(s.hit).add(s.offset))
+      }}
+      onPointerUp={end}
+      onPointerCancel={end}
+      onWheel={(event) => {
+        const s = drag.current
+        const m = mesh.current
+        if (s.pointer === null || !m) return
+        event.stopPropagation()
+        m.getWorldPosition(s.world)
+        const distance = get().camera.position.distanceTo(s.world)
+        // Positive deltaY (scrolling down) pulls the target closer, as a
+        // zoom out would; never past the camera's near side.
+        const step = -(event.deltaY / 100) * FREE_WHEEL_STEP * distance
+        const travel = Math.max(step, 0.05 - distance)
+        s.world.addScaledVector(s.normal, travel)
+        s.plane.setFromNormalAndCoplanarPoint(s.normal, s.world)
+        moveTo(s.world)
+      }}
+    >
+      <sphereGeometry args={[1, 20, 14]} />
+      <meshBasicMaterial
+        ref={material}
+        color={FREE_HANDLE_COLOR}
+        transparent
+        opacity={0.95}
+        depthTest={false}
+      />
+    </mesh>
+  )
+})
+
+/**
+ * One arm's target: the gizmo and the free-move ball on it. Follows the
+ * target prop unless the operator is dragging it.
+ */
+function ArmTarget({
+  arm,
+  target,
+  callbacks,
+}: {
+  arm: JogArm
+  target: JogPose
+  callbacks: MutableRefObject<OverlayCallbacks>
+}) {
+  const [matrix] = useState(() => new Matrix4())
+  const dragging = useRef(false)
+  useEffect(() => {
+    if (dragging.current) return
+    const next = new Matrix4().compose(
+      new Vector3(...target.position),
+      new Quaternion(...target.quaternion),
+      new Vector3(1, 1, 1)
+    )
+    // The page hands over a fresh target with every state message.
+    if (next.equals(matrix)) return
+    matrix.copy(next)
+    invalidate()
+  }, [target, matrix])
+  const handlers = useMemo<TargetHandlers>(
+    () => ({
+      dragStart: () => {
+        dragging.current = true
+        callbacks.current.onDragging(true)
+      },
+      drag: (local: Matrix4) => {
+        matrix.copy(local)
+        callbacks.current.onTargetChange(arm, poseFrom(matrix))
+      },
+      dragEnd: () => {
+        dragging.current = false
+        callbacks.current.onDragging(false)
+        callbacks.current.onTargetChange(arm, poseFrom(matrix))
+      },
+    }),
+    [arm, matrix, callbacks]
+  )
+  return (
+    <>
+      <TargetGizmo matrix={matrix} handlers={handlers} />
+      <FreeMoveHandle matrix={matrix} handlers={handlers} />
+    </>
+  )
+}
+
+interface TargetHandlers {
+  dragStart: () => void
+  drag: (local: Matrix4) => void
+  dragEnd: () => void
+}
+
+interface OverlayCallbacks {
+  onTargetChange: (arm: JogArm, pose: JogPose) => void
+  onSelectArm: (arm: JogArm) => void
+  onDragging: (dragging: boolean) => void
+}
+
+/** A ghost arm's tip: where the solution puts it, with its axes. */
+function GhostTip({ reached }: { reached: JogPose }) {
+  const turn = useMemo(() => new Quaternion(...reached.quaternion), [reached])
+  return (
+    <group position={reached.position} quaternion={turn}>
+      <Triad size={0.045} opacity={0.9} />
+      <mesh renderOrder={6}>
+        <sphereGeometry args={[0.012, 16, 12]} />
+        <meshBasicMaterial color={PLAN_COLOR} depthTest={false} />
+      </mesh>
+    </group>
+  )
+}
+
 function Overlay({
   robot,
   tips,
   plan,
   ghost,
   activeArm,
-  target,
+  targets,
   onTargetChange,
   onSelectArm,
   onDragging,
@@ -601,85 +842,61 @@ function Overlay({
   plan: JogPlan | null
   ghost: Ghost | null
   activeArm: JogArm
-  target: JogPose | null
-  onTargetChange: (pose: JogPose) => void
+  targets: Partial<Record<JogArm, JogPose | null>>
+  onTargetChange: (arm: JogArm, pose: JogPose) => void
   onSelectArm: (arm: JogArm) => void
   onDragging: (dragging: boolean) => void
 }) {
-  // The target pose in the torso frame; the gizmo moves it in place.
-  const targetMatrix = useMemo(() => new Matrix4(), [])
-  const dragging = useRef(false)
-
-  // Follow the target prop unless the operator is dragging the gizmo.
-  useEffect(() => {
-    if (!target || dragging.current) return
-    const next = new Matrix4().compose(
-      new Vector3(...target.position),
-      new Quaternion(...target.quaternion),
-      new Vector3(1, 1, 1)
-    )
-    // The page hands over a fresh target with every state message.
-    if (next.equals(targetMatrix)) return
-    targetMatrix.copy(next)
-    invalidate()
-  }, [target, targetMatrix])
-
   // The canvas draws on demand, and R3F counts a new handler or object prop
   // as a change worth a frame. State arrives at 20 Hz, so everything handed
   // to the scene below stays stable across renders: handlers reach the
   // latest callbacks through a ref.
-  const callbacks = useRef({ onTargetChange, onSelectArm, onDragging })
+  const callbacks = useRef<OverlayCallbacks>({ onTargetChange, onSelectArm, onDragging })
   useLayoutEffect(() => {
     callbacks.current = { onTargetChange, onSelectArm, onDragging }
   })
-  const handlers = useMemo(
+  const select = useMemo(
     () => ({
-      dragStart: () => {
-        dragging.current = true
-        callbacks.current.onDragging(true)
+      left: (event: ThreeEvent<PointerEvent>) => {
+        event.stopPropagation()
+        callbacks.current.onSelectArm("left")
       },
-      drag: (local: Matrix4) => {
-        targetMatrix.copy(local)
-        callbacks.current.onTargetChange(poseFrom(targetMatrix))
-      },
-      dragEnd: () => {
-        dragging.current = false
-        callbacks.current.onDragging(false)
-        callbacks.current.onTargetChange(poseFrom(targetMatrix))
-      },
-      select: {
-        left: (event: ThreeEvent<PointerEvent>) => {
-          event.stopPropagation()
-          callbacks.current.onSelectArm("left")
-        },
-        right: (event: ThreeEvent<PointerEvent>) => {
-          event.stopPropagation()
-          callbacks.current.onSelectArm("right")
-        },
+      right: (event: ThreeEvent<PointerEvent>) => {
+        event.stopPropagation()
+        callbacks.current.onSelectArm("right")
       },
     }),
-    [targetMatrix]
+    []
   )
-  const pathPoints = useMemo(() => plan?.path.map((p) => new Vector3(...p)) ?? [], [plan])
-  const ghostTurn = useMemo(
-    () => (ghost ? new Quaternion(...ghost.reached.quaternion) : undefined),
-    [ghost]
-  )
+  const paths = useMemo(() => {
+    const arms = plan ? planArms(plan) : {}
+    return ARMS.flatMap((arm) => {
+      const points = arms[arm]?.path.map((p) => new Vector3(...p)) ?? []
+      return points.length > 1 ? [{ arm, points }] : []
+    })
+  }, [plan])
   return (
     <>
       <TorsoFrame robot={robot}>
-        {/* One gizmo moves and turns the target: arrows and planes slide it,
-          rings turn it, all along the gripper's own axes. Dragging a handle
-          pauses the orbit controls. */}
-        {target && <TargetGizmo matrix={targetMatrix} handlers={handlers} />}
+        {/* One gizmo per arm moves and turns its target: the centre ball
+          moves it freely from where the operator looks, arrows and planes
+          slide it along the gripper's own axes, rings turn it. Dragging a
+          handle pauses the orbit controls. */}
+        {ARMS.map((arm) => {
+          const target = targets[arm]
+          return target ? (
+            <ArmTarget key={arm} arm={arm} target={target} callbacks={callbacks} />
+          ) : null
+        })}
         {tips &&
-          (["left", "right"] as const).map((arm) => (
+          ARMS.map((arm) => (
             <mesh
               key={arm}
               position={tips[arm].position}
-              // Only the other arm's marker is clickable, so the active one
-              // never sits over the gizmo's inner handles.
-              onPointerDown={arm === activeArm ? undefined : handlers.select[arm]}
+              // Only the other arm's marker is clickable (it picks the arm
+              // the jog buttons move), so the active one never sits over the
+              // gizmo's inner handles.
+              onPointerDown={arm === activeArm ? undefined : select[arm]}
               renderOrder={4}
             >
               <sphereGeometry args={[arm === activeArm ? 0.022 : 0.03, 20, 14]} />
@@ -691,9 +908,10 @@ function Overlay({
               />
             </mesh>
           ))}
-        {pathPoints.length > 1 && (
+        {paths.map(({ arm, points }) => (
           <Line
-            points={pathPoints}
+            key={arm}
+            points={points}
             color={PATH_COLOR}
             lineWidth={3}
             dashed
@@ -702,16 +920,10 @@ function Overlay({
             depthTest={false}
             renderOrder={6}
           />
-        )}
-        {ghost && (
-          <group position={ghost.reached.position} quaternion={ghostTurn}>
-            <Triad size={0.045} opacity={0.9} />
-            <mesh renderOrder={6}>
-              <sphereGeometry args={[0.012, 16, 12]} />
-              <meshBasicMaterial color={PLAN_COLOR} depthTest={false} />
-            </mesh>
-          </group>
-        )}
+        ))}
+        {ghostArms(ghost).map((arm) => (
+          <GhostTip key={arm} reached={ghost![arm]!.reached} />
+        ))}
       </TorsoFrame>
     </>
   )
@@ -873,8 +1085,8 @@ interface SceneInput {
   plan: JogPlan | null
   preview: Ghost | null
   activeArm: JogArm
-  target: JogPose | null
-  onTargetChange: (pose: JogPose) => void
+  targets: Partial<Record<JogArm, JogPose | null>>
+  onTargetChange: (arm: JogArm, pose: JogPose) => void
   onSelectArm: (arm: JogArm) => void
   onDragging: (dragging: boolean) => void
   armControls: boolean
@@ -1069,15 +1281,19 @@ function CameraView({ robot, store }: { robot: URDFRobot; store: SceneStore }) {
     const onUp = () => {
       down = null
     }
+    // Scrolling during a gizmo drag moves the target, not the view.
+    const onWheel = () => {
+      if (controls?.enabled !== false) leave()
+    }
     el.addEventListener("pointerdown", onDown)
     el.addEventListener("pointermove", onMove)
     el.addEventListener("pointerup", onUp)
-    el.addEventListener("wheel", leave, { passive: true })
+    el.addEventListener("wheel", onWheel, { passive: true })
     return () => {
       el.removeEventListener("pointerdown", onDown)
       el.removeEventListener("pointermove", onMove)
       el.removeEventListener("pointerup", onUp)
-      el.removeEventListener("wheel", leave)
+      el.removeEventListener("wheel", onWheel)
     }
   }, [active, gl, controls, store])
 
@@ -1146,7 +1362,7 @@ function LiveScene({
     plan,
     preview,
     activeArm,
-    target,
+    targets,
     onTargetChange,
     onSelectArm,
     onDragging,
@@ -1166,10 +1382,13 @@ function LiveScene({
     // before FollowBase's, so the first framing sees it in place.
     if (state) onPlaced(live)
   }, [live, values, state, onPlaced])
-  const shown: Ghost | null = armControls ? (plan ?? preview) : null
+  const planGhost = useMemo(() => (plan ? planArms(plan) : null), [plan])
+  const shown: Ghost | null = armControls
+    ? (planGhost ?? (ghostArms(preview).length ? preview : null))
+    : null
   useEffect(() => {
     if (!shown) return
-    if (showArmOnly(planned.robot, shown.arm)) invalidate()
+    if (showArmsOnly(planned.robot, ghostArms(shown))) invalidate()
     applyJoints(planned.robot, splitBase(jointValuesFor(state, liftTravel, shown))[0])
   }, [planned, shown, state, liftTravel])
   return (
@@ -1187,7 +1406,7 @@ function LiveScene({
           plan={plan}
           ghost={shown}
           activeArm={activeArm}
-          target={target}
+          targets={targets}
           onTargetChange={onTargetChange}
           onSelectArm={onSelectArm}
           onDragging={onDragging}
@@ -1294,7 +1513,7 @@ export default function JogViewer({
   plan,
   preview = null,
   activeArm,
-  target,
+  targets,
   onTargetChange,
   onSelectArm,
   onDragging = () => undefined,
@@ -1312,11 +1531,13 @@ export default function JogViewer({
   jelly?: JellyDesign
   state: JogState | null
   plan: JogPlan | null
-  /** The live IK preview of the target, shown as the ghost until there is a plan. */
+  /** The live IK preview of each moved target, shown as the ghost until there is a plan. */
   preview?: Ghost | null
+  /** The arm the page's jog buttons move: its gripper marker is highlighted. */
   activeArm: JogArm
-  target: JogPose | null
-  onTargetChange: (pose: JogPose) => void
+  /** Each arm's target, or null for an arm without one. */
+  targets: Partial<Record<JogArm, JogPose | null>>
+  onTargetChange: (arm: JogArm, pose: JogPose) => void
   onSelectArm: (arm: JogArm) => void
   onDragging?: (dragging: boolean) => void
   /** The live lidar scan to draw around the base, or null for none. */
@@ -1347,7 +1568,7 @@ export default function JogViewer({
     plan,
     preview,
     activeArm,
-    target,
+    targets,
     onTargetChange,
     onSelectArm,
     onDragging,
