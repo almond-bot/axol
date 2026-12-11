@@ -898,6 +898,8 @@ export interface BatteryFindResult {
   rssi: number | null
   /** Its current followed this robot's load: one of this robot's packs. */
   matched: boolean
+  /** No pack followed the load, and this one is clearly closest to the robot. */
+  suggested?: boolean
   /** Extra amps the pack supplied while the load was on. */
   step: number
   score: number

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import time
@@ -19,6 +20,9 @@ SHELF = "C8:47:80:54:5B:8B"
 class _FakeClient:
     frames = {OURS: FRAME_DISCHARGING, SHELF: FRAME_IDLE}
     unreachable: set[str] = set()
+    connect_delay = 0.0
+    # Every client currently connected, across instances.
+    open_clients: set[_FakeClient] = set()
 
     def __init__(self, address: str, name: str | None = None) -> None:
         self.address = address
@@ -30,12 +34,16 @@ class _FakeClient:
         return self.name or self.address
 
     async def connect(self, timeout: float = 0, device=None) -> None:
+        if self.connect_delay:
+            await asyncio.sleep(self.connect_delay)
         if self.address in self.unreachable:
             raise TimeoutError("battery pack not found")
         self.connected = True
+        _FakeClient.open_clients.add(self)
 
     async def disconnect(self) -> None:
         self.connected = False
+        _FakeClient.open_clients.discard(self)
 
     async def read_status(self):
         return decode_status(self.frames[self.address])
@@ -55,6 +63,26 @@ async def _fake_load_test(clients, **kwargs):
     return LoadTestResult(
         responses=[
             LoadResponse(OURS, 0.84, 131.0, 1.0, 55, True, -2.7),
+            LoadResponse(SHELF, 0.0, 0.0, 0.0, 55, False, 0.0),
+        ],
+        names={a: c.name for a, c in clients.items()},
+        unreachable={},
+    )
+
+
+async def _close_scan(timeout: float = 0):
+    # OURS inside this robot's Jelly, SHELF across the room.
+    return [
+        (PackAdvert(OURS, "L-24050BNNA70-C01957", -30), object()),
+        (PackAdvert(SHELF, "L-24050BNNA70-C01989", -89), object()),
+    ]
+
+
+async def _flat_load_test(clients, **kwargs):
+    # A robot too small to lift its packs past the BMS's zero band.
+    return LoadTestResult(
+        responses=[
+            LoadResponse(OURS, 0.0, 0.0, 0.0, 55, False, 0.0),
             LoadResponse(SHELF, 0.0, 0.0, 0.0, 55, False, 0.0),
         ],
         names={a: c.name for a, c in clients.items()},
@@ -86,6 +114,8 @@ class BatteryLinkTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         _FakeClient.unreachable = set()
+        _FakeClient.connect_delay = 0.0
+        _FakeClient.open_clients = set()
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -125,6 +155,39 @@ class BatteryLinkTest(unittest.TestCase):
         link.unpair(OURS)
         self.assertFalse(link.status()["paired"])
         self.assertEqual(json.loads(self.path.read_text())["packs"], [])
+
+    def test_find_suggests_the_closest_pack_when_nothing_follows(self) -> None:
+        with (
+            patch.object(bl, "scan_devices", _close_scan),
+            patch.object(bl, "run_load_test", _flat_load_test),
+        ):
+            link = self._link()
+            link.start_find()
+            _wait(lambda: link.status()["find"]["state"] == "done")
+        results = {r["address"]: r for r in link.status()["find"]["results"]}
+        self.assertFalse(any(r["matched"] for r in results.values()))
+        self.assertTrue(results[OURS]["suggested"])
+        self.assertFalse(results[SHELF]["suggested"])
+        self.assertFalse(link.status()["paired"])
+
+    def test_forgetting_a_pack_mid_connect_lets_it_go(self) -> None:
+        # The poll loop is still connecting when the pack is forgotten. The
+        # pack must not stay connected (it would stop advertising).
+        _FakeClient.connect_delay = 0.3
+        link = self._link()
+        link.pair([{"address": OURS}])
+        _wait(lambda: link.status()["packs"][0]["connecting"])
+        link.unpair()
+        time.sleep(0.6)
+        self.assertEqual(_FakeClient.open_clients, set())
+
+    def test_forgetting_connected_packs_releases_them(self) -> None:
+        link = self._link()
+        link.pair([{"address": OURS}, {"address": SHELF}])
+        _wait(lambda: link.status()["allLive"])
+        link.unpair()
+        time.sleep(0.3)
+        self.assertEqual(_FakeClient.open_clients, set())
 
     def test_deferred_start_runs_no_thread_until_used(self) -> None:
         link = bl.BatteryLink(pairing_path=self.path, start=False)
@@ -219,6 +282,8 @@ class AutoPairTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         _FakeClient.unreachable = set()
+        _FakeClient.connect_delay = 0.0
+        _FakeClient.open_clients = set()
 
     async def _counting_load_test(self, clients, **kwargs):
         self.tests_run += 1
@@ -281,6 +346,19 @@ class AutoPairTest(unittest.TestCase):
         self.assertFalse(json.loads(self.path.read_text())["auto_find"])
         link.pair([{"address": OURS}])
         self.assertTrue(json.loads(self.path.read_text())["auto_find"])
+
+    def test_never_pairs_a_suggestion_by_itself(self) -> None:
+        with (
+            patch.object(bl, "scan_devices", _close_scan),
+            patch.object(bl, "run_load_test", _flat_load_test),
+        ):
+            link = self._link()
+            _wait(lambda: link.status()["find"].get("results"))
+            results = link.status()["find"]["results"]
+            time.sleep(0.3)
+        self.assertTrue(any(r["suggested"] for r in results))
+        self.assertFalse(link.status()["paired"])
+        self.assertFalse(self.path.exists())
 
     def test_retries_when_a_pack_was_out_of_reach(self) -> None:
         _FakeClient.unreachable = {SHELF}

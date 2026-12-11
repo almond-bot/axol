@@ -35,7 +35,7 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
 
     find = subparsers.add_parser(
         "battery.find",
-        help="Find the battery packs powering this robot (loads the CPU, never moves).",
+        help="Find the battery packs powering this robot (loads the computer, never moves).",
     )
     find.add_argument(
         "--pair", action="store_true", help="Pair this robot with the packs found."
@@ -56,6 +56,7 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
 
 
 def _fail(message: str) -> None:
+    sys.stdout.flush()  # keep the table above the message when piped
     print(message, file=sys.stderr)
     raise SystemExit(1)
 
@@ -94,9 +95,10 @@ async def _find() -> Any:
     print("Scanning for battery packs...")
     found = await scan_devices(8.0)
     if not found:
-        return None, {}, {}
+        return None, {}, {}, {}
     clients: dict[str, PackClient] = {}
     skipped: dict[str, str] = {}
+    rssi = {advert.address: advert.rssi for advert, _ in found}
     for advert, device in found:
         client = PackClient(advert.address, advert.name)
         print(f"Connecting to {client.label}...")
@@ -108,15 +110,15 @@ async def _find() -> Any:
         clients[advert.address] = client
     try:
         if not clients:
-            return None, {}, skipped
-        print("Switching the CPU load on and off for about 40 s. Nothing moves.")
+            return None, {}, skipped, rssi
+        print("Switching the computer's load on and off for about 40 s. Nothing moves.")
 
         def progress(fraction: float) -> None:
             print(f"\r  {round(100 * fraction):3d}%", end="", flush=True)
 
         result = await run_load_test(clients, progress=progress)
         print()
-        return result, {a: c.name for a, c in clients.items()}, skipped
+        return result, {a: c.name for a, c in clients.items()}, skipped, rssi
     finally:
         for client in clients.values():
             await client.disconnect()
@@ -128,10 +130,11 @@ def run_find(args: argparse.Namespace) -> None:
         BluetoothUnavailable,
         PackPairing,
         PairedPack,
+        suggest_by_signal,
     )
 
     try:
-        result, names, skipped = asyncio.run(_find())
+        result, names, skipped, rssi = asyncio.run(_find())
     except BluetoothUnavailable as exc:
         _fail(str(exc))
     for address, reason in skipped.items():
@@ -141,14 +144,29 @@ def run_find(args: argparse.Namespace) -> None:
             "No battery packs to test. Check that Jelly is switched on, and that "
             "no phone or other computer is connected to its packs."
         )
-    print(f"\n{'Pack':<24} {'Draw':>8} {'Follows load':>13}  Result")
+    suggested = suggest_by_signal(result.responses, rssi)
+    print(f"\n{'Pack':<24} {'Signal':>8} {'Draw':>8} {'Follows load':>13}  Result")
     for r in result.responses:
         label = names.get(r.address) or r.address
+        level = rssi.get(r.address)
+        signal = f"{level} dBm" if level is not None else "-"
+        if r.matched:
+            verdict = "this robot"
+        elif r.address in suggested:
+            verdict = "probably this robot"
+        else:
+            verdict = "-"
         print(
-            f"{label:<24} {-r.mean_current:>6.2f} A {r.step:>+10.2f} A  "
-            f"{'this robot' if r.matched else '-'}"
+            f"{label:<24} {signal:>8} {-r.mean_current:>6.2f} A "
+            f"{r.step:>+10.2f} A  {verdict}"
         )
     matched = result.matched
+    if not matched and suggested:
+        _fail(
+            "\nNo pack followed this robot's load. The packs marked 'probably "
+            "this robot' are closest to Axol. To pair them, run:\n"
+            f"  axol battery.pair {' '.join(suggested)}"
+        )
     if not matched:
         _fail(
             "\nNo pack followed this robot's load. Stop anything running on the "
