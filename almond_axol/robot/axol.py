@@ -61,6 +61,7 @@ from .control import (
     stribeck_excess,
 )
 from .gravity import GravityCompensator, PayloadSide, payload_sides
+from .joint_tracker import JointTrackerShaper
 
 _logger = logging.getLogger(__name__)
 
@@ -1207,7 +1208,8 @@ class AxolArm:
         self._spring_caps: dict[Joint, float] = {}
         # Realtime-core mode: the arm joints of the last command actually
         # sent (joint frame, after the clip and the spring-cap back-off) and
-        # of the caller's command before the back-off. The core rejects a
+        # of the target before that back-off, which is the caller's command
+        # or, with Joint Tracker on, its compensated output. The core rejects a
         # target stepping more than max_step_rad from the last one it took,
         # and holds; a caller that keeps sending its target then never gets
         # through, and the arm stays frozen. See _settle_sent_step.
@@ -1229,6 +1231,10 @@ class AxolArm:
         # reads the joint's load from t_ff (fl, the Stribeck load term), so
         # keep it to a fraction of a newton-metre.
         self.extra_torque: np.ndarray | None = None
+        # Joint Tracker, off unless ArmConfig.joint_tracker_model_dir is set.
+        # Opened here so a bad model fails at construction.
+        self._joint_tracker: JointTrackerShaper | None = None
+        self.open_joint_tracker()
 
     @property
     def kp(self) -> np.ndarray:
@@ -1801,10 +1807,15 @@ class AxolArm:
             self._last_sent_arm = None
             self._last_unbacked_arm = None
             self._release_offset = None
+            if self._joint_tracker is not None:
+                # Stop a shaper still sending its old target over the measured pose.
+                self._joint_tracker.reset()
         if hold:
             # Servo on: command the measured pose once so "enabled" means
             # "holding" — without this, freshly brought-up joints stay limp
             # until the caller's first motion_control.
+            # Open Joint Tracker first so its model load does not delay the hold.
+            self.open_joint_tracker()
             await self.motion_control(q)
 
     async def _restore_gripper_calibration(self) -> None:
@@ -1848,6 +1859,8 @@ class AxolArm:
 
     async def disable(self) -> None:
         """Disable all motors (the arms go limp)."""
+        # Stop Joint Tracker first, so no compensated target goes out after torque-off.
+        await self.close_joint_tracker()
         results = await asyncio.gather(
             *(m.disable() for m in self.motors.values()), return_exceptions=True
         )
@@ -2065,6 +2078,9 @@ class AxolArm:
                        gripperless SKU).
             max_speed: Maximum speed for all joints (rad/s).
         """
+        if self._joint_tracker is not None:
+            # A target the tracker has not sent yet must not go out after this one.
+            self._joint_tracker.reset()
         await self.resolve_joint_offsets()
         positions = positions.copy()
         gripper_i = self._gripper_i
@@ -2092,6 +2108,9 @@ class AxolArm:
                         enum order (gripper element ignored on the gripperless
                         SKU).
         """
+        if self._joint_tracker is not None:
+            # A target the tracker has not sent yet must not go out after this one.
+            self._joint_tracker.reset()
         await asyncio.gather(
             *[
                 self.motors[j].set_velocity(float(velocities[i]))
@@ -2275,6 +2294,63 @@ class AxolArm:
             return np.zeros(len(ARM_JOINTS))
         return extra
 
+    def _open_joint_tracker(self, model_dir: str) -> JointTrackerShaper:
+        """Open this arm's Joint Tracker shaper from ``model_dir``.
+
+        Errors from the shaper are not wrapped. Callers pass a folder only when
+        ``ArmConfig.joint_tracker_model_dir`` is set.
+
+        Args:
+            model_dir: The model folder, ``ArmConfig.joint_tracker_model_dir``.
+
+        Returns:
+            A new shaper for this arm. It loads the models and opens its stream.
+        """
+        return JointTrackerShaper(
+            model_dir,
+            self._arm_config.joint_tracker_sample_time_s,
+            self._send_motion_target,
+            label="left" if self._is_left else "right",
+            batch_size=self._arm_config.joint_tracker_batch_size,
+        )
+
+    def open_joint_tracker(self) -> JointTrackerShaper | None:
+        """Open this arm's Joint Tracker shaper if it is closed.
+
+        ``disable()`` and ``disconnect()`` close the shaper, and ``motion_control``
+        reopens it, so no target goes out uncompensated. Loading the models blocks
+        the calling thread, and a load error propagates.
+
+        Returns:
+            The open shaper, or ``None`` when the arm has no model folder.
+        """
+        model_dir = self._arm_config.joint_tracker_model_dir
+        if model_dir is not None and self._joint_tracker is None:
+            self._joint_tracker = self._open_joint_tracker(model_dir)
+        return self._joint_tracker
+
+    async def close_joint_tracker(self) -> None:
+        """Stop the Joint Tracker worker and close its stream, if one is open.
+
+        The arm keeps the shaper until the close finishes, so a motion_control
+        during the close raises. After that, the next motion_control opens a new
+        shaper, so a configured arm never sends an uncompensated target. A failure
+        is logged, not raised, so torque-off and the bus close still run.
+        """
+        tracker = self._joint_tracker
+        if tracker is None:
+            return
+        try:
+            await tracker.aclose()
+        except Exception:  # noqa: BLE001 - teardown goes on; worker is stopped
+            _logger.exception(
+                "%s arm: Joint Tracker did not close cleanly.",
+                "left" if self._is_left else "right",
+            )
+        finally:
+            if self._joint_tracker is tracker:
+                self._joint_tracker = None
+
     async def motion_control(self, q: np.ndarray) -> None:
         """Send control commands to all joints concurrently.
 
@@ -2288,6 +2364,12 @@ class AxolArm:
         the gripper element is ignored.
 
         All positions are clipped to joint limits before being sent.
+
+        With Joint Tracker on (``ArmConfig.joint_tracker_model_dir``), the
+        target is queued and this call returns before anything is sent. A
+        worker then sends compensated targets, whatever the call rate: as fast as
+        Joint Tracker solves them, or, with ``ArmConfig.joint_tracker_batch_size``
+        above 1, in batches one ``joint_tracker_sample_time_s`` apart.
 
         Args:
             q: Shape (8,) array of desired positions in Joint enum order.
@@ -2332,7 +2414,28 @@ class AxolArm:
                 )
                 return
 
-        requested = q.copy()
+        tracker = self.open_joint_tracker()
+        if tracker is not None:
+            # The shaper sends later, at its own rate, with a compensated target.
+            # The max-step reference stays the caller's target, recorded once the
+            # shaper has taken it.
+            tracker.submit(q)
+            self._last_q_commanded = q
+            return
+        await self._send_motion_target(q)
+        self._last_q_commanded = q
+
+    async def _send_motion_target(self, q: np.ndarray) -> None:
+        """Convert, clip, feed forward and send one target.
+
+        ``motion_control`` calls this directly when Joint Tracker is off. With
+        Joint Tracker on, the tracker calls it with each compensated target.
+
+        Args:
+            q: Shape (8,) target in the frame and units ``motion_control`` takes.
+               Not modified.
+        """
+        q = q.copy()
         gripper_i = self._gripper_i
         if self._has_gripper:
             q[gripper_i] = self._gripper_to_raw(float(q[gripper_i]))
@@ -2493,7 +2596,6 @@ class AxolArm:
             else:
                 sink_cmds.append((0.0,) * RT_TARGET_FIELDS)
             self._command_sink(sink_cmds)
-            self._last_q_commanded = requested
             self._last_sent_arm = clipped[: len(ARM_JOINTS)].astype(np.float64)
             return
 
@@ -2583,7 +2685,6 @@ class AxolArm:
                 )
             )
         await _await_all_hardware_actions(*tasks)
-        self._last_q_commanded = requested
 
     async def gravity_compensate(
         self,
@@ -2627,6 +2728,9 @@ class AxolArm:
                 hand-guided (``axol waypoints``). ``None`` (the default) holds
                 wherever the gripper currently is, softly.
         """
+        if self._joint_tracker is not None:
+            # A target the tracker has not sent yet must not go out over the hold.
+            self._joint_tracker.reset()
         await self.resolve_joint_offsets()
         free_set: frozenset[Joint] = (
             frozenset(ARM_JOINTS) if free_joints is None else frozenset(free_joints)
@@ -2743,6 +2847,8 @@ class AxolArm:
         self._last_sent_arm = None
         self._last_unbacked_arm = None
         self._release_offset = None
+        if self._joint_tracker is not None:
+            self._joint_tracker.reset()
         n = len(list(Joint))
         self._vel_diff = Differentiator(n=n)
         self._accel_diff = Differentiator(n=n)
@@ -3226,8 +3332,10 @@ class AxolHardware(RobotBase):
         tasks = []
         if self.left is not None:
             tasks.append(self.left.stop_telemetry())
+            tasks.append(self.left.close_joint_tracker())
         if self.right is not None:
             tasks.append(self.right.stop_telemetry())
+            tasks.append(self.right.close_joint_tracker())
         stop_error: BaseException | None = None
         try:
             await _await_all_hardware_actions(*tasks)

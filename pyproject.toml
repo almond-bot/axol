@@ -92,6 +92,11 @@ sim = ["viser>=1.0.24,<1.1"]
 # Vive tracker bridge (axol tracker.bridge). websockets is the bridge's WSS
 # client; libsurvive is installed by `axol provision`.
 tracker = ["websockets>=12,<16"]
+# Joint Tracker (reforge-core) compensates arm targets once a model folder is set
+# (ArmConfig.joint_tracker_model_dir). Python 3.12 only, and it needs a Reforge
+# license. The import is lazy, so the base install never needs it.
+# The repo's default dev interpreter is 3.13, so this extra installs only on 3.12.
+joint-tracker = ["reforge-core>=3.1.2,<4; python_version < '3.13'"]
 
 [project.scripts]
 axol = "almond_axol.cli:main"

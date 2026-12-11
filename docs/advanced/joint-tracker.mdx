@@ -1,0 +1,60 @@
+---
+title: "Joint Tracker"
+description: "Turn on Joint Tracker for each arm with its model folder, then check the arm's motion."
+---
+
+Joint Tracker changes the positions you command for each arm before they reach the motors. Each change comes from a model of that arm, so every arm needs its own model.
+
+## Install
+
+Joint Tracker needs Python 3.12 and a Reforge license. The one-command install uses Python 3.13, so add Joint Tracker to the `axol` tool with the same locations and extras as that install. Run this on the Host Computer:
+
+```bash
+sudo env UV_TOOL_DIR=/opt/axol/uv/tools UV_PYTHON_INSTALL_DIR=/opt/axol/uv/python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install --python 3.12 --force "almond-axol[lerobot,sim,joint-tracker]"
+sudo chmod -R a+rX /opt/axol/uv
+axol provision
+sudo systemctl restart axol
+```
+
+Updating Axol replaces this install with Python 3.13 and no Joint Tracker. Run these commands again after each update.
+
+## Models
+
+Each arm needs its own model folder. Reforge creates the models with reforge-interface, so contact Reforge to get them.
+
+## Turn it on
+
+Joint Tracker is off for an arm until you give it a model folder. On `teleop`, pass the folder for each arm:
+
+```bash
+axol teleop --axol.left.joint_tracker_model_dir ~/joint-tracker/left --axol.right.joint_tracker_model_dir ~/joint-tracker/right
+```
+
+Other commands, such as `collect-data`, use the same setting under `robot_config.axol_config`, for example `--robot_config.axol_config.left.joint_tracker_model_dir`. See [Command configuration](/cli/configuration).
+
+## Batch size
+
+The batch size sets how many commands Joint Tracker solves and sends together. The default is `1`. To set it, pass the flag for each arm:
+
+```bash
+axol teleop --axol.left.joint_tracker_batch_size 2 --axol.right.joint_tracker_batch_size 2
+```
+
+With a batch size of 2 or more, Joint Tracker waits until it has that many commands. It solves them together, then sends the points one time step apart (1/30 second by default). Joint Tracker solves less often, which helps a slower Host Computer keep up.
+
+A larger batch size has two costs:
+
+- The arm follows each command later, because each batch waits to fill.
+- If commands stop partway through a batch, that batch is not sent. The arm holds the last point it received.
+
+Set the batch size when you start Axol. To change it, restart Axol. The batch size cannot be larger than the arm's model allows. If it is, Axol stops at startup and names the largest batch size that arm allows.
+
+## What to expect
+
+- With the default batch size of 1, Joint Tracker sends a command each time a solve finishes. With a larger batch size, it sends a group of commands each time a solve finishes. See [Batch size](#batch-size). The rate depends on the Host Computer. It can be faster or slower than your command source.
+- If your command source is slower, the arm holds its last command until Joint Tracker sends the next one.
+- The arm holds its last command, even if the command source stops. This ends when you disable or disconnect the arm, or when another command takes control of it, such as gravity compensation.
+- The arm follows each command with a short delay.
+- Joint limits still apply to the compensated positions.
+
+Check the arm's motion on the robot before you run a task with it.

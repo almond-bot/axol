@@ -793,6 +793,44 @@ class ArmConfig:
     gripper: PositionForceConfig = field(
         default_factory=lambda: PositionForceConfig(torque_limit=0.5, max_speed=10.0)
     )
+    # Folder with this arm's Joint Tracker models. Unset turns Joint Tracker off.
+    joint_tracker_model_dir: str | None = None
+    # Time step [s] that Joint Tracker assumes between commands. It does not set how
+    # often commands are sent. Keep the default unless Reforge advises.
+    joint_tracker_sample_time_s: float = 1 / 30
+    # Commands Joint Tracker solves and sends together. `1` solves one command at a
+    # time. A larger batch solves less often, but waits for each batch to fill. Set
+    # it at startup. It cannot be larger than the model allows.
+    joint_tracker_batch_size: int = 1
+
+    def __post_init__(self) -> None:
+        if (
+            self.joint_tracker_model_dir is not None
+            and not self.joint_tracker_model_dir.strip()
+        ):
+            raise ValueError(
+                "joint_tracker_model_dir is empty. Give the model folder, or leave it "
+                "unset to turn Joint Tracker off."
+            )
+        if not (
+            math.isfinite(self.joint_tracker_sample_time_s)
+            and self.joint_tracker_sample_time_s > 0.0
+        ):
+            raise ValueError(
+                "joint_tracker_sample_time_s must be a finite number above zero, got "
+                f"{self.joint_tracker_sample_time_s:g}. Use the default unless Reforge "
+                "says otherwise."
+            )
+        if (
+            isinstance(self.joint_tracker_batch_size, bool)
+            or not isinstance(self.joint_tracker_batch_size, int)
+            or self.joint_tracker_batch_size < 1
+        ):
+            raise ValueError(
+                "joint_tracker_batch_size must be a whole number of 1 or more, got "
+                f"{self.joint_tracker_batch_size!r}. Use 1 to send one command at a "
+                "time."
+            )
 
     def mirror_to_right(self) -> "ArmConfig":
         """Return a copy with link CoMs mirrored across the X axis.
@@ -804,6 +842,8 @@ class ArmConfig:
         """
         out = replace(
             self,
+            # Each arm has its own Joint Tracker models, so the copy has none.
+            joint_tracker_model_dir=None,
             shoulder_1=replace(self.shoulder_1, com=_flip_x(self.shoulder_1.com)),
             shoulder_2=replace(self.shoulder_2, com=_flip_x(self.shoulder_2.com)),
             shoulder_3=replace(self.shoulder_3, com=_flip_x(self.shoulder_3.com)),
