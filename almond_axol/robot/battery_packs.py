@@ -529,8 +529,11 @@ def suggest_by_signal(
     if any(r.matched for r in responses):
         return []
     # A pack already connected (paired) does not advertise, so its signal is
-    # unknown and the comparison cannot be made.
-    if any(rssi.get(r.address) is None for r in responses):
+    # unknown and the comparison cannot be made. That holds whether it was
+    # read or dropped out of the test (it then sits only in ``rssi``).
+    if any(rssi.get(r.address) is None for r in responses) or any(
+        level is None for level in rssi.values()
+    ):
         return []
     flat = {r.address for r in responses if abs(r.mean_current) < _SUGGEST_FLAT_A}
     ranked = sorted(

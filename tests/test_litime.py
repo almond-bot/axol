@@ -334,6 +334,13 @@ class SuggestBySignalTest(unittest.TestCase):
         responses = [_flat("A"), _flat("B")]
         self.assertEqual(suggest_by_signal(responses, {"A": -30, "B": None}), [])
 
+    def test_nothing_when_a_paired_pack_drops_out_of_the_test(self) -> None:
+        # P is paired (no advert, so no signal) and could not be read: it is
+        # in rssi but not in the responses. A must not be suggested over it.
+        responses = [_flat("A")]
+        rssi = {"A": -30, "P": None}
+        self.assertEqual(suggest_by_signal(responses, rssi), [])
+
 
 class LoadPulserTest(unittest.TestCase):
     def test_workers_pause_resume_and_die(self) -> None:
