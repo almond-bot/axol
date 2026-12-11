@@ -150,14 +150,18 @@ export function BatteryPacksDialog({
   const finding = findRunning(find)
   const results = find.state === "done" ? (find.results ?? []) : []
   const matched = results.filter((r) => r.matched)
+  // When no pack followed the load, the server may name the packs that are
+  // clearly closest to the robot. The operator confirms them with Pair.
+  const suggested = matched.length === 0 ? results.filter((r) => r.suggested) : []
+  const toPair = matched.length > 0 ? matched : suggested
   // A robot has one pack or two: more matches mean the test went wrong.
   const tooMany = matched.length > MAX_PACKS
-  const canPair = matched.length > 0 && !tooMany
+  const canPair = toPair.length > 0 && !tooMany
   const pairedSet = new Set(status.packs.map((p) => p.address))
   const alreadyPaired =
-    matched.length > 0 &&
-    matched.length === pairedSet.size &&
-    matched.every((r) => pairedSet.has(r.address))
+    toPair.length > 0 &&
+    toPair.length === pairedSet.size &&
+    toPair.every((r) => pairedSet.has(r.address))
 
   const run = async (action: () => Promise<BatteryPacksStatus>) => {
     setBusy(true)
@@ -246,22 +250,29 @@ export function BatteryPacksDialog({
                   No packs in range. Check that Jelly is on and no phone is connected to its packs.
                 </p>
               )}
-              {results.map((r) => (
-                <div key={r.address} className="flex items-center gap-2 text-sm">
-                  <span
-                    className={cn(
-                      "size-2 shrink-0 rounded-full",
-                      STATUS_DOT_CLASS[r.matched ? "ok" : "idle"]
-                    )}
-                  />
-                  <span className={r.matched ? "text-white/85" : "text-white/45"}>
-                    {packLabel(r)}
-                  </span>
-                  <span className="ml-auto text-xs text-white/45">
-                    {r.matched ? "This robot" : "Not this robot"}
-                  </span>
-                </div>
-              ))}
+              {results.map((r) => {
+                const probably = !r.matched && suggested.includes(r)
+                return (
+                  <div key={r.address} className="flex items-center gap-2 text-sm">
+                    <span
+                      className={cn(
+                        "size-2 shrink-0 rounded-full",
+                        STATUS_DOT_CLASS[r.matched ? "ok" : probably ? "warn" : "idle"]
+                      )}
+                    />
+                    <span className={r.matched || probably ? "text-white/85" : "text-white/45"}>
+                      {packLabel(r)}
+                    </span>
+                    <span className="ml-auto text-xs text-white/45">
+                      {r.matched
+                        ? "This robot"
+                        : probably
+                          ? "Probably this robot"
+                          : "Not this robot"}
+                    </span>
+                  </div>
+                )
+              })}
               {(find.skipped ?? []).map((s) => (
                 <div key={s.address} className="flex items-center gap-2 text-sm">
                   <span className="size-2 shrink-0 rounded-full bg-white/20" />
@@ -275,7 +286,13 @@ export function BatteryPacksDialog({
                   anything running on the other robots nearby, then try again.
                 </p>
               )}
-              {results.length > 0 && matched.length === 0 && (
+              {results.length > 0 && matched.length === 0 && suggested.length > 0 && (
+                <p className="text-sm text-amber-200/80">
+                  No pack followed the load. The packs marked Probably this robot are the closest to
+                  Axol.
+                </p>
+              )}
+              {results.length > 0 && matched.length === 0 && suggested.length === 0 && (
                 <p className="text-sm text-amber-200/80">
                   No pack followed the load. Unplug the charger, then try again.
                 </p>
@@ -321,11 +338,11 @@ export function BatteryPacksDialog({
                 disabled={busy}
                 onClick={() =>
                   void run(() =>
-                    pairBatteryPacks(matched.map((r) => ({ address: r.address, name: r.name })))
+                    pairBatteryPacks(toPair.map((r) => ({ address: r.address, name: r.name })))
                   )
                 }
               >
-                {matched.length === 1 ? "Pair 1 pack" : `Pair ${matched.length} packs`}
+                {toPair.length === 1 ? "Pair 1 pack" : `Pair ${toPair.length} packs`}
               </Button>
             )}
           </div>

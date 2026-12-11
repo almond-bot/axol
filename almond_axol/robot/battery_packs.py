@@ -10,12 +10,23 @@ Which packs are ours?
     powers, so pairing is stored (:class:`PackPairing`, in
     ``~/.almond/battery_packs.json``) and found by a load test
     (:func:`run_load_test`): the robot raises its own power draw in a fixed
-    on/off pattern (every CPU core busy at the lowest priority, nothing
-    moves) while it polls every candidate pack, and keeps the packs whose
-    discharge current follows the pattern (:func:`score_load_response`).
-    A spare pack reads a flat 0 A and a pack in another robot follows that
-    robot's load, so neither matches. A robot runs on one pack or two in
-    parallel; two share the extra draw between them.
+    on/off pattern (every CPU core busy at the lowest priority plus the
+    Jetson's GPU, nothing moves) while it polls every candidate pack, and
+    keeps the packs whose discharge current follows the pattern
+    (:func:`score_load_response`). A spare pack reads a flat 0 A and a pack
+    in another robot follows that robot's load, so neither matches. A robot
+    runs on one pack or two in parallel; two share the extra draw between
+    them.
+
+    The packs' BMS reports 0 A for any current under about 1 A, so a quiet
+    robot's own packs also read a flat 0 A until the load lifts them past
+    that. A busy Thor does it with the CPU alone. An AGX Orin idles near
+    20 W for the whole robot (about 0.4 A per pack across two packs), and
+    its 12 cores add only ~14 W (+0.27 A per pack), which never crosses the
+    threshold; the GPU adds another ~22 W, which does. A smaller Jetson (an
+    Orin NX) may still fall short, so when no pack follows the load,
+    :func:`suggest_by_signal` names the packs that are clearly closest to the
+    robot for the operator to confirm.
 
 Connections
     A pack takes one BLE connection at a time, so while the control panel
@@ -31,10 +42,11 @@ import json
 import logging
 import math
 import os
+import select
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -376,13 +388,25 @@ LOAD_PATTERN_S: tuple[float, ...] = (5.0, 5.0, 4.0, 3.0, 5.0, 6.0, 4.0, 4.0, 5.0
 # the BMS's current filter take a moment to settle.
 _SETTLE_S = 1.5
 # What counts as following the load. The extra draw of a busy Jetson splits
-# over up to two packs: a few hundred mA each, against a ~44 mA reading step.
+# over up to two packs: a few hundred mA each, against a ~44 mA reading step
+# (above the BMS's ~1 A zero band; see the module docstring).
 MIN_STEP_A = 0.12
 MIN_SCORE = 6.0
 MIN_CORRELATION = 0.6
 # Floor for the reading noise (half a reading step), so a pack whose current
 # never changes inside a window does not divide by zero.
 _NOISE_FLOOR_A = 0.022
+
+# The fallback when no pack follows the load (:func:`suggest_by_signal`). A
+# robot's own packs sit inside its Jelly, a few tens of cm from the Jetson's
+# antenna: around -30 dBm, against -80 to -90 dBm for packs in other robots
+# across a room. Only a clear gap counts.
+SUGGEST_MIN_RSSI = -60  # dBm, the weakest a suggested pack may be
+SUGGEST_MARGIN_DB = 20  # every other pack at least this much weaker
+# A suggested pack must read flat, as a robot's own pack under the BMS's
+# zero band does: a pack showing current that did not follow is powering
+# something else.
+_SUGGEST_FLAT_A = 0.05
 
 
 def load_windows(
@@ -484,34 +508,179 @@ def score_load_response(
     )
 
 
+def suggest_by_signal(
+    responses: Iterable[LoadResponse], rssi: Mapping[str, int | None]
+) -> list[str]:
+    """The one or two packs that are probably this robot's, by Bluetooth signal.
+
+    The fallback for a load test where no pack followed the load: on a robot
+    whose load swing cannot lift its packs past the BMS's zero band (an Orin
+    NX on two packs), its own packs read a flat 0 A like spares. They are
+    still far closer to the robot than any other pack.
+
+    ``rssi`` holds every pack the scan saw, including the ones the test could
+    not read, so they count against a suggestion. Returns their addresses,
+    strongest first, only when the strongest one or two packs are at least
+    :data:`SUGGEST_MIN_RSSI`, read flat, and stand :data:`SUGGEST_MARGIN_DB`
+    clear of every other pack; otherwise ``[]``. A suggestion is for the
+    operator to confirm, never to pair automatically.
+    """
+    responses = list(responses)
+    if any(r.matched for r in responses):
+        return []
+    # A pack already connected (paired) does not advertise, so its signal is
+    # unknown and the comparison cannot be made.
+    if any(rssi.get(r.address) is None for r in responses):
+        return []
+    flat = {r.address for r in responses if abs(r.mean_current) < _SUGGEST_FLAT_A}
+    ranked = sorted(
+        ((level, address) for address, level in rssi.items() if level is not None),
+        reverse=True,
+    )
+    for count in range(MAX_PACKS, 0, -1):
+        if len(ranked) < count:
+            continue
+        top = ranked[:count]
+        if any(level < SUGGEST_MIN_RSSI or a not in flat for level, a in top):
+            continue
+        if len(ranked) > count and ranked[count][0] > top[-1][0] - SUGGEST_MARGIN_DB:
+            continue
+        return [address for _, address in top]
+    return []
+
+
 # A bare interpreter (no site, no almond_axol import) that spins one core.
 _SPIN_SOURCE = (
     "import os\ntry:\n os.nice(19)\nexcept OSError:\n pass\nwhile True:\n pass\n"
 )
 
+# A GPU busy loop: independent FMA chains, compiled by the driver's JIT from
+# PTX for the oldest Jetson target, so it runs on any Jetson from Orin to Thor.
+# The store only happens if the sum is +inf (never), which keeps the loop from
+# being optimized away.
+_GPU_PTX = b"""
+.version 6.0
+.target sm_53
+.address_size 64
+.visible .entry spin(.param .u64 out, .param .u32 iters)
+{
+  .reg .f32 %f<9>;
+  .reg .u32 %r<4>;
+  .reg .pred %p<3>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd1, [out];
+  ld.param.u32 %r1, [iters];
+  mov.u32 %r2, %tid.x;
+  cvt.rn.f32.u32 %f1, %r2;
+  add.f32 %f2, %f1, 0f3F800000;
+  add.f32 %f3, %f1, 0f40000000;
+  add.f32 %f4, %f1, 0f40400000;
+  mov.f32 %f7, 0f3F7FF972;
+  mov.f32 %f8, 0f38D1B717;
+  mov.u32 %r3, 0;
+LOOP:
+  fma.rn.f32 %f1, %f1, %f7, %f8;
+  fma.rn.f32 %f2, %f2, %f7, %f8;
+  fma.rn.f32 %f3, %f3, %f7, %f8;
+  fma.rn.f32 %f4, %f4, %f7, %f8;
+  fma.rn.f32 %f1, %f1, %f7, %f8;
+  fma.rn.f32 %f2, %f2, %f7, %f8;
+  fma.rn.f32 %f3, %f3, %f7, %f8;
+  fma.rn.f32 %f4, %f4, %f7, %f8;
+  add.u32 %r3, %r3, 1;
+  setp.lt.u32 %p1, %r3, %r1;
+  @%p1 bra LOOP;
+  add.f32 %f1, %f1, %f2;
+  add.f32 %f3, %f3, %f4;
+  add.f32 %f1, %f1, %f3;
+  setp.eq.f32 %p2, %f1, 0f7F800000;
+  @!%p2 bra DONE;
+  st.global.f32 [%rd1], %f1;
+DONE:
+  ret;
+}
+"""
+
+# A bare interpreter that keeps the GPU busy through the CUDA driver API
+# (ctypes on libcuda, so no CUDA-enabled Python package is needed). It prints
+# "ready" once the kernel is loaded and exits quietly on a host without a
+# usable GPU. Each launch is a few ms (about 5 ms on an AGX Orin), so a
+# SIGSTOP idles the GPU almost at once.
+_GPU_SPIN_SOURCE = f"""\
+import ctypes, os, sys
+try:
+    os.nice(19)
+except OSError:
+    pass
+try:
+    cu = ctypes.CDLL("libcuda.so.1")
+except OSError:
+    sys.exit(0)
+def ok(rc):
+    if rc:
+        sys.exit(0)
+ok(cu.cuInit(0))
+dev = ctypes.c_int()
+ok(cu.cuDeviceGet(ctypes.byref(dev), 0))
+ctx = ctypes.c_void_p()
+ok(cu.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev))
+ok(cu.cuCtxSetCurrent(ctx))
+mod = ctypes.c_void_p()
+ok(cu.cuModuleLoadData(ctypes.byref(mod), {_GPU_PTX!r}))
+fn = ctypes.c_void_p()
+ok(cu.cuModuleGetFunction(ctypes.byref(fn), mod, b"spin"))
+out = ctypes.c_uint64()
+ok(cu.cuMemAlloc_v2(ctypes.byref(out), 64))
+iters = ctypes.c_uint32(20000)
+args = (ctypes.c_void_p * 2)(
+    ctypes.cast(ctypes.byref(out), ctypes.c_void_p),
+    ctypes.cast(ctypes.byref(iters), ctypes.c_void_p),
+)
+ok(cu.cuLaunchKernel(fn, 1, 1, 1, 32, 1, 1, 0, None, args, None))
+ok(cu.cuCtxSynchronize())
+sys.stdout.write("ready\\n")
+sys.stdout.flush()
+while True:
+    ok(cu.cuLaunchKernel(fn, 256, 1, 1, 256, 1, 1, 0, None, args, None))
+    ok(cu.cuCtxSynchronize())
+"""
+# How long the GPU worker may take to start CUDA and load its kernel.
+_GPU_READY_TIMEOUT_S = 10.0
+
 
 class LoadPulser:
-    """Keeps every CPU core busy, at the lowest priority, while switched on.
+    """Keeps every CPU core and the GPU busy, at the lowest priority, while on.
 
-    Real work on the robot still runs first (the workers are ``nice 19``);
-    on an idle Jetson they raise the draw from the battery by tens of watts.
-    :meth:`open` starts one paused worker per core; :meth:`start` and
-    :meth:`stop` resume and pause them (``SIGCONT`` / ``SIGSTOP``), so the
-    load switches at once; :meth:`close` kills them.
+    Real work on the robot still runs first on the CPU (the workers are
+    ``nice 19``). On an idle Jetson the load raises the draw from the battery
+    by tens of watts: about 14 W from the CPU and 22 W more from the GPU on
+    an AGX Orin. :meth:`open` starts one paused worker per core and, where
+    ``libcuda`` and a GPU are present, one paused GPU worker; :meth:`start`
+    and :meth:`stop` resume and pause them (``SIGCONT`` / ``SIGSTOP``), so
+    the load switches at once; :meth:`close` kills them.
     """
 
-    def __init__(self, processes: int | None = None) -> None:
+    def __init__(self, processes: int | None = None, *, gpu: bool = True) -> None:
         self._count = processes or os.cpu_count() or 1
+        self._gpu = gpu
         self._procs: list[subprocess.Popen[bytes]] = []
+        self._gpu_active = False
         self._on = False
 
     @property
     def on(self) -> bool:
         return self._on
 
+    @property
+    def gpu_active(self) -> bool:
+        """The GPU worker started and is part of the load."""
+        return self._gpu_active
+
     def open(self) -> None:
         if self._procs:
             return
+        if self._gpu:
+            self._open_gpu()
         for _ in range(self._count):
             proc = subprocess.Popen(
                 [sys.executable, "-I", "-S", "-c", _SPIN_SOURCE],
@@ -521,6 +690,31 @@ class LoadPulser:
             )
             os.kill(proc.pid, signal.SIGSTOP)
             self._procs.append(proc)
+
+    def _open_gpu(self) -> None:
+        """Start the GPU worker, wait for its kernel to load, then pause it."""
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", _GPU_SPIN_SOURCE],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        ready, _, _ = select.select([proc.stdout], [], [], _GPU_READY_TIMEOUT_S)
+        line = proc.stdout.readline() if ready else b""
+        if line.strip() != b"ready":
+            _logger.info("battery load test: no GPU load on this host (CPU only)")
+            proc.kill()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            proc.stdout.close()
+            return
+        os.kill(proc.pid, signal.SIGSTOP)
+        proc.stdout.close()
+        self._procs.append(proc)
+        self._gpu_active = True
 
     def _signal(self, sig: int) -> None:
         for proc in self._procs:
@@ -541,6 +735,7 @@ class LoadPulser:
     def close(self) -> None:
         procs, self._procs = self._procs, []
         self._on = False
+        self._gpu_active = False
         for proc in procs:
             try:
                 proc.kill()
