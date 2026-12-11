@@ -10,8 +10,8 @@ from unittest import mock
 from almond_axol.robot import battery_packs
 from almond_axol.robot.battery_packs import (
     LOAD_PATTERN_S,
-    LoadResponse,
     LoadPulser,
+    LoadResponse,
     PackPairing,
     PairedPack,
     combine,

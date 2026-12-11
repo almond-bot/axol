@@ -50,6 +50,10 @@ _STALE_S = 2.0
 # Kept between polls: 20 s at the IMU's 200 Hz.
 _MAX_SAMPLES = 4000
 _RECV_BUFFER = 1 << 18
+# How often the wall-to-perf_counter offset is re-read. Reading it for every
+# packet would add its sampling jitter (about a microsecond) to the spacing
+# of consecutive samples; holding it this long still follows clock steps.
+_OFFSET_REFRESH_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -129,6 +133,8 @@ class ImuReceiver:
         self._thread.start()
 
     def _run(self) -> None:
+        wall_minus_perf = 0.0
+        offset_read_at = -math.inf
         while not self._stop.is_set():
             try:
                 data = self._sock.recv(PACKET.size + 64)
@@ -145,7 +151,10 @@ class ImuReceiver:
                 else:
                     self.pose = pose
                 continue
-            wall_minus_perf = time.time() - time.perf_counter()
+            now = time.perf_counter()
+            if now - offset_read_at >= _OFFSET_REFRESH_S:
+                wall_minus_perf = time.time() - time.perf_counter()
+                offset_read_at = now
             sample = parse_packet(data, wall_minus_perf)
             if sample is None or time.perf_counter() - sample.perf > _STALE_S:
                 self.rejected += 1
