@@ -30,6 +30,13 @@ LONG_SAMPLE_TIME_S = 5.0
 COMPENSATION_RAD = 0.1
 TIMEOUT_S = 5.0
 LOG_NAME = "almond_axol.robot.joint_tracker"
+# Sample time of the batch tests. The timing checks use slots of this length.
+BATCH_SAMPLE_TIME_S = 0.02
+# How far a sent point may land before or after its slot in a batch [s].
+EARLY_SLACK_S = 0.005
+LATE_SLACK_S = 0.1
+# Impulse horizon of the fake model [samples]. At scale 1.0 a window is this long.
+FAKE_HORIZON_SAMPLES = 8
 
 
 def _record(**fields: object) -> SimpleNamespace:
@@ -59,32 +66,43 @@ class FakeStream:
     """Stands in for reforge-core's appendable stream.
 
     References queue in arrival order, as in the native stream. `prefill` solves
-    the oldest unread reference into one window that adds COMPENSATION_RAD to
-    the arm joints. A solve that raises leaves its reference unread. Every
-    appended reference is kept in `rows`.
+    the oldest unread references into one window. The window holds as many points
+    as the scale the shaper passed allows. A short window repeats its last
+    reference, as the native hold does. Each window point adds COMPENSATION_RAD to
+    the arm joints. A solve that raises leaves its references unread. Every
+    appended reference is kept in `rows`, and each window's length in `window_rows`.
     """
 
     def __init__(self, tracker: FakeTracker) -> None:
         """Start an empty stream owned by `tracker`."""
         self._tracker = tracker
         self.rows: list[np.ndarray] = []
+        self.window_rows: list[int] = []
         self.closed = False
         self._unread: list[np.ndarray] = []
         self._ready: SimpleNamespace | None = None
 
     def append_reference(self, command: np.ndarray) -> None:
-        """Queue one reference point behind the unread ones."""
-        reference = np.array(command, dtype=float)
-        self._unread.append(reference)
-        self.rows.append(reference)
+        """Queue each row of `command`, shape `(7,)` or `(N, 7)`, behind the unread."""
+        references = np.atleast_2d(np.array(command, dtype=float))
+        self._unread.extend(references)
+        self.rows.extend(references)
 
     def prefill(self, count: int) -> int:
-        """Solve the oldest unread reference and queue its window."""
+        """Solve the oldest unread references and queue their window."""
         self._tracker.on_solve()  # runs in the solve thread, as the native solve does
         if not self._unread:
             return 0
-        reference = self._unread.pop(0)
-        self._ready = SimpleNamespace(positions=(reference + COMPENSATION_RAD)[None, :])
+        scale = self._tracker.config.optimizer_options.n_apply_scale
+        n_apply = max(1, int(FAKE_HORIZON_SAMPLES * scale))
+        taken = min(n_apply, len(self._unread))
+        references = [self._unread.pop(0) for _ in range(taken)]
+        references += [references[-1]] * (n_apply - taken)
+        self.window_rows.append(n_apply)
+        self._ready = SimpleNamespace(
+            positions=np.stack(references) + COMPENSATION_RAD,
+            metadata={"n_apply": n_apply},
+        )
         return 1
 
     def pop_nowait(self) -> SimpleNamespace | None:
@@ -165,10 +183,15 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         await self.outbox.put(target)
 
     def make_shaper(
-        self, sample_time_s: float = SAMPLE_TIME_S, model_dir: str = MODEL_DIR
+        self,
+        sample_time_s: float = SAMPLE_TIME_S,
+        model_dir: str = MODEL_DIR,
+        batch_size: int = 1,
     ) -> JointTrackerShaper:
         """Build a left-arm shaper that sends through `send`, closed at teardown."""
-        shaper = JointTrackerShaper(model_dir, sample_time_s, self.send, label="left")
+        shaper = JointTrackerShaper(
+            model_dir, sample_time_s, self.send, label="left", batch_size=batch_size
+        )
         self.addAsyncCleanup(shaper.aclose)
         return shaper
 
@@ -436,3 +459,59 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         second = asyncio.run(submit_and_wait_for_a_send(2.0))
         np.testing.assert_allclose(first[:7], 1.0 + COMPENSATION_RAD)
         np.testing.assert_allclose(second[:7], 2.0 + COMPENSATION_RAD)
+
+    async def test_a_batch_waits_for_its_size_then_sends_a_sample_period_apart(
+        self,
+    ) -> None:
+        """Sends nothing until the batch is full, then one point per sample period."""
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S, batch_size=3)
+        loop = asyncio.get_running_loop()
+        sent_at_s: list[float] = []
+        self.send_hook = lambda: sent_at_s.append(loop.time())
+        # Each gripper differs from its arm joints, so a swapped column shows.
+        targets = [np.r_[np.full(7, value), -value] for value in (0.1, 0.2, 0.3)]
+        shaper.submit(targets[0])
+        shaper.submit(targets[1])
+        await asyncio.sleep(3 * BATCH_SAMPLE_TIME_S)  # the batch is not full yet
+        self.assertTrue(self.outbox.empty())
+        self.assertFalse(self.tracker.streams[0].rows)  # so nothing was solved
+        shaper.submit(targets[2])
+        submitted_at_s = loop.time()
+        outputs = [await self.next_output() for _ in targets]
+        for out, target in zip(outputs, targets):
+            np.testing.assert_allclose(out[:7], target[:7] + COMPENSATION_RAD)
+            self.assertEqual(out[7], target[7])
+        # Point i is due i sample periods after the batch starts, and the batch
+        # starts after the third submit. A point may come late, but not early.
+        for index, sent_s in enumerate(sent_at_s):
+            offset_s = sent_s - submitted_at_s
+            self.assertGreaterEqual(
+                offset_s, index * BATCH_SAMPLE_TIME_S - EARLY_SLACK_S
+            )
+            self.assertLess(offset_s, index * BATCH_SAMPLE_TIME_S + LATE_SLACK_S)
+        self.assertEqual(self.tracker.streams[0].window_rows, [3])
+
+    async def test_a_full_batch_solves_only_the_newest_targets(self) -> None:
+        """Solves only the newest batch-size targets when more pile up first."""
+        shaper = self.make_shaper(batch_size=3)
+        targets = [np.full(8, float(value)) for value in range(1, 6)]
+        for target in targets:
+            shaper.submit(target)  # no await in between, so the worker cannot run
+        outputs = [await self.next_output() for _ in range(3)]
+        for out, target in zip(outputs, targets[-3:]):
+            np.testing.assert_allclose(out[:7], target[:7] + COMPENSATION_RAD)
+        # Targets 1 and 2 were dropped before the solve, so no solve saw them.
+        np.testing.assert_array_equal(
+            self.tracker.streams[0].rows, [target[:7] for target in targets[-3:]]
+        )
+
+    async def test_reset_during_playout_drops_the_rest_of_the_batch(self) -> None:
+        """Sends nothing after a reset that lands between two points of a batch."""
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S, batch_size=3)
+        # The reset runs inside the first point's send, while two points are due.
+        self.send_hook = shaper.reset
+        for value in (1.0, 2.0, 3.0):
+            shaper.submit(np.full(8, value))
+        await self.next_output()  # only the first point goes out
+        await asyncio.sleep(3 * BATCH_SAMPLE_TIME_S)  # both due points would be out
+        self.assertTrue(self.outbox.empty())

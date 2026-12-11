@@ -39,11 +39,12 @@ class _FakeShaper:
 
     instances: list[_FakeShaper] = []
 
-    def __init__(self, model_dir, sample_time_s, send, *, label) -> None:
+    def __init__(self, model_dir, sample_time_s, send, *, label, batch_size) -> None:
         self.model_dir = model_dir
         self.sample_time_s = sample_time_s
         self.send = send
         self.label = label
+        self.batch_size = batch_size
         self.submitted: list[np.ndarray] = []
         self.resets = 0
         self.closed = 0

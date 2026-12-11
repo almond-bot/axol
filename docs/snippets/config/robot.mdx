@@ -22,6 +22,8 @@ export const F = ({ children }) => <code style={{ whiteSpace: "nowrap" }}>{child
 | <F>--{prefix}left.joint_tracker_model_dir</F> | `null` | Folder with the left arm's Joint Tracker models. `null` turns Joint Tracker off for this arm. |
 | <F>--{prefix}right.joint_tracker_model_dir</F> | `null` | Folder with the right arm's Joint Tracker models. `null` turns Joint Tracker off for this arm. |
 | <F>--{prefix}left.joint_tracker_sample_time_s</F> | `1/30` | Time step, in seconds, that Joint Tracker assumes between commands. It does not set how often commands are sent. Keep the default unless Reforge advises. |
+| <F>--{prefix}left.joint_tracker_batch_size</F> | `1` | Number of commands Joint Tracker solves and sends together for the left arm. `1` solves one command at a time. Larger values solve less often, but wait for each batch to fill. Set it at startup only. Axol stops at startup if the arm's model allows fewer. |
+| <F>--{prefix}right.joint_tracker_batch_size</F> | `1` | Same, for the right arm. |
 | <F>--{prefix}left.elbow.kp</F> | per joint | Position stiffness of one joint at stiffness `1`, in `[0, 500]`. |
 | <F>--{prefix}left.elbow.kd</F> | per joint | Velocity damping in the motor firmware, in `[0, 5]`. |
 | <F>--{prefix}left.elbow.kd_host</F> | per joint | Extra damping (Nm·s/rad) applied by the host, for the slow shoulder resonance the firmware can't damp. `0` on joints whose firmware damping is enough. |
