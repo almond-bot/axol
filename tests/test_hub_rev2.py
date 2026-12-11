@@ -24,8 +24,7 @@ from almond_axol.cli.can import driver
 from almond_axol.constants import CAN_LEFT
 from almond_axol.hub import firmware as hub_fw
 from almond_axol.hub import models
-
-from .test_hub_firmware import _FakeSysfs, _uf2_payload
+from tests.test_hub_firmware import _FakeSysfs, _uf2_payload
 
 _REV2 = "Almond CAN Hub rev 2"
 
