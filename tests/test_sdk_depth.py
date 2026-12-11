@@ -562,6 +562,31 @@ def test_depth_model_skips_a_ready_model() -> None:
         assert depth_model.optimize(sl=object())
 
 
+def test_the_sdk_decides_when_an_old_optimized_model_is_on_disk() -> None:
+    # After an SDK update the old model's optimized copy is still there, but the
+    # SDK loads a new model that isn't optimized yet.
+    from almond_axol.cli.zed import depth_model
+
+    sl = _FakeSl(optimized=False)
+    with patch.object(depth_model, "neural_depth_ready", return_value=True):
+        assert depth_model.optimize(sl=sl)
+    assert sl.calls == [("light", 0)]
+
+
+def test_depth_model_reads_the_sdk_5_6_status_dict() -> None:
+    from almond_axol.cli.zed import depth_model
+
+    class _DictSl(_FakeSl):
+        def check_ai_model_status(self, model: Any) -> Any:
+            return {"downloaded": True, "optimized": self.optimized}
+
+    for optimized, calls in ((True, []), (False, [("light", 0)])):
+        sl = _DictSl(optimized=optimized)
+        with patch.object(depth_model, "neural_depth_ready", return_value=False):
+            assert depth_model.optimize(sl=sl)
+        assert sl.calls == calls
+
+
 def test_depth_model_reports_failures(capsys: pytest.CaptureFixture[str]) -> None:
     from almond_axol.cli.zed import depth_model
 

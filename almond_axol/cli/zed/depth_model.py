@@ -44,6 +44,9 @@ def _ai_model(sl: Any, mode: str) -> Any:
 
 def _optimized(sl: Any, model: Any) -> bool:
     status = sl.check_ai_model_status(model)
+    # SDK 5.6 returns {"downloaded": ..., "optimized": ...}; older ones an object.
+    if isinstance(status, dict):
+        return bool(status.get("optimized", False))
     return bool(getattr(status, "optimized", False))
 
 
@@ -52,13 +55,14 @@ def optimize(mode: str = SDK_DEPTH_MODE, *, sl: Any = None) -> bool:
 
     ``sl`` is the ``pyzed.sl`` module (imported when None).
     """
-    if neural_depth_ready(mode):
-        print(f"The {mode} depth model is already optimized for this computer.")
-        return True
+    ready = f"The {mode} depth model is already optimized for this computer."
     if sl is None:
         try:
             import pyzed.sl as sl  # type: ignore[import-not-found, no-redef]
         except ImportError:
+            if neural_depth_ready(mode):
+                print(ready)
+                return True
             print(
                 "ERROR: pyzed isn't installed. Run 'axol zed.install', then "
                 "run this command again.",
@@ -67,18 +71,25 @@ def optimize(mode: str = SDK_DEPTH_MODE, *, sl: Any = None) -> bool:
             return False
     model = _ai_model(sl, mode)
     if model is None or not hasattr(sl, "optimize_ai_model"):
+        if neural_depth_ready(mode):
+            print(ready)
+            return True
         print(
             f"ERROR: this ZED SDK can't optimize the {mode} depth model. "
             "Update the ZED SDK, then run this command again.",
             file=sys.stderr,
         )
         return False
+    # Ask the SDK: an SDK update can ship a new model while the old one's
+    # optimized copy is still on disk, so the files alone can't tell.
     try:
         if _optimized(sl, model):
-            print(f"The {mode} depth model is already optimized for this computer.")
+            print(ready)
             return True
-    except Exception:  # noqa: BLE001 - older SDKs: just optimize
-        pass
+    except Exception:  # noqa: BLE001 - older SDKs: fall back to the files
+        if neural_depth_ready(mode):
+            print(ready)
+            return True
     print(
         f"Optimizing the {mode} depth model for this GPU. This takes a few "
         "minutes and keeps the GPU busy."
@@ -104,14 +115,12 @@ _OPTIMIZE_TIMEOUT_S = 20 * 60.0
 def ensure(mode: str = SDK_DEPTH_MODE) -> None:
     """``axol provision``'s step: optimize ``mode``'s model unless it is ready.
 
-    Returns at once when the model is already optimized, and quietly when the
-    host has no ZED SDK resources (nothing to optimize). Otherwise runs
-    :func:`optimize` in a fresh interpreter, bounded by a timeout, through
-    ``sudo -n`` when this account can't write the SDK's resources, and
-    raises when it fails.
+    Returns quietly when the host has no ZED SDK resources (nothing to
+    optimize). Otherwise runs :func:`optimize` in a fresh interpreter, which
+    asks the SDK whether the model is ready (a few seconds) and optimizes it
+    when not, bounded by a timeout, through ``sudo -n`` when this account
+    can't write the SDK's resources, and raises when it fails.
     """
-    if neural_depth_ready(mode):
-        return
     if not ZED_RESOURCES.is_dir():
         print(f"No ZED SDK resources at {ZED_RESOURCES}; skipping the depth model.")
         return
