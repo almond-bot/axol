@@ -119,6 +119,9 @@ export type AxolSettings = {
   values: Record<string, boolean | number | string>
 }
 
+/** Which arms are engaged, from the `joints` push. */
+export type AxolArmsEngaged = { left: boolean; right: boolean }
+
 /**
  * Live joint state the teleop server pushes ~20x/s as
  * `{"type":"joints","value":AxolJointState}` — drives the headset's live
@@ -142,6 +145,8 @@ export type AxolJointState = {
   l_grip: number
   r_grip: number
   engaged: boolean
+  /** Per-arm engage (one arm can be frozen while the other drives); null from an older server. */
+  arms: AxolArmsEngaged | null
   urdf: string | null
   lift: number | null
   pair: {

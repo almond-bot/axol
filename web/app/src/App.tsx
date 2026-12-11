@@ -882,9 +882,14 @@ function ImmersiveCameraFeed({
 
 const hudBg = { backgroundColor: "#000000", backgroundOpacity: 0.5, padding: 0.006 } as object
 
-/** Plays the server's haptics on the controllers (see useAxolHaptics). */
+/**
+ * Plays the server's haptics on the controllers, plus a double buzz on a
+ * controller that leaves the headset cameras' view while teleop is engaged
+ * (see useAxolHaptics).
+ */
 function ControllerHaptics({ wsRef }: { wsRef: RefObject<WebSocket | null> }) {
-  useAxolHaptics(wsRef)
+  const engagedRef = useAxolTracking(wsRef)
+  useAxolHaptics(wsRef, { engagedRef })
   return null
 }
 

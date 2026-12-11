@@ -1,6 +1,14 @@
 import type { RefObject } from "react"
 import { useEffect, useRef } from "react"
-import type { AxolJointState } from "./types"
+import type { AxolArmsEngaged, AxolJointState } from "./types"
+
+/** Parse the `joints` push's `arms`; null when absent or malformed (older server). */
+export function parseArmsEngaged(value: unknown): AxolArmsEngaged | null {
+  if (!value || typeof value !== "object") return null
+  const v = value as Record<string, unknown>
+  if (typeof v.left !== "boolean" || typeof v.right !== "boolean") return null
+  return { left: v.left, right: v.right }
+}
 
 /** Latest joint push plus the local time (ms, `performance.now()`) it arrived. */
 export type AxolJointSample = AxolJointState & { receivedAt: number }
@@ -8,7 +16,7 @@ export type AxolJointSample = AxolJointState & { receivedAt: number }
 /**
  * Mirrors the teleop server's live joint state as a frame-readable ref.
  *
- * The server pushes `{"type":"joints","value":{q, l_grip, r_grip, engaged, pair}}`
+ * The server pushes `{"type":"joints","value":{q, l_grip, r_grip, engaged, arms, pair}}`
  * ~20x/s over the teleop WebSocket (see `AxolJointState`); this hook keeps the
  * newest sample so a per-frame loop (the HUD's box-mode readout) can read it
  * without React re-renders. `null` until the first push on the current
@@ -39,6 +47,7 @@ export function useAxolJoints(
           l_grip: typeof v.l_grip === "number" ? v.l_grip : 1,
           r_grip: typeof v.r_grip === "number" ? v.r_grip : 1,
           engaged: !!v.engaged,
+          arms: parseArmsEngaged(v.arms),
           urdf: typeof v.urdf === "string" && v.urdf ? v.urdf : null,
           lift: typeof v.lift === "number" && Number.isFinite(v.lift) ? v.lift : null,
           pair:
