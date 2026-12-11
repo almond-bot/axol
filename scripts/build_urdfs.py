@@ -546,6 +546,17 @@ PROJECTION_CENTRE_Z = 0.010696
 # lens's "FOV" solid meet on its axis 7.2 mm behind the mid-plane of its
 # "Plastron v2" cover (the 22 x 22 x 1 mm part the export carries too).
 HEAD_PROJECTION_BEHIND_COVER = 0.007205
+# The wrist ZED X Nano (stereo) on the parcel Jelly's parcel grippers (no
+# other robot has one): its left lens's optical frame in the gripper's frame, as (xyz m, rpy rad). No CAD has the Nano mount,
+# so these are measured on a robot: both arms held at joint zero over the
+# parcel Jelly's deck, each Nano's depth fitted to the deck's model (median
+# residual 3 mm), and the jaw's outline in its image fixing where along the
+# deck it sits (the deck alone leaves that loose). The two come out mirror
+# images in x, as the grippers are; the tilt matches the One S mount's.
+NANO_WRIST_FRAMES: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {
+    "left": ((-0.0163, -0.0270, -0.0565), (2.6981, -0.1484, 3.1254)),
+    "right": ((0.0209, -0.0469, -0.0567), (2.7308, 0.1272, 3.1316)),
+}
 
 # Frame at the ground under the robot (the export's root).
 FLOOR_LINK = "floor"
@@ -617,6 +628,11 @@ HEAD_CAMERA_NOTE = (
     "Head camera frames (head_camera_*_optical, ZED X Mini Wide): each lens's "
     "projection centre from Stereolabs' model, 7.2 mm behind its front cover."
 )
+NANO_CAMERA_NOTE = (
+    "Wrist camera frames (*_wrist_nano_left_optical, ZED X Nano): the left "
+    "lens, measured on a robot (the Nano mount has no CAD), see "
+    "NANO_WRIST_FRAMES. "
+)
 WRIST_CAMERA_NOTE = (
     "Wrist camera frames (*_wrist_camera_optical, ZED X One S fisheye): the "
     "origin is the projection centre from Stereolabs' model of the camera "
@@ -671,6 +687,9 @@ class Variant:
     # frames are the classic ones in every generated URDF, so they carry
     # over as they are.
     donor: Path | None = None
+    # A ZED X Nano on each wrist (only the parcel gripper on the parcel
+    # Jelly): adds the measured NANO_WRIST_FRAMES.
+    nano_wrists: bool = False
 
     @property
     def all_anchors(self) -> dict[str, str]:
@@ -796,7 +815,8 @@ def _mount(body: Body) -> Variant:
 
 # The parcel gripper on the parcel Jelly. Its export has the parallel gripper
 # without wrist cameras and no head camera, so it takes everything above the
-# body from the parcel gripper's model on Jelly.
+# body from the parcel gripper's model on Jelly. Only this robot has a ZED X
+# Nano on each wrist (NANO_WRIST_FRAMES).
 PARCEL_ON_PARCEL_JELLY = replace(
     PARCEL,
     body=PARCEL_JELLY,
@@ -807,6 +827,7 @@ PARCEL_ON_PARCEL_JELLY = replace(
     mesh_subdir="meshes/parcel_jelly",
     share_subdir=None,
     donor=PARCEL.output,
+    nano_wrists=True,
 )
 
 
@@ -1342,11 +1363,19 @@ def camera_frames(
       camera, +x from the left lens to the right one (the ZED convention:
       the right camera sits at +x of the left). The two covers are checked
       to be the 50 mm baseline apart.
+    - Parcel gripper's wrist ZED X Nano: the left lens's frame, measured
+      (``NANO_WRIST_FRAMES``), as ``<side>_wrist_nano_left_optical``.
 
-    The wrist frames only for a gripper with wrist cameras; none for a
-    variant with a donor, which has its frames.
+    The One S and head frames only for a variant without a donor (one with a
+    donor takes them from it); the Nano frames only for a variant with
+    ``nano_wrists``.
     """
     out: dict[str, tuple[str, np.ndarray]] = {}
+    if frames.variant.nano_wrists:
+        for side, (xyz, rpy) in NANO_WRIST_FRAMES.items():
+            pose = trimesh.transformations.euler_matrix(*rpy, axes="sxyz")
+            pose[:3, 3] = xyz
+            out[f"{side}_wrist_nano_left_optical"] = (f"{side}_gripper", pose)
     if frames.variant.donor is not None:
         return out
     wrists = (
@@ -2023,7 +2052,12 @@ def _header(variant: Variant) -> str:
     body = variant.body
     gripper = (
         "With the parcel gripper (AxolConfig.gripper = parcel): a fixed jaw "
-        "and a plate hinged on it, no wrist cameras. "
+        "and a plate hinged on it, "
+        + (
+            "a ZED X Nano on each wrist. "
+            if variant.nano_wrists
+            else "no wrist cameras. "
+        )
         if variant.gripper == "parcel"
         else ""
     )
@@ -2058,7 +2092,11 @@ def _header(variant: Variant) -> str:
         "export's. "
         + model_note
         + " "
-        + (WRIST_CAMERA_NOTE if variant.wrist_cameras else HEAD_CAMERA_NOTE)
+        + (
+            WRIST_CAMERA_NOTE
+            if variant.wrist_cameras
+            else (NANO_CAMERA_NOTE if variant.nano_wrists else "") + HEAD_CAMERA_NOTE
+        )
         + (" " + _lidar_note(body) if body.lidar is not None else "")
     )
     header = "<!-- " + textwrap.fill(note, 76, subsequent_indent="     ") + "\n-->\n"

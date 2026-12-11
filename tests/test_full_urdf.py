@@ -367,10 +367,16 @@ class CameraFramesTest(unittest.TestCase):
                     self.assertEqual(joint.parent, other.parent)
                     np.testing.assert_allclose(joint.origin, other.origin, atol=5e-5)
 
-    def test_parcel_model_has_the_head_cameras_only(self) -> None:
-        for urdf in (self.parcel, self.parcel_jelly):
+    def test_parcel_models_have_no_one_s_wrist_cameras(self) -> None:
+        # The parcel gripper has no One S. Only the parcel Jelly carries a
+        # ZED X Nano on each wrist (measured frames, NANO_WRIST_FRAMES).
+        nanos = {"left_wrist_nano_left_optical", "right_wrist_nano_left_optical"}
+        for urdf, extra in ((self.parcel, set()), (self.parcel_jelly, nanos)):
             frames = {ln for ln in urdf.link_map if ln.endswith("_optical")}
-            self.assertEqual(frames, set(CAMERAS[2:]))
+            self.assertEqual(frames, set(CAMERAS[2:]) | extra)
+        for side in ("left", "right"):
+            joint = self._frame(self.parcel_jelly, f"{side}_wrist_nano_left_optical")
+            self.assertEqual(joint.parent, f"{side}_gripper")
         ref = self.models[("mobile", "parallel")]
         for cam in CAMERAS[2:]:
             joint, other = self._frame(self.parcel_jelly, cam), self._frame(ref, cam)

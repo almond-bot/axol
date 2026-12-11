@@ -120,15 +120,37 @@ def test_a_fixed_mount_head_camera_never_moves() -> None:
 def test_camera_links_by_slot() -> None:
     jelly = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE))
     assert camera_link(jelly, "overhead") == ("head_camera_left_optical", None)
-    # Wrist depth needs a ZED X Nano frame, which no model has yet.
+    # Wrist depth needs a ZED X Nano frame: only the parcel Jelly has them.
     assert camera_link(jelly, "left_arm") == (None, NO_WRIST_LINK)
     assert camera_link(jelly, "left_arm", SIM_WRIST_LINKS["left_arm"]) == (
         "left_wrist_camera_optical",
         None,
     )
     parcel = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly="parcel"))
+    assert camera_link(parcel, "left_arm") == ("left_wrist_nano_left_optical", None)
+    assert camera_link(parcel, "right_arm") == (
+        "right_wrist_nano_left_optical",
+        None,
+    )
     assert camera_link(parcel, "right_arm", "right_wrist_camera_optical")[0] is None
     assert camera_link(parcel, "garage")[0] is None
+
+
+def test_the_parcel_jelly_wrist_nanos_look_down_past_their_jaws() -> None:
+    # Measured frames (scripts/build_urdfs.py NANO_WRIST_FRAMES): at joint
+    # zero the arms hang down, so each Nano looks down at the deck, and the
+    # two mounts are mirror images across the robot's midplane.
+    poser = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly="parcel"))
+    zero = np.zeros(8)
+    left = poser.base_from("left_wrist_nano_left_optical", zero, zero, 1.0)
+    right = poser.base_from("right_wrist_nano_left_optical", zero, zero, 1.0)
+    for pose in (left, right):
+        assert pose[2, 2] < -0.85  # optical axis within ~30 deg of straight down
+    gripper = poser.base_from("left_gripper", zero, zero, 1.0)
+    assert np.linalg.norm(left[:3, 3] - gripper[:3, 3]) < 0.08
+    mirror = np.diag([1.0, -1.0, 1.0])
+    assert np.allclose(mirror @ left[:3, 3], right[:3, 3], atol=0.03)
+    assert np.allclose(mirror @ left[:3, 2], right[:3, 2], atol=0.05)
 
 
 # -- RobotHistory ----------------------------------------------------------------------

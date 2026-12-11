@@ -24,8 +24,9 @@ Camera links by slot (the camera settings' slot names):
 ``right_arm``         ``right_wrist_nano_left_optical``
 ====================  ================================================
 
-The URDFs' ``*_wrist_camera_optical`` frames are the ZED X One S lens, not a
-Nano's, so wrist depth stays off until a model has the Nano links. The
+Only the parcel Jelly's model has the Nano links (the Nanos ride on its
+parcel grippers), so wrist depth stays off on every other model. The URDFs'
+``*_wrist_camera_optical`` frames are the ZED X One S lens, not a Nano's. The
 simulator, which renders from those frames, passes them explicitly.
 """
 
