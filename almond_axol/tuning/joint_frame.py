@@ -33,7 +33,7 @@ from ..motor.myactuator import (
 from ..robot.axol import (
     EITHER_STOP_JOINTS,
     closer_end_stop,
-    end_stop_offset_from_position,
+    either_stop_zero,
     fixed_stop_wrap_correction,
 )
 
@@ -190,9 +190,10 @@ async def joint_frame_motors(
     for j, m in motors.items():
         if j in EITHER_STOP_JOINTS:
             pos = await m.get_position()
-            offset = end_stop_offset_from_position(j, pos)
+            stop, wrap = either_stop_zero(j, pos)
+            offset = stop + wrap
             print(
-                f"  {j.value}: zeroed at the {math.degrees(offset):+.0f}° end stop "
+                f"  {j.value}: zeroed at the {math.degrees(stop):+.0f}° end stop "
                 f"(motor {pos:+.3f} rad → joint offset {offset:+.3f} rad)"
             )
         else:

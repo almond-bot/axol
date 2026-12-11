@@ -738,63 +738,128 @@ _STOP_SIDE_AMBIGUOUS_RAD = math.radians(3.0)
 _STOP_SIDE_RANGE_SLACK_RAD = math.radians(15.0)
 
 
-def end_stop_offset_from_position(joint: Joint, motor_pos: float) -> float:
-    """Infer an either-stop joint's motor→joint offset from one encoder reading.
+class UnknownJointPositionError(MotorError):
+    """An either-stop joint's reading fits both of its zeroing conventions.
+
+    Raised when a wrist joint (:data:`EITHER_STOP_JOINTS`) sits at an end
+    stop, where one encoder reading cannot say which stop its zero was set
+    at, so its joint angle is unknown and the arm cannot start. Moving the
+    joint away from the stop settles it: the control panel's Jog page offers
+    that move while the arms cannot start (:mod:`almond_axol.jog.recovery`).
+
+    Attributes:
+        joint:     The joint whose position is unknown.
+        motor_pos: The motor-frame reading that could not be resolved (rad).
+        side:      ``"left"`` / ``"right"`` once the arm is known, else None.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        joint: Joint,
+        motor_pos: float,
+        side: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.joint = joint
+        self.motor_pos = motor_pos
+        self.side = side
+
+
+def either_stop_zero(joint: Joint, motor_pos: float) -> tuple[float, float]:
+    """Infer an either-stop joint's zeroed end stop and boot wrap from one reading.
 
     Joints in :data:`EITHER_STOP_JOINTS` have symmetric limits ``(-L, +L)``
-    and are zeroed at one of the two physical end stops.  The zero location
-    fixes the sign of every reachable motor-frame reading, so a single read
-    reveals which stop was used:
+    spanning 180° and are zeroed at one of the two physical end stops. The
+    zero location fixes the sign of every reachable true motor-frame
+    position, so one read reveals which stop was used:
 
-    - zeroed at the upper stop (``+L``): readings span ``[-2L, 0]`` → offset ``+L``
-    - zeroed at the lower stop (``-L``): readings span ``[0, +2L]`` → offset ``-L``
+    - zeroed at the upper stop (``+L``): positions span ``[-2L, 0]``
+    - zeroed at the lower stop (``-L``): positions span ``[0, +2L]``
+
+    The Damiao wrists track position continuously in RAM but re-read it
+    within ±180° of zero at power-up. A joint powered up pressed slightly
+    past the far stop therefore reads 360° off (like a small excursion past
+    the *opposite* stop) and keeps that offset as it moves. Each convention
+    thus admits two readings of the same position, ``m`` and ``m ∓ 360°``,
+    and the candidates are checked against the travel (plus stop-placement
+    slack at the far stop, compliance at the calibration stop). Exactly one
+    must fit. Like :func:`fixed_stop_wrap_correction`, the check is
+    one-sided: an unset zero whose reading happens to fit is accepted.
 
     Args:
         joint:     Joint to resolve; must be in :data:`EITHER_STOP_JOINTS`.
         motor_pos: Current motor-frame position (rad).
 
     Returns:
-        The offset such that ``joint_angle = motor_angle + offset``.
+        ``(stop, wrap)``: the joint-frame angle of the stop the zero was set
+        at (``-L`` or ``+L``), and the ``0`` / ``±2π`` unwrap the reading
+        needs. ``joint_angle = motor_angle + stop + wrap``.
 
     Raises:
-        MotorError: If the reading is too close to 0 (parked at the
-            calibration stop — ambiguous), too close to the far stop (a
-            single-turn boot reading past ±180° wraps by 360° and mimics the
-            other side — also ambiguous), or outside the joint's physical
-            travel (the encoder zero is not at either stop; re-zero).
+        UnknownJointPositionError: If both conventions fit: the joint is at
+            its calibration stop (reading near 0) or at its far stop (reading
+            near ±180°, where the boot wrap mimics the other side).
+        MotorError: If neither fits: the reading is outside the joint's
+            travel, so its encoder zero is not at either stop (re-zero).
     """
     if joint not in EITHER_STOP_JOINTS:
         raise ValueError(f"{joint} is not zeroed at a variable end stop")
     lo, hi = LIMITS[joint]
     travel = hi - lo
-    if abs(motor_pos) < _STOP_SIDE_AMBIGUOUS_RAD:
-        raise MotorError(
-            f"Cannot tell which end stop {joint.name} was zeroed at: the "
-            f"joint is at/near an end stop (motor frame "
-            f"{math.degrees(motor_pos):+.1f}°). Move it away from the end "
-            f"stops and retry."
-        )
-    if abs(motor_pos) > travel + _STOP_SIDE_RANGE_SLACK_RAD:
+    near, slack = _STOP_SIDE_AMBIGUOUS_RAD, _STOP_SIDE_RANGE_SLACK_RAD
+    fits: list[tuple[float, float]] = []
+    for stop, wrap in ((hi, 0.0), (hi, -math.tau), (lo, 0.0), (lo, math.tau)):
+        m = motor_pos + wrap
+        if stop == hi:
+            fit = -travel - slack <= m <= near
+        else:
+            fit = -near <= m <= travel + slack
+        if fit:
+            fits.append((stop, wrap))
+    if len(fits) == 1:
+        return fits[0]
+    reading = f"motor frame {math.degrees(motor_pos):+.1f}°"
+    if not fits:
         raise MotorError(
             f"{joint.name} reads {math.degrees(motor_pos):+.1f}° in the motor "
             f"frame — outside its physical travel, so its encoder zero is not "
             f"at an end stop. Re-run `axol motor.set-zero-pos --guided`."
         )
-    # These joints span exactly 180° of travel, and after a power cycle the
-    # single-turn encoder re-reads position within ±180° of zero — so a
-    # joint pressed slightly PAST the far stop wraps by 360° and reads like a
-    # small excursion past the OPPOSITE stop, flipping the detected side.
-    # Readings within the stop-placement slack of the far stop are therefore
-    # genuinely ambiguous and must not be trusted.
-    if abs(motor_pos) > travel - _STOP_SIDE_RANGE_SLACK_RAD:
-        raise MotorError(
+    fix = (
+        "Turn it away from the end stop with Jog in the control panel, "
+        "then start again."
+    )
+    if all(wrap == 0.0 for _, wrap in fits):
+        raise UnknownJointPositionError(
             f"Cannot tell which end stop {joint.name} was zeroed at: the "
-            f"joint is at/near the far end stop (motor frame "
-            f"{math.degrees(motor_pos):+.1f}°), where a reading can also be "
-            f"a 360° single-turn wrap from just past the opposite stop. Move "
-            f"it away from the end stops and retry."
+            f"joint is at/near an end stop ({reading}). {fix}",
+            joint=joint,
+            motor_pos=motor_pos,
         )
-    return hi if motor_pos < 0 else lo
+    raise UnknownJointPositionError(
+        f"Cannot tell which end stop {joint.name} was zeroed at: the "
+        f"joint is at/near the far end stop ({reading}), where a reading "
+        f"can also be a 360° single-turn wrap from just past the opposite "
+        f"stop. {fix}",
+        joint=joint,
+        motor_pos=motor_pos,
+    )
+
+
+def end_stop_offset_from_position(joint: Joint, motor_pos: float) -> float:
+    """Infer an either-stop joint's motor→joint offset from one encoder reading.
+
+    The zeroed stop plus any boot wrap (see :func:`either_stop_zero`), so
+    ``joint_angle = motor_angle + offset``.
+
+    Raises:
+        UnknownJointPositionError: The joint is at an end stop (ambiguous).
+        MotorError: The reading is outside the joint's travel (re-zero).
+    """
+    stop, wrap = either_stop_zero(joint, motor_pos)
+    return stop + wrap
 
 
 def fixed_stop_wrap_correction(joint: Joint, is_left: bool, motor_pos: float) -> float:
@@ -1179,6 +1244,12 @@ class AxolArm:
             dtype=float,
         )
         self._unresolved_offsets: set[Joint] = set(EITHER_STOP_JOINTS) & present
+        #: Bring up a wrist whose position is unknown (parked at an end stop,
+        #: see :class:`UnknownJointPositionError`) on a stand-in zero instead
+        #: of refusing: it reads 0 where it stands and its true angle stays
+        #: unknown. Only Jog's joint recovery sets this.
+        self.accept_unknown_position = False
+        self._unknown_positions: dict[Joint, float] = {}
         # Fixed-stop joints whose encoder zero has not been sanity-checked
         # yet.  resolve_joint_offsets() verifies each one's reading is
         # plausible for a zero at its calibration stop (an unset zero would
@@ -1319,7 +1390,26 @@ class AxolArm:
             joint_index = {j: i for i, j in enumerate(Joint)}
             side = "left" if self._is_left else "right"
             for joint in pending:
-                offset, pos = await self._detect_stop_side(joint, side)
+                try:
+                    (stop, wrap), pos = await self._detect_stop_side(joint, side)
+                except UnknownJointPositionError as exc:
+                    if not self.accept_unknown_position:
+                        raise
+                    # A stand-in zero: the joint reads 0 where it stands,
+                    # midway between the two angles it may be at.
+                    self._joint_offsets[joint_index[joint]] = -exc.motor_pos
+                    self._unknown_positions[joint] = exc.motor_pos
+                    self._unresolved_offsets.discard(joint)
+                    _logger.warning(
+                        "%s %s position is unknown (motor %+.1f°): bringing "
+                        "it up on a stand-in zero for joint recovery",
+                        side,
+                        joint.name,
+                        math.degrees(exc.motor_pos),
+                    )
+                    continue
+                offset = stop + wrap
+                self._unknown_positions.pop(joint, None)
                 self._joint_offsets[joint_index[joint]] = offset
                 self._unresolved_offsets.discard(joint)
                 _logger.info(
@@ -1327,10 +1417,18 @@ class AxolArm:
                     "(motor %+.3f rad → joint offset %+.3f rad)",
                     side,
                     joint.name,
-                    math.degrees(offset),
+                    math.degrees(stop),
                     pos,
                     offset,
                 )
+                if wrap:
+                    _logger.warning(
+                        "%s %s reads 360° off its zero (it powered up just "
+                        "past an end stop) — compensating with a %+.0f° offset",
+                        side,
+                        joint.name,
+                        math.degrees(wrap),
+                    )
             for joint in pending_verify:
                 correction = await self._verify_fixed_stop_zero(joint, side)
                 self._joint_offsets[joint_index[joint]] = (
@@ -1346,6 +1444,16 @@ class AxolArm:
                         joint.name,
                         math.degrees(correction),
                     )
+
+    @property
+    def unknown_positions(self) -> dict[Joint, float]:
+        """Joints brought up on a stand-in zero, with their motor reading then.
+
+        Empty unless :attr:`accept_unknown_position` was set and a wrist sat
+        at an end stop. Such a joint's joint-frame angle is relative to where
+        it stood at bring-up, not its true angle.
+        """
+        return dict(self._unknown_positions)
 
     async def _read_motor_position(self, joint: Joint, use_cache: bool) -> float:
         """Read one joint's motor-frame position, telemetry-aware.
@@ -1367,13 +1475,17 @@ class AxolArm:
             await asyncio.sleep(0.01)
         return motor.position
 
-    async def _detect_stop_side(self, joint: Joint, side: str) -> tuple[float, float]:
+    async def _detect_stop_side(
+        self, joint: Joint, side: str
+    ) -> tuple[tuple[float, float], float]:
         """Read one joint's position and detect its zeroed end stop.
 
         Retries once on an implausible reading: detection is a one-shot gate
         at bring-up, and a single poisoned frame (e.g. a command ack decoded
         as feedback) must not abort the whole enable when a fresh read
-        settles it.  Returns ``(offset, motor_pos)``.
+        settles it.  Returns ``((stop, wrap), motor_pos)`` (see
+        :func:`either_stop_zero`). An unknown position is re-raised as
+        :class:`UnknownJointPositionError` carrying the arm side.
         """
         last_exc: MotorError | None = None
         for attempt in range(2):
@@ -1387,9 +1499,16 @@ class AxolArm:
                     f"zeroed end stop: {exc}"
                 ) from exc
             try:
-                return end_stop_offset_from_position(joint, pos), pos
+                return either_stop_zero(joint, pos), pos
             except MotorError as exc:
                 last_exc = exc
+        if isinstance(last_exc, UnknownJointPositionError):
+            raise UnknownJointPositionError(
+                f"{side} arm: {last_exc}",
+                joint=last_exc.joint,
+                motor_pos=last_exc.motor_pos,
+                side=side,
+            ) from last_exc
         raise MotorError(f"{side} arm: {last_exc}") from last_exc
 
     async def _verify_fixed_stop_zero(self, joint: Joint, side: str) -> float:
