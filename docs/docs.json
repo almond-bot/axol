@@ -204,6 +204,7 @@
                   "cli/zed-install",
                   "cli/zed-depth-model",
                   "cli/zed-driver",
+                  "cli/zed-sdk",
                   "cli/gst-install",
                   "cli/gst-build-zed"
                 ]

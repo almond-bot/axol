@@ -43,7 +43,7 @@ The command:
 - Installs [`uv`](https://docs.astral.sh/uv/) if it is missing.
 - Installs the latest release of the `axol` command line, with Python 3.13 included.
 - Installs the camera streaming software, `adb` for the [Quest-over-USB](/guides/quest-over-usb) link, and Lighthouse tracking for [Mantis](/mantis/tracking) (see [`axol provision`](/cli/provision)). Steps that need the ZED SDK are skipped when it is not installed.
-- On a **ZED Box** (Duo or Mini), upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
+- Upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)), then an outdated ZED SDK (see [`zed.sdk`](/cli/zed-sdk)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
 - On a Jetson, tunes the system for real-time robot control (see [`jetson.setup`](/cli/jetson-setup)). The tuning is applied again at every boot.
 - Starts the control panel as a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). You can open it at `https://<host-ip>:8001`.
 

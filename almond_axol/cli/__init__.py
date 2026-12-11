@@ -63,6 +63,7 @@ from .tune import tf as tune_tf
 from .zed import depth_model as zed_depth_model
 from .zed import driver as zed_driver
 from .zed import install as zed_install
+from .zed import sdk as zed_sdk
 
 # Commands that parse their config with draccus instead of argparse. Their
 # dotted ``--section.field`` overrides aren't compatible with argparse
@@ -205,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     motor_burn_in.add_parser(subparsers)
     zed_install.add_parser(subparsers)
     zed_driver.add_parser(subparsers)
+    zed_sdk.add_parser(subparsers)
     zed_depth_model.add_parser(subparsers)
     gst_install.add_parser(subparsers)
     gst_build_zed.add_parser(subparsers)

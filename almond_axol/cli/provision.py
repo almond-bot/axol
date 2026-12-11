@@ -7,9 +7,12 @@ The single idempotent provisioning path for the pieces ``uv tool install`` /
 * ``adb``           — Android Debug Bridge + the Oculus udev rule, for
                       streaming Quest controller poses over a USB
                       ``adb reverse`` tunnel (see :mod:`almond_axol.utils.adb`).
-* ``zed.driver``    — replaces a ZED Box's (Duo or Mini) outdated factory
-                      GMSL capture driver with the release pinned for the
-                      ZED SDK (takes effect on the next reboot, see below).
+* ``zed.driver``    — replaces an outdated GMSL capture driver (ZED Box Duo
+                      or Mini, ZED Link Duo, Advantech MIC-742) with the
+                      pinned release (takes effect on the next reboot, see
+                      below).
+* ``zed.sdk``       — upgrades an older ZED SDK to the release pinned for
+                      this L4T, once the driver is current.
 * ``zed.install``   — the pyzed bindings (not on PyPI; needs the ZED SDK).
 * calibration cache — group-shares ``/usr/local/zed/settings`` so calibration
                       files cached by the root service stay readable from the
@@ -125,6 +128,7 @@ from .gst import install as gst_install
 from .zed import depth_model as zed_depth_model
 from .zed import driver as zed_driver
 from .zed import install as zed_install
+from .zed import sdk as zed_sdk
 
 _logger = logging.getLogger(__name__)
 
@@ -459,11 +463,14 @@ def _run_locked() -> None:
     step("Lighthouse tracking (tracker.install)", tracker_install.run)
     # ZED Box units (Duo and Mini) ship with whatever GMSL capture driver was
     # current at flash time, and the ZED SDK needs a matching one; replace an
-    # outdated driver with the pinned release. Self-gates on a stereolabs-zed*
-    # package being present (ensure_driver, not run: a *quiet* no-op everywhere
+    # outdated driver with the pinned release. Self-gates on a Stereolabs
+    # driver package being present (ensure_driver, not run: a *quiet* no-op everywhere
     # else) and never reboots — the new kernel driver loads on the next reboot,
     # so it just prints a notice.
     step("ZED Box camera driver (zed.driver)", zed_driver.ensure_driver)
+    # The ZED SDK release paired with that driver, only once the driver is
+    # current. Before the pyzed and plugin steps, which rebuild for it.
+    step("ZED SDK (zed.sdk)", zed_sdk.ensure)
     # Group access to the board IMU's sampling timer, so teleop can start the
     # Jelly's yaw reference without root. Self-gates on the driver's presence.
     step("board IMU (gyro.install)", gyro.install)

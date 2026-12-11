@@ -19,7 +19,8 @@ Steps that don't apply to the computer, such as camera steps on a computer witho
 |---|---|
 | **adb** | Installs adb and the Quest udev rule for [Quest over USB](/guides/quest-over-usb). |
 | [`tracker.install`](/cli/tracker) | Installs libsurvive and Vive USB permissions for Mantis Lighthouse tracking. |
-| [`zed.driver`](/cli/zed-driver) | Updates a ZED Box's GMSL camera driver to the version the ZED SDK needs. Takes effect after a reboot. |
+| [`zed.driver`](/cli/zed-driver) | Updates the GMSL camera driver to the version the ZED SDK needs. Takes effect after a reboot. |
+| [`zed.sdk`](/cli/zed-sdk) | Updates the ZED SDK to the pinned release once the camera driver is current. |
 | **Board IMU** (`gyro.install`) | Lets teleop read the carrier board's IMU without root. [Jelly](/guides/vr-interface#jelly) uses it to hold its heading. |
 | **CAN e-stop recovery** | Lets a manual `axol serve` or `axol teleop` reset the CAN interfaces after an emergency stop. See [`can.setup`](/cli/can-setup#recovery-after-an-emergency-stop). |
 | **Real-time scheduling** | Lets your login run the control loop and camera capture at real-time priority. Takes effect at your next login. See [Real-time scheduling](#real-time-scheduling). |
@@ -97,7 +98,7 @@ See [`jetson.setup`](/cli/jetson-setup) for why each one matters. A Raspberry Pi
 
 ### Reboots
 
-Some steps take effect only after a reboot, such as a new ZED Box camera driver or a Jetson power mode change. When one of them runs, `axol provision` **reboots the computer at the end of the run**, which ends your SSH session.
+Some steps take effect only after a reboot, such as a new camera driver or a Jetson power mode change. When one of them runs, `axol provision` **reboots the computer at the end of the run**, which ends your SSH session.
 
 - A run with failed steps never reboots. The reboot stays pending, so the next successful run reboots.
 - If a reboot didn't fix the step that asked for it, `provision` reports the problem instead of rebooting again.
