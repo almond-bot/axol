@@ -455,8 +455,13 @@ def restrict_schema(schema: Schema, fields: Mapping[str, Mapping[str, Any]]) -> 
     just those keys, so :func:`~almond_axol.serve.commands.build_argv` drops
     anything else a form sends.
 
+    An entry with ``formOnly: True`` is a control of the form alone (a switch
+    that shows or hides other fields through their ``showWhen``): its node is
+    built from the overrides (``type``, ``label``, ``default``, ``options``),
+    and it has no emit recipe, so it never reaches the command.
+
     Raises:
-        KeyError: A key isn't a leaf of the schema.
+        KeyError: A key isn't a leaf of the schema (and isn't ``formOnly``).
     """
     leaves: dict[str, dict[str, Any]] = {}
 
@@ -471,6 +476,20 @@ def restrict_schema(schema: Schema, fields: Mapping[str, Mapping[str, Any]]) -> 
     nodes: list[dict[str, Any]] = []
     required: list[str] = []
     for key, overrides in fields.items():
+        if overrides.get("formOnly"):
+            if key in leaves:
+                raise KeyError(f"{key} is a field of this command, not form-only")
+            nodes.append(
+                {
+                    "kind": "field",
+                    "key": key,
+                    "label": key,
+                    "options": None,
+                    "required": False,
+                    **overrides,
+                }
+            )
+            continue
         if key not in leaves or key not in schema.emit:
             raise KeyError(f"{key} is not a field of this command")
         node = {**leaves[key], **overrides}
@@ -478,7 +497,7 @@ def restrict_schema(schema: Schema, fields: Mapping[str, Mapping[str, Any]]) -> 
             node["default"] = None
             required.append(key)
         nodes.append(node)
-    emit = {key: schema.emit[key] for key in fields}
+    emit = {key: schema.emit[key] for key, o in fields.items() if not o.get("formOnly")}
     return Schema(nodes=nodes, required=sorted(required), emit=emit)
 
 

@@ -20,6 +20,7 @@ The same code runs on recordings from a robot and from the sim.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from .checks import (
     ProcedureLimits,
     Rig,
     arm_accuracy,
+    changed_limits,
     camera_errors,
     cross_camera,
     fit_stereo,
@@ -233,6 +235,19 @@ def fit(
     return mounts, solution
 
 
+def board_size_check(recording: Recording) -> dict[str, Any] | None:
+    """The head camera's board size check saved with ``recording`` (``None``:
+    not measured)."""
+    text = recording.metadata.get("episode", {}).get("board_size_check")
+    if not text:
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def joint_zero_ids(recording: Recording) -> dict[str, str]:
     """``{side: zero ID}``: the joint zeroing each arm was on in a recording
     (empty IDs when the robot had no zeroing record)."""
@@ -416,6 +431,23 @@ def run(
                 notes.append(
                     f"{_LABELS[key]}: {mm:.2f} mm and {deg:.3f} degrees from the sim's true mount"
                 )
+    size_check = board_size_check(rec_a)
+    if size_check and size_check.get("kept"):
+        notes.append(
+            f"The head camera measured the board's squares at "
+            f"{size_check['measured_square_mm']:g} mm. The operator checked the "
+            f"board and kept {size_check['square_mm']:g} mm."
+        )
+    changed = changed_limits(limits)
+    if changed:
+        notes.append(
+            "Changed limits for this run: "
+            + ", ".join(
+                f"{name} {c['value']} (standard {c['standard']})"
+                for name, c in changed.items()
+            )
+            + "."
+        )
     package = {
         "format": PACKAGE_FORMAT,
         "version": 1,
@@ -532,6 +564,12 @@ def run(
             },
         },
         "checks": [c.as_dict() for c in outcome.checks],
+        # Every limit this run changed from the standard ones (empty: none).
+        "changed_limits": changed,
+        # The head camera's board size check in Recording A (None: not
+        # measured): the square size measured, the one set, and whether the
+        # operator kept the setting although it didn't match.
+        "board_size_check": size_check,
         "statement": (
             f"The calibrated values were fitted on Recording A only and locked at "
             f"{locked['locked_at']} (locked_A.json, SHA-256 {locked_sha}) before "

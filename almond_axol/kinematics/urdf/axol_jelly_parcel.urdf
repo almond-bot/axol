@@ -6,7 +6,7 @@
      limits and meshes are the export's. One model for IK, the viewers and
      physics simulators. Moving: the 14 arm joints, the Jelly base in the
      plane (base_x, base_y, base_yaw about the Jelly centre, in the world
-     frame), the lift (lift, 0 = fully raised, 0.305 m = fully lowered,
+     frame), the lift (lift, 0 = fully raised, 0.336 m = fully lowered,
      lowering each of the two stages; lift_2 mimics it, so the torso lowers
      twice the lift value), the four wheels (continuous), each gripper's
      hinged plate (left_plate_joint / right_plate_joint, revolute over the
@@ -822,9 +822,9 @@
     </joint>
     <link name="jelly">
         <inertial>
-            <origin xyz="0 0 0.215047" rpy="0 0 0" />
+            <origin xyz="0 0 0.207368" rpy="0 0 0" />
             <mass value="40" />
-            <inertia ixx="1.61664" ixy="4.78699e-05" ixz="-4.81813e-17" iyy="1.59772" iyz="-2.8646e-17" izz="1.98433" />
+            <inertia ixx="1.6053" ixy="-3.54907e-17" ixz="-6.09256e-17" iyy="1.58676" iyz="-1.36485e-18" izz="1.98773" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -848,17 +848,17 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0 0 0.409" rpy="-3.14159 0 -3.14159" />
+            <origin xyz="0 0 0.4" rpy="-3.14159 0 -3.14159" />
             <geometry>
-                <box size="0.082 0.146 0.352" />
+                <box size="0.082 0.146 0.34601" />
             </geometry>
         </ik_collision>
     </link>
     <link name="lift_stage">
         <inertial>
-            <origin xyz="0 0 0.757" rpy="0 0 0" />
+            <origin xyz="0 0 0.744" rpy="0 0 0" />
             <mass value="3" />
-            <inertia ixx="0.034829" ixy="0" ixz="0" iyy="0.031373" iyz="2.94505e-18" izz="0.006344" />
+            <inertia ixx="0.034484" ixy="0" ixz="0" iyy="0.031028" iyz="0" izz="0.006344" />
         </inertial>
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
@@ -876,9 +876,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0 0 0.757" rpy="-3.14159 0 -3.14159" />
+            <origin xyz="0 0 0.744" rpy="-3.14159 0 -3.14159" />
             <geometry>
-                <box size="0.078 0.14201 0.34801" />
+                <box size="0.078 0.14201 0.346" />
             </geometry>
         </ik_collision>
     </link>
@@ -1028,9 +1028,9 @@
     </joint>
     <link name="deck">
         <ik_collision>
-            <origin xyz="0 0 0.13" rpy="-0.00414936 1.5708 0" />
+            <origin xyz="0 0 0.124" rpy="-3.13744 1.5708 0" />
             <geometry>
-                <box size="0.21 0.60801 0.60801" />
+                <box size="0.21001 0.60801 0.60801" />
             </geometry>
         </ik_collision>
     </link>
@@ -1042,7 +1042,7 @@
     <link name="world" />
     <link name="floor" />
     <joint name="floor_0" type="fixed">
-        <origin xyz="-0.112228 5.36873e-06 -0.469551" rpy="0 0 0" />
+        <origin xyz="-0.112228 4.92463e-06 -0.456871" rpy="0 0 0" />
         <parent link="world" />
         <child link="floor" />
     </joint>
@@ -1061,7 +1061,7 @@
         </inertial>
     </link>
     <joint name="base_x" type="prismatic">
-        <origin xyz="-0.112228 5.36873e-06 -0.46944" rpy="0 0 0" />
+        <origin xyz="-0.112228 4.92463e-06 -0.456871" rpy="0 0 0" />
         <parent link="world" />
         <child link="base_x_link" />
         <axis xyz="1 0 0" />
@@ -1086,14 +1086,14 @@
         <parent link="jelly" />
         <child link="lift_stage" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.02" lower="0" upper="0.305" />
+        <limit effort="1000" velocity="0.02" lower="0" upper="0.336" />
     </joint>
     <joint name="lift_2" type="prismatic">
-        <origin xyz="0.112228 -5.36873e-06 0.46944" rpy="0 0 0" />
+        <origin xyz="0.112228 -4.92463e-06 0.456871" rpy="0 0 0" />
         <parent link="lift_stage" />
         <child link="root" />
         <axis xyz="0 0 -1" />
-        <limit effort="1000" velocity="0.02" lower="0" upper="0.305" />
+        <limit effort="1000" velocity="0.02" lower="0" upper="0.336" />
         <mimic joint="lift" multiplier="1" offset="0" />
     </joint>
     <joint name="left_plate_joint" type="revolute">
@@ -1111,28 +1111,28 @@
         <limit effort="5" velocity="3" lower="0" upper="3.14159" />
     </joint>
     <joint name="wheel_1" type="continuous">
-        <origin xyz="0.215834 0.215832 0.06335" rpy="3.14159 0 0" />
+        <origin xyz="0.215845 0.215844 0.0634611" rpy="3.14159 0 0" />
         <parent link="jelly" />
         <child link="wheel_1_link" />
         <axis xyz="-0.707107 0.707107 0" />
         <limit effort="20" velocity="30" />
     </joint>
     <joint name="wheel_2" type="continuous">
-        <origin xyz="-0.215834 -0.215832 0.06335" rpy="3.14159 0 0" />
+        <origin xyz="-0.215845 -0.215843 0.0634611" rpy="3.14159 0 0" />
         <parent link="jelly" />
         <child link="wheel_2_link" />
         <axis xyz="-0.707107 0.707107 0" />
         <limit effort="20" velocity="30" />
     </joint>
     <joint name="wheel_3" type="continuous">
-        <origin xyz="0.215832 -0.215834 0.06335" rpy="0 0 -5.30718e-06" />
+        <origin xyz="0.215843 -0.215845 0.0634611" rpy="0 0 -5.30718e-06" />
         <parent link="jelly" />
         <child link="wheel_3_link" />
         <axis xyz="0.707107 -0.707107 0" />
         <limit effort="20" velocity="30" />
     </joint>
     <joint name="wheel_4" type="continuous">
-        <origin xyz="-0.215832 0.215834 0.06335" rpy="0 0 0" />
+        <origin xyz="-0.215843 0.215846 0.0634611" rpy="0 0 0" />
         <parent link="jelly" />
         <child link="wheel_4_link" />
         <axis xyz="0.707107 -0.707107 0" />

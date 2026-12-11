@@ -304,6 +304,7 @@ def _collect_dagger() -> type:
 # The Calibrate cameras card's size fields, shown only for a board of
 # another size (the web form's showWhen).
 _OTHER_BOARD = {"key": "board.size", "equals": "Other size"}
+_CUSTOM_LIMITS = {"key": "pass_limits", "equals": "Custom"}
 
 
 def _calibration_cameras() -> type:
@@ -923,6 +924,56 @@ COMMANDS: dict[str, CommandDef] = {
                 "label": "Marker size (mm)",
                 "help": "One marker's side, measured on the board.",
                 "showWhen": _OTHER_BOARD,
+            },
+            # Form-only: shows the limits below. The command never sees it.
+            "pass_limits": {
+                "formOnly": True,
+                "type": "select",
+                "label": "Pass limits",
+                "help": "Standard uses Almond's limits. Custom changes them for "
+                "this run, and the result lists every limit you changed.",
+                "options": ["Standard", "Custom"],
+                "default": "Standard",
+            },
+            "checks.max_cad_mm": {
+                "label": "Distance from CAD (mm)",
+                "help": "How far each camera may sit from its place in the robot "
+                "model.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.max_cad_deg": {
+                "label": "Angle from CAD (degrees)",
+                "help": "How far each camera may turn from its angle in the robot "
+                "model.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.arm_translation_rmse_mm": {
+                "label": "Arm accuracy (mm)",
+                "help": "How far each arm's tool point may be, on average, from "
+                "where the head camera sees it.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.arm_rotation_rmse_deg": {
+                "label": "Arm accuracy (degrees)",
+                "help": "How far each arm's tool point may turn, on average, from "
+                "what the head camera sees.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.max_joint_offset_deg": {
+                "label": "Joint offset (degrees)",
+                "help": "The largest zero offset allowed on any arm joint. More "
+                "than this means the joint needs zeroing again.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.median_px": {
+                "label": "Reprojection median (px)",
+                "help": "The typical error of each camera's view of the board.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.p95_px": {
+                "label": "Reprojection p95 (px)",
+                "help": "The error that 95% of board corners stay under.",
+                "showWhen": _CUSTOM_LIMITS,
             },
             "web_prompts": {},
         },
