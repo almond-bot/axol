@@ -18,8 +18,9 @@
 import { gradientDecode, inflate, type Inflate } from "@/lib/live-view"
 
 export const CLOUD_HEADER = 120
-/** A camera's cloud hides when its newest frame is older than this (ms). */
-export const CLOUD_STALE_MS = 1000
+/** A camera's cloud hides when its newest frame is older than this (ms):
+ * long enough to bridge full-size frames on a slow link. */
+export const CLOUD_STALE_MS = 3000
 
 export interface CloudFrame {
   epoch: number

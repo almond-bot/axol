@@ -256,12 +256,12 @@ LIVE_STALE_S = 0.5
 LIVE_SHARE = 0.5
 LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.1}
 # Live point clouds: as the live view (one frame waiting per camera).
-CLOUD_STALE_S = 0.5
+CLOUD_STALE_S = 1.0
 CLOUD_SHARE = 0.6
 # A viewer that acknowledges clouds may have this many bytes of them on the
-# way: about two full-size frames, so the link stays busy while the newest
-# frame waits for one ack at most.
-CLOUD_WINDOW = 3_000_000
+# way: about two and a half full-size frames (a 1920 x 1200 cloud is about
+# 3 MB), so the next frame goes out while the viewer decodes the last.
+CLOUD_WINDOW = 8_000_000
 # Captured views: the share of a viewer's byte rate new views may use.
 VIEW_SHARE = 0.3
 
@@ -838,6 +838,14 @@ class SceneHub:
             if sub in self._subs:
                 self._subs.remove(sub)
         self._wake.set()
+        if sub.clouds or sub.cloud_sent:
+            _logger.info(
+                "scene: %s viewer left after %d clouds sent, %d dropped (%s)",
+                sub.client,
+                sub.cloud_sent,
+                sub.cloud_dropped,
+                "acked" if sub.cloud_acked else "fixed rate",
+            )
 
     def viewers(self) -> int:
         with self._lock:
