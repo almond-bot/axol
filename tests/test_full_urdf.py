@@ -204,8 +204,10 @@ class JellyFullUrdfTest(unittest.TestCase):
 
     def test_every_body_is_physically_valid(self) -> None:
         for link in self.sim.robot.links:
-            if not (link.visuals or link.collisions):
-                continue  # frame-only links (camera frames, the torso root)
+            if not (link.visuals or link.collisions) or link.name.endswith("_optical"):
+                # Frame-only links (the torso root), and camera frames: at
+                # most a marker drawn for the viewers, fixed to their part.
+                continue
             with self.subTest(link=link.name):
                 self.assertIsNotNone(link.inertial)
                 self.assertGreater(link.inertial.mass, 0.0)

@@ -1151,8 +1151,46 @@
             </geometry>
         </collision>
     </link>
-    <link name="left_wrist_nano_left_optical" />
-    <link name="right_wrist_nano_left_optical" />
+    <link name="left_wrist_nano_left_optical">
+        <visual>
+            <origin xyz="0.025 0 -0.015" rpy="0 0 0" />
+            <geometry>
+                <box size="0.09 0.03 0.03" />
+            </geometry>
+            <material name="nano_0.15_0.15_0.15_1">
+                <color rgba="0.15 0.15 0.15 1" />
+            </material>
+        </visual>
+        <visual>
+            <origin xyz="0 0 0.05" rpy="0 0 0" />
+            <geometry>
+                <cylinder radius="0.004" length="0.1" />
+            </geometry>
+            <material name="nano_1_0.45_0_1">
+                <color rgba="1 0.45 0 1" />
+            </material>
+        </visual>
+    </link>
+    <link name="right_wrist_nano_left_optical">
+        <visual>
+            <origin xyz="0.025 0 -0.015" rpy="0 0 0" />
+            <geometry>
+                <box size="0.09 0.03 0.03" />
+            </geometry>
+            <material name="nano_0.15_0.15_0.15_1">
+                <color rgba="0.15 0.15 0.15 1" />
+            </material>
+        </visual>
+        <visual>
+            <origin xyz="0 0 0.05" rpy="0 0 0" />
+            <geometry>
+                <cylinder radius="0.004" length="0.1" />
+            </geometry>
+            <material name="nano_1_0.45_0_1">
+                <color rgba="1 0.45 0 1" />
+            </material>
+        </visual>
+    </link>
     <link name="head_camera_left_optical" />
     <link name="head_camera_right_optical" />
     <joint name="head_camera_left_optical_0" type="fixed">

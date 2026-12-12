@@ -1266,6 +1266,8 @@ def _gripper_extent(gripper: str, jelly: str, side: str, closed: dict[str, float
     reach, ends = 0.0, []
     for node in graph.nodes_geometry:
         T, geom = graph.get(node)
+        if "wrist_nano" in graph.transforms.parents.get(node, ""):
+            continue  # the wrist camera's marker, not a finger
         v = u.scene.geometry[geom].vertices
         p = (mount @ T @ np.c_[v, np.ones(len(v))].T)[:3].T
         # The fingers: meshes near the mount axis that reach 9 to 16 cm out.

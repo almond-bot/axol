@@ -571,6 +571,43 @@ NANO_WRIST_FRAMES: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {
     "right": ((0.0209, -0.0469, -0.0567), (2.7308, 0.1272, 3.1316)),
 }
 
+# What the viewers draw at each wrist Nano's frame, so an operator can check
+# it against the real camera: the body (m, in the left lens's optical
+# frame: the right lens sits NANO_BASELINE_M along +x, the body behind the
+# lenses along -z) and a rod out of the left lens along its view (+z).
+NANO_BASELINE_M = 0.05
+NANO_BODY_M = (0.09, 0.03, 0.03)
+NANO_VIEW_ROD_M = (0.004, 0.10)
+
+
+def nano_visuals(link: ET.Element) -> None:
+    """Add the wrist Nano's body and view rod to its optical frame's link
+    (visual only: nothing collides with them)."""
+    w, h, d = NANO_BODY_M
+    radius, length = NANO_VIEW_ROD_M
+    for xyz, geometry, rgba in (
+        (
+            (NANO_BASELINE_M / 2, 0.0, -d / 2),
+            ("box", {"size": f"{w:g} {h:g} {d:g}"}),
+            "0.15 0.15 0.15 1",
+        ),
+        (
+            (0.0, 0.0, length / 2),
+            ("cylinder", {"radius": f"{radius:g}", "length": f"{length:g}"}),
+            "1 0.45 0 1",
+        ),
+    ):
+        visual = ET.SubElement(link, "visual")
+        ET.SubElement(
+            visual, "origin", xyz=" ".join(f"{v:g}" for v in xyz), rpy="0 0 0"
+        )
+        ET.SubElement(ET.SubElement(visual, "geometry"), geometry[0], **geometry[1])
+        material = ET.SubElement(
+            visual, "material", name=f"nano_{rgba.replace(' ', '_')}"
+        )
+        ET.SubElement(material, "color", rgba=rgba)
+
+
 # Frame at the ground under the robot (the export's root).
 FLOOR_LINK = "floor"
 LIDAR_LINK = "lidar"
@@ -2220,6 +2257,8 @@ def write_urdf(
         link(name)
     for name, (parent, pose) in cameras.items():
         _joint(robot, f"{name}_0", "fixed", parent, name, pose)
+        if "_wrist_nano_" in name:
+            nano_visuals(links[name])
     if body.lidar is not None:
         parent, xyz, rpy = body.lidar
         pose = trimesh.transformations.euler_matrix(*rpy, axes="sxyz")

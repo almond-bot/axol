@@ -241,8 +241,8 @@ class MobileUrdfContractTest(unittest.TestCase):
         # The full model, for physics: every link with a visual collides
         # and has a mass.
         for link in self.root.findall("link"):
-            if link.find("visual") is None:
-                continue
+            if link.find("visual") is None or link.attrib["name"].endswith("_optical"):
+                continue  # a camera frame's marker is drawn, never simulated
             with self.subTest(link=link.attrib["name"]):
                 self.assertIsNotNone(link.find("collision"))
                 self.assertGreater(float(link.find("inertial/mass").attrib["value"]), 0)
