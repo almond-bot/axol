@@ -132,7 +132,7 @@ export function NavControls({ ctl }: { ctl: NavController }) {
             aria-pressed={tool === "go-here"}
             disabled={!ctl.canGo}
             onClick={() => ctl.setTool("go-here")}
-            title="Click a spot on the map to drive there"
+            title="Click a spot on the map, and drag the way the robot should face"
           >
             <Navigation />
             Go here
@@ -158,6 +158,12 @@ export function NavControls({ ctl }: { ctl: NavController }) {
             Save position
           </Button>
         </div>
+      )}
+
+      {tool === "select" && ctl.canGo && !ctl.driving && !ctl.naming && (
+        <p className="text-xs text-white/55">
+          Click the map to drive there. Drag to turn the view.
+        </p>
       )}
 
       {(tool === "go-here" || tool === "add-waypoint") && !ctl.naming && !placingSpot && (

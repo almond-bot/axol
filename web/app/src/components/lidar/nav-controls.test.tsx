@@ -133,6 +133,19 @@ describe("NavControls", () => {
     expect(ctl.tool).toBe("select")
   })
 
+  it("goes to a spot clicked on the map without pressing Go here", async () => {
+    await render(nav())
+    expect(container.textContent).toContain("Click the map to drive there.")
+    expect(ctl.layer.clickGo).toBe(true)
+    await act(async () => ctl.layer.onClickGo(3, 4))
+    expect(ctl.tool).toBe("go-here")
+    expect(sent()).toEqual([{ type: "nav-preview", seq: 1, target: { x: 3, y: 4 } }])
+    await answerPreviews()
+    await click("Go", "nav-spot")
+    expect(sent()).toContainEqual({ type: "nav-goto", targets: [{ x: 3, y: 4 }] })
+    expect(ctl.tool).toBe("select")
+  })
+
   it("adds a waypoint on the map, and Undo takes it back", async () => {
     await render(nav())
     await click("Add waypoint")
@@ -298,6 +311,8 @@ describe("NavControls", () => {
     expect(container.textContent).toContain("Start Teleop to drive to a goal.")
     expect(container.textContent).toContain("No waypoints yet.")
     expect(button("Go here")!.disabled).toBe(true)
+    expect(ctl.layer.clickGo).toBe(false)
+    expect(container.textContent).not.toContain("Click the map to drive there.")
     expect(container.textContent).toContain("The robot isn't on the map yet.")
     await act(async () =>
       container.querySelector<HTMLButtonElement>('[aria-label="Dismiss"]')!.click()

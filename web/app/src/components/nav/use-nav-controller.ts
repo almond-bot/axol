@@ -56,6 +56,9 @@ export interface NavLayerInput {
    */
   onPlace: (draft: NavDraft, done: boolean) => void
   onMoveWaypoint: (name: string, x: number, y: number, yaw: number) => void
+  /** A click on the map with no tool on places a Go here spot (a drag turns the view). */
+  clickGo: boolean
+  onClickGo: (x: number, y: number) => void
 }
 
 export interface NavController {
@@ -389,6 +392,17 @@ export function useNavController({
     [tool, requestPreview, robotYaw, run]
   )
 
+  // A plain click on the map: Go here, without pressing it first.
+  const clickGo = useCallback(
+    (x: number, y: number) => {
+      setToolState("go-here")
+      setNaming(false)
+      setDraft({ x, y, yaw: null })
+      requestPreview("spot", [{ target: { x, y } }])
+    },
+    [requestPreview]
+  )
+
   // Esc drops the tool; Ctrl+Z (or Cmd+Z) undoes the last edit, unless typing.
   const placing = tool !== "select" || draft !== null
   useEffect(() => {
@@ -418,8 +432,23 @@ export function useNavController({
       onSelect: (name) => select(name),
       onPlace: place,
       onMoveWaypoint: move,
+      clickGo: canGo && !driving,
+      onClickGo: clickGo,
     }),
-    [tool, shownSelected, draft, preview, shownRoute, driving, focus, select, place, move]
+    [
+      tool,
+      shownSelected,
+      draft,
+      preview,
+      shownRoute,
+      driving,
+      focus,
+      select,
+      place,
+      move,
+      canGo,
+      clickGo,
+    ]
   )
 
   return {

@@ -155,6 +155,8 @@ export function NavLayer({ map, input }: { map: LidarMap; input: NavLayerInput }
   const [drag, setDragView] = useState<PinDrag | null>(null)
   // The press that placed a spot, and the spot so far, while its heading is dragged.
   const placing = useRef<{ x: number; y: number } | null>(null)
+  // A press with no tool on: a click there is Go here, a drag turns the view.
+  const pressed = useRef<{ x: number; y: number; sx: number; sy: number } | null>(null)
   const placed = useRef<NavDraft | null>(null)
   const latest = useRef(input)
   useEffect(() => {
@@ -229,7 +231,10 @@ export function NavLayer({ map, input }: { map: LidarMap; input: NavLayerInput }
 
   // A release outside the canvas still ends the drag.
   useEffect(() => {
-    const up = () => release()
+    const up = () => {
+      release()
+      pressed.current = null
+    }
     window.addEventListener("pointerup", up)
     return () => window.removeEventListener("pointerup", up)
   }, [release])
@@ -257,6 +262,11 @@ export function NavLayer({ map, input }: { map: LidarMap; input: NavLayerInput }
   }
 
   const onPlaneDown = (e: ThreeEvent<PointerEvent>) => {
+    if (tool === "select" && e.button === 0 && !dragRef.current && input.clickGo) {
+      const p = local(e)
+      pressed.current = { x: p.x, y: p.y, sx: e.nativeEvent.clientX, sy: e.nativeEvent.clientY }
+      return
+    }
     if (tool === "select" || e.button !== 0 || dragRef.current) return
     e.stopPropagation()
     setControls(false)
@@ -283,6 +293,14 @@ export function NavLayer({ map, input }: { map: LidarMap; input: NavLayerInput }
   }
 
   const onPlaneUp = (e: ThreeEvent<PointerEvent>) => {
+    const press = pressed.current
+    pressed.current = null
+    if (press && !dragRef.current && !placing.current) {
+      const still =
+        Math.hypot(e.nativeEvent.clientX - press.sx, e.nativeEvent.clientY - press.sy) <= CLICK_SLOP
+      if (still && latest.current.clickGo) latest.current.onClickGo(press.x, press.y)
+      return
+    }
     if (!dragRef.current && !placing.current) return
     const p = local(e)
     release({ x: p.x, y: p.y })
