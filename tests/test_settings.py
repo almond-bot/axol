@@ -262,7 +262,7 @@ class DiagnosticSettingsTest(unittest.TestCase):
         self.assertNotIn("jelly.lift", robot_keys)
         jelly_category = next(c for c in schema if c["key"] == "jelly")
         jelly_keys = [s["key"] for s in jelly_category["settings"]]
-        self.assertEqual(jelly_keys, ["jelly.wheels", "jelly.lift"])
+        self.assertEqual(jelly_keys, ["jelly.design", "jelly.wheels", "jelly.lift"])
         self.assertNotIn("jelly.enabled", robot_keys + jelly_keys)
         for setting in (*robot["settings"], *jelly_category["settings"]):
             if setting["key"] in ("robot.arms", "jelly.wheels", "jelly.lift"):
@@ -310,6 +310,23 @@ class DiagnosticSettingsTest(unittest.TestCase):
             values = store.snapshot()["values"]
             self.assertNotIn("axol.left.gripper.max_speed", values)
             self.assertNotIn("axol.right.gripper.max_speed", values)
+
+    def test_a_saved_scene_depth_choice_is_dropped(self) -> None:
+        # The scene always uses neural depth: a saved stereo/neural choice is
+        # dropped on load and never reaches teleop's argv.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(
+                json.dumps(
+                    {"version": 2, "teleop": {"scene_depth": "stereo", "frequency": 90}}
+                )
+            )
+            store = SettingsStore(path)
+            self.assertNotIn("teleop.scene_depth", store.snapshot()["values"])
+            argv = build_argv("teleop", store.merged_args("teleop", {}))
+            self.assertFalse(any("scene_depth" in arg for arg in argv))
+            store.update(values={"teleop.scene_depth": "neural"})
+            self.assertNotIn("teleop.scene_depth", store.snapshot()["values"])
 
     def test_mantis_source_rejects_and_drops_retired_ultimate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -19,11 +19,13 @@ import {
   HARDWARE_PROFILE_SETTING,
   parseAxolModel,
   parseGripper,
+  parseJellyDesign,
   JELLY_DEVICES,
   JELLY_DEVICE_LABELS,
   OPERATIONS,
   fetchDatasets,
   cameraCount,
+  cameraSerials,
   canDiscoveryRequestCanRetry,
   clearOperationLockout,
   detectCameras,
@@ -85,7 +87,7 @@ import {
   type SessionInfo,
   type SettingsPatch,
   type SettingsSnapshot,
-  type UpdateChannel,
+  type UpdateTarget,
   type UpdatePhase,
   type UpdateStatus,
   type UsbStatus,
@@ -96,6 +98,7 @@ import {
   autoConnectSignature,
   canDiscoveryAttemptSignature,
   canDiscoveryBlocksAutoConnect,
+  jellyDiscoveryBlocksAutoConnect,
   canServerEpoch,
   chooseAutoConnectTarget,
   chooseDetectedHardwareProfile,
@@ -126,8 +129,12 @@ import {
   type AttentionItem,
 } from "@/components/control-home"
 import {
+  canonicalOperation,
   catalogEntry,
   catalogMeta,
+  hasScene,
+  hasTeleopPage,
+  isHiddenCommand,
   launcherEntries,
   operationStatus,
   quickStartOperations,
@@ -165,7 +172,8 @@ import { loadHostHistory, recordHost } from "@/lib/host-history"
 import { AppShell, type HostSummary, type NavBadges } from "@/components/app-shell"
 import { SafetyControl } from "@/components/safety-control"
 import { motorFaultLabels } from "@/lib/safety-view"
-import { jellyDeviceView, type StatusDot } from "@/lib/jelly-view"
+import { jellyBattery, jellyDeviceView, packsBattery, type StatusDot } from "@/lib/jelly-view"
+import { installedTarget, sameTarget } from "@/lib/update-view"
 import { useToast } from "@/components/ui/toast"
 import { Button } from "@/components/ui/button"
 import type { SimRobot } from "@/components/sim-robot-picker"
@@ -207,8 +215,10 @@ function parseControlPath(pathname: string): { view: ControlView | null; rest: s
 
 const SIM_ROBOT_KEY = "axolSimRobot"
 
-// Jog's 3D view and controls, loaded only when Jog is open.
-const JogWorkspace = lazy(() => import("@/components/jog/jog-workspace"))
+// Teleop's 3D view and controls (Jog's, on an older host), loaded only when open.
+const TeleopWorkspace = lazy(() => import("@/components/teleop/teleop-workspace"))
+// The Sensors page's map, scan and cameras, loaded only when it is open.
+const SensorsWorkspace = lazy(() => import("@/components/sensors/sensors-workspace"))
 
 /** How long to wait before asking a host that failed to send its settings again. */
 const SETTINGS_RETRY_MS = 3000
@@ -218,7 +228,9 @@ function loadSimRobot(): SimRobot | null {
   try {
     const raw = JSON.parse(localStorage.getItem(SIM_ROBOT_KEY) ?? "null")
     const model = parseAxolModel(raw?.model)
-    return model ? { model, gripper: parseGripper(raw?.gripper) } : null
+    return model
+      ? { model, gripper: parseGripper(raw?.gripper), jelly: parseJellyDesign(raw?.jelly) }
+      : null
   } catch {
     return null
   }
@@ -274,7 +286,7 @@ export default function ControlPanel() {
   const [updatePhase, setUpdatePhase] = useState<UpdatePhase | null>(null)
   // The channel this browser asked to switch to, until the host's status
   // reports the switch itself (`update.target`).
-  const [pendingSwitch, setPendingSwitch] = useState<UpdateChannel | null>(null)
+  const [pendingSwitch, setPendingSwitch] = useState<UpdateTarget | null>(null)
   // The version an Install from file started, until the server reports it.
   const [pendingBundle, setPendingBundle] = useState<string | null>(null)
 
@@ -1066,19 +1078,37 @@ export default function ControlPanel() {
   const liveCommand = [status, session].find(
     (s) => s && (s.status === "running" || s.status === "starting" || s.status === "stopping")
   )?.command
+  // A host that runs the one Teleop page says so; until its info arrives,
+  // assume it does, so the launcher doesn't flash the old tiles.
+  const teleopPage = hasTeleopPage(hostInfo, conn.state === "ok" && hostInfo !== null)
+  const sceneAvailable = hasScene(hostInfo)
   const operations = useMemo(() => {
-    const all = operationsFromCommands(commands)
+    // Old names the host keeps for one release (`jog`) don't get a tile.
+    const all = operationsFromCommands(commands.filter((c) => !isHiddenCommand(c)))
     return hardwareProfile === "mantis"
       ? all.filter((o) => o.supportsMantis || o.id === liveCommand)
       : all
   }, [commands, hardwareProfile, liveCommand])
   // An operation's own screen (/control/operations/<id>) decides which
   // operation is selected; the launcher and other pages keep the last one.
+  // Jog's old address opens Teleop.
   const routeOp = view === "operations" ? pathRest : null
-  const currentOp = routeOp ?? selectedOp
+  const currentOp = canonicalOperation(routeOp ?? selectedOp, teleopPage)
+  useEffect(() => {
+    if (routeOp && canonicalOperation(routeOp, teleopPage) !== routeOp)
+      navigate(
+        `/control/operations/${encodeURIComponent(canonicalOperation(routeOp, teleopPage))}`,
+        {
+          replace: true,
+        }
+      )
+  }, [routeOp, teleopPage, navigate])
   const meta = useMemo(
-    () => operations.find((o) => o.id === currentOp) ?? catalogMeta(currentOp) ?? operations[0],
-    [operations, currentOp]
+    () =>
+      operations.find((o) => o.id === currentOp) ??
+      catalogMeta(currentOp, teleopPage) ??
+      operations[0],
+    [operations, currentOp, teleopPage]
   )
   const opId = meta.id
   // The host's own description of this operation, when it has one: the app's
@@ -1086,9 +1116,10 @@ export default function ControlPanel() {
   const hostOffersOp = operations.some((o) => o.id === opId)
   useEffect(() => {
     if (!routeOp) return
-    localStorage.setItem("axolOp", routeOp)
-    rememberOperation(routeOp)
-  }, [routeOp])
+    const op = canonicalOperation(routeOp, teleopPage)
+    localStorage.setItem("axolOp", op)
+    rememberOperation(op)
+  }, [routeOp, teleopPage])
 
   // The newest datasets on the host, for Home; read again on each visit.
   const [recentDatasets, setRecentDatasets] = useState<DatasetInfo[] | null>(null)
@@ -1146,10 +1177,11 @@ export default function ControlPanel() {
     settingsSnap?.values["kinematics.mount"] == null
   const desiredHardwareProfile: HardwareProfile = hardwareProfile
   // The robot sim runs simulate: this browser's last pick, else the robot this
-  // host is (its model and fitted gripper).
+  // host is (its model, fitted gripper and Jelly).
   const simRobot: SimRobot = simRobotChoice ?? {
     model: settingsSnap?.robotModel ?? "classic",
     gripper: parseGripper(settingsSnap?.values["axol.gripper"]),
+    jelly: parseJellyDesign(settingsSnap?.values["jelly.design"]),
   }
 
   // The host derives the robot model (robotModel) from whether Jelly's CAN
@@ -1350,7 +1382,21 @@ export default function ControlPanel() {
     id ? (commands.find((c) => c.id === id)?.label ?? id) : null
   const runningLabel = commandLabel(runningOp)
   const selectedLive = isLive && runningOp === opId
+  // Whether the running operation streams the robot's cameras (the Sensors
+  // page shows them, whichever operation it is).
+  const runningStreamsCameras =
+    !isStopping &&
+    Boolean(runningOp && operations.find((o) => o.id === runningOp)?.streamsVideo) &&
+    String(effectiveStatus?.args?.sim) !== "true"
   const selectedStopping = isStopping && runningOp === opId
+  // The cameras set up on Axol, for Teleop's View from.
+  const teleopCameraSlots = useMemo(
+    () =>
+      Object.entries(cameraSerials(cameras, false))
+        .filter(([, serial]) => serial.trim() !== "")
+        .map(([slot]) => slot),
+    [cameras]
+  )
 
   // Whether the host is currently unsafe to restart / power off / update.
   // `isLive` is the immediate local operation signal and the shared session
@@ -1368,24 +1414,19 @@ export default function ControlPanel() {
 
   // Bring up each detected Jelly device once per (device, interface, server
   // epoch), the way the Axol/Mantis link auto-connects: only from an idle
-  // panel, only after CAN discovery has settled, and never for a device the
+  // panel, only once discovery no longer holds that device (a silent arm hub
+  // does not hold a pinned Jelly bus), and never for a device the
   // operator disconnected by hand (the server refuses those, and this tab
   // stops asking). Absence is not latched — a replug gets a fresh attempt.
   useEffect(() => {
     if (conn.state !== "ok" || !jelly || !jellySupported || !canDevices) return
-    if (
-      canDiscoveryBlocksAutoConnect(canDiscovery) ||
-      isLive ||
-      hardwareSessionBusy ||
-      activeCommandSession ||
-      !sessionInventoryReady
-    )
-      return
+    if (isLive || hardwareSessionBusy || activeCommandSession || !sessionInventoryReady) return
     const serverEpoch = currentCanServerEpoch()
     for (const device of JELLY_DEVICES) {
       const presence = canDevices[device]
       const status = jelly[device]
       if (!presence?.present || presence.automaticConnectSuppressed) continue
+      if (jellyDiscoveryBlocksAutoConnect(canDiscovery, presence)) continue
       if (status.state !== "disconnected" && status.state !== "error") continue
       if (jellyBusy[device] || manualJellyOverrideRef.current.has(device)) continue
       const signature = `${device}:${presence.channel}:host-${serverEpoch}`
@@ -1993,7 +2034,10 @@ export default function ControlPanel() {
       // the shared settings.
       if (isSimSelected) {
         args["kinematics.robot_model"] = simRobot.model
-        if (simRobot.model === "mobile") args["axol.gripper"] = simRobot.gripper
+        if (simRobot.model === "mobile") {
+          args["axol.gripper"] = simRobot.gripper
+          args["kinematics.jelly_design"] = simRobot.jelly
+        }
       }
       // Send the camera spec whenever any serial is assigned — collect-data /
       // run-policy need at least one, while teleop streams whichever are set to
@@ -2129,16 +2173,16 @@ export default function ControlPanel() {
     [connectionGeneration]
   )
 
-  async function handleUpdate(channel?: UpdateChannel, fromFile = false) {
-    if (!fromFile && !channel && !update?.updateAvailable) return
+  async function handleUpdate(target?: UpdateTarget, fromFile = false) {
+    if (!fromFile && !target && !update?.updateAvailable) return
     const generation = connectionGenerationRef.current
     setUpdateAbandoned(false)
     setStartingUpdate(true)
     setUpdatePhase("upgrading")
-    setPendingSwitch(channel ?? null)
+    setPendingSwitch(target ?? null)
     setPendingBundle(fromFile ? (update?.bundle?.version ?? null) : null)
     try {
-      await (fromFile ? startBundleUpdate() : startUpdate(channel))
+      await (fromFile ? startBundleUpdate() : startUpdate(target))
       if (generation !== connectionGenerationRef.current) return
     } catch (e) {
       if (generation !== connectionGenerationRef.current) return
@@ -2242,8 +2286,14 @@ export default function ControlPanel() {
       ? (update.targetVersion ?? pendingBundle)
       : pendingBundle
     : null
-  const switchTarget = updating && !fromFileVersion ? (update?.target ?? pendingSwitch) : null
-  const switchTo = switchTarget !== (update?.channel ?? "release") ? switchTarget : null
+  const serverTarget: UpdateTarget | null = update?.target
+    ? { channel: update.target, branch: update.targetBranch ?? null }
+    : null
+  const switchTarget = updating && !fromFileVersion ? (serverTarget ?? pendingSwitch) : null
+  const switchTo =
+    switchTarget && update && !sameTarget(switchTarget, installedTarget(update))
+      ? switchTarget
+      : null
 
   // Alerts that apply wherever the operator is: an update, a version skew, a
   // robot held after a failed shutdown, and hardware still to identify. Not on
@@ -2332,6 +2382,7 @@ export default function ControlPanel() {
     hostOperations: operations,
     connected,
     mantis: hardwareProfile === "mantis",
+    teleopPage,
   }).map((entry) => {
     const hostMeta = operations.find((o) => o.id === entry.id) ?? null
     // The same robot check as the operation's checklist, for its next run:
@@ -2370,17 +2421,30 @@ export default function ControlPanel() {
     launcherItems.map((i) => i.entry),
     recentOperations()
   )
-  const currentEntry = catalogEntry(opId, meta)
+  const currentEntry = catalogEntry(opId, meta, teleopPage)
   // The app's own one-line summary leads the operation's screen; the host's
   // wording only for an operation the app doesn't know.
   const displayMeta =
     currentEntry.summary && currentEntry.summary !== meta.description
       ? { ...meta, description: currentEntry.summary }
       : meta
+  // Teleop's own screen (the Jog page on an older host). Mantis teleop
+  // drives only the grippers, so it keeps the plain operation screen.
+  const teleopWorkspace =
+    (opId === "teleop" && teleopPage && hardwareProfile !== "mantis") || opId === "jog"
+  // The robot the host drives, for the 3D views.
+  const hostRobot = settingsSnap
+    ? {
+        model: settingsSnap.robotModel ?? "classic",
+        gripper: parseGripper(settingsSnap.values["axol.gripper"]),
+        jelly: parseJellyDesign(settingsSnap.values["jelly.design"]),
+      }
+    : null
   const runningEntry = runningOp
     ? catalogEntry(
         runningOp,
-        operations.find((o) => o.id === runningOp)
+        operations.find((o) => o.id === runningOp),
+        teleopPage
       )
     : null
 
@@ -2569,7 +2633,9 @@ export default function ControlPanel() {
       <AppShell
         title={page[view].title}
         back={routeOp ? "/control/operations" : undefined}
-        wide={routeOp === "jog"}
+        wide={teleopWorkspace || opId === "sensors"}
+        // A live Teleop run uses the whole window for the 3D view and cameras.
+        full={teleopWorkspace && isLive && runningOp === opId}
         description={page[view].description}
         actions={runningChip}
         notices={view === "request-data" || view === "request-teleoperator" ? undefined : notices}
@@ -2632,7 +2698,7 @@ export default function ControlPanel() {
               version={update?.version ?? hostInfo?.version ?? null}
               update={update}
               updating={updating}
-              onSwitchChannel={(channel) => void handleUpdate(channel)}
+              onSwitchChannel={(target) => void handleUpdate(target)}
               onInstallBundle={() => void handleUpdate(undefined, true)}
               onUpdateStatus={applyUpdateStatus}
               onOpenSetup={() => setSetupOpen(true)}
@@ -2736,16 +2802,19 @@ export default function ControlPanel() {
               onStart={handleStart}
               onStop={handleStop}
               onEpisode={handleEpisode}
+              hostRobot={hostRobot}
               workspace={
-                opId === "jog" ? (
+                teleopWorkspace ? (
                   <Suspense
                     fallback={
                       <div className="flex items-center justify-center gap-2 py-16 text-sm text-white/45">
-                        <Loader2 className="size-4 animate-spin" /> Loading Jog…
+                        <Loader2 className="size-4 animate-spin" /> Loading {currentEntry.label}…
                       </div>
                     }
                   >
-                    <JogWorkspace
+                    <TeleopWorkspace
+                      headsetSupported={opId === "teleop"}
+                      sceneAvailable={sceneAvailable}
                       session={selectedLive ? effectiveStatus : null}
                       sim={
                         selectedLive
@@ -2753,15 +2822,27 @@ export default function ControlPanel() {
                           : isSimRun(meta, settings)
                       }
                       simRobot={simRobot}
-                      hostRobot={
-                        settingsSnap
-                          ? {
-                              model: settingsSnap.robotModel ?? "classic",
-                              gripper: parseGripper(settingsSnap.values["axol.gripper"]),
-                            }
-                          : null
-                      }
+                      hostRobot={hostRobot}
                       video={{ host: viewerHost, vrPort: hostInfo?.vrPort ?? 8000 }}
+                      jellyStatus={jelly}
+                      cameraSlots={teleopCameraSlots}
+                      battery={
+                        packsBattery(batteryPacks) ?? (jellySupported ? jellyBattery(jelly) : null)
+                      }
+                    />
+                  </Suspense>
+                ) : opId === "sensors" ? (
+                  <Suspense
+                    fallback={
+                      <div className="flex items-center justify-center gap-2 py-16 text-sm text-white/45">
+                        <Loader2 className="size-4 animate-spin" /> Loading Sensors…
+                      </div>
+                    }
+                  >
+                    <SensorsWorkspace
+                      robot={hostRobot}
+                      video={{ host: viewerHost, vrPort: hostInfo?.vrPort ?? 8000 }}
+                      cameras={runningStreamsCameras}
                     />
                   </Suspense>
                 ) : undefined
@@ -2804,6 +2885,7 @@ export default function ControlPanel() {
               robot={{
                 model: settingsSnap?.robotModel,
                 gripper: parseGripper(settingsSnap?.values["axol.gripper"]),
+                jelly: parseJellyDesign(settingsSnap?.values["jelly.design"]),
               }}
               liveDataset={policy?.dataset ?? null}
               episodesRecorded={policy?.episodesRecorded ?? null}

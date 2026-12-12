@@ -78,6 +78,30 @@ export type AxolPoseData = {
   r_stick_click?: boolean
   /** Right controller A held, in plain teleop only: the stow (box mode's, or tucking the arms with the parcel gripper). */
   stow?: boolean
+  /** What the headset draws (see `AxolViewMode`). Older headsets omit it. */
+  view?: AxolViewMode
+}
+
+/**
+ * What the headset draws while it streams controller poses: "full" (camera
+ * feeds, 3D scene and map) or "controllers" (the **Controllers only** toggle:
+ * poses keep streaming, but the feeds, scene and point clouds are closed, for
+ * a headset that sits on a stand off the operator's head).
+ */
+export type AxolViewMode = "full" | "controllers"
+
+/**
+ * What the teleop server offers next to the teleop socket, announced as
+ * `{"type":"scene","value":AxolSceneAnnounce}` on connect (and replayed on
+ * `session-config-request`). `scene` and `lidar` are socket paths on the VR
+ * port, or null when the robot has no depth cameras or no lidar. `nav` is
+ * true when the headset may drive to waypoints (a lidar and a saved map).
+ * An older server announces nothing: the headset hides these features.
+ */
+export type AxolSceneAnnounce = {
+  scene: string | null
+  lidar: string | null
+  nav: boolean
 }
 
 /** Re-engage behaviour (the `reengage` live setting): "clutch" — a re-engaging
@@ -102,6 +126,12 @@ export type AxolSettingDef = {
   max: number | null
   step: number | null
   unit: string
+  /** The section the control panel files it under ("Arms", "Haptics",
+   * "Box mode"). Absent from an older server: treat it as "Arms". */
+  group?: string
+  /** Key of a boolean setting this one only matters under; hidden while that
+   * setting is off. */
+  requires?: string | null
 }
 
 /**
@@ -123,7 +153,9 @@ export type AxolSettings = {
  * Live joint state the teleop server pushes ~20x/s as
  * `{"type":"joints","value":AxolJointState}` — drives the headset's live
  * robot model and the HUD's box-mode readout. `q` maps URDF joint names (e.g.
- * `left_s1_0`) to radians; grips are normalised 0 (closed) – 1 (open). `urdf`
+ * `left_s1_0`) to radians; grips are normalised 0 (closed) – 1 (open), and
+ * `grip_joints` holds the URDF joint values they put each gripper at (its
+ * fingers, or the parcel gripper's plate; empty from an older server). `urdf`
  * names this Axol's model under the server's `/urdf` mount and `lift` is
  * Jelly's lift height as a fraction of its travel (1 = fully raised; null
  * without a lift); both are null from an older server. `pair` is the gripper-pair geometry from
@@ -141,6 +173,7 @@ export type AxolJointState = {
   q: Record<string, number>
   l_grip: number
   r_grip: number
+  grip_joints: Record<string, number>
   engaged: boolean
   urdf: string | null
   lift: number | null

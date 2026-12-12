@@ -9,7 +9,14 @@ import numpy as np
 
 from ..robot.jelly import JellyConfig
 from ..robot.lift import JOG_SPEED
-from .sim import LIFT_FULL_TRAVEL_S, BaseSim, LiftSim, body_velocity
+from .sim import (
+    LIFT_FULL_TRAVEL_S,
+    BaseSim,
+    LiftSim,
+    body_velocity,
+    full_speed,
+    snap_to_axes,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -69,12 +76,21 @@ class SimBackend:
         self._left = np.asarray(left, dtype=np.float32).copy()
         self._right = np.asarray(right, dtype=np.float32).copy()
 
-    def drive(self, command: tuple[float, float, float, int] | None, dt: float) -> None:
+    def drive(
+        self,
+        command: tuple[float, float, float, int] | None,
+        dt: float,
+        *,
+        exact: bool = False,
+    ) -> None:
         if self.has_lift:
             # A lost source is the legs' jog deadman: they ramp to a stop.
             self.lift.step(0 if command is None else command[3], dt)
         if self.has_base:
-            self.base.step(None if command is None else command[:3], dt)
+            self.base.step(None if command is None else command[:3], dt, exact=exact)
+
+    def base_speed(self) -> tuple[float, float] | None:
+        return full_speed(self.base.config) if self.has_base else None
 
     def lift_state(self) -> dict[str, Any] | None:
         if not self.has_lift:
@@ -108,16 +124,23 @@ class HardwareBackend:
         self,
         axol: Any | None,
         jelly: Any | None,
+        *,
+        snap_deg: float = 0.0,
     ) -> None:
         """
         Args:
-            axol:  An unopened :class:`~almond_axol.robot.Axol`, or None to
-                   leave the arms alone.
-            jelly: An unenabled :class:`~almond_axol.robot.jelly.Jelly`, or
-                   None when this robot has no Jelly.
+            axol:     An unopened :class:`~almond_axol.robot.Axol`, or None to
+                      leave the arms alone.
+            jelly:    An unenabled :class:`~almond_axol.robot.jelly.Jelly`, or
+                      None when this robot has no Jelly.
+            snap_deg: Snap drive-control headings this close to an axis onto
+                      it. Jelly's own snap is fixed when it starts, so Jog
+                      opens it with the snap off and snaps here instead,
+                      which leaves navigation's headings exact.
         """
         self._axol = axol
         self._jelly = jelly
+        self._snap_deg = float(snap_deg)
         self._axol_open = False
         self._jelly_open = False
         self._rest = _rest_pose()
@@ -185,7 +208,13 @@ class HardwareBackend:
             right=right if axol.right is not None else None,
         )
 
-    def drive(self, command: tuple[float, float, float, int] | None, dt: float) -> None:
+    def drive(
+        self,
+        command: tuple[float, float, float, int] | None,
+        dt: float,
+        *,
+        exact: bool = False,
+    ) -> None:
         jelly = self._jelly
         if jelly is None or not self._jelly_open:
             return
@@ -193,6 +222,8 @@ class HardwareBackend:
             # A dead source sends nothing: Jelly's own command timeout then
             # stops the wheels and the lift, as it does for a lost headset.
             vx, vy, wz, lift = command
+            if not exact:
+                vx, vy = snap_to_axes(vx, vy, self._snap_deg)
             if not jelly.has_wheels:
                 vx = vy = wz = 0.0
             jelly.set_command(vx, vy, wz, lift if jelly.has_lift else 0)
@@ -205,6 +236,12 @@ class HardwareBackend:
                 y + float(bx * s + by * c) * dt,
                 float(np.remainder(yaw + bw * dt + np.pi, 2 * np.pi) - np.pi),
             ]
+
+    def base_speed(self) -> tuple[float, float] | None:
+        """Speed (m/s) and turn rate (rad/s) at a full command, with Jelly."""
+        if self._jelly is None:
+            return None
+        return full_speed(self._jelly.config)
 
     def lift_state(self) -> dict[str, Any] | None:
         if not self.has_lift:

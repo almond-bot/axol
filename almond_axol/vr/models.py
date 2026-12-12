@@ -213,6 +213,10 @@ class VRFrame(BaseModel):
             by the core on the frame it forwards to the IK worker. Session
             modes are switched out of band with ``{"type": "set", ...}``
             messages, not through frames.
+        view:    ``"full"`` while the headset is worn, or ``"controllers"``
+            while it is off the head and only the controllers drive (the
+            Teleop page then shows the robot). Older headset apps leave it
+            unset.
     """
 
     l_ee: VRPose
@@ -254,3 +258,4 @@ class VRFrame(BaseModel):
     arm_stow: bool = False
     box_leader: Literal["left", "right"] | None = None
     reengage: Literal["clutch", "ramp"] | None = None
+    view: Literal["full", "controllers"] = "full"

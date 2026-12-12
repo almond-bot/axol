@@ -64,6 +64,7 @@ meshes, see :func:`refit_classic_ik`)::
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import itertools
 import re
@@ -150,6 +151,9 @@ class Moving:
 _INF = np.inf
 _ALL = ((-_INF,) * 3, (_INF,) * 3)
 Split = tuple[tuple[float, ...], tuple[float, ...], str, str]
+# A mesh may be cut by several boxes: each vertex goes to the inside piece
+# of the first box holding it, and the rest to the last box's outside piece.
+Splits = tuple[Split, ...]
 
 # Collision body specs: a hull over pieces, a cylinder along a link axis over
 # pieces (``stroke``: include the fingers fully open).
@@ -161,8 +165,8 @@ class Body:
     """What an export mounts the shoulder bar on, and how it collides.
 
     Collision pieces: each export mesh feeds the piece named after its group,
-    unless ``splits`` splits it by a mesh-local box ``(lo, hi)`` into the
-    piece inside and the piece outside it. Each link gets two collision
+    unless ``splits`` splits it by mesh-local boxes ``(lo, hi)`` into the
+    piece inside each and the piece outside them all. Each link gets two collision
     sets: ``sim_hulls`` (one convex hull per part, for physics) and
     ``ik_hulls`` (a box or capsule per piece, for IK; see IK primitives).
     """
@@ -175,7 +179,7 @@ class Body:
     # Links world-aligned at the export root (the ground under the robot
     # when it stands on it).
     frame_links: tuple[str, ...]
-    splits: dict[str, Split]
+    splits: dict[str, Splits]
     # IK body parts besides s1 and head: link -> pieces (a shape each).
     ik_hulls: dict[str, tuple[str, ...]]
     # Physics: link -> its parts' hulls (each a tuple of pieces).
@@ -201,10 +205,65 @@ class Body:
     # The Jelly base drives in the plane: base_x / base_y / base_yaw joints
     # a simulator can drive.
     planar: bool = False
+    # How far (m) each wheel axle sits from the base centre along x and y,
+    # for bodies that share their marker link (the two Jellys): an export is
+    # the body whose wheels are within 5 mm of it.
+    wheel_offset: float | None = None
+    # The lift's travel per stage (m), for an export that leaves its lift
+    # stages unbounded (None: the export's limits).
+    lift_travel: float | None = None
+    # The lidar's optical origin, the origin of its point cloud: (parent
+    # link, xyz in m, rpy in rad) in the parent's frame. None: no lidar.
+    lidar: tuple[str, tuple[float, float, float], tuple[float, float, float]] | None = (
+        None
+    )
+
     # The lift's full travel (m) and full speed (m/s) at the torso, split
     # evenly over the stages. The export's stages must agree with the travel
     # (see check_lift). None keeps the export's travel and SIM_LIMITS' speed.
     lift_spec: tuple[float, float] | None = None
+    # How far (m) the torso sits above where the export puts it with the
+    # lift fully raised, measured on the robot. Split evenly over the stages,
+    # and the base and floor move down by it, so the torso root stays the
+    # world origin with every body joint at zero.
+    lift_rise: float = 0.0
+    # A planar base whose export root is not on the floor: build() drops the
+    # base's frame (and the lift's) to the floor under its wheels.
+    base_on_floor: bool = False
+
+    @property
+    def links(self) -> frozenset[str]:
+        """The bundled links this body adds below the torso."""
+        return frozenset(
+            (
+                *self.anchors.values(),
+                *self.extra_links,
+                *self.moving,
+                *self.frame_links,
+                *(("world",) if self.lift_links else ()),
+                *(("base_x_link", "base_y_link") if self.planar else ()),
+                *((FLOOR_LINK,) if self.floor else ()),
+                *((LIDAR_LINK,) if self.lidar else ()),
+            )
+        )
+
+    def matches(self, export: yourdfpy.URDF) -> bool:
+        """Whether ``export`` is this body's."""
+        if self.marker is None:
+            return True
+        if self.marker not in export.link_map:
+            return False
+        if self.wheel_offset is None:
+            return True
+        _zero(export)
+        return all(
+            np.allclose(
+                np.abs(export.get_transform(m.export_link, export.base_link)[:2, 3]),
+                self.wheel_offset,
+                atol=5e-3,
+            )
+            for m in self.moving.values()
+        )
 
 
 _TORSO_MASSES = {"s1": 3.0, "head": 0.3}
@@ -212,8 +271,21 @@ _TORSO_MASSES = {"s1": 3.0, "head": 0.3}
 # Jelly's lift at the torso: 672 mm of travel (its stroke, measured on a
 # Jelly from the floor to the top of the Axol mount plate: 590 mm fully
 # lowered, 1262 mm fully raised) at 40 mm/s, so each of its two stages
-# travels 336 mm at 20 mm/s.
+# travels 336 mm at 20 mm/s. Jelly's export (export 18) has the lift's real
+# height, so it needs no rise.
 JELLY_LIFT_SPEC = (0.672, 0.04)
+# The parcel Jelly's lift at the torso: 667 mm from 0 to 100 % as the lift
+# reports it, measured with a tape on a parcel Jelly (floor to the head
+# camera's lenses: 885 mm at 25 %, 1385 mm at 100 %; the head camera's floor
+# fit agrees at 75 %), at 40 mm/s. Each of its two stages travels 333.5 mm
+# at 20 mm/s.
+PARCEL_JELLY_LIFT_SPEC = (0.667, 0.04)
+# Fully raised, the lift holds the torso 74 mm higher than the parcel Jelly's
+# export, which stacks the column's three 345 mm sections end to end: the
+# head camera's lenses sit 1385 mm above the floor at 100 %, the export puts
+# them at 1311 mm. With the rise its model agrees with Jelly's export 18
+# within 10 mm (there the lenses sit 1395 mm above the floor fully raised).
+PARCEL_JELLY_LIFT_RISE = 0.074
 
 JELLY = Body(
     key="mobile",
@@ -243,18 +315,12 @@ JELLY = Body(
     #   deck.
     splits={
         "Jelly_Stage_3.stl": (
-            (-_INF, -_INF, 1.22),
-            (_INF,) * 3,
-            "lift_plate",
-            "column_top",
+            ((-_INF, -_INF, 1.22), (_INF,) * 3, "lift_plate", "column_top"),
         ),
         "Jelly_Base.stl": (
-            (-0.041, -0.073, 0.2),
-            (0.041, 0.073, _INF),
-            "column_stub",
-            "deck",
+            ((-0.041, -0.073, 0.2), (0.041, 0.073, _INF), "column_stub", "deck"),
         ),
-        "Jelly_Stage_2.stl": (*_ALL, "column_mid", ""),
+        "Jelly_Stage_2.stl": ((*_ALL, "column_mid", ""),),
     },
     # Each lift-column section rides its own stage. The deck stays on the
     # ground while the lift carries the arms down, so it is in reach with the
@@ -298,7 +364,88 @@ JELLY = Body(
         "the arms by the live lift height."
     ),
     planar=True,
+    wheel_offset=0.2158,
     lift_spec=JELLY_LIFT_SPEC,
+    base_on_floor=True,
+)
+
+# The parcel Jelly: a smaller base (500 mm square, wheels 183.5 mm from the
+# centre along x and y) on the same two-stage lift, with a housing on the
+# deck behind the column. Its export carries only the body and arms (no
+# head camera, the parallel gripper without wrist cameras); the shoulder bar,
+# head camera, arms and parcel grippers come from the parcel gripper's model
+# (see Variant.donor).
+PARCEL_JELLY = replace(
+    JELLY,
+    # Jelly's links and wheel joints (each wheel link carries the export joint
+    # that turns it). The lift's two posts: the export hangs the second one on
+    # a loop-closure chain off the base.
+    anchors={**JELLY.anchors, "jelly_stage_2": "lift_stage"},
+    # - The top 17 mm of the last lift stage is the plate the shoulder bar
+    #   bolts onto, as on Jelly.
+    # - The base mesh: the fixed bottom section of the lift column (80 x
+    #   144 mm, from the deck's top at 122 mm up to 472 mm), the housing
+    #   behind it (205 x 284 mm, up to 436 mm), the lidar's dome through the
+    #   front of the deck (51 mm across, 30 mm above it) and the deck below
+    #   them. The housing and the dome get their own pieces, so they do not
+    #   stretch the deck's shape up to their tops.
+    splits={
+        "Jelly_Stage_3.stl": (
+            ((-_INF, -_INF, 1.143), (_INF,) * 3, "lift_plate", "column_top"),
+        ),
+        "Jelly_Base.stl": (
+            ((-0.041, -0.073, 0.115), (0.041, 0.073, _INF), "column_stub", ""),
+            ((-_INF, -0.143, 0.115), (-0.044, 0.143, _INF), "rear", ""),
+            ((0.18, -0.03, 0.124), (_INF, 0.03, _INF), "lidar_dome", "deck"),
+        ),
+        "Jelly_Stage_2.stl": ((*_ALL, "column_mid", ""),),
+    },
+    # The housing and the dome stay on the ground with the deck, so they
+    # ride on the deck link (see JELLY).
+    ik_hulls={
+        "lift_plate": ("lift_plate",),
+        "base": ("column_top",),
+        "lift_stage": ("column_mid",),
+        "jelly": ("column_stub",),
+        "deck": ("deck", "rear", "lidar_dome"),
+    },
+    sim_hulls={
+        "lift_plate": (("lift_plate",),),
+        "base": (("column_top",),),
+        "lift_stage": (("column_mid",),),
+        "jelly": (("column_stub",), ("deck",), ("rear",), ("lidar_dome",)),
+    },
+    # The torso's masses come with the donor's links.
+    masses={k: v for k, v in JELLY.masses.items() if k not in _TORSO_MASSES},
+    title="Axol on the parcel Jelly mobile base",
+    note=(
+        "IK keeps the arms clear of the shoulder bar (s1), the head-camera "
+        "mount (head), the lift column's top plate (lift_plate) and its three "
+        "sections (base, lift_stage, jelly), and the deck with the housing "
+        "and the lidar dome on it (deck). It freezes the base and lift at "
+        "zero, the lift fully raised, and moves the parts the lift leaves "
+        "behind (the deck, its housing and dome, and the lower column) up to "
+        "the arms by the live lift height."
+    ),
+    wheel_offset=0.1835,
+    # The export leaves the stages unbounded; they are Jelly's.
+    lift_travel=PARCEL_JELLY_LIFT_SPEC[0] / 2,
+    lift_spec=PARCEL_JELLY_LIFT_SPEC,
+    lift_rise=PARCEL_JELLY_LIFT_RISE,
+    # Its export root is the jelly link, 10 mm below the floor under the
+    # wheels; the lidar's pose is in that frame.
+    base_on_floor=False,
+    # The Mid-360 at the front of the deck, centred, its dome through the
+    # deck plate, which tilts it 8 degrees front down. It sits turned 90
+    # degrees right on that plate (its +x to the right, +y forward): about
+    # the plate's normal, so the tilt stays front down and becomes a roll in
+    # its own frame. From the CAD, in the export root's frame (the jelly
+    # link): its optical origin sits 14 mm below the top of the dome.
+    lidar=(
+        "jelly",
+        (0.215231, 0.0, 0.163216),
+        (np.radians(-8.0), 0.0, np.radians(-90.0)),
+    ),
 )
 
 # Axol on its own: the shoulder bar and head, nothing below them.
@@ -334,7 +481,7 @@ OWL = Body(
     moving={},
     frame_links=(),
     # The foot plate (255 x 275 mm, 22 mm thick) at the bottom of the column.
-    splits={"Owl_Base.stl": ((-_INF, -_INF, -0.37), (_INF,) * 3, "base", "foot")},
+    splits={"Owl_Base.stl": (((-_INF, -_INF, -0.37), (_INF,) * 3, "base", "foot"),)},
     ik_hulls={"base": ("base",), "foot": ("foot",)},
     sim_hulls={"base": (("base",), ("foot",))},
     lift_joints=(),
@@ -366,16 +513,10 @@ OX_CART = Body(
     #   apart from the caster frame below it.
     splits={
         "Ox_Cart_Lift.stl": (
-            (-_INF, -_INF, 1.075),
-            (_INF,) * 3,
-            "lift_plate",
-            "column_top",
+            ((-_INF, -_INF, 1.075), (_INF,) * 3, "lift_plate", "column_top"),
         ),
         "Ox_Cart_Base.stl": (
-            (-0.09, -0.08, 0.23),
-            (0.09, 0.11, _INF),
-            "column_stub",
-            "cart_frame",
+            ((-0.09, -0.08, 0.23), (0.09, 0.11, _INF), "column_stub", "cart_frame"),
         ),
     },
     # IK freezes the lift fully raised: the column and the stub it rides on
@@ -402,7 +543,8 @@ OX_CART = Body(
         "toward the hands, which IK does not see."
     ),
 )
-BODIES = (JELLY, OX_CART, OWL, STANDALONE)  # matched in order; standalone last
+# Matched in order (Body.matches); standalone last.
+BODIES = (JELLY, PARCEL_JELLY, OX_CART, OWL, STANDALONE)
 
 
 # ZED X One S fisheye: where the camera's rays converge, along its optical
@@ -417,9 +559,21 @@ PROJECTION_CENTRE_Z = 0.010696
 # lens's "FOV" solid meet on its axis 7.2 mm behind the mid-plane of its
 # "Plastron v2" cover (the 22 x 22 x 1 mm part the export carries too).
 HEAD_PROJECTION_BEHIND_COVER = 0.007205
+# The wrist ZED X Nano (stereo) on the parcel Jelly's parcel grippers (no
+# other robot has one): its left lens's optical frame in the gripper's frame, as (xyz m, rpy rad). No CAD has the Nano mount,
+# so these are measured on a robot: both arms held at joint zero over the
+# parcel Jelly's deck, each Nano's depth fitted to the deck's model (median
+# residual 3 mm), and the jaw's outline in its image fixing where along the
+# deck it sits (the deck alone leaves that loose). The two come out mirror
+# images in x, as the grippers are; the tilt matches the One S mount's.
+NANO_WRIST_FRAMES: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {
+    "left": ((-0.0163, -0.0270, -0.0565), (2.6981, -0.1484, 3.1254)),
+    "right": ((0.0209, -0.0469, -0.0567), (2.7308, 0.1272, 3.1316)),
+}
 
 # Frame at the ground under the robot (the export's root).
 FLOOR_LINK = "floor"
+LIDAR_LINK = "lidar"
 
 # One model serves IK, the viewers and physics simulators.
 MODEL_NOTE = (
@@ -465,8 +619,7 @@ BODY_JOINTS_NOTE = {
     "mobile": (
         "the Jelly base in the plane (base_x, base_y, base_yaw about the "
         "Jelly centre, in the world frame), the lift (lift, 0 = fully raised, "
-        f"{JELLY_LIFT_SPEC[0] / 2:g} m = fully lowered, lowering each of the "
-        "two stages; lift_2 "
+        "{lift_lowered} m = fully lowered, lowering each of the two stages; lift_2 "
         "mimics it, so the torso lowers twice the lift value), the four "
         "wheels (continuous), "
     ),
@@ -480,9 +633,18 @@ SIM_BODY_NOTE = {
     ),
 }
 
+LIDAR_NOTE = (
+    "Lidar frame (lidar, Livox Mid-360): its optical origin, where its point "
+    "cloud is measured from, {heading}, {tilt}."
+)
 HEAD_CAMERA_NOTE = (
     "Head camera frames (head_camera_*_optical, ZED X Mini Wide): each lens's "
     "projection centre from Stereolabs' model, 7.2 mm behind its front cover."
+)
+NANO_CAMERA_NOTE = (
+    "Wrist camera frames (*_wrist_nano_left_optical, ZED X Nano): the left "
+    "lens, measured on a robot (the Nano mount has no CAD), see "
+    "NANO_WRIST_FRAMES. "
 )
 WRIST_CAMERA_NOTE = (
     "Wrist camera frames (*_wrist_camera_optical, ZED X One S fisheye): the "
@@ -531,6 +693,16 @@ class Variant:
     wrist_cameras: bool
     gripper_joints: str  # MODEL_NOTE's description of the gripper joints
     wrist_parts_note: str  # ... and of wrist_parts
+    # A generated URDF to take everything above the body from (the shoulder
+    # bar, head camera, arms and grippers, with their meshes, collision,
+    # masses and frames), for an export that lacks parts of them. The export
+    # then gives the body and the arms' joint limits. The arm links and
+    # frames are the classic ones in every generated URDF, so they carry
+    # over as they are.
+    donor: Path | None = None
+    # A ZED X Nano on each wrist (only the parcel gripper on the parcel
+    # Jelly): adds the measured NANO_WRIST_FRAMES.
+    nano_wrists: bool = False
 
     @property
     def all_anchors(self) -> dict[str, str]:
@@ -654,7 +826,30 @@ def _mount(body: Body) -> Variant:
     )
 
 
-VARIANTS = (PARALLEL, PARCEL, *(_mount(b) for b in (STANDALONE, OWL, OX_CART)))
+# The parcel gripper on the parcel Jelly. Its export has the parallel gripper
+# without wrist cameras and no head camera, so it takes everything above the
+# body from the parcel gripper's model on Jelly. Only this robot has a ZED X
+# Nano on each wrist (NANO_WRIST_FRAMES).
+PARCEL_ON_PARCEL_JELLY = replace(
+    PARCEL,
+    body=PARCEL_JELLY,
+    marker="gripper_base",
+    anchors={},
+    moving={},
+    output=URDF_DIR / "axol_parcel_jelly.urdf",
+    mesh_subdir="meshes/parcel_jelly",
+    share_subdir=None,
+    donor=PARCEL.output,
+    nano_wrists=True,
+)
+
+
+VARIANTS = (
+    PARALLEL,
+    PARCEL,
+    PARCEL_ON_PARCEL_JELLY,
+    *(_mount(b) for b in (STANDALONE, OWL, OX_CART)),
+)
 
 
 # How far each finger slides from closed to fully open (m): half the
@@ -822,7 +1017,9 @@ def _raised_zero(path: Path, names: tuple[str, ...]) -> yourdfpy.URDF:
     to the stroke's raised end (its lower limit: the stages lower along -z),
     and every stage takes the one limited stage's range, from 0. Onshape's
     loop-closure helpers (massless links on their own sliders, closing the
-    mechanism) are dropped: nothing in the model hangs off them.
+    mechanism) are dropped when nothing in the model hangs off them. The
+    parcel Jelly's export hangs its second lift post on one, so a helper
+    with a real link below it stays.
     """
     root = ET.parse(path).getroot()
     stages = [j for j in root.findall("joint") if j.get("name") in names]
@@ -853,6 +1050,12 @@ def _raised_zero(path: Path, names: tuple[str, ...]) -> yourdfpy.URDF:
         for ln in root.findall("link")
         if "loop_closure" in ln.get("name")
     }
+    edges = [
+        (j.find("parent").get("link"), j.find("child").get("link"))
+        for j in root.findall("joint")
+    ]
+    while kept := {p for p, c in edges if p in closures and c not in closures}:
+        closures -= kept
     for el in list(root):
         if (el.tag == "link" and el.get("name") in closures) or (
             el.tag == "joint" and el.find("child").get("link") in closures
@@ -865,14 +1068,19 @@ def _raised_zero(path: Path, names: tuple[str, ...]) -> yourdfpy.URDF:
     )
 
 
-def check_lift(export: yourdfpy.URDF, names: tuple[str, ...]) -> float:
+def check_lift(
+    export: yourdfpy.URDF, names: tuple[str, ...], travel_override: float | None
+) -> float:
     """The export's lift stages: same travel, each lowering along -z from 0
-    (fully raised). Returns the travel per stage (0 without a lift)."""
+    (fully raised). Returns the travel per stage (0 without a lift):
+    ``travel_override`` if given (Body.lift_travel), else the export's."""
     if not names:
         return 0.0
     stages = [export.joint_map[n] for n in names]
     travel = {round(float(j.limit.upper), 6) for j in stages}
-    if len(travel) != 1 or any(abs(float(j.limit.lower)) > 1e-6 for j in stages):
+    if travel_override is not None:
+        travel = {travel_override}
+    elif len(travel) != 1 or any(abs(float(j.limit.lower)) > 1e-6 for j in stages):
         raise SystemExit(f"lift stages differ: {travel}")
     _zero(export)
     for j in stages:
@@ -883,8 +1091,9 @@ def check_lift(export: yourdfpy.URDF, names: tuple[str, ...]) -> float:
         )
         if not np.allclose(axis, [0, 0, -1], atol=1e-6):
             raise SystemExit(f"{j.name} does not lower along -z: {axis}")
-    print(f"lift: {len(stages)} stage(s) of {travel.pop():.3f} m, 0 = fully raised")
-    return float(stages[0].limit.upper)
+    per_stage = travel.pop()
+    print(f"lift: {len(stages)} stage(s) of {per_stage:.3f} m, 0 = fully raised")
+    return float(per_stage)
 
 
 def export_limits(
@@ -1112,6 +1321,8 @@ def build_meshes(
         target = owner.get(link_name)
         if target is None:
             continue
+        if variant.donor is not None and target not in variant.body.links:
+            continue  # the donor's
         in_target = np.linalg.inv(frames(target)) @ frames.tf
         for vis in link.visuals:
             mesh = _mesh(export_dir, vis.geometry.mesh.filename)
@@ -1121,14 +1332,18 @@ def build_meshes(
             in_root[link_name].append(
                 trimesh.transform_points(mesh.vertices, frames.tf @ pose @ origin)
             )
-            split = variant.body.splits.get(Path(vis.geometry.mesh.filename).name)
-            if split is None:
+            splits = variant.body.splits.get(Path(vis.geometry.mesh.filename).name)
+            if splits is None:
                 add(target, target, placed.vertices)
             else:
-                lo, hi, inside_piece, outside_piece = split
-                inside = np.all((mesh.vertices >= lo) & (mesh.vertices <= hi), axis=1)
-                add(inside_piece, target, placed.vertices[inside])
-                add(outside_piece, target, placed.vertices[~inside])
+                rest = np.ones(len(mesh.vertices), dtype=bool)
+                for lo, hi, inside_piece, _ in splits:
+                    inside = rest & np.all(
+                        (mesh.vertices >= lo) & (mesh.vertices <= hi), axis=1
+                    )
+                    add(inside_piece, target, placed.vertices[inside])
+                    rest &= ~inside
+                add(splits[-1][3], target, placed.vertices[rest])
             if np.linalg.norm(mesh.extents) * 1e3 < min_part:
                 continue
             rgba = (0.6, 0.6, 0.6, 1.0)
@@ -1225,10 +1440,21 @@ def camera_frames(
       camera, +x from the left lens to the right one (the ZED convention:
       the right camera sits at +x of the left). The two covers are checked
       to be the 50 mm baseline apart.
+    - Parcel gripper's wrist ZED X Nano: the left lens's frame, measured
+      (``NANO_WRIST_FRAMES``), as ``<side>_wrist_nano_left_optical``.
 
-    The wrist frames only for a gripper with wrist cameras.
+    The One S and head frames only for a variant without a donor (one with a
+    donor takes them from it); the Nano frames only for a variant with
+    ``nano_wrists``.
     """
     out: dict[str, tuple[str, np.ndarray]] = {}
+    if frames.variant.nano_wrists:
+        for side, (xyz, rpy) in NANO_WRIST_FRAMES.items():
+            pose = trimesh.transformations.euler_matrix(*rpy, axes="sxyz")
+            pose[:3, 3] = xyz
+            out[f"{side}_wrist_nano_left_optical"] = (f"{side}_gripper", pose)
+    if frames.variant.donor is not None:
+        return out
     wrists = (
         (
             "camera_component___seal___zed_x_one",
@@ -1615,6 +1841,24 @@ def collision_plan(kind: str, col: Collision) -> dict[str, list[Spec]]:
         side: tuple(n for n in variant.moving if n.startswith(f"{side}_"))
         for side in ("left", "right")
     }
+    if variant.donor is not None:
+        # Only the body's: everything above it is the donor's.
+        if kind == "ik":
+            return ik_primitive_plan(
+                body.ik_hulls,
+                (),
+                lambda link, pieces: [
+                    trimesh.PointCloud(col.points(link, pieces)).convex_hull
+                ],
+                col.frames,
+            )
+        plan = {
+            link: [col.hull(link, pieces) for pieces in parts]
+            for link, parts in body.sim_hulls.items()
+        }
+        for wheel in body.moving:
+            plan[wheel] = [col.hull(wheel, (wheel,))]
+        return plan
     if kind == "ik":
         plan = ik_primitive_plan(
             *variant_ik_parts(variant),
@@ -1691,7 +1935,11 @@ def sim_inertials(
 
     out: dict[str, tuple[float, np.ndarray, np.ndarray]] = {}
     cfg = AxolConfig()
-    for side, arm in (("left", cfg.left), ("right", cfg.right)):
+    # A variant with a donor takes the arms' from it.
+    arms = (
+        () if col.frames.variant.donor else (("left", cfg.left), ("right", cfg.right))
+    )
+    for side, arm in arms:
         is_left = side == "left"
         for joint in ARM_JOINTS:
             body = urdf_body_name(joint, is_left=is_left)
@@ -1844,17 +2092,60 @@ def _inertial(element: ET.Element, mass: float, com: np.ndarray, tensor) -> None
 _VIRTUAL_MASS = 0.01
 
 
+def _lidar_note(body: Body) -> str:
+    """The header's sentence on the body's lidar frame: which way its +x
+    faces seen from above, and how far its +z leans off vertical."""
+    rot = trimesh.transformations.euler_matrix(*body.lidar[2], axes="sxyz")[:3, :3]
+    x_axis, z_axis = rot[:, 0], rot[:, 2]
+    yaw = round(float(np.degrees(np.arctan2(x_axis[1], x_axis[0]))), 3)
+    axes = {
+        0.0: "(+x forward, +y left, +z up)",
+        -90.0: "turned 90 degrees right (+x right, +y forward, +z up)",
+        90.0: "turned 90 degrees left (+x left, +y back, +z up)",
+        180.0: "turned around (+x back, +y right, +z up)",
+        -180.0: "turned around (+x back, +y right, +z up)",
+    }
+    heading = axes.get(
+        yaw, f"turned {abs(yaw):g} degrees {'left' if yaw > 0 else 'right'} (+z up)"
+    )
+    lean = float(np.degrees(np.arccos(np.clip(z_axis[2], -1.0, 1.0))))
+    if lean < 1e-6:
+        tilt = "level"
+    else:
+        # Which way the top leans, in the parent's frame.
+        fwd, left = float(z_axis[0]), float(z_axis[1])
+        if abs(left) < 1e-9:
+            side = "front down" if fwd > 0 else "front up"
+        elif abs(fwd) < 1e-9:
+            side = "left side down" if left > 0 else "right side down"
+        else:
+            side = f"toward {np.degrees(np.arctan2(left, fwd)):.0f} degrees"
+        tilt = f"tilted {round(lean, 3):g} degrees {side}"
+    return LIDAR_NOTE.format(heading=heading, tilt=tilt)
+
+
 def _header(variant: Variant) -> str:
     """The generated file's header comment."""
     body = variant.body
     gripper = (
         "With the parcel gripper (AxolConfig.gripper = parcel): a fixed jaw "
-        "and a plate hinged on it, no wrist cameras. "
+        "and a plate hinged on it, "
+        + (
+            "a ZED X Nano on each wrist. "
+            if variant.nano_wrists
+            else "no wrist cameras. "
+        )
         if variant.gripper == "parcel"
         else ""
     )
     model_note = MODEL_NOTE.format(
-        body_joints=BODY_JOINTS_NOTE.get(body.key, ""),
+        body_joints=BODY_JOINTS_NOTE.get(body.key, "").format(
+            lift_lowered=(
+                f"{body.lift_spec[0] / len(body.lift_joints):g}"
+                if body.lift_spec
+                else ""
+            )
+        ),
         gripper_joints=variant.gripper_joints,
         ik=" ".join(
             (
@@ -1866,17 +2157,30 @@ def _header(variant: Variant) -> str:
         wrist_parts=variant.wrist_parts_note,
         sim=SIM_BODY_NOTE.get(body.key, ""),
     )
+    donor = (
+        f"The body is the export's; the shoulder bar, head camera, arms and "
+        f"grippers (meshes, collision, masses and frames) are "
+        f"{variant.donor.name}'s, since the export lacks some of them. "
+        if variant.donor is not None
+        else ""
+    )
     note = (
         f"{body.title}. GENERATED by scripts/build_urdfs.py "
         "from the Onshape export; do not edit by hand. "
         + gripper
+        + donor
         + "Arm links, joints and "
         "joint frames are the classic axol.urdf's, so FK and gravity "
         "compensation match it exactly; joint limits and meshes are the "
         "export's. "
         + model_note
         + " "
-        + (WRIST_CAMERA_NOTE if variant.wrist_cameras else HEAD_CAMERA_NOTE)
+        + (
+            WRIST_CAMERA_NOTE
+            if variant.wrist_cameras
+            else (NANO_CAMERA_NOTE if variant.nano_wrists else "") + HEAD_CAMERA_NOTE
+        )
+        + (" " + _lidar_note(body) if body.lidar is not None else "")
     )
     header = "<!-- " + textwrap.fill(note, 76, subsequent_indent="     ") + "\n-->\n"
     return header
@@ -1916,16 +2220,27 @@ def write_urdf(
         link(name)
     for name, (parent, pose) in cameras.items():
         _joint(robot, f"{name}_0", "fixed", parent, name, pose)
+    if body.lidar is not None:
+        parent, xyz, rpy = body.lidar
+        pose = trimesh.transformations.euler_matrix(*rpy, axes="sxyz")
+        pose[:3, 3] = xyz
+        link(LIDAR_LINK)
+        _joint(robot, f"{LIDAR_LINK}_0", "fixed", parent, LIDAR_LINK, pose)
 
     # A body the torso rides on: world -> (planar base ->) the body's base
     # link -> lift stages -> the torso root (the classic tree). At every
     # body joint's zero, "root" is the world origin.
     if body.lift_links:
         base_link = body.lift_links[0]
+        # The base and the floor sit the measured rise lower under the torso
+        # than the export has them (Body.lift_rise).
+        lowered = np.array([0.0, 0.0, body.lift_rise])
         link("world")
         if frames.floor is not None:
             link(FLOOR_LINK)
-            _joint(robot, f"{FLOOR_LINK}_0", "fixed", "world", FLOOR_LINK, frames.floor)
+            floor = frames.floor.copy()
+            floor[:3, 3] -= lowered
+            _joint(robot, f"{FLOOR_LINK}_0", "fixed", "world", FLOOR_LINK, floor)
         if body.planar:
             for name in ("base_x_link", "base_y_link"):
                 link(name)
@@ -1937,7 +2252,7 @@ def write_urdf(
                 "prismatic",
                 "world",
                 "base_x_link",
-                _translation(centre),
+                _translation(centre - lowered),
                 np.array([1.0, 0, 0]),
                 travel,
                 effort_velocity=planar,
@@ -1971,9 +2286,11 @@ def write_urdf(
                 "fixed",
                 "world",
                 base_link,
-                _translation(centre),
+                _translation(centre - lowered),
             )
         stages = list(zip(body.lift_links, body.lift_links[1:]))
+        # Each stage rises its share of the measured rise (Body.lift_rise).
+        rise = np.array([0.0, 0.0, body.lift_rise / len(stages)])
         for k, (parent, child) in enumerate(stages):
             _joint(
                 robot,
@@ -1981,7 +2298,7 @@ def write_urdf(
                 "prismatic",
                 parent,
                 child,
-                _translation(-centre) if child == "root" else None,
+                _translation(-centre + rise) if child == "root" else _translation(rise),
                 np.array([0, 0, -1.0]),
                 (0.0, lift_travel),
                 mimic="lift" if k else None,
@@ -2063,6 +2380,8 @@ def write_urdf(
         # Not URDF: importers ignore it; IK collides these instead.
         for spec in ik_plan.get(name, []):
             _collision(element, "ik_collision", spec)
+    if variant.donor is not None:
+        graft(robot, links, variant)
     for joint in robot.findall("joint"):
         lim = limits.get(joint.get("name", ""))
         if lim is not None:
@@ -2091,6 +2410,32 @@ def write_urdf(
     print(f"wrote {out_path.relative_to(REPO)}")
 
 
+def graft(robot: ET.Element, links: dict[str, ET.Element], variant: Variant) -> None:
+    """Fill every link above the body from ``variant.donor``: its visuals,
+    collision, IK shapes and mass, and the links and joints only the donor
+    has (the grippers' plates, the head camera's frames)."""
+    donor = ET.parse(variant.donor).getroot()
+    body = variant.body.links
+    children = {j.find("child").get("link") for j in robot.findall("joint")}
+    for theirs in donor.findall("link"):
+        name = theirs.get("name")
+        if name in body:
+            continue
+        if name not in links:
+            links[name] = ET.SubElement(robot, "link", name=name)
+        ours = links[name]
+        for tag in ("visual", "collision", "ik_collision", "inertial"):
+            for el in ours.findall(tag):
+                ours.remove(el)
+        for el in theirs:
+            ours.append(copy.deepcopy(el))
+    for joint in donor.findall("joint"):
+        child = joint.find("child").get("link")
+        if child not in body and child not in children:
+            robot.append(copy.deepcopy(joint))
+    print(f"took the links above the body from {variant.donor.name}")
+
+
 def _lowest(export: yourdfpy.URDF, export_dir: Path, frames: Frames) -> float:
     """The body's lowest point (its wheels' bottoms) in the classic root
     frame, every joint at zero."""
@@ -2117,7 +2462,7 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
         raise SystemExit(f"expected one URDF under {export_dir / 'urdf'}")
     classic = _load(CLASSIC_URDF)
     export = _load(urdfs[0])
-    body = next(b for b in BODIES if b.marker is None or b.marker in export.link_map)
+    body = next(b for b in BODIES if b.matches(export))
     if body.lift_joints:
         export = _raised_zero(urdfs[0], body.lift_joints)
     found = [v for v in VARIANTS if v.body is body and v.marker in export.link_map]
@@ -2127,7 +2472,7 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
     print(f"== {export_dir} ({body.title}, {variant.gripper} gripper)")
     tf, sg = align(classic, export)
     check_equivalent(classic, export, tf, sg, variant)
-    lift_travel = check_lift(export, body.lift_joints)
+    lift_travel = check_lift(export, body.lift_joints, body.lift_travel)
     lift_velocity = SIM_LIMITS["lift"][1]
     if body.lift_spec is not None:
         stages = len(body.lift_joints)
@@ -2152,7 +2497,7 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
         )
         print(f"  {name:12s} [{lo:+.4f}, {hi:+.4f}]{mark}")
     frames = Frames(classic, export, tf, variant)
-    if body.planar:
+    if body.base_on_floor:
         # The base's frame (and the lift's) sits on the floor it drives on,
         # under the wheels, wherever the export puts its root.
         frames.jelly_center[2] = _lowest(export, export_dir, frames)

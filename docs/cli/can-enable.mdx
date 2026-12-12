@@ -11,7 +11,7 @@ axol can.enable --channels can0      # one non-hub adapter
 axol can.enable --channels can0 can1 # two adapters / channels
 ```
 
-With no flags, `can.enable` brings up every interface `can.setup` configured: the arms, Mantis, and [Jelly](/guides/vr-interface#jelly)'s wheel and lift buses. It skips any adapter that is unplugged. [`axol teleop`](/cli/teleop) also brings up Jelly's interfaces when it starts.
+With no flags, `can.enable` brings up every interface `can.setup` configured: the arms, Mantis, and [Jelly](/guides/vr-interface#jelly)'s wheel and lift buses. That includes arms on the computer's own CAN interfaces. It skips any adapter that is unplugged. [`axol teleop`](/cli/teleop) also brings up Jelly's interfaces when it starts.
 
 ## Adapters other than the Axol Hub
 

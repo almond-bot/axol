@@ -1,15 +1,15 @@
 ---
 title: "web.install"
-description: "Build the control panel and VR interface on a computer that runs the main channel."
+description: "Build the control panel and VR interface on a computer that runs the main or a branch channel."
 ---
 
-Builds the control panel and VR interface, so [`axol serve`](/cli/serve) can host them on a computer that runs the **Main** [channel](/guides/control-panel#channel). [`axol provision`](/cli/provision) runs it for you, including after each update. Run it yourself to rebuild:
+Builds the control panel and VR interface, so [`axol serve`](/cli/serve) can host them on a computer that runs the **Main** or **Branch** [channel](/guides/control-panel#channel). [`axol provision`](/cli/provision) runs it for you, including after each update. Run it yourself to rebuild:
 
 ```bash
 axol web.install
 ```
 
-Each release comes with the control panel built in, so on the **Release** channel this command does nothing. The **Main** channel installs code that has no release yet, so the computer builds the control panel itself.
+Each release comes with the control panel built in, so on the **Release** channel this command does nothing. The **Main** and **Branch** channels install code that has no release yet, so the computer builds the control panel itself.
 
 ## What it does
 

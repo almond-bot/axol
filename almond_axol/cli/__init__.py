@@ -36,6 +36,10 @@ from .can import setup as can_setup
 from .gst import build_zed as gst_build_zed
 from .gst import install as gst_install
 from .jetson import setup as jetson_setup
+from .lidar import info as lidar_info
+from .lidar import record as lidar_record
+from .lidar import setup as lidar_setup
+from .lidar import view as lidar_view
 from .lift import goto as lift_goto
 from .lift import home as lift_home
 from .lift import update as lift_update
@@ -48,6 +52,10 @@ from .motor import info as motor_info
 from .motor import restore_config as motor_restore_config
 from .motor import set_can_id, set_zero_pos
 from .motor import set_config as motor_set_config
+from .nav import history as nav_history
+from .nav import map as nav_map
+from .nav import run as nav_run
+from .nav import waypoint as nav_waypoint
 from .tune import a4 as tune_a4
 from .tune import breakaway, friction, pid, repeatability
 from .tune import factory as tune_factory
@@ -55,8 +63,10 @@ from .tune import filter as tune_filter
 from .tune import gravity as tune_gravity
 from .tune import motion as tune_motion
 from .tune import tf as tune_tf
+from .zed import depth_model as zed_depth_model
 from .zed import driver as zed_driver
 from .zed import install as zed_install
+from .zed import sdk as zed_sdk
 
 # Commands that parse their config with draccus instead of argparse. Their
 # dotted ``--section.field`` overrides aren't compatible with argparse
@@ -111,7 +121,10 @@ _DIAG_ALIASES: dict[str, str] = {
 }
 
 _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
-    "teleop": ("teleop", "Run a VR teleoperation session."),
+    "teleop": (
+        "teleop",
+        "Drive Axol from the control panel's Teleop page or a VR headset.",
+    ),
     "gravity-comp": ("gravity_comp", "Hold the Axol in gravity-compensation mode."),
     "calibration.cameras": (
         "calibration_cameras",
@@ -121,7 +134,8 @@ _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
         "waypoints",
         "Teach waypoints by hand, then replay them as straight-line moves.",
     ),
-    "jog": ("jog", "Jog the arms, lift and base from the control panel."),
+    "jog": ("jog", "Run Teleop (use `axol teleop`)."),
+    "sensors": ("sensors", "Stream the cameras to the control panel's Sensors page."),
     "collect-data": ("collect_data", "Record teleoperation episodes."),
     "collect-dagger": (
         "collect_dagger",
@@ -186,6 +200,14 @@ def build_parser() -> argparse.ArgumentParser:
     lift_home.add_parser(subparsers)
     lift_goto.add_parser(subparsers)
     lift_update.add_parser(subparsers)
+    lidar_setup.add_parser(subparsers)
+    lidar_info.add_parser(subparsers)
+    lidar_view.add_parser(subparsers)
+    lidar_record.add_parser(subparsers)
+    nav_map.add_parser(subparsers)
+    nav_history.add_parser(subparsers)
+    nav_run.add_parser(subparsers)
+    nav_waypoint.add_parser(subparsers)
     safety_cmd.add_parser(subparsers)
     battery_cmd.add_parser(subparsers)
     safety_update_cmd.add_parser(subparsers)
@@ -201,6 +223,8 @@ def build_parser() -> argparse.ArgumentParser:
     motor_burn_in.add_parser(subparsers)
     zed_install.add_parser(subparsers)
     zed_driver.add_parser(subparsers)
+    zed_sdk.add_parser(subparsers)
+    zed_depth_model.add_parser(subparsers)
     gst_install.add_parser(subparsers)
     gst_build_zed.add_parser(subparsers)
     rt_install.add_parser(subparsers)

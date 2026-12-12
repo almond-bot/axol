@@ -40,6 +40,8 @@ export interface CommandSpec {
   category: string
   simCapable: boolean
   requiresHardware: boolean
+  /** Needs the motors' CAN bus (false for a camera-only operation). Older hosts omit it. */
+  usesCanBus?: boolean
   available: boolean
   error: string | null
   schema: SchemaNode[]
@@ -222,9 +224,16 @@ export type UpdateState = "idle" | "updating" | "error"
 
 /**
  * Where the robot software comes from: the latest release (PyPI, the
- * installer's default) or the head of the main branch.
+ * installer's default), the head of the main branch, or the head of another
+ * branch.
  */
-export type UpdateChannel = "release" | "main"
+export type UpdateChannel = "release" | "main" | "branch"
+
+/** A channel to switch to; `branch` names the branch on the branch channel. */
+export interface UpdateTarget {
+  channel: UpdateChannel
+  branch?: string | null
+}
 
 /** Current step while an update is applying; null when not updating. */
 export type UpdatePhase = "upgrading" | "provisioning" | "restarting" | "rebooting"
@@ -234,14 +243,21 @@ export interface UpdateStatus {
   enabled: boolean
   /** The channel the install follows. Absent on older hosts (release only). */
   channel?: UpdateChannel
+  /** The branch a main or branch install tracks; null on release. Absent on older hosts. */
+  branch?: string | null
   /** Installed release version, e.g. "0.1.2". */
   version: string | null
   /** Installed git commit; null for a PyPI release install. Absent on older hosts. */
   commit?: string | null
   /** Latest release version (highest vX.Y.Z tag), or null until first resolved/offline. */
   remoteVersion: string | null
-  /** Head commit of main, or null until first resolved/offline. Absent on older hosts. */
+  /**
+   * Head commit of the tracked branch (main on a release install), or null
+   * until first resolved/offline. Absent on older hosts.
+   */
   remoteCommit?: string | null
+  /** Head commit of main, or null until first resolved/offline. Absent on older hosts. */
+  mainCommit?: string | null
   /**
    * Newer code exists on the installed channel: a higher release version, or
    * (on main) a different head commit.
@@ -255,6 +271,8 @@ export interface UpdateStatus {
    * `channel` during a channel switch. Null otherwise. Absent on older hosts.
    */
   target?: UpdateChannel | null
+  /** The branch being installed when `target` is "branch". Absent on older hosts. */
+  targetBranch?: string | null
   /** Step while state is "updating" (upgrading/provisioning/restarting/rebooting); else null. */
   phase: UpdatePhase | null
   /** Last update failure, surfaced to the operator; null otherwise. */
@@ -375,17 +393,28 @@ export async function fetchUpdateStatus(force = false): Promise<UpdateStatus> {
 
 /**
  * Trigger the on-demand upgrade; the server restarts onto new code when idle.
- * Pass `channel` to switch between the latest release and main.
+ * Pass `target` to switch to the latest release, main or another branch.
  */
-export async function startUpdate(channel?: UpdateChannel): Promise<{ started: boolean }> {
+export async function startUpdate(target?: UpdateTarget): Promise<{ started: boolean }> {
+  const body = target
+    ? { channel: target.channel, ...(target.channel === "branch" ? { branch: target.branch } : {}) }
+    : null
   return json(
     await fetch(apiUrl("/api/update/start"), {
       method: "POST",
-      ...(channel
-        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel }) }
+      ...(body
+        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
         : {}),
     })
   )
+}
+
+/** Branches the software can switch to, main first. */
+export async function fetchUpdateBranches(refresh = false): Promise<string[]> {
+  const res = await json<{ branches: string[] }>(
+    await fetch(apiUrl(`/api/update/branches${refresh ? "?refresh=1" : ""}`))
+  )
+  return res.branches
 }
 
 /**
@@ -1643,7 +1672,13 @@ export interface CameraSpec {
   record?: Partial<Record<CameraSlot, BranchSel>>
   /** @deprecated legacy single resolution; read as `stream_resolution`. */
   resolution?: string
+  /** Neural depth model for Teleop's 3D scene, by camera role. A ZED SDK
+   *  mode (`"NEURAL_PLUS"`), or `"auto"` / unset for the computer's default. */
+  depth_models?: Partial<Record<DepthRole, string>>
 }
+
+/** Camera roles a depth model is picked for. */
+export type DepthRole = "head" | "wrist"
 
 /**
  * How long the reachability probe waits before declaring the host absent.
@@ -2049,14 +2084,30 @@ export function parseGripper(value: unknown): GripperType {
     : "parallel"
 }
 
+/** Which Jelly the mobile Axol rides on (the `jelly.design` setting): the
+ * standard Jelly, or the smaller parcel Jelly. */
+export type JellyDesign = "standard" | "parcel"
+
+/** A `jelly.design` value, standard when unset or unknown. */
+export function parseJellyDesign(value: unknown): JellyDesign {
+  return value === "parcel" ? "parcel" : "standard"
+}
+
 /**
  * URL of an Axol version's URDF (meshes resolve relative to it via /api/urdf/…).
- * The mobile Axol has one per gripper; the classic one shows the parallel
- * gripper for either.
+ * The mobile Axol has one per gripper on the standard Jelly, and one for the
+ * parcel Jelly (showing the parcel gripper, whichever gripper is fitted); the
+ * other versions show the
+ * parallel gripper for either.
  */
-export function urdfUrl(model: AxolModel = "classic", gripper: GripperType = "parallel"): string {
-  const file =
-    model === "mobile" && gripper === "parcel" ? "axol_jelly_parcel.urdf" : URDF_FILES[model]
+export function urdfUrl(
+  model: AxolModel = "classic",
+  gripper: GripperType = "parallel",
+  jelly: JellyDesign = "standard"
+): string {
+  let file = URDF_FILES[model]
+  if (model === "mobile" && jelly === "parcel") file = "axol_parcel_jelly.urdf"
+  else if (model === "mobile" && gripper === "parcel") file = "axol_jelly_parcel.urdf"
   return apiUrl(`/api/urdf/${file}`)
 }
 
@@ -2333,8 +2384,8 @@ export interface OperationMeta {
 export const OPERATIONS: OperationMeta[] = [
   {
     id: "teleop",
-    label: "Teleoperation",
-    description: "Drive Axol from a VR headset. Mantis works with Quest or Lighthouse tracking.",
+    label: "Teleop",
+    description: "Drive Axol from this page, or connect a VR headset.",
     fields: ["sim"],
     suggestedFields: [],
     strictFields: [],
@@ -2445,9 +2496,10 @@ export function operationsFromCommands(specs: CommandSpec[]): OperationMeta[] {
     fields: s.perRunFields ?? [],
     suggestedFields: s.suggestedFields ?? [],
     strictFields: s.strictFields ?? [],
-    // Every in-process operation drives the arms; only a sim run doesn't, and
-    // that's decided per run from simFlag.
-    requiresRobot: true,
+    // Every in-process operation drives the arms, except one that leaves the
+    // motors' bus alone (Sensors streams only the cameras). A sim run doesn't
+    // either, and that's decided per run from simFlag.
+    requiresRobot: s.usesCanBus !== false,
     requiresCameras: Boolean(s.requiresCameras),
     simCapable: s.simCapable,
     simFlag: s.simFlag ?? null,

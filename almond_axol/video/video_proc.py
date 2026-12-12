@@ -32,14 +32,25 @@ import logging
 import multiprocessing
 import multiprocessing.connection
 import os
+import signal
 import threading
 import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..scene.types import DepthSourceSpec
+    from .camera_watch import CameraWatch
 
 _logger = logging.getLogger(__name__)
 
 # How long the relay subprocess may take to open every camera and report
 # readiness (each camera takes a few seconds to start streaming).
 _READY_TIMEOUT_S = 60.0
+# Delays before each attempt to start a new relay after one exited (s); the
+# last one repeats. The first leaves nvargus-daemon time to come back when
+# zed_x_daemon restarted it.
+_RESTART_BACKOFF_S = (2.0, 5.0, 15.0, 30.0)
 
 _REQUEST_TIMEOUT_S = 15.0
 # ``Future.cancel()`` cannot stop a function already running in an executor.
@@ -47,6 +58,20 @@ _REQUEST_TIMEOUT_S = 15.0
 # cooperatively release the signaling lock well inside VRTeleop's 5 s teardown
 # bound, even when the relay never answers the offer request.
 _REQUEST_CANCEL_POLL_S = 0.05
+
+# The live preview of one camera (``spec["preview"]``): a small, slow RGB copy
+# of its left eye that the control panel colors the lidar scan with. It runs
+# only while the parent keeps asking for it (:meth:`RelayPreview.request`).
+PREVIEW_WIDTH = 640
+PREVIEW_FPS = 10
+# The preview stays open this long after the parent's last request (s).
+_PREVIEW_HOLD_S = 2.0
+_PREVIEW_POLL_S = 0.2
+# A preview open that fails sooner than this never built its pipeline (an
+# element or caps the host lacks), so the camera is worth reopening without
+# the branch. A slower failure is a camera that never streamed, which a second
+# open would only repeat.
+_PREVIEW_FAST_FAIL_S = 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +114,7 @@ def _open_sdk_camera(name: str, spec: dict) -> object | None:
                 width=width,
                 height=height,
                 stereo=stereo,
-            )
+            ),
         )
         try:
             cam.connect(warmup=False)
@@ -628,7 +653,18 @@ def _open_gst_camera_raw(
     return None
 
 
-def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] | None:
+def _depth_kwargs(depth: dict) -> dict:
+    """Camera constructor kwargs for a depth request ``{"writer", "fps", "mode"}``."""
+    return {
+        "sdk_depth": depth["writer"],
+        "sdk_depth_fps": depth["fps"],
+        "sdk_depth_mode": depth["mode"],
+    }
+
+
+def _open_gst_camera(
+    name: str, spec: dict, preview: dict | None = None, depth: dict | None = None
+) -> tuple[object, dict[str, object]] | None:
     """Open one camera via the GPU-resident gst pipeline (encoded only).
 
     Returns ``(owned_camera, {track_name: source})`` where each source exposes
@@ -636,6 +672,11 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
     directly. The relay never needs raw frames, so the raw branch is omitted
     (lowest cost). Returns ``None`` when the gst stack or camera is unavailable
     so the caller can fall back to the SDK path.
+
+    ``preview`` (stereo only) adds the camera's live preview branch:
+    ``{"sink", "dims", "fps"}`` as :class:`ZedGstStereoCamera` takes them.
+    ``depth`` (stereo only) has the camera write the ZED SDK's depth:
+    ``{"writer", "fps", "mode"}`` (see :func:`_depth_writer_for`).
     """
     from .gst_zed import (
         ZedGstCamera,
@@ -652,6 +693,15 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
     if not stereo and not zed_gst_available():
         return None
 
+    preview_kwargs: dict = {}
+    if preview is not None and stereo:
+        preview_kwargs = {
+            "preview_sink": preview["sink"],
+            "preview_dims": preview["dims"],
+            "preview_fps": preview["fps"],
+        }
+    if depth is not None and stereo:
+        preview_kwargs.update(_depth_kwargs(depth))
     for fps in (int(spec.get("fps", 60)), 30):
         try:
             if stereo and _stream_sbs(spec):
@@ -664,6 +714,7 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
                     want_raw=False,
                     encoded_eyes=[],
                     encoded_sbs=True,
+                    **preview_kwargs,
                 )
                 cam.connect()
                 return cam, {f"{name}_sbs": cam.sbs_view}
@@ -677,6 +728,7 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
                     want_encoded=True,
                     want_raw=False,
                     eyes=gst_eyes,
+                    **preview_kwargs,
                 )
                 cam.connect()
                 sources = {
@@ -698,12 +750,371 @@ def _open_gst_camera(name: str, spec: dict) -> tuple[object, dict[str, object]] 
     return None
 
 
+def preview_dims(width: int, height: int) -> tuple[int, int]:
+    """The live preview's size for a ``width`` x ``height`` eye (even, same shape)."""
+    pw = PREVIEW_WIDTH
+    ph = max(2, int(round(pw * height / width / 2)) * 2)
+    return pw, ph
+
+
+def _open_preview_camera(
+    name: str, spec: dict, cond: object
+) -> tuple[object, dict[str, object], object | None, dict | None] | None:
+    """Open the stereo camera that has the live preview, with its preview branch.
+
+    Returns ``(owned_camera, sources, writer, meta)``: ``writer`` is the
+    preview's :class:`RawFrameWriter` and ``meta`` what the parent needs to
+    read it, both None when the camera streams without a preview (its branch
+    never delivered, so the camera was reopened without it, keeping the
+    headset stream safe). Returns ``None`` when gst can't open the camera; the
+    caller falls back as for any camera.
+    """
+    opened = _open_camera_with_branches(name, spec, preview_cond=cond)
+    if opened is None:
+        return None
+    return opened.cam, opened.sources, opened.preview_writer, opened.preview_meta
+
+
+class _Opened:
+    """A camera the relay opened with its optional preview and depth branches."""
+
+    __slots__ = (
+        "cam",
+        "sources",
+        "preview_writer",
+        "preview_meta",
+        "depth_writer",
+        "depth_meta",
+        "depth_problem",
+    )
+
+    def __init__(self, cam: object, sources: dict[str, object]) -> None:
+        self.cam = cam
+        self.sources = sources
+        self.preview_writer: object | None = None
+        self.preview_meta: dict | None = None
+        self.depth_writer: object | None = None
+        self.depth_meta: dict | None = None
+        # Why a depth camera gives the scene no depth (shown in the scene).
+        self.depth_problem: str | None = None
+
+
+def _depth_writer_for(name: str, spec: dict) -> tuple[object, dict] | None:
+    """A depth map block and the camera's depth request for a spec with ``depth``.
+
+    The camera writes the ZED SDK's depth into a
+    :class:`~almond_axol.video.depth_frames.DepthMapWriter` at the size
+    :func:`~almond_axol.video.depth_specs.depth_dims` picks for its capture.
+    None for a resolution the relay doesn't know.
+    """
+    from .depth_frames import DepthMapWriter
+    from .depth_specs import DEPTH_FPS, SDK_DEPTH_MODE, depth_dims
+    from .gst_zed import _RESOLUTION_DIMS
+
+    resolution = spec.get("resolution") or "HD1200"
+    request = spec.get("depth") or {}
+    eye = _RESOLUTION_DIMS.get(resolution)
+    if eye is None:
+        return None
+    w, h = depth_dims(*eye)
+    fps = int(request.get("fps") or DEPTH_FPS)
+    maps = DepthMapWriter(name, w, h)
+    mode = str(request.get("mode") or SDK_DEPTH_MODE)
+    return maps, {"writer": maps, "fps": fps, "mode": mode}
+
+
+def _choose_depth_mode(name: str, spec: dict) -> None:
+    """Set ``spec["depth"]["mode"]`` to the best of its ``modes`` this host can run.
+
+    That is the first mode the installed ``zedsrc`` accepts whose model is
+    prepared (:func:`~almond_axol.video.depth_specs.pick_depth_mode`).
+    """
+    from .depth_specs import SDK_DEPTH_MODE, pick_depth_mode
+    from .gst_zed import zedsrc_depth_modes
+
+    request = spec.get("depth")
+    if not isinstance(request, dict) or request.get("mode"):
+        return
+    modes = list(request.get("modes") or [SDK_DEPTH_MODE])
+    mode = pick_depth_mode(modes, zedsrc_depth_modes())
+    if mode != modes[0]:
+        _logger.info(
+            "video relay: %s computes %s depth (%s isn't prepared on this "
+            "computer: run 'axol gst.build-zed' and 'axol zed.depth-model')",
+            name,
+            mode,
+            modes[0],
+        )
+    request["mode"] = mode
+
+
+def _depth_problem(name: str, spec: dict) -> str | None:
+    """Why ``spec``'s camera can't give the scene neural depth, or None.
+
+    The installed ``zedsrc`` must write the ZED SDK's depth and the SDK's
+    depth model must be ready to load. The returned message is for the
+    operator (the scene shows it).
+    """
+    from .depth_specs import (
+        NO_DEPTH_MODEL,
+        NO_ZEDSRC_DEPTH,
+        SDK_DEPTH_MODE,
+        neural_depth_ready,
+    )
+    from .gst_zed import zedsrc_exports_depth
+
+    mode = str((spec.get("depth") or {}).get("mode") or SDK_DEPTH_MODE)
+    if not zedsrc_exports_depth():
+        _logger.warning(
+            "video relay: %s has no scene depth: the installed zedsrc can't "
+            "share the ZED SDK's depth (run 'axol gst.build-zed')",
+            name,
+        )
+        return NO_ZEDSRC_DEPTH
+    if not neural_depth_ready(mode):
+        _logger.warning(
+            "video relay: %s has no scene depth: the ZED SDK's %s depth model "
+            "isn't optimized for this computer yet (run 'axol zed.depth-model')",
+            name,
+            mode,
+        )
+        return NO_DEPTH_MODEL
+    return None
+
+
+def _depth_meta(name: str, spec: dict, writer: object) -> dict:
+    """The ready-message entry for one camera's depth maps."""
+    from .depth_specs import DEPTH_FPS, SDK_DEPTH_MODE
+
+    request = spec.get("depth") or {}
+    meta = dict(writer.meta)  # type: ignore[attr-defined]
+    meta.update(
+        {
+            "slot": name,
+            "serial": int(spec["serial"]),
+            "resolution": spec.get("resolution") or "HD1200",
+            "fps": int(request.get("fps") or DEPTH_FPS),
+            # The SDK's depth comes with its rectified left eye.
+            "rectified": True,
+            "backend": "zed-sdk",
+            "depth_mode": str(request.get("mode") or SDK_DEPTH_MODE),
+        }
+    )
+    if spec.get("model") is not None:
+        meta["model"] = str(spec["model"])
+    return meta
+
+
+def _depth_error_meta(name: str, spec: dict, problem: str) -> dict:
+    """The ready-message entry for a depth camera that gives no depth."""
+    meta = {
+        "slot": name,
+        "serial": int(spec["serial"]),
+        "resolution": spec.get("resolution") or "HD1200",
+        "error": problem,
+    }
+    if spec.get("model") is not None:
+        meta["model"] = str(spec["model"])
+    return meta
+
+
+def _open_camera_with_branches(
+    name: str, spec: dict, *, preview_cond: object = None, want_depth: bool = False
+) -> _Opened | None:
+    """Open a stereo camera on gst with its preview and/or depth.
+
+    ``preview_cond`` (the relay's shared Condition) asks for the live preview,
+    ``want_depth`` for the ZED SDK's depth for the scene. A branch that never
+    delivers is dropped and the camera reopened without it, so neither can
+    cost the headset its stream. A camera that can't give depth says why in
+    ``depth_problem``. Returns ``None`` when gst can't open the camera; the
+    caller falls back as for any camera.
+    """
+    from .depth_specs import NO_DEPTH_MAP
+    from .gst_zed import _RESOLUTION_DIMS
+    from .shm_frames import RawFrameWriter
+
+    resolution = spec.get("resolution") or "HD1200"
+    if not spec.get("stereo") or resolution not in _RESOLUTION_DIMS:
+        return None
+    want = {"preview": preview_cond is not None, "depth": bool(want_depth)}
+    if want_depth:
+        _choose_depth_mode(name, spec)
+    depth_problem = _depth_problem(name, spec) if want_depth else None
+    if depth_problem is not None:
+        want["depth"] = False
+    while True:
+        kwargs: dict[str, dict] = {}
+        writers: dict[str, object] = {}
+        if want["preview"]:
+            pw, ph = preview_dims(*_RESOLUTION_DIMS[resolution])
+            writers["preview"] = RawFrameWriter.create(pw, ph, preview_cond)
+            kwargs["preview"] = {
+                "sink": writers["preview"].publish,  # type: ignore[attr-defined]
+                "dims": (pw, ph),
+                "fps": PREVIEW_FPS,
+            }
+        if want["depth"]:
+            made = _depth_writer_for(name, spec)
+            if made is None:
+                want["depth"] = False
+                depth_problem = NO_DEPTH_MAP
+            else:
+                writers["depth"], kwargs["depth"] = made
+        started = time.monotonic()
+        opened = _open_gst_camera(name, spec, **kwargs)
+        if opened is None:
+            failed = list(writers)
+        else:
+            failed = [k for k in writers if not getattr(opened[0], f"{k}_ready", False)]
+        for key in failed:
+            writers.pop(key).close()  # type: ignore[attr-defined]
+            want[key] = False
+            if key == "depth":
+                _logger.warning("video relay: %s wrote no ZED SDK depth", name)
+                depth_problem = NO_DEPTH_MAP
+        if opened is None:
+            if "depth" in failed:
+                # The SDK's depth mode may be what kept the camera from
+                # opening: try once more the way it always opens.
+                continue
+            if not failed or time.monotonic() - started >= _PREVIEW_FAST_FAIL_S:
+                # Nothing to drop, or a camera that never streamed: a second
+                # open would only repeat it.
+                return None
+            continue
+        if failed:
+            # A branch can stop the whole pipeline when it fails to negotiate.
+            what = " or ".join(
+                "live preview" if k == "preview" else "depth" for k in failed
+            )
+            _logger.warning(
+                "video relay: %s has no %s; reopening it without", name, what
+            )
+            try:
+                opened[0].disconnect()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - best-effort before the reopen
+                pass
+            # The reopen makes fresh writers for the branches that worked.
+            for writer in writers.values():
+                writer.close()  # type: ignore[attr-defined]
+            continue
+        result = _Opened(opened[0], opened[1])
+        preview_writer = writers.get("preview")
+        if preview_writer is not None:
+            pw, ph = preview_dims(*_RESOLUTION_DIMS[resolution])
+            result.preview_writer = preview_writer
+            result.preview_meta = {
+                "camera": name,
+                "serial": int(spec["serial"]),
+                "resolution": resolution,
+                "eye": "left",
+                # stream-type=7 hands over the sensor's own (unrectified) image.
+                "rectified": False,
+                "shm_name": preview_writer.name,  # type: ignore[attr-defined]
+                "width": pw,
+                "height": ph,
+                "fps": PREVIEW_FPS,
+            }
+        depth_writer = writers.get("depth")
+        if depth_writer is not None:
+            result.depth_writer = depth_writer
+            result.depth_meta = _depth_meta(name, spec, depth_writer)
+        elif want_depth:
+            result.depth_problem = depth_problem or NO_DEPTH_MAP
+        return result
+
+
+def _preview_gate(cam: object, alive: object, stop: threading.Event) -> None:
+    """Keep ``cam``'s preview open while the parent's request is fresh."""
+    on = False
+    while not stop.is_set():
+        want = time.monotonic() - float(alive.value) < _PREVIEW_HOLD_S  # type: ignore[attr-defined]
+        if want != on:
+            try:
+                cam.set_preview_enabled(want)  # type: ignore[attr-defined]
+                on = want
+            except Exception as exc:  # noqa: BLE001 - retried next poll
+                _logger.warning("video relay: preview gate failed: %s", exc)
+        stop.wait(_PREVIEW_POLL_S)
+
+
+# The relay exits with this code when a camera can't be recovered inside it;
+# the parent then starts a new relay (see VideoRelayProcess._supervise).
+EXIT_RESTART = 75
+# Signals that mean the relay crashed (the camera libraries can take it down
+# when nvargus-daemon dies under them). The parent starts a new relay after
+# one of these too, but not after SIGINT, SIGTERM or SIGKILL: those are a
+# stop someone asked for.
+_CRASH_SIGNALS = frozenset(
+    int(getattr(signal, name))
+    for name in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL")
+    if hasattr(signal, name)
+)
+
+
+def _restartable_exit(exitcode: int | None) -> bool:
+    """Whether a relay that exited with ``exitcode`` should be started again."""
+    if exitcode == EXIT_RESTART:
+        return True
+    return exitcode is not None and exitcode < 0 and -exitcode in _CRASH_SIGNALS
+
+
+def _start_camera_watch(
+    watched: dict[str, object],
+    status_conn: multiprocessing.connection.Connection | None,
+    writers: list[object],
+    *,
+    restartable: bool,
+) -> CameraWatch:
+    """Start the relay's :class:`~almond_axol.video.camera_watch.CameraWatch`.
+
+    States go to the parent over ``status_conn``. With ``restartable``, a
+    camera the watch can't recover ends this process with
+    :data:`EXIT_RESTART`: the shared-memory blocks are unlinked first, and
+    the exit itself closes every Argus session, even one the ZED SDK holds.
+    """
+    from .camera_watch import CameraWatch
+
+    send_lock = threading.Lock()
+
+    def report(name: str, state: str, message: str | None) -> None:
+        if status_conn is None:
+            return
+        with send_lock:
+            try:
+                status_conn.send(("camera", name, state, message))
+            except (OSError, ValueError):
+                pass  # the parent is gone
+
+    def restart(_name: str) -> None:
+        for writer in writers:
+            try:
+                writer.close()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - exiting anyway
+                pass
+        logging.shutdown()
+        # Not sys.exit: a camera thread stuck in the ZED SDK would hold up
+        # the interpreter's shutdown.
+        os._exit(EXIT_RESTART)
+
+    watch = CameraWatch(
+        {n: c for n, c in watched.items() if hasattr(c, "frame_problem")},
+        report,
+        restart if restartable else None,
+    )
+    watch.start()
+    return watch
+
+
 def _relay_main(
     conn: multiprocessing.connection.Connection,
     cameras: dict[str, dict],
     log_level: int,
     want_raw: bool = False,
     raw_cond: object = None,
+    preview_alive: object = None,
+    status_conn: multiprocessing.connection.Connection | None = None,
 ) -> None:
     """Relay subprocess entry point: open cameras, serve signaling requests.
 
@@ -714,6 +1125,25 @@ def _relay_main(
     provide raw via gst still stream to the headset (encoded only) but are
     omitted from ``raw_meta`` so the parent can fall back to the in-process
     camera path.
+
+    A camera whose spec sets ``preview`` also gets a live preview (see
+    :func:`_open_preview_camera`), written to shared memory under
+    ``raw_cond`` and open only while the parent's ``preview_alive`` timestamp
+    (``time.monotonic``, shared) is recent.
+
+    A stereo camera whose spec sets ``depth`` (see
+    :func:`almond_axol.video.depth_specs.apply_depth_specs`) also writes the
+    ZED SDK's depth to shared memory, computed only while a reader reads it.
+    The ready message lists those blocks (``depth_meta``), and why a depth
+    camera has none. A camera the relay records from (``want_raw``) gets no
+    depth.
+
+    A :class:`~almond_axol.video.camera_watch.CameraWatch` reopens a gst
+    camera that stops delivering (not the ones the relay records from: a
+    reopen would break the recording's clock). Each camera's state goes to
+    the parent over ``status_conn`` as ``("camera", name, state, message)``.
+    When a camera can't be recovered in this process, a relay that doesn't
+    record exits with :data:`EXIT_RESTART` so the parent starts a new one.
     """
     logging.basicConfig(level=log_level)
     # aiortc logs every RTP packet it sends at DEBUG — several hundred lines a
@@ -756,10 +1186,17 @@ def _relay_main(
     # Prefer the GPU-resident gst pipeline; fall back to the SDK grab — a bare
     # ZedSdkCamera/eye, which WebRTCManager samples on its fixed-rate NVENC track.
     owned: list[object] = []
+    # The cameras the camera watch may release and reopen, by name.
+    watched: dict[str, object] = {}
     sources: dict[str, object] = {}
     writers: list[object] = []
     raw_meta: dict[str, dict] = {}
     policy_meta: dict[str, dict] = {}
+    # The camera with the live preview, and what the parent needs to read it.
+    preview_cam: object = None
+    preview_meta: dict | None = None
+    # Each depth camera's ready entry: its depth block, or why it has none.
+    depth_meta: list[dict] = []
     # Prefer the gst-native GDP/shmsink transport for dataset video: it encodes
     # and exports every timestamped AU in C, so the relay does zero Python per
     # dataset frame and the WebRTC send keeps the GIL it needs. Falls back to the
@@ -798,16 +1235,55 @@ def _relay_main(
             # collect-data fall back to the in-process camera path.
             if not wants_stream:
                 continue
+        wants_preview = bool(
+            spec.get("preview")
+            and preview_alive is not None
+            and raw_cond is not None
+            and preview_cam is None
+        )
+        wants_depth = bool(spec.get("depth") and spec.get("stereo"))
+        if wants_preview or wants_depth:
+            opened = _open_camera_with_branches(
+                name,
+                spec,
+                preview_cond=raw_cond if wants_preview else None,
+                want_depth=wants_depth,
+            )
+            if opened is not None:
+                owned.append(opened.cam)
+                watched[name] = opened.cam
+                sources.update(opened.sources)
+                if opened.preview_writer is not None:
+                    writers.append(opened.preview_writer)
+                    preview_cam, preview_meta = opened.cam, opened.preview_meta
+                if opened.depth_writer is not None and opened.depth_meta:
+                    writers.append(opened.depth_writer)
+                    depth_meta.append(opened.depth_meta)
+                elif opened.depth_problem is not None:
+                    depth_meta.append(
+                        _depth_error_meta(name, spec, opened.depth_problem)
+                    )
+                continue
         gst = _open_gst_camera(name, spec)
         if gst is not None:
             cam, gst_sources = gst
             owned.append(cam)
+            watched[name] = cam
             sources.update(gst_sources)
+            if wants_depth:
+                from .depth_specs import NO_DEPTH_MAP
+
+                depth_meta.append(_depth_error_meta(name, spec, NO_DEPTH_MAP))
             continue
         cam = _open_sdk_camera(name, spec)
         if cam is None:
             continue
         owned.append(cam)
+        if wants_depth:
+            # The ZED SDK's depth for the scene comes from the patched zedsrc.
+            from .depth_specs import NO_GSTREAMER
+
+            depth_meta.append(_depth_error_meta(name, spec, NO_GSTREAMER))
         if spec.get("stereo"):
             # One grab, per-eye views. The head camera maps both eyes
             # (overhead_left / overhead_right); a wrist stereo camera maps only
@@ -818,7 +1294,18 @@ def _relay_main(
             sources[name] = cam
 
     manager = WebRTCManager(sources) if sources else None
-    conn.send(("ready", sorted(sources), raw_meta, policy_meta))
+    conn.send(
+        ("ready", sorted(sources), raw_meta, policy_meta, preview_meta, depth_meta)
+    )
+    watch = _start_camera_watch(watched, status_conn, writers, restartable=not want_raw)
+    preview_stop = threading.Event()
+    if preview_cam is not None:
+        threading.Thread(
+            target=_preview_gate,
+            args=(preview_cam, preview_alive, preview_stop),
+            name="relay-preview-gate",
+            daemon=True,
+        ).start()
     if manager is None:
         if raw_meta:
             # Record-only: every camera has streaming disabled, so there's no
@@ -938,6 +1425,8 @@ def _relay_main(
     try:
         asyncio.run(serve())
     finally:
+        watch.stop()
+        preview_stop.set()
         if manager is not None:
             manager.shutdown()
         for cam in owned:
@@ -997,6 +1486,84 @@ class _RawCameraStub:
     read = read_at_or_after = read_latest = read_latest_with_ts = _no_read
 
 
+class RelayPreview:
+    """Parent-side handle on the relay's live preview of one camera.
+
+    The relay keeps the preview open while :meth:`request` was called within the last
+    couple of seconds; the frames are a :class:`RawFrameReader` over its
+    shared-memory ring (RGB, ``width`` x ``height``, ``fps`` per second).
+    """
+
+    def __init__(self, meta: dict, reader: object, alive: object) -> None:
+        self.camera = str(meta["camera"])
+        self.serial = int(meta["serial"])
+        self.resolution = str(meta["resolution"])
+        self.eye = str(meta.get("eye", "left"))
+        self.rectified = bool(meta.get("rectified", False))
+        self.width = int(meta["width"])
+        self.height = int(meta["height"])
+        self.fps = int(meta["fps"])
+        self._reader = reader
+        self._alive = alive
+        self._lock = threading.Lock()
+
+    def request(self) -> None:
+        """Ask the relay to keep the preview open for a little while."""
+        self._alive.value = time.monotonic()  # type: ignore[attr-defined]
+
+    def release(self) -> None:
+        """Let the relay close the preview now."""
+        self._alive.value = 0.0  # type: ignore[attr-defined]
+
+    def read_nearest(self, target: float, tolerance_s: float) -> tuple[object, float]:
+        """``(rgb, capture_time)`` of the frame exposed nearest ``target``.
+
+        Raises :class:`LookupError` when no kept frame is that close, and
+        :class:`RuntimeError` when there is none yet or the preview closed.
+        """
+        with self._lock:
+            reader = self._reader
+            if reader is None:
+                raise RuntimeError("the camera preview is closed")
+            frame, cap, _recv = reader.read_nearest(target, tolerance_s)  # type: ignore[attr-defined]
+        return frame, cap
+
+    def read_latest(self) -> tuple[object, float]:
+        """``(rgb, capture_time)`` of the newest frame (RuntimeError: none)."""
+        with self._lock:
+            reader = self._reader
+            if reader is None:
+                raise RuntimeError("the camera preview is closed")
+            frame, cap, _recv = reader.read_latest_with_ts()  # type: ignore[attr-defined]
+        return frame, cap
+
+    def take_reader(self) -> object | None:
+        """Hand over the frame reader (this handle then reads nothing)."""
+        with self._lock:
+            reader, self._reader = self._reader, None
+        return reader
+
+    def replace_reader(self, reader: object | None) -> None:
+        """Read from ``reader`` from now on (a restarted relay's preview)."""
+        with self._lock:
+            old, self._reader = self._reader, reader
+        if old is not None:
+            try:
+                old.disconnect()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - the old block is gone anyway
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            reader, self._reader = self._reader, None
+        try:
+            self.release()
+        except Exception:  # noqa: BLE001 - shared value already gone
+            pass
+        if reader is not None:
+            reader.disconnect()  # type: ignore[attr-defined]
+
+
 class VideoRelayProcess:
     """Parent-side handle for the video relay subprocess.
 
@@ -1031,29 +1598,38 @@ class VideoRelayProcess:
         ensure_calibration_readable()
 
         ctx = multiprocessing.get_context("spawn")
-        self._conn, child_conn = ctx.Pipe()
+        self._ctx = ctx
+        self._cameras = cameras
+        self._want_raw = want_raw
+        self._log_level = logging.getLogger().level or logging.INFO
+        wants_preview = any(spec.get("preview") for spec in cameras.values())
         # One Condition guards every source's shared-memory metadata; it must be
         # created here and passed at spawn so parent (readers) and child
         # (writers) share the same underlying primitive.
-        self._raw_cond = ctx.Condition() if want_raw else None
-        self._proc = ctx.Process(
-            target=_relay_main,
-            args=(
-                child_conn,
-                cameras,
-                logging.getLogger().level or logging.INFO,
-                want_raw,
-                self._raw_cond,
-            ),
-            daemon=True,
-            name="video-relay",
+        self._raw_cond = ctx.Condition() if want_raw or wants_preview else None
+        # When the live preview was last asked for (time.monotonic, shared):
+        # the relay opens it while this is recent (see RelayPreview).
+        self._preview_alive = ctx.Value("d", 0.0, lock=False) if wants_preview else None
+        self._conn, child_conn, self._status_conn, status_child, self._proc = (
+            self._spawn()
         )
         self._lock = threading.Lock()
         self._next_offer_request_id = 0
         self._shutdown_requested = threading.Event()
+        self._supervisor: threading.Thread | None = None
+        self._state_lock = threading.Lock()
 
         self.sources: list[str] = []
         self.raw_cameras: dict[str, object] = {}
+        # The live preview of the camera whose spec sets ``preview``, when the
+        # relay could open one (see RelayPreview).
+        self.preview: RelayPreview | None = None
+        # The scene's depth maps the relay's cameras write (one per depth
+        # camera, see almond_axol.video.depth_specs): the raw ready entries,
+        # and the DepthSourceSpec list built from them for
+        # scene.feed.set_depth_sources.
+        self.depth_meta: list[dict] = []
+        self.depth_sources: list[DepthSourceSpec] = []
         # ``{source: meta}`` describing each raw source's transport (gstshm socket
         # + caps, or pyshm block name) and dims — exposed (with :attr:`raw_cond`)
         # so the recorder subprocess can attach its own consumer per source.
@@ -1063,37 +1639,33 @@ class VideoRelayProcess:
         # :attr:`raw_cameras` are real :class:`RawFrameReader`\\ s while the
         # recorder keeps consuming the encoded ``raw_meta`` transport.
         self.policy_meta: dict[str, dict] = {}
+        # ``{camera: {"state", "message"}}`` for every camera that isn't
+        # streaming normally (see almond_axol.video.camera_watch). A camera
+        # that streams normally has no entry.
+        self.camera_states: dict[str, dict[str, str | None]] = {}
+        # Called on the relay's supervisor thread: ``on_camera_states`` with a
+        # copy of :attr:`camera_states` whenever it changes, and
+        # ``on_depth_sources`` with the new :attr:`depth_sources` after the
+        # relay restarted (its depth blocks have new names then). Keep both
+        # quick.
+        self.on_camera_states: Callable[[dict[str, dict]], None] | None = None
+        self.on_depth_sources: Callable[[list[DepthSourceSpec]], None] | None = None
         try:
             # Retain every field shutdown() needs before the fallible spawn. A
             # Process.start() interruption can arrive after the child has already
             # inherited all camera devices but before start() returns.
             self._proc.start()
             child_conn.close()
-            deadline = time.perf_counter() + _READY_TIMEOUT_S
-            while True:
-                if self._conn.poll(0.1):
-                    try:
-                        msg = self._conn.recv()
-                    except (EOFError, OSError) as exc:
-                        raise RuntimeError("video relay exited during startup") from exc
-                    if not (isinstance(msg, tuple) and msg[0] == "ready"):
-                        raise RuntimeError(
-                            f"video relay sent unexpected ready message: {msg!r}"
-                        )
-                    self.sources = list(msg[1])
-                    raw_meta = msg[2] if len(msg) > 2 else {}
-                    policy_meta = msg[3] if len(msg) > 3 else {}
-                    self.raw_meta = dict(raw_meta)
-                    self.policy_meta = dict(policy_meta)
-                    self._attach_raw_readers(raw_meta, policy_meta)
-                    break
-                if not self._proc.is_alive():
-                    raise RuntimeError(
-                        "video relay exited during startup "
-                        f"(exit code {self._proc.exitcode})"
-                    )
-                if time.perf_counter() >= deadline:
-                    raise RuntimeError("video relay did not become ready in time")
+            status_child.close()
+            msg = self._await_ready(self._conn, self._proc)
+            self.sources = list(msg[1])
+            raw_meta = msg[2] if len(msg) > 2 else {}
+            policy_meta = msg[3] if len(msg) > 3 else {}
+            self.raw_meta = dict(raw_meta)
+            self.policy_meta = dict(policy_meta)
+            self._attach_raw_readers(raw_meta, policy_meta)
+            self._attach_preview(msg[4] if len(msg) > 4 else None)
+            self._attach_depth(msg[5] if len(msg) > 5 else None)
         except BaseException as startup_error:
             try:
                 self.shutdown()
@@ -1104,10 +1676,11 @@ class VideoRelayProcess:
                 )
             raise
         finally:
-            try:
-                child_conn.close()
-            except OSError:
-                pass
+            for end in (child_conn, status_child):
+                try:
+                    end.close()
+                except OSError:
+                    pass
         if not self.sources and not self.raw_cameras:
             _logger.warning("video relay started no camera streams or raw sources")
         elif not self.sources:
@@ -1115,6 +1688,233 @@ class VideoRelayProcess:
                 "video relay: recording only (%d raw source(s), no headset streams)",
                 len(self.raw_cameras),
             )
+        self._supervisor = threading.Thread(
+            target=self._supervise, name="video-relay-supervisor", daemon=True
+        )
+        self._supervisor.start()
+
+    # -- spawning and supervising ---------------------------------------------
+
+    def _spawn(self) -> tuple[Any, Any, Any, Any, Any]:
+        """New pipes and an unstarted relay process.
+
+        Returns ``(conn, child_conn, status_conn, status_child, process)``:
+        both ends of the signaling pipe, both ends of the camera-state pipe
+        (child to parent), and the process.
+        """
+        ctx = self._ctx
+        conn, child_conn = ctx.Pipe()
+        status_conn, status_child = ctx.Pipe(duplex=False)
+        proc = ctx.Process(
+            target=_relay_main,
+            args=(
+                child_conn,
+                self._cameras,
+                self._log_level,
+                self._want_raw,
+                self._raw_cond,
+                self._preview_alive,
+                status_child,
+            ),
+            daemon=True,
+            name="video-relay",
+        )
+        return conn, child_conn, status_conn, status_child, proc
+
+    @staticmethod
+    def _await_ready(
+        conn: Any, proc: Any, abort: threading.Event | None = None
+    ) -> tuple:
+        """The relay's ready message, once its cameras stream."""
+        deadline = time.perf_counter() + _READY_TIMEOUT_S
+        while True:
+            if conn.poll(0.1):
+                try:
+                    msg = conn.recv()
+                except (EOFError, OSError) as exc:
+                    raise RuntimeError("video relay exited during startup") from exc
+                if not (isinstance(msg, tuple) and msg[0] == "ready"):
+                    raise RuntimeError(
+                        f"video relay sent unexpected ready message: {msg!r}"
+                    )
+                return msg
+            if not proc.is_alive():
+                raise RuntimeError(
+                    f"video relay exited during startup (exit code {proc.exitcode})"
+                )
+            if abort is not None and abort.is_set():
+                raise RuntimeError("video relay is shutting down")
+            if time.perf_counter() >= deadline:
+                raise RuntimeError("video relay did not become ready in time")
+
+    def _supervise(self) -> None:
+        """Pass on camera states; start a new relay when this one exits."""
+        while not self._shutdown_requested.is_set():
+            proc, status = self._proc, self._status_conn
+            waitables: list[Any] = [proc.sentinel]
+            if status is not None:
+                waitables.append(status)
+            try:
+                ready = multiprocessing.connection.wait(waitables, timeout=0.5)
+            except (OSError, ValueError):
+                ready = [proc.sentinel]
+            if status is not None and status in ready:
+                try:
+                    msg = status.recv()
+                except (EOFError, OSError):
+                    # The relay is exiting: wait on its process alone.
+                    if self._status_conn is status:
+                        self._status_conn = None
+                else:
+                    self._handle_status(msg)
+                continue
+            if proc.sentinel not in ready:
+                continue
+            if self._shutdown_requested.is_set():
+                return
+            if not self._restart(proc.exitcode):
+                return
+
+    def _handle_status(self, msg: object) -> None:
+        """One ``("camera", name, state, message)`` from the relay."""
+        if not (isinstance(msg, tuple) and len(msg) == 4 and msg[0] == "camera"):
+            return
+        _kind, name, state, message = msg
+        with self._state_lock:
+            states = dict(self.camera_states)
+        if state == "live":
+            states.pop(str(name), None)
+        else:
+            states[str(name)] = {"state": str(state), "message": message}
+        self._publish_states(states)
+
+    def _publish_states(self, states: dict[str, dict]) -> None:
+        with self._state_lock:
+            self.camera_states = {k: dict(v) for k, v in states.items()}
+        callback = self.on_camera_states
+        if callback is not None:
+            try:
+                callback({k: dict(v) for k, v in states.items()})
+            except Exception:  # noqa: BLE001 - a listener must not stop the relay
+                _logger.exception("video relay: camera-state listener failed")
+
+    def _restart(self, exitcode: int | None) -> bool:
+        """Start a new relay after this one exited. False: stop supervising.
+
+        The process exit closed every Argus session the old relay held, so
+        the new relay opens the cameras the way Teleop's start does. A relay
+        that records (``want_raw``) is not restarted: the recording can't
+        follow it.
+        """
+        from .camera_watch import RECONNECTING, RESTARTING_MESSAGE
+
+        if not _restartable_exit(exitcode):
+            # A normal exit, or one someone asked for (Stop's SIGINT, the
+            # serve watchdog's SIGKILL): a new relay would grab the cameras
+            # back from a stopping operation.
+            _logger.info("video relay exited (exit code %s)", exitcode)
+            return False
+        if self._want_raw:
+            _logger.error(
+                "video relay exited (exit code %s) while recording; the cameras "
+                "stay off until the operation restarts",
+                exitcode,
+            )
+            return False
+        _logger.warning(
+            "video relay exited (exit code %s); starting a new one", exitcode
+        )
+        self._publish_states(
+            {
+                name: {"state": RECONNECTING, "message": RESTARTING_MESSAGE}
+                for name in self._cameras
+            }
+        )
+        wanted = set(self.sources)
+        attempt = 0
+        while not self._shutdown_requested.is_set():
+            delay = _RESTART_BACKOFF_S[min(attempt, len(_RESTART_BACKOFF_S) - 1)]
+            if self._shutdown_requested.wait(delay):
+                return False
+            attempt += 1
+            conn, child_conn, status_conn, status_child, proc = self._spawn()
+            try:
+                proc.start()
+                child_conn.close()
+                status_child.close()
+                msg = self._await_ready(conn, proc, self._shutdown_requested)
+                missing = wanted - set(msg[1])
+                if missing and attempt < len(_RESTART_BACKOFF_S):
+                    # A camera that didn't open (nvargus-daemon may still be
+                    # restarting): try again rather than stream without it.
+                    raise RuntimeError(f"{', '.join(sorted(missing))} did not open")
+            except Exception as exc:  # noqa: BLE001 - try again later
+                _logger.warning(
+                    "video relay: restart attempt %d failed: %s", attempt, exc
+                )
+                self._stop_process(proc, conn, status_conn)
+                continue
+            with self._lock:
+                if self._shutdown_requested.is_set():
+                    self._stop_process(proc, conn, status_conn)
+                    return False
+                old_conn, old_status = self._conn, self._status_conn
+                self._conn, self._proc, self._status_conn = conn, proc, status_conn
+            for old in (old_conn, old_status):
+                try:
+                    if old is not None:
+                        old.close()
+                except OSError:
+                    pass
+            self._adopt_ready(msg)
+            _logger.info(
+                "video relay restarted: %s", ", ".join(self.sources) or "no cameras"
+            )
+            self._publish_states({})
+            callback = self.on_depth_sources
+            if callback is not None:
+                try:
+                    callback(list(self.depth_sources))
+                except Exception:  # noqa: BLE001 - streaming goes on without it
+                    _logger.exception("video relay: depth-source listener failed")
+            return True
+        return False
+
+    def _adopt_ready(self, msg: tuple) -> None:
+        """Take a restarted relay's streams, preview and depth blocks."""
+        self.sources = list(msg[1])
+        old_preview, self.preview = self.preview, None
+        self._attach_preview(msg[4] if len(msg) > 4 else None)
+        if old_preview is not None:
+            # Keep the handle callers hold; it reads the new relay's frames.
+            new = self.preview
+            old_preview.replace_reader(new.take_reader() if new is not None else None)
+            self.preview = old_preview
+        self.depth_meta, self.depth_sources = [], []
+        self._attach_depth(msg[5] if len(msg) > 5 else None)
+
+    @staticmethod
+    def _stop_process(proc: Any, conn: Any, status_conn: Any) -> None:
+        """Stop a relay that never became the current one (best effort)."""
+        try:
+            conn.send(None)
+        except (OSError, ValueError):
+            pass
+        for step in ("join", "terminate", "join", "kill", "join"):
+            try:
+                if step == "join":
+                    proc.join(timeout=2.0)
+                    if not proc.is_alive():
+                        break
+                else:
+                    getattr(proc, step)()
+            except Exception:  # noqa: BLE001 - keep going down the list
+                pass
+        for end in (conn, status_conn):
+            try:
+                end.close()
+            except OSError:
+                pass
 
     @property
     def raw_cond(self) -> object:
@@ -1172,6 +1972,38 @@ class VideoRelayProcess:
                     source,
                     exc,
                 )
+
+    def _attach_preview(self, meta: dict | None) -> None:
+        """Read the relay's live preview, when it opened one."""
+        if not meta or self._raw_cond is None or self._preview_alive is None:
+            return
+        from .shm_frames import RawFrameReader
+
+        try:
+            reader = RawFrameReader(
+                meta["shm_name"],
+                meta["width"],
+                meta["height"],
+                meta["fps"],
+                self._raw_cond,
+            )
+        except Exception as exc:  # noqa: BLE001 - streaming goes on without it
+            _logger.warning("video relay: could not read the camera preview: %s", exc)
+            return
+        self.preview = RelayPreview(meta, reader, self._preview_alive)
+
+    def _attach_depth(self, depth_meta: list[dict] | None) -> None:
+        """Describe the relay's depth maps as depth sources for the scene."""
+        if not depth_meta:
+            return
+        from .depth_specs import depth_sources_from_meta
+
+        self.depth_meta = [dict(m) for m in depth_meta]
+        try:
+            self.depth_sources = depth_sources_from_meta(self.depth_meta)
+        except Exception as exc:  # noqa: BLE001 - streaming goes on without it
+            _logger.warning("video relay: could not describe depth sources: %s", exc)
+            self.depth_sources = []
 
     @property
     def has_sources(self) -> bool:
@@ -1318,7 +2150,20 @@ class VideoRelayProcess:
         # its signaling lock. Some callers own the relay outside VRTeleop's
         # context and shut it down just before VRServer cancels signaling tasks.
         self._shutdown_requested.set()
+        # A restart under way sees the flag within 0.1 s and stops the relay
+        # it was starting; after this, self._proc is the last relay.
+        supervisor = getattr(self, "_supervisor", None)
+        if supervisor is not None and supervisor is not threading.current_thread():
+            supervisor.join(timeout=10.0)
+        self.on_camera_states = None
+        self.on_depth_sources = None
         failures: list[tuple[str, BaseException]] = []
+        preview, self.preview = getattr(self, "preview", None), None
+        if preview is not None:
+            try:
+                preview.close()
+            except BaseException as error:
+                failures.append(("camera preview", error))
         remaining_readers: dict[str, object] = {}
         for name, reader in self.raw_cameras.items():
             try:
@@ -1368,6 +2213,12 @@ class VideoRelayProcess:
             self._conn.close()
         except BaseException as error:
             failures.append(("parent pipe close", error))
+        status_conn = getattr(self, "_status_conn", None)
+        if status_conn is not None:
+            try:
+                status_conn.close()
+            except OSError:
+                pass
 
         if process_alive:
             failure = RuntimeError(

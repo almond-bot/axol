@@ -132,12 +132,39 @@ class SelectHardwareTest(unittest.TestCase):
         arms, _ = self._select((CAN_LEFT, CAN_BASE), cfg)
         self.assertFalse(arms)
 
-    def test_sim_models_the_arms_and_never_jelly(self) -> None:
-        arms, jelly = self._select((CAN_BASE, CAN_CHEST), TeleopCmdConfig(sim=True))
+    def _sim(self, model: str, **kw: object) -> TeleopCmdConfig:
+        cfg = TeleopCmdConfig(sim=True, **kw)  # type: ignore[arg-type]
+        cfg.kinematics.robot_model = model
+        return cfg
+
+    def test_sim_models_the_arms_and_jelly_only_on_the_mobile_axol(self) -> None:
+        # The attached buses never matter in sim: the robot model decides.
+        arms, jelly = self._select((CAN_BASE, CAN_CHEST), self._sim("owl"))
         self.assertTrue(arms)
         self.assertIsNone(jelly)
+        arms, jelly = self._select((), self._sim("mobile"))
+        self.assertTrue(arms)
+        assert jelly is not None
+        self.assertTrue(jelly.wheels and jelly.lift)
+        # Both Jelly switches off: a mobile sim without the base.
+        cfg = self._sim("mobile", jelly=JellyConfig(wheels=False, lift=False))
+        self.assertIsNone(self._select((), cfg)[1])
         with self.assertRaisesRegex(ValueError, "sim models the arms"):
-            self._select((CAN_BASE,), TeleopCmdConfig(sim=True, arms=False))
+            self._select((CAN_BASE,), self._sim("mobile", arms=False))
+
+    def test_a_mobile_sim_runs_a_simulated_jelly_with_the_snap_moved_out(
+        self,
+    ) -> None:
+        from almond_axol.cli.teleop import _open_jelly
+        from almond_axol.jog.sim import SimJelly
+
+        cfg = self._sim("mobile", jelly=JellyConfig(axis_snap_deg=12.0, lift=False))
+        jelly, snap = _open_jelly(cfg, cfg.jelly)
+        self.assertIsInstance(jelly, SimJelly)
+        self.assertEqual(snap, 12.0)
+        self.assertEqual(jelly.config.axis_snap_deg, 0.0)
+        self.assertTrue(jelly.has_wheels)
+        self.assertFalse(jelly.has_lift)
 
 
 if __name__ == "__main__":

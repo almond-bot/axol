@@ -63,6 +63,7 @@ class Sim(RobotBase):
         robot_model: AxolModel | str | None = None,
         mount: AxolModel | str | None = None,
         gripper: str | None = None,
+        jelly: str | None = None,
     ) -> None:
         """Construct the simulation.
 
@@ -80,6 +81,9 @@ class Sim(RobotBase):
             gripper:     Fitted gripper (``AxolConfig.gripper``), which picks
                          the mobile Axol's URDF; read from the shared
                          settings when ``None``.
+            jelly:       Jelly design (``JellyConfig.design``), which picks
+                         the mobile Axol's URDF too; read from the shared
+                         settings when ``None``.
         """
         self._joint_names = joint_names
         self._default_q = default_q
@@ -87,6 +91,7 @@ class Sim(RobotBase):
         self._robot_model = robot_model
         self._mount = mount
         self._gripper = gripper
+        self._jelly = jelly
         self._latest_q: np.ndarray | None = None
         self._condition = threading.Condition()
         self._thread: threading.Thread | None = None
@@ -208,18 +213,20 @@ class Sim(RobotBase):
         # Stopping here guarantees the in-process port is freed whenever the
         # loop exits, which is what makes the in-process restart reliable.
         try:
-            from ..settings import resolve_gripper, resolve_robot_model
+            from ..settings import (
+                resolve_gripper,
+                resolve_jelly_design,
+                resolve_robot_model,
+            )
 
             model = resolve_robot_model(self._robot_model, mount=self._mount)
             # The full model: the joints the viewer is not driven on (the
             # body, lift, fingers and wheels) stay at zero.
+            mobile = model is AxolModel.MOBILE
             path = urdf_path(
                 model,
-                gripper=(
-                    resolve_gripper(self._gripper)
-                    if model is AxolModel.MOBILE
-                    else "parallel"
-                ),
+                gripper=resolve_gripper(self._gripper) if mobile else "parallel",
+                jelly=resolve_jelly_design(self._jelly) if mobile else "standard",
             )
             urdf = yourdfpy.URDF.load(str(path), mesh_dir=str(path.parent))
             viser_urdf = ViserUrdf(

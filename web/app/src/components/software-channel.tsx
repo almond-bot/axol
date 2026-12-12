@@ -1,36 +1,44 @@
 import { ExternalLink, GitBranch, Tag } from "lucide-react"
-import { useState } from "react"
-import type { UpdateChannel, UpdateStatus } from "@/lib/supervisor"
-import { describeChange } from "@/lib/update-view"
+import { useEffect, useState } from "react"
+import {
+  fetchUpdateBranches,
+  type UpdateChannel,
+  type UpdateStatus,
+  type UpdateTarget,
+} from "@/lib/supervisor"
+import { CHANNEL_LABEL, describeChange, installedTarget, sameTarget } from "@/lib/update-view"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { SuggestInput } from "@/components/suggest-input"
 
-/** The confirmation for switching to `target`. */
-function confirmation(target: UpdateChannel): { title: string; body: string; button: string } {
-  if (target === "main") {
-    return {
-      title: "Switch to main",
-      body:
-        "Install the newest code from the main branch. It has changes that are not in a " +
-        "release yet and has had less testing. The Host Computer installs it and restarts, " +
-        "which can take several minutes.",
-      button: "Switch to main",
-    }
-  }
-  return {
-    title: "Switch to the latest release",
-    body:
-      "Install the latest release. The Host Computer installs it and restarts, " +
-      "which can take several minutes.",
-    button: "Switch to release",
-  }
+const CHANNELS: UpdateChannel[] = ["release", "main", "branch"]
+
+/** Branch names the host accepts (it checks the same rule). */
+const BRANCH_RE = /^(?![-./])(?!.*\.\.)(?!.*\/\/)[A-Za-z0-9._/-]{1,200}(?<![./])$/
+
+/** What each channel installs, for the confirmation. */
+const CHANNEL_BODY: Record<UpdateChannel, string> = {
+  release: "Install the latest release.",
+  main:
+    "Install the newest code from the main branch. It has changes that are not in a " +
+    "release yet and has had less testing.",
+  branch:
+    "Install the newest code from a branch. Branches hold work in progress that may " +
+    "not be finished or tested.",
+}
+
+const RESTART_NOTE = "The Host Computer installs it and restarts, which can take several minutes."
+
+/** The switch button's label. */
+function switchLabel(channel: UpdateChannel): string {
+  return `Switch to ${channel}`
 }
 
 /**
- * Switches where the robot software comes from: the latest release or the
- * main branch. Opens a confirmation that shows what the host moves from and
- * to, like the update banner. Once confirmed, the update banner shows the
- * switch's progress. Only shown for hosts that can update themselves.
+ * Switches where the robot software comes from: the latest release, the main
+ * branch or another branch. Opens a dialog to pick one, with what the host
+ * moves from and to, like the update banner. Once confirmed, the update banner
+ * shows the switch's progress. Only shown for hosts that can update themselves.
  */
 export function SoftwareChannel({
   update,
@@ -38,6 +46,7 @@ export function SoftwareChannel({
   opRunning,
   hostInstalling,
   onSwitch,
+  loadBranches = fetchUpdateBranches,
 }: {
   update: UpdateStatus
   /** An update or channel switch is applying. */
@@ -46,22 +55,64 @@ export function SoftwareChannel({
   opRunning: boolean
   /** The host is installing packages, so the host can't restart. */
   hostInstalling: boolean
-  onSwitch: (channel: UpdateChannel) => void
+  onSwitch: (target: UpdateTarget) => void
+  /** Lists the branches to pick from. */
+  loadBranches?: () => Promise<string[]>
 }) {
+  const current = installedTarget(update)
   const [open, setOpen] = useState(false)
-  const current: UpdateChannel = update.channel ?? "release"
-  const target: UpdateChannel = current === "main" ? "release" : "main"
-  const releaseUnknown = target === "release" && !update.remoteVersion
+  const [channel, setChannel] = useState<UpdateChannel>("release")
+  const [branch, setBranch] = useState("")
+  const [branches, setBranches] = useState<string[] | null>(null)
+  const [branchError, setBranchError] = useState(false)
+
+  const wantsBranches = open && channel === "branch" && branches === null && !branchError
+  useEffect(() => {
+    if (!wantsBranches) return
+    let cancelled = false
+    loadBranches()
+      .then((names) => {
+        if (!cancelled) setBranches(names)
+      })
+      .catch(() => {
+        if (!cancelled) setBranchError(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [wantsBranches, loadBranches])
+
+  function openDialog() {
+    setChannel(current.channel === "release" ? "main" : "release")
+    setBranch(current.channel === "branch" ? (current.branch ?? "") : "")
+    setBranches(null)
+    setBranchError(false)
+    setOpen(true)
+  }
+
+  const name = branch.trim()
+  const target: UpdateTarget =
+    channel === "branch" && name === "main"
+      ? { channel: "main" }
+      : channel === "branch"
+        ? { channel, branch: name }
+        : { channel }
+  const branchMissing = channel === "branch" && name === ""
+  const branchInvalid = channel === "branch" && name !== "" && !BRANCH_RE.test(name)
   const blocker = opRunning
     ? "An operation is running. Stop it first."
     : hostInstalling
       ? "The robot is installing updates. Wait for it to finish."
-      : releaseUnknown
-        ? "The latest release is not known yet. Check the robot's internet connection."
-        : null
-  const copy = confirmation(target)
+      : branchInvalid
+        ? "Branch names use letters, numbers, dots, dashes, underscores and slashes."
+        : !branchMissing && sameTarget(target, current)
+          ? "The robot already runs this. Press Update in the banner when changes are available."
+          : target.channel === "release" && !update.remoteVersion
+            ? "The latest release is not known yet. Check the robot's internet connection."
+            : null
+  const ready = !branchMissing && blocker === null && !updating
   const { jump, link, linkLabel } = describeChange(update, target)
-  const Icon = target === "main" ? GitBranch : Tag
+  const Icon = target.channel === "release" ? Tag : GitBranch
 
   return (
     <>
@@ -70,11 +121,11 @@ export function SoftwareChannel({
         size="sm"
         disabled={updating}
         title={updating ? "An update is installing." : undefined}
-        onClick={() => setOpen(true)}
+        onClick={openDialog}
         className="h-7 px-2 text-xs text-white/60"
       >
-        <Icon />
-        {copy.button}
+        <GitBranch />
+        Change channel
       </Button>
 
       {open && (
@@ -86,21 +137,59 @@ export function SoftwareChannel({
             className="w-full max-w-sm gap-4 bg-[#1a1a1a] p-5 text-left"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex flex-col gap-1">
-              <h3 className="font-heading text-base font-semibold">{copy.title}</h3>
-              <div className="flex items-center justify-between gap-3">
-                <p className="min-w-0 truncate font-mono text-xs text-white/70">{jump}</p>
-                <a
-                  href={link}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex shrink-0 items-center gap-1 text-xs text-white/60 hover:text-white [&_svg]:size-3.5"
+            <h3 className="font-heading text-base font-semibold">Change channel</h3>
+            <div role="radiogroup" aria-label="Channel" className="flex gap-1">
+              {CHANNELS.map((c) => (
+                <Button
+                  key={c}
+                  role="radio"
+                  aria-checked={channel === c}
+                  variant={channel === c ? "secondary" : "ghost"}
+                  size="sm"
+                  className="flex-1"
+                  onClick={() => setChannel(c)}
                 >
-                  {linkLabel}
-                  <ExternalLink />
-                </a>
+                  {CHANNEL_LABEL[c]}
+                </Button>
+              ))}
+            </div>
+            {channel === "branch" && (
+              <div className="flex flex-col gap-1">
+                <SuggestInput
+                  id="software-branch"
+                  value={branch}
+                  placeholder="Branch name"
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  autoComplete="off"
+                  suggestions={(branches ?? []).map((value) => ({ value }))}
+                  onChange={setBranch}
+                />
+                {branchError && (
+                  <p className="text-xs whitespace-normal text-white/45">
+                    Could not list the branches. Type the branch name.
+                  </p>
+                )}
               </div>
-              <p className="text-sm leading-relaxed whitespace-normal text-white/45">{copy.body}</p>
+            )}
+            <div className="flex flex-col gap-1">
+              {!branchMissing && (
+                <div className="flex items-center justify-between gap-3">
+                  <p className="min-w-0 truncate font-mono text-xs text-white/70">{jump}</p>
+                  <a
+                    href={link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex shrink-0 items-center gap-1 text-xs text-white/60 hover:text-white [&_svg]:size-3.5"
+                  >
+                    {linkLabel}
+                    <ExternalLink />
+                  </a>
+                </div>
+              )}
+              <p className="text-sm leading-relaxed whitespace-normal text-white/45">
+                {CHANNEL_BODY[channel]} {RESTART_NOTE}
+              </p>
             </div>
             {blocker && <p className="text-xs whitespace-normal text-amber-200/70">{blocker}</p>}
             <div className="flex items-center justify-end gap-2 pt-1">
@@ -109,14 +198,14 @@ export function SoftwareChannel({
               </Button>
               <Button
                 size="sm"
-                disabled={blocker !== null || updating}
+                disabled={!ready}
                 onClick={() => {
                   onSwitch(target)
                   setOpen(false)
                 }}
               >
                 <Icon />
-                {copy.button}
+                {switchLabel(channel)}
               </Button>
             </div>
           </Card>

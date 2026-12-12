@@ -529,6 +529,7 @@ class PlainRunTest(unittest.TestCase):
                 setup, "_global_setup_lock", return_value=contextlib.nullcontext()
             ),
             patch.object(setup.driver, "ensure_driver", return_value=False),
+            patch.object(setup, "_find_direct_buses", return_value=((None, None), [])),
             patch.object(setup, "_configured_serial", return_value=None),
             patch.object(setup, "_configured_named_serial", return_value=None),
             patch.object(setup, "_find_dual_serials", return_value=(None, "HUB2")),
@@ -541,6 +542,8 @@ class PlainRunTest(unittest.TestCase):
             patch.object(setup, "_write_udev_rules") as write_rules,
             patch.object(setup, "_apply_setup") as apply_setup,
             patch.object(setup, "_configure_mantis") as configure_mantis,
+            patch.object(setup, "_apply_direct_jelly"),
+            patch.object(setup, "_release_direct_jelly"),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             setup.run(SimpleNamespace())
@@ -601,6 +604,7 @@ class HeadlessRev2Test(unittest.TestCase):
                 setup, "_attached_supported_usb_devices", return_value=devices
             ),
             patch.object(setup.driver, "ensure_driver", return_value=False),
+            patch.object(setup, "_refresh_generated_can_scripts"),
             patch.object(setup, "_wait_for_dual_channel_serial", calls["wait"]),
             patch.object(setup, "_headless_topology_snapshot", return_value=topology),
             patch.object(setup, "_configured_profile_usb_serials", return_value=strict),
@@ -738,6 +742,7 @@ class AttachedStateRev2Test(unittest.TestCase):
         before = self._state({})
         self.assertEqual(before.configured_profiles, frozenset({"axol"}))
         self.assertEqual(before.candidate_identities, (("1-1@dev4", PORT),))
+        self.assertTrue(before.jelly_bus_unresolved)
 
         after = self._state(
             {
@@ -746,6 +751,7 @@ class AttachedStateRev2Test(unittest.TestCase):
             }
         )
         self.assertEqual(after.candidate_identities, (("1-1@dev4", PORT),))
+        self.assertTrue(after.jelly_bus_unresolved)
 
 
 class RecoveryTest(unittest.TestCase):
@@ -774,6 +780,34 @@ class RecoveryTest(unittest.TestCase):
         run_root.assert_called_once_with(
             ["bash", str(setup.CAN_RESET_SCRIPT)], check=True
         )
+
+    def test_direct_arm_search_skips_every_rev2_channel(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            net_dir = Path(directory)
+            for name in ("can0", "can1", "can2", "can3", "can9"):
+                (net_dir / name).touch()
+            with (
+                patch.object(
+                    setup,
+                    "Path",
+                    side_effect=lambda value, *rest: (
+                        net_dir if value == "/sys/class/net" else Path(value, *rest)
+                    ),
+                ),
+                patch.object(setup, "_enable_board_can_transceivers"),
+                patch.object(setup, "_JETSON_RELEASE", net_dir / "missing"),
+                patch.object(setup, "_is_can_interface", return_value=True),
+                patch.object(
+                    setup, "_interface_usb_device_identity", return_value=None
+                ),
+                patch.object(setup, "_configured_profile_usb_serials", return_value={}),
+                patch.object(
+                    setup,
+                    "_hub_model_of_interface",
+                    side_effect=lambda name: None if name == "can9" else CAN_HUB_REV2,
+                ),
+            ):
+                self.assertEqual(setup._direct_arm_candidates(set()), ["can9"])
 
 
 class ResetScriptTest(unittest.TestCase):
@@ -828,8 +862,7 @@ class ResetScriptTest(unittest.TestCase):
             def read(log: Path) -> list[str]:
                 return log.read_text().splitlines() if log.exists() else []
 
-            # The bring-up script runs after the reset, with no arguments.
-            self.assertEqual(read(bringup_log), [""])
+            self.assertEqual(read(bringup_log), [setup._ONLY_DOWN_ARG])
             # Neither board is reauthorized: usbreset succeeded or never ran.
             self.assertFalse(hub.joinpath("authorized").exists())
             return read(ip_log), read(reset_log)

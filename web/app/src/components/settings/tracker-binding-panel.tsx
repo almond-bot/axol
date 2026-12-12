@@ -558,7 +558,7 @@ export function TrackerBindingPanel({
               </SetupStep>
               <SetupStep number={2}>
                 Start Collect data with <span className="font-mono">mantis_allow_uncalibrated</span>{" "}
-                turned on under Advanced. Teleoperation doesn&apos;t work for this step.
+                turned on under Advanced. Teleop doesn&apos;t work for this step.
               </SetupStep>
               <SetupStep number={3}>
                 In the Quest browser, open <span className="text-white/70">axol.almond.bot</span>,

@@ -94,6 +94,22 @@ class RaisedZeroTest(unittest.TestCase):
         self.assertNotIn("jelly_stage_2__1__loop_closure", export.link_map)
         self.assertNotIn("slider_2_loop_closure", export.joint_map)
 
+    def test_a_loop_closure_with_a_link_below_it_stays(self) -> None:
+        # The parcel Jelly's export hangs its second lift post on one.
+        path = self._export()
+        path.write_text(
+            path.read_text().replace(
+                "</robot>",
+                '<link name="jelly_stage_2" />'
+                '<joint name="post" type="fixed">'
+                '<parent link="jelly_stage_2__1__loop_closure" />'
+                '<child link="jelly_stage_2" /></joint></robot>',
+            )
+        )
+        export = _build_urdfs()._raised_zero(path, _STAGES)
+        self.assertIn("jelly_stage_2__1__loop_closure", export.link_map)
+        self.assertIn("jelly_stage_2", export.link_map)
+
     def test_an_export_zeroed_raised_is_unchanged(self) -> None:
         path = self._export(lower="0")
         # Upper 0 and lower 0 is no travel; give the stroke on the other side.

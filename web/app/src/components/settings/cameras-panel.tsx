@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { CameraOff, Loader2, RotateCw } from "lucide-react"
+import { Box, CameraOff, Loader2, RotateCw } from "lucide-react"
 import {
   apiUrl,
   cameraSerials,
@@ -9,6 +9,7 @@ import {
   type CameraDevice,
   type CameraSlot,
   type CameraSpec,
+  type DepthRole,
 } from "@/lib/supervisor"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
@@ -36,6 +37,15 @@ const RESOLUTIONS: { value: string; label: string }[] = [
   { value: "HD1080", label: "HD1080 (1920×1080)" },
   { value: "HD1200", label: "HD1200 (1920×1200)" },
   { value: RESOLUTION_OFF, label: "Off" },
+]
+
+/** Neural depth models for Teleop's 3D scene, fastest first. */
+export const DEPTH_MODELS: { value: string; label: string }[] = [
+  { value: "auto", label: "Automatic" },
+  { value: "NEURAL_LIGHT", label: "Neural Light (fastest)" },
+  { value: "NEURAL", label: "Neural" },
+  { value: "NEURAL_PLUS", label: "Neural Plus" },
+  { value: "NEURAL_MAX", label: "Neural Max (sharpest)" },
 ]
 
 /**
@@ -170,8 +180,14 @@ export function CamerasPanel({
           ? "Assign the cameras connected to this host to the head and to each Mantis. This layout is separate from Axol's."
           : "Assign the cameras connected to this host to their places on Axol."}{" "}
         Then choose what each camera does. Collect data and Run policy need at least one camera set
-        to Record. Teleoperation sends the cameras set to Stream to the headset.
+        to Record. Teleop sends the cameras set to Stream to the headset and the Teleop page.
       </p>
+      {!mantisMode && (
+        <p className="text-xs text-white/45">
+          Cameras marked <DepthBadge /> also measure depth. Teleop builds a 3D scene from them, so
+          you can pick objects in the 3D view.
+        </p>
+      )}
 
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
@@ -224,7 +240,8 @@ export function CamerasPanel({
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-0.5">
                     <span className="font-mono text-xs text-white/85">{d.serial}</span>
                     <KindBadge kind={d.kind} />
-                    <span className="text-[11px] text-white/45">{humanModel(d.model)}</span>
+                    {cameraDepth(d) && <DepthBadge />}
+                    <span className="text-[11px] text-white/45">{cameraName(d)}</span>
                     {slot && (
                       <span className="ml-auto text-[11px] text-[#eff483]">→ {slot.label}</span>
                     )}
@@ -253,11 +270,50 @@ export function CamerasPanel({
         />
       </div>
 
+      {!mantisMode && (
+        <div className="flex flex-col gap-2 border-t border-white/10 pt-4">
+          <div className="grid grid-cols-2 gap-3">
+            {(
+              [
+                ["head", "camera-depth-head", "Head camera depth"],
+                ["wrist", "camera-depth-wrist", "Wrist camera depth"],
+              ] as [DepthRole, string, string][]
+            ).map(([role, id, label]) => (
+              <div key={role} className="flex flex-col gap-1">
+                <Label htmlFor={id}>{label}</Label>
+                <Select
+                  id={id}
+                  value={spec.depth_models?.[role] ?? "auto"}
+                  onChange={(e) =>
+                    onChange({
+                      ...spec,
+                      depth_models: { ...spec.depth_models, [role]: e.target.value },
+                    })
+                  }
+                  title="Model that measures depth for Teleop's 3D scene."
+                >
+                  {DEPTH_MODELS.map((m) => (
+                    <SelectOption key={m.value} value={m.value} label={m.label} />
+                  ))}
+                </Select>
+              </div>
+            ))}
+          </div>
+          <span className="text-[10px] text-white/35">
+            Sharper models show more detail but take longer, so the scene and the video update less
+            often. Automatic picks the sharpest model this computer runs smoothly. If the computer
+            can&apos;t run a model, Teleop uses Automatic. Changes apply the next time Teleop
+            starts.
+          </span>
+        </div>
+      )}
+
       <div className="flex flex-col gap-3 border-t border-white/10 pt-4">
         <Label>{mantisMode ? "Mantis cameras" : "Axol cameras"}</Label>
         {cameraSlots.map((slot) => {
           const serial = serials[slot.key]?.trim() ?? ""
           const kind = kindBySerial.get(serial)
+          const device = (devices ?? []).find((d) => String(d.serial) === serial)
           const stereo = kind === "stereo"
           const assignedSlot = serial !== ""
           return (
@@ -273,6 +329,7 @@ export function CamerasPanel({
                   )}
                   <Label className="text-white/70">{slot.label}</Label>
                   {kind && <KindBadge kind={kind} />}
+                  {device && cameraDepth(device) && <DepthBadge />}
                 </div>
                 <Select
                   value={serial}
@@ -288,7 +345,7 @@ export function CamerasPanel({
                     <SelectOption
                       key={device.serial}
                       value={String(device.serial)}
-                      label={`${device.serial} · ${humanModel(device.model)}`}
+                      label={`${device.serial} · ${cameraName(device)}${cameraDepth(device) ? " · Depth" : ""}`}
                     />
                   ))}
                 </Select>
@@ -318,6 +375,34 @@ export function CamerasPanel({
         })}
       </div>
     </div>
+  )
+}
+
+/** What a newer host adds to each detected camera: its product name, and
+ *  whether it measures depth (stereo cameras do). */
+type NamedCamera = CameraDevice & { name?: unknown; depth?: unknown }
+
+/** The camera's product name ("ZED X Mini"), or its SDK model made readable. */
+function cameraName(device: NamedCamera): string {
+  return typeof device.name === "string" && device.name ? device.name : humanModel(device.model)
+}
+
+/** Whether the camera feeds Teleop's 3D scene. An older host doesn't say:
+ *  a stereo camera does, a mono one doesn't. */
+function cameraDepth(device: NamedCamera): boolean {
+  return typeof device.depth === "boolean" ? device.depth : device.kind === "stereo"
+}
+
+function DepthBadge() {
+  return (
+    <span
+      data-testid="depth-badge"
+      className="inline-flex items-center gap-1 rounded border border-sky-300/30 bg-sky-300/10 px-1.5 py-0.5 text-[10px] tracking-wide text-sky-200 uppercase"
+      title="Measures depth for Teleop's 3D scene"
+    >
+      <Box className="size-3" />
+      Depth
+    </span>
   )
 }
 

@@ -84,6 +84,11 @@ _FORCE_GRACE_S = 5.0
 # (``almond_axol.teleop.shutdown.take_stop_choice``).
 _STOP_CHOICE_OPS = frozenset({"teleop", "collect-data"})
 
+# Subprocesses the serve process itself owns, though one may start while an
+# op runs: the 3D scene worker (``SceneHub``) is shared by every viewer and
+# stops on its own when the op stops streaming depth.
+SERVE_CHILDREN = frozenset({"axol-scene"})
+
 # The dataset recorder subprocess (``record_proc``'s "dataset-recorder") is
 # the one child the fast kill must spare: after Stop it is *finalizing* the
 # dataset — encoding the last episode, closing the parquet writers, writing
@@ -811,6 +816,15 @@ class OperationRunner:
         cmd = COMMANDS.get(op_id)
         if cmd is None or not cmd.is_operation:
             raise KeyError(op_id)
+        if cmd.alias_of is not None:
+            # An old name (``jog`` runs Teleop): start the operation it names,
+            # with its args renamed to match.
+            if op_id == "jog":
+                from ..cli.jog import teleop_args
+
+                args = teleop_args(args)
+            op_id = cmd.alias_of
+            cmd = COMMANDS[op_id]
         with self._lock:
             if self.is_running():
                 raise RuntimeError("an operation is already running")
@@ -1238,7 +1252,7 @@ class OperationRunner:
             return
         grace = (
             _PARK_STOP_GRACE_S
-            if session.command_id in ("teleop", "collect-data", "jog")
+            if session.command_id in ("teleop", "collect-data")
             else _STOP_GRACE_S
         )
         thread.join(timeout=grace)
@@ -1294,7 +1308,7 @@ class OperationRunner:
             targets = [
                 c
                 for c in multiprocessing.active_children()
-                if c.pid not in self._baseline_children
+                if c.pid not in self._baseline_children and c.name not in SERVE_CHILDREN
             ]
         spared_any = False
         for child in targets:
@@ -1596,6 +1610,24 @@ class OperationRunner:
             merged["stream_resolution"] = stream_res
         return merged
 
+    @staticmethod
+    def _depth_models(cameras: dict[str, Any] | None) -> dict[str, str]:
+        """The depth model picked for each camera role (``depth_models`` in
+        the camera spec: ``{"head": "NEURAL_MAX", "wrist": "NEURAL_PLUS"}``).
+        A role left out, or set to anything else (``"auto"``), runs the
+        computer's default."""
+        from ..video.depth_specs import DEPTH_ROLES
+        from ..video.gst_zed import SDK_DEPTH_MODES
+
+        raw = (cameras or {}).get("depth_models")
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            role: raw[role]
+            for role in DEPTH_ROLES
+            if isinstance(raw.get(role), str) and raw[role] in SDK_DEPTH_MODES
+        }
+
     def _attach_cameras_to_teleop(
         self,
         cfg: Any,
@@ -1633,12 +1665,18 @@ class OperationRunner:
         cfg.cameras = cam_map
         if camera_eyes:
             cfg.camera_eyes = camera_eyes
+        depth_models = self._depth_models(cameras)
+        if depth_models and hasattr(cfg, "depth_models"):
+            cfg.depth_models = depth_models
         if stream_res:
             cfg.resolution = stream_res
         stereo_slots = sorted(s for s in cam_map if cam_map[s] in detected)
         stereo_note = f" (stereo: {', '.join(stereo_slots)})" if stereo_slots else ""
         resolution_note = f" @ {stream_res}" if stream_res else ""
-        viewer = "the Jog page" if op_id == "jog" else "the headset"
+        viewer = {
+            "teleop": "the Teleop page and the headset",
+            "sensors": "the Sensors page",
+        }.get(op_id, "the headset")
         session.emit(
             f"[serve] {op_id}: streaming cameras to {viewer} "
             f"({', '.join(sorted(cam_map))}){stereo_note}{resolution_note}"

@@ -41,14 +41,16 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from pathlib import Path
+from typing import Any, Protocol
 
 import numpy as np
 
 from ..constants import ARM_JOINTS, AxolModel, Joint, is_parcel_gripper, urdf_path
+from ..kinematics.gripper_joints import GripperJoints, gripper_joints
 from ..robot.control import ContactWatchdog
 from ..robot.gravity import GravityCompensator
-from ..settings import resolve_gripper, resolve_robot_model
+from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
 from .absolute_pose import AbsoluteCalibration
 from .box import right_stick_axis
 from .config import VRTeleopConfig
@@ -63,6 +65,8 @@ from .recorder import make as _recorder_make
 from .tcp import AbsoluteTCPMapping
 
 _IK_RECV_TIMEOUT = 5.0  # seconds; avoid blocking forever if IK process hangs
+# How long a sync_to_measured waits for the worker's ("synced", q) reply.
+_SYNC_RECV_TIMEOUT = 5.0
 # How long one loop pass waits for a reply the worker still owes (see
 # VRTeleopCore._settle_ik_replies), and how often that wait is reported.
 _IK_SETTLE_POLL = 0.25
@@ -91,6 +95,48 @@ BOX_WRIST_JOINTS: tuple[Joint, ...] = (Joint.WRIST_2, Joint.WRIST_3)
 # measured joint positions (rad, ``(8,)``, ARM_JOINTS order + gripper) and
 # impedance stiffness per arm joint (Nm/rad, ``(7,)``). See measured_arms.
 MeasuredArms = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+class ArmHandover(Protocol):
+    """Another command source sharing the arms with a :class:`VRTeleopCore`.
+
+    The Teleop page (:class:`~almond_axol.teleop.page.TeleopArbiter`) moves
+    the arms without this core. Before the headset engages or a reset plans,
+    the core's IK thread asks for the pose the other source is commanding
+    (:meth:`handover_pose`) and seats itself there (see
+    :meth:`VRTeleopCore.sync_to_measured`), so the headset takes over from
+    where the arms are instead of jumping back to its own stale target.
+    """
+
+    def handover_pose(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """The ``(8,)`` pose per arm to take over from, or None for none.
+
+        Called on the IK thread. Returning a pose freezes the other source
+        there until :meth:`handover_synced` or :meth:`handover_failed`.
+        """
+        ...
+
+    def handover_synced(self, seq: int) -> None:
+        """The core is seated at the pose; outputs from ``seeded_seq >= seq`` on."""
+        ...
+
+    def handover_failed(self) -> None:
+        """The core could not seat itself; the other source keeps the arms."""
+        ...
+
+
+def _load_gripper_joints(
+    path: Path, logger: logging.Logger | None
+) -> GripperJoints | None:
+    """The URDF's gripper joints, or None when they can't be read (the
+    joints push then carries none and the viewers keep the fingers still)."""
+    try:
+        return gripper_joints(path)
+    except Exception:  # noqa: BLE001 - a missing pose must not stop teleop
+        (logger or logging.getLogger(__name__)).exception(
+            "teleop: couldn't read the gripper joints of %s", path.name
+        )
+        return None
 
 
 def measured_arms(robot: object) -> MeasuredArms | None:
@@ -324,6 +370,9 @@ class VRTeleopCore:
         robot_model: Axol version the IK solver runs (``KinematicsConfig.
             robot_model``); names the URDF the headset overlay loads. ``None``
             infers it from whether Jelly is enabled.
+        jelly_design: The Jelly design the IK solver runs
+            (``KinematicsConfig.jelly_design``), which picks the mobile
+            Axol's URDF too. ``None`` reads it from the shared settings.
         broadcast_mode: Optional callback ``(key: str, value) -> None`` fired
             on the IK thread whenever a live setting changes (see
             :meth:`set_live`), so the adapter can push the new state to the
@@ -343,19 +392,22 @@ class VRTeleopCore:
         broadcast_json: Callable[[dict], None] | None = None,
         robot_model: str | None = None,
         *,
+        jelly_design: str | None = None,
         record_raw_tcp: bool = False,
     ) -> None:
         self.config = config
         # Resolved here, not per broadcast: it may read the settings file.
         model = resolve_robot_model(robot_model)
-        self._urdf_file = urdf_path(
+        mobile = model is AxolModel.MOBILE
+        urdf = urdf_path(
             model,
-            gripper=(
-                resolve_gripper(config.gripper)
-                if model is AxolModel.MOBILE
-                else "parallel"
-            ),
-        ).name
+            gripper=resolve_gripper(config.gripper) if mobile else "parallel",
+            jelly=resolve_jelly_design(jelly_design) if mobile else "standard",
+        )
+        self._urdf_file = urdf.name
+        # The URDF's gripper joints, posed from each opening in the joints
+        # push (fingers or the parcel gripper's plate).
+        self._gripper_joints = _load_gripper_joints(urdf, logger)
         self._logger = logger
         self._broadcast = broadcast_tracking
         self._broadcast_mode = broadcast_mode
@@ -675,6 +727,23 @@ class VRTeleopCore:
             self.config.record, "cmd", {"tgt": 14, "ema": 14, "out": 14}
         )
 
+        # Another command source sharing the arms (the Teleop page, see
+        # :class:`~almond_axol.teleop.page.TeleopArbiter`). While it holds
+        # the arms this core's target is stale, so before the headset
+        # engages or a reset plans, run_ik_loop asks it for the pose it is
+        # commanding and seats the worker and the filters there (see
+        # _handover_sync). None when nothing else drives the arms.
+        self.handover: ArmHandover | None = None
+        # The worker pipe run_ik_loop is serving (for sync_to_measured).
+        self._ik_conn: multiprocessing.connection.Connection | None = None
+        # A deferred filter seed from sync_to_measured, applied by the next
+        # compute_output on the control thread: ``(left, right, seq)``.
+        self._pending_seed: tuple[np.ndarray, np.ndarray, int] | None = None
+        self._sync_seq = 0
+        # The last sync whose seed compute_output has applied: an output
+        # computed after this is at the synced pose.
+        self.seeded_seq = 0
+
     # ------------------------------------------------------------------
     # Seeding (called once at connect, before the IK loop starts)
     # ------------------------------------------------------------------
@@ -782,6 +851,100 @@ class VRTeleopCore:
         if grips is not None:
             self.set_initial_grips(*grips)
             self.seed_filters(cur_left, cur_right)
+
+    # ------------------------------------------------------------------
+    # Taking the arms over from another command source
+    # ------------------------------------------------------------------
+
+    def sync_to_measured(
+        self,
+        left: np.ndarray,
+        right: np.ndarray,
+        *,
+        conn: multiprocessing.connection.Connection | None = None,
+        defer_seed: bool = False,
+    ) -> int:
+        """Seat the worker's joints and this core's state at the arms' pose.
+
+        For a takeover after something else moved the arms (a policy, the
+        Teleop page): the worker's own last solution is stale, and engaging
+        or resetting from it would drag the arms back toward it. ``left`` /
+        ``right`` are ``(8,)`` poses (7 arm joints, then the gripper).
+
+        Sends the worker ``("sync", left, right)`` and adopts its reply as a
+        stationary target, then seeds the grips and the smoothing filters at
+        the pose. Call on the IK thread, between frame dispatches (``conn``
+        defaults to the pipe :meth:`run_ik_loop` serves). With
+        ``defer_seed`` the filters are seeded by the next
+        :meth:`compute_output` on the control thread instead, so a control
+        tick never sees a half-seeded filter; :attr:`seeded_seq` then reaches
+        the returned sequence number. Raises when the worker does not answer.
+        """
+        conn = conn if conn is not None else self._ik_conn
+        if conn is None:
+            raise RuntimeError("no IK worker pipe to sync through")
+        left = np.asarray(left, dtype=np.float32)
+        right = np.asarray(right, dtype=np.float32)
+        conn.send(("sync", left[:7].copy(), right[:7].copy()))
+        result = recv_with_timeout(conn, _SYNC_RECV_TIMEOUT)
+        if result is None:
+            # The worker still answers later; the IK loop discards that reply.
+            self._note_ik_timeout(_SYNC_RECV_TIMEOUT)
+        if not (isinstance(result, tuple) and result[0] == "synced"):
+            raise RuntimeError(f"unexpected sync reply from IK worker: {result!r}")
+        # _hold_target, not a bare ``self.q =``: run_ik_loop's set_target()
+        # keeps starting playback segments toward the worker's echoed q even
+        # while disengaged, and compute_output prefers the segment over
+        # ``q`` — a leftover segment still points at the worker's pre-sync
+        # (stale) solution. Adopting via _hold_target clears it.
+        self._hold_target(np.asarray(result[1], dtype=np.float32))
+        self._sync_seq += 1
+        seq = self._sync_seq
+        if defer_seed:
+            self._pending_seed = (left.copy(), right.copy(), seq)
+        else:
+            self.l_grip = float(left[7])
+            self.r_grip = float(right[7])
+            self.seed_filters(left, right)
+            self.seeded_seq = seq
+        return seq
+
+    def note_arms_moved(self) -> None:
+        """Something else moved the arms off the rest pose: a stop must park."""
+        self._at_rest = False
+
+    def _apply_pending_seed(self) -> None:
+        """Seed the filters at a deferred sync's pose (control thread)."""
+        pending = self._pending_seed
+        if pending is None:
+            return
+        self._pending_seed = None
+        left, right, seq = pending
+        self.l_grip = float(left[7])
+        self.r_grip = float(right[7])
+        self.seed_filters(left, right)
+        self.seeded_seq = seq
+
+    def _handover_sync(self, conn: multiprocessing.connection.Connection) -> bool:
+        """Take the arms from :attr:`handover`'s source if it holds them (IK thread).
+
+        Returns False when the source holds them and the sync failed: the
+        caller must not engage or plan from the stale target.
+        """
+        hook = self.handover
+        if hook is None:
+            return True
+        pose = hook.handover_pose()
+        if pose is None:
+            return True
+        try:
+            seq = self.sync_to_measured(pose[0], pose[1], conn=conn, defer_seed=True)
+        except Exception:  # noqa: BLE001 - the other source keeps the arms
+            self._logger.exception("Could not take the arms over from the page")
+            hook.handover_failed()
+            return False
+        hook.handover_synced(seq)
+        return True
 
     # ------------------------------------------------------------------
     # Reset control
@@ -2155,6 +2318,10 @@ class VRTeleopCore:
         if self._rec is not None:
             self._rec.set_engaged(self.teleop_enabled)
 
+        # A takeover from another source (sync_to_measured) seeds the filters
+        # here, on the thread that advances them.
+        self._apply_pending_seed()
+
         # Post-engage velocity ramp: smoothstep the cap from engage_max_vel to
         # teleop_max_vel across engage_duration. The old behaviour held the
         # low cap for the whole window and then stepped to full speed — error
@@ -2525,6 +2692,7 @@ class VRTeleopCore:
         (``KinematicsSolver.set_gripper``).
         """
         ik_interval = 1.0 / self.config.ik_frequency
+        self._ik_conn = conn
         last_frame = None
         recv_timeout_count = 0
         last_dead_warn = 0.0
@@ -2596,6 +2764,16 @@ class VRTeleopCore:
                 and self.q is not None
                 and not self.reset_interp.is_active()
             ):
+                # The page may have moved the arms: plan from where it holds
+                # them, never from this core's stale target.
+                synced_before = self._sync_seq
+                if not self._handover_sync(conn):
+                    self._reset_latched = False
+                    self._reset_error = "could not take the arms over from the page"
+                    self.reset_error = self._reset_error
+                    self._pace(t0, ik_interval)
+                    continue
+                handed_over = self._sync_seq != synced_before
                 # Clear a refused plan's reason before the latch drops, so a
                 # guarded_return polling is_resetting never pairs this new
                 # dispatch with the previous rejection.
@@ -2623,9 +2801,11 @@ class VRTeleopCore:
                     # there also freezes the output for the (possibly
                     # seconds-long) planning window, so playback starts exactly
                     # where the arm stopped.
+                    # After a handover the synced target is the command (the
+                    # filters are seeded there on the next control tick).
                     q_plan = self.q.copy()
-                    pos_l = self.smooth_left.position
-                    pos_r = self.smooth_right.position
+                    pos_l = None if handed_over else self.smooth_left.position
+                    pos_r = None if handed_over else self.smooth_right.position
                     if pos_l is not None and self.left_indices:
                         q_plan[self.left_indices] = pos_l
                     if pos_r is not None and self.right_indices:
@@ -2769,6 +2949,14 @@ class VRTeleopCore:
                 self.update_engage(frame)
             except Exception:
                 self._logger.exception("Engage update failed; keeping last target")
+                self._pace(t0, ik_interval)
+                continue
+
+            # The headset wants the arms while the page still holds them:
+            # take over from the page's pose before this frame engages the
+            # worker (its engage snapshot is then where the arms are).
+            if self.teleop_enabled and not self._handover_sync(conn):
+                self._disengage_all("Teleop disabled (the page kept the arms)")
                 self._pace(t0, ik_interval)
                 continue
 
@@ -3107,6 +3295,16 @@ class VRTeleopCore:
                     "q": q,
                     "l_grip": round(float(left[7]), 3),
                     "r_grip": round(float(right[7]), 3),
+                    "grip_joints": (
+                        {
+                            name: round(v, 4)
+                            for name, v in self._gripper_joints.values(
+                                float(left[7]), float(right[7])
+                            ).items()
+                        }
+                        if self._gripper_joints is not None
+                        else {}
+                    ),
                     "engaged": self.teleop_enabled,
                     "urdf": self._urdf_file,
                     "lift": (

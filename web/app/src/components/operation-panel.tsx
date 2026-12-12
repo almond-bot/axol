@@ -1,4 +1,13 @@
-import { type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from "react"
+import {
+  lazy,
+  type ReactNode,
+  type RefObject,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import {
   AlertTriangle,
   ChevronRight,
@@ -54,10 +63,15 @@ import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { cn, sentenceCase } from "@/lib/utils"
 import { useVrSocket } from "@/lib/vr-socket"
+import { useLidarConfigured } from "@/lib/lidar-stream"
+import type { AxolModel, GripperType, JellyDesign } from "@/lib/supervisor"
 import { SimRobotPicker, type SimRobot } from "@/components/sim-robot-picker"
 import { ElapsedTime, OperationIcon, StartupBar } from "@/components/operation-launcher"
 import { useStartupView } from "@/lib/operation-progress"
 import type { CatalogEntry } from "@/lib/operation-catalog"
+
+// three.js is heavy: load the lidar view only when a run shows it.
+const LidarView = lazy(() => import("@/components/lidar/lidar-view"))
 
 const MANTIS_TRACKER_SOURCES = new Set<MantisTrackerSource>(["quest", "lighthouse"])
 
@@ -111,6 +125,7 @@ export function OperationPanel({
   onStop,
   onEpisode,
   workspace,
+  hostRobot = null,
 }: {
   /** How the app presents the operation: its icon and name. */
   entry: CatalogEntry
@@ -164,6 +179,8 @@ export function OperationPanel({
   /** The operation's own screen (Jog's 3D view and controls), shown
    *  below the run details. */
   workspace?: ReactNode
+  /** The host's robot model, drawn in the lidar view. */
+  hostRobot?: { model: AxolModel; gripper: GripperType; jelly: JellyDesign } | null
 }) {
   // Per-run inputs: every required field plus the op's curated run-identity
   // fields (repo id, task, policy path, episode, …) — required ones first.
@@ -374,7 +391,12 @@ export function OperationPanel({
   const showFeeds = meta.usesHeadset && !isSim && !armsOff && !(mantisMode && meta.id === "teleop")
   // Live session settings come from the VR server, which every headset run
   // starts (sim and arms-off included) except grippers-only Mantis teleop.
-  const showSettings = meta.usesHeadset && !(mantisMode && meta.id === "teleop")
+  // Teleop's workspace keeps them behind its own Session settings button,
+  // which works in its full-screen view too.
+  const showSettings =
+    meta.usesHeadset &&
+    !(mantisMode && meta.id === "teleop") &&
+    !(workspace && meta.id === "teleop")
   const camCount = recordingCameraCount(cameras, mantisMode)
   const currentTrackerReadinessState =
     trackerReadinessSource === mantisSource ? trackerReadinessState : "loading"
@@ -583,21 +605,27 @@ export function OperationPanel({
               Mantis teleop is grippers-only (no cameras). Mantis collection
               still relays its configured camera feeds even when
               Lighthouse makes the headset unnecessary. */}
-          {live && (meta.episodeControl || showFeeds || showSettings) && (
+          {live && (meta.episodeControl || (showFeeds && !workspace) || showSettings) && (
             <OperatorDeck
               label={meta.label}
               episodeControl={meta.episodeControl}
-              showFeeds={showFeeds}
+              // A workspace (Teleop's) shows the feeds itself.
+              showFeeds={showFeeds && !workspace}
               showSettings={showSettings}
+              // Teleop's workspace draws the lidar map in its own 3D view.
+              showLidarCard={!workspace}
               policy={policy}
               onEpisode={onEpisode}
               host={host}
               vrPort={vrPort}
+              sim={isSim}
+              hostRobot={hostRobot}
             />
           )}
 
           <RunningHints
-            usesHeadset={meta.usesHeadset}
+            // Teleop's workspace has its own headset card.
+            usesHeadset={meta.usesHeadset && !workspace}
             mantisMode={mantisMode}
             mantisSource={mantisSource}
             dataCollection={meta.id === "collect-data"}
@@ -930,19 +958,25 @@ function OperatorDeck({
   episodeControl,
   showFeeds,
   showSettings,
+  showLidarCard,
   policy,
   onEpisode,
   host,
   vrPort,
+  sim,
+  hostRobot,
 }: {
   label: string
   episodeControl: boolean
   showFeeds: boolean
   showSettings: boolean
+  showLidarCard: boolean
   policy: PolicyState | null
   onEpisode: (command: string) => void
   host: string
   vrPort: number
+  sim: boolean
+  hostRobot: { model: AxolModel; gripper: GripperType; jelly: JellyDesign } | null
 }) {
   const [fullscreen, setFullscreen] = useState(false)
   // Relayed headset HUD state (armed confirm popup / record countdown), from
@@ -953,6 +987,9 @@ function OperatorDeck({
   const [vrSocket, setVrSocket] = useState<WebSocket | null>(null)
   // Without the feed card (sim, arms-off) the settings card connects itself.
   const ownSocket = useVrSocket(host, vrPort, showSettings && !showFeeds)
+  // A sim run has its own viewer; the lidar shows the real robot's space.
+  const lidarConfigured = useLidarConfigured() === true
+  const showLidar = showLidarCard && lidarConfigured && !sim
 
   function toggleFullscreen() {
     const next = !fullscreen
@@ -995,6 +1032,11 @@ function OperatorDeck({
           onHud={setHud}
           onSocket={setVrSocket}
         />
+      )}
+      {showLidar && !fullscreen && (
+        <Suspense fallback={null}>
+          <LidarView robot={hostRobot} socket={showFeeds ? vrSocket : ownSocket} />
+        </Suspense>
       )}
       {showSettings && !fullscreen && <SessionSettings socket={showFeeds ? vrSocket : ownSocket} />}
       {hud?.confirm && <ConfirmPopup action={hud.confirm} policy={policy} />}

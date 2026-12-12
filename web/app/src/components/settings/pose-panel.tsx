@@ -1,6 +1,12 @@
 import { lazy, Suspense, useMemo, useState } from "react"
 import { Loader2, RotateCcw } from "lucide-react"
-import type { AxolModel, GripperType, SettingsField, SettingValue } from "@/lib/supervisor"
+import type {
+  AxolModel,
+  GripperType,
+  JellyDesign,
+  SettingsField,
+  SettingValue,
+} from "@/lib/supervisor"
 import { Slider } from "@/components/ui/slider"
 import { Button } from "@/components/ui/button"
 import type { JointLimits } from "./pose-viewer"
@@ -53,11 +59,14 @@ export function PosePanel({
   onChange,
   robotModel,
   gripper = "parallel",
+  jelly = "standard",
 }: {
   /** Which Axol version to preview the pose on. */
   robotModel: AxolModel
   /** The fitted gripper (the mobile Axol has a URDF per gripper). */
   gripper?: GripperType
+  /** Which Jelly the mobile Axol rides on (it has a URDF per Jelly). */
+  jelly?: JellyDesign
   /** The rest-pose settings fields (teleop.rest_pose_left / _right). */
   fields: SettingsField[]
   /** Draft settings values (sparse; unset keys mean "use the default"). */
@@ -110,9 +119,10 @@ export function PosePanel({
           }
         >
           <PoseViewer
-            key={`${robotModel}-${gripper}`}
+            key={`${robotModel}-${gripper}-${jelly}`}
             robotModel={robotModel}
             gripper={gripper}
+            jelly={jelly}
             jointValues={jointValues}
             onLoaded={setLimits}
           />

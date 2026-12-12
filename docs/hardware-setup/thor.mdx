@@ -151,24 +151,24 @@ This downloads several gigabytes. Plan for about 10 minutes.
 
 ## Install the camera driver
 
-Once JetPack is installed, install the **Stereolabs driver built for the MIC-742**: `stereolabs-advantech-mic742` release **1.4.3 for L4T 39.2.0**. It is the only driver that works with Advantech's image. Drivers for the ZED Box, the ZED Link or NVIDIA's developer kit do not work on the MIC-742.
+Once JetPack is installed, install the **Stereolabs driver built for the MIC-742**: `stereolabs-advantech-mic742` release **1.5.0 for L4T 39.2.0**. It is the only driver that works with Advantech's image. Drivers for the ZED Box, the ZED Link or NVIDIA's developer kit do not work on the MIC-742.
 
 | File | Download | MD5 |
 |---|---|---|
-| Camera driver | [stereolabs-advantech-mic742_1.4.3-L4T39.2.0_arm64.deb](https://downloads.almond.bot/mic742/jp7.2/stereolabs-advantech-mic742_1.4.3-L4T39.2.0_arm64.deb) | `e92cdd0b2e4bb2f81a4a43eb9bda1b4d` |
+| Camera driver | [stereolabs-advantech-mic742_1.5.0-L4T39.2.0_arm64.deb](https://download.stereolabs.com/drivers/partners/advantech/MIC742/39.2/1.5.0/stereolabs-advantech-mic742_1.5.0-L4T39.2.0_arm64.deb) | `447c4e774fffcd851d9bc497d8f108eb` |
 
 On the MIC-742:
 
 ```bash
-curl -LO https://downloads.almond.bot/mic742/jp7.2/stereolabs-advantech-mic742_1.4.3-L4T39.2.0_arm64.deb
-sudo dpkg -i stereolabs-advantech-mic742_1.4.3-L4T39.2.0_arm64.deb
+curl -LO https://download.stereolabs.com/drivers/partners/advantech/MIC742/39.2/1.5.0/stereolabs-advantech-mic742_1.5.0-L4T39.2.0_arm64.deb
+sudo dpkg -i stereolabs-advantech-mic742_1.5.0-L4T39.2.0_arm64.deb
 sudo reboot
 ```
 
-Then install the ZED SDK release for JetPack 7.2 (L4T 39.2) from the [Stereolabs download page](https://www.stereolabs.com/developers/release).
+Then install ZED SDK 5.6.1 for JetPack 7.2 (L4T 39.2) from the [Stereolabs download page](https://www.stereolabs.com/developers/release). Pick the TensorRT 10 build, which matches JetPack 7.2.
 
 <Note>
-  The Axol installer and updater never change the MIC-742 camera driver. Upgrade it by hand, and only to a release built for the L4T version that Advantech's image runs.
+  After this, the Axol installer and updater keep the driver and the ZED SDK at the releases Axol pins (see [`zed.driver`](/cli/zed-driver) and [`zed.sdk`](/cli/zed-sdk)). They need internet access to download them.
 </Note>
 
 ## Verify
@@ -178,7 +178,7 @@ Before you install the Axol software, check the L4T release, JetPack and the dri
 ```bash
 head -1 /etc/nv_tegra_release      # expect: # R39 (release), REVISION: 2.x
 dpkg -l nvidia-jetpack | tail -1    # expect: ii  nvidia-jetpack  7.2.x
-dpkg -l | grep stereolabs           # expect: stereolabs-advantech-mic742  1.4.3-L4T39.2.0
+dpkg -l | grep stereolabs           # expect: stereolabs-advantech-mic742  1.5.0-L4T39.2.0
 ```
 
 If the first line doesn't say `R39` with revision `2`, reflash with Advantech's image.

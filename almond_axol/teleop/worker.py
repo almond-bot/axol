@@ -16,7 +16,7 @@ import signal
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -54,6 +54,9 @@ from .box import (
 from .config import VRTeleopConfig
 from .filter import LagCompensatedLowPass
 from .recorder import make as _recorder_make
+
+if TYPE_CHECKING:
+    from ..kinematics.solver import ElbowSwivel
 
 _logger = logging.getLogger(__name__)
 
@@ -160,6 +163,19 @@ _STOW_PLAN_STEP_M = 0.025
 _STOW_PLAN_SPAN_M = 0.20
 _STOW_PLAN_POS_TOL_M = 0.008
 _STOW_ELBOW_OUT_MAX_M = 0.02
+# With Jelly's lift near the bottom, the elbows of a box held
+# box_stow_height below the shoulders hang into the deck. A candidate also
+# has to keep every arm link _STOW_DECK_CLEAR_M clear of the parts the lift
+# leaves behind (the deck, base and lower stage). A candidate inside them
+# ends the search at that height: further out only lowers the elbows. When
+# no candidate at box_stow_height reaches, tucks and clears, and the arms
+# came within _STOW_DECK_NEAR_M of the deck, the search runs again with the
+# box centre at shoulder height (_STOW_PLAN_FALLBACK_HEIGHT_M below them),
+# which lifts the elbows off it. Failing both, the best of all (clear of the
+# deck first, then in reach, then the tighter elbows).
+_STOW_DECK_CLEAR_M = 0.01
+_STOW_DECK_NEAR_M = 0.025
+_STOW_PLAN_FALLBACK_HEIGHT_M = 0.0
 # The move carries the box on a straight line while the arms' posture and
 # elbows blend into the planned pose; it lasts long enough for the box to
 # move at box_stow_speed, turn at _STOW_TURN_RAD_S and every joint to move
@@ -397,12 +413,43 @@ _PARCEL_BODY_CLEARANCE_M = 0.0
 # Longest step (m) along its swivel an elbow hint asks for (swivel_step): the
 # swivel is a curve, and a longer step's chord leaves it.
 _ELBOW_HINT_STEP_M = 0.03
+# How far box mode's elbow hint leans "down" toward the back (see
+# elbow_swivel_hint's ``back``), so a box pulled in to the chest tucks the
+# elbows behind instead of swinging them out to the side.
+_BOX_ELBOW_BACK = 0.5
+# Box mode with the lift lowered (see _clear_elbow_out): how far outside the
+# collision cost's shell (m) the elbow hint keeps each arm from the parts the
+# lift leaves behind, so the cost stays off and the hint alone holds the
+# elbow; the angles it tries, from the set angle out to level (step, rad);
+# how fast (rad/s) the clearing angle may rise toward a higher angle; how
+# fast it keeps rising while the arm touches those parts even where the
+# angles it tries look clear (they swing the arm rigidly, which the real
+# swivel only approximates); and how fast it may come back down once the arm
+# is outside the shell, so an arm hovering at the edge doesn't flutter.
+_ELBOW_CLEAR_BUFFER_M = 0.008
+_ELBOW_CLEAR_STEP_RAD = math.radians(3.0)
+_ELBOW_CLEAR_RISE_RAD_S = math.radians(120.0)
+_ELBOW_CLEAR_PUSH_RAD_S = math.radians(30.0)
+_ELBOW_CLEAR_RELAX_RAD_S = math.radians(40.0)
+# Points checked along each upper-arm and elbow capsule's segment.
+_ELBOW_CLEAR_SAMPLES = 9
 # Box mode's (position, orientation) IK weight multipliers. A clamp needs each
 # gripper's yaw to a fraction of a degree — half a degree tip-out holds the
 # angled grasp's tip a millimetre off the box — and at the arm weights the
 # manipulability cost and the elbow hint settle against a pose error that
 # size (0.3-0.5° tip-out in the angled grasp); these hold it under 0.05°.
 _BOX_POSE_WEIGHT_SCALE = (2.0, 4.0)
+# Box mode keeps the pair square when one hand can't reach its slot (see
+# _square_pair): how much more (m) one hand must miss its target than the
+# other before the other is held back in full, and the furthest (m) the free
+# hand is held back to match it.
+_PAIR_SQUARE_BLEND_M = 0.008
+_PAIR_SQUARE_MAX_M = 0.03
+# How fast (m/s) the hold-back may change, so a hand that catches up or
+# slips in and out of contact doesn't jerk the other.
+_PAIR_SQUARE_RATE_M_S = 0.3
+# A last tick older than this (s) is not read: the hands may have moved since.
+_PAIR_SQUARE_STALE_S = 0.1
 
 
 def _quat_xyzw_to_matrix(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
@@ -1591,18 +1638,19 @@ class IKWorker:
     ) -> np.ndarray:
         """Per-arm teleop's handling of Jelly's deck after a solve.
 
-        An engaged arm held up by the deck has its clutch anchor raised to
-        the height it is held at (:meth:`_hold_lift_plane`). A frozen arm the
-        deck rises into is moved out of its way (:meth:`clear_lift`), and its
-        hold pose follows it.
+        An engaged arm whose hand is held up by the deck has its clutch
+        anchor raised to the height it is held at (:meth:`_hold_lift_plane`).
+        A frozen arm the deck rises into is moved out of its way
+        (:meth:`clear_lift`), and its hold pose follows it.
         """
-        contact = self._solver.lift_contact(q_new)
         engaged = {side: targets[side] for side in targets if self._active[side]}
-        for side, shift in self._hold_lift_plane(q_new, engaged, contact).items():
+        hand = self._solver.lift_contact(q_new, hand=True)
+        for side, shift in self._hold_lift_plane(q_new, engaged, hand).items():
             pos, rot = self._snap_fk[side]
             self._snap_fk[side] = (pos + shift, rot)
-        if not contact:
+        if all(self._active[side] for side in ("left", "right")):
             return q_new
+        contact = self._solver.lift_contact(q_new)
         frozen = tuple(
             side
             for side in ("left", "right")
@@ -1642,10 +1690,19 @@ class IKWorker:
         more than it was raised), until the hand moves up or down ``_LIFT_PLANE_RELEASE_M`` or
         ``_LIFT_PLANE_HOLD_S`` after the arm last touched the deck.
 
+        ``contact`` is the hand's contact only (``lift_contact(hand=True)``).
+        With the lift low the upper arm and elbow rest in the deck's shell
+        while the hand is well above it, and that contact pushes up on the
+        arm whatever the target: read as the deck holding the hand up, it
+        raised the target (in box mode, the whole box) by 30-40 mm, and
+        gave it back as the arm left the shell, so the pair bobbed with no
+        hand near the deck.
+
         Returns the shifts (world frame, vertical); those under
         ``_LIFT_PLANE_MIN_M`` (raise to the solved height) are left out.
         ``shared``: both targets move by the largest shift (box mode, which
-        raises the box centre), so each hold counts that one.
+        raises the box centre), so each hold counts that one. A shared shift
+        never lowers the box while the deck holds either arm up.
         """
         planes = self._deck_plane
         for side in [side for side in planes if side not in targets]:
@@ -1691,8 +1748,20 @@ class IKWorker:
                 raises[side] = raise_by
         if shared and raises:
             top = max(raises.values())
-            raises = dict.fromkeys(raises, top)
-            applied = dict.fromkeys(targets, top)
+            held = any(
+                float(contact[side][1][2]) >= _LIFT_PLANE_MIN_UP
+                for side in targets
+                if side in contact
+            )
+            if top < 0.0 and held:
+                # One arm giving back height while the deck holds the other
+                # up would lower the box onto that arm, which raises it again
+                # next solve: the box would chatter up and down.
+                raises = {}
+                applied = {}
+            else:
+                raises = dict.fromkeys(raises, top)
+                applied = dict.fromkeys(targets, top)
         else:
             applied = raises
         for side, plane in planes.items():
@@ -1855,6 +1924,85 @@ class IKWorker:
     def squeeze_force(self) -> float:
         """Clamp force (N) per arm the last box-mode solve leaned for (0 when not pressing)."""
         return self._lean_force
+
+    def _square_pair(
+        self,
+        box: object,
+        targets: dict[str, Pose],
+        q_current: np.ndarray,
+        rot: np.ndarray,
+        now: float,
+    ) -> dict[str, Pose]:
+        """Hold the free hand back by as much as the other misses its slot.
+
+        The pair carries one rigid box, so both hands must miss their
+        targets the same way: where one can't reach (pinned between Jelly's
+        deck and the shoulder bar with the lift low, or at the edge of its
+        reach), the other tracking on alone skews the pair, and with it the
+        box. Each tick reads how far each hand ended up from the target it
+        was asked for and from the target the solve was fed last tick
+        (``self._pair_square``, ignored once older than
+        ``_PAIR_SQUARE_STALE_S``), across the pair only (the width is the
+        squeeze's). The hand that missed its fed target by less is the free
+        one: its target moves by the other hand's miss less its own, up to
+        ``_PAIR_SQUARE_MAX_M``, in full once the other misses by
+        ``_PAIR_SQUARE_BLEND_M`` more and not at all when both miss by the
+        same amount. So a lag both hands share (behind a fast move) or a
+        mirrored one (both behind a turn of the box) is left alone, and only
+        a hand that can't keep up holds the other back. The hold-back changes
+        by at most ``_PAIR_SQUARE_RATE_M_S``.
+        """
+        rot64 = np.asarray(rot, np.float64)
+        width = rot64[:, 1]
+
+        def across(v: np.ndarray) -> np.ndarray:
+            v = np.asarray(v, np.float64)
+            return v - float(v @ width) * width
+
+        (l_pos, _), (r_pos, _) = self._solver.fk(q_current)
+        pos = {
+            "left": np.asarray(l_pos, np.float64),
+            "right": np.asarray(r_pos, np.float64),
+        }
+        out = dict(targets)
+        shifts = {side: np.zeros(3) for side in ("left", "right")}
+        prev = getattr(self, "_pair_square", None)
+        if (
+            prev is not None
+            and prev[0] is box
+            and now - prev[3] <= _PAIR_SQUARE_STALE_S
+        ):
+            _, asked, fed, then, held = prev
+            step = _PAIR_SQUARE_RATE_M_S * max(now - then, 0.0)
+            lag = {side: across(pos[side] - asked[side]) for side in pos}
+            miss = {side: across(pos[side] - fed[side]) for side in pos}
+            size = {side: float(np.linalg.norm(miss[side])) for side in miss}
+            for side, other in (("left", "right"), ("right", "left")):
+                free = float(
+                    np.clip((size[other] - size[side]) / _PAIR_SQUARE_BLEND_M, 0.0, 1.0)
+                )
+                shift = free * (lag[other] - miss[side])
+                norm = float(np.linalg.norm(shift))
+                if norm > _PAIR_SQUARE_MAX_M:
+                    shift *= _PAIR_SQUARE_MAX_M / norm
+                change = shift - held[side]
+                norm = float(np.linalg.norm(change))
+                if norm > step:
+                    shift = held[side] + change * (step / norm)
+                shifts[side] = shift
+                p, r = targets[side]
+                out[side] = ((np.asarray(p, np.float64) + shift).astype(np.float32), r)
+        self._pair_square = (
+            box,
+            {
+                side: np.asarray(targets[side][0], np.float64)
+                for side in ("left", "right")
+            },
+            {side: np.asarray(out[side][0], np.float64) for side in ("left", "right")},
+            now,
+            shifts,
+        )
+        return out
 
     def _squeeze_lean(
         self,
@@ -2259,6 +2407,7 @@ class IKWorker:
             )
             self._held_tool = None
             self._deck_plane = {}
+            self._elbow_clear_out = {}
             self._box_leader = leader
             self._box_snap = (ctrl[leader], l_fk if leader == "left" else r_fk)
             self._stow = None
@@ -2306,6 +2455,10 @@ class IKWorker:
             self._box_rot = rot
         targets = box_targets(box, center, rot, now)
         targets = self._squeeze_lean(box, targets, q_current, now, rot)
+        if stow is None:
+            targets = self._square_pair(box, targets, q_current, rot, now)
+        else:
+            self._pair_square = None
         elbows = (
             self._stow_elbows(stow)
             if stow is not None
@@ -2353,7 +2506,7 @@ class IKWorker:
             # at (see _hold_lift_plane): the box centre rises with the arm
             # held furthest above its target, so the pair stays a pair.
             shifts = self._hold_lift_plane(
-                q_new, targets, self._solver.lift_contact(q_new), shared=True
+                q_new, targets, self._solver.lift_contact(q_new, hand=True), shared=True
             )
             if shifts:
                 shift = max(shifts.values(), key=lambda v: float(np.linalg.norm(v)))
@@ -2497,12 +2650,16 @@ class IKWorker:
 
         Tries box centres ``box_stow_reach`` in front of the shoulders and
         then further out (see ``_STOW_PLAN_*``), and returns the first the
-        arms reach with the grippers in their slots; failing every one, the
-        closest miss. Each candidate is solved for the left arm from the
-        rest pose (warm-started from the previous candidate), with its elbow
-        swung ``_STOW_ELBOW_DEG`` toward the base, and mirrored onto the
-        right arm. The solver's posture, step history and collision-guard
-        state are restored afterwards.
+        arms reach with the grippers in their slots, the elbows tucked and
+        the arms clear of Jelly's deck (``_STOW_DECK_CLEAR_M``). None at
+        ``box_stow_height`` with the deck close to the arms (the lift near
+        the bottom): the same again at shoulder height
+        (``_STOW_PLAN_FALLBACK_HEIGHT_M``). Failing every one, the best
+        (clear first, then the closest miss). Each candidate is solved for
+        the left arm from the rest pose (warm-started from the previous
+        candidate), with its elbow swung ``_STOW_ELBOW_DEG`` toward the
+        base, and mirrored onto the right arm. The solver's posture, step
+        history and collision-guard state are restored afterwards.
         """
         cfg = self._config
         solver = self._solver
@@ -2526,32 +2683,50 @@ class IKWorker:
             getattr(solver, "_q_prev", None),
             getattr(solver, "_base_collision_guard_active", None),
         )
-        best: tuple[tuple[bool, bool, float], float, np.ndarray, np.ndarray] | None = (
-            None
-        )
-        seed = self.get_rest_q()
+        best: (
+            tuple[tuple[bool, bool, bool, float], float, np.ndarray, np.ndarray] | None
+        ) = None
         x0 = float(mid[0]) + float(cfg.box_stow_reach)
         n = int(round(_STOW_PLAN_SPAN_M / _STOW_PLAN_STEP_M)) + 1
+        heights = [float(cfg.box_stow_height)]
+        if heights[0] > _STOW_PLAN_FALLBACK_HEIGHT_M:
+            heights.append(_STOW_PLAN_FALLBACK_HEIGHT_M)
+        clearance = solver.lift_clearance if self._has_lift_contact() else None
         try:
-            for k in range(n):
-                center = np.array(
-                    (
-                        x0 + k * _STOW_PLAN_STEP_M,
-                        mid[1],
-                        mid[2] - float(cfg.box_stow_height),
-                    ),
-                    dtype=np.float32,
-                )
-                targets = ideal_gripper_poses(center, rot, box.width, grip_rel, feet)
-                seed, miss = self._solve_stow_arms(seed, targets)
-                out = self._stow_elbow_out(seed)
-                reached = miss <= _STOW_PLAN_POS_TOL_M
-                tucked = out <= _STOW_ELBOW_OUT_MAX_M
-                key = (not reached, not tucked, miss + max(out, 0.0))
-                if best is None or key < best[0]:
-                    best = (key, miss, center, seed.copy())
-                if reached and tucked:
+            for row, height in enumerate(heights):
+                last = row == len(heights) - 1
+                seed = self.get_rest_q()
+                nearest = math.inf
+                found = False
+                for k in range(n):
+                    center = np.array(
+                        (x0 + k * _STOW_PLAN_STEP_M, mid[1], mid[2] - height),
+                        dtype=np.float32,
+                    )
+                    targets = ideal_gripper_poses(
+                        center, rot, box.width, grip_rel, feet
+                    )
+                    seed, miss = self._solve_stow_arms(seed, targets)
+                    out = self._stow_elbow_out(seed)
+                    gap = clearance(seed) if clearance is not None else math.inf
+                    nearest = min(nearest, gap)
+                    clear = gap >= _STOW_DECK_CLEAR_M
+                    reached = miss <= _STOW_PLAN_POS_TOL_M
+                    tucked = out <= _STOW_ELBOW_OUT_MAX_M
+                    key = (not clear, not reached, not tucked, miss + max(out, 0.0))
+                    if best is None or key < best[0]:
+                        best = (key, miss, center, seed.copy())
+                    if reached and tucked and clear:
+                        found = True
+                        break
+                    if gap < 0.0 and not last:
+                        break
+                if found or last or nearest >= _STOW_DECK_NEAR_M:
                     break
+                _logger.info(
+                    "Box stow: with the lift this low the elbows would hit "
+                    "Jelly's deck, so the box is stowed at shoulder height"
+                )
         finally:
             for name, value in zip(
                 ("_posture_pose", "_q_prev", "_base_collision_guard_active"), saved
@@ -2559,7 +2734,12 @@ class IKWorker:
                 if value is not None:
                     setattr(solver, name, value)
         assert best is not None
-        _key, miss, center, q_goal = best
+        key, miss, center, q_goal = best
+        if key[0]:
+            _logger.warning(
+                "Box stow: the arms can't hold this box clear of Jelly's deck "
+                "with the lift this low. Raise the lift before stowing it"
+            )
         if miss > _STOW_PLAN_POS_TOL_M:
             _logger.warning(
                 "Box stow: the arms can't reach the stowed box exactly "
@@ -3113,6 +3293,11 @@ class IKWorker:
             return None
         angle = math.radians(cfg.box_elbow_out)
         swivel = self._solver.elbow_swivel(q_current)
+        capsules = (
+            self._solver.elbow_capsules(q_current)
+            if getattr(self._solver, "lift_lowered", 0.0) > 0.0
+            else {}
+        )
         hints: dict[str, np.ndarray] = {}
         for side, sign in (("left", 1.0), ("right", -1.0)):
             arm = swivel[side]
@@ -3120,11 +3305,124 @@ class IKWorker:
             wrist = np.asarray(pos, np.float64) + np.asarray(
                 rot, np.float64
             ) @ np.asarray(arm.wrist_in_mount, np.float64)
-            goal = elbow_swivel_hint(arm.shoulder, arm.elbow, wrist, sign, angle)
+            out = self._clear_elbow_out(
+                side, arm, wrist, sign, angle, capsules.get(side)
+            )
+            goal = elbow_swivel_hint(
+                arm.shoulder, arm.elbow, wrist, sign, out, _BOX_ELBOW_BACK
+            )
             hints[side] = swivel_step(
                 arm.elbow, goal, arm.direction, _ELBOW_HINT_STEP_M
             )
         return hints
+
+    def _clear_elbow_out(
+        self,
+        side: str,
+        arm: ElbowSwivel,
+        wrist: np.ndarray,
+        sign: float,
+        angle: float,
+        capsules: np.ndarray | None = None,
+    ) -> float:
+        """The elbow-out angle (rad) for one arm's box-mode hint.
+
+        ``angle`` (the set **Elbows out**) unless that holds the arm against
+        the parts the lowered lift leaves behind (Jelly's deck, what stands
+        on it and the lower column): then the smallest angle beyond it, up to
+        level, at which the arm's upper-arm and elbow capsules (``capsules``,
+        :meth:`KinematicsSolver.elbow_capsules`) keep
+        ``_ELBOW_CLEAR_BUFFER_M`` outside the collision cost's shell, so the
+        elbow goes out only as far as it needs and the hint, not the cost,
+        holds it there. Each angle is checked by swinging the capsules
+        rigidly about the shoulder-wrist line, as the swivel does. Where no
+        angle clears, the one with the most room.
+
+        The real swivel only approximates that rigid swing, so the arm as it
+        is has the last word. While its capsules touch the body, the angle
+        keeps rising at ``_ELBOW_CLEAR_PUSH_RAD_S``. It comes down (at
+        ``_ELBOW_CLEAR_RELAX_RAD_S``) only once the arm is outside the
+        shell, and holds while it is inside. It rises at no more
+        than ``_ELBOW_CLEAR_RISE_RAD_S``, so the elbow swings out smoothly.
+        """
+        solver = self._solver
+        margin = getattr(solver, "lift_margin", 0.0)
+        clear_out = getattr(self, "_elbow_clear_out", None)
+        if clear_out is None:
+            clear_out = self._elbow_clear_out = {}
+        if (
+            margin <= 0.0
+            or solver.lift_lowered <= 0.0
+            or capsules is None
+            or len(capsules) == 0
+        ):
+            clear_out.pop(side, None)
+            return angle
+        shoulder = np.asarray(arm.shoulder, np.float64)
+        wrist = np.asarray(wrist, np.float64)
+        axis = wrist - shoulder
+        norm = float(np.linalg.norm(axis))
+        elbow = np.asarray(arm.elbow, np.float64)
+        if norm < 1e-6:
+            return angle
+        axis /= norm
+
+        def radial(p: np.ndarray) -> np.ndarray:
+            v = p - shoulder
+            return v - float(v @ axis) * axis
+
+        now_r = radial(elbow)
+        if float(np.linalg.norm(now_r)) < 1e-6:
+            return angle
+        top = max(angle, 0.5 * math.pi)
+        angles = np.append(np.arange(angle, top, _ELBOW_CLEAR_STEP_RAD), top)
+        # The swing from the elbow as it is to each angle's elbow, about the
+        # shoulder-wrist line.
+        swings = []
+        for a in angles:
+            goal_r = radial(
+                np.asarray(
+                    elbow_swivel_hint(shoulder, elbow, wrist, sign, a, _BOX_ELBOW_BACK)
+                )
+            )
+            cross = float(np.cross(now_r, goal_r) @ axis)
+            swings.append(math.atan2(cross, float(now_r @ goal_r)))
+        t = np.linspace(0.0, 1.0, _ELBOW_CLEAR_SAMPLES)[:, None]
+        ends_a = capsules[:, 0:3] - shoulder
+        ends_b = capsules[:, 3:6] - shoulder
+        points = (ends_a[:, None] + t[None] * (ends_b - ends_a)[:, None]).reshape(-1, 3)
+        radius = np.repeat(capsules[:, 6], _ELBOW_CLEAR_SAMPLES)
+        room = np.empty(len(angles))
+        for k, swing in enumerate(swings):
+            turned = shoulder + points @ rodrigues(axis, swing).T
+            room[k] = float((solver.lift_body_distance(turned) - radius).min())
+        room_now = float((solver.lift_body_distance(shoulder + points) - radius).min())
+        need = margin + _ELBOW_CLEAR_BUFFER_M
+        clear = np.flatnonzero(room >= need)
+        if clear.size == 0:
+            want = float(angles[int(np.argmax(room))])
+        elif clear[0] == 0:
+            want = angle
+        else:
+            # Between the last angle short of the room and the first with
+            # it, where the room crosses ``need``.
+            k = int(clear[0])
+            r0, r1 = float(room[k - 1]), float(room[k])
+            u = (need - r0) / (r1 - r0) if r1 > r0 else 1.0
+            want = float(angles[k - 1] + u * (angles[k] - angles[k - 1]))
+        now = time.perf_counter()
+        prev = clear_out.get(side)
+        if prev is not None:
+            last, dt = prev[0], now - prev[1]
+            if room_now < 0.0:
+                want = max(want, min(last + _ELBOW_CLEAR_PUSH_RAD_S * dt, top))
+            if want < last:
+                relax = _ELBOW_CLEAR_RELAX_RAD_S * dt if room_now >= margin else 0.0
+                want = max(want, last - relax)
+            else:
+                want = min(want, last + _ELBOW_CLEAR_RISE_RAD_S * dt)
+        clear_out[side] = (want, now)
+        return want
 
     def _integrate_sticks(self, frame: VRFrame, box: BoxState, now: float) -> None:
         """Accumulate this frame's thumbstick input into the grip width.

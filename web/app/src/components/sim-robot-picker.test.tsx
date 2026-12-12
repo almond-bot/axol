@@ -27,30 +27,55 @@ const radio = (name: string) =>
 describe("SimRobotPicker", () => {
   it("offers every version unlocked, Jelly included", async () => {
     const onChange = vi.fn()
-    const value: SimRobot = { model: "classic", gripper: "parallel" }
+    const value: SimRobot = { model: "classic", gripper: "parallel", jelly: "standard" }
     await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
     const radios = container.querySelectorAll('[role="radio"]')
     expect(radios).toHaveLength(5)
     expect(radio("Axol Legacy").getAttribute("aria-checked")).toBe("true")
     await act(async () => radio("Axol on Jelly").click())
-    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parallel" })
-    // The parcel gripper exists on Jelly only.
+    expect(onChange).toHaveBeenCalledWith({
+      model: "mobile",
+      gripper: "parallel",
+      jelly: "standard",
+    })
+    // The parcel gripper and the parcel Jelly exist on Jelly only.
     expect(container.querySelector('[aria-label="Parcel gripper"]')).toBeNull()
+    expect(container.querySelector('[aria-label="Parcel Jelly"]')).toBeNull()
   })
 
   it("picks the parcel gripper on Jelly", async () => {
     const onChange = vi.fn()
-    const value: SimRobot = { model: "mobile", gripper: "parallel" }
+    const value: SimRobot = { model: "mobile", gripper: "parallel", jelly: "standard" }
     await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
     await act(async () =>
       container.querySelector<HTMLButtonElement>('[aria-label="Parcel gripper"]')!.click()
     )
-    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parcel" })
+    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parcel", jelly: "standard" })
+  })
+
+  it("picks the parcel Jelly with either gripper", async () => {
+    const onChange = vi.fn()
+    const value: SimRobot = { model: "mobile", gripper: "parallel", jelly: "standard" }
+    await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Parcel Jelly"]')!.click()
+    )
+    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parallel", jelly: "parcel" })
+  })
+
+  it("switches the gripper on the parcel Jelly", async () => {
+    const onChange = vi.fn()
+    const value: SimRobot = { model: "mobile", gripper: "parcel", jelly: "parcel" }
+    await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
+    const gripper = container.querySelector<HTMLButtonElement>('[aria-label="Parcel gripper"]')!
+    expect(gripper.disabled).toBe(false)
+    await act(async () => gripper.click())
+    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parallel", jelly: "parcel" })
   })
 
   it("changes nothing while a run is live", async () => {
     const onChange = vi.fn()
-    const value: SimRobot = { model: "owl", gripper: "parallel" }
+    const value: SimRobot = { model: "owl", gripper: "parallel", jelly: "standard" }
     await act(async () =>
       root.render(<SimRobotPicker value={value} onChange={onChange} disabled />)
     )

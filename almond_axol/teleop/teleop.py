@@ -61,6 +61,7 @@ from ..vr.server import VRServer
 from .config import VRTeleopConfig, adopt_robot_gripper
 from .core import VRTeleopCore, measured_arms, wait_for_ik_ready
 from .live import LiveSettings
+from .page import TeleopArbiter
 from .recorder import make as _recorder_make
 from .shutdown import (
     HELD_HINT,
@@ -146,6 +147,11 @@ class VRTeleop:
     ``axol teleop``. Pass a config explicitly to override it.
     """
 
+    # Class defaults, so a session built without __init__ (tests) still runs
+    # step() and the frame callback as the headset alone.
+    _arbiter: TeleopArbiter | None = None
+    _scene_warned = False
+
     def __init__(
         self,
         robot: RobotBase,
@@ -154,6 +160,7 @@ class VRTeleop:
         kinematics_config: KinematicsConfig | None = None,
         vr_server_config: VRServerConfig | None = None,
         jelly: Jelly | None = None,
+        arbiter: TeleopArbiter | None = None,
     ) -> None:
         """Construct the teleoperation session.
 
@@ -176,6 +183,14 @@ class VRTeleop:
                                Deflection is the deadman — Jelly is active
                                whenever a stick leaves its deadzone,
                                independent of the arm engage toggle.
+            arbiter:           The Teleop page's
+                               :class:`~almond_axol.teleop.page.TeleopArbiter`,
+                               or ``None`` for the headset alone. With one,
+                               the page and the headset share the arms (the
+                               arbiter decides who drives them each tick) and
+                               the headset's sticks reach Jelly through it.
+                               Open Jelly with ``axis_snap_deg=0`` then: the
+                               arbiter snaps the drive controls itself.
         """
         # Direct Python control-loop teleop is no longer supported. Keep this guard at
         # the reusable API boundary so custom callers cannot silently bypass
@@ -213,7 +228,11 @@ class VRTeleop:
         # A session driving Jelly is on the mobile Axol; without one, infer it
         # (a Sim on a Jelly host still models the mobile body). Resolved once
         # so the IK worker and the headset overlay agree.
-        from ..settings import resolve_gripper, resolve_robot_model
+        from ..settings import (
+            resolve_gripper,
+            resolve_jelly_design,
+            resolve_robot_model,
+        )
 
         robot_model = resolve_robot_model(
             kinematics_config.robot_model,
@@ -221,14 +240,17 @@ class VRTeleop:
             mount=kinematics_config.mount,
         )
         kinematics_config = replace(kinematics_config, robot_model=robot_model.value)
-        # The mobile Axol has a URDF per gripper: solve with the fitted one.
+        # The mobile Axol has a URDF per gripper and Jelly design: solve with
+        # the fitted ones.
         if robot_model is AxolModel.MOBILE:
             kinematics_config = replace(
                 kinematics_config,
                 gripper=resolve_gripper(kinematics_config.gripper or config.gripper),
+                jelly_design=resolve_jelly_design(kinematics_config.jelly_design),
             )
         self._robot = robot
         self._jelly = jelly
+        self._arbiter = arbiter
         self._config = config
         self._kinematics_config = kinematics_config
         self._vr_server = VRServer(vr_server_config)
@@ -250,12 +272,16 @@ class VRTeleop:
             broadcast_mode=lambda key, value: self._live.on_changed(key, value),
             broadcast_json=self._broadcast_json,
             robot_model=kinematics_config.robot_model,
+            jelly_design=kinematics_config.jelly_design,
         )
         # Live session settings (box mode, re-engage, grip force, …): applied
         # from `set` messages off any client, published back as `settings`.
         self._live = LiveSettings(self._core, robot, self._publish_settings)
         self._vr_server.set_on_setting(self._live.apply)
+        if arbiter is not None:
+            arbiter.bind(self._core, self._vr_server)
 
+        self._scene_warned = False
         self._parent_conn: multiprocessing.connection.Connection | None = None
         self._ik_process: multiprocessing.context.SpawnProcess | None = None
         self._ik_thread: threading.Thread | None = None
@@ -759,6 +785,11 @@ class VRTeleop:
     async def __aexit__(self, *_: object) -> None:
         await self.disable()
 
+    @property
+    def vr_server(self) -> VRServer:
+        """The headset's server (extra routes go on it before :meth:`enable`)."""
+        return self._vr_server
+
     def set_video_expected(self, expected: bool) -> None:
         """Declare that camera video will be registered once it finishes starting.
 
@@ -1090,6 +1121,10 @@ class VRTeleop:
                             stopped=lambda: False,  # unwound by task cancellation
                             announce=_logger.info,
                         )
+                        if self._arbiter is not None:
+                            # The core re-synced to where the arms were
+                            # left; the page lets go of its stale pose.
+                            self._arbiter.release_page_arms()
                         track_watchdog = ContactWatchdog(
                             self._config.teleop_torque_threshold
                         )
@@ -1206,13 +1241,45 @@ class VRTeleop:
         out = self._core.compute_output()
         if out is None:
             return None, None
-        self._core.maybe_broadcast_joints(
-            out,
-            self._robot,
-            lift=self._jelly.lift_raised if self._jelly is not None else None,
-        )
+        left, right = out[:8], out[8:]
+        if self._arbiter is not None:
+            # The page or the headset: whoever owns the arms this tick.
+            left, right = self._arbiter.arm_output(left, right)
+            out = np.concatenate([left, right]).astype(np.float32)
+        lift = self._jelly.lift_raised if self._jelly is not None else None
+        self._core.maybe_broadcast_joints(out, self._robot, lift=lift)
         self._core.maybe_broadcast_haptics(self._robot)
-        return out[:8], out[8:]
+        self._publish_scene_joints(left, right, lift)
+        return left, right
+
+    def _publish_scene_joints(
+        self, left: np.ndarray, right: np.ndarray, lift: float | None
+    ) -> None:
+        """Record this tick's arm joints for the 3D scene (measured when known)."""
+        from ..scene import feed
+
+        try:
+            q = []
+            for side, command in (("left", left), ("right", right)):
+                arm = getattr(self._robot, side, None)
+                measured = None
+                if arm is not None:
+                    try:
+                        measured = np.asarray(arm.positions, dtype=np.float64)
+                    except Exception:  # noqa: BLE001 - no reading yet
+                        measured = None
+                if (
+                    measured is None
+                    or measured.shape != (8,)
+                    or not np.all(np.isfinite(measured))
+                ):
+                    measured = command
+                q.append(measured)
+            feed.publish_joints(feed.now(), q[0], q[1], lift)
+        except Exception:  # noqa: BLE001 - the scene must never stop the arms
+            if not self._scene_warned:
+                self._scene_warned = True
+                _logger.warning("teleop: joint publish failed", exc_info=True)
 
     def _record_measured(self) -> None:
         """Append one measured-side row to the teleop recorder (hardware only).
@@ -1259,7 +1326,15 @@ class VRTeleop:
         # Box mode splits the stick clicks into grasp taps and lift holds
         # (see VRTeleopCore.box_stick_frame); taps work without Jelly too.
         sticks = self._core.box_stick_frame(frame)
-        if self._jelly is not None:
+        if self._arbiter is not None:
+            # The page and the headset share Jelly: the arbiter latches the
+            # sticks as one command source among the page's.
+            self._arbiter.headset_frame(
+                sticks,
+                resetting=self._core.is_resetting or self._core.is_parking,
+                box_mode=self._core.box_mode,
+            )
+        elif self._jelly is not None:
             # The stick → Jelly mapping lives on Jelly (shared with the
             # collect-data flow). Resets force a stop so the base doesn't
             # creep while the arms replay their return-to-rest trajectory (or

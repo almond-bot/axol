@@ -231,6 +231,50 @@ def zedsrc_exports_imu() -> bool:
     return element is not None and element.find_property("imu-socket") is not None
 
 
+@functools.cache
+def zedsrc_exports_depth() -> bool:
+    """Whether the installed ``zedsrc`` can write the SDK's depth to shared memory.
+
+    That is Axol's ``depth-shm`` property (``zed-gstreamer-depth-shm.patch``).
+    A plugin built before the patch lacks it, and ``parse_launch`` would reject
+    the whole pipeline over the unknown property, so callers ask first.
+    """
+    if not _element_available("zedsrc"):
+        return False
+    try:
+        Gst, _ = _require_gst()
+        element = Gst.ElementFactory.make("zedsrc", None)
+    except Exception:  # noqa: BLE001 - no usable plugin
+        return False
+    return element is not None and element.find_property("depth-shm") is not None
+
+
+@functools.cache
+def zedsrc_depth_modes() -> frozenset[str]:
+    """The :data:`SDK_DEPTH_MODES` the installed ``zedsrc`` accepts.
+
+    ``NEURAL_MAX`` needs ``zed-gstreamer-neural-max.patch`` and ZED SDK 5.6+.
+    Empty when there is no usable ``zedsrc``.
+    """
+    if not _element_available("zedsrc"):
+        return frozenset()
+    try:
+        Gst, _ = _require_gst()
+        element = Gst.ElementFactory.make("zedsrc", None)
+        if element is None:
+            return frozenset()
+
+        def accepts(mode: str) -> bool:
+            # An unknown name leaves the property at NONE (0).
+            Gst.util_set_object_arg(element, "depth-mode", "NONE")
+            Gst.util_set_object_arg(element, "depth-mode", mode)
+            return int(element.get_property("depth-mode")) != 0
+
+        return frozenset(mode for mode in SDK_DEPTH_MODES if accepts(mode))
+    except Exception:  # noqa: BLE001 - no usable plugin
+        return frozenset()
+
+
 def _element_available(element: str) -> bool:
     """True when GStreamer can find ``element`` *and* load its plugin.
 
@@ -425,11 +469,49 @@ class _GstStreamConsumer:
     width: int
     height: int
     fps: int
+    #: Bitrate (bits/s) the headset encoder is built with; 0 without one. The
+    #: WebRTC relay lowers it below this when a viewer's link can't keep up
+    #: (see ``set_stream_bitrate`` and ``video.bitrate``).
+    stream_bitrate: int = 0
+    #: Name of the headset ``nvv4l2h264enc`` element in the pipeline.
+    _stream_encoder: str | None = None
 
     # -- encoded (WebRTC PrecodedVideoTrack) --------------------------------
     @property
     def alive(self) -> bool:
         return bool(self._alive_fn())
+
+    def _encoder_pipeline(self) -> Any:
+        return getattr(self, "_pipeline", None)
+
+    def set_stream_bitrate(self, bitrate: int) -> bool:
+        """Retune the running headset encoder to ``bitrate`` bits/s.
+
+        ``nvv4l2h264enc`` takes a new ``bitrate`` while PLAYING (it checks the
+        property's flags first, so an encoder that can't is left alone).
+        Returns False when the stream has no encoder, the pipeline isn't
+        running, or the encoder refuses; the caller then stops trying.
+        """
+        pipeline = self._encoder_pipeline()
+        if pipeline is None or self._stream_encoder is None:
+            return False
+        try:
+            Gst, _ = _require_gst()
+            enc = pipeline.get_by_name(self._stream_encoder)
+            if enc is None:
+                return False
+            spec = enc.find_property("bitrate")
+            if spec is None or not int(spec.flags) & int(Gst.PARAM_MUTABLE_PLAYING):
+                return False
+            enc.set_property("bitrate", int(bitrate))
+        except Exception as exc:  # noqa: BLE001 - keep streaming at the old rate
+            _logger.warning(
+                "camera stream %s: could not change the bitrate (%s)",
+                self._stream_encoder,
+                exc,
+            )
+            return False
+        return True
 
     def subscribe(self) -> queue.Queue[list[bytes]]:
         if self._enc is None:
@@ -532,7 +614,30 @@ _DATASET_GATE_TIMEOUT_S = 2.0
 # can find its pad. A sensor-timestamp step of 1.5 periods at the fastest
 # supported capture rate (60 Hz) is already a whole missing exposure.
 _SOURCE_ELEMENT_NAME = "camsrc"
+# How long a camera's preview branch may take to deliver its first frame once
+# the pipeline streams (it runs at a few frames a second).
+_PREVIEW_READY_TIMEOUT_S = 3.0
+# The first SDK depth map can take a while: the SDK sets up its depth network
+# on the first frame that asks for depth.
+_SDK_DEPTH_READY_TIMEOUT_S = 10.0
+# zedsrc depth-mode values the scene can ask for (the SDK's neural modes;
+# the classic ones are deprecated in SDK 5).
+SDK_DEPTH_MODES = ("NEURAL_LIGHT", "NEURAL", "NEURAL_PLUS", "NEURAL_MAX")
 _SOURCE_GAP_WARN_MS = 25.0
+# Frame health (see _GstPipelineBase.frame_problem). A source buffer counts as
+# a fresh frame when its sensor PTS moved forward and its exposure is at most
+# FRAME_AGE_LIMIT_S old on arrival (normally 20-40 ms). After an Argus restart
+# the ZED SDK can stop delivering, or deliver frames whose timestamps stand
+# still or lag by seconds, so both count.
+FRAME_AGE_LIMIT_S = 1.0
+# No fresh frame for this long: the camera stopped.
+FRAME_STALL_S = 3.0
+# A depth camera that a reader keeps asking for depth, and that wrote no new
+# map for this long, stopped computing depth (it computes 3-10 maps a second).
+DEPTH_STALL_S = 5.0
+# A reader's request for depth counts as current this long (the zedsrc patch
+# honours one for 2 s).
+_DEPTH_DEMAND_S = 1.5
 _GPU_DEVFREQ_GLOB = "/sys/class/devfreq/*.gpu"
 # The Linux thread name (``comm``) is truncated to this many characters, so
 # gst task threads named ``<element>:<pad>`` may only be matched on a prefix.
@@ -942,6 +1047,197 @@ class _GstPipelineBase:
         # later reader sees only a PTS hole. Values are reset at each episode;
         # callbacks log only active/opening dataset branches.
         self._dataset_queue_overruns: dict[str, int] = {}
+        # Optional live preview branch (see _preview_branch): a small, slow RGB
+        # copy of one view for an in-process consumer, gated by its own valve.
+        self._preview_sink: Any = None
+        self.preview_width = 0
+        self.preview_height = 0
+        self.preview_fps = 0
+        self._preview_first = threading.Event()
+        # True once the branch delivered a frame at startup (it negotiated).
+        self.preview_ready = False
+        # The ZED SDK's depth for the scene, written by the patched zedsrc
+        # into a DepthMapWriter's block (see _init_sdk_depth). Stereo only.
+        # True once the first map arrived at startup.
+        self.depth_ready = False
+        self._sdk_depth: Any = None
+        self.sdk_depth_fps = 0
+        self.sdk_depth_mode = ""
+        # Whether the preview valve should be open (kept through a reopen).
+        self._preview_on = False
+        # Frame health, written by the source pad probe (the streaming
+        # thread) and read by the relay's camera watch. See frame_problem.
+        self._last_pts: int | None = None
+        self._fresh_perf: float | None = None
+        self._opened_perf: float | None = None
+        self._bus_error: str | None = None
+        self._depth_seq = 0
+        self._depth_seq_perf: float | None = None
+        # True while the camera watch releases and reopens the pipeline: the
+        # headset tracks keep waiting for frames instead of ending.
+        self._recovering = False
+        # The branches a reopen must bring back (the ones that worked before).
+        self._need_preview = False
+        self._need_depth = False
+
+    # -- live preview ------------------------------------------------------
+
+    def _init_preview(
+        self, sink: Any, dims: tuple[int, int] | None, fps: int, capture_fps: int
+    ) -> None:
+        """Configure the optional preview branch (``sink`` None: no branch)."""
+        if sink is None:
+            return
+        if dims is None:
+            raise ValueError("a preview sink needs preview_dims")
+        width, height = int(dims[0]), int(dims[1])
+        if width <= 0 or height <= 0 or width % 2 or height % 2:
+            raise ValueError(f"preview dims must be positive and even, got {dims}")
+        if fps <= 0 or fps > capture_fps:
+            raise ValueError(f"preview fps must be in [1, {capture_fps}], got {fps}")
+        self._preview_sink = sink
+        self.preview_width, self.preview_height = width, height
+        self.preview_fps = int(fps)
+
+    @property
+    def has_preview(self) -> bool:
+        return self._preview_sink is not None
+
+    def _preview_branch(self, capture_fps: int, crop: str = "") -> str:
+        """A small RGBA copy of the capture, ``preview_fps`` times a second.
+
+        The live 3D view colors the lidar scan with it. Built like the policy
+        ring (:func:`_policy_rate_limit`): ``videorate`` drops to the preview
+        rate in the source thread, upstream of the valve, and holds no surface.
+        The valve is born closed: while closed, the branch's VIC passes and its
+        Python copy never run. Once the camera streams, :meth:`connect` opens
+        it briefly to prove the branch negotiates (see :meth:`_check_preview`).
+        ``crop`` is the ``nvvidconv`` that cuts one eye out of a stereo frame
+        (to NVMM NV12), or empty for a mono frame.
+        """
+        rate = _decimate(capture_fps, self.preview_fps, "preview")
+        head = f"{crop} ! " if crop else ""
+        # The appsink must not hold preroll: with the valve closed it gets no
+        # buffer, and an async sink would keep the whole pipeline (headset
+        # stream included) from reaching PLAYING.
+        return (
+            f"{rate}valve name=prevvalve drop=true ! "
+            "queue name=prev_q leaky=downstream max-size-buffers=1 "
+            "max-size-bytes=0 max-size-time=0 ! "
+            f"{head}nvvidconv ! video/x-raw,format=RGBA,"
+            f"width={self.preview_width},height={self.preview_height} ! "
+            "appsink name=prev emit-signals=false max-buffers=1 drop=true "
+            "sync=false async=false"
+        )
+
+    def _make_preview_handler(self) -> Any:
+        """Like :meth:`_make_raw_handler`, tolerant of a missing PTS mapping."""
+        import numpy as np
+
+        w, h = self.preview_width, self.preview_height
+        sink = self._preview_sink
+
+        def handle(buf: Any, recv_perf: float) -> None:
+            ok, mapinfo = buf.map(self._gst.MapFlags.READ)
+            if not ok:
+                return
+            try:
+                arr = np.frombuffer(mapinfo.data, dtype=np.uint8)
+                if arr.size < w * h * 4:
+                    return
+                try:
+                    cap = self._cap_perf_from_pts(buf.pts, recv_perf)
+                except RuntimeError:
+                    cap = recv_perf
+                sink(arr[: w * h * 4].reshape(h, w, 4), cap, recv_perf)
+            finally:
+                buf.unmap(mapinfo)
+            self._preview_first.set()
+
+        return handle
+
+    def _check_preview(self, timeout: float = _PREVIEW_READY_TIMEOUT_S) -> None:
+        """Open the preview valve until a frame arrives, then close it again.
+
+        Runs after the camera streams, so a branch that fails to negotiate
+        can't hold up the headset stream's start. It is reported
+        (``preview_ready`` stays False) rather than raised: such a failure can
+        stop the whole pipeline, so the caller reopens the camera without the
+        branch.
+        """
+        if self._preview_sink is None or self._pipeline is None:
+            return
+        wanted = self._preview_on
+        self.set_preview_enabled(True)
+        self.preview_ready = self._preview_first.wait(timeout) and self.alive
+        self.set_preview_enabled(wanted)
+        if not self.preview_ready:
+            _logger.warning("%r: the preview branch delivered no frame", self)
+
+    def set_preview_enabled(self, enabled: bool) -> None:
+        """Open or close the preview branch (a valve flip, no reconfiguration)."""
+        self._preview_on = bool(enabled)
+        if self._preview_sink is None or self._pipeline is None:
+            return
+        valve = self._pipeline.get_by_name("prevvalve")
+        if valve is not None:
+            valve.set_property("drop", not enabled)
+
+    # -- the ZED SDK's depth ----------------------------------------------------
+
+    def _init_sdk_depth(
+        self, writer: Any, fps: int, mode: str, capture_fps: int
+    ) -> None:
+        """Have ``zedsrc`` write the SDK's depth into ``writer``'s block.
+
+        ``writer`` is a :class:`~almond_axol.video.depth_frames.DepthMapWriter`
+        (None: off). The camera opens with ``depth-mode=mode`` and computes
+        depth for at most ``fps`` frames a second, only while a reader reads
+        (``zed-gstreamer-depth-shm.patch``).
+        """
+        if writer is None:
+            return
+        if fps <= 0 or fps > capture_fps:
+            raise ValueError(f"depth fps must be in [1, {capture_fps}], got {fps}")
+        if mode not in SDK_DEPTH_MODES:
+            raise ValueError(f"unsupported SDK depth mode {mode!r}")
+        self._sdk_depth = writer
+        self.sdk_depth_fps = int(fps)
+        self.sdk_depth_mode = mode
+
+    @property
+    def has_sdk_depth(self) -> bool:
+        return self._sdk_depth is not None
+
+    def _sdk_depth_props(self) -> str:
+        """``zedsrc`` properties for the SDK's depth ("depth-mode=0" when off)."""
+        if self._sdk_depth is None:
+            return "depth-mode=0 "
+        return (
+            f"depth-mode={self.sdk_depth_mode} depth-stabilization=0 "
+            f"depth-shm={self._sdk_depth.name} depth-fps={self.sdk_depth_fps} "
+        )
+
+    def _check_sdk_depth(self, timeout: float = _SDK_DEPTH_READY_TIMEOUT_S) -> None:
+        """Ask for depth until the first map arrives (``depth_ready``).
+
+        A camera that writes no map in time is reported, not raised, so the
+        caller can reopen it without depth and tell the scene why.
+        """
+        writer = self._sdk_depth
+        if writer is None or self._pipeline is None:
+            return
+        from .depth_frames import SDM_REJECTED
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self.alive:
+            writer.request()
+            if writer.latest_seq() > 0 or writer.state == SDM_REJECTED:
+                break
+            time.sleep(0.05)
+        self.depth_ready = writer.latest_seq() > 0 and self.alive
+        if not self.depth_ready:
+            _logger.warning("%r: the camera wrote no depth map", self)
 
     def _cancel_dataset_disable(self) -> None:
         """Remove any outstanding legacy dataset-close probes (best effort)."""
@@ -1344,6 +1640,150 @@ class _GstPipelineBase:
         return state != self._gst.State.NULL and not self._stop.is_set()
 
     @property
+    def stream_alive(self) -> bool:
+        """Whether the headset streams should keep waiting for frames.
+
+        True while the pipeline runs, and also while the camera watch
+        releases and reopens it, so a WebRTC track survives a reconnect
+        instead of ending (``PrecodedVideoTrack`` ends on a dead source).
+        """
+        return self._recovering or self.alive
+
+    # -- frame health and recovery ------------------------------------------
+
+    def _note_frame(self, pts: int, now: float) -> None:
+        """Record one source buffer (called by the source pad probe)."""
+        last = self._last_pts
+        self._last_pts = pts
+        if last is not None and pts <= last:
+            return  # the sensor timestamp stood still or went back
+        offset = self._pts_perf_offset_s
+        if offset is not None and now - (pts / 1e9 + offset) > FRAME_AGE_LIMIT_S:
+            return  # an old exposure, or a timestamp that no longer lines up
+        self._fresh_perf = now
+
+    def _poll_bus_error(self) -> str | None:
+        """The first error the pipeline posted, draining its bus."""
+        if self._bus_error is not None or self._pipeline is None or self._gst is None:
+            return self._bus_error
+        try:
+            bus = self._pipeline.get_bus()
+        except Exception:  # noqa: BLE001 - a fake or torn-down pipeline
+            return None
+        if bus is None:
+            return None
+        error_type = self._gst.MessageType.ERROR
+        # Nothing else reads this bus: drain it, so its queue can't grow.
+        for _ in range(256):
+            msg = bus.pop()
+            if msg is None:
+                break
+            if msg.type == error_type and self._bus_error is None:
+                try:
+                    err, debug = msg.parse_error()
+                    self._bus_error = f"{err}" + (f" ({debug})" if debug else "")
+                except Exception:  # noqa: BLE001 - keep the fact, lose the text
+                    self._bus_error = "pipeline error"
+        return self._bus_error
+
+    def frame_problem(self, now: float | None = None) -> str | None:
+        """Why this camera is not delivering, or None while it is.
+
+        * the pipeline posted an error (``grab()`` failed, for one);
+        * no fresh frame (see :meth:`_note_frame`) for :data:`FRAME_STALL_S`;
+        * a reader keeps asking for depth and the camera wrote no new map
+          for :data:`DEPTH_STALL_S`.
+
+        ``now`` is ``time.perf_counter`` seconds. None before the camera
+        first connected and while it is closed.
+        """
+        if self._pipeline is None or self._opened_perf is None:
+            return None
+        now = time.perf_counter() if now is None else now
+        error = self._poll_bus_error()
+        if error is not None:
+            return f"the pipeline stopped: {error}"
+        fresh = self._fresh_perf
+        since = max(self._opened_perf, fresh if fresh is not None else -math.inf)
+        if now - since > FRAME_STALL_S:
+            return f"no new frame for {now - since:.1f} s"
+        writer = self._sdk_depth
+        if writer is not None and self.depth_ready:
+            seq = writer.latest_seq()
+            if (
+                seq != self._depth_seq
+                or self._depth_seq_perf is None
+                or writer.demand_age() > _DEPTH_DEMAND_S
+            ):
+                self._depth_seq, self._depth_seq_perf = seq, now
+            elif now - self._depth_seq_perf > DEPTH_STALL_S:
+                return f"no new depth map for {now - self._depth_seq_perf:.1f} s"
+        return None
+
+    def _mark_opened(self) -> None:
+        """Start the frame-health clocks: the camera just started streaming."""
+        self._opened_perf = time.perf_counter()
+        self._depth_seq_perf = None
+
+    def release(self) -> None:
+        """Close the pipeline for a reopen. The headset tracks stay open.
+
+        Setting the pipeline to NULL stops ``zedsrc``, which closes its ZED
+        camera and with it the Argus capture session. That is what frees
+        the sensor for the reopen. It can block while the ZED SDK is stuck.
+        """
+        self._recovering = True
+        self.disconnect()
+
+    def reopen(self) -> None:
+        """Build the pipeline again on the same streams and wait for frames.
+
+        The headset streams (:class:`_AUChannel`), the preview sink and the
+        depth block are kept, so their readers carry on. Raises when the
+        camera doesn't stream, or when a branch that worked before (preview,
+        depth) doesn't come back; the pipeline is closed again then.
+        """
+        self._recovering = True
+        # The branches the camera had when it last streamed must come back.
+        self._need_preview = self._need_preview or self.preview_ready
+        self._need_depth = self._need_depth or self.depth_ready
+        if self._pipeline is not None:
+            self.disconnect()
+        self._stop.clear()
+        self._threads = []
+        self._clock = None
+        self._pts_perf_offset_s = None
+        self._last_pts = None
+        self._fresh_perf = None
+        self._opened_perf = None
+        self._bus_error = None
+        self._preview_first.clear()
+        self.preview_ready = False
+        self.depth_ready = False
+        for channel in self._au_channels():
+            channel.first_au.clear()
+        if self._sdk_depth is not None:
+            # The new zedsrc numbers its maps from 1 again.
+            self._sdk_depth.restart()
+        self.connect()  # type: ignore[attr-defined]
+        missing = [
+            what
+            for what, had, has in (
+                ("preview", self._need_preview, self.preview_ready),
+                ("depth", self._need_depth, self.depth_ready),
+            )
+            if had and not has
+        ]
+        if missing:
+            self.disconnect()
+            raise RuntimeError(f"{self!r} reopened without its {' and '.join(missing)}")
+        self._recovering = False
+
+    def _au_channels(self) -> tuple[_AUChannel, ...]:
+        """The headset streams this pipeline feeds."""
+        return ()
+
+    @property
     def is_connected(self) -> bool:
         """ZedCamera-compatible: the pipeline is built and not torn down."""
         return self._pipeline is not None and not self._stop.is_set()
@@ -1535,6 +1975,7 @@ class _GstPipelineBase:
             buf = info.get_buffer()
             if buf is None or buf.pts == Gst.CLOCK_TIME_NONE:
                 return Gst.PadProbeReturn.OK
+            self._note_frame(buf.pts, time.perf_counter())
             previous = state["pts"]
             previous_wait = state["wait_ns"]
             wait_ns = _thread_sched_wait_ns()
@@ -1682,19 +2123,27 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
         self._want_raw = want_raw
         self._raw_sink_override = raw_sink
         self._raw_socket_path = raw_socket_path
-        self._enc = _AUChannel(lambda: self.alive) if want_encoded else None
+        self._enc = _AUChannel(lambda: self.stream_alive) if want_encoded else None
+        if want_encoded:
+            self.stream_bitrate = _bitrate_for(
+                self.stream_width, self.stream_height, self.stream_fps
+            )
+            self._stream_encoder = "venc"
         self._raw = (
             _RawBuffer(self.raw_width, self.raw_height)
             if want_raw and raw_sink is None and raw_socket_path is None
             else None
         )
-        self._alive_fn = lambda: self.alive
+        self._alive_fn = lambda: self.stream_alive
 
     def __repr__(self) -> str:
         return f"ZedGstCamera(serial={self.serial})"
 
+    def _au_channels(self) -> tuple[_AUChannel, ...]:
+        return (self._enc,) if self._enc is not None else ()
+
     def _pipeline_str(self) -> str:
-        bitrate = _bitrate_for(self.stream_width, self.stream_height, self.stream_fps)
+        bitrate = self.stream_bitrate
         scale = _stream_scale(
             (self.width, self.height), (self.stream_width, self.stream_height)
         )
@@ -1855,6 +2304,7 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
             raise RuntimeError(
                 "camera pipeline could not calibrate its sensor-PTS clock"
             )
+        self._mark_opened()
         _logger.info(
             "ZedGstCamera connected (sn=%d %dx%d capture=%dfps stream=%dfps, "
             "encoded=%s raw=%s).",
@@ -1884,14 +2334,22 @@ class _GstEye(_GstStreamConsumer):
         width: int,
         height: int,
         fps: int,
+        stream_encoder: str | None = None,
+        stream_bitrate: int = 0,
     ) -> None:
         self._parent = parent
         self._enc = enc
         self._raw = raw
-        self._alive_fn = lambda: parent.alive
+        self._alive_fn = lambda: parent.stream_alive
         self.width = width
         self.height = height
         self.fps = fps
+        if enc is not None:
+            self._stream_encoder = stream_encoder
+            self.stream_bitrate = stream_bitrate
+
+    def _encoder_pipeline(self) -> Any:
+        return self._parent._pipeline
 
     @property
     def is_connected(self) -> bool:
@@ -1925,6 +2383,16 @@ class ZedGstStereoCamera(_GstPipelineBase):
     (two 1920x1200 decoder sessions measurably drop the Quest's render rate).
     The packed stream is exposed as :attr:`sbs_view`; the raw (dataset) branch
     still crops per eye, so recordings are unchanged.
+
+    ``preview_sink`` adds a small, slow, valve-gated RGBA copy of the left eye
+    (``preview_dims`` at ``preview_fps``) handed to ``preview_sink(rgba, cap,
+    recv)``; :meth:`set_preview_enabled` opens it (see ``_preview_branch``).
+
+    ``sdk_depth`` (a :class:`~almond_axol.video.depth_frames.DepthMapWriter`)
+    has ``zedsrc`` compute the ZED SDK's depth in ``sdk_depth_mode`` at up to
+    ``sdk_depth_fps`` and write it into that block, with the rectified left
+    eye, at the block's size. It needs :func:`zedsrc_exports_depth`; see
+    ``_init_sdk_depth``.
     """
 
     def __init__(
@@ -1947,6 +2415,12 @@ class ZedGstStereoCamera(_GstPipelineBase):
         encoded_eyes: "list[str] | tuple[str, ...] | None" = None,
         raw_eyes: "list[str] | tuple[str, ...] | None" = None,
         encoded_sbs: bool = False,
+        preview_sink: Any = None,
+        preview_dims: tuple[int, int] | None = None,
+        preview_fps: int = 10,
+        sdk_depth: Any = None,
+        sdk_depth_fps: int = 10,
+        sdk_depth_mode: str = "NEURAL_LIGHT",
         imu_socket: str | None = None,
         stream_dims: tuple[int, int] | None = None,
         dataset_keyframe_interval: int = _DATASET_GOP_FRAMES,
@@ -2036,6 +2510,11 @@ class ZedGstStereoCamera(_GstPipelineBase):
         self.stream_width, self.stream_height = _clamp_stream_dims(
             (self.width, self.height), stream_dims
         )
+        # A small left-eye preview, off until asked for (see _preview_branch).
+        self._init_preview(preview_sink, preview_dims, preview_fps, fps)
+        # The ZED SDK's depth for the scene, written by zedsrc (see
+        # _init_sdk_depth).
+        self._init_sdk_depth(sdk_depth, sdk_depth_fps, sdk_depth_mode, fps)
         # Per-eye downscale target for the raw (dataset) branch. See
         # ZedGstCamera for the rationale.
         self.raw_width, self.raw_height = raw_dims or (self.width, self.height)
@@ -2050,7 +2529,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
             side: str, raw_sink: Any, socket_path: str | None
         ) -> tuple[_AUChannel | None, _RawBuffer | None, _GstEye]:
             enc = (
-                _AUChannel(lambda: self.alive) if side in self._encoded_sides else None
+                _AUChannel(lambda: self.stream_alive)
+                if side in self._encoded_sides
+                else None
             )
             raw = (
                 _RawBuffer(self.raw_width, self.raw_height)
@@ -2058,7 +2539,18 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 else None
             )
             view_fps = self.fps if side in self._raw_sides else self.stream_fps
-            view = _GstEye(self, enc, raw, self.width, self.height, view_fps)
+            view = _GstEye(
+                self,
+                enc,
+                raw,
+                self.width,
+                self.height,
+                view_fps,
+                stream_encoder=f"venc_{side[0]}",
+                stream_bitrate=_bitrate_for(
+                    self.stream_width, self.stream_height, self.stream_fps
+                ),
+            )
             return enc, raw, view
 
         # Only build the eye(s) named in ``self._sides``; the unbuilt eye's
@@ -2079,7 +2571,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
         self._sbs_enc: _AUChannel | None = None
         self.sbs_view: _GstEye | None = None
         if encoded_sbs:
-            self._sbs_enc = _AUChannel(lambda: self.alive)
+            self._sbs_enc = _AUChannel(lambda: self.stream_alive)
             self.sbs_view = _GstEye(
                 self,
                 self._sbs_enc,
@@ -2087,10 +2579,18 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 self.width * 2,
                 self.height,
                 self.stream_fps,
+                stream_encoder="venc_s",
+                stream_bitrate=2
+                * _bitrate_for(self.stream_width, self.stream_height, self.stream_fps),
             )
 
     def __repr__(self) -> str:
         return f"ZedGstStereoCamera(serial={self.serial})"
+
+    def _au_channels(self) -> tuple[_AUChannel, ...]:
+        return tuple(
+            c for c in (self._left_enc, self._right_enc, self._sbs_enc) if c is not None
+        )
 
     def _eye_branch(self, side: str, sink_suffix: str) -> str:
         """One eye: crop its half on the VIC, then encode and/or raw appsink.
@@ -2260,14 +2760,22 @@ class ZedGstStereoCamera(_GstPipelineBase):
         src = (
             f"zedsrc name={_SOURCE_ELEMENT_NAME} camera-sn={self.serial} "
             f"camera-resolution={_STEREO_RESOLUTION_ENUM[self.resolution]} "
-            f"camera-fps={self.fps} stream-type=7 depth-mode=0 "
-            "do-timestamp=false "
+            f"camera-fps={self.fps} stream-type=7 "
+            + self._sdk_depth_props()
+            + "do-timestamp=false "
             + (f"imu-socket={self._imu_socket} " if self._imu_socket else "")
             + "! video/x-raw(memory:NVMM),format=NV12 ! tee name=split"
         )
         parts = [f"split. ! {self._eye_branch(side, side[0])}" for side in self._sides]
         if self._encoded_sbs:
             parts.append(f"split. ! {self._sbs_branch()}")
+        if self.has_preview:
+            crop = (
+                f"nvvidconv left=0 right={self.width} top=0 bottom={self.height} ! "
+                f"video/x-raw(memory:NVMM),format=NV12,width={self.width},"
+                f"height={self.height},pixel-aspect-ratio=1/1"
+            )
+            parts.append(f"split. ! {self._preview_branch(self.fps, crop)}")
         branches = "  ".join(parts)
         return f"{src}  {branches}"
 
@@ -2316,6 +2824,10 @@ class ZedGstStereoCamera(_GstPipelineBase):
                 "enc_s",
                 self._make_au_handler(self._sbs_enc, f"sn{self.serial}-sbs"),
             )
+        if self.has_preview:
+            self._start_pull(
+                f"zedgst-{self.serial}-prev", "prev", self._make_preview_handler()
+            )
         channels = tuple(
             c for c in (self._left_enc, self._right_enc, self._sbs_enc) if c is not None
         )
@@ -2331,6 +2843,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
             raise RuntimeError(
                 "camera pipeline could not calibrate its sensor-PTS clock"
             )
+        self._check_preview()
+        self._check_sdk_depth()
+        self._mark_opened()
         _logger.info(
             "ZedGstStereoCamera connected (sn=%d %dx%d/eye capture=%dfps "
             "stream=%dfps).",

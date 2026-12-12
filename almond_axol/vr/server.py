@@ -296,6 +296,11 @@ class VRServer:
         # :meth:`set_announce`. Live changes are broadcast separately.
         self._announce: dict[str, Any] = {}
 
+        # Extra WebSocket routes (e.g. the 3D scene and lidar streams, see
+        # ``serve/sockets.py``) mounted next to ``/ws``; see :meth:`add_route`.
+        self._routes: list[tuple[str, Callable[[WebSocket], Any]]] = []
+        self._app: FastAPI | None = None
+
         # The source-wide sequence high-water deduplicates one logical Quest
         # producer copied over USB, WebRTC, and network. Per-client high-water
         # marks let that source-wide maximum be recomputed when one connection
@@ -411,6 +416,35 @@ class VRServer:
         """
         self._mode = mode
 
+    def add_route(self, path: str, handler: Callable[[WebSocket], Any]) -> None:
+        """Serve another WebSocket at ``path`` on this server's port.
+
+        ``handler(websocket)`` is awaited per connection and owns it (accepts
+        it, reads and sends until it closes). These connections are not pose
+        clients: they don't count as connected headsets and carry no VR
+        frames. Call it before :meth:`enable`; a route added later is mounted
+        on the running server too.
+        """
+        if not path.startswith("/") or path == "/ws":
+            raise ValueError(f"can't add a WebSocket route at {path!r}")
+        if any(p == path for p, _ in self._routes):
+            raise ValueError(f"a route at {path!r} already exists")
+        self._routes.append((path, handler))
+        if self._app is not None:
+            self._mount_route(self._app, path, handler)
+
+    @staticmethod
+    def _mount_route(
+        app: FastAPI, path: str, handler: Callable[[WebSocket], Any]
+    ) -> None:
+        async def endpoint(websocket: WebSocket) -> None:
+            try:
+                await handler(websocket)
+            except WebSocketDisconnect:
+                pass
+
+        app.add_api_websocket_route(path, endpoint)
+
     def set_announce(self, msg_type: str, value: Any) -> None:
         """Record a server-state message re-sent to every client on connect.
 
@@ -420,7 +454,9 @@ class VRServer:
         :meth:`_send_session_config`), so a headset joining mid-session adopts
         the current state — e.g. ``settings`` — instead of its own default.
         Live changes are pushed separately via :meth:`broadcast_text`. Safe
-        from any thread; ``None`` removes it.
+        from any thread; ``None`` removes it. A callable ``value`` is called
+        each time the message is sent, for state that changes on its own;
+        when it returns None the message is skipped.
         """
         if value is None:
             self._announce.pop(msg_type, None)
@@ -1458,6 +1494,14 @@ class VRServer:
             announcements.append(("hud", self._hud))
 
         for message_type, value in announcements:
+            if callable(value):
+                try:
+                    value = value()
+                except Exception as exc:  # noqa: BLE001 - best-effort announce
+                    _logger.warning("failed to build %s: %s", message_type, exc)
+                    continue
+                if value is None:
+                    continue
             try:
                 await websocket.send_text(
                     json.dumps({"type": message_type, "value": value})
@@ -1545,4 +1589,7 @@ class VRServer:
                     server._client_sources.clear()
                     server._reset_pose_buffer()
 
+        for path, handler in self._routes:
+            self._mount_route(app, path, handler)
+        self._app = app
         return app

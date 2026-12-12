@@ -128,7 +128,7 @@ describe("UpdateBanner", () => {
             channel: "release",
             remoteCommit: "2222222bbbb",
           }}
-          switchTo="main"
+          switchTo={{ channel: "main" }}
           updating
           phase="provisioning"
           blocked={false}
@@ -146,7 +146,7 @@ describe("UpdateBanner", () => {
       root.render(
         <UpdateBanner
           update={{ ...status, updateAvailable: false, channel: "main", commit: "1111111aaaa" }}
-          switchTo="release"
+          switchTo={{ channel: "release" }}
           updating
           phase={null}
           blocked={false}
@@ -157,5 +157,51 @@ describe("UpdateBanner", () => {
     expect(container.textContent).toContain("Switching to the latest release")
     expect(container.textContent).toContain("main 1111111 \u2192 v0.2.11")
     expect((container.querySelector("a") as HTMLAnchorElement).textContent).toBe("Release notes")
+  })
+
+  it("shows new changes on a branch and a switch to another branch", () => {
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            state: "idle",
+            channel: "branch",
+            branch: "feature/x",
+            commit: "1111111aaaa",
+            remoteCommit: "2222222bbbb",
+          }}
+          updating={false}
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain("New changes are available on feature/x")
+    expect(container.textContent).toContain("feature/x 1111111 \u2192 2222222")
+
+    act(() =>
+      root.render(
+        <UpdateBanner
+          update={{
+            ...status,
+            channel: "branch",
+            branch: "feature/x",
+            commit: "1111111aaaa",
+          }}
+          switchTo={{ channel: "branch", branch: "other" }}
+          updating
+          phase={null}
+          blocked={false}
+          onUpdate={() => {}}
+        />
+      )
+    )
+    expect(container.textContent).toContain("Switching to other")
+    expect(container.textContent).toContain("feature/x 1111111 \u2192 other")
+    expect((container.querySelector("a") as HTMLAnchorElement).href).toBe(
+      "https://github.com/almond-bot/axol/compare/1111111aaaa...other"
+    )
   })
 })

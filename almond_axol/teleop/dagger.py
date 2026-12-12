@@ -35,10 +35,7 @@ from collections.abc import Callable
 import numpy as np
 
 from .config import VRTeleopConfig
-from .core import VRTeleopCore, recv_with_timeout
-
-# How long a control-side sync waits for the worker's ("synced", q) reply.
-_SYNC_RECV_TIMEOUT = 5.0
+from .core import VRTeleopCore
 
 
 class DaggerTeleopCore(VRTeleopCore):
@@ -82,8 +79,16 @@ class DaggerTeleopCore(VRTeleopCore):
         logger: logging.Logger,
         broadcast_tracking: Callable[[bool], None],
         robot_model: str | None = None,
+        *,
+        jelly_design: str | None = None,
     ) -> None:
-        super().__init__(config, logger, broadcast_tracking, robot_model=robot_model)
+        super().__init__(
+            config,
+            logger,
+            broadcast_tracking,
+            robot_model=robot_model,
+            jelly_design=jelly_design,
+        )
         # Set while a policy episode is live; grips are inert otherwise.
         self.intervention_allowed = threading.Event()
         # Set while the CLI's idle (between-episode) phase runs: a VR reset
@@ -328,28 +333,8 @@ class DaggerTeleopCore(VRTeleopCore):
         if self._conn is None or self._get_positions is None:
             raise RuntimeError("DaggerTeleopCore.attach() was never called")
         pos_l, pos_r = self._get_positions()
-        pos_l = np.asarray(pos_l, dtype=np.float32)
-        pos_r = np.asarray(pos_r, dtype=np.float32)
-
-        self._conn.send(("sync", pos_l[:7].copy(), pos_r[:7].copy()))
-        result = recv_with_timeout(self._conn, _SYNC_RECV_TIMEOUT)
-        if result is None:
-            # The worker still answers later; the IK loop discards that reply.
-            self._note_ik_timeout(_SYNC_RECV_TIMEOUT)
-        if not (isinstance(result, tuple) and result[0] == "synced"):
-            raise RuntimeError(f"unexpected sync reply from IK worker: {result!r}")
-        # _hold_target, not a bare ``self.q =``: run_ik_loop's set_target()
-        # keeps starting playback segments toward the worker's echoed q even
-        # while disengaged, and compute_output prefers the segment over
-        # ``q`` — a leftover segment still points at the worker's pre-sync
-        # (stale) solution, so the first takeover ticks would command toward
-        # it. Adopting via _hold_target clears the segment so the synced
-        # pose is what the filters track from the first engaged tick.
-        self._hold_target(np.asarray(result[1], dtype=np.float32))
-
-        # Seed the grips at the robot's current gripper positions so the
-        # EMA blends from them to the controller triggers over a few ticks
-        # (the triggers take over on the very next frame — see update_engage).
-        self.l_grip = float(pos_l[7])
-        self.r_grip = float(pos_r[7])
-        self.seed_filters(pos_l, pos_r)
+        # Seats the worker and the target at the measured pose, and seeds the
+        # grips there so the EMA blends from them to the controller triggers
+        # over a few ticks (the triggers take over on the very next frame —
+        # see update_engage).
+        self.sync_to_measured(pos_l, pos_r, conn=self._conn)

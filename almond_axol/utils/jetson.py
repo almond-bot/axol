@@ -44,6 +44,17 @@ Tegra defaults trade latency for power/throughput and hurt us:
   interrupt number is resolved from the CAN interfaces' USB bus, never
   hard-coded.
 
+* **Kernel console** — L4T writes kernel messages up to ``info`` to a
+  115200-baud serial console (``console=ttyUTC0``), and boots with
+  ``audit=1`` but no audit daemon, so every SSH login and ``sudo`` prints
+  about ten audit records through that UART. Printing to it holds a CPU for
+  tens of milliseconds. On the parcel Jelly Thor (2026-12-12) each such
+  burst made an arm's control tick 5-13 ms late, with missed motor replies,
+  and twice the Argus capture failed in the same tenth of a second, so the
+  ZED X daemon restarted Argus and every camera froze.
+  :func:`pin_realtime_clocks` lowers the console log level to ``warning``:
+  the messages still reach the journal, only the serial console stops.
+
 The clock ceilings are themselves capped by the ``nvpmodel`` power mode, so
 :func:`pin_realtime_clocks` first selects MAXN SUPER when the active platform
 configuration provides it (otherwise MAXN) to uncap them, then pins the engine
@@ -773,6 +784,46 @@ def _steer_can_irq(escalator: _RootEscalator) -> None:
         )
 
 
+_PRINTK = Path("/proc/sys/kernel/printk")
+# KERN_WARNING and worse still reach the console; notices (audit records) and
+# info stay in the journal.
+_CONSOLE_LOGLEVEL = 4
+
+
+def _quiet_serial_console(escalator: _RootEscalator, *, path: Path = _PRINTK) -> None:
+    """Keep notice and info kernel messages off the serial console.
+
+    Jetson-only and best-effort; see the module docs (**Kernel console**).
+    Only the console level (the first of the four ``printk`` fields) changes,
+    and only downward. Cleared on reboot, like the other steps.
+    """
+    if not _is_jetson():
+        return
+    try:
+        fields = path.read_text().split()
+        level = int(fields[0])
+    except (OSError, ValueError, IndexError):
+        _logger.debug("could not read %s; leaving the console level alone", path)
+        return
+    if len(fields) != 4 or level <= _CONSOLE_LOGLEVEL:
+        return
+    value = " ".join([str(_CONSOLE_LOGLEVEL), *fields[1:]]) + "\n"
+    ok, detail = escalator.write(path, value)
+    if ok:
+        _logger.info(
+            "kernel console level %d -> %d: notices stay off the serial console",
+            level,
+            _CONSOLE_LOGLEVEL,
+        )
+    else:
+        _logger.warning(
+            "could not lower the kernel console level (%s). Run: "
+            "sudo sysctl -w kernel.printk='%s'",
+            detail,
+            value.strip(),
+        )
+
+
 def _prioritize_capture_daemons(escalator: _RootEscalator) -> None:
     """Run the camera capture daemon(s) SCHED_FIFO, now and after restarts.
 
@@ -962,7 +1013,9 @@ def pin_realtime_clocks(*, interactive: bool = False) -> bool:
     rate), steers the CAN adapters' USB-controller interrupt onto a CAN core
     (so real-time camera work can never stall motor feedback), and schedules
     the Argus camera daemon ``SCHED_FIFO`` on the camera cores (all-camera
-    frame drops under load). All are Jetson-only: power-mode selection,
+    frame drops under load). It first keeps routine kernel messages off the
+    slow serial console, which stalled the control loop and the cameras. All
+    are Jetson-only: power-mode selection,
     CPU-governor pinning, interrupt steering and daemon scheduling are gated
     on :func:`_is_jetson` so they never alter a non-Tegra host, and engine
     pinning is a no-op without the Tegra devfreq nodes. The power mode is
@@ -978,6 +1031,7 @@ def pin_realtime_clocks(*, interactive: bool = False) -> bool:
     Returns True when the power mode only takes effect after a reboot.
     """
     escalator = _RootEscalator(interactive=interactive)
+    _quiet_serial_console(escalator)
     reboot_needed = _set_max_power_mode(escalator)
     _pin_engines(escalator)
     _pin_cpu(escalator)

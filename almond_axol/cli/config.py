@@ -63,6 +63,7 @@ from ..kinematics.config import KinematicsConfig
 from ..robot.config import AxolConfig
 from ..robot.jelly import JellyConfig
 from ..teleop.config import ReengageMode, VRTeleopConfig
+from ..teleop.page import PagePlanConfig
 from ..vr.config import VRServerConfig
 
 T = TypeVar("T")
@@ -626,6 +627,12 @@ class TeleopCmdConfig:
     keeps each camera's SDK default. Headset streaming is fixed at 30 fps,
     independently of the capture rate used by recording or policy cameras.
 
+    ``--depth_models`` picks the neural depth model the 3D scene uses, by
+    camera role (``head`` / ``wrist``), e.g. ``--depth_models "{head:
+    NEURAL_MAX}"``. A role left out runs the computer's default
+    (:func:`almond_axol.video.depth_specs.depth_modes`). A model the
+    computer can't run falls back to the default.
+
     ``--camera_eyes`` overrides which eye(s) of a stereo slot are streamed to
     the headset, keyed by slot (``both`` / ``left`` / ``right``) — e.g.
     ``--camera_eyes "{overhead: both, left_arm: left}"``. Unset slots fall
@@ -650,6 +657,12 @@ class TeleopCmdConfig:
     present) the session drives *just* Jelly: the arms are never constructed
     and the Axol hub CAN channels are never touched — only the VR server
     (thumbstick stream) and the Jelly run.
+
+    The control panel's Teleop page drives the same session (planned moves,
+    gripper jogs, the drive pad and navigation): see
+    :class:`~almond_axol.teleop.page.TeleopArbiter`. Its planning and jog
+    speeds live on the nested ``page`` config, e.g. ``--page.arm_speed 0.4``.
+    In sim a mobile Axol gets a simulated Jelly (lift and base).
     """
 
     sim: bool = False
@@ -666,18 +679,20 @@ class TeleopCmdConfig:
     mantis_right_trigger_full_scale: float = 1.0
     arms: bool = True
     """Drive the Axol arms. Off leaves the arms and their CAN channels
-    untouched (no Axol hub needed) and drives only Jelly from the headset
-    thumbsticks. Sim always models the arms, so it needs this on."""
+    untouched (no Axol hub needed) and drives only Jelly. Sim always models
+    the arms, so it needs this on."""
     axol: AxolConfig = field(default_factory=AxolConfig)
     teleop: VRTeleopConfig = field(default_factory=VRTeleopConfig)
     kinematics: KinematicsConfig = field(default_factory=KinematicsConfig)
     vr_server: VRServerConfig = field(default_factory=VRServerConfig)
     jelly: JellyConfig = field(default_factory=JellyConfig)
+    page: PagePlanConfig = field(default_factory=PagePlanConfig)
     left_channel: str | None = CAN_LEFT
     right_channel: str | None = CAN_RIGHT
     cameras: dict[str, int] = field(default_factory=dict)
     camera_eyes: dict[str, str] = field(default_factory=dict)
     resolution: str | None = None
+    depth_models: dict[str, str] = field(default_factory=dict)
     log_level: LogLevel = "INFO"
 
 

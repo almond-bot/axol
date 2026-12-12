@@ -1,0 +1,198 @@
+/**
+ * Plain helpers behind the navigation controls (`components/nav/*`): words
+ * for each state, default names, undo, and route edits. Kept free of React
+ * so they test on their own.
+ */
+import { type NavCommand, type NavStatus, type NavWaypoint } from "@/lib/nav-protocol"
+
+/** A status with nothing going on, for controls shown before a map has one. */
+export const IDLE_NAV: NavStatus = {
+  state: "localizing",
+  message: "",
+  goal: null,
+  remaining: 0,
+  path: [],
+  waypoints: [],
+  obstacles: 0,
+  driveBlocker: null,
+  error: null,
+  queue: [],
+  loop: false,
+  stop: 0,
+  eta: null,
+  blockedAt: null,
+  waited: null,
+  localization: { state: "searching", match: null },
+}
+
+/** What a click or drag on the map does. */
+export type NavTool = "select" | "go-here" | "add-waypoint" | "set-position"
+
+/** A spot being placed on the map: press to place it, drag to set the heading. */
+export interface NavDraft {
+  x: number
+  y: number
+  /** Null until dragged. */
+  yaw: number | null
+}
+
+/** The next free default name: "Waypoint 1", "Waypoint 2", ... */
+export function nextWaypointName(names: readonly string[]): string {
+  const taken = new Set(names)
+  for (let i = 1; ; i++) {
+    const name = `Waypoint ${i}`
+    if (!taken.has(name)) return name
+  }
+}
+
+/** Metres, for the operator. */
+export function formatDistance(m: number): string {
+  if (!Number.isFinite(m) || m <= 0) return "0 m"
+  if (m < 10) return `${m.toFixed(1)} m`
+  return `${Math.round(m)} m`
+}
+
+/** About how long, for the operator. */
+export function formatDuration(s: number | null): string | null {
+  if (s === null || !Number.isFinite(s) || s < 0) return null
+  if (s < 5) return "a few seconds"
+  if (s < 60) return `about ${Math.round(s / 5) * 5} s`
+  const min = Math.round(s / 60)
+  return `about ${min} min`
+}
+
+/** A path's length and time, as one line ("6.3 m, about 30 s"). */
+export function pathSummary(length: number, eta: number | null): string {
+  const time = formatDuration(eta)
+  return time ? `${formatDistance(length)}, ${time}` : formatDistance(length)
+}
+
+/** The heading (rad) from a press to where the drag is now. Null for a short drag. */
+export function dragHeading(from: { x: number; y: number }, to: { x: number; y: number }) {
+  const dx = to.x - from.x
+  const dy = to.y - from.y
+  return Math.hypot(dx, dy) < 0.08 ? null : Math.atan2(dy, dx)
+}
+
+export type Tone = "ok" | "wait" | "bad"
+
+/** Where the robot is on the map, in plain words. */
+export function localizationView(nav: NavStatus): { text: string; tone: Tone; lost: boolean } {
+  const { state, match } = nav.localization
+  if (state === "lost") return { text: "Lost: set its position", tone: "bad", lost: true }
+  if (state === "searching")
+    return { text: "Finding the robot on the map…", tone: "wait", lost: false }
+  const quality = match === null ? "" : `, ${Math.round(match * 100)}% match`
+  return { text: `On the map${quality}`, tone: "ok", lost: false }
+}
+
+/** The name of a route stop, for the operator. */
+export function stopName(stop: { name: string | null } | undefined): string {
+  return stop?.name ?? "the picked spot"
+}
+
+/** The progress card's lines while going somewhere, or null when idle. */
+export function progressView(nav: NavStatus): {
+  title: string
+  detail: string | null
+  stops: string | null
+  tone: Tone
+} | null {
+  const route = nav.queue
+  const where = route.length ? stopName(route[nav.stop]) : (nav.goal ?? "the goal")
+  const stops =
+    route.length > 1
+      ? `Stop ${nav.stop + 1} of ${route.length}${nav.loop ? ", repeats" : ""}`
+      : nav.loop
+        ? "Repeats"
+        : null
+  if (nav.state === "driving") {
+    const time = formatDuration(nav.eta)
+    const left = nav.remaining > 0 ? `${formatDistance(nav.remaining)} left` : null
+    return {
+      title: `Going to ${where}`,
+      detail: [left, time ? `${time}` : null].filter(Boolean).join(", ") || null,
+      stops,
+      tone: "ok",
+    }
+  }
+  if (nav.state === "blocked") {
+    const waited = nav.waited === null ? "" : ` for ${Math.round(nav.waited)} s`
+    return {
+      title: `Waiting${waited}: something is in the way`,
+      detail: "Marked in red on the map. Move it, or press Retry to look for another way.",
+      stops,
+      tone: "wait",
+    }
+  }
+  if (nav.state === "failed") return { title: nav.message, detail: null, stops: null, tone: "bad" }
+  if (nav.state === "arrived") return { title: nav.message, detail: null, stops: null, tone: "ok" }
+  return null
+}
+
+/** An edit that Undo can reverse. */
+export type NavEdit =
+  | { kind: "add"; name: string }
+  | { kind: "delete"; waypoint: NavWaypoint }
+  | { kind: "move"; name: string; before: { x: number; y: number; yaw: number } }
+  | { kind: "rename"; from: string; to: string }
+
+/** What the Undo button says. */
+export function editLabel(edit: NavEdit): string {
+  switch (edit.kind) {
+    case "add":
+      return `Added ${edit.name}`
+    case "delete":
+      return `Deleted ${edit.waypoint.name}`
+    case "move":
+      return `Moved ${edit.name}`
+    case "rename":
+      return `Renamed ${edit.from} to ${edit.to}`
+  }
+}
+
+/** The request that reverses an edit. */
+export function undoCommand(edit: NavEdit): NavCommand {
+  switch (edit.kind) {
+    case "add":
+      return { type: "nav-delete-waypoint", name: edit.name }
+    case "delete": {
+      const { name, x, y, yaw } = edit.waypoint
+      return { type: "nav-save-waypoint", name, x, y, yaw }
+    }
+    case "move":
+      return { type: "nav-update-waypoint", name: edit.name, ...edit.before }
+    case "rename":
+      return { type: "nav-update-waypoint", name: edit.to, newName: edit.from }
+  }
+}
+
+/** A copy of `list` with the item at `from` moved to `to`. */
+export function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
+  const out = [...list]
+  if (from < 0 || from >= out.length || to < 0 || to >= out.length || from === to) return out
+  const [item] = out.splice(from, 1)
+  out.splice(to, 0, item)
+  return out
+}
+
+/** A route's names after a waypoint was renamed or deleted (null name). */
+export function renameInRoute(route: readonly string[], from: string, to: string | null): string[] {
+  return to === null ? route.filter((n) => n !== from) : route.map((n) => (n === from ? to : n))
+}
+
+/**
+ * The Navigate tab's hint while no saved map is open: how to finish the map
+ * being made or updated, or how to make one.
+ */
+export function navSetupHint(status: {
+  source: string | null
+  updating: boolean
+  points: number
+}): string {
+  if (status.source !== null && status.updating)
+    return "To finish updating it, drive slowly past what changed, then press Save map."
+  if (status.source === null && status.points > 0)
+    return "To save the map you're making, drive slowly through every area, then press Save map."
+  return "No saved map yet? Press Reset map where the map should start, drive slowly around the space, then press Save map."
+}

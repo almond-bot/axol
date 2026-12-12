@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Euler, Quaternion, Vector3 } from "three"
 import {
+  armOwner,
+  armOwnerLabel,
+  headsetSummary,
+  parseHeadsetState,
   cancelJogMove,
   combineHold,
   describePlanError,
@@ -9,19 +13,29 @@ import {
   executeJogPlan,
   holdMessage,
   IDLE_HOLD,
+  jellyLiftRaised,
   jointValuesFor,
   keyDrive,
   liftJointValue,
   NO_TWIST,
   padCommand,
+  planArms,
   planJogMove,
+  planJogMoves,
   PreviewQueue,
+  reportedLiftRaised,
   STICK_DEADZONE,
+  viewState,
   withArmJog,
   type JogPose,
+  type Quat,
+  type Vec3,
   type JogState,
+  scanLine,
+  scanRunning,
 } from "./jog"
 import { nudgePose, rpyDegrees } from "./jog-pose"
+import type { JellyStatus } from "./supervisor"
 
 describe("padCommand", () => {
   it("maps screen up to forward and screen left to +y", () => {
@@ -222,6 +236,32 @@ describe("PreviewQueue", () => {
     expect(queue.answer(1)).toBe(false)
   })
 
+  it("keeps each arm's latest target and previews both in turn", () => {
+    const queue = new PreviewQueue(1000)
+    queue.request("left", pose(1))
+    expect(queue.next(0)).toMatchObject({ seq: 1, arm: "left" })
+    queue.request("right", pose(2))
+    queue.request("left", pose(3))
+    queue.request("right", pose(4))
+    expect(queue.answer(1)).toBe(true)
+    // The left target waited longest, then the right's latest goes.
+    expect(queue.next(10)).toMatchObject({ seq: 3, arm: "left" })
+    expect(queue.answer(3)).toBe(true)
+    expect(queue.next(20)).toMatchObject({ seq: 4, arm: "right", position: [4, 0, 0] })
+    // Each arm shows its own newest answer.
+    expect(queue.answer(4)).toBe(true)
+    expect(queue.next(30)).toBeNull()
+  })
+
+  it("asks to plan through the 3D scene only when told to", () => {
+    const queue = new PreviewQueue(1000)
+    queue.request("left", pose(1))
+    expect(queue.next(0)).not.toHaveProperty("avoidScene")
+    queue.answer(1)
+    queue.request("left", pose(2), { avoidScene: false })
+    expect(queue.next(10)).toMatchObject({ seq: 2, avoidScene: false })
+  })
+
   it("gives up on a lost answer after the timeout, and on a dropped link", () => {
     const queue = new PreviewQueue(100)
     queue.request("right", pose(1))
@@ -272,13 +312,108 @@ describe("jointValuesFor", () => {
   })
 
   it("overlays a plan on its arm only", () => {
-    const values = jointValuesFor(state, 0.34, { arm: "right", joints: [9, 9, 9, 9, 9, 9, 9] })
+    const values = jointValuesFor(state, 0.34, { right: { joints: [9, 9, 9, 9, 9, 9, 9] } })
     expect(values.right_s1_0).toBe(9)
     expect(values.left_s1_0).toBe(1)
   })
 
+  it("overlays a plan of both arms", () => {
+    const values = jointValuesFor(state, 0.34, {
+      left: { joints: [8, 8, 8, 8, 8, 8, 8] },
+      right: { joints: [9, 9, 9, 9, 9, 9, 9] },
+    })
+    expect(values.left_s1_0).toBe(8)
+    expect(values.right_w2_0).toBe(9)
+  })
+
   it("is empty but safe before the session reports anything", () => {
     expect(jointValuesFor(null, 0.34)).toEqual({ lift: 0, lift_2: 0 })
+  })
+})
+
+describe("the lift height the view draws", () => {
+  const jelly = (
+    heightPercent: number | null,
+    { connected = true, homed = true } = {}
+  ): JellyStatus =>
+    ({
+      wheels: {},
+      lift: {
+        state: connected ? "connected" : "disconnected",
+        connected,
+        error: null,
+        lastPing: null,
+        channel: "can_alm_axol_b",
+        reachable: connected,
+        status: connected
+          ? {
+              homed,
+              heightPercent,
+              moving: false,
+              homing: false,
+              stallFault: false,
+              atLower: false,
+              atUpper: false,
+              driversEnabled: true,
+              vmPresent: true,
+              driverFaultMask: 0,
+            }
+          : null,
+      },
+    }) as unknown as JellyStatus
+  const session = (raised: number | null): JogState => ({
+    running: true,
+    arms: { left: [0, 0, 0, 0, 0, 0, 0], right: [0, 0, 0, 0, 0, 0, 0] },
+    lift: { raised, velocity: 0, moving: false },
+  })
+
+  it("reads the idle lift link's height as a fraction of travel", () => {
+    expect(jellyLiftRaised(jelly(75))).toBeCloseTo(0.75)
+    expect(jellyLiftRaised(jelly(75, { homed: false }))).toBeNull()
+    expect(jellyLiftRaised(jelly(null))).toBeNull()
+    expect(jellyLiftRaised(jelly(75, { connected: false }))).toBeNull()
+    expect(jellyLiftRaised(null)).toBeNull()
+  })
+
+  it("takes a running session's height over the idle link's", () => {
+    expect(reportedLiftRaised(session(0.5), jelly(75))).toBe(0.5)
+    expect(reportedLiftRaised(session(null), jelly(75))).toBeNull()
+    expect(reportedLiftRaised(null, jelly(75))).toBeCloseTo(0.75)
+  })
+
+  it("opens each gripper as the server reports it", () => {
+    const state = {
+      running: true,
+      arms: { left: [0, 0, 0, 0, 0, 0, 0], right: [0, 0, 0, 0, 0, 0, 0] },
+      grip: [1, 0.5] as [number, number],
+      gripJoints: { left_plate_joint: -3.14159, right_plate_joint: 1.5708 },
+    }
+    const values = jointValuesFor(state, 0.3335)
+    expect(values.left_plate_joint).toBeCloseTo(-3.14159)
+    expect(values.right_plate_joint).toBeCloseTo(1.5708)
+    // An older server sends none: the grippers stay as the model has them.
+    expect(jointValuesFor({ ...state, gripJoints: undefined }, 0.3335).left_plate_joint).toBe(
+      undefined
+    )
+  })
+
+  it("stands the model at the real lift with no session, not fully raised", () => {
+    // Jelly's URDF: two stages of 0.3335 m. A lift down by a quarter must
+    // lower both, or the arms float above their own lidar scan.
+    const values = jointValuesFor(viewState(null, 0.75), 0.3335)
+    expect(values.lift).toBeCloseTo(0.083375)
+    expect(values.lift_2).toBeCloseTo(0.083375)
+    expect(values.left_s1_0).toBeUndefined()
+    expect(viewState(null, null)).toBeNull()
+  })
+
+  it("keeps the last known height while a session has none yet", () => {
+    const shown = viewState(session(null), 0.75)
+    expect(shown?.lift?.raised).toBe(0.75)
+    expect(shown?.arms?.left).toHaveLength(7)
+    const live = session(0.5)
+    expect(viewState(live, 0.75)).toBe(live)
+    expect(viewState(live, null)).toBe(live)
   })
 })
 
@@ -362,5 +497,121 @@ describe("jog API client", () => {
     })
     await expect(executeJogPlan(4)).rejects.toThrow("That plan is out of date")
     expect((await cancelJogMove()).stopped).toBe(true)
+  })
+
+  it("plans both arms in one request", async () => {
+    const calls: [string, RequestInit | undefined][] = []
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push([url, init])
+        return new Response(JSON.stringify({ id: 5 }), { status: 200 })
+      })
+    )
+    const left = { position: [0.1, 0.2, 0.3] as Vec3, quaternion: [0, 0, 0, 1] as Quat }
+    const right = { position: [0.1, -0.2, 0.3] as Vec3, quaternion: [0, 0, 0, 1] as Quat }
+    await planJogMoves({ left, right })
+    expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ targets: { left, right } })
+    await planJogMoves({ left }, { avoidScene: false })
+    expect(JSON.parse(String(calls[1][1]?.body))).toEqual({
+      targets: { left },
+      avoidScene: false,
+    })
+  })
+})
+
+describe("planArms", () => {
+  const part = {
+    target: { position: [0, 0, 0] as Vec3, quaternion: [0, 0, 0, 1] as Quat },
+    reached: { position: [0, 0, 0] as Vec3, quaternion: [0, 0, 0, 1] as Quat },
+    reachable: true,
+    positionError: 0,
+    orientationError: 0,
+    joints: [1, 2, 3, 4, 5, 6, 7],
+    start: [0, 0, 0, 0, 0, 0, 0],
+    path: [] as Vec3[],
+  }
+
+  it("reads each arm's part, or a one-arm plan's top level", () => {
+    const both = {
+      ...part,
+      id: 1,
+      arm: "both" as const,
+      duration: 2,
+      arms: { left: part, right: part },
+    }
+    expect(Object.keys(planArms(both))).toEqual(["left", "right"])
+    const old = { ...part, id: 2, arm: "right" as const, duration: 1, arms: {} }
+    expect(Object.keys(planArms(old))).toEqual(["right"])
+  })
+})
+
+describe("headset state", () => {
+  const headset = (patch: Record<string, unknown> = {}) =>
+    parseHeadsetState({
+      connected: true,
+      engaged: { left: false, right: false },
+      owner: "none",
+      poseAgeMs: 20,
+      view: "full",
+      ...patch,
+    })!
+
+  it("parses what the session sends, with safe defaults", () => {
+    expect(parseHeadsetState(null)).toBeNull()
+    expect(parseHeadsetState({ owner: "robot", view: "odd" })).toEqual({
+      connected: false,
+      engaged: { left: false, right: false },
+      owner: "none",
+      poseAgeMs: null,
+      view: "full",
+    })
+  })
+
+  it("reads the arm owner from the state or its headset part", () => {
+    expect(armOwner(null)).toBe("none")
+    expect(armOwner({ running: true, owner: "page" })).toBe("page")
+    expect(armOwner({ running: true, headset: headset({ owner: "headset" }) })).toBe("headset")
+  })
+
+  it("puts each headset state in words with a next step", () => {
+    expect(headsetSummary(null)).toMatchObject({ tone: "off", label: "Not connected" })
+    expect(headsetSummary(headset({ view: "controllers" }))).toMatchObject({
+      tone: "idle",
+      label: "Controllers only",
+      next: "To drive the arms, hold both grips.",
+    })
+    expect(headsetSummary(headset({ engaged: { left: true, right: true } }))).toMatchObject({
+      tone: "driving",
+      label: "Driving both arms",
+      next: "To use this page, release both grips.",
+    })
+    expect(headsetSummary(headset({ engaged: { left: false, right: true } })).label).toBe(
+      "Driving right arm"
+    )
+    expect(headsetSummary(headset({ poseAgeMs: 5000 })).tone).toBe("stale")
+  })
+
+  it("names who drives each arm", () => {
+    const driving = headset({ owner: "headset", engaged: { left: true, right: false } })
+    expect(armOwnerLabel("left", "headset", driving)).toBe("Headset")
+    expect(armOwnerLabel("right", "headset", driving)).toBe("Held by headset")
+    expect(armOwnerLabel("left", "page", null)).toBe("This page")
+    expect(armOwnerLabel("left", "none", null)).toBe("Free")
+  })
+})
+
+describe("scanLine", () => {
+  it("says where a scan is", () => {
+    expect(scanLine({ state: "planning", view: 0, views: 0 })).toBe("Finding gaps in the scene…")
+    expect(scanLine({ state: "looking", view: 2, views: 4 })).toBe("Looking from view 2 of 4…")
+    expect(scanLine({ state: "done", view: 3, views: 3, seen: 1 })).toBe(
+      "Scan done: 1 view added to the scene."
+    )
+    expect(scanLine({ state: "done", view: 0, views: 0, message: "No gaps." })).toBe("No gaps.")
+    expect(scanLine({ state: "failed", view: 1, views: 2, message: null })).toBe("The scan failed.")
+    expect(scanRunning({ state: "returning", view: 2, views: 2 })).toBe(true)
+    expect(scanRunning({ state: "stopped", view: 1, views: 2 })).toBe(false)
+    expect(scanRunning(null)).toBe(false)
   })
 })

@@ -17,7 +17,11 @@ from almond_axol.constants import (
 )
 from almond_axol.serve.commands import build_argv
 from almond_axol.serve.settings import SettingsStore
-from almond_axol.settings import resolve_gripper, resolve_robot_model
+from almond_axol.settings import (
+    resolve_gripper,
+    resolve_jelly_design,
+    resolve_robot_model,
+)
 
 
 class JellyInfersRobotModelTest(unittest.TestCase):
@@ -120,10 +124,54 @@ class GripperResolutionTest(unittest.TestCase):
             resolve_gripper("claw", store=self.store)
 
 
-# Every bundled IK model: (version, gripper).
+class JellyDesignResolutionTest(unittest.TestCase):
+    """Which Jelly picks the mobile Axol's URDF too: explicit, else saved."""
+
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.store = SettingsStore(Path(self._dir.name) / "settings.json", strict=True)
+
+    def tearDown(self) -> None:
+        self._dir.cleanup()
+
+    def test_saved_design_is_used(self) -> None:
+        self.assertEqual(resolve_jelly_design(store=self.store), "standard")
+        self.store.update(values={"jelly.design": "parcel"})
+        self.assertEqual(resolve_jelly_design(store=self.store), "parcel")
+
+    def test_explicit_design_wins_and_is_validated(self) -> None:
+        self.store.update(values={"jelly.design": "parcel"})
+        self.assertEqual(
+            resolve_jelly_design(" Standard ", store=self.store), "standard"
+        )
+        with self.assertRaises(ValueError):
+            resolve_jelly_design("tiny", store=self.store)
+
+    def test_the_store_refuses_an_unknown_design(self) -> None:
+        with self.assertRaises(ValueError):
+            self.store.update(values={"jelly.design": "tiny"})
+        self.store.update(values={"jelly.design": "Parcel"})
+        self.assertEqual(self.store.snapshot()["values"]["jelly.design"], "parcel")
+
+    def test_runs_get_the_saved_design(self) -> None:
+        self.store.update(values={"jelly.design": "parcel"})
+        teleop = build_argv("teleop", self.store.merged_args("teleop", {}))
+        self.assertEqual(teleop[teleop.index("--jelly.design") + 1], "parcel")
+        collect = self.store.merged_args("collect-data", {})
+        self.assertEqual(collect["teleop_config.jelly.design"], "parcel")
+        # A sim run's pick reaches the solver as the kinematics' own value.
+        sim = build_argv(
+            "teleop",
+            self.store.merged_args("teleop", {"kinematics.jelly_design": "standard"}),
+        )
+        self.assertEqual(sim[sim.index("--kinematics.jelly_design") + 1], "standard")
+
+
+# Every bundled IK model: (version, gripper, Jelly design).
 _MODELS = (
-    *((model, "parallel") for model in AxolModel),
-    (AxolModel.MOBILE, "parcel"),
+    *((model, "parallel", "standard") for model in AxolModel),
+    (AxolModel.MOBILE, "parcel", "standard"),
+    (AxolModel.MOBILE, "parcel", "parcel"),
 )
 
 
@@ -145,12 +193,24 @@ class UrdfSelectionTest(unittest.TestCase):
         for model in MOUNTS:
             self.assertEqual(urdf_path(model, gripper="parcel"), urdf_path(model))
 
+    def test_the_parcel_jelly_has_its_own_urdf(self) -> None:
+        # One model, with the parcel gripper, whatever the gripper setting.
+        for gripper in ("parallel", "parcel_v1", "parcel_v2"):
+            path = urdf_path(AxolModel.MOBILE, gripper=gripper, jelly="parcel")
+            self.assertEqual(path.name, "axol_parcel_jelly.urdf")
+        self.assertTrue(path.is_file())
+        # Only the mobile Axol rides on Jelly.
+        for model in MOUNTS:
+            self.assertEqual(urdf_path(model, jelly="parcel"), urdf_path(model))
+        with self.assertRaises(ValueError):
+            urdf_path(AxolModel.MOBILE, jelly="tiny")
+
     def test_collision_is_arm_against_body_on_both_versions(self) -> None:
         from almond_axol.kinematics.model import shared_robot_collision
 
-        for model, gripper in _MODELS:
-            with self.subTest(model=model.value, gripper=gripper):
-                rc = shared_robot_collision(model, gripper=gripper)
+        for model, gripper, jelly in _MODELS:
+            with self.subTest(model=model.value, gripper=gripper, jelly=jelly):
+                rc = shared_robot_collision(model, gripper=gripper, jelly=jelly)
                 torso = set(torso_links(model))
                 self.assertTrue(torso <= set(rc.link_names))
                 pairs = {
@@ -173,7 +233,7 @@ class UrdfSelectionTest(unittest.TestCase):
 class OverlayUrdfTest(unittest.TestCase):
     """The headset overlay loads the URDF the IK solver runs."""
 
-    def _file(self, robot_model: str, gripper: str) -> str:
+    def _file(self, robot_model: str, gripper: str, jelly: str | None = None) -> str:
         import logging
 
         from almond_axol.teleop.config import VRTeleopConfig
@@ -184,6 +244,7 @@ class OverlayUrdfTest(unittest.TestCase):
             logging.getLogger("test"),
             broadcast_tracking=lambda _enabled: None,
             robot_model=robot_model,
+            jelly_design=jelly,
         )
         return core._urdf_file
 
@@ -191,6 +252,15 @@ class OverlayUrdfTest(unittest.TestCase):
         self.assertEqual(self._file("mobile", "parcel"), "axol_jelly_parcel.urdf")
         self.assertEqual(self._file("mobile", "parallel"), "axol_jelly.urdf")
         self.assertEqual(self._file("classic", "parcel"), "axol.urdf")
+
+    def test_follows_the_jelly_design(self) -> None:
+        self.assertEqual(
+            self._file("mobile", "parcel_v1", "parcel"), "axol_parcel_jelly.urdf"
+        )
+        self.assertEqual(
+            self._file("mobile", "parcel_v1", "standard"), "axol_jelly_parcel.urdf"
+        )
+        self.assertEqual(self._file("owl", "parallel", "parcel"), "axol_owl.urdf")
 
 
 def _pair_distances(model: AxolModel, q_left, q_right) -> dict[tuple[str, str], float]:

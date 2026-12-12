@@ -20,7 +20,7 @@ the operator apply the update on demand:
   hard-reloads. Hosts originally installed from GitHub (pre-PyPI releases)
   migrate to the PyPI artifact on their next update through the same path.
 
-Installs follow one of two channels, chosen in the control panel:
+Installs follow one of three channels, chosen in the control panel:
 
 - ``release`` (the default; what the hosted installer sets up): PyPI, pinned to
   the newest release tag, as described above.
@@ -31,9 +31,14 @@ Installs follow one of two channels, chosen in the control panel:
   head differs from the installed commit (resolved by the same read-only
   ``git ls-remote`` that finds the release tags), and ``axol provision`` builds
   ``axol-rt`` from that commit (see :mod:`almond_axol.rt.install`).
+- ``branch``: the same as ``main`` for any other branch of the repository
+  (``git+<repo>@<branch>``), to try a change before it merges. The branch is
+  the recorded ``requested_revision``; :meth:`SelfUpdater.branches` lists the
+  ones to pick from.
 
-``start(channel=...)`` with the other channel switches: the same reinstall,
-provision and restart, onto the latest release or onto main's head.
+``start(channel=...)`` with another channel (or ``branch=`` another branch)
+switches: the same reinstall, provision and restart, onto the latest release
+or onto that branch's head.
 
 ``start(bundle=...)`` installs an offline bundle uploaded through the control
 panel (:mod:`.bundle_upload`, :mod:`almond_axol.offline_bundle`) the same way,
@@ -117,7 +122,11 @@ _PYTHON_VERSION = "3.13"
 _REPO_URL = "https://github.com/almond-bot/axol"
 # The branch the ``main`` channel tracks.
 _MAIN_BRANCH = "main"
-CHANNELS = ("release", "main")
+CHANNELS = ("release", "main", "branch")
+# Branch names the ``branch`` channel accepts. Stricter than git's own rules:
+# the name goes into a pip requirement (``git+<url>@<branch>``), so no ``@``,
+# ``#``, whitespace or ``..``, and it must not look like an option.
+_BRANCH_RE = re.compile(r"^(?![-./])(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]{1,200}(?<![./])$")
 # Release tags look like ``v0.1.2``: a leading "v" plus dotted integers.
 # Anything else (pre-release suffixes, arbitrary tags) is ignored by the
 # updater, so cutting a release is what makes installs see an update.
@@ -191,26 +200,51 @@ def installed_origin() -> tuple[str, str] | None:
     return url, commit
 
 
-def installed_channel() -> str:
-    """``"main"`` for a git install tracking the main branch, else ``"release"``.
+def valid_branch(name: str) -> bool:
+    """Whether ``name`` is a branch name the ``branch`` channel accepts."""
+    return bool(_BRANCH_RE.match(name))
+
+
+def installed_branch() -> str | None:
+    """The branch a git install tracks, or ``None`` when it tracks no branch.
 
     uv records the revision a git requirement asked for as PEP 610
     ``vcs_info.requested_revision`` (``git+<url>@main`` records ``"main"``),
-    so a main-channel install identifies itself. PyPI installs, tag-pinned git
-    installs and dev checkouts all report ``"release"``.
+    so a branch install identifies itself. PyPI installs, tag-pinned or
+    commit-pinned git installs, installs with no requested revision and dev
+    checkouts all return ``None``.
     """
     try:
         raw = distribution(_PACKAGE).read_text("direct_url.json")
     except PackageNotFoundError:
-        return "release"
+        return None
     if not raw:
-        return "release"
+        return None
     try:
         data = json.loads(raw)
     except ValueError:
-        return "release"
+        return None
     vcs = data.get("vcs_info") or {}
-    return "main" if vcs.get("requested_revision") == _MAIN_BRANCH else "release"
+    revision = vcs.get("requested_revision")
+    if not isinstance(revision, str) or not valid_branch(revision):
+        return None
+    if parse_version(revision) is not None:
+        return None
+    if re.fullmatch(r"[0-9a-f]{7,40}", revision):
+        return None
+    return revision
+
+
+def installed_channel() -> str:
+    """``"main"``, ``"branch"`` or ``"release"``: where this install updates from.
+
+    ``"main"`` and ``"branch"`` are git installs tracking a branch (see
+    :func:`installed_branch`); everything else is ``"release"``.
+    """
+    branch = installed_branch()
+    if branch is None:
+        return "release"
+    return "main" if branch == _MAIN_BRANCH else "branch"
 
 
 def installed_from_index() -> bool:
@@ -388,6 +422,8 @@ class SelfUpdater:
         self._is_idle = is_idle
         self._origin = installed_origin()
         self._channel = installed_channel()
+        # The branch a main or branch install tracks; None on release.
+        self._branch = installed_branch() if self._channel != "release" else None
         self._version = installed_version()
         self._commit = installed_commit()
         # Cached newest release (tag + parsed-out version) and when it was last
@@ -396,9 +432,15 @@ class SelfUpdater:
         # rather than on every poll.
         self._remote_tag: str | None = None
         self._remote_version: str | None = None
-        # Head commit of the main branch, resolved by the same ls-remote; what
-        # a main-channel install compares itself against.
+        # Head commit of the tracked branch (main on a release install),
+        # resolved by the same ls-remote; what a main or branch install
+        # compares itself against.
         self._remote_commit: str | None = None
+        # Head commit of main, shown when switching to it from a branch.
+        self._main_commit: str | None = None
+        # Cached branch names for the picker, and when they were listed.
+        self._branches: list[str] | None = None
+        self._branches_checked_at = 0.0
         self._remote_checked_at = 0.0
         self._remote_task: asyncio.Task[None] | None = None
         # Update lifecycle surfaced to the UI: "idle" | "updating" | "error".
@@ -412,6 +454,8 @@ class SelfUpdater:
         # The channel the in-flight update installs, so every panel (not just
         # the one that clicked) can show a channel switch as it runs.
         self._target: str | None = None
+        # The branch the in-flight update installs on the branch channel.
+        self._target_branch: str | None = None
         # Set when an upgrade landed but the server was busy; restart at the
         # next idle opportunity (a subsequent status poll re-checks).
         self._restart_pending = False
@@ -454,6 +498,11 @@ class SelfUpdater:
         return self._channel
 
     @property
+    def branch(self) -> str | None:
+        """The branch a main or branch install tracks; ``None`` on release."""
+        return self._branch
+
+    @property
     def release_install(self) -> bool:
         """Whether this backend is a release install (PyPI or tag-pinned git).
 
@@ -494,11 +543,12 @@ class SelfUpdater:
         """Newer code exists on this install's channel.
 
         On ``release``: a release tag with a strictly higher version. On
-        ``main``: the branch head is a different commit than the install.
+        ``main`` or ``branch``: the branch head is a different commit than the
+        install.
         """
         if not self.enabled:
             return False
-        if self._channel == "main":
+        if self._channel in ("main", "branch"):
             return (
                 self._remote_commit is not None
                 and self._commit is not None
@@ -538,16 +588,24 @@ class SelfUpdater:
         return {
             "enabled": self.enabled,
             "channel": self._channel,
+            # The tracked branch on main or branch; None on release.
+            "branch": self._branch,
             "version": self._version,
             "commit": self._commit,
             "remoteVersion": self._remote_version,
+            # Head of the tracked branch (main on a release install).
             "remoteCommit": self._remote_commit,
+            "mainCommit": self._main_commit,
             "updateAvailable": self._update_available(),
             "idle": self._is_idle(),
             "state": self._state,
             # The channel being installed while updating; it differs from
             # ``channel`` during a switch. ``None`` when not updating.
             "target": self._target if self._state == "updating" else None,
+            # The branch being installed when ``target`` is "branch".
+            "targetBranch": (
+                self._target_branch if self._state == "updating" else None
+            ),
             # "bundle" while installing an uploaded offline bundle, whose
             # version is ``targetVersion``; None otherwise.
             "source": (
@@ -570,13 +628,16 @@ class SelfUpdater:
         self,
         channel: str | None = None,
         *,
+        branch: str | None = None,
         bundle: offline_bundle.Bundle | None = None,
         after_install: Callable[[], None] | None = None,
     ) -> tuple[bool, str | None]:
         """Begin a user-initiated upgrade; returns ``(started, reason)``.
 
-        ``channel`` (``"release"`` or ``"main"``) switches the install to that
-        channel; ``None`` or the current channel updates within it. Refuses
+        ``channel`` (``"release"``, ``"main"`` or ``"branch"`` with
+        ``branch``) switches the install to that channel; ``None`` or the
+        current channel and branch updates within it. A ``branch`` of ``main``
+        is the main channel. Refuses
         (``started=False`` with a human-readable reason) for a dev checkout,
         for an unknown channel, when there is nothing newer to install, when
         an update is already running, or when an operation is running. The UI
@@ -591,7 +652,7 @@ class SelfUpdater:
         if not self.enabled:
             return False, "not a release install"
         if bundle is not None:
-            if channel is not None:
+            if channel is not None or branch is not None:
                 return False, "choose a channel or a bundle, not both"
             if self._state == "updating" or (
                 self._update_task is not None and not self._update_task.done()
@@ -604,6 +665,7 @@ class SelfUpdater:
             self._state = "updating"
             self._error = None
             self._target = "release"
+            self._target_branch = None
             self._bundle = bundle
             self._after_bundle = after_install
             self._update_task = asyncio.create_task(self._run_update("release"))
@@ -611,11 +673,25 @@ class SelfUpdater:
         target = channel or self._channel
         if target not in CHANNELS:
             return False, f"unknown channel {target!r}"
+        if target == "branch":
+            target_branch = branch if channel is not None else self._branch
+            if not target_branch:
+                return False, "choose a branch"
+            if not valid_branch(target_branch):
+                return False, f"invalid branch name {target_branch!r}"
+            if target_branch == _MAIN_BRANCH:
+                target = "main"
+        elif branch is not None:
+            return False, "a branch only goes with the branch channel"
+        else:
+            target_branch = None
+        if target == "main":
+            target_branch = _MAIN_BRANCH
         if self._state == "updating" or (
             self._update_task is not None and not self._update_task.done()
         ):
             return False, "an update is already in progress"
-        switching = target != self._channel
+        switching = (target, target_branch) != (self._channel, self._branch)
         if not switching and not self._update_available():
             return False, "no update available"
         if switching and target == "release" and self._remote_tag is None:
@@ -625,9 +701,10 @@ class SelfUpdater:
         self._state = "updating"
         self._error = None
         self._target = target
+        self._target_branch = target_branch
         self._bundle = None
         self._after_bundle = None
-        self._update_task = asyncio.create_task(self._run_update(target))
+        self._update_task = asyncio.create_task(self._run_update(target, target_branch))
         return True, None
 
     def _schedule_remote_refresh(self) -> None:
@@ -658,18 +735,59 @@ class SelfUpdater:
             self._remote_checked_at = time.monotonic()
             return
         url = self._repo_url()
-        refs = await self._ls_remote(url, "refs/tags/v*", f"refs/heads/{_MAIN_BRANCH}")
+        tracked = self._branch or _MAIN_BRANCH
+        patterns = ["refs/tags/v*", f"refs/heads/{_MAIN_BRANCH}"]
+        if tracked != _MAIN_BRANCH:
+            patterns.append(f"refs/heads/{tracked}")
+        refs = await self._ls_remote(url, *patterns)
         self._remote_checked_at = time.monotonic()
         if refs is None:
             return
         latest = self._latest_release(refs)
         if latest is not None:
             self._remote_tag, self._remote_version = latest
-        head = next(
-            (sha for sha, ref in refs if ref == f"refs/heads/{_MAIN_BRANCH}"), None
-        )
+        heads = {ref: sha for sha, ref in refs}
+        main = heads.get(f"refs/heads/{_MAIN_BRANCH}")
+        if main is not None:
+            self._main_commit = main
+        head = heads.get(f"refs/heads/{tracked}")
         if head is not None:
             self._remote_commit = head
+        elif tracked != _MAIN_BRANCH:
+            # The branch was deleted (merged, say): nothing to update to.
+            self._remote_commit = None
+
+    async def branches(self, *, force: bool = False) -> list[str] | None:
+        """Branch names on the repository, ``main`` first, for the picker.
+
+        A read-only ``git ls-remote --heads``, cached for the debounce window
+        unless ``force``. ``None`` when the repository can't be reached and
+        nothing is cached.
+        """
+        now = time.monotonic()
+        if (
+            not force
+            and self._branches is not None
+            and now - self._branches_checked_at < _REMOTE_DEBOUNCE_S
+        ):
+            return self._branches
+        refs = await self._ls_remote(self._repo_url(), "refs/heads/*")
+        if refs is None:
+            return self._branches
+        names = sorted(
+            {
+                ref[len("refs/heads/") :]
+                for _sha, ref in refs
+                if ref.startswith("refs/heads/")
+                and valid_branch(ref[len("refs/heads/") :])
+            }
+        )
+        if _MAIN_BRANCH in names:
+            names.remove(_MAIN_BRANCH)
+            names.insert(0, _MAIN_BRANCH)
+        self._branches = names
+        self._branches_checked_at = now
+        return names
 
     def _repo_url(self) -> str:
         """Where releases and main live for this install.
@@ -742,7 +860,9 @@ class SelfUpdater:
         self._state = "error"
         self._phase = None
 
-    async def _run_update(self, channel: str | None = None) -> None:
+    async def _run_update(
+        self, channel: str | None = None, branch: str | None = None
+    ) -> None:
         # The destructive part of the flow, run only on an explicit request.
         # The `uv tool install --force` rewrites the whole tool env (pruning
         # pyzed/PyGObject), so it must not overlap an `axol provision`
@@ -750,6 +870,10 @@ class SelfUpdater:
         # take ``_env_lock``; we release it before the post-upgrade
         # `_provision()` below, which re-acquires it (the lock is not reentrant).
         channel = channel or self._channel
+        if channel == "main":
+            branch = _MAIN_BRANCH
+        elif channel == "branch":
+            branch = branch or self._branch
         bundle = self._bundle
         # Extra arguments and environment for an offline bundle install.
         source_args: list[str] = []
@@ -770,13 +894,25 @@ class SelfUpdater:
                     str(bundle.wheels),
                 ]
                 step_env = {offline_bundle.ENV: str(bundle.root)}
-            elif channel == "main":
-                # The branch, not a pinned commit: uv records the requested
-                # revision, which is how the next start knows it is on main.
-                target = f"{_MAIN_BRANCH} ({(self._remote_commit or 'head')[:7]})"
-                requirement = (
-                    f"{_PACKAGE}[{_EXTRAS}] @ git+{self._repo_url()}@{_MAIN_BRANCH}"
+            elif channel in ("main", "branch"):
+                if not branch or not valid_branch(branch):
+                    self._fail(f"invalid branch name {branch!r}")
+                    return
+                url = self._repo_url()
+                refs = await self._ls_remote(url, f"refs/heads/{branch}")
+                if refs is None:
+                    self._fail("could not reach the repository; check the network")
+                    return
+                head = next(
+                    (sha for sha, ref in refs if ref == f"refs/heads/{branch}"), None
                 )
+                if head is None:
+                    self._fail(f"branch {branch!r} not found")
+                    return
+                # The branch, not a pinned commit: uv records the requested
+                # revision, which is how the next start knows what it tracks.
+                target = f"{branch} ({head[:7]})"
+                requirement = f"{_PACKAGE}[{_EXTRAS}] @ git+{url}@{branch}"
             else:
                 if self._remote_tag is None:
                     self._fail("no release to install")

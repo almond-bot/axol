@@ -1,9 +1,11 @@
 """
 axol teleop [--sim]
 
-Run a VR teleoperation session. Drives the real Axol robot by default;
-pass ``--sim`` to use the browser visualizer instead. Every robot config
-field is reachable from the CLI (draccus-style) or from a JSON/YAML file:
+Run a Teleop session: drive Axol from the control panel's Teleop page, from
+a VR headset, or both. Drives the real Axol robot by default; pass ``--sim``
+to use the browser visualizer instead (a mobile Axol then gets a simulated
+Jelly). Every robot config field is reachable from the CLI (draccus-style)
+or from a JSON/YAML file:
 
     axol teleop                                       # real robot
     axol teleop --sim                                 # browser visualizer
@@ -11,6 +13,7 @@ field is reachable from the CLI (draccus-style) or from a JSON/YAML file:
     axol teleop --axol.left_stiffness 0.8
     axol teleop --axol.left.elbow.kp 60 --axol.right.gripper.torque_limit 0.7
     axol teleop --teleop.position_multiplier 2.0      # scale hand motion 2x
+    axol teleop --page.arm_speed 0.4                  # slower planned moves on the page
     axol teleop --left_channel null                   # disable the left arm
     axol teleop --arms false                           # drive just Jelly, arms untouched
     axol teleop --jelly.wheels false                   # leave attached wheels cold
@@ -29,9 +32,12 @@ flags, so a direct run uses the same values as a panel-launched one.
 """
 
 import asyncio
+import dataclasses
+import functools
 import logging
 import os
 import socket
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .. import progress
@@ -41,8 +47,10 @@ from ..utils.network import local_ip
 from .config import TeleopCmdConfig, normalize_bool_flags, parse
 
 if TYPE_CHECKING:
+    from ..jog.planner import JogPlanner
     from ..robot.jelly import JellyConfig
     from ..teleop import VRTeleop
+    from ..teleop.page import TeleopArbiter
 
 _logger = logging.getLogger(__name__)
 
@@ -109,7 +117,8 @@ def main(argv: list[str]) -> None:
 
     hostname = socket.gethostname()
     host_ip = local_ip()
-    print("Connect the VR app (https://axol.almond.bot) to this machine:")
+    print("Drive Axol from the Teleop page in the control panel, or connect")
+    print("the VR app (https://axol.almond.bot) to this machine:")
     print(f"  Hostname : {hostname}.local")
     print(f"  IP       : {host_ip}")
 
@@ -165,7 +174,12 @@ def _stream_eyes_for(cfg: TeleopCmdConfig, name: str) -> tuple[list[str], bool]:
     return _stereo_eyes_for(name)
 
 
-def _start_video_relay(cfg: TeleopCmdConfig, stereo_set: set[int]) -> Any | None:
+def _start_video_relay(
+    cfg: TeleopCmdConfig,
+    stereo_set: set[int],
+    *,
+    depth: bool = False,
+) -> Any | None:
     """Start the out-of-process video relay for the configured cameras.
 
     The relay subprocess opens the ZED cameras through the GPU-resident gst
@@ -175,6 +189,10 @@ def _start_video_relay(cfg: TeleopCmdConfig, stereo_set: set[int]) -> Any | None
     contend with the teleop control loops (in-process sending measurably halves
     the IK rate). Returns ``None`` when the relay can't be used (no cameras, or
     aiortc isn't installed), in which case the caller uses the in-process path.
+
+    With ``depth`` (Teleop only: nothing else builds a scene), every
+    stereo camera with depth also computes the ZED SDK's neural depth for the
+    3D scene (:func:`almond_axol.video.depth_specs.apply_depth_specs`).
     """
     if not cfg.cameras:
         return None
@@ -208,6 +226,15 @@ def _start_video_relay(cfg: TeleopCmdConfig, stereo_set: set[int]) -> Any | None
             if len(spec["eyes"]) == 2:
                 spec["stream_sbs"] = True
         specs[name] = spec
+
+    if depth:
+        from ..video.depth_specs import apply_depth_specs
+
+        apply_depth_specs(
+            specs,
+            [name for name, serial in cfg.cameras.items() if int(serial) in stereo_set],
+            getattr(cfg, "depth_models", None),
+        )
 
     relay = VideoRelayProcess(specs)
     if not relay.has_sources:
@@ -367,8 +394,7 @@ def arm_channels_present(*channels: str | None) -> bool:
     The Axol hub's channels are pinned to ``can_alm_axol_l`` / ``_r`` by
     ``axol can.setup`` (or the control panel's CAN discovery), so an interface
     existing under ``/sys/class/net`` is the hub being plugged in. A ``None``
-    channel is an arm deliberately disabled and never counts. Shared with
-    ``axol jog``, which picks its hardware the same way.
+    channel is an arm deliberately disabled and never counts.
     """
     from ..robot.jelly import _iface_exists
 
@@ -387,7 +413,9 @@ def select_hardware(cfg: TeleopCmdConfig) -> tuple[bool, "JellyConfig | None"]:
     operator's switches (``arms``, ``jelly.wheels``, ``jelly.lift`` — the
     control panel's Robot tab). ``jelly`` is the narrowed Jelly config
     (:func:`~almond_axol.robot.jelly.detect_jelly`) or ``None`` when no
-    Jelly bus is attached. Sim always models the arms and never Jelly.
+    Jelly bus is attached. Sim always models the arms, and models Jelly
+    (:class:`~almond_axol.jog.sim.SimJelly`) when the robot is the mobile
+    Axol and the Jelly wheels or lift switch is on.
 
     The arms are skipped (with a warning) when their interfaces are absent
     but Jelly's are present — a Jelly-only robot, or a hub left unplugged.
@@ -397,9 +425,17 @@ def select_hardware(cfg: TeleopCmdConfig) -> tuple[bool, "JellyConfig | None"]:
     if cfg.sim:
         if not cfg.arms:
             raise ValueError(
-                "sim models the arms, so it needs --arms on (there is no Jelly "
-                "hardware model in the visualizer) — drop --sim or --arms false"
+                "sim models the arms, so it needs --arms on. Drop --sim or "
+                "--arms false."
             )
+        from ..constants import AxolModel
+        from ..settings import resolve_robot_model
+
+        model = resolve_robot_model(
+            cfg.kinematics.robot_model, mount=cfg.kinematics.mount
+        )
+        if model is AxolModel.MOBILE and (cfg.jelly.wheels or cfg.jelly.lift):
+            return True, cfg.jelly
         return True, None
 
     from ..robot.jelly import detect_jelly
@@ -474,43 +510,236 @@ def _nothing_to_drive(cfg: TeleopCmdConfig) -> str:
     return " ".join(["Nothing to drive.", *status, action])
 
 
+def _open_jelly(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> tuple[Any, float]:
+    """``(jelly, snap_deg)``: Jelly (simulated in sim), opened with its snap off.
+
+    Jelly's axis snap is fixed when it starts. The Teleop page and the
+    headset share it through :class:`~almond_axol.teleop.page.TeleopArbiter`,
+    which snaps the drive controls itself (``snap_deg``, the configured
+    ``jelly.axis_snap_deg``), so navigation can steer exact headings.
+    """
+    snap = float(jelly_cfg.axis_snap_deg)
+    opened = dataclasses.replace(jelly_cfg, axis_snap_deg=0.0)
+    if cfg.sim:
+        from ..jog.sim import SimJelly
+
+        return SimJelly(opened, wheels=opened.wheels, lift=opened.lift), snap
+    from ..robot.jelly import Jelly
+
+    return Jelly(opened), snap
+
+
+def _page_planner(cfg: TeleopCmdConfig) -> Callable[[], "JogPlanner"]:
+    """The Teleop page's planner factory for this session's robot.
+
+    The page solves one arm at a time in NumPy
+    (:class:`~almond_axol.kinematics.arm_ik.ArmKinematics`): the same URDF,
+    joint limits and collision capsules as the headset's IK solver, with
+    nothing to compile. Built on its own thread when the session starts.
+    """
+    kinematics = cfg.kinematics
+    model = kinematics.robot_model
+    gripper = kinematics.gripper or cfg.axol.gripper
+    jelly_design = kinematics.jelly_design or cfg.jelly.design
+
+    def planner() -> "JogPlanner":
+        from ..jog.planner import JogPlanner
+        from ..kinematics.arm_ik import ArmKinematics
+
+        return JogPlanner(
+            ArmKinematics(
+                model,
+                gripper=gripper,
+                jelly=jelly_design,
+                mount=kinematics.mount,
+                collision=kinematics.self_collision,
+                collision_margin=kinematics.self_collision_margin,
+            )
+        )
+
+    return planner
+
+
+def _make_arbiter(
+    cfg: TeleopCmdConfig, jelly: Any | None, snap_deg: float, *, has_arms: bool
+) -> "TeleopArbiter":
+    """The arbiter sharing this session between the Teleop page and the headset."""
+    from ..teleop.page import TeleopArbiter
+
+    cfg.page.validate()
+    return TeleopArbiter(
+        _page_planner(cfg),
+        jelly=jelly,
+        mode="sim" if cfg.sim else "hardware",
+        has_arms=has_arms,
+        rate=cfg.teleop.frequency,
+        page=cfg.page,
+        snap_deg=snap_deg,
+    )
+
+
 async def _run_jelly_only(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> None:
-    """Drive only Jelly from the headset — the arms stay cold.
+    """Drive only Jelly, from the Teleop page or the headset. The arms stay cold.
 
     No Axol construction, no IK, no arm CAN: just the VR server for the
-    thumbstick stream and the :class:`~almond_axol.robot.jelly.Jelly`. The
-    Jelly's control mapping applies unchanged (stick deadman, reset stop,
-    staleness timeout — see ``Jelly.apply_vr_frame``). ``jelly_cfg`` is the
-    config narrowed to the attached hardware (see :func:`select_hardware`);
-    the rest of the ``jelly.*`` parameters (speeds, imu, ...) apply as usual.
+    thumbstick stream, the Teleop page's arbiter (the drive pad, the lift
+    and navigation) and the :class:`~almond_axol.robot.jelly.Jelly`. The
+    stick mapping applies unchanged (stick deadman, reset stop, staleness
+    timeout, see ``Jelly.vr_command``). ``jelly_cfg`` is the config narrowed
+    to the attached hardware (see :func:`select_hardware`); the rest of the
+    ``jelly.*`` parameters (speeds, imu, ...) apply as usual.
     """
-    from ..robot.jelly import Jelly
+    from ..scene import feed
     from ..vr import VRServer
 
     progress.plan(["jelly", "headset"])
     progress.step("jelly")
-    jelly = Jelly(jelly_cfg)
+    jelly, snap = _open_jelly(cfg, jelly_cfg)
+    arbiter = _make_arbiter(cfg, jelly, snap, has_arms=False)
     server = VRServer(cfg.vr_server)
     server.set_mode("teleop")
-    # apply_vr_frame is thread-safe and stops on frame.reset itself; with no
+    _install_vr_routes(server)
+    arbiter.bind(None, server)
+    # headset_frame is thread-safe, and a frame.reset stops the base; with no
     # arms there is no reset trajectory to wait out (resetting stays False).
-    server.set_on_frame(jelly.apply_vr_frame)
+    server.set_on_frame(arbiter.headset_frame)
 
     await jelly.enable()
     imu_src = _wire_jelly_imu(cfg, jelly)
     _logger.info(
-        "Jelly-only teleop: thumbsticks drive Jelly (deadman — release "
-        "to stop); the arms are untouched"
+        "Driving Jelly only, from the Teleop page or the headset thumbsticks. "
+        "The arms are untouched."
     )
     try:
         progress.step("headset")
-        async with server:
+        async with server, arbiter.running():
             progress.ready()
             await asyncio.Event().wait()  # until Ctrl-C / supervisor stop
     finally:
         if imu_src is not None:
             await asyncio.to_thread(imu_src.close)
         await jelly.disable()
+        feed.clear_history()
+
+
+def _install_vr_routes(server: Any) -> None:
+    """Serve the 3D scene and the lidar (map, navigation) on the VR port too.
+
+    The headset reaches the VR port over USB and Funnel as well as the LAN.
+    Best-effort: without the serve stack the headset just shows no scene.
+    """
+    try:
+        from ..serve.sockets import install_vr_routes
+
+        install_vr_routes(server)
+    except Exception as exc:  # noqa: BLE001 - the headset still drives the arms
+        _logger.warning("teleop: the headset won't get the 3D scene (%s)", exc)
+
+
+def _session_urdf(cfg: TeleopCmdConfig) -> str | None:
+    """This session's robot URDF, for the 3D scene (None when unknown)."""
+    from ..constants import AxolModel, urdf_path
+
+    model = cfg.kinematics.robot_model
+    if model is None:
+        return None
+    try:
+        mobile = AxolModel(model) is AxolModel.MOBILE
+        return str(
+            urdf_path(
+                model,
+                gripper=(cfg.kinematics.gripper or cfg.axol.gripper)
+                if mobile
+                else "parallel",
+                jelly=(cfg.kinematics.jelly_design or cfg.jelly.design)
+                if mobile
+                else "standard",
+            )
+        )
+    except (ValueError, KeyError):
+        return None
+
+
+def _with_urdf(sources: list[Any], urdf: str | None) -> list[Any]:
+    """Name the session's URDF in each depth source (the scene poses with it)."""
+    if urdf is None:
+        return list(sources)
+    return [
+        dataclasses.replace(s, shm_meta={**(s.shm_meta or {}), "urdf": urdf})
+        for s in sources
+    ]
+
+
+def _follow_relay(relay: Any, owner: object, urdf: str | None) -> None:
+    """Keep the 3D scene in step with the video relay's cameras.
+
+    The relay reconnects a camera that stops (an Argus restart on the
+    Jetson), and starts over as a whole when it can't: the scene shows
+    which cameras are reconnecting, and reads the new depth blocks after a
+    restart.
+    """
+    from ..scene import feed
+
+    def on_states(states: dict[str, dict]) -> None:
+        feed.set_camera_health(owner, states)
+
+    def on_depth(depth: list[Any]) -> None:
+        feed.set_depth_sources(owner, _with_urdf(depth, urdf))
+
+    relay.on_camera_states = on_states
+    relay.on_depth_sources = on_depth
+
+
+def _start_sim_scene(
+    cfg: TeleopCmdConfig, arbiter: "TeleopArbiter", owner: object
+) -> None:
+    """Simulated depth (and on the parcel Jelly, a simulated lidar) for ``--sim``.
+
+    The sim robot starts at :data:`~almond_axol.nav.sim.TELEOP_START` in
+    :func:`~almond_axol.nav.sim.teleop_world`, facing a table. The head
+    camera renders that room into the 3D scene; on the parcel Jelly (the one
+    Jelly with a lidar) the lidar scans the same room, so the scene and the
+    lidar map line up. Undo with :func:`_stop_sim_scene`.
+    """
+    from ..constants import AxolModel, normalize_jelly_design
+    from ..nav.sim import TELEOP_START, teleop_world
+    from ..scene import feed
+    from ..scene.sim import sim_spec
+
+    mobile = (
+        cfg.kinematics.robot_model is not None
+        and AxolModel(cfg.kinematics.robot_model) is AxolModel.MOBILE
+    )
+    design = normalize_jelly_design(cfg.kinematics.jelly_design or cfg.jelly.design)
+    if mobile and design == "parcel" and arbiter.sim_jelly is not None:
+        from ..serve.lidar_link import set_sim_lidar
+
+        set_sim_lidar(
+            owner, arbiter.base_pose, world=teleop_world(), origin=TELEOP_START
+        )
+        _logger.info("teleop: simulated lidar on the parcel Jelly")
+    specs = [sim_spec("overhead", world="teleop", origin=list(TELEOP_START))]
+    if mobile and design == "parcel":
+        # The parcel Jelly's Nano wrist cameras, for the arm-camera scan.
+        from ..scene.posing import SLOT_LINKS
+
+        specs += [
+            sim_spec(
+                slot,
+                world="teleop",
+                model_name="ZED X Nano",
+                origin=list(TELEOP_START),
+                link=SLOT_LINKS[slot],
+            )
+            for slot in ("left_arm", "right_arm")
+        ]
+    feed.set_depth_sources(owner, _with_urdf(specs, _session_urdf(cfg)))
+
+
+def _stop_sim_scene(owner: object) -> None:
+    from ..serve.lidar_link import clear_sim_lidar
+
+    clear_sim_lidar(owner)
 
 
 async def _run(cfg: TeleopCmdConfig) -> None:
@@ -601,15 +830,27 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         await _run_jelly_only(cfg, jelly_cfg)
         return
 
-    if not cfg.sim and cfg.kinematics.robot_model is None:
-        # Enabling Jelly means this is the mobile Axol: its URDF (the body the
-        # arms are kept clear of, and its joint limits) follows this session's
-        # own Jelly decision, per-run --jelly.* switches included.
+    if cfg.kinematics.robot_model is None:
         from ..settings import resolve_robot_model
 
-        cfg.kinematics.robot_model = resolve_robot_model(
-            jelly_enabled=jelly_cfg is not None, mount=cfg.kinematics.mount
-        ).value
+        if cfg.sim:
+            # The sim models the robot the settings describe (select_hardware
+            # decided Jelly from the same model).
+            cfg.kinematics.robot_model = resolve_robot_model(
+                mount=cfg.kinematics.mount
+            ).value
+        else:
+            # Enabling Jelly means this is the mobile Axol: its URDF (the body
+            # the arms are kept clear of, and its joint limits) follows this
+            # session's own Jelly decision, per-run --jelly.* switches
+            # included.
+            cfg.kinematics.robot_model = resolve_robot_model(
+                jelly_enabled=jelly_cfg is not None, mount=cfg.kinematics.mount
+            ).value
+    # Which Jelly this is picks the mobile Axol's URDF, per-run --jelly.design
+    # included.
+    if cfg.kinematics.jelly_design is None:
+        cfg.kinematics.jelly_design = cfg.jelly.design
     if cfg.kinematics.robot_model is not None:
         # The arms clip commands to the same version's joint limits the IK
         # solves against.
@@ -619,6 +860,7 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
             robot_model=cfg.kinematics.robot_model,
             mount=cfg.kinematics.mount,
             gripper=cfg.axol.gripper,
+            jelly=cfg.kinematics.jelly_design,
         )
     else:
         # The Rust realtime core is the sole hardware control backend. Python
@@ -631,21 +873,23 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
             max_accel=cfg.teleop.teleop_max_accel,
             record=cfg.teleop.record,
         )
-    # A robot with Jelly attached gets the base + lift driven by the headset
-    # thumbsticks; VRTeleop owns Jelly's lifecycle. Never in sim — there is
-    # no Jelly hardware model in the visualizer.
+    # A robot with Jelly attached gets the base + lift driven by the Teleop
+    # page and the headset thumbsticks; VRTeleop owns Jelly's lifecycle. The
+    # sim's mobile Axol drives a simulated Jelly.
     jelly = None
+    snap = 0.0
     if jelly_cfg is not None:
-        from ..robot.jelly import Jelly
-
-        jelly = Jelly(jelly_cfg)
+        jelly, snap = _open_jelly(cfg, jelly_cfg)
+    arbiter = _make_arbiter(cfg, jelly, snap, has_arms=True)
     teleop = VRTeleop(
         robot,
         config=cfg.teleop,
         kinematics_config=cfg.kinematics,
         vr_server_config=cfg.vr_server,
         jelly=jelly,
+        arbiter=arbiter,
     )
+    _install_vr_routes(teleop.vr_server)
     progress.plan(
         ["headset", "arms"]
         + (["jelly"] if jelly is not None else [])
@@ -659,6 +903,31 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         # instead of being told there is no video — which would silently hide
         # the camera screens until the operator re-enters VR.
         teleop.set_video_expected(True)
+    from ..scene import feed
+
+    # The relay's depth cameras feed the Teleop page's 3D scene.
+    owner = object()
+    try:
+        if cfg.sim:
+            _start_sim_scene(cfg, arbiter, owner)
+        await _run_teleop(cfg, teleop, jelly, arbiter, owner)
+    finally:
+        if cfg.sim:
+            _stop_sim_scene(owner)
+        feed.clear(owner)
+        feed.clear_history()
+
+
+async def _run_teleop(
+    cfg: TeleopCmdConfig,
+    teleop: "VRTeleop",
+    jelly: Any | None,
+    arbiter: "TeleopArbiter",
+    owner: object,
+) -> None:
+    """Bring the session up, stream the cameras, and run until stopped."""
+    from ..scene import feed
+
     async with teleop:
         # Prefer the out-of-process relay (gst-native cameras + WebRTC in
         # a subprocess, isolated from the control loops); fall back to
@@ -666,14 +935,24 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         if cfg.cameras:
             progress.step("cameras")
         stereo_set = await asyncio.to_thread(_stereo_serials_for, cfg)
-        relay = await asyncio.to_thread(_start_video_relay, cfg, stereo_set)
+        relay = await asyncio.to_thread(
+            functools.partial(_start_video_relay, cfg, stereo_set, depth=True)
+        )
         cameras: list[tuple[str, Any]] = []
         if relay is not None:
             teleop.set_video_manager(relay)
             _logger.info(
-                "teleop: streaming cameras to headset (isolated process): %s",
+                "teleop: streaming cameras (isolated process): %s",
                 ", ".join(relay.sources),
             )
+            depth = getattr(relay, "depth_sources", None)
+            if depth:
+                feed.set_depth_sources(owner, _with_urdf(depth, _session_urdf(cfg)))
+                _logger.info(
+                    "teleop: 3D scene from %s",
+                    ", ".join(f"{d.slot} ({d.model_name})" for d in depth),
+                )
+            _follow_relay(relay, owner, _session_urdf(cfg))
         else:
             cameras = await asyncio.to_thread(_connect_zed_cameras, cfg, stereo_set)
             _register_zed_video(teleop, cameras)
@@ -684,11 +963,17 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
                 teleop.set_video_sources(None)
         imu_src = _wire_jelly_imu(cfg, jelly)
         try:
-            await teleop.run()
+            async with arbiter.running():
+                await teleop.run()
         finally:
             if imu_src is not None:
                 await asyncio.to_thread(imu_src.close)
             if relay is not None:
+                # Stop the scene reading the relay's depth before it goes, and
+                # keep a relay restart from bringing it back.
+                relay.on_camera_states = None
+                relay.on_depth_sources = None
+                feed.clear(owner)
                 await asyncio.to_thread(relay.shutdown)
             for _name, cam in cameras:
                 try:

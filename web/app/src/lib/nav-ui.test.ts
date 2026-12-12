@@ -1,0 +1,131 @@
+import { describe, expect, it } from "vitest"
+
+import { type NavStatus } from "./nav-protocol"
+import {
+  dragHeading,
+  editLabel,
+  formatDistance,
+  formatDuration,
+  IDLE_NAV,
+  localizationView,
+  moveItem,
+  navSetupHint,
+  nextWaypointName,
+  pathSummary,
+  progressView,
+  renameInRoute,
+  stopName,
+  undoCommand,
+} from "./nav-ui"
+
+const nav = (o: Partial<NavStatus> = {}): NavStatus => ({ ...IDLE_NAV, state: "idle", ...o })
+
+describe("nav-ui", () => {
+  it("picks the next free default name", () => {
+    expect(nextWaypointName([])).toBe("Waypoint 1")
+    expect(nextWaypointName(["Waypoint 1", "Waypoint 3"])).toBe("Waypoint 2")
+  })
+
+  it("says distances and times plainly", () => {
+    expect(formatDistance(0)).toBe("0 m")
+    expect(formatDistance(Number.NaN)).toBe("0 m")
+    expect(formatDistance(3.24)).toBe("3.2 m")
+    expect(formatDistance(12.6)).toBe("13 m")
+    expect(formatDuration(null)).toBeNull()
+    expect(formatDuration(-1)).toBeNull()
+    expect(formatDuration(3)).toBe("a few seconds")
+    expect(formatDuration(23)).toBe("about 25 s")
+    expect(formatDuration(150)).toBe("about 3 min")
+    expect(pathSummary(6.3, 31)).toBe("6.3 m, about 30 s")
+    expect(pathSummary(6.3, null)).toBe("6.3 m")
+  })
+
+  it("reads a heading only from a real drag", () => {
+    expect(dragHeading({ x: 0, y: 0 }, { x: 0.05, y: 0 })).toBeNull()
+    expect(dragHeading({ x: 0, y: 0 }, { x: 0, y: 1 })).toBeCloseTo(Math.PI / 2)
+  })
+
+  it("says where the robot is on the map", () => {
+    const ok = nav({ localization: { state: "ok", match: 0.814 } })
+    expect(localizationView(ok)).toEqual({ text: "On the map, 81% match", tone: "ok", lost: false })
+    expect(localizationView(nav({ localization: { state: "ok", match: null } })).text).toBe(
+      "On the map"
+    )
+    expect(localizationView(nav()).tone).toBe("wait")
+    expect(localizationView(nav({ localization: { state: "lost", match: null } }))).toMatchObject({
+      lost: true,
+      tone: "bad",
+    })
+  })
+
+  it("describes the drive in progress", () => {
+    expect(progressView(nav())).toBeNull()
+    const queue = [
+      { name: "bench", x: 1, y: 0 },
+      { name: null, x: 2, y: 0 },
+    ]
+    expect(
+      progressView(nav({ state: "driving", queue, stop: 1, loop: true, remaining: 4.2, eta: 9 }))
+    ).toEqual({
+      title: "Going to the picked spot",
+      detail: "4.2 m left, about 10 s",
+      stops: "Stop 2 of 2, repeats",
+      tone: "ok",
+    })
+    expect(progressView(nav({ state: "driving", goal: "dock" }))!.title).toBe("Going to dock")
+    const blocked = progressView(nav({ state: "blocked", queue, waited: 4.4 }))!
+    expect(blocked.title).toBe("Waiting for 4 s: something is in the way")
+    expect(blocked.detail).toContain("press Retry")
+    expect(progressView(nav({ state: "failed", message: "Can't reach bench." }))).toMatchObject({
+      title: "Can't reach bench.",
+      tone: "bad",
+    })
+    expect(progressView(nav({ state: "arrived", message: "Arrived." }))!.tone).toBe("ok")
+    expect(stopName(undefined)).toBe("the picked spot")
+  })
+
+  it("undoes each kind of edit", () => {
+    const wp = { name: "bench", x: 1, y: 2, yaw: 0.5 }
+    expect(editLabel({ kind: "add", name: "a" })).toBe("Added a")
+    expect(undoCommand({ kind: "add", name: "a" })).toEqual({
+      type: "nav-delete-waypoint",
+      name: "a",
+    })
+    expect(editLabel({ kind: "delete", waypoint: wp })).toBe("Deleted bench")
+    expect(undoCommand({ kind: "delete", waypoint: wp })).toEqual({
+      type: "nav-save-waypoint",
+      ...wp,
+    })
+    const move = { kind: "move", name: "bench", before: { x: 0, y: 0, yaw: 0 } } as const
+    expect(editLabel(move)).toBe("Moved bench")
+    expect(undoCommand(move)).toEqual({
+      type: "nav-update-waypoint",
+      name: "bench",
+      x: 0,
+      y: 0,
+      yaw: 0,
+    })
+    const rename = { kind: "rename", from: "a", to: "b" } as const
+    expect(editLabel(rename)).toBe("Renamed a to b")
+    expect(undoCommand(rename)).toEqual({ type: "nav-update-waypoint", name: "b", newName: "a" })
+  })
+
+  it("reorders and renames route stops", () => {
+    expect(moveItem(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"])
+    expect(moveItem(["a", "b"], 0, 5)).toEqual(["a", "b"])
+    expect(renameInRoute(["a", "b", "a"], "a", "z")).toEqual(["z", "b", "z"])
+    expect(renameInRoute(["a", "b", "a"], "a", null)).toEqual(["b"])
+  })
+})
+
+describe("navSetupHint", () => {
+  it("says how to make a map, finish a new one, or finish an update", () => {
+    expect(navSetupHint({ source: null, updating: false, points: 0 })).toContain("Press Reset map")
+    expect(navSetupHint({ source: null, updating: false, points: 500 })).toContain(
+      "To save the map you're making"
+    )
+    expect(navSetupHint({ source: "office", updating: true, points: 500 })).toContain(
+      "drive slowly past what changed"
+    )
+  })
+})
