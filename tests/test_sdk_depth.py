@@ -269,13 +269,23 @@ def test_every_stereo_depth_camera_asks_for_neural_depth() -> None:
 
 
 def test_the_depth_map_follows_the_capture_size() -> None:
-    dims = depth_specs.depth_dims
+    def dims(w: int, h: int) -> tuple[int, int]:
+        return depth_specs.depth_dims(w, h, depth_specs.DEPTH_MAX_WIDTH)
+
     assert dims(1920, 1200) == (960, 600)  # HD1200: half the eye
     assert dims(1920, 1080) == (960, 540)
     assert dims(960, 600) == (960, 600)  # SVGA: the whole eye
     assert dims(3840, 2160) == (960, 540)
     w, h = dims(1280, 720)
     assert w <= depth_specs.DEPTH_MAX_WIDTH and w % 2 == 0 and h % 2 == 0
+
+
+def test_a_thor_computes_depth_at_the_whole_eye() -> None:
+    thor = depth_specs.depth_max_width("NVIDIA Jetson AGX Thor Developer Kit")
+    orin = depth_specs.depth_max_width("NVIDIA Jetson AGX Orin Developer Kit")
+    assert depth_specs.depth_dims(1920, 1200, thor) == (1920, 1200)
+    assert depth_specs.depth_dims(1920, 1200, orin) == (960, 600)
+    assert depth_specs.depth_max_width("") == depth_specs.DEPTH_MAX_WIDTH
 
 
 def test_the_depth_rate_follows_the_jetson() -> None:

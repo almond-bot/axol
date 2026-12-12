@@ -42,9 +42,14 @@ from ..scene.types import DepthSourceSpec
 _logger = logging.getLogger(__name__)
 
 DEPTH_MAX_WIDTH = 960
-"""Widest depth map the camera writes (pixels). The map is the capture eye
-divided by the smallest whole number that brings it to this width or less:
-half the eye at HD1200 and HD1080, the whole eye at SVGA (:func:`depth_dims`)."""
+"""Widest depth map the camera writes (pixels) on a host without a wider limit
+(:func:`depth_max_width`). The map is the capture eye divided by the smallest
+whole number that brings it to this width or less: half the eye at HD1200 and
+HD1080, the whole eye at SVGA (:func:`depth_dims`)."""
+
+# Device-tree model substring -> widest depth map (pixels). A Thor writes the
+# whole eye at HD1200.
+_WIDTHS: tuple[tuple[str, int], ...] = (("THOR", 1920),)
 
 DEPTH_FPS = 3
 """Rate the camera computes depth at (Hz) on a host without a faster rate
@@ -186,14 +191,31 @@ def depth_fps(model: str | None = None) -> int:
     return DEPTH_FPS
 
 
-def depth_dims(eye_width: int, eye_height: int) -> tuple[int, int]:
+def depth_max_width(model: str | None = None) -> int:
+    """The widest depth map this host's Jetson module writes (pixels).
+
+    ``model`` is the device-tree model string (read from the host when
+    None). Unknown hosts get :data:`DEPTH_MAX_WIDTH`.
+    """
+    key = _host_model(model).upper()
+    for name, width in _WIDTHS:
+        if name in key:
+            return width
+    return DEPTH_MAX_WIDTH
+
+
+def depth_dims(
+    eye_width: int, eye_height: int, max_width: int | None = None
+) -> tuple[int, int]:
     """The depth map size for a ``eye_width`` x ``eye_height`` capture.
 
     The eye divided by the smallest whole number that makes it at most
-    :data:`DEPTH_MAX_WIDTH` wide, both sides even. The SDK resizes on the GPU.
+    ``max_width`` wide (this host's :func:`depth_max_width` when None), both
+    sides even. The SDK resizes on the GPU.
     """
+    limit = depth_max_width() if max_width is None else int(max_width)
     w, h = max(2, int(eye_width)), max(2, int(eye_height))
-    k = max(1, math.ceil(w / DEPTH_MAX_WIDTH))
+    k = max(1, math.ceil(w / max(2, limit)))
     return max(2, w // k // 2 * 2), max(2, h // k // 2 * 2)
 
 
