@@ -168,6 +168,18 @@ On the page, **Earlier views** keeps what the depth cameras saw before, such as 
 
 The scene measures depth with the ZED SDK's neural depth, which runs on the GPU. On Thor, the cameras use the sharper `NEURAL_PLUS` model. Other computers use the fastest model (`NEURAL_LIGHT`). Each model must be prepared once for each computer. [`axol provision`](/cli/provision) does this, and the one-command install and each update run it. The first time takes a few minutes.
 
+To pick a different model, open **Axol settings**, then **Cameras**, and set **Head camera depth** or **Wrist camera depth**:
+
+| Model | Use it for |
+|---|---|
+| **Automatic** | The best model for this computer. |
+| **Neural Light** | The fastest model. Use it when the video stutters. |
+| **Neural** | Between Neural Light and Neural Plus. |
+| **Neural Plus** | Sharper edges and fewer holes. Runs smoothly on Thor. |
+| **Neural Max** | The most detail. It takes about 0.15 s per frame on Thor, so that camera's video updates about 6 times a second. Use it on the head camera only. |
+
+If the computer can't run the model you picked, the camera uses **Automatic** and the Teleop log says why. To prepare a model that `axol provision` skips, run [`axol zed.depth-model --mode NEURAL_MAX`](/cli/zed-depth-model).
+
 When a depth camera can't give depth, it still streams video. The scene's status line on the **Teleop** page says why:
 
 | Message | What to do |

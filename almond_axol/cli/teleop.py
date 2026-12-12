@@ -233,6 +233,7 @@ def _start_video_relay(
         apply_depth_specs(
             specs,
             [name for name, serial in cfg.cameras.items() if int(serial) in stereo_set],
+            getattr(cfg, "depth_models", None),
         )
 
     relay = VideoRelayProcess(specs)

@@ -9,6 +9,7 @@ import {
   type CameraDevice,
   type CameraSlot,
   type CameraSpec,
+  type DepthRole,
 } from "@/lib/supervisor"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
@@ -36,6 +37,15 @@ const RESOLUTIONS: { value: string; label: string }[] = [
   { value: "HD1080", label: "HD1080 (1920×1080)" },
   { value: "HD1200", label: "HD1200 (1920×1200)" },
   { value: RESOLUTION_OFF, label: "Off" },
+]
+
+/** Neural depth models for Teleop's 3D scene, fastest first. */
+export const DEPTH_MODELS: { value: string; label: string }[] = [
+  { value: "auto", label: "Automatic" },
+  { value: "NEURAL_LIGHT", label: "Neural Light (fastest)" },
+  { value: "NEURAL", label: "Neural" },
+  { value: "NEURAL_PLUS", label: "Neural Plus" },
+  { value: "NEURAL_MAX", label: "Neural Max (sharpest)" },
 ]
 
 /**
@@ -259,6 +269,44 @@ export function CamerasPanel({
           onChange={(v) => onChange({ ...spec, record_resolution: v })}
         />
       </div>
+
+      {!mantisMode && (
+        <div className="flex flex-col gap-2 border-t border-white/10 pt-4">
+          <div className="grid grid-cols-2 gap-3">
+            {(
+              [
+                ["head", "camera-depth-head", "Head camera depth"],
+                ["wrist", "camera-depth-wrist", "Wrist camera depth"],
+              ] as [DepthRole, string, string][]
+            ).map(([role, id, label]) => (
+              <div key={role} className="flex flex-col gap-1">
+                <Label htmlFor={id}>{label}</Label>
+                <Select
+                  id={id}
+                  value={spec.depth_models?.[role] ?? "auto"}
+                  onChange={(e) =>
+                    onChange({
+                      ...spec,
+                      depth_models: { ...spec.depth_models, [role]: e.target.value },
+                    })
+                  }
+                  title="Model that measures depth for Teleop's 3D scene."
+                >
+                  {DEPTH_MODELS.map((m) => (
+                    <SelectOption key={m.value} value={m.value} label={m.label} />
+                  ))}
+                </Select>
+              </div>
+            ))}
+          </div>
+          <span className="text-[10px] text-white/35">
+            Sharper models show more detail but take longer, so the scene and the video update less
+            often. Automatic picks the sharpest model this computer runs smoothly. If the computer
+            can&apos;t run a model, Teleop uses Automatic. Changes apply the next time Teleop
+            starts.
+          </span>
+        </div>
+      )}
 
       <div className="flex flex-col gap-3 border-t border-white/10 pt-4">
         <Label>{mantisMode ? "Mantis cameras" : "Axol cameras"}</Label>

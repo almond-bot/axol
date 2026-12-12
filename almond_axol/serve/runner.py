@@ -1610,6 +1610,24 @@ class OperationRunner:
             merged["stream_resolution"] = stream_res
         return merged
 
+    @staticmethod
+    def _depth_models(cameras: dict[str, Any] | None) -> dict[str, str]:
+        """The depth model picked for each camera role (``depth_models`` in
+        the camera spec: ``{"head": "NEURAL_MAX", "wrist": "NEURAL_PLUS"}``).
+        A role left out, or set to anything else (``"auto"``), runs the
+        computer's default."""
+        from ..video.depth_specs import DEPTH_ROLES
+        from ..video.gst_zed import SDK_DEPTH_MODES
+
+        raw = (cameras or {}).get("depth_models")
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            role: raw[role]
+            for role in DEPTH_ROLES
+            if isinstance(raw.get(role), str) and raw[role] in SDK_DEPTH_MODES
+        }
+
     def _attach_cameras_to_teleop(
         self,
         cfg: Any,
@@ -1647,6 +1665,9 @@ class OperationRunner:
         cfg.cameras = cam_map
         if camera_eyes:
             cfg.camera_eyes = camera_eyes
+        depth_models = self._depth_models(cameras)
+        if depth_models and hasattr(cfg, "depth_models"):
+            cfg.depth_models = depth_models
         if stream_res:
             cfg.resolution = stream_res
         stereo_slots = sorted(s for s in cam_map if cam_map[s] in detected)

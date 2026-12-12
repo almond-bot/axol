@@ -106,21 +106,46 @@ def _host_model(model: str | None) -> str:
         return ""
 
 
+DEPTH_ROLES = ("head", "wrist")
+"""Camera roles an operator picks a depth model for (``depth_models``)."""
+
+
+def depth_role(slot: str, camera: str | None = None) -> str:
+    """``"head"`` or ``"wrist"``: by ``camera``'s product name when known,
+    else by the slot (the head camera is ``overhead``)."""
+    head = camera == _HEAD_CAMERA if camera is not None else slot == _HEAD_SLOT
+    return "head" if head else "wrist"
+
+
 def depth_modes(
-    slot: str, camera: str | None = None, host: str | None = None
+    slot: str,
+    camera: str | None = None,
+    host: str | None = None,
+    choice: str | None = None,
 ) -> tuple[str, ...]:
     """The depth modes ``slot``'s camera asks for, best first.
 
     ``camera`` is its product name ("ZED X Mini"; None: decide by the slot,
     the head camera is ``overhead``). ``host`` is the device-tree model
     string (read from the host when None). A Thor runs NEURAL_PLUS; other
-    hosts run :data:`SDK_DEPTH_MODE`. The last mode is always
+    hosts run :data:`SDK_DEPTH_MODE`. ``choice`` (one of
+    :data:`~almond_axol.video.gst_zed.SDK_DEPTH_MODES`) is the operator's
+    pick: it goes first, ahead of the host's modes. The last mode is always
     :data:`SDK_DEPTH_MODE`.
     """
+    from .gst_zed import SDK_DEPTH_MODES
+
     if "THOR" not in _host_model(host).upper():
+        modes: tuple[str, ...] = (SDK_DEPTH_MODE,)
+    elif depth_role(slot, camera) == "head":
+        modes = _THOR_HEAD_MODES
+    else:
+        modes = _THOR_WRIST_MODES
+    if choice == SDK_DEPTH_MODE:
         return (SDK_DEPTH_MODE,)
-    head = camera == _HEAD_CAMERA if camera is not None else slot == _HEAD_SLOT
-    return _THOR_HEAD_MODES if head else _THOR_WRIST_MODES
+    if choice in SDK_DEPTH_MODES:
+        modes = (choice, *(m for m in modes if m != choice))
+    return modes
 
 
 def host_depth_modes(host: str | None = None) -> tuple[str, ...]:
@@ -206,7 +231,9 @@ def neural_depth_ready(
 
 
 def apply_depth_specs(
-    specs: dict[str, dict[str, Any]], depth_slots: Iterable[str]
+    specs: dict[str, dict[str, Any]],
+    depth_slots: Iterable[str],
+    choices: dict[str, str] | None = None,
 ) -> None:
     """Mark the relay camera specs that should also publish depth.
 
@@ -215,8 +242,9 @@ def apply_depth_specs(
     slot in ``depth_slots`` that is in ``specs`` and is a stereo camera
     (``spec["stereo"]``), sets ``spec["depth"] = {"fps": fps, "modes":
     [...]}``, with this host's rate (:func:`depth_fps`) and the camera's
-    modes, best first (:func:`depth_modes`). The relay picks one when it
-    opens the camera (:func:`pick_depth_mode`). Other slots
+    modes, best first (:func:`depth_modes`). ``choices`` maps a camera role
+    (:func:`depth_role`) to the operator's model for it. The relay picks one
+    when it opens the camera (:func:`pick_depth_mode`). Other slots
     are left alone; unknown or mono slots are skipped. A spec whose
     ``"model"`` names a camera without depth is skipped too.
     """
@@ -232,7 +260,11 @@ def apply_depth_specs(
         if info is not None and not info.depth:
             continue
         name = info.name if info is not None else None
-        spec["depth"] = {"fps": fps, "modes": list(depth_modes(slot, name))}
+        choice = (choices or {}).get(depth_role(slot, name))
+        spec["depth"] = {
+            "fps": fps,
+            "modes": list(depth_modes(slot, name, choice=choice)),
+        }
 
 
 def depth_sources_from_meta(

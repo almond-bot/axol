@@ -226,6 +226,38 @@ describe("Depth cameras", () => {
     expect(container.textContent).toContain("Teleop builds a 3D scene from them")
   })
 
+  it("picks a depth model for the head and the wrist cameras", () => {
+    const onChange = vi.fn()
+    act(() =>
+      root.render(
+        <CamerasPanel
+          spec={{ ...cameras, depth_models: { wrist: "NEURAL_PLUS" } }}
+          mantisMode={false}
+          onChange={onChange}
+          devices={devices}
+          detecting={false}
+          onRefresh={() => {}}
+        />
+      )
+    )
+    const head = container.querySelector<HTMLSelectElement>("#camera-depth-head")!
+    const wrist = container.querySelector<HTMLSelectElement>("#camera-depth-wrist")!
+    expect(head.value).toBe("auto")
+    expect(wrist.value).toBe("NEURAL_PLUS")
+    act(() => {
+      head.value = "NEURAL_MAX"
+      head.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ depth_models: { head: "NEURAL_MAX", wrist: "NEURAL_PLUS" } })
+    )
+  })
+
+  it("has no depth models for Mantis cameras", () => {
+    renderPanel()
+    expect(container.querySelector("#camera-depth-head")).toBeNull()
+  })
+
   it("treats a stereo camera from an older host as a depth camera", () => {
     renderAxol([
       { serial: 101, model: "MODEL.ZED_XM", kind: "stereo" },

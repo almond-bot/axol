@@ -627,6 +627,12 @@ class TeleopCmdConfig:
     keeps each camera's SDK default. Headset streaming is fixed at 30 fps,
     independently of the capture rate used by recording or policy cameras.
 
+    ``--depth_models`` picks the neural depth model the 3D scene uses, by
+    camera role (``head`` / ``wrist``), e.g. ``--depth_models "{head:
+    NEURAL_MAX}"``. A role left out runs the computer's default
+    (:func:`almond_axol.video.depth_specs.depth_modes`). A model the
+    computer can't run falls back to the default.
+
     ``--camera_eyes`` overrides which eye(s) of a stereo slot are streamed to
     the headset, keyed by slot (``both`` / ``left`` / ``right``) — e.g.
     ``--camera_eyes "{overhead: both, left_arm: left}"``. Unset slots fall
@@ -686,6 +692,7 @@ class TeleopCmdConfig:
     cameras: dict[str, int] = field(default_factory=dict)
     camera_eyes: dict[str, str] = field(default_factory=dict)
     resolution: str | None = None
+    depth_models: dict[str, str] = field(default_factory=dict)
     log_level: LogLevel = "INFO"
 
 

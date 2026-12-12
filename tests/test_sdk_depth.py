@@ -199,6 +199,35 @@ def test_a_thor_runs_sharper_depth_models() -> None:
     assert depth_specs.host_depth_modes("") == ("NEURAL_LIGHT",)
 
 
+def test_an_operator_picks_the_depth_model() -> None:
+    modes = depth_specs.depth_modes
+    # The pick goes first, then the computer's own modes.
+    assert modes("overhead", host=THOR, choice="NEURAL_MAX") == (
+        "NEURAL_MAX",
+        "NEURAL_PLUS",
+        "NEURAL_LIGHT",
+    )
+    assert modes("overhead", host="Orin NX", choice="NEURAL_PLUS") == (
+        "NEURAL_PLUS",
+        "NEURAL_LIGHT",
+    )
+    assert modes("overhead", host=THOR, choice="NEURAL_LIGHT") == ("NEURAL_LIGHT",)
+    assert modes("overhead", host=THOR, choice="auto") == (
+        "NEURAL_PLUS",
+        "NEURAL_LIGHT",
+    )
+    specs = {"overhead": {"stereo": True}, "right_arm": {"stereo": True}}
+    with (
+        patch.object(depth_specs, "depth_fps", return_value=15),
+        patch.object(depth_specs, "_host_model", return_value=THOR),
+    ):
+        depth_specs.apply_depth_specs(
+            specs, ["overhead", "right_arm"], {"head": "NEURAL_MAX"}
+        )
+    assert specs["overhead"]["depth"]["modes"][0] == "NEURAL_MAX"
+    assert specs["right_arm"]["depth"]["modes"][0] == "NEURAL_PLUS"
+
+
 def test_a_camera_falls_back_to_a_prepared_model(tmp_path: Path) -> None:
     pick = depth_specs.pick_depth_mode
     best = ("NEURAL_MAX", "NEURAL_PLUS", "NEURAL_LIGHT")

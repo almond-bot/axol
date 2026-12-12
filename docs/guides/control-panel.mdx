@@ -281,6 +281,8 @@ Each output has a resolution setting (`SVGA`, `HD1080` or `HD1200`) or **Off**. 
 
 Each camera has separate **Stream** and **Record** switches. A stereo camera has **L** and **R** checkboxes for each eye instead. This lets you, for example, stream both eyes of the overhead camera for depth and record only one.
 
+**Depth models.** **Head camera depth** and **Wrist camera depth** pick the model that measures depth for Teleop's 3D scene. **Automatic** uses the best model for this computer. Sharper models show more detail, but the scene and the camera's video update less often. Changes apply the next time Teleop starts. See [Neural depth](/operations/teleop#neural-depth) for the models.
+
 A stereo overhead camera with both eyes recorded is saved as two cameras, `overhead_left` and `overhead_right`. A single eye is saved under the slot name, like a mono camera.
 
 **What each operation needs.**

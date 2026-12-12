@@ -1665,7 +1665,13 @@ export interface CameraSpec {
   record?: Partial<Record<CameraSlot, BranchSel>>
   /** @deprecated legacy single resolution; read as `stream_resolution`. */
   resolution?: string
+  /** Neural depth model for Teleop's 3D scene, by camera role. A ZED SDK
+   *  mode (`"NEURAL_PLUS"`), or `"auto"` / unset for the computer's default. */
+  depth_models?: Partial<Record<DepthRole, string>>
 }
+
+/** Camera roles a depth model is picked for. */
+export type DepthRole = "head" | "wrist"
 
 /**
  * How long the reachability probe waits before declaring the host absent.
