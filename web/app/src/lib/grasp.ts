@@ -6,7 +6,8 @@
  * comes in along the normal: its fingers (the tip frame's -Z, as the Jog
  * tab says) point into the surface, so the tip's +Z is the normal.
  * The turn about that axis stays as close as it can to how the gripper is
- * turned now, so a pick never spins the wrist further than it must.
+ * turned now, so a pick never spins the wrist further than it must, unless
+ * an `angle` sets it.
  *
  * Poses are in Axol's torso frame, like every pose the jog session takes.
  * `T_torso_scene` (top three rows of a 4x4, row-major) maps scene points
@@ -28,6 +29,15 @@ export interface GraspOptions {
   standoff?: number
   /** How far past the surface the grasp pose reaches (m). */
   depth?: number
+  /**
+   * The gripper's turn about the approach axis (rad), or null to keep it
+   * as close as it can to how it is turned now. 0 lines the tip's X up
+   * with the torso's forward axis (its up axis when the gripper comes in
+   * along forward); positive turns counterclockwise looking down the
+   * approach. A gripper is the same turned half a turn, so the closer of
+   * the two to the gripper now is used.
+   */
+  angle?: number | null
 }
 
 export interface Grasp {
@@ -130,6 +140,18 @@ export function orientAlong(axis: Vec3, current: Quat): Quat {
   return axesQuat(x, y, z)
 }
 
+/** The tip orientation whose +Z is `axis`, turned `angle` (rad) about it (see GraspOptions). */
+export function orientAt(axis: Vec3, angle: number, current: Quat): Quat {
+  const z = normalize(axis) ?? [0, 0, 1]
+  const forward: Vec3 = Math.abs(z[0]) > 0.9 ? [0, 0, 1] : [1, 0, 0]
+  const x0 = normalize(add(forward, scale(z, -dot(forward, z)))) ?? [1, 0, 0]
+  const y0 = cross(z, x0)
+  let x = add(scale(x0, Math.cos(angle)), scale(y0, Math.sin(angle)))
+  const [cx] = quatAxes(current)
+  if (dot(x, cx) < 0) x = scale(x, -1)
+  return axesQuat(x, cross(z, x), z)
+}
+
 /**
  * The grasp and approach poses for a picked point.
  *
@@ -143,12 +165,13 @@ export function graspFromHit(
   normal: readonly number[],
   currentTip: Quat,
   T_torso_scene: Pose12 = IDENTITY12,
-  { approach = "surface", standoff = DEFAULT_STANDOFF, depth = 0 }: GraspOptions = {}
+  { approach = "surface", standoff = DEFAULT_STANDOFF, depth = 0, angle = null }: GraspOptions = {}
 ): Grasp {
   const p = transformPoint(T_torso_scene, point)
   const n = normalize(transformDir(T_torso_scene, normal)) ?? [0, 0, 1]
   const axis: Vec3 = approach === "above" ? [0, 0, 1] : n
-  const quaternion = orientAlong(axis, currentTip)
+  const quaternion =
+    angle === null ? orientAlong(axis, currentTip) : orientAt(axis, angle, currentTip)
   return {
     grasp: { position: add(p, scale(axis, -depth)), quaternion },
     approach: { position: add(p, scale(axis, standoff)), quaternion },

@@ -153,6 +153,13 @@ class JogPlanRequest(BaseModel):
     position: list[float] | None = None
     quaternion: list[float] | None = None
     targets: dict[Literal["left", "right"], JogPoseRequest] | None = None
+    # An opening (0 closed to 1 open) per gripper to move to during the move.
+    grips: dict[Literal["left", "right"], float] | None = None
+
+
+class JogGripRequest(BaseModel):
+    arm: Literal["left", "right"]
+    opening: float
 
 
 class JogExecuteRequest(BaseModel):
@@ -3333,7 +3340,19 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 status_code=422,
             )
         try:
-            return await asyncio.to_thread(session.plan_arms, targets)
+            return await asyncio.to_thread(session.plan_arms, targets, req.grips)
+        except JogError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.post("/api/jog/grip", response_model=None)
+    async def jog_grip(req: JogGripRequest) -> dict[str, Any] | JSONResponse:
+        from ..jog.session import JogError
+
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        try:
+            return session.set_grip(req.arm, req.opening)
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 

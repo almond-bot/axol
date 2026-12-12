@@ -148,6 +148,17 @@ def test_a_page_move_takes_the_arms_and_keeps_them_when_done() -> None:
     assert state["owner"] == "page"
 
 
+def test_a_gripper_opening_takes_the_arms_and_moves_only_the_gripper() -> None:
+    arbiter, _ = _arbiter()
+    start_left, start_right = _tick(arbiter)
+    arbiter.set_grip("left", 1.0)
+    left, right = _tick(arbiter, int(1.5 * RATE))
+    assert arbiter.owner() == "page"
+    assert left[7] == pytest.approx(1.0)
+    np.testing.assert_allclose(left[:7], start_left[:7], atol=1e-6)
+    np.testing.assert_allclose(right, start_right, atol=1e-6)
+
+
 def test_the_headset_driving_refuses_page_moves_but_not_previews() -> None:
     arbiter, core = _arbiter()
     core.teleop_enabled = core.left_enabled = True
@@ -155,6 +166,8 @@ def test_the_headset_driving_refuses_page_moves_but_not_previews() -> None:
         arbiter.plan("left", [0.3, 0.2, 0.3], QUAT)
     with pytest.raises(JogError, match=HEADSET_DRIVING):
         arbiter.go_to_rest()
+    with pytest.raises(JogError, match=HEADSET_DRIVING):
+        arbiter.set_grip("left", 0.5)
     with pytest.raises(JogError, match=HEADSET_DRIVING):
         arbiter.hold(0.5, 0, 0, 0, arms={"left": [0, 0, 1, 0, 0, 0]})
     # The drive pad in that same hold still drives.

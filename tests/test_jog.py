@@ -822,6 +822,47 @@ class JogSessionTest(unittest.TestCase):
         self.assertEqual(state["lastExecution"]["status"], "done")
         self.assertAlmostEqual(state["arms"]["left"][0], before + 0.2, places=5)
 
+    def _grip(self) -> tuple[float, float]:
+        command = self.session.controller.arm_command()
+        assert command is not None
+        return float(command[0][7]), float(command[1][7])
+
+    def test_a_plan_opens_the_gripper_as_it_moves(self) -> None:
+        start = self._grip()
+        plan = self.session.controller.plan_arms(
+            {"left": ([0.3, 0.2, 0.1], QUAT)}, {"left": 0.6}
+        )
+        # Planning alone moves nothing.
+        time.sleep(0.05)
+        self.assertEqual(self._grip(), start)
+        self.session.execute(plan["id"])
+        self.assertTrue(_wait(lambda: abs(self._grip()[0] - 0.6) < 1e-6))
+        self.assertEqual(self._grip()[1], start[1])
+
+    def test_the_page_sets_a_gripper_opening_at_a_limited_rate(self) -> None:
+        start = self._grip()[1]
+        reply = self.session.set_grip("right", 1.5)
+        self.assertEqual(reply["opening"], 1.0)
+        time.sleep(0.1)
+        partway = self._grip()[1]
+        # At most GRIP_RATE of the stroke per second, so not there yet.
+        self.assertLess(partway, 1.0)
+        self.assertGreater(partway, start)
+        self.assertTrue(_wait(lambda: self._grip()[1] == 1.0))
+        with self.assertRaisesRegex(JogError, "number from 0"):
+            self.session.set_grip("left", float("nan"))
+        with self.assertRaisesRegex(JogError, "left or right"):
+            self.session.set_grip("up", 0.5)
+
+    def test_stop_holds_the_gripper_where_it_is(self) -> None:
+        self.session.set_grip("left", 1.0)
+        time.sleep(0.1)
+        self.session.cancel()
+        self.session.controller.freeze()
+        held = self._grip()[0]
+        time.sleep(0.1)
+        self.assertEqual(self._grip()[0], held)
+
     def test_a_plan_runs_once(self) -> None:
         plan = self.session.plan("left", [0.3, 0.2, 0.1], QUAT)
         self.session.execute(plan["id"])
@@ -1391,8 +1432,11 @@ class _StubSession:
     def state(self) -> dict[str, Any]:
         return {"mode": "sim", "ready": True}
 
-    def plan_arms(self, targets: dict[str, Any]) -> dict[str, Any]:
+    def plan_arms(
+        self, targets: dict[str, Any], grips: dict[str, float] | None = None
+    ) -> dict[str, Any]:
         self.planned = targets
+        self.grips = grips
         if "right" in targets:
             raise JogError("The arms are still starting.")
         return {"id": 7, "arm": next(iter(targets))}
@@ -1404,6 +1448,11 @@ class _StubSession:
 
     def cancel(self) -> bool:
         return True
+
+    def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
+        if arm == "right":
+            raise JogError("The arms are still starting.")
+        return {"arm": arm, "opening": min(max(opening, 0.0), 1.0)}
 
     def go_to_rest(self) -> dict[str, Any]:
         return {"id": 9, "duration": 2.0}
@@ -1478,7 +1527,20 @@ def test_jog_api_routes_to_the_session(tmp_path: Path) -> None:
         both = client.post("/api/jog/plan", json={"targets": {"left": pose}})
         assert both.json()["id"] == 7
         assert stub.planned == {"left": ([0.1, 0.2, 0.3], QUAT)}
+        assert stub.grips is None
+        client.post(
+            "/api/jog/plan", json={"targets": {"left": pose}, "grips": {"left": 0.4}}
+        )
+        assert stub.grips == {"left": 0.4}
         assert client.post("/api/jog/plan", json={"arm": "left"}).status_code == 422
+        grip = client.post("/api/jog/grip", json={"arm": "left", "opening": 0.7})
+        assert grip.json() == {"arm": "left", "opening": 0.7}
+        busy = client.post("/api/jog/grip", json={"arm": "right", "opening": 0.7})
+        assert busy.status_code == 409
+        assert (
+            client.post("/api/jog/grip", json={"arm": "up", "opening": 1}).status_code
+            == 422
+        )
         assert client.post("/api/jog/execute", json={"id": 7}).json()["duration"] == 1.0
         assert client.post("/api/jog/execute", json={"id": 3}).status_code == 409
         assert client.post("/api/jog/cancel").json() == {"stopped": True}

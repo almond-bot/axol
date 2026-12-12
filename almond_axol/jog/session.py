@@ -224,9 +224,14 @@ class JogSession:
         return self.controller.plan(arm, position, quaternion)
 
     def plan_arms(
-        self, targets: dict[str, tuple[list[float], list[float]]]
+        self,
+        targets: dict[str, tuple[list[float], list[float]]],
+        grips: dict[str, float] | None = None,
     ) -> dict[str, Any]:
-        return self.controller.plan_arms(targets)
+        return self.controller.plan_arms(targets, grips)
+
+    def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
+        return self.controller.set_grip(arm, opening)
 
     def preview(
         self, arm: Arm, position: list[float], quaternion: list[float]

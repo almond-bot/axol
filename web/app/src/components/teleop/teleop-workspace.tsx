@@ -114,6 +114,7 @@ import {
   padCommand,
   planArms,
   planJogMoves,
+  setJogGrip,
   reportedLiftRaised,
   useJogLink,
   viewState,
@@ -201,6 +202,38 @@ const SCENE_AGE_KEY = "axolTeleopSceneAge"
 const FRUSTA_KEY = "axolTeleopShowFrusta"
 const LIVE_KEY = "axolTeleopShowLive"
 const HANDLES_KEY = "axolTeleopGizmoHandles"
+const PICK_KEY = "axolTeleopPick"
+
+/** How a click on the scene aims the gripper (see lib/grasp). */
+interface PickSettings {
+  approach: GraspApproach
+  /** How far before the point the gripper stops (cm), 0 at the point. */
+  stopCm: number
+  /** The gripper's turn about the approach (degrees), or null for the least wrist turn. */
+  angle: number | null
+  /** How far the gripper opens on the way (%). */
+  openPct: number
+}
+
+const DEFAULT_PICK: PickSettings = { approach: "above", stopCm: 10, angle: null, openPct: 100 }
+
+function loadPick(): PickSettings {
+  try {
+    const saved = JSON.parse(loadSetting(PICK_KEY) ?? "null") as Partial<PickSettings> | null
+    if (!saved || typeof saved !== "object") return DEFAULT_PICK
+    const num = (v: unknown, lo: number, hi: number, fallback: number) =>
+      typeof v === "number" && Number.isFinite(v) ? Math.min(Math.max(v, lo), hi) : fallback
+    return {
+      approach: saved.approach === "surface" ? "surface" : "above",
+      stopCm: num(saved.stopCm, 0, 20, DEFAULT_PICK.stopCm),
+      angle:
+        saved.angle === null || saved.angle === undefined ? null : num(saved.angle, -90, 90, 0),
+      openPct: num(saved.openPct, 0, 100, DEFAULT_PICK.openPct),
+    }
+  } catch {
+    return DEFAULT_PICK
+  }
+}
 
 function loadHandles(): GizmoHandles {
   const value = loadSetting(HANDLES_KEY)
@@ -943,15 +976,62 @@ export default function TeleopWorkspace({
       if (!Object.keys(planTargets).length) return
       setPlan(await planJogMoves(planTargets))
     })
-  // Plan straight to a picked point, with any other target already moved.
-  // Only the latest pick's plan is shown.
+  // Plan straight to a picked point, with any other target already moved,
+  // opening the gripper on the way. Only the latest pick's plan is shown.
   const pickPlans = useRef(0)
-  const planPicked = (pose: JogPose) => {
+  const pickTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (pickTimer.current) clearTimeout(pickTimer.current)
+    },
+    []
+  )
+  const planPicked = (pose: JogPose, opening: number, delayMs = 0) => {
     const ask = ++pickPlans.current
-    void run("plan", async () => {
-      const next = await planJogMoves({ ...editedPoses, [arm]: pose })
-      if (ask === pickPlans.current) setPlan(next)
-    })
+    if (pickTimer.current) clearTimeout(pickTimer.current)
+    const send = () => {
+      pickTimer.current = null
+      if (ask !== pickPlans.current) return
+      void run("plan", async () => {
+        const next = await planJogMoves({ ...editedPoses, [arm]: pose }, { [arm]: opening })
+        if (ask === pickPlans.current) setPlan(next)
+      })
+    }
+    if (delayMs > 0) pickTimer.current = setTimeout(send, delayMs)
+    else send()
+  }
+  // The jog arm's gripper, moved straight from its slider (not part of a plan).
+  const [gripDraft, setGripDraft] = useState<{ arm: JogArm; pct: number } | null>(null)
+  const gripSent = useRef(0)
+  const gripTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const gripDraftTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (gripTimer.current) clearTimeout(gripTimer.current)
+      if (gripDraftTimer.current) clearTimeout(gripDraftTimer.current)
+    },
+    []
+  )
+  const liveGrip = state?.grip?.[arm === "left" ? 0 : 1]
+  const gripPct =
+    gripDraft?.arm === arm ? gripDraft.pct : liveGrip == null ? 0 : Math.round(liveGrip * 100)
+  const moveGripper = (pct: number) => {
+    setGripDraft({ arm, pct })
+    const side = arm
+    const send = () => {
+      gripSent.current = Date.now()
+      setJogGrip(side, pct / 100).catch((reason: unknown) =>
+        toast.error(reason instanceof Error ? reason.message : String(reason))
+      )
+    }
+    // At most ten requests a second while the slider moves, and always the last value.
+    if (gripTimer.current) clearTimeout(gripTimer.current)
+    gripTimer.current = null
+    if (Date.now() - gripSent.current > 100) send()
+    else gripTimer.current = setTimeout(send, 100)
+    // Show the live opening again once the gripper has had time to get there.
+    if (gripDraftTimer.current) clearTimeout(gripDraftTimer.current)
+    gripDraftTimer.current = setTimeout(() => setGripDraft(null), 2500)
   }
   const execute = () =>
     run("execute", async () => {
@@ -1042,21 +1122,26 @@ export default function TeleopWorkspace({
   // move is planned at once.
   const [pickOn, setPickOn] = useState(false)
   const [picked, setPicked] = useState<{ epoch: string; arm: JogArm; hit: ScenePick } | null>(null)
-  const [approach, setApproach] = useState<GraspApproach>("above")
-  const [reach, setReach] = useState<"approach" | "grasp">("approach")
+  const [pick, setPick] = useState<PickSettings>(loadPick)
   const sceneShown = sceneWanted && scene.link === "open"
   const scenePicking = pickOn && sceneShown && shownTab === "arm" && canMoveArm
   const shownPick = picked?.epoch === epoch && picked.arm === arm ? picked.hit : null
-  const aimAtPick = (
-    hit: ScenePick,
-    how: GraspApproach = approach,
-    where: "approach" | "grasp" = reach
-  ) => {
+  const aimAtPick = (hit: ScenePick, settings: PickSettings = pick, settle = false) => {
     const tip = tips?.[arm]?.quaternion ?? [0, 0, 0, 1]
-    const grasp = graspFromHit(hit.point, hit.normal, tip, hit.T_torso_scene, { approach: how })
-    const pose = where === "grasp" ? grasp.grasp : grasp.approach
-    changeTarget(pose)
-    planPicked(pose)
+    const grasp = graspFromHit(hit.point, hit.normal, tip, hit.T_torso_scene, {
+      approach: settings.approach,
+      standoff: settings.stopCm / 100,
+      angle: settings.angle === null ? null : (settings.angle * Math.PI) / 180,
+    })
+    changeTarget(grasp.approach)
+    // A slider being dragged plans once it settles.
+    planPicked(grasp.approach, settings.openPct / 100, settle ? 300 : 0)
+  }
+  const changePick = (patch: Partial<PickSettings>, settle = false) => {
+    const next = { ...pick, ...patch }
+    setPick(next)
+    saveSetting(PICK_KEY, JSON.stringify(next))
+    if (shownPick) aimAtPick(shownPick, next, settle)
   }
   const onScenePick = (hit: ScenePick) => {
     setPicked({ epoch, arm, hit })
@@ -1958,37 +2043,75 @@ export default function TeleopWorkspace({
                               : "Click an object in the 3D view to aim the gripper at it."}
                           </span>
                         </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <label className="flex flex-col gap-1 text-xs text-white/55">
-                            Approach
-                            <Select
-                              aria-label="Approach"
-                              value={approach}
-                              onChange={(event) => {
-                                const next = event.target.value as GraspApproach
-                                setApproach(next)
-                                if (shownPick) aimAtPick(shownPick, next, reach)
-                              }}
-                            >
-                              <SelectOption value="above" label="From above" />
-                              <SelectOption value="surface" label="Along surface" />
-                            </Select>
-                          </label>
-                          <label className="flex flex-col gap-1 text-xs text-white/55">
-                            Stop at
-                            <Select
-                              aria-label="Stop at"
-                              value={reach}
-                              onChange={(event) => {
-                                const next = event.target.value as "approach" | "grasp"
-                                setReach(next)
-                                if (shownPick) aimAtPick(shownPick, approach, next)
-                              }}
-                            >
-                              <SelectOption value="approach" label="10 cm before" />
-                              <SelectOption value="grasp" label="The point" />
-                            </Select>
-                          </label>
+                        <label className="flex items-center justify-between gap-3 text-xs text-white/55">
+                          Approach
+                          <Select
+                            aria-label="Approach"
+                            className="h-8 w-36"
+                            value={pick.approach}
+                            onChange={(event) =>
+                              changePick({ approach: event.target.value as GraspApproach })
+                            }
+                          >
+                            <SelectOption value="above" label="From above" />
+                            <SelectOption value="surface" label="Along surface" />
+                          </Select>
+                        </label>
+                        <div className="flex flex-col gap-1 text-xs text-white/55">
+                          <span>Stop before the point</span>
+                          <Slider
+                            aria-label="Stop before the point"
+                            value={pick.stopCm}
+                            min={0}
+                            max={20}
+                            step={1}
+                            format={(v) => (v === 0 ? "At point" : `${v} cm`)}
+                            onChange={(v) => changePick({ stopCm: v }, true)}
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1 text-xs text-white/55">
+                          <div className="flex items-center justify-between">
+                            <span>Angle</span>
+                            <label className="flex items-center gap-1.5 text-[11px] text-white/45">
+                              <input
+                                type="checkbox"
+                                aria-label="Set the angle"
+                                className="accent-[#eff483]"
+                                checked={pick.angle !== null}
+                                onChange={(event) =>
+                                  changePick({ angle: event.target.checked ? 0 : null })
+                                }
+                              />
+                              Set
+                            </label>
+                          </div>
+                          {pick.angle === null ? (
+                            <span className="text-[11px] text-white/40">
+                              The wrist turns as little as it can.
+                            </span>
+                          ) : (
+                            <Slider
+                              aria-label="Angle"
+                              value={pick.angle}
+                              min={-90}
+                              max={90}
+                              step={5}
+                              format={(v) => `${v}°`}
+                              onChange={(v) => changePick({ angle: v }, true)}
+                            />
+                          )}
+                        </div>
+                        <div className="flex flex-col gap-1 text-xs text-white/55">
+                          <span>Open gripper to</span>
+                          <Slider
+                            aria-label="Open gripper to"
+                            value={pick.openPct}
+                            min={0}
+                            max={100}
+                            step={5}
+                            format={(v) => `${v}%`}
+                            onChange={(v) => changePick({ openPct: v }, true)}
+                          />
                         </div>
                       </div>
                     )}
@@ -2071,6 +2194,19 @@ export default function TeleopWorkspace({
                     </div>
                     <div className="flex flex-col gap-2 border-t border-white/10 pt-4">
                       <ArmSelect arm={arm} onSelect={selectArm} />
+                      <div className="flex items-center gap-3 text-xs text-white/55">
+                        <span className="shrink-0">Gripper</span>
+                        <Slider
+                          aria-label="Gripper opening"
+                          value={gripPct}
+                          min={0}
+                          max={100}
+                          step={5}
+                          disabled={!canMoveArm}
+                          format={(v) => (v === 0 ? "Closed" : `${v}%`)}
+                          onChange={moveGripper}
+                        />
+                      </div>
                       <div className="flex items-center justify-between text-xs text-white/55">
                         <span>Move target</span>
                         <Select

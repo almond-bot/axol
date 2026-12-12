@@ -152,6 +152,8 @@ async function render(props: Partial<ComponentProps<typeof TeleopWorkspace>> = {
   })
 }
 
+const slider = (label: string) =>
+  document.querySelector<HTMLInputElement>(`input[type="range"][aria-label="${label}"]`)
 const button = (name: string) =>
   [...container.querySelectorAll("button")].find((b) => b.textContent?.trim().startsWith(name))
 const text = (id: string) => container.querySelector(`[data-testid="${id}"]`)?.textContent
@@ -272,7 +274,20 @@ describe("TeleopWorkspace", () => {
       })
     )
     const plan = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
-    expect(Object.keys(JSON.parse(String(plan?.[1]?.body)).targets)).toEqual(["left"])
+    const body = JSON.parse(String(plan?.[1]?.body))
+    expect(Object.keys(body.targets)).toEqual(["left"])
+    // The gripper opens all the way on the way there, 10 cm above the point.
+    expect(body.grips).toEqual({ left: 1 })
+    expect(body.targets.left.position[2]).toBeCloseTo(0.3, 6)
+    expect(slider("Stop before the point")?.value).toBe("10")
+    expect(slider("Open gripper to")?.value).toBe("100")
+    // Setting an angle turns the wrist there, and plans the move again.
+    fetchMock.mockClear()
+    const setAngle = document.querySelector<HTMLInputElement>('input[aria-label="Set the angle"]')!
+    await act(async () => setAngle.click())
+    expect(slider("Angle")?.value).toBe("0")
+    const again = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
+    expect(JSON.parse(String(again?.[1]?.body)).grips).toEqual({ left: 1 })
   })
 
   it("draws the live view from the head camera feed, and remembers turning it off", async () => {

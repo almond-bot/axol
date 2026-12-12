@@ -95,6 +95,10 @@ NAV_LINK_GRACE_S = 5.0
 PLAN_START_TOLERANCE_RAD = 0.02
 # Arms closer than this to the rest pose skip the return to rest on stop.
 PARK_TOLERANCE_RAD = 0.01
+# How fast the page opens or closes a gripper: the share of its stroke per
+# second. The gripper's own speed limit applies on top.
+GRIP_RATE = 1.0
+
 # Number of joints per arm (the gripper is the 8th entry of a motion command).
 ARM_DOF = 7
 # A preview seeded from the last one is kept only while the arms hold the
@@ -214,6 +218,13 @@ def _finite(value: Any) -> bool:
     )
 
 
+def _opening(value: Any) -> float:
+    """A gripper opening from a request: a number from 0 (closed) to 1 (open)."""
+    if not _finite(value):
+        raise JogError("A gripper opening is a number from 0 (closed) to 1 (open).")
+    return min(max(float(value), 0.0), 1.0)
+
+
 def _twist(value: Any) -> tuple[float, ...]:
     """A gripper jog twist from a request: six numbers, each clipped to -1..1."""
     if value is None:
@@ -289,7 +300,12 @@ class JogController:
         self._dead_until = -math.inf
         self._command: np.ndarray | None = None  # (14,) joints being held
         self._grip = (0.0, 0.0)
+        # Openings the page asked each gripper for (0 closed to 1 open); the
+        # tick moves the gripper there at GRIP_RATE.
+        self._grip_goal: dict[Arm, float] = {}
         self._plans: dict[int, JogPlan] = {}
+        # The openings a plan's grippers move to when it runs, by plan id.
+        self._plan_grips: dict[int, dict[Arm, float]] = {}
         self._execution: _Execution | None = None
         self._last_result: dict[str, Any] | None = None
         self._tips: dict[str, Any] | None = None
@@ -387,6 +403,8 @@ class JogController:
             self._stop_motion_locked()
 
     def _stop_motion_locked(self) -> None:
+        # The grippers stop where they are, like the arms.
+        self._grip_goal = {}
         execution = self._execution
         if execution is not None:
             self._last_result = {
@@ -423,9 +441,10 @@ class JogController:
             return self._execution is not None
 
     def wants_arms(self, hold: HoldCommand | None) -> bool:
-        """Whether a move runs or a held jog would move a gripper this tick."""
+        """Whether a move runs, a gripper is opening or closing, or a held
+        jog would move a gripper this tick."""
         with self._lock:
-            if self._execution is not None:
+            if self._execution is not None or self._grip_goal:
                 return True
         jogs = self._jogs
         if jogs is not None and any(jog.moving for jog in jogs.values()):
@@ -640,15 +659,23 @@ class JogController:
         return self.plan_arms({arm: (position, quaternion)})
 
     def plan_arms(
-        self, targets: dict[str, tuple[list[float], list[float]]]
+        self,
+        targets: dict[str, tuple[list[float], list[float]]],
+        grips: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Plan one move that takes each given arm's tip to its pose, both
         arms together when both are given. Blocking: run off the event loop.
+
+        ``grips`` gives an opening (0 closed to 1 open) for a gripper to move
+        to while the plan runs, such as opening before a grasp.
         """
         if not targets:
             raise JogError("Move a target before planning.")
         if any(arm not in ("left", "right") for arm in targets):
             raise JogError("Choose the left or right arm.")
+        openings = {arm: _opening(value) for arm, value in (grips or {}).items()}
+        if any(arm not in ("left", "right") for arm in openings):
+            raise JogError("Choose the left or right gripper.")
         if not self._robot.has_arms:
             raise JogError("The arms are not connected.")
         poses: dict[Arm, Pose] = {
@@ -665,12 +692,30 @@ class JogController:
             min_duration=self._min_duration,
             lift_raised=self.lift_raised(),
             seeds={arm: self._seed(arm, q_now) for arm in poses},
-            grip=self._grip,
+            # Clear the fingers at their widest along the move.
+            grip=(
+                max(self._grip[0], openings.get("left", 0.0)),
+                max(self._grip[1], openings.get("right", 0.0)),
+            ),
         )
         with self._lock:
             # Only the latest plan can be executed.
             self._plans = {plan.id: plan}
+            self._plan_grips = {plan.id: openings} if openings else {}
         return self._plan_dict(plan, planner)
+
+    def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
+        """Move ``arm``'s gripper to ``opening`` (0 closed to 1 open)."""
+        if arm not in ("left", "right"):
+            raise JogError("Choose the left or right gripper.")
+        if not self._robot.has_arms:
+            raise JogError("The arms are not connected.")
+        value = _opening(opening)
+        with self._lock:
+            if self._command is None:
+                raise JogError("The arms are still starting.")
+            self._grip_goal[arm] = value
+        return {"arm": arm, "opening": value}
 
     def preview(
         self, arm: Arm, position: list[float], quaternion: list[float]
@@ -768,6 +813,7 @@ class JogController:
             self._execution = _Execution(
                 plan.id, plan.arm, plan.trajectory, float(plan.rate)
             )
+            self._grip_goal.update(self._plan_grips.pop(plan_id, {}))
             self._last_result = None
         return {"id": plan.id, "duration": plan.duration}
 
@@ -941,12 +987,29 @@ class JogController:
                     self._command = trajectory[index].copy()
                     execution.step = index + 1
                     execution.elapsed += min(max(dt, 0.0), 2.0 / execution.rate)
+            self._step_grips_locked(dt)
             executing = self._execution is not None
             command = None if self._command is None else self._command.copy()
         if command is None:
             return None
         self._jog_arms(command, None if executing else hold, executing, dt)
         return self.arm_command()
+
+    def _step_grips_locked(self, dt: float) -> None:
+        """Move each gripper with a goal toward it, at most GRIP_RATE per second."""
+        if not self._grip_goal or self._command is None:
+            return
+        step = GRIP_RATE * min(max(dt, 0.0), 0.1)
+        grip = list(self._grip)
+        for arm, goal in list(self._grip_goal.items()):
+            i = 0 if arm == "left" else 1
+            gap = goal - grip[i]
+            if abs(gap) <= step:
+                grip[i] = goal
+                del self._grip_goal[arm]
+            else:
+                grip[i] += math.copysign(step, gap)
+        self._grip = (grip[0], grip[1])
 
     def _jog_arms(
         self,

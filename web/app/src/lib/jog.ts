@@ -241,7 +241,12 @@ export const planJogMove = (arm: JogArm, pose: JogPose) =>
   post<JogPlan>("/api/jog/plan", { arm, position: pose.position, quaternion: pose.quaternion })
 
 /** Plan one move taking each given arm to its target, both together. */
-export const planJogMoves = (targets: Partial<Record<JogArm, JogPose>>) =>
+/** Plan one move to each target. `grips` opens or closes a gripper (0 closed
+ * to 1 open) while the move runs. */
+export const planJogMoves = (
+  targets: Partial<Record<JogArm, JogPose>>,
+  grips?: Partial<Record<JogArm, number>>
+) =>
   post<JogPlan>("/api/jog/plan", {
     targets: Object.fromEntries(
       Object.entries(targets).map(([arm, pose]) => [
@@ -249,7 +254,12 @@ export const planJogMoves = (targets: Partial<Record<JogArm, JogPose>>) =>
         { position: pose.position, quaternion: pose.quaternion },
       ])
     ),
+    ...(grips && Object.keys(grips).length ? { grips } : {}),
   })
+
+/** Move a gripper to an opening, 0 closed to 1 open. */
+export const setJogGrip = (arm: JogArm, opening: number) =>
+  post<{ arm: JogArm; opening: number }>("/api/jog/grip", { arm, opening })
 
 export const executeJogPlan = (id: number) =>
   post<{ id: number; duration: number }>("/api/jog/execute", { id })

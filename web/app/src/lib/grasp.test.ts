@@ -89,6 +89,37 @@ describe("graspFromHit", () => {
     close(g.grasp.position, [0.5, 0, 0.09])
     close(g.grasp.quaternion, DOWN)
   })
+
+  it("stops the chosen distance before the point", () => {
+    const g = graspFromHit([0.5, 0, 0.1], [0, 0, 1], DOWN, undefined, {
+      approach: "above",
+      standoff: 0.05,
+    })
+    close(g.approach.position, [0.5, 0, 0.15])
+    close(g.grasp.position, [0.5, 0, 0.1])
+  })
+
+  it("turns the gripper to a set angle about the approach", () => {
+    const at = (angle: number, current: Quat = DOWN) =>
+      quatAxes(
+        graspFromHit([0.5, 0, 0.1], [0, 0, 1], current, undefined, { approach: "above", angle })
+          .grasp.quaternion
+      )
+    // 0 lines X up with forward, a quarter turn puts it on the torso's left.
+    close(at(0)[0], [1, 0, 0])
+    close(at(Math.PI / 2)[0], [0, 1, 0])
+    close(at(Math.PI / 2)[2], [0, 0, 1])
+    // A gripper turned half a turn already keeps that side, not a full spin back.
+    const flipped = axesQuat([-1, 0, 0], [0, -1, 0], [0, 0, 1])
+    close(at(0, flipped)[0], [-1, 0, 0])
+  })
+
+  it("sets the angle along a wall from the wall's up axis", () => {
+    const g = graspFromHit([0.6, 0, 0.2], [-1, 0, 0], DOWN, undefined, { angle: 0 })
+    const [x, , z] = quatAxes(g.grasp.quaternion)
+    close(z, [-1, 0, 0])
+    expect(Math.abs(x[2])).toBeCloseTo(1, 6)
+  })
 })
 
 describe("orientAlong", () => {

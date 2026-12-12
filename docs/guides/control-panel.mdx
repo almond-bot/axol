@@ -368,6 +368,7 @@ The toolbar along the top of the 3D view has:
 - In the 3D view, drag the ball on a target to move it where you look. Scroll while you drag to push it away or pull it closer.
 - To move a target along the gripper's axes or turn it, set **Handles** to **Arrows** or **Rings**. The default, **Ball only**, keeps the ball easy to grab.
 - The **Arm** setting under **Move target** picks the arm that the step buttons and **Pick on scene** move.
+- The **Gripper** slider under **Arm** opens or closes that arm's gripper.
 - Drag empty space to orbit, and scroll to zoom.
 - If the target is out of reach, the plan goes to the closest pose it can reach and shows how far off it is.
 - **Reset targets** puts both targets back on the grippers. **Go to rest** moves both arms to the rest pose.
@@ -434,11 +435,19 @@ The **Scene** line under **Layers** says what the scene is doing, such as how ma
 
 1. On the **Arm** tab, choose the arm under **Move target**, then press **Pick on scene**.
 2. Click an object in the 3D view. The target moves to a gripper pose aimed at that point, and the move is planned. The orange preview shows where the arm will go.
-3. Choose how the gripper comes in with **Approach**: **From above**, or **Along surface** (straight at the surface you clicked). The move is planned again.
-4. Choose where it stops with **Stop at**: **10 cm before** the point, or **The point**.
-5. Check the preview, then press **Execute move** or `Space`.
+3. Adjust the pick if you need to. Each change plans the move again.
+4. Check the preview, then press **Execute move** or `Space`.
 
 Press **Stop picking** when you are done.
+
+| Control | What it sets |
+|---|---|
+| **Approach** | How the gripper comes in: **From above**, or **Along surface** (straight at the surface you clicked). |
+| **Stop before the point** | How far short of the point the gripper stops, from 0 to 20 cm. At 0 it goes to the point. |
+| **Angle** | The gripper's turn about its approach, from -90° to 90°. Check **Set** to choose it, then line the fingers up with the object in the orange preview. Leave **Set** off to turn the wrist as little as it can. |
+| **Open gripper to** | How far the gripper opens on the way, from closed to fully open. |
+
+The page remembers these settings.
 
 #### View from a camera
 
