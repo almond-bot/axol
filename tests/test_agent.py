@@ -471,6 +471,7 @@ def _chat(tmp_path: Path, tools: RobotTools, **kw: Any) -> AgentChat:
     keys = AgentKeys(tmp_path / "agent.json", env={})
     keys.save("sk-ant-api03-testkey000000000000")
     kw.setdefault("settings", AgentSettings(tmp_path / "agent-settings.json"))
+    kw.setdefault("reachable", lambda: True)
     return AgentChat(tools, keys=keys, workdir=tmp_path / "work", **kw)
 
 
@@ -1479,3 +1480,108 @@ def test_lining_up_stops_short_and_shows_the_wrist_camera() -> None:
     tools2.look("overhead")
     jpeg, out = tools2.line_up("overhead", 319.5, 179.5, 319.5, 219.5)
     assert jpeg is None and out["wrist_camera"] is None
+
+
+# -- without internet ----------------------------------------------------------------
+
+
+def test_without_internet_a_message_fails_at_once(tmp_path: Path) -> None:
+    made: list[Any] = []
+
+    async def factory(options: Any) -> Any:
+        made.append(options)
+        raise AssertionError("the CLI must not start")
+
+    chat = _chat(
+        tmp_path,
+        RobotTools(lambda: None, None),
+        client_factory=factory,
+        reachable=lambda: False,
+    )
+
+    async def main() -> list[dict[str, Any]]:
+        await chat.send("pick up the cup")
+        await _settle(chat)
+        return list(chat._items)  # noqa: SLF001
+
+    items = asyncio.run(main())
+    assert [i["kind"] for i in items] == ["user", "error"]
+    assert items[1]["text"] == (
+        "The robot can't reach Claude. Check the robot's internet connection."
+    )
+    assert made == [] and not chat.status()["busy"]
+
+
+def test_a_slow_reply_says_once_that_it_waits_and_stop_still_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_agent_sdk import AssistantMessage, TextBlock
+
+    from almond_axol.agent import chat as chat_module
+
+    monkeypatch.setattr(chat_module, "WAIT_NOTE_S", 0.05)
+    release = asyncio.Event()
+
+    async def slow() -> Any:
+        await release.wait()
+        return AssistantMessage(content=[TextBlock("done")], model="m")
+
+    async def factory(options: Any) -> _FakeClient:
+        return _FakeClient(chat, [[slow], [slow]])
+
+    chat = _chat(tmp_path, RobotTools(lambda: None, None), client_factory=factory)
+
+    async def main() -> list[dict[str, Any]]:
+        await chat.send("first")
+        await asyncio.sleep(0.3)
+        release.set()
+        await _settle(chat)
+        release.clear()
+        await chat.send("second")
+        await asyncio.sleep(0.2)
+        stopping = asyncio.create_task(chat.stop())
+        await asyncio.sleep(0.05)
+        release.set()
+        await stopping
+        await _settle(chat)
+        return list(chat._items)  # noqa: SLF001
+
+    items = asyncio.run(main())
+    texts = [(i["kind"], i.get("text")) for i in items]
+    # One note per message, however long the wait.
+    assert texts[:3] == [
+        ("user", "first"),
+        ("note", "Still waiting for Claude…"),
+        ("assistant", "done"),
+    ]
+    assert texts[3:5] == [("user", "second"), ("note", "Still waiting for Claude…")]
+    assert texts[-1] == ("note", "Stopped.")
+
+
+def test_the_api_address_follows_the_base_url() -> None:
+    from almond_axol.agent.chat import api_address
+
+    assert api_address({}) == ("api.anthropic.com", 443)
+    assert api_address({"ANTHROPIC_BASE_URL": "https://proxy.example:8443/v1"}) == (
+        "proxy.example",
+        8443,
+    )
+    assert api_address({"ANTHROPIC_BASE_URL": "http://10.1.2.3"}) == ("10.1.2.3", 80)
+
+
+def test_an_address_that_routes_nowhere_fails_within_the_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from almond_axol.agent import chat as chat_module
+
+    # A port nothing listens on, on this computer: refused at once.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"https://127.0.0.1:{port}")
+    start = time.monotonic()
+    assert chat_module.can_reach_api(timeout=1.0) is False
+    assert time.monotonic() - start < 2.0

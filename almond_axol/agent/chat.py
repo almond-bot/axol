@@ -60,6 +60,12 @@ MAX_TURNS = 80
 # Seconds between checks while driving to a waypoint, and the longest drive.
 NAV_POLL_S = 0.25
 NAV_TIMEOUT_S = 600.0
+# Seconds to open a TLS connection to the API before a message is refused.
+REACH_TIMEOUT_S = 5.0
+# Seconds without a first reply to a message before the chat says it waits.
+WAIT_NOTE_S = 30.0
+API_HOST = "api.anthropic.com"
+NO_INTERNET = "The robot can't reach Claude. Check the robot's internet connection."
 # Images kept in the conversation for the page are at most this wide.
 THUMB_WIDTH = 480
 # The most one move_base call drives (m) and turns (degrees).
@@ -191,6 +197,43 @@ class AgentKeys:
     def forget(self) -> None:
         with contextlib.suppress(FileNotFoundError):
             self._path.unlink()
+
+
+def api_address(env: dict[str, str] | None = None) -> tuple[str, int]:
+    """The API's host and port: ``ANTHROPIC_BASE_URL``'s when set."""
+    from urllib.parse import urlsplit  # noqa: PLC0415
+
+    base = (os.environ if env is None else env).get("ANTHROPIC_BASE_URL")
+    if base:
+        url = urlsplit(base if "://" in base else f"https://{base}")
+        if url.hostname:
+            port = url.port or (80 if url.scheme == "http" else 443)
+            return url.hostname, port
+    return API_HOST, 443
+
+
+def can_reach_api(timeout: float = REACH_TIMEOUT_S) -> bool:
+    """Whether the robot opens a TLS connection to the API within
+    ``timeout`` s. Blocking: run it off the event loop.
+
+    Without internet the CLI retries quietly for minutes, so a message
+    checks this first. A DNS that answers with a local address and routes
+    nothing out fails the connect, and a captive portal fails the
+    certificate check.
+    """
+    import socket  # noqa: PLC0415
+    import ssl  # noqa: PLC0415
+
+    host, port = api_address()
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            if port == 80:
+                return True
+            context = ssl.create_default_context()
+            with context.wrap_socket(raw, server_hostname=host):
+                return True
+    except (OSError, ValueError):
+        return False
 
 
 class AgentSettings:
@@ -355,6 +398,7 @@ class AgentChat:
         has_lidar: Whether the robot has a lidar (``lidar_configured``).
         keys: Where the API key is.
         settings: Where the model and effort are.
+        reachable: Whether the API answers now (blocking; tests pass a fake).
         client_factory: Makes a connected Agent SDK client from options
             (tests pass a fake).
     """
@@ -372,6 +416,7 @@ class AgentChat:
         settings: AgentSettings | None = None,
         client_factory: Callable[[Any], Awaitable[Any]] | None = None,
         workdir: Path | None = None,
+        reachable: Callable[[], bool] = can_reach_api,
     ) -> None:
         self.tools = tools
         self._nav_request = nav_request
@@ -381,6 +426,7 @@ class AgentChat:
         self._has_lidar = has_lidar or (lambda: nav_request is not None)
         self.keys = keys or AgentKeys()
         self.settings = settings or AgentSettings()
+        self._reachable = reachable
         # The model and effort the connected client runs with, and the
         # conversation's session, so a new client can pick it up.
         self._client_settings: dict[str, str] | None = None
@@ -514,7 +560,13 @@ class AgentChat:
     # -- talking to Claude ------------------------------------------------------------
 
     async def _reply(self, text: str) -> None:
+        watch: asyncio.Task[None] | None = None
         try:
+            if not await asyncio.to_thread(self._reachable):
+                self._add("error", text=NO_INTERNET)
+                await self._drop_client()
+                return
+            watch = asyncio.create_task(self._waiting_note())
             settings = self.settings.get()
             if self._client is not None and self._client_settings != settings:
                 # A new model or effort: a new client that picks up this
@@ -526,6 +578,9 @@ class AgentChat:
             client = self._client
             await client.query(text)
             async for message in client.receive_response():
+                if watch is not None:
+                    watch.cancel()
+                    watch = None
                 self._on_message(message)
         except asyncio.CancelledError:
             raise
@@ -534,6 +589,8 @@ class AgentChat:
             self._add("error", text=_problem(exc))
             await self._drop_client()
         finally:
+            if watch is not None:
+                watch.cancel()
             for ids in self._run.tools.values():
                 for i in ids:
                     item = self._items[i - 1] if 0 < i <= len(self._items) else None
@@ -545,6 +602,13 @@ class AgentChat:
             self._stopping = False
             self.tools.resume()
             self._set_busy(False)
+
+    async def _waiting_note(self) -> None:
+        """Say once that the chat still waits, when Claude hasn't answered
+        a message for :data:`WAIT_NOTE_S`."""
+        await asyncio.sleep(WAIT_NOTE_S)
+        if not self._stopping:
+            self._add("note", text="Still waiting for Claude…")
 
     def _on_message(self, message: Any) -> None:
         from claude_agent_sdk import (  # noqa: PLC0415
