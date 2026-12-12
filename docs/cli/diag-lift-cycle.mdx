@@ -6,13 +6,15 @@ description: "Raise the arms for clearance, then cycle Jelly's telescoping lift 
 Tests Jelly's telescoping lift with Axol mounted. The command:
 
 1. Enables the seven arm joints on each selected side and moves both `shoulder_1` joints to the 90° clearance pose.
-2. Runs the number of full **down, then up** cycles you ask for, while the arms hold the clearance pose.
+2. Runs full **down, then up** cycles for 1 hour, while the arms hold the clearance pose. Use `--duration` to change the time, or `--cycles` to run a set number of cycles. When the time is up, the cycle in progress finishes first.
 3. Checks that the lift is fully up and stopped.
 4. Moves `shoulder_1` back to 0° while the other arm joints hold where they are, checks the arm pose and lift state, then disables the arm joints.
 
 It doesn't return the whole arm to its rest pose. It never enables, calibrates, moves or disables the grippers. The arms run on the same controller as [`teleop`](/cli/teleop).
 
 ```bash
+axol diag.lift-cycle
+axol diag.lift-cycle --duration 30
 axol diag.lift-cycle --cycles 3
 axol diag.lift-cycle --cycles 5 --lift-channel can0
 axol diag.lift-cycle --cycles 2 --speed 300
@@ -21,7 +23,8 @@ axol diag.lift-cycle --cycles 1 --no-right --left-channel can0
 
 | Flag | Description |
 |---|---|
-| `--cycles N` | Number of down-and-up cycles. In a terminal, leave it out and the command asks. |
+| `--duration MINUTES` | How long to run (default: 60). `0` runs until you stop it. |
+| `--cycles N` | Run this many down-and-up cycles instead of running for a set time. |
 | `--speed N` | Lift speed limit in encoder counts/s: `0` for full speed, or 250 to 65535. Lower values are rejected so each move finishes within the lift's 60-second safety timeout. |
 | `--lift-channel IFACE` | Lift CAN interface. Default: the chest bus `can_alm_axol_c` if it exists, otherwise the wheel bus `can_alm_axol_b`, as set up by [`can.setup`](/cli/can-setup). |
 | `--left-channel IFACE` / `--right-channel IFACE` | Arm CAN interfaces |
@@ -47,4 +50,4 @@ The wheel motors don't need power. The command opens only the selected arm buses
   Press Ctrl-C, or **Stop** in the diagnostics dashboard, to stop the lift right away. If anything fails, the arms stay enabled at their last pose. Check the lift and arms before you move them again.
 </Warning>
 
-You can also run this from the control panel's [diagnostics dashboard](/guides/diagnostics-dashboard) under **Diagnostics → Lift cycle**, where the number of cycles is a required field.
+You can also run this from the control panel's [diagnostics dashboard](/guides/diagnostics-dashboard) under **Diagnostics → Lift cycle**.

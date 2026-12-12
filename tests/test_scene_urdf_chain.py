@@ -51,8 +51,9 @@ def test_parcel_jelly_overhead_camera_looks_ahead_and_down() -> None:
 @pytest.mark.parametrize("jelly", ["standard", "parcel"])
 def test_the_head_camera_sits_where_the_tape_put_it(jelly: str) -> None:
     """Floor to the head camera's lenses on a parcel Jelly, by tape: 1385 mm
-    at 100 % and 885 mm at 25 %. Both Jellys share the lift, so the camera
-    sits the same height above each one's lift column."""
+    at 100 % and 885 mm at 25 %. Both Jellys share the lift; Jelly's model
+    (export 18, its stroke measured at the mount plate) puts the camera
+    within about 1 cm of that."""
     name = "axol_parcel_jelly.urdf" if jelly == "parcel" else "axol_jelly.urdf"
     chain = UrdfChain.load(URDF_DIR / name)
     travel = lift_travel(URDF_DIR / name)
@@ -64,7 +65,9 @@ def test_the_head_camera_sits_where_the_tape_put_it(jelly: str) -> None:
     if jelly == "parcel":
         assert camera(1.0) == pytest.approx(1.385, abs=0.002)
         assert camera(0.25) == pytest.approx(0.885, abs=0.002)
-    # The torso rides the lift the same way on both: 667 mm from 0 to 100 %.
-    assert camera(1.0) - camera(0.25) == pytest.approx(0.75 * 0.667, abs=1e-6)
+    assert camera(1.0) == pytest.approx(1.385, abs=0.012)
+    # From 0 to 100 %: 667 mm measured on the parcel Jelly, 672 mm on Jelly.
+    full = {"parcel": 0.667, "standard": 0.672}[jelly]
+    assert camera(1.0) - camera(0.25) == pytest.approx(0.75 * full, abs=1e-6)
     # The torso root stays the world origin with every body joint at zero.
     np.testing.assert_allclose(chain.world("root")[:3, 3], 0.0, atol=1e-9)

@@ -694,19 +694,19 @@ class OdometryTest(unittest.TestCase):
             self.assertAlmostEqual(got[2], turn * wz / s, delta=1e-3)
 
     def test_lift_speed_in_metres_per_second(self) -> None:
-        # Full jog speed (650 counts/s over ~11900 counts of 667 mm travel)
-        # is ~36 mm/s at the arms; slower jogs scale with the counts, and the
+        # Full jog speed (650 counts/s over ~11900 counts of 672 mm travel)
+        # is ~37 mm/s at the arms; slower jogs scale with the counts, and the
         # firmware runs no faster than full speed.
         def lift(counts: int) -> str:
             cfg = JellyConfig(lift_speed=counts)
             return jelly_metadata(drive_settings(cfg))["lift_speed_m_s"]
 
-        self.assertEqual(lift(650), "0.0364")
-        self.assertEqual(lift(325), "0.0182")
-        self.assertEqual(lift(2000), "0.0364")
+        self.assertEqual(lift(650), "0.0367")
+        self.assertEqual(lift(325), "0.0184")
+        self.assertEqual(lift(2000), "0.0367")
         self.assertEqual(lift(0), "0.0000")
         self.assertEqual(
-            jelly_metadata(drive_settings(JellyConfig()))["lift_speed_m_s"], "0.0364"
+            jelly_metadata(drive_settings(JellyConfig()))["lift_speed_m_s"], "0.0367"
         )
 
     def _drive(
@@ -791,7 +791,7 @@ class OdometryTest(unittest.TestCase):
             x, y, z = tree.joints[f"wheel_{i}"].origin[:3, 3]
             self.assertAlmostEqual(abs(x), WHEEL_HALF_SPACING_M, places=3)
             self.assertAlmostEqual(abs(y), WHEEL_HALF_SPACING_M, places=3)
-            self.assertAlmostEqual(z + 0.0001, WHEEL_RADIUS_M, places=4)
+            self.assertAlmostEqual(z, WHEEL_RADIUS_M, places=3)
 
 
 class RingTest(unittest.TestCase):
@@ -1487,6 +1487,21 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(results["/head/imu"].status, "PASS")
         self.assertIn("200 Hz", results["/head/imu"].detail)
 
+    def test_episode_metadata_adds_to_the_session_pairs(self) -> None:
+        self.session.config["episode_metadata"] = {"site": "lab-2", "object": "cup"}
+        self.session.start("task")
+        self._record(time.perf_counter())
+        time.sleep(0.05)
+        self.session.stop_capture()
+        self.session.save(None, {}, {"object": "mug", "note": "dropped once"})
+        path = self.root / "episode_000000.mcap"
+        with path.open("rb") as f:
+            metadata = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+        self.assertEqual(
+            metadata["custom"],
+            {"site": "lab-2", "object": "mug", "note": "dropped once"},
+        )
+
     def test_jelly_drive_settings_are_recorded(self) -> None:
         self.session.config["jelly_drive"] = drive_settings(
             JellyConfig(max_speed=10.0, imu=True)
@@ -1507,7 +1522,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(jelly["lift_controller_timeout_s"], "0.3")
         self.assertEqual(jelly["full_speed_m_s"], "0.8980")
         self.assertEqual(jelly["full_turn_rad_s"], "2.0807")
-        self.assertEqual(jelly["lift_speed_m_s"], "0.0364")
+        self.assertEqual(jelly["lift_speed_m_s"], "0.0367")
 
     def test_renamed_topics_are_written_and_checked(self) -> None:
         self.session.topic_names = {
@@ -2716,6 +2731,50 @@ class JointOffsetEpisodeTest(unittest.TestCase):
             meta = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
         self.assertEqual(json.loads(meta["calibration"]["joint_offsets_rad"]), offsets)
 
+    def test_offsets_move_the_commands_and_the_target_too(self) -> None:
+        from almond_axol.camera_calibration.file import write
+
+        left = self.scene.arm_joints["left"]
+        right = self.scene.arm_joints["right"]
+        offsets = {left[1]: 0.02, right[4]: -0.03}
+        write(
+            _calibration_doc(self.scene, joint_offsets_rad=offsets),
+            Path(self._tmp.name) / "camera_calibration.json",
+        )
+        self._record_and_check(set(self.readers))
+        path = self.root / "episode_000000.mcap"
+        commands, targets = [], []
+        for msg in read_ros2_messages(str(path)):
+            if msg.channel.topic == "/joint_command":
+                commands.append(msg.ros_msg)
+            elif msg.channel.topic == "/ee_target/left":
+                targets.append(msg.ros_msg)
+        self.assertTrue(commands)
+        # Every command in SessionTest._record is 0.05: the arm joints with an
+        # offset get it added, the rest and the grippers are as sent.
+        for command in commands:
+            q = dict(zip(command.name, command.position, strict=True))
+            self.assertAlmostEqual(q[left[1]], 0.05 + 0.02, places=9)
+            self.assertAlmostEqual(q[right[4]], 0.05 - 0.03, places=9)
+            self.assertAlmostEqual(q[left[0]], 0.05, places=9)
+            self.assertAlmostEqual(q["left_gripper"], 0.05, places=9)
+        # The commanded end effector follows the corrected command.
+        q = dict(zip(commands[0].name, commands[0].position, strict=True))
+        tool = self.scene.tree.fk(
+            self.scene.ee_base(),
+            self.scene.ee_links()["left"],
+            {n: q[n] for n in left},
+        )
+        tools = {m: t for m, _, t in self.scene.tool_frames()}
+        tip = tool @ tools.get(self.scene.ee_links()["left"], np.eye(4))
+        position = targets[0].pose.position
+        np.testing.assert_allclose(
+            [position.x, position.y, position.z], tip[:3, 3], atol=1e-6
+        )
+        with path.open("rb") as f:
+            meta = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+        self.assertEqual(meta["recording"]["format_version"], "2")
+
     def test_without_a_file_nothing_is_added(self) -> None:
         self._record_and_check(set(self.readers))
         with (self.root / "episode_000000.mcap").open("rb") as f:
@@ -2904,8 +2963,8 @@ class SyntheticCalibrationTest(unittest.TestCase):
         self.assertTrue(calibration.joint_offsets)
         self.assertLessEqual(set(calibration.joint_offsets), arm)
         self.assertIn("board", doc)
-        # The arm accuracy, per arm at its tool point, measured with no limit.
-        self.assertEqual(calibration.arm_accuracy, "MEASURED")
+        # The arm accuracy, per arm at its tool point, judged at the defaults.
+        self.assertEqual(calibration.arm_accuracy, "PASS")
         results = calibration.arm_accuracy_block["results"]
         self.assertEqual(set(results), {"left", "right"})
         self.assertEqual(results["left"]["measurement_point"], "left_tcp")
@@ -2930,6 +2989,21 @@ class EpisodeMetadataTest(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 parse_episode_metadata(bad)
             self.assertIn(message, str(ctx.exception))
+
+    def test_episode_notes(self) -> None:
+        from almond_axol.recording.mcap.custom_metadata import episode_notes
+
+        self.assertEqual(episode_notes(""), {})
+        self.assertEqual(
+            episode_notes("object=mug, lighting=dim"),
+            {"object": "mug", "lighting": "dim"},
+        )
+        # Anything that isn't pairs is kept whole as a note.
+        self.assertEqual(
+            episode_notes(" dropped the mug once, then=fine "),
+            {"note": "dropped the mug once, then=fine"},
+        )
+        self.assertEqual(len(episode_notes("x" * 5000)["note"]), 1000)
 
     def test_setup_refuses_bad_pairs(self) -> None:
         from almond_axol.cli.collect_data import CollectDataConfig, mcap_setup_problem

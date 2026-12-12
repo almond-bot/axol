@@ -28,6 +28,8 @@ import {
   previewStep,
   recordingCameraCount,
   runFieldVisible,
+  fieldShown,
+  shownFields,
   saveLocalHardwareProfile,
   saveOpSettings,
   serverHttpBase,
@@ -207,6 +209,38 @@ describe("supervisor pure helpers", () => {
       repo_id: "org/data",
       sim: true,
     })
+  })
+
+  it("doesn't send a value staged in a field that is hidden again", () => {
+    const mode: SchemaField = {
+      kind: "field",
+      key: "pass_limits",
+      label: "Pass limits",
+      type: "select",
+      default: "Standard",
+      options: ["Standard", "Custom"],
+      required: false,
+    }
+    const limit: SchemaField = {
+      kind: "field",
+      key: "checks.max_cad_mm",
+      label: "Distance from CAD (mm)",
+      type: "number",
+      default: 25,
+      required: false,
+      showWhen: { key: "pass_limits", equals: "Custom" },
+    }
+    const fields = [mode, limit]
+    const custom = { pass_limits: "Custom", "checks.max_cad_mm": 35 }
+    expect(shownFields(fields, custom).map((f) => f.key)).toEqual([
+      "pass_limits",
+      "checks.max_cad_mm",
+    ])
+    expect(computeArgs(shownFields(fields, custom), custom)).toEqual(custom)
+    // Switched back to Standard: the typed 35 stays staged but isn't sent.
+    const back = { ...custom, pass_limits: "Standard" }
+    expect(computeArgs(shownFields(fields, back), back)).toEqual({})
+    expect(fieldShown(limit, fields, {})).toBe(false)
   })
 
   it("derives operation metadata and robot-free flags", () => {

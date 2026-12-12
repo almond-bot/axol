@@ -311,6 +311,7 @@ def _collect_dagger() -> type:
 # The Calibrate cameras card's size fields, shown only for a board of
 # another size (the web form's showWhen).
 _OTHER_BOARD = {"key": "board.size", "equals": "Other size"}
+_CUSTOM_LIMITS = {"key": "pass_limits", "equals": "Custom"}
 
 
 def _calibration_cameras() -> type:
@@ -628,24 +629,28 @@ COMMANDS: dict[str, CommandDef] = {
         ),
     ),
     # -- Diagnostics ----------------------------------------------------------
-    "diag.rom-enable": CommandDef(
-        "diag.rom-enable",
-        "diag.rom-enable",
-        "ROM enable",
-        "Sweep every joint through its full range of motion for two hours, and record "
-        "telemetry for the dashboard.",
+    "diag.arm-cycle": CommandDef(
+        "diag.arm-cycle",
+        "diag.arm-cycle",
+        "Arm cycle",
+        "Sweep every joint through its full range of motion in a loop, for 1 hour by "
+        "default, and record telemetry for the dashboard. Streams every camera during "
+        "the test and reports any camera that stops.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..diagnostics.rom.enable"),
         requires_hardware=True,
         drives_motors=True,
         section="test",
+        # The camera check streams every camera for the whole run, so camera
+        # preview, detection and service restarts wait until it exits.
+        uses_cameras=True,
     ),
-    "diag.rom-disable": CommandDef(
-        "diag.rom-disable",
-        "diag.rom-disable",
-        "ROM disable",
-        "Open the grippers left clamped by the ROM test and power down.",
+    "diag.arm-cycle-release": CommandDef(
+        "diag.arm-cycle-release",
+        "diag.arm-cycle-release",
+        "Release arm cycle grip",
+        "Open the grippers left closed by the arm cycle, and turn the arms off.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..diagnostics.rom.disable"),
@@ -659,12 +664,25 @@ COMMANDS: dict[str, CommandDef] = {
         "diag.lift-cycle",
         "Lift cycle",
         "Raise each arm's first shoulder joint for clearance, then run the lift down "
-        "and up for the number of cycles you set.",
+        "and up in a loop, for 1 hour by default.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..diagnostics.lift.cycle"),
         requires_hardware=True,
         drives_motors=True,
+        hardware_profiles=("axol",),
+        section="test",
+    ),
+    "diag.base-cycle": CommandDef(
+        "diag.base-cycle",
+        "diag.base-cycle",
+        "Base cycle",
+        "Drive Jelly up to 0.5 m in each direction, turn it both ways and run the "
+        "lift up and down in a loop, for 1 hour by default.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..diagnostics.base.cycle"),
+        requires_hardware=True,
         hardware_profiles=("axol",),
         section="test",
     ),
@@ -928,6 +946,56 @@ COMMANDS: dict[str, CommandDef] = {
                 "label": "Marker size (mm)",
                 "help": "One marker's side, measured on the board.",
                 "showWhen": _OTHER_BOARD,
+            },
+            # Form-only: shows the limits below. The command never sees it.
+            "pass_limits": {
+                "formOnly": True,
+                "type": "select",
+                "label": "Pass limits",
+                "help": "Standard uses Almond's limits. Custom changes them for "
+                "this run, and the result lists every limit you changed.",
+                "options": ["Standard", "Custom"],
+                "default": "Standard",
+            },
+            "checks.max_cad_mm": {
+                "label": "Distance from CAD (mm)",
+                "help": "How far each camera may sit from its place in the robot "
+                "model.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.max_cad_deg": {
+                "label": "Angle from CAD (degrees)",
+                "help": "How far each camera may turn from its angle in the robot "
+                "model.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.arm_translation_rmse_mm": {
+                "label": "Arm accuracy (mm)",
+                "help": "How far each arm's tool point may be, on average, from "
+                "where the head camera sees it.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.arm_rotation_rmse_deg": {
+                "label": "Arm accuracy (degrees)",
+                "help": "How far each arm's tool point may turn, on average, from "
+                "what the head camera sees.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.max_joint_offset_deg": {
+                "label": "Joint offset (degrees)",
+                "help": "The largest zero offset allowed on any arm joint. More "
+                "than this means the joint needs zeroing again.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.median_px": {
+                "label": "Reprojection median (px)",
+                "help": "The typical error of each camera's view of the board.",
+                "showWhen": _CUSTOM_LIMITS,
+            },
+            "checks.p95_px": {
+                "label": "Reprojection p95 (px)",
+                "help": "The error that 95% of board corners stay under.",
+                "showWhen": _CUSTOM_LIMITS,
             },
             "web_prompts": {},
         },

@@ -549,8 +549,16 @@ class McapSession:
     def frame_count(self) -> int:
         return self.episode.frame_count() if self.episode is not None else 0
 
-    def save(self, outcome: str | None, info: dict[str, Any]) -> int:
-        """Finish the open episode's file; returns the saved episode count."""
+    def save(
+        self,
+        outcome: str | None,
+        info: dict[str, Any],
+        custom: dict[str, str] | None = None,
+    ) -> int:
+        """Finish the open episode's file; returns the saved episode count.
+
+        ``custom``: this episode's own ``custom`` pairs, over the session's.
+        """
         self.stop_capture()
         episode = self.episode
         if episode is None:
@@ -560,7 +568,7 @@ class McapSession:
             raise RuntimeError(f"camera capture failed ({self.capture_error})")
         try:
             episode.flush()
-            path = episode.finish(self._metadata(episode, outcome, info))
+            path = episode.finish(self._metadata(episode, outcome, info, custom))
         except BaseException:
             episode.discard()
             self.episode = None
@@ -591,7 +599,11 @@ class McapSession:
     # -- metadata ----------------------------------------------------------
 
     def _metadata(
-        self, episode: EpisodeRecording, outcome: str | None, info: dict[str, Any]
+        self,
+        episode: EpisodeRecording,
+        outcome: str | None,
+        info: dict[str, Any],
+        episode_custom: dict[str, str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         config = self.config
         scene = self.scene
@@ -604,6 +616,7 @@ class McapSession:
             for begin, end in self._pauses
         )
         custom = {str(k): v for k, v in (config.get("episode_metadata") or {}).items()}
+        custom.update({str(k): v for k, v in (episode_custom or {}).items()})
         episode_meta = {
             "index": self.episode_index,
             "uuid": self.episode_uuid,
@@ -916,7 +929,11 @@ def _mcap_recorder_main(conn: Any, error_conn: Any, config: dict[str, Any]) -> N
                 elif kind == "frame_count":
                     conn.send(("frame_count", session.frame_count()))
                 elif kind == "save_episode":
-                    count = session.save(msg[1], msg[2] if len(msg) > 2 else {})
+                    count = session.save(
+                        msg[1],
+                        msg[2] if len(msg) > 2 else {},
+                        msg[3] if len(msg) > 3 else None,
+                    )
                     conn.send(("saved", count))
                 elif kind == "cancel_episode":
                     session.cancel()
@@ -961,6 +978,7 @@ class McapRecorderProcess:
         self._lock = threading.Lock()
         self._capture_error: str | None = None
         self._outcome: str | None = None
+        self._episode_custom: dict[str, str] = {}
         self._closed = False
         self._joint_samples = 0
         ctx = multiprocessing.get_context("spawn")
@@ -1114,9 +1132,16 @@ class McapRecorderProcess:
         """How the take ended (``success`` or ``failure``), for its metadata."""
         self._outcome = outcome
 
+    def set_episode_metadata(self, pairs: dict[str, str]) -> None:
+        """The next saved episode's own ``custom`` pairs, over the session's."""
+        self._episode_custom = {str(k): str(v) for k, v in pairs.items()}
+
     def save_episode(self, info: dict[str, Any] | None = None) -> None:
+        custom, self._episode_custom = self._episode_custom, {}
         reply = self._command(
-            ("save_episode", self._outcome, dict(info or {})), "saved", _SAVE_TIMEOUT_S
+            ("save_episode", self._outcome, dict(info or {}), custom),
+            "saved",
+            _SAVE_TIMEOUT_S,
         )
         self._episode_count = int(reply[1])
 

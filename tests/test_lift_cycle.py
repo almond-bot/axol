@@ -227,9 +227,10 @@ def _interrupt_context():
     yield asyncio.Event()
 
 
-def _args(cycles: int = 2) -> SimpleNamespace:
+def _args(cycles: int | None = 2, duration: float = 60.0) -> SimpleNamespace:
     return SimpleNamespace(
         cycles=cycles,
+        duration=duration,
         lift_channel=CAN_CHEST,
         speed=0,
         no_left=False,
@@ -307,7 +308,7 @@ class LiftCycleHelpersTest(unittest.TestCase):
 
     def test_parser_lift_channel_defaults_to_the_pinned_lift_bus(self) -> None:
         parser = argparse.ArgumentParser()
-        cycle._add_arguments(parser, cycles_required=False)
+        cycle._add_arguments(parser)
 
         args = parser.parse_args(["--cycles", "3"])
 
@@ -321,24 +322,28 @@ class LiftCycleHelpersTest(unittest.TestCase):
 
     def test_parser_has_no_gripper_control_surface(self) -> None:
         parser = argparse.ArgumentParser()
-        cycle._add_arguments(parser, cycles_required=False)
+        cycle._add_arguments(parser)
 
         args = parser.parse_args(["--cycles", "1"])
 
         self.assertFalse(hasattr(args, "has_gripper"))
         self.assertNotIn("gripper", parser.format_help().lower())
 
-    def test_terminal_can_prompt_for_cycle_count(self) -> None:
-        with (
-            patch.object(cycle.sys.stdin, "isatty", return_value=True),
-            patch("builtins.input", side_effect=["zero", "4"]),
-            patch("builtins.print"),
-        ):
-            self.assertEqual(cycle._resolve_cycles(None), 4)
+    def test_duration_defaults_to_one_hour(self) -> None:
+        parser = argparse.ArgumentParser()
+        cycle._add_arguments(parser)
+        args = parser.parse_args([])
+        self.assertEqual(args.duration, 60.0)
+        self.assertIsNone(args.cycles)
+        self.assertEqual(cycle._resolve_limits(args.cycles, args.duration), (0, 3600.0))
+        self.assertEqual(cycle._resolve_limits(4, 60.0), (4, 3600.0))
+        self.assertEqual(cycle._resolve_limits(None, 0.0), (0, 0.0))
 
     def test_cycle_count_must_be_positive(self) -> None:
         with self.assertRaisesRegex(SystemExit, "greater than zero"):
-            cycle._resolve_cycles(0)
+            cycle._resolve_limits(0, 60.0)
+        with self.assertRaisesRegex(SystemExit, "negative"):
+            cycle._resolve_limits(None, -1.0)
 
     def test_cycle_speed_rejects_values_that_cannot_finish_full_travel(self) -> None:
         self.assertEqual(cycle._speed_value("0"), 0)
@@ -721,7 +726,8 @@ class LiftCycleSequenceTest(unittest.IsolatedAsyncioTestCase):
         *,
         initial: LiftStatus,
         move_side_effect,  # noqa: ANN001
-        cycles: int = 2,
+        cycles: int | None = 2,
+        duration: float = 60.0,
         disconnect_side_effect=None,  # noqa: ANN001
         stdout: io.StringIO | None = None,
     ):
@@ -791,7 +797,7 @@ class LiftCycleSequenceTest(unittest.IsolatedAsyncioTestCase):
             patch.object(cycle, "_verify_arm_targets", AsyncMock()),
             contextlib.redirect_stdout(output),
         ):
-            await cycle._run(_args(cycles))
+            await cycle._run(_args(cycles, duration))
 
         assert fake_axol is not None
         return events, move, ramp_mock, fake_axol
@@ -837,6 +843,29 @@ class LiftCycleSequenceTest(unittest.IsolatedAsyncioTestCase):
         # A verified disable already tore the core down; nothing to detach.
         self.assertNotIn("arms.detach", events)
         self.assertEqual(events[-1], "lift.close")
+
+    async def test_duration_stops_after_the_cycle_in_progress(self) -> None:
+        async def slow_move(  # noqa: ANN001
+            lift, target, speed, interrupted, label, safety_check
+        ):
+            del speed, interrupted, label
+            await safety_check()
+            await asyncio.sleep(0.02)
+            lift.status = _status(target)
+            lift.last_status_monotonic = time.monotonic()
+            return lift.status
+
+        stdout = io.StringIO()
+        _, move, _, _ = await self._run_with_fakes(
+            initial=_status(1000),
+            move_side_effect=slow_move,
+            cycles=None,
+            duration=0.03 / 60.0,  # 30 ms: one down/up cycle takes ~40 ms
+            stdout=stdout,
+        )
+
+        self.assertEqual([item.args[1] for item in move.await_args_list], [0, 1000])
+        self.assertIn("PASS — 1 complete", stdout.getvalue())
 
     async def test_pass_is_withheld_when_final_cleanup_cannot_be_verified(
         self,

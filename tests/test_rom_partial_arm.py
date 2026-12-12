@@ -1,7 +1,7 @@
 """ROM soak on a partial bench arm: only the selected joints need to be there.
 
 A single-channel adapter with just a wrist assembly (wrist_2, wrist_3, gripper)
-on the bus must be able to run ``diag.rom-enable --joints wrist_2,wrist_3,gripper``.
+on the bus must be able to run ``diag.arm-cycle --joints wrist_2,wrist_3,gripper``.
 The pieces that make that work: the pre-flight presence probe and its
 decision rule, an ``AxolArm`` restricted to the motors actually present, and
 an ``Axol`` that configures/feeds only those motors (the core slots them by

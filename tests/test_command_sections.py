@@ -56,8 +56,9 @@ class DiagnosticsSectionsTest(unittest.TestCase):
         self.assertEqual(
             by_section["test"],
             {
-                "diag.rom-enable",
+                "diag.arm-cycle",
                 "diag.lift-cycle",
+                "diag.base-cycle",
                 "diag.zed-cable",
                 "motor.burn-in",
                 "calibration.cameras",
@@ -66,7 +67,7 @@ class DiagnosticsSectionsTest(unittest.TestCase):
         self.assertEqual(
             by_section["helper"],
             {
-                "diag.rom-disable",
+                "diag.arm-cycle-release",
                 "lift.home",
                 "lift.goto",
                 "lift.update",

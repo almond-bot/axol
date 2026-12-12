@@ -93,10 +93,10 @@ def test_urdf_chain_matches_mujoco_on_the_arms() -> None:
 def test_poser_uses_the_floor_and_follows_lift_and_arms() -> None:
     poser = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE))
     assert poser.base == "floor"
-    assert poser.travel == pytest.approx(0.3335)
+    assert poser.travel == pytest.approx(0.336)
     up = poser.base_from("head_camera_left_optical", lift_raised=1.0)
     down = poser.base_from("head_camera_left_optical", lift_raised=0.0)
-    assert up[2, 3] - down[2, 3] == pytest.approx(0.667, abs=1e-6)
+    assert up[2, 3] - down[2, 3] == pytest.approx(0.672, abs=1e-6)
     np.testing.assert_allclose(poser.base_from("head_camera_left_optical"), up)
     assert not poser.is_static("head_camera_left_optical")  # rides the lift
     wrist0 = poser.base_from("left_wrist_camera_optical")

@@ -29,10 +29,10 @@ Every bus is optional. `can.setup` configures whatever it finds.
 
 | Interface | Device | Adapter |
 |-----------|--------|---------|
-| `can_alm_axol_l` | Left arm | Axol Hub, channel 0 |
-| `can_alm_axol_r` | Right arm | Axol Hub, channel 1 |
-| `can_alm_axol_b` | Jelly wheel motors, and the lift when it shares this bus | Single-channel adapter, or a CAN interface on the computer |
-| `can_alm_axol_c` | Jelly lift controller on a separate bus | Single-channel adapter, or a CAN interface on the computer |
+| `can_alm_axol_l` | Left arm | Axol Hub or Almond CAN Hub rev 2, channel 0 |
+| `can_alm_axol_r` | Right arm | Axol Hub or Almond CAN Hub rev 2, channel 1 |
+| `can_alm_axol_b` | Jelly wheel motors, and the lift when it shares this bus | Single-channel adapter, the **Jelly** port of an Almond CAN Hub rev 2, or a CAN interface on the computer |
+| `can_alm_axol_c` | Jelly lift controller on a separate bus | Single-channel adapter, the **Jelly** port of an Almond CAN Hub rev 2, or a CAN interface on the computer |
 | `can_mantis_l` | Left Mantis gripper | Mantis Hub, channel 0 |
 | `can_mantis_r` | Right Mantis gripper | Mantis Hub, channel 1 |
 
@@ -87,6 +87,16 @@ When Jelly doesn't answer on a USB CAN adapter, `can.setup` looks for it on the 
 
 On an Advantech MIC-742 or MIC-743, the CAN ports are switched off when the computer starts. `can.setup` switches them on, and the startup script switches them on again at every boot. Wire each port to the pins in Advantech's CANBUS connector pinout, with H to H and L to L.
 
+## Almond CAN Hub rev 2
+
+The Almond CAN Hub rev 2 has four channels on one USB port:
+
+- Channels 0 and 1 are the arm buses, the same as on the Axol Hub.
+- Channel 2 is not used. `can.setup` leaves it under its kernel name.
+- Channel 3 is the **Jelly** port. `can.setup` probes it like a single-channel adapter and names it `can_alm_axol_b` or `can_alm_axol_c`.
+
+If the **Jelly** port and a separate single-channel adapter both answer for the same Jelly bus, the **Jelly** port gets the name. To run the hub over Ethernet instead of USB, see [`can.ethernet`](/cli/can-ethernet). While that bridge is set up, `can.setup` skips the buses it carries.
+
 ## Jelly lift wiring
 
 Jelly's lift controller can be wired in either of two ways:
@@ -133,4 +143,4 @@ When motor power is cut mid-motion, the commands that were in flight stay queued
 
 To clear the queue from a manual `axol serve` or `axol teleop`, the computer needs the permissions that [`axol provision`](/cli/provision) installs. Without them the old commands stay queued until you unplug and replug the hub.
 
-Every arm bring-up updates the Axol Hub to the firmware that ships with `axol`. See [`hub.flash`](/cli/hub-flash).
+Every arm bring-up updates the Axol Hub or the Almond CAN Hub rev 2 to the firmware that ships with `axol`. See [`hub.flash`](/cli/hub-flash).

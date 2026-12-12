@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -309,3 +310,47 @@ def test_runner_shutdown_calls_blocking_stop(monkeypatch) -> None:
         assert called == [True]
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("op_id", ["teleop", "collect-data"])
+def test_stop_asks_about_the_arms_for_teleop_and_data_collection(
+    monkeypatch, op_id: str
+) -> None:
+    # Stopping teleop or data collection with the arms away from rest asks
+    # the operator first; the choice reaches the op's teardown.
+    from almond_axol.teleop import shutdown
+
+    monkeypatch.setattr(runner.threading, "Thread", _Thread)
+    operation = runner.OperationRunner()
+    session = Session(op_id, {})
+    session.status = "running"
+    operation._session = session
+    operation._stop_event = threading.Event()
+    shutdown.register_arms_probe(lambda: True)
+    try:
+        assert operation.arms_need_stop_choice()
+        operation.stop("hold")
+        assert shutdown.take_stop_choice() == "hold"
+        assert any("motors stay on" in line for line in session.log)
+    finally:
+        shutdown.register_arms_probe(None)
+        shutdown.request_stop_choice(None)
+
+
+def test_stop_does_not_ask_about_the_arms_for_other_operations(monkeypatch) -> None:
+    from almond_axol.teleop import shutdown
+
+    monkeypatch.setattr(runner.threading, "Thread", _Thread)
+    operation = runner.OperationRunner()
+    session = Session("run-policy", {})
+    session.status = "running"
+    operation._session = session
+    operation._stop_event = threading.Event()
+    shutdown.register_arms_probe(lambda: True)
+    try:
+        assert not operation.arms_need_stop_choice()
+        operation.stop("hold")
+        assert shutdown.take_stop_choice() == "rest"
+    finally:
+        shutdown.register_arms_probe(None)
+        shutdown.request_stop_choice(None)

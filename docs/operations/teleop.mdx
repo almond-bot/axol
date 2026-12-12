@@ -236,7 +236,7 @@ In box mode, the squeeze does rumble. As you close the grip width onto a box, th
 
 ### Starting
 
-Teleop, data collection, DAgger, run policy and replay refuse to start while `shoulder_1`, `shoulder_2` or `elbow` on either arm is more than 25° from zero (the pose the arms settle into when the motors are off). `shoulder_3` and the wrist joints can start anywhere. The error names each joint that is out of range. Move the arms back by hand, for example under `axol gravity-comp`, then start again.
+Teleop, data collection, DAgger, run policy and replay refuse to start while `shoulder_1`, `shoulder_2` or `elbow` on either arm is more than 25° from zero (the pose the arms settle into when the motors are off). `shoulder_3` and the wrist joints can start anywhere. The error names each joint that is out of range. The motors stay on and hold the arms where they are. Start [Gravity compensation](/operations/gravity-comp), guide the arms down by hand, then start again.
 
 Once the check passes, the arms move to zero and then out to the rest pose. `collect-dagger --start_from_current_pose` skips this check unless `--home_on_start` is also set.
 
@@ -273,13 +273,13 @@ Re-entering VR doesn't move the arms. Press both grips to re-engage, and trackin
 When you press **Stop** in the control panel or `Ctrl+C` on the CLI, the arms return to the rest pose. With **Park to zero on stop** on (`--teleop.park_to_zero`, the default), they then move to zero and hang straight down, holding their grasp. Only then do the motors turn off, so the arms don't drop.
 
 - Each move is guarded like a return to rest. The move to rest can take up to 6 s and the move to zero up to 10 s.
-- If a move times out or hits something, the motors turn off where the arms are.
-- Press `Ctrl+C` again to stop the park where it is.
+- If a move times out or hits something, the arms stop and hold where they are. The motors stay on, so the arms don't drop. Start [Gravity compensation](/operations/gravity-comp) to guide them down by hand.
+- Press `Ctrl+C` again to stop the park. The arms hold where they are in the same way.
 - Axol skips the park in `--sim`, while the arms are limp in a contact hold, and when the IK planner or the CAN feedback has failed.
 
 Turn off **Park to zero on stop** to stop at the rest pose.
 
-If the arms are not at rest when you press **Stop** in the control panel, it asks what they should do:
+If the arms are not at rest when you press **Stop** in the control panel, it asks what they should do. Data collection asks the same question.
 
 | Choice | What happens |
 |---|---|
@@ -287,7 +287,7 @@ If the arms are not at rest when you press **Stop** in the control panel, it ask
 | **Hold position** | The arms stay where they are and the motors stay on. |
 | **Gravity comp** | The arms stay where they are, then [Gravity compensation](/operations/gravity-comp) starts so you can move them by hand. |
 
-Press **Keep running** to go back to teleop. `Ctrl+C` on the CLI always parks the arms.
+Press **Keep running** to go back to the operation. `Ctrl+C` on the CLI always parks the arms.
 
 ### Driving Jelly
 

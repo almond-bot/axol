@@ -39,6 +39,8 @@ def test_remote_startup_uses_selected_rest_pose_and_waits_before_connect(
     config.robot_config.action_space = "cartesian"
     config.robot_config.cartesian_controller = backend
     config.teleop_config.kinematics_config.backend = backend
+    # The version the (mocked) teleop resolved for its IK.
+    config.teleop_config.kinematics_config.robot_model = "mobile"
     config.teleop_config.vr_teleop_config.rest_pose_left = [0.1] * 7
     config.teleop_config.vr_teleop_config.rest_pose_right = [-0.2] * 7
     events = []
@@ -96,6 +98,8 @@ def test_remote_startup_uses_selected_rest_pose_and_waits_before_connect(
     robot_constructor.assert_called_once_with(
         config.robot_config, **({"mink_solve_hz": fps} if backend == "mink" else {})
     )
+    # The arms clip to the same version's joint limits as the IK.
+    assert config.robot_config.axol_config.robot_model == "mobile"
     construct.assert_called_once_with(
         rest_pose_left=[0.1] * 7,
         rest_pose_right=[-0.2] * 7,

@@ -135,3 +135,30 @@ def test_fastapi_read_only_routes_without_hardware(tmp_path: Path) -> None:
         )
         assert client.get("/some/client/route").text == "<html>app</html>"
         assert client.get("/api/not-real").status_code == 404
+
+
+def _battery_threads() -> set[object]:
+    import threading
+
+    return {t for t in threading.enumerate() if t.name == "axol-battery-link"}
+
+
+def test_battery_link_runs_only_while_the_app_is_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from almond_axol.robot.battery_packs import PackPairing
+
+    monkeypatch.setattr(
+        PackPairing, "default_path", staticmethod(lambda: tmp_path / "packs.json")
+    )
+    before = _battery_threads()
+    app = app_module.create_app()
+    # Building the app (as tests do) leaves no battery thread behind.
+    assert _battery_threads() == before
+    with TestClient(app) as client:
+        started = _battery_threads() - before
+        assert len(started) == 1
+        assert client.get("/api/battery/status").json()["paired"] is False
+    (thread,) = started
+    thread.join(5.0)  # type: ignore[attr-defined]
+    assert not thread.is_alive()  # type: ignore[attr-defined]

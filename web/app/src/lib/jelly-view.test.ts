@@ -1,7 +1,24 @@
 import { describe, expect, it } from "vitest"
 
-import { batteryLevel, batteryText, batteryTooltip, formatAge, jellyBattery } from "./jelly-view"
-import type { JellyBattery, JellyStatus } from "./supervisor"
+import {
+  batteryLevel,
+  batteryPackSummary,
+  batteryText,
+  batteryTooltip,
+  findStepText,
+  formatAge,
+  jellyBattery,
+  packLabel,
+  packsBattery,
+  packsRowText,
+} from "./jelly-view"
+import type {
+  BatteryPack,
+  BatteryPackReading,
+  BatteryPacksStatus,
+  JellyBattery,
+  JellyStatus,
+} from "./supervisor"
 
 const battery = (over: Partial<JellyBattery> = {}): JellyBattery => ({
   voltage: 26.1,
@@ -63,5 +80,136 @@ describe("battery display", () => {
     expect(formatAge(240)).toBe("4 min")
     expect(formatAge(3600)).toBe("1 h")
     expect(formatAge(7500)).toBe("2 h 5 min")
+  })
+})
+
+const reading = (over: Partial<BatteryPackReading> = {}): BatteryPackReading => ({
+  voltage: 26.502,
+  terminalVoltage: 26.451,
+  current: -2.333,
+  power: -61.8,
+  soc: 77,
+  soh: 105,
+  remainingAh: 40.64,
+  fullCapacityAh: 52.5,
+  cycles: 2,
+  dischargedAhTotal: 111,
+  cellTemperature: 30,
+  bmsTemperature: 29,
+  cellVoltages: [3.313, 3.313, 3.313, 3.313, 3.313, 3.312, 3.313, 3.312],
+  cellSpread: 0.001,
+  state: "discharging",
+  charging: false,
+  dischargeOff: false,
+  protections: [],
+  protectionMask: 0,
+  failureMask: 0,
+  balancingMask: 0,
+  ...over,
+})
+
+const pack = (over: Partial<BatteryPack> = {}): BatteryPack => ({
+  address: "C8:47:80:54:54:C3",
+  name: "L-24050BNNA70-C01957",
+  unit: "C01957",
+  connected: true,
+  connecting: false,
+  live: true,
+  ageSeconds: 0.8,
+  error: null,
+  status: reading(),
+  ...over,
+})
+
+const packs = (over: Partial<BatteryPacksStatus> = {}): BatteryPacksStatus => ({
+  available: true,
+  unavailableReason: null,
+  paired: true,
+  packs: [pack()],
+  combined: {
+    soc: 77.4,
+    remainingAh: 40.64,
+    fullCapacityAh: 52.5,
+    current: -2.333,
+    power: -61.8,
+    voltage: 26.502,
+    charging: false,
+    maxTemperature: 30,
+    minTemperature: 30,
+    protections: [],
+    dischargeOff: false,
+    hoursLeft: 17.4,
+  },
+  allLive: true,
+  find: { state: "idle" },
+  ...over,
+})
+
+describe("packsBattery", () => {
+  it("uses the BMS charge when packs are paired and read", () => {
+    const b = packsBattery(packs())
+    expect(b).not.toBeNull()
+    expect(b!.source).toBe("bms")
+    expect(batteryText(b!)).toBe("77%")
+    const tip = batteryTooltip(b!)
+    expect(tip).toContain("Drawing 2.3 A")
+    expect(tip).toContain("About 17 h left at this draw")
+    expect(tip).toContain("From the battery packs")
+  })
+
+  it("falls back (null) with nothing paired or nothing read yet", () => {
+    expect(packsBattery(null)).toBeNull()
+    expect(packsBattery(packs({ paired: false, packs: [] }))).toBeNull()
+    expect(packsBattery(packs({ combined: null }))).toBeNull()
+  })
+
+  it("dims and explains a pack that stopped answering", () => {
+    const b = packsBattery(
+      packs({
+        allLive: false,
+        packs: [pack(), pack({ address: "X", live: false, ageSeconds: 30 })],
+      })
+    )!
+    expect(b.live).toBe(false)
+    expect(batteryTooltip(b)).toContain("1 pack is not answering")
+  })
+
+  it("lists protections", () => {
+    const base = packs()
+    const b = packsBattery({
+      ...base,
+      combined: { ...base.combined!, protections: ["over_discharge"] },
+    })!
+    expect(batteryTooltip(b)).toContain("Pack protection: over discharge")
+  })
+})
+
+describe("battery pack text", () => {
+  it("summarizes one pack", () => {
+    expect(batteryPackSummary(reading())).toBe(
+      "40.6 of 52.5 Ah · 26.50 V · −2.3 A · 30 °C · 2 cycles · health 105%"
+    )
+    expect(packLabel(pack())).toBe("Pack C01957")
+    expect(packLabel({ address: "C8:47:80:54:54:C3", name: null, unit: null })).toBe(
+      "C8:47:80:54:54:C3"
+    )
+  })
+
+  it("says what the Packs row should", () => {
+    expect(packsRowText(packs())).toBe("1 pack · 77% · 2.3 A draw")
+    expect(packsRowText(packs({ paired: false, packs: [] }))).toBe("Not paired")
+    expect(packsRowText(packs({ available: false, unavailableReason: "No Bluetooth" }))).toBe(
+      "No Bluetooth"
+    )
+    expect(
+      packsRowText(packs({ packs: [pack({ live: false, connecting: true })], allLive: false }))
+    ).toBe("1 pack · connecting…")
+  })
+
+  it("counts down the measuring step", () => {
+    expect(findStepText({ state: "measuring", progress: 0.5, seconds: 41 })).toBe(
+      "Switching the load on and off… about 21 s left"
+    )
+    expect(findStepText({ state: "scanning" })).toBe("Looking for packs nearby…")
   })
 })

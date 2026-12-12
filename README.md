@@ -162,8 +162,9 @@ Each operation can be driven from the web control panel or the CLI:
 - [`can.setup`](https://docs.almond.bot/cli/can-setup)
 - [`can.enable`](https://docs.almond.bot/cli/can-enable)
 - [`can.driver`](https://docs.almond.bot/cli/can-driver)
+- [`can.ethernet`](https://docs.almond.bot/cli/can-ethernet) — run an Almond CAN Hub rev 2 over Ethernet
 - [`hub.info`](https://docs.almond.bot/cli/hub-info)
-- [`hub.flash`](https://docs.almond.bot/cli/hub-flash) — arm and Mantis hub firmware (the arm hub updates automatically on bring-up)
+- [`hub.flash`](https://docs.almond.bot/cli/hub-flash) — Axol Hub, Mantis Hub and Almond CAN Hub rev 2 firmware (the arm hub updates automatically on bring-up)
 - [`lift.home`](https://docs.almond.bot/cli/lift-home)
 - [`lift.goto`](https://docs.almond.bot/cli/lift-goto)
 - [`lift.update`](https://docs.almond.bot/cli/lift-update)
@@ -172,11 +173,12 @@ Each operation can be driven from the web control panel or the CLI:
 - [`mantis.update`](https://docs.almond.bot/cli/mantis-update) — Mantis rig firmware over CAN
 - [`motor.info`](https://docs.almond.bot/cli/motor-info)
 - [`motor.health`](https://docs.almond.bot/cli/motor-health)
-- [`diag.rom-enable`](https://docs.almond.bot/cli/diag-rom-enable)
-- [`diag.rom-disable`](https://docs.almond.bot/cli/diag-rom-disable)
+- [`diag.arm-cycle`](https://docs.almond.bot/cli/diag-arm-cycle)
+- [`diag.arm-cycle-release`](https://docs.almond.bot/cli/diag-arm-cycle-release)
 - [`diag.teleop-jitter`](https://docs.almond.bot/cli/diag-teleop-jitter)
 - [`diag.offline`](https://docs.almond.bot/cli/diag-offline)
 - [`diag.lift-cycle`](https://docs.almond.bot/cli/diag-lift-cycle)
+- [`diag.base-cycle`](https://docs.almond.bot/cli/diag-base-cycle) — drive Jelly and its lift through repeated moves
 - [`diag.zed-cable`](https://docs.almond.bot/cli/diag-zed-cable)
 - [`motor.set-can-id`](https://docs.almond.bot/cli/motor-set-can-id)
 - [`motor.set-zero-pos`](https://docs.almond.bot/cli/motor-set-zero-pos)

@@ -98,11 +98,18 @@ from ..recording import (
 )
 from ..robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
 from ..robot.control import ContactWatchdog
-from ..robot.start_pose import check_start_pose
+from ..robot.start_pose import StartPoseError, check_start_pose
 from ..teleop.config import adopt_robot_gripper
 from ..teleop.core import TCPPoseSnapshot
 from ..teleop.recorder import resolve_prefix
-from ..teleop.shutdown import OUTCOME_MESSAGES, abort_on_sigint
+from ..teleop.shutdown import (
+    HELD_HINT,
+    OUTCOME_MESSAGES,
+    abort_on_sigint,
+    park_held,
+    register_arms_probe,
+    take_stop_choice,
+)
 from ..teleop_activity import TeleopActivityMarker
 from ..utils import affinity
 from ..utils.control_loop import run_blocking_with_control_ticks
@@ -1367,6 +1374,19 @@ class _NullCollectControl:
     def note_tracking_quality(self, quality: dict[str, Any] | None) -> None:
         pass
 
+    def enable_episode_metadata(self) -> None:
+        pass
+
+    def episode_metadata(self) -> dict[str, str]:
+        return {}
+
+
+# The panel's per-episode metadata field: ``meta <text>`` sets the text the
+# next saved episode gets (``meta`` alone clears it). Shown while an episode
+# can still be saved, for MCAP sessions only.
+_EPISODE_META_COMMAND = "meta"
+_EPISODE_META_PHASES = ("ready", "countdown", "recording")
+
 
 class _QueueCollectControl:
     """Web episode control for ``collect-data``: panel-driven recording.
@@ -1403,10 +1423,21 @@ class _QueueCollectControl:
         self._rejection: str | None = None
         self._tracking_quality: dict[str, Any] | None = None
         self._last_episode_fault: str | None = None
+        # The per-episode metadata field (MCAP sessions): whether it shows,
+        # and the text the episode being recorded gets when it is saved.
+        self._episode_meta_enabled = False
+        self._episode_meta = ""
 
     # -- serve API surface --------------------------------------------------
 
     def push(self, command: str) -> None:
+        name, _, text = command.partition(" ")
+        if name == _EPISODE_META_COMMAND:
+            # Kept here, not queued: it changes no phase, and a Save pressed
+            # right after it must see it.
+            with self._lock:
+                self._episode_meta = text.strip()
+            return
         self._q.put(command)
 
     def snapshot(self) -> dict[str, Any]:
@@ -1423,6 +1454,22 @@ class _QueueCollectControl:
                 "message": message,
                 "controls": [dict(c) for c in _COLLECT_PHASE_CONTROLS.get(phase, ())],
             }
+            if self._episode_meta_enabled and phase in _EPISODE_META_PHASES:
+                episode = f"Episode {self._episode}" if self._episode else "Episode"
+                snap["controls"].append(
+                    {
+                        "command": _EPISODE_META_COMMAND,
+                        "label": "Episode metadata",
+                        "input": True,
+                        "autoSubmit": True,
+                        "allowEmpty": True,
+                        "placeholder": (
+                            f"{episode} metadata, such as object=mug, lighting=dim, "
+                            "or a note"
+                        ),
+                        "value": self._episode_meta,
+                    }
+                )
             if self._episode is not None:
                 snap["episode"] = self._episode
             if self._dataset is not None:
@@ -1453,6 +1500,18 @@ class _QueueCollectControl:
                 self._last_episode_fault = (
                     quality.get("lastFault") or "Tracking failed."
                 )
+
+    def enable_episode_metadata(self) -> None:
+        """Show the per-episode metadata field (MCAP sessions)."""
+        with self._lock:
+            self._episode_meta_enabled = True
+
+    def episode_metadata(self) -> dict[str, str]:
+        """The metadata the panel gave the episode being saved."""
+        from ..recording.mcap.custom_metadata import episode_notes
+
+        with self._lock:
+            return episode_notes(self._episode_meta)
 
     def note_dataset(self, repo_id: str, root: Path) -> None:
         """The dataset this session records into (the snapshot's ``dataset``)."""
@@ -1512,6 +1571,8 @@ class _QueueCollectControl:
         with self._lock:
             self._episodes_recorded += 1
             self._rejection = None
+            # Each episode gets its own: the next one starts empty.
+            self._episode_meta = ""
 
     def note_contact(self) -> None:
         self._set(
@@ -1860,6 +1921,9 @@ def _run_session(
             )
             push_to_hub = False
         rerun_ip = None
+        # getattr: a downstream package may hand in its own control.
+        if (enable := getattr(control, "enable_episode_metadata", None)) is not None:
+            enable()
     # Name the dataset for the panel's preview (LeRobot datasets only).
     # getattr: a downstream package may hand in its own control without it.
     elif (note_dataset := getattr(control, "note_dataset", None)) is not None:
@@ -1948,6 +2012,14 @@ def _run_session(
     )
     robot.configure_control_trace(trace_prefix)
     teleop = AxolVRTeleop(cfg.teleop_config)
+    # AxolVRTeleop has resolved the Axol version its IK runs. The arms are
+    # built at connect, so they clip commands to the same version's joint
+    # limits.
+    teleop_model = getattr(
+        getattr(cfg.teleop_config, "kinematics_config", None), "robot_model", None
+    )
+    if not mantis_mode and teleop_model is not None:
+        cfg.robot_config.axol_config.robot_model = teleop_model
     if mcap_mode:
         # MCAP episodes record each part's hardware ID and firmware, read at
         # bring-up. Other sessions skip the extra CAN reads.
@@ -2233,8 +2305,14 @@ def _run_session(
         robot.connect()
         if not mantis_mode:
             # The teleop's startup move to rest plays unsupervised; refuse it
-            # from far away (a Mantis rig has no arm joints to check).
-            check_start_pose(robot.positions)
+            # from far away (a Mantis rig has no arm joints to check). Arms
+            # that far from zero may be raised, so the refusal keeps the
+            # motors holding them through the teardown.
+            try:
+                check_start_pose(robot.positions)
+            except StartPoseError:
+                robot.hold_on_disconnect()
+                raise
         if mantis_mode:
             # Open both grippers all the way (this is also the one-time
             # hard-stop calibration), then drop torque again, so the jaws are
@@ -3408,8 +3486,8 @@ def _run_session(
         is bounded and none of the operator hooks are offered: there is
         nobody left at the headset or the panel to answer a contact hold, so
         a contact trip ends the park at once instead of holding limp until
-        the deadline — the torque-off follows either way. The sequencing is
-        the orchestrator shared with native ``axol teleop``
+        the deadline, with the arms holding where they stopped. The
+        sequencing is the orchestrator shared with native ``axol teleop``
         (:mod:`almond_axol.teleop.shutdown`).
         """
         return await teleop.park_arms(
@@ -3546,6 +3624,11 @@ def _run_session(
             _discard_episode()
         elif recording:
             _logger.info("Saving episode…")
+            # The panel's per-episode metadata (MCAP episodes only).
+            give = getattr(recorder, "set_episode_metadata", None)
+            take = getattr(control, "episode_metadata", None)
+            if give is not None and take is not None:
+                give(take())
             try:
                 recorder.save_episode()
             except RecorderDatasetSaveError:
@@ -3581,6 +3664,11 @@ def _run_session(
         # failure is surfaced synchronously.
         if relay is not None:
             relay.set_raw_enabled(False)
+
+        if not mantis_mode:
+            # Lets the control panel ask what to do with the arms at Stop
+            # (park, hold, or gravity comp) while they are away from rest.
+            register_arms_probe(lambda: bool(teleop.is_resetting or not teleop.at_rest))
 
         while not _stopped():
             # Arms at rest, nothing recording: sweep the garbage the previous
@@ -3835,6 +3923,13 @@ def _run_session(
             pass
 
         _logger.info("Stopping.")
+        register_arms_probe(None)
+        # What the operator chose for the arms at Stop: the control panel asks
+        # when they are away from rest. "hold" leaves every motor holding its
+        # last command (the panel's Gravity comp choice starts gravity comp
+        # once this run exits). Ctrl+C, the CLI and a run that ends on an
+        # error always park.
+        hold_on_stop = not mantis_mode and take_stop_choice() == "hold"
 
         cleanup_failures: list[tuple[str, BaseException]] = []
 
@@ -3877,11 +3972,17 @@ def _run_session(
         # and by the hard wait below. A second Ctrl+C aborts the park (the
         # handler is main-thread only; under ``axol serve`` the panel has no
         # Ctrl+C). Every failure is swallowed, so the disconnect that follows
-        # happens either way and a lost park costs only what was lost before
-        # it existed.
+        # happens either way. A park that started but did not finish leaves
+        # the arms holding where they stopped, and the disconnect then keeps
+        # the motors on: turning them off would drop raised arms.
+        park_started = False
+        park_left_held = hold_on_stop
+        if hold_on_stop:
+            _logger.info("Leaving the arms holding where they are; the motors stay on.")
         try:
             if (
-                not mantis_mode
+                not hold_on_stop
+                and not mantis_mode
                 and (
                     bool(vrt_cfg.park_to_zero)
                     or not teleop.at_rest
@@ -3894,6 +3995,7 @@ def _run_session(
                 _logger.info("Parking the arms before disabling them.")
                 control.note_parking()
                 park_abort = threading.Event()
+                park_started = True
                 park = asyncio.run_coroutine_threadsafe(
                     _park_before_disconnect(park_abort), robot.event_loop
                 )
@@ -3902,17 +4004,33 @@ def _run_session(
                         outcome = park.result(
                             timeout=PARK_TIMEOUT_S + PARK_ZERO_TIMEOUT_S + 1.0
                         )
-                    if outcome != "done":
-                        _logger.warning("%s", OUTCOME_MESSAGES.get(outcome, outcome))
+                    if park_held(outcome):
+                        park_left_held = True
+                        _logger.warning(
+                            "%s %s", OUTCOME_MESSAGES.get(outcome, outcome), HELD_HINT
+                        )
                 finally:
                     # A park that overran its own deadlines must stop
-                    # commanding before the disconnect below disables the
-                    # motors underneath it. A no-op once it has finished.
+                    # commanding before the disconnect below releases the
+                    # robot underneath it. A no-op once it has finished.
                     park.cancel()
         except BaseException:
-            _logger.exception("the park before disconnect failed")
+            if park_started:
+                park_left_held = True
+                _logger.exception(
+                    "The park did not finish. The arms are holding where they "
+                    "stopped, with the motors on. %s",
+                    HELD_HINT,
+                )
+            else:
+                _logger.exception("the park before disconnect failed")
         _cleanup("spring caps", _clear_spring_caps)
-        _cleanup("robot disconnect", robot.disconnect)
+        _cleanup(
+            "robot disconnect",
+            robot.disconnect_preserving_position
+            if park_left_held
+            else robot.disconnect,
+        )
         _cleanup("teleop disconnect", teleop.disconnect)
         # Close the relay's dataset branch BEFORE the recorder detaches its
         # readers: a session error mid-episode leaves the valve open, and the

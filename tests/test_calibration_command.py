@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from almond_axol.camera_calibration.board import (
     BoardConfig,
     Detection,
 )
+from almond_axol.camera_calibration.checks import ProcedureLimits, changed_limits
 from almond_axol.camera_calibration.optics import Lens
 from almond_axol.cli.calibration_cameras import CameraCalibrationCmdConfig
 from almond_axol.cli.config import parse
@@ -29,7 +31,108 @@ from almond_axol.serve import commands
 from almond_axol.serve.introspect import Schema, restrict_schema
 
 
+_LIMIT_FIELDS = (
+    "pass_limits",
+    "checks.max_cad_mm",
+    "checks.max_cad_deg",
+    "checks.arm_translation_rmse_mm",
+    "checks.arm_rotation_rmse_deg",
+    "checks.max_joint_offset_deg",
+    "checks.median_px",
+    "checks.p95_px",
+)
+
+
 class CommandTest(unittest.TestCase):
+    def test_the_pass_limits_show_only_when_custom(self) -> None:
+        schema = commands.get_schema("calibration.cameras")
+        nodes = {n["key"]: n for n in schema.nodes}
+        switch = nodes["pass_limits"]
+        self.assertEqual((switch["label"], switch["type"]), ("Pass limits", "select"))
+        self.assertEqual(switch["options"], ["Standard", "Custom"])
+        self.assertEqual(switch["default"], "Standard")
+        standard = ProcedureLimits()
+        for key in _LIMIT_FIELDS[1:]:
+            self.assertEqual(
+                nodes[key]["showWhen"], {"key": "pass_limits", "equals": "Custom"}
+            )
+            # The form starts each limit at the standard value.
+            self.assertEqual(
+                nodes[key]["default"], getattr(standard, key.removeprefix("checks."))
+            )
+        self.assertEqual(nodes["checks.max_cad_mm"]["label"], "Distance from CAD (mm)")
+
+    def test_a_custom_limit_reaches_the_command_line_and_the_switch_does_not(
+        self,
+    ) -> None:
+        argv = commands.build_argv(
+            "calibration.cameras",
+            {
+                "board.id": "A3-01",
+                "pass_limits": "Custom",
+                "checks.max_cad_mm": 35,
+                "checks.arm_translation_rmse_mm": 11,
+            },
+        )
+        self.assertEqual(
+            argv,
+            [
+                "--board.id", "A3-01",
+                "--checks.max_cad_mm", "35",
+                "--checks.arm_translation_rmse_mm", "11",
+            ],
+        )  # fmt: skip
+        cfg = parse(CameraCalibrationCmdConfig, argv)
+        self.assertEqual(cfg.checks.max_cad_mm, 35)
+        self.assertEqual(cfg.checks.arm_translation_rmse_mm, 11)
+        self.assertEqual(cfg.checks.max_cad_deg, ProcedureLimits().max_cad_deg)
+
+    def test_a_form_only_field_is_shown_but_never_emitted(self) -> None:
+        schema = Schema(
+            nodes=[{"kind": "field", "key": "a", "label": "a", "default": 1}],
+            required=[],
+            emit={"a": {"t": "opt", "flag": "--a"}},
+        )
+        out = restrict_schema(
+            schema,
+            {
+                "mode": {"formOnly": True, "type": "select", "default": "x"},
+                "a": {"showWhen": {"key": "mode", "equals": "y"}},
+            },
+        )
+        self.assertEqual([n["key"] for n in out.nodes], ["mode", "a"])
+        self.assertEqual(out.nodes[0]["type"], "select")
+        self.assertEqual(list(out.emit), ["a"])
+        # A real field can't be declared form-only by mistake.
+        with self.assertRaises(KeyError):
+            restrict_schema(schema, {"a": {"formOnly": True, "type": "number"}})
+
+    def test_the_result_lists_the_changed_limits(self) -> None:
+        self.assertEqual(changed_limits(ProcedureLimits()), {})
+        changed = changed_limits(
+            ProcedureLimits(max_cad_mm=35.0, arm_translation_rmse_mm=None)
+        )
+        self.assertEqual(
+            changed,
+            {
+                "max_cad_mm": {"value": 35.0, "standard": 25.0},
+                "arm_translation_rmse_mm": {"value": None, "standard": 10.0},
+            },
+        )
+
+    def test_the_result_reads_the_board_size_check_back(self) -> None:
+        from almond_axol.camera_calibration.procedure import board_size_check
+
+        def rec(episode: dict[str, str]) -> Any:
+            return SimpleNamespace(metadata={"episode": episode})
+
+        check = {"measured_square_mm": 31.02, "square_mm": 30.0, "kept": True}
+        self.assertEqual(
+            board_size_check(rec({"board_size_check": json.dumps(check)})), check
+        )
+        self.assertIsNone(board_size_check(rec({})))
+        self.assertIsNone(board_size_check(rec({"board_size_check": "not json"})))
+
     def test_the_form_asks_for_the_board(self) -> None:
         schema = commands.get_schema("calibration.cameras")
         nodes = {n["key"]: n for n in schema.nodes}
@@ -42,6 +145,7 @@ class CommandTest(unittest.TestCase):
                 "board.squares_y",
                 "board.square_mm",
                 "board.marker_mm",
+                *_LIMIT_FIELDS,
                 "web_prompts",
             ],
         )
@@ -235,7 +339,7 @@ class _Eye:
 
 
 def _sized_session(
-    real: Board, entered: Board, right_eye: bool = True
+    real: Board, entered: Board, right_eye: bool = True, web_prompts: bool = True
 ) -> tuple[Any, list[tuple[str, str]], list[str]]:
     left, right = _seen(real)
     session = object.__new__(robot_mod.RobotSession)
@@ -244,6 +348,8 @@ def _sized_session(
     session.head_right = _Eye(right) if right_eye else None
     session.head_stereo = _STEREO
     session._size_unchecked_said = False
+    session.board_size = None
+    session.web_prompts = web_prompts
     asked: list[tuple[str, str]] = []
     said: list[str] = []
 
@@ -275,6 +381,45 @@ class SizeCheckTest(unittest.TestCase):
             stop.exception.prompt,
         )
         self.assertIn("Nothing was saved", str(stop.exception))
+
+    def test_a_board_a_little_off_can_be_kept_after_a_ruler_check(self) -> None:
+        # A 30 mm board that the head camera measures at 31 mm.
+        session, asked, said = _sized_session(
+            _board((8, 6), 31.0, 22.0), _board((8, 6), 30.0, 22.0)
+        )
+        self.assertTrue(asyncio.run(session._check_size()))
+        self.assertEqual(len(asked), 1)
+        text, button = asked[0]
+        self.assertEqual(button, "Keep 30 mm")
+        self.assertIn("squares at about 31.0 mm", text)
+        self.assertIn("all 8 squares with a ruler. If they span 240 mm", text)
+        self.assertIn("press Keep 30 mm", text)
+        self.assertEqual(
+            (session.board_size["square_mm"], session.board_size["kept"]), (30.0, True)
+        )
+        self.assertAlmostEqual(
+            session.board_size["measured_square_mm"], 31.0, delta=0.2
+        )
+        self.assertEqual(len(said), 1)
+        # Kept for the rest of the run: the next placement doesn't ask again.
+        self.assertTrue(asyncio.run(session._check_size()))
+        self.assertEqual(len(asked), 1)
+
+    def test_the_terminal_step_says_which_keys_to_press(self) -> None:
+        session, asked, _ = _sized_session(
+            _board((8, 6), 31.0, 22.0), _board((8, 6), 30.0, 22.0), web_prompts=False
+        )
+        self.assertTrue(asyncio.run(session._check_size()))
+        self.assertIn("press Enter. If not, press Ctrl+C", asked[0][0])
+
+    def test_a_matching_board_is_recorded_as_measured(self) -> None:
+        board = _board((8, 6), 32.0, 24.0)
+        session, _, _ = _sized_session(board, board)
+        self.assertTrue(asyncio.run(session._check_size()))
+        self.assertFalse(session.board_size["kept"])
+        self.assertAlmostEqual(
+            session.board_size["measured_square_mm"], 32.0, delta=0.2
+        )
 
     def test_one_eye_is_not_checked(self) -> None:
         board = _board((8, 6), 32.0, 24.0)
@@ -344,6 +489,8 @@ class CollectConfigTest(unittest.TestCase):
         from almond_axol.serve.settings import SettingsStore
 
         saved = {
+            # A recording setting that would leave most frames undecodable.
+            "values": {"recording.mcap_keyframe_interval": 30},
             "cameras": {
                 "serials": {
                     "overhead": "53553582",
@@ -354,7 +501,7 @@ class CollectConfigTest(unittest.TestCase):
                 "record_resolution": "HD1200",
                 "stream": {"overhead": "both", "left_arm": True, "right_arm": True},
                 "record": {"overhead": "both", "left_arm": True, "right_arm": True},
-            }
+            },
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
@@ -375,6 +522,8 @@ class CollectConfigTest(unittest.TestCase):
             self.assertTrue(cam.record)
             self.assertFalse(cam.stream)
         self.assertEqual(cfg.format, "mcap")
+        # Every frame a keyframe, whatever the recording settings say.
+        self.assertEqual(cfg.mcap_keyframe_interval, 1)
 
 
 class SavedRecordingsTest(unittest.TestCase):

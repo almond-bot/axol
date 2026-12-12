@@ -20,6 +20,7 @@ The same code runs on recordings from a robot and from the sim.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,12 +37,15 @@ from .checks import (
     ProcedureLimits,
     Rig,
     arm_accuracy,
+    changed_limits,
     camera_errors,
     cross_camera,
+    fit_stereo,
     intrinsics_validation,
     judge,
     lens_errors,
     placements,
+    stereo_change,
     view_counts,
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
@@ -107,6 +111,8 @@ class SessionResult:
     joint_offsets: dict[str, float] = field(default_factory=dict)
     # The arm accuracy check's block (see checks.arm_accuracy).
     arm_accuracy: dict[str, Any] = field(default_factory=dict)
+    # A failed run that replaced a saved passing calibration: that one's ID.
+    replaced: str | None = None
 
 
 def tool_points(tree: Any, gripper: str) -> dict[str, tuple[str, np.ndarray]]:
@@ -229,6 +235,19 @@ def fit(
     return mounts, solution
 
 
+def board_size_check(recording: Recording) -> dict[str, Any] | None:
+    """The head camera's board size check saved with ``recording`` (``None``:
+    not measured)."""
+    text = recording.metadata.get("episode", {}).get("board_size_check")
+    if not text:
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def joint_zero_ids(recording: Recording) -> dict[str, str]:
     """``{side: zero ID}``: the joint zeroing each arm was on in a recording
     (empty IDs when the robot had no zeroing record)."""
@@ -253,7 +272,11 @@ def run(
     progress: Callable[[str], None] = print,
     keep_recordings: bool = False,
 ) -> SessionResult:
-    """Fit A, lock it, check B, write the package (and the file on PASS).
+    """Fit A, lock it, check B, write the package and the calibration file.
+
+    A failed calibration is written too (its file says ``fail``), unless the
+    file at ``calibration_path`` already holds a usable passing calibration for
+    this robot, which it keeps.
 
     ``keep_recordings`` leaves the recordings where they are (they belong to
     another package); otherwise they are moved into this one.
@@ -297,6 +320,16 @@ def run(
     counts_b = view_counts(rec_b, board)
     cross_a = cross_camera(rec_a, board, stereo) if "head_right" in rec_a.lenses else {}
     cross_b = cross_camera(rec_b, board, stereo) if "head_right" in rec_b.lenses else {}
+    head_pair = "head_right" in rec_a.lenses and "head_right" in rec_b.lenses
+    stereo_fits = (
+        {
+            "factory": stereo,
+            "A": fit_stereo(rec_a, board, stereo),
+            "B": fit_stereo(rec_b, board, stereo),
+        }
+        if head_pair
+        else None
+    )
     progress("Fitting Recording B on its own, for the repeatability check")
     mounts_b, solution_b = fit(rec_b, board, tree, arm_joints)
     offsets_b = dict(solution_b.joint_offsets)
@@ -320,6 +353,7 @@ def run(
         offsets_a=offsets_a,
         offsets_b=offsets_b,
         joint_labels=joint_labels(arm_joints),
+        stereo=stereo_fits,
     )
     progress("Checking the factory intrinsics on Recording B")
     lens_b = lens_errors(rec_b, board)
@@ -397,6 +431,23 @@ def run(
                 notes.append(
                     f"{_LABELS[key]}: {mm:.2f} mm and {deg:.3f} degrees from the sim's true mount"
                 )
+    size_check = board_size_check(rec_a)
+    if size_check and size_check.get("kept"):
+        notes.append(
+            f"The head camera measured the board's squares at "
+            f"{size_check['measured_square_mm']:g} mm. The operator checked the "
+            f"board and kept {size_check['square_mm']:g} mm."
+        )
+    changed = changed_limits(limits)
+    if changed:
+        notes.append(
+            "Changed limits for this run: "
+            + ", ".join(
+                f"{name} {c['value']} (standard {c['standard']})"
+                for name, c in changed.items()
+            )
+            + "."
+        )
     package = {
         "format": PACKAGE_FORMAT,
         "version": 1,
@@ -490,6 +541,7 @@ def run(
             "views_B": counts_b,
             "head_pair_A": cross_a,
             "head_pair_B": cross_b,
+            "head_stereo": _stereo_metrics(stereo_fits),
             "repeatability": {
                 key: dict(
                     zip(
@@ -512,6 +564,12 @@ def run(
             },
         },
         "checks": [c.as_dict() for c in outcome.checks],
+        # Every limit this run changed from the standard ones (empty: none).
+        "changed_limits": changed,
+        # The head camera's board size check in Recording A (None: not
+        # measured): the square size measured, the one set, and whether the
+        # operator kept the setting although it didn't match.
+        "board_size_check": size_check,
         "statement": (
             f"The calibrated values were fitted on Recording A only and locked at "
             f"{locked['locked_at']} (locked_A.json, SHA-256 {locked_sha}) before "
@@ -525,7 +583,9 @@ def run(
     }
     write_json(folder / "package.json", package)
     written = None
-    if passed and entries and calibration_path is not None:
+    replaced = None
+    if entries and calibration_path is not None:
+        replaced = None if passed else _saved_pass(calibration_path, robot_serial)
         written = write(doc, calibration_path)
     return SessionResult(
         passed,
@@ -538,13 +598,46 @@ def run(
         validation,
         offsets_a,
         accuracy,
+        replaced,
     )
+
+
+def _saved_pass(path: Path, robot_serial: str) -> str | None:
+    """The ID of the passing calibration saved at ``path`` that this robot can
+    still use, or ``None`` when there is none."""
+    from .file import CalibrationFileError, load
+
+    try:
+        saved = load(path)
+    except CalibrationFileError:
+        return None
+    if saved is None or saved.status != "pass":
+        return None
+    if saved.problem_for(robot_serial or None) is not None:
+        return None
+    return saved.calibration_id
 
 
 def _change(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
     from .checks import change
 
     return change(a, b)
+
+
+def _stereo_metrics(fits: dict[str, np.ndarray | None] | None) -> dict[str, Any]:
+    """The head eye-to-eye transforms fitted on A and B, for the package."""
+    if fits is None:
+        return {}
+    out: dict[str, Any] = {
+        key: None if value is None else np.asarray(value).tolist()
+        for key, value in fits.items()
+    }
+    a, b, factory = fits.get("A"), fits.get("B"), fits.get("factory")
+    if a is not None and b is not None:
+        out["A_vs_B"] = stereo_change(a, b)
+    if a is not None and factory is not None:
+        out["factory_vs_A"] = stereo_change(factory, a)
+    return out
 
 
 def _serial(recording: Recording, key: str) -> int | None:
@@ -622,10 +715,17 @@ def report(result: SessionResult) -> list[str]:
             f"{result.intrinsics.get('result', 'FAIL')}."
         )
     lines.append(f"Evidence package: {result.package}")
-    if result.file is not None:
+    if result.file is not None and result.passed:
         lines.append(f"Saved the calibration to {result.file}.")
-    elif not result.passed:
+    elif result.file is not None:
         lines.append(
-            "Nothing was saved; the robot keeps its previous calibration until it expires."
+            f"Saved the failed calibration to {result.file}. To record with it, "
+            "turn on Allow failed camera calibration in the recording settings."
         )
+        if result.replaced is not None:
+            lines.append(
+                f"It replaces the passing calibration {result.replaced}. Until a "
+                "calibration passes, recordings place the cameras from CAD unless "
+                "Allow failed camera calibration is on."
+            )
     return lines

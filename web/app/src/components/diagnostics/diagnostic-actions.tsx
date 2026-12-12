@@ -21,6 +21,7 @@ import {
   fetchFieldSuggestions,
   flattenFields,
   missingRequired,
+  shownFields,
   uploadFirmware,
   type CommandSpec,
   type FirmwareBoard,
@@ -29,6 +30,8 @@ import {
 } from "@/lib/supervisor"
 import { JOINTS, JOINT_COLORS, jointLabel, type JointName } from "@/lib/telemetry"
 import { parsePrompt, runOutput } from "@/lib/prompt"
+import { latestBoardGuide } from "@/lib/board-guide"
+import { BoardGuideView } from "./board-guide"
 
 // Flags handled by the dashboard itself, never shown in a dialog:
 // - web_prompts: forced on so hands-on steps drive a Continue button.
@@ -176,6 +179,7 @@ export function ActiveRunPanel({
   onClose?: () => void
 }) {
   const output = useMemo(() => runOutput(lines), [lines])
+  const guide = useMemo(() => (outcome ? null : latestBoardGuide(lines)), [lines, outcome])
   const parsed = prompt && !outcome ? parsePrompt(prompt) : null
   // The pending step is in its own box, not repeated at the end of the list.
   const tail = output[output.length - 1]
@@ -253,6 +257,7 @@ export function ActiveRunPanel({
           <p className="text-xs leading-relaxed break-words text-white/70">{latest.text.trim()}</p>
         )
       )}
+      {guide && <BoardGuideView guide={guide} />}
       {listed.length > 0 && (
         <>
           <button
@@ -552,11 +557,10 @@ export function ActionDialog({
   }
 
   function handleRun() {
-    const formFields = [
-      ...fields,
-      ...(jointsField ? [jointsField] : []),
-      ...(firmwareField ? [firmwareField] : []),
-    ]
+    const formFields = shownFields(
+      [...fields, ...(jointsField ? [jointsField] : []), ...(firmwareField ? [firmwareField] : [])],
+      overrides
+    )
     const miss = missingRequired(formFields, overrides)
     if (busMode && !busValue) miss.unshift(armOnly ? "Arm" : "Bus")
     setMissing(miss)

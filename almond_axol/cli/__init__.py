@@ -7,6 +7,7 @@ import sys
 from ..rt import install as rt_install
 from ..teleop import warm as ik_warm
 from ..utils.dotenv import load_local_env
+from . import battery as battery_cmd
 from . import calibration as calibration_cmd
 from . import hub as hub_cmd
 from . import (
@@ -27,6 +28,7 @@ from . import provision as provision_cmd
 from . import safety as safety_cmd
 from . import safety_update as safety_update_cmd
 from . import serve as serve_cmd
+from . import web_install as web_install_cmd
 from .can import driver as can_driver
 from .can import enable as can_enable
 from .can import ethernet as can_ethernet
@@ -77,17 +79,22 @@ from .zed import sdk as zed_sdk
 # would slow every ``axol`` invocation if imported here for registration.
 # Each module's ``main(argv)`` owns its own argparse parser.
 _DIAG_COMMANDS: dict[str, tuple[str, str]] = {
-    "diag.rom-enable": (
+    "diag.arm-cycle": (
         "almond_axol.diagnostics.rom.enable",
-        "Range-of-motion soak test: sweep every joint for two hours.",
+        "Arm cycle: sweep every joint through its range in a loop.",
     ),
-    "diag.rom-disable": (
+    "diag.arm-cycle-release": (
         "almond_axol.diagnostics.rom.disable",
-        "Open the grippers left clamped by the ROM test and power down.",
+        "Open the grippers left closed by the arm cycle and power down.",
     ),
     "diag.lift-cycle": (
         "almond_axol.diagnostics.lift.cycle",
-        "Raise the arms for clearance, then cycle the base lift down and up.",
+        "Lift cycle: raise the arms for clearance, then run the lift down and up.",
+    ),
+    "diag.base-cycle": (
+        "almond_axol.diagnostics.base.cycle",
+        "Base cycle: drive Jelly a short way each direction, turn it, and cycle "
+        "the lift.",
     ),
     "diag.zed-cable": (
         "almond_axol.diagnostics.zed.cable",
@@ -103,6 +110,13 @@ _DIAG_COMMANDS: dict[str, tuple[str, str]] = {
         "Offline wifi/filtering/kinematics analysis of a flight-recorder "
         "capture, persisted as tuning runs for the diagnostics UI.",
     ),
+}
+
+# Earlier names of renamed diagnostics, still accepted on the command line so
+# scripts and muscle memory keep working. Not listed in ``axol --help``.
+_DIAG_ALIASES: dict[str, str] = {
+    "diag.rom-enable": "diag.arm-cycle",
+    "diag.rom-disable": "diag.arm-cycle-release",
 }
 
 _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
@@ -193,6 +207,7 @@ def build_parser() -> argparse.ArgumentParser:
     nav_run.add_parser(subparsers)
     nav_waypoint.add_parser(subparsers)
     safety_cmd.add_parser(subparsers)
+    battery_cmd.add_parser(subparsers)
     safety_update_cmd.add_parser(subparsers)
     mantis_update.add_parser(subparsers)
     set_can_id.add_parser(subparsers)
@@ -211,6 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
     gst_install.add_parser(subparsers)
     gst_build_zed.add_parser(subparsers)
     rt_install.add_parser(subparsers)
+    web_install_cmd.add_parser(subparsers)
     provision_cmd.add_parser(subparsers)
     ik_warm.add_parser(subparsers)
     jetson_setup.add_parser(subparsers)
@@ -247,6 +263,8 @@ def main() -> None:
     load_local_env()
 
     argv = sys.argv[1:]
+    if argv and argv[0] in _DIAG_ALIASES:
+        argv = [_DIAG_ALIASES[argv[0]], *argv[1:]]
     if argv and argv[0] in _DRACCUS_COMMANDS:
         _dispatch_draccus(argv[0], argv[1:])
         return

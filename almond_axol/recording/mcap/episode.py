@@ -7,8 +7,9 @@
 - 240 Hz joint ring rows -> ``/joint_states``, the arm joints on ``/tf``,
   and the measured end-effector poses, each with the calibration file's
   joint offsets added (see :func:`.mounts.joint_offsets`);
-- 120 Hz tick ring rows -> ``/joint_command``, the commanded end-effector
-  poses, the headset input, and Jelly's odometry, wheels, lift and drive
+- 120 Hz tick ring rows -> ``/joint_command`` and the commanded end-effector
+  poses, with the same offsets added so commands and states are in the same
+  terms, and the headset input, and Jelly's odometry, wheels, lift and drive
   command.
 
 Every sample is written once, at its own timestamp. Nothing is resampled onto
@@ -44,7 +45,9 @@ from .scene import BASE_JOINTS, LIFT_JOINT, VR_FRAME, CameraSource, Scene
 from .urdf_tree import JointSet, pose7, quaternion_xyzw, quaternions_xyzw
 from .writer import EpisodeFile
 
-FORMAT_VERSION = "1"
+# 2: the calibration's joint offsets are added to /joint_command and
+# /ee_target too, not only to the measured joints.
+FORMAT_VERSION = "2"
 # The camera calibration file used, attached to the episode under this name.
 CALIBRATION_ATTACHMENT = "camera_calibration.json"
 # A command whose application the realtime core hasn't reported within this
@@ -531,13 +534,26 @@ class EpisodeRecording:
             self.tick_gaps.add(float(row[0]))
         self._flush_command_info()
 
+    def _with_offsets(self, commanded: np.ndarray) -> np.ndarray:
+        """Commanded positions with the calibration's joint offsets added.
+
+        The arms track commands in the uncorrected frame, so a joint that
+        tracks perfectly reads ``command + offset`` once corrected. Adding the
+        offsets here puts ``/joint_command`` and ``/ee_target`` in the same
+        terms as ``/joint_states`` and ``/ee_pose``: their difference is the
+        tracking error. A missing command (NaN) stays missing.
+        """
+        if self._offsets is None:
+            return commanded
+        return commanded + self._offsets
+
     def _batch_ee_targets(self, rows: np.ndarray) -> dict[str, list]:
         """Each row's commanded end-effector poses, per side (None when any
         recorded joint has no command)."""
         n = len(rows)
         if n == 0 or not self._ee_links:
             return {}
-        commanded = rows[:, self._cmd0 : self._cmd0 + 2 * _N]
+        commanded = self._with_offsets(rows[:, self._cmd0 : self._cmd0 + 2 * _N])
         full = np.isfinite(commanded[:, self._joint_cols]).all(axis=1)
         out: dict[str, list] = {side: [None] * n for side in self._ee_links}
         if not full.any():
@@ -559,7 +575,7 @@ class EpisodeRecording:
         if not math.isfinite(issue_t):
             issue_t = ts
         stamp = self.stamp(issue_t)
-        commanded = row[self._cmd0 : self._cmd0 + 2 * _N]
+        commanded = self._with_offsets(row[self._cmd0 : self._cmd0 + 2 * _N])
         cols = self._joint_cols
         picked = commanded[cols]
         keep = np.isfinite(picked)

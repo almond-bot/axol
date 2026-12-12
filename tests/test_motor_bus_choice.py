@@ -87,7 +87,7 @@ class OffArmLaunchTest(unittest.TestCase):
                 self.assertFalse(self._off_arm(args))
 
     def test_only_listed_commands_qualify(self) -> None:
-        self.assertFalse(self._off_arm({"channel": "can0"}, "diag.rom-enable"))
+        self.assertFalse(self._off_arm({"channel": "can0"}, "diag.arm-cycle"))
 
 
 if __name__ == "__main__":

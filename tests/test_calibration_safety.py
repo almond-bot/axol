@@ -117,6 +117,28 @@ class MoveTest(unittest.TestCase):
         # It stopped partway through its 41-step path.
         self.assertLess(len(robot.sent), 20)
 
+    def test_a_contact_logs_where_the_joint_was(self) -> None:
+        def residual(n: int):
+            push = np.zeros(7)
+            if n > 3:
+                push[6] = -6.3  # the right wrist 3 presses on its stop
+            return np.zeros(7), push
+
+        robot = _Robot(residual)
+        session, _ = _session(robot)
+        goal = _raised()["right"]
+        with (
+            self.assertLogs(robot_mod._logger, "WARNING") as logs,
+            self.assertRaises(robot_mod.ArmContact),
+        ):
+            asyncio.run(session.move({"right": goal}))
+        line = logs.output[-1]
+        self.assertIn("contact: right WRIST_3", line)
+        measured = np.degrees(robot.right.positions[6])
+        self.assertIn(f"at {measured:+.1f} deg", line)
+        self.assertIn(f"(move to {np.degrees(goal[6]):+.1f} deg)", line)
+        self.assertIn("residual -6.3", line)
+
     def test_friction_below_the_threshold_doesnt_stop_a_move(self) -> None:
         robot = _Robot(lambda n: (np.full(7, 4.0), np.full(7, -4.0)))
         session, _ = _session(robot)
@@ -406,6 +428,63 @@ class LiftTest(unittest.TestCase):
             )
 
 
+class _HeadEye:
+    """A head camera that sees the board, moving it a little each frame."""
+
+    def __init__(self) -> None:
+        self.lens = SimpleNamespace(width=1920, height=1200)
+        u, v = np.meshgrid(np.linspace(480, 960, 9), np.linspace(300, 600, 6))
+        self.last_pixels = np.stack([u.ravel(), v.ravel()], axis=1)
+        self.frames = 0
+
+    def board_pose(self) -> np.ndarray:
+        self.frames += 1
+        pose = np.eye(4)
+        pose[:3, 3] = [0.01 * self.frames, 0.0, 0.6]
+        return pose
+
+
+class HeadGuideTest(unittest.TestCase):
+    def _run(self, web_prompts: bool) -> list[Any]:
+        import contextlib
+        import io
+        import json
+
+        session, _ = _session(_Robot())
+        session.web_prompts = web_prompts
+        session.head = _HeadEye()
+        session.plan.head_timeout_s = 0.6
+
+        async def ask(text: str, button: str = "Continue") -> None:
+            pass
+
+        session.ask = ask
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            asyncio.run(session._head_phase(14, []))
+        return [
+            json.loads(line[len("@@live ") :])["guide"]
+            for line in out.getvalue().splitlines()
+            if line.startswith("@@live ")
+        ]
+
+    def test_the_panel_gets_the_guide_then_it_clears(self) -> None:
+        guides = self._run(web_prompts=True)
+        self.assertGreaterEqual(len(guides), 3)
+        # The empty grid while the step is asked for, then where the board is.
+        self.assertIsNone(guides[0]["board"])
+        self.assertEqual(
+            sorted(map(tuple, guides[1]["board"])),
+            [(0.25, 0.25), (0.25, 0.5), (0.5, 0.25), (0.5, 0.5)],
+        )
+        self.assertEqual(guides[1]["spots"], [0, 14])
+        # Cleared when the step ends.
+        self.assertIsNone(guides[-1])
+
+    def test_a_terminal_run_gets_no_guide(self) -> None:
+        self.assertEqual(self._run(web_prompts=False), [])
+
+
 class FindTableTest(unittest.TestCase):
     def test_the_head_camera_measures_the_table_with_the_stream_open(self) -> None:
         robot = _Robot()
@@ -493,8 +572,10 @@ class StopMarginTest(unittest.TestCase):
             side: np.degrees(session.kin.limits[side]).round(1)
             for side in ("left", "right")
         }
-        # Wrist 2 and wrist 3: 5 degrees inside +-90.
-        np.testing.assert_allclose(deg["left"][5:], [[-85, 85], [-85, 85]])
+        # Wrist 2 and wrist 3: 15 degrees inside +-90, so a stop that sits
+        # up to 15 degrees short of its nominal place is never reached.
+        np.testing.assert_allclose(deg["left"][5:], [[-75, 75], [-75, 75]])
+        np.testing.assert_allclose(deg["right"][5:], [[-75, 75], [-75, 75]])
         # The elbow: the robot's 0 to 150, not the URDF's -24, 2 degrees in.
         np.testing.assert_allclose(deg["left"][3], [2, 148])
         np.testing.assert_allclose(deg["right"][3], [-148, -2])
@@ -506,7 +587,7 @@ class StopMarginTest(unittest.TestCase):
         # Where the tool is with the last wrist joint at its URDF limit.
         target = _KIN.tcp("left", {**seed, names[6]: _KIN.limits["left"][6, 1]})
         q, _err = session.kin.solve("left", target, seed, iterations=150)
-        self.assertLessEqual(q[names[6]], np.radians(85.0) + 1e-9)
+        self.assertLessEqual(q[names[6]], np.radians(75.0) + 1e-9)
 
 
 class RouteTest(unittest.TestCase):
@@ -604,3 +685,115 @@ class ClearanceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParkedJellyTest(unittest.TestCase):
+    """Calibration holds Jelly's wheels in place for the run."""
+
+    def _run(self, cfg, jelly) -> list[str]:
+        import asyncio
+        from unittest import mock
+
+        from almond_axol.camera_calibration import robot as calib_robot
+
+        said: list[str] = []
+
+        async def body() -> None:
+            async with calib_robot._parked_jelly(said.append):
+                said.append("inside")
+
+        with (
+            mock.patch.object(calib_robot, "_jelly_wheels", return_value=cfg),
+            mock.patch("almond_axol.robot.jelly.Jelly", return_value=jelly),
+        ):
+            asyncio.run(body())
+        return said
+
+    def test_no_jelly_runs_without_it(self) -> None:
+        self.assertEqual(self._run(None, None), ["inside"])
+
+    def test_wheels_held_for_the_run(self) -> None:
+        from unittest import mock
+
+        jelly = mock.MagicMock()
+        jelly.enable = mock.AsyncMock()
+        jelly.disable = mock.AsyncMock()
+        said = self._run(object(), jelly)
+        self.assertIn("held in place", said[0])
+        self.assertEqual(said[1], "inside")
+        jelly.enable.assert_awaited_once()
+        jelly.disable.assert_awaited_once()
+
+    def test_wheels_that_dont_start_stop_the_run(self) -> None:
+        from unittest import mock
+
+        from almond_axol.camera_calibration.robot import StopRun
+
+        jelly = mock.MagicMock()
+        jelly.enable = mock.AsyncMock(side_effect=RuntimeError("no bus"))
+        with self.assertRaises(StopRun) as stop:
+            self._run(object(), jelly)
+        self.assertIn("Nothing was saved", str(stop.exception))
+
+
+class BoardPlacementTest(unittest.TestCase):
+    """A board where an arm reaches too few views is moved before the arms go."""
+
+    def _run(self, reach: dict[str, list[int]], count: int = 8):
+        session = object.__new__(robot_mod.RobotSession)
+        asked: list[str] = []
+        said: list[str] = []
+        visited: dict[str, int] = {}
+
+        async def ask(text: str, button: str = "Continue") -> None:
+            asked.append(text)
+
+        async def locate():
+            return np.eye(4)
+
+        async def plan_wrist(side, board, q_now, **kw):
+            return [None] * reach[side].pop(0)
+
+        def plan_tour(side, found, current):
+            return [[np.zeros(7)] for _ in found], 0
+
+        async def visit(side, poses, current, routes=None, skipped=0):
+            visited[side] = len(routes)
+            return np.zeros(7)
+
+        async def go_raised(side, hold=None):
+            return None
+
+        session.ask = ask
+        session.say = said.append
+        session._locate = locate
+        session._sides = lambda: ["left", "right"]
+        session.arms = SimpleNamespace(
+            current=lambda: np.zeros(14), side_q=lambda q, side: np.zeros(7)
+        )
+        session._plan_wrist = plan_wrist
+        session._plan_tour = plan_tour
+        session._commanded = lambda side: np.zeros(7)
+        session._visit = visit
+        session._go_raised = go_raised
+        session.raised = {"left": np.zeros(7), "right": np.zeros(7)}
+        phases: list = []
+        asyncio.run(session._table_phase(1, count, phases, last=False))
+        return asked, said, visited, phases
+
+    def test_moved_board_is_planned_again(self) -> None:
+        asked, said, visited, phases = self._run({"left": [2, 8], "right": [8, 8]})
+        self.assertEqual(len(asked), 2)  # lay the board, then move it once
+        self.assertIn("The left arm can reach only 2 of the 8 views", asked[1])
+        self.assertNotIn("right arm", asked[1])
+        self.assertEqual(visited, {"left": 8, "right": 8})
+        self.assertEqual([p.arm for p in phases], ["left", "right"])
+
+    def test_goes_on_after_two_moves(self) -> None:
+        asked, said, visited, _ = self._run({"left": [2, 3, 1], "right": [2, 8, 2]})
+        self.assertEqual(len(asked), 3)
+        self.assertIn("and the right arm only 2", asked[1])
+        self.assertIn("The left arm can reach only 3 of the 8", asked[2])
+        self.assertEqual(visited, {"left": 1, "right": 2})
+        self.assertTrue(any("checks may fail for the left wrist" in m for m in said))
+        self.assertTrue(any("checks may fail for the right wrist" in m for m in said))

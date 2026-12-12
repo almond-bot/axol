@@ -113,7 +113,7 @@ from ..recording import (
     restore_dataset_ownership,
 )
 from ..robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
-from ..robot.start_pose import check_start_pose
+from ..robot.start_pose import StartPoseError, check_start_pose
 from ..teleop.config import adopt_robot_gripper
 from ..utils import affinity
 from ..utils.control_loop import run_blocking_with_sync_control_ticks
@@ -1415,6 +1415,14 @@ def _run(
     )
     robot = AxolRobot(cfg.robot_config, **robot_options)
     teleop = DaggerVRTeleop(cfg.teleop_config)
+    # DaggerVRTeleop has resolved the Axol version its IK runs. The arms are
+    # built at connect, so they clip commands to the same version's joint
+    # limits.
+    teleop_model = getattr(
+        getattr(cfg.teleop_config, "kinematics_config", None), "robot_model", None
+    )
+    if isinstance(cfg.robot_config, AxolRobotConfig) and teleop_model is not None:
+        cfg.robot_config.axol_config.robot_model = teleop_model
     teleop.set_hold_to_intervene(cfg.hold_to_intervene)
     from ..recording.datasets import (
         dataset_features_for_robot,
@@ -1641,7 +1649,8 @@ def _run(
                 torque_threshold=reset_torque_threshold,
                 gravity_comp_kd=reset_gravity_comp_kd,
                 # A contact trip ends the park at once rather than holding
-                # limp until the deadline: the torque-off follows either way.
+                # limp until the deadline: the caller then holds the arms
+                # where they stopped (hold_where_stopped).
                 stopped=lambda: contact.is_set() or time.perf_counter() >= deadline,
                 on_contact=contact.set,
                 path=("rest", "zero") if park_to_zero else None,
@@ -1787,7 +1796,13 @@ def _run(
             # The start-of-session home plays unsupervised; refuse it from far
             # away. A current-pose session never homes on start, so it may
             # begin anywhere.
-            check_start_pose(robot.positions)
+            # Arms that far from zero may be raised, so a refusal keeps the
+            # motors holding them through the teardown.
+            try:
+                check_start_pose(robot.positions)
+            except StartPoseError:
+                robot.hold_on_disconnect()
+                raise
         # Past the start check the session owns the arms — homing, idle
         # teleop, episodes — so the teardown parks them whatever the last
         # move was. A refused start raises above and never parks.
@@ -2346,8 +2361,11 @@ def _run(
         # worker rather than by this out-of-band reset controller.
         #
         # Bounded by the deadline ``final=True`` installs. Every failure is
-        # swallowed, so the disconnect below happens either way and a lost
-        # park costs only what was lost before it existed.
+        # swallowed, so the disconnect below happens either way. A park that
+        # started but did not finish leaves the arms holding where they
+        # stopped, and the disconnect keeps the motors on: turning them off
+        # would drop raised arms.
+        park_started = False
         try:
             if (
                 not remote_policy
@@ -2359,9 +2377,13 @@ def _run(
                 _logger.info(
                     "Parking the arms (rest pose, then zero) before disabling them."
                 )
-                _return_to_rest_guarded(None, final=True)
+                park_started = True
+                if not _return_to_rest_guarded(None, final=True):
+                    reset_controller.hold_where_stopped(robot)
         except BaseException:
             _logger.exception("return to rest before disconnect failed")
+            if park_started:
+                reset_controller.hold_where_stopped(robot)
         # Disconnect never waits on an exit proof: a wedged control thread
         # that wakes later finds no core to command. Remote-policy aborts
         # preserve motor support; only an explicit clean quit parks first.

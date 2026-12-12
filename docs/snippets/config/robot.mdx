@@ -8,6 +8,7 @@ export const F = ({ children }) => <code style={{ whiteSpace: "nowrap" }}>{child
 | <F>--{prefix}gripper</F> | `parallel` | Which gripper is fitted: `parallel` (the stock two-finger gripper), or `parcel_v1` or `parcel_v2` (the two versions of the hinged-plate parcel gripper). Box mode works only with a parcel gripper. |
 | <F>--{prefix}max_step_rad</F> | `0.5` | Largest joint move (rad) allowed between two consecutive commands. Bigger moves are dropped with a warning. `inf` disables. |
 | <F>--{prefix}controller</F> | `impedance` | Control law for the arms. `impedance` is compliant and runs at 240 Hz, and `position` hands each joint to its motor's own position loop at 400 Hz (see the notes below). |
+| <F>--{prefix}robot_model</F> | `null` | Axol version, which sets the joint limits: `classic`, `standalone`, `ox_cart`, `owl` or `mobile`. On every version except `classic`, the elbow can bend 24° past straight. Teleop keeps it bent. `null` picks the same version as the IK solver. |
 | <F>--{prefix}impedance_hz</F> | `240.0` | Command rate (Hz) of the MyActuator impedance joints: `240.0` or the experimental `480.0`. The gains were tuned at 240 Hz. |
 | <F>--{prefix}wrist_thermal.enabled</F> | `true` | Lower a wrist's torque while it cools down when `wrist_2` or `wrist_3` gets hot. See the notes below. `false` turns it off. |
 | <F>--{prefix}wrist_thermal.coil_limit_c</F> | `75.0` | Motor coil temperature (°C) at which the wrist's torque starts to come down. The motor turns itself off at 100 °C. |

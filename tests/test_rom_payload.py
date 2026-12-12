@@ -1,8 +1,8 @@
 """ROM soak payload: the gripped item's mass reaches the gravity model.
 
-A full-robot ``diag.rom-enable`` run clamps an item in each gripper; the
-``--payload-kg`` mass (default 2 kg) is added to the gravity model as each
-gripper closes. The panel renders the option as a number field from the
+A ``diag.arm-cycle`` run clamps an item in each gripper on the bus, whatever
+``--joints`` selects; the ``--payload-kg`` mass (default 2 kg) is added to the
+gravity model as each gripper closes. The panel renders the option as a number field from the
 argparse schema, so the default and the emitted flag are part of the contract.
 """
 
@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import argparse
 import unittest
+from typing import Any
 from unittest.mock import MagicMock, patch
 
-from almond_axol.constants import GRIPPER_TIP_OFFSET
+import numpy as np
+
+from almond_axol.constants import ARM_JOINTS, GRIPPER_TIP_OFFSET, Joint
 from almond_axol.diagnostics.rom import enable as rom
 from almond_axol.robot.gravity import MAX_PAYLOAD_KG
 from almond_axol.serve.commands import build_argv
@@ -77,7 +80,7 @@ class PanelFieldTest(unittest.TestCase):
         self.assertEqual(field["label"], "Payload kg per gripper")
 
     def test_panel_value_becomes_the_flag(self) -> None:
-        argv = build_argv("diag.rom-enable", {"payload_kg": 2.5})
+        argv = build_argv("diag.arm-cycle", {"payload_kg": 2.5})
         self.assertEqual(argv[argv.index("--payload-kg") + 1], "2.5")
 
 
@@ -91,6 +94,121 @@ class ApplyGraspPayloadTest(unittest.TestCase):
         robot = MagicMock()
         rom.apply_grasp_payload(robot, "left", 0.0)
         robot.set_payload.assert_not_called()
+
+
+class _Robot:
+    """Enough of ``rt.Axol`` for a run whose soak is stubbed out."""
+
+    def __init__(self) -> None:
+        self.limp = None
+        self.payloads: list[tuple[str, float]] = []
+        self.disconnected = False
+        self.disabled = False
+
+    async def enable(self) -> None:
+        pass
+
+    async def get_positions(self) -> tuple[Any, Any]:
+        return np.zeros(rom.NUM_JOINTS), np.zeros(rom.NUM_JOINTS)
+
+    async def get_torques(self) -> tuple[Any, Any]:
+        torques = np.zeros(rom.NUM_JOINTS)
+        torques[rom.JOINT_INDEX[Joint.GRIPPER]] = 2.0
+        return torques, -torques
+
+    async def motion_control(self, left: Any, right: Any) -> None:
+        pass
+
+    def set_payload(self, side: str, mass: float, _com: Any) -> None:
+        self.payloads.append((side, mass))
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+    async def disable(self) -> None:
+        self.disabled = True
+
+
+class GraspAnySelectionTest(unittest.IsolatedAsyncioTestCase):
+    async def _run(
+        self, present: set[Joint], on_bus: set[Joint], payload_kg: float = 1.5
+    ) -> tuple[_Robot, list[str], dict[str, Any]]:
+        robot = _Robot()
+        prompts: list[str] = []
+        seen: dict[str, Any] = {}
+
+        async def probe(_channel: str, joints: Any) -> set[Joint]:
+            return set(joints) & on_bus
+
+        async def confirm(instruction: str, *_: Any) -> None:
+            prompts.append(instruction)
+
+        async def no_wait(*_: Any, **__: Any) -> None:
+            pass
+
+        async def grip(_robot: Any, left_q: Any, right_q: Any, *_: Any):
+            return left_q, right_q
+
+        async def cycle(_robot: Any, left_q: Any, right_q: Any, **kwargs: Any):
+            seen.update(kwargs)
+            return left_q, right_q
+
+        async def held(*_: Any, **__: Any) -> dict[str, float]:
+            return {}
+
+        def make_axol(*, config: Any, **_: Any) -> _Robot:
+            seen["config"] = config
+            return robot
+
+        with (
+            patch.object(rom, "resolve_gripper", return_value="parallel"),
+            patch.object(rom, "probe_bus_joints", probe),
+            patch.object(rom, "Axol", make_axol),
+            patch.object(rom, "sweep_unchecked", no_wait),
+            patch.object(rom, "sweep_to_target", grip),
+            patch.object(rom, "_confirm", confirm),
+            patch.object(rom, "move_grippers", grip),
+            patch.object(rom, "hold_pose", no_wait),
+            patch.object(rom, "measure_grip_hold", held),
+            patch.object(rom, "run_rom_cycle", cycle),
+            patch("builtins.print"),
+        ):
+            await rom.run_axol(
+                present=present,
+                capture=False,
+                payload_kg=payload_kg,
+                duration_min=1e-6,
+            )
+        return robot, prompts, seen
+
+    async def test_a_joint_subset_still_grips_with_the_payload(self) -> None:
+        robot, prompts, seen = await self._run({Joint.WRIST_1}, set(Joint))
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(robot.payloads, [("right", 1.5), ("left", 1.5)])
+        self.assertFalse(seen["sweep_gripper"])
+        self.assertEqual(
+            seen["config"].left.gripper.torque_limit, rom.GRIPPER_TORQUE_LIMIT
+        )
+        # Still holding the item: stay enabled for rom.disable.
+        self.assertTrue(robot.disconnected)
+        self.assertFalse(robot.disabled)
+
+    async def test_a_selected_gripper_grips_instead_of_sweeping(self) -> None:
+        robot, prompts, seen = await self._run({Joint.GRIPPER}, set(Joint))
+        self.assertEqual(len(prompts), 2)
+        self.assertFalse(seen["sweep_gripper"])
+
+    async def test_no_gripper_on_the_bus_skips_the_grip(self) -> None:
+        robot, prompts, seen = await self._run({Joint.WRIST_1}, set(ARM_JOINTS))
+        self.assertEqual(prompts, [])
+        self.assertEqual(robot.payloads, [])
+        self.assertTrue(robot.disabled)
+
+    async def test_a_bench_arm_grips_but_leaves_gravity_alone(self) -> None:
+        bench = {Joint.WRIST_2, Joint.WRIST_3, Joint.GRIPPER}
+        robot, prompts, _ = await self._run({Joint.WRIST_2}, bench)
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(robot.payloads, [])
 
 
 if __name__ == "__main__":

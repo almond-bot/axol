@@ -54,12 +54,23 @@ Each recording has two parts. First you move the board in front of the head came
 
 The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. In between, every part of each arm keeps at least 10 cm from the table and from the robot's head. Between views, an arm goes up, across and down. The run doesn't know about other objects, so keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
-1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session.
+1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session. On Jelly, the run holds the wheels in place from start to finish. If Jelly's wheels don't start, the run stops before the arms move.
 2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**.
 3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
+   - If the board measures a little off its size, the run asks you to measure it. Measure across the long side with a ruler. If it matches the board picked in **Board**, press **Keep 30 mm** (the button shows the square size you picked). If it doesn't, press **Stop** and pick the right board. The result notes the size the head camera measured.
+   - If the board measures far off its size, the run stops before the arms move.
 4. The arms float. Lift both arms by hand until each gripper is at least 20 cm above the table, clear of the board and away from the robot's head. They stay where you leave them. Press **Continue**. The run checks that they are clear, then moves them to a raised pose.
-5. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run panel shows how many spots the head camera has and what it still needs, such as tilts from more sides or the board farther out on the robot's left. It says when there are enough.
-6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds it with the head camera, then moves the left arm, then the right arm, through poses around it. If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
+5. Stand in front of the robot, facing it. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run panel shows a map of the head camera's view, drawn as you see it facing the robot:
+   - The white outline is where the board is now. **Board not seen** means the camera can't see the whole board.
+   - Green areas are covered.
+   - Move the board into the amber areas.
+   - **Spots** and **Tilted sides** count what the camera still needs.
+
+   The run says when there are enough views.
+6. When the run asks, lay the board flat on the table in front of the robot and press **Continue**. The run finds the board with the head camera and plans poses around it for both arms. Then:
+   - If an arm can reach fewer than half of its poses, the run asks you to move the board toward the middle of the table, and plans again. It asks up to twice.
+   - The left arm, then the right arm, moves through its poses. It holds each pose for about a second.
+   - If a wrist camera hasn't seen the board in enough parts of its image, that arm adds a few poses aimed at the parts it missed.
 7. Recording A asks for a second spot on the table. Put the board somewhere else, at another angle, and press **Continue**.
 8. Recording B repeats steps 5 and 6 with one board spot.
 9. The arms float. Lower them to the rest pose by hand, then press **Turn off arms**. The run checks the recordings and prints the result.
@@ -72,7 +83,7 @@ When the run stops early, the arms float before they turn off:
 |---|---|
 | An arm pushes against something | The arms stop and float. Lower them to the rest pose by hand, then press **Turn off arms**. |
 | A move would come too close to the table | The move doesn't start, and the arms float. Lower them, then press **Turn off arms**. |
-| The board measures a different size from the board picked in **Board** | The run stops before the arms move. Pick the right board, then run it again. |
+| The board measures far off the size of the board picked in **Board** | The run stops before the arms move. Pick the right board, then run it again. |
 | The robot can't save the camera video fast enough | The run stops as soon as the recording does, and the arms float. Lower them, press **Turn off arms**, then run it again. |
 | An error | The arms float. Lower them, then press **Turn off arms**. |
 | You press **Stop** | The arms float for 8 seconds, then turn off. Lower them to the rest pose straight away. |
@@ -85,7 +96,7 @@ If the run ends after both recordings but before the result, you can check the r
 sudo axol calibration.cameras --recordings <folder> --board.id <board-id> --board.size "12 x 9 squares, 30 mm"
 ```
 
-For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration when every check passes, as the run does.
+For **Other size**, give the four sizes instead of `--board.size`: `--board.squares_x`, `--board.squares_y`, `--board.square_mm` and `--board.marker_mm`. It saves the calibration the same way the run does.
 
 `--recordings` also takes a finished run's evidence package folder, for example to check a run again with a changed limit. That package keeps its recordings, and the new package shares them without using more disk space.
 
@@ -99,38 +110,65 @@ A calibration passes only if every check passes:
 
 | Check | Limit | Applies to |
 |---|---|---|
-| Reprojection error, median | 0.5 px or less | Head camera |
-| Reprojection error, 95th percentile | 2 px or less | Head camera |
-| Corners within 3 px | 95% or more | Head camera |
-| Error in the outer 20% of the image, 95th percentile | 5 px or less | Head camera |
-| Reprojection error, median | 2 px or less | Each wrist camera |
-| Reprojection error, 95th percentile | 6 px or less | Each wrist camera |
+| Reprojection error, median | 0.5 px or less | Head camera, board held in front of it |
+| Reprojection error, 95th percentile | 2 px or less | Head camera, board held in front of it |
+| Corners within 3 px | 95% or more | Head camera, board held in front of it |
+| Error in the outer 20% of the image, 95th percentile | 5 px or less | Head camera, board held in front of it |
+| [Arm accuracy](#arm-accuracy-check), RMS | 10 mm and 5 degrees or less, from 10 or more views | Each arm |
 | Distinct poses in A and in B | 20 and 10 or more | Each camera |
 | Tilted views (15 degrees or more, from directions 10 degrees apart) | 4 or more | Each camera |
 | Image coverage | 12 of 16 cells, all four quadrants | Each camera |
 | Views where both eyes see the board, in A and in B | 10 or more each | Head camera |
 | Cross-camera error, median and 95th percentile | 1.5 px and 5 px or less | Head camera |
-| Repeatability between A and B | 0.5 degrees and 2.5 mm or less | Each camera |
+| Repeatability of the transform between the two eyes, A against B | 0.5 degrees, 2.5 mm and 2% of the baseline or less | Head camera |
 | Distance from CAD | 25 mm and 6 degrees or less | Each camera |
 | [Joint offset](#joint-offsets) | 5 degrees or less | Each fitted arm joint |
 
-The wrist cameras' views are predicted through the arm's joint angles, so their error includes how closely the arm reaches each pose, not only the lens. That is why their limits are wider. Their corners within 3 px and outer-image error are reported but not judged. The [factory intrinsics check](#factory-intrinsics-check) holds every lens, the wrist cameras' included, to 0.5 px.
+The factory intrinsics check must pass too. It holds every lens, the wrist cameras' included, to 0.5 px.
 
-The factory intrinsics check must pass too.
+Some camera positions are found through the arm's joint angles: each wrist camera, and the head camera's place on the robot, which comes from the board the arms place. Their errors include how closely the arm reaches each pose, so the arm accuracy check judges them. The result reports these numbers without judging them:
 
-Change a limit with `--checks.<name>`, for example `--checks.wrist_median_px 1.5`. The reprojection RMS and the head camera's epipolar residual are reported but not judged. So is the [arm accuracy check](#arm-accuracy-check), unless you set its limits.
+- each wrist camera's reprojection error, corners within 3 px and outer-image error;
+- the head camera's reprojection error on the board lying on the table;
+- repeatability between A and B for each camera's position on the robot;
+- how far the transform between the head camera's eyes, fitted on A, is from the factory value.
 
-When every check passes, the tool saves the calibration to `~/.almond/camera_calibration.json`. When a check fails, nothing is saved, and the previous calibration stays in use:
+To change the limits in the control panel, set **Pass limits** to **Custom** before you press **Run**. You can then change these limits for that run:
+
+| Field | Check |
+|---|---|
+| **Distance from CAD (mm)** and **Angle from CAD (degrees)** | Distance from CAD |
+| **Arm accuracy (mm)** and **Arm accuracy (degrees)** | Arm accuracy |
+| **Joint offset (degrees)** | Joint offset |
+| **Reprojection median (px)** and **Reprojection p95 (px)** | Reprojection error |
+
+The result lists every limit you changed, and so does `package.json` in the evidence package. Loosen a limit only to keep recording while you fix the cause. A calibration that passes with loosened limits places the cameras less accurately.
+
+On the command line, change any limit with `--checks.<name>`. For example:
+
+- `--checks.repeat_deg 0.5 --checks.repeat_mm 2.5` judges each camera position's repeatability;
+- `--checks.wrist_median_px 2 --checks.wrist_p95_px 6` judges the wrist cameras' reprojection error;
+- `--checks.head_table_views true` judges the head camera on the board lying on the table too;
+- `--checks.arm_translation_rmse_mm null` reports arm accuracy without judging it.
+
+The reprojection RMS and the head camera's epipolar residual are always reported, not judged.
+
+The tool saves every calibration to `~/.almond/camera_calibration.json`, replacing the one saved before. A failed calibration is saved too, marked as failed:
+
+- Data collection uses it only when **Allow failed camera calibration** is on. See [Camera mounts](/operations/mcap#camera-mounts).
+- With that setting off, recordings place the cameras from CAD until a calibration passes, even if the one it replaced had passed.
+
+To fix a failed check:
 
 | Failed check | What to do |
 |---|---|
 | Distinct poses, tilted views or image coverage of the head camera | Move the board to more parts of the view, and tilt it more. |
-| Distinct poses or coverage of a wrist camera | Put the board nearer the middle of the table, where both arms reach it. |
+| Distinct poses or coverage of a wrist camera | Put the board nearer the middle of the table, where both arms reach it. If the result says it left out views where the camera was still moving, check that the wrist camera mounts are tight and the base is parked. |
 | Reprojection error | Check the board is flat and undamaged, and the board size is right. |
-| Repeatability or distance from CAD | Check the camera mounts are tight, then calibrate again. |
+| Distance from CAD | Check the camera mounts are tight, then calibrate again. |
 | Joint offset | Zero that arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |
 | Factory intrinsics | Clean the lens, check the board, and calibrate again. If the same camera fails again, contact Almond support. |
-| Arm accuracy, when you set its limits | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the same arm fails again, contact Almond support. |
+| Arm accuracy | Check that the wrist camera mount and the gripper are tight on that arm. Zero the arm again with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. If the same arm fails again, contact Almond support. |
 
 ### Joint offsets
 
@@ -166,9 +204,9 @@ Each calibration checks how well the joints place each gripper's tool point (`le
 - Each wrist camera's view of the board gives where that camera is. The camera's fitted mount then gives where the tool point is.
 - The joints give the tool point too: the joint readings plus the joint offsets, through the URDF.
 
-The check compares the two tool poses in the `root` frame, over every wrist view in Recording B. It reports the errors without a limit. To judge them, set the limits your application needs. For example, `--checks.arm_translation_rmse_mm 10 --checks.arm_rotation_rmse_deg 5` fails a calibration when an arm's tool point is more than 10 mm or 5 degrees RMS off, or has fewer than 10 wrist views (`--checks.arm_samples`).
+The check compares the two tool poses in the `root` frame, over every wrist view in Recording B. It fails a calibration when an arm's tool point is more than 10 mm or 5 degrees RMS off, or has fewer than 10 wrist views. Change these with `--checks.arm_translation_rmse_mm`, `--checks.arm_rotation_rmse_deg` and `--checks.arm_samples`. Set a limit to `null` to report that error without judging it.
 
-The numbers are saved as `arm_accuracy` in `package.json` and in the calibration file. Each arm's entry lists the frame, the tool point, the number of views, and the RMS, 95th percentile and largest errors. The result is `MEASURED` without limits, or `PASS` or `FAIL` with them. Episodes record the result in their `calibration` metadata.
+The numbers are saved as `arm_accuracy` in `package.json` and in the calibration file. Each arm's entry lists the frame, the tool point, the number of views, and the RMS, 95th percentile and largest errors. The result is `PASS` or `FAIL`, or `MEASURED` when both limits are `null`. Episodes record the result in their `calibration` metadata.
 
 Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `E66138528F2B3F2A-20261201-01`. Its evidence package is a folder named by the ID, in `~/.almond/camera_calibration/`. The package is kept whether the calibration passed or failed. It holds:
 
@@ -187,7 +225,7 @@ Keep each package with the episodes recorded under that calibration.
 At the start of every episode, Collect data reads `~/.almond/camera_calibration.json`. It uses the file only when it passed and names this robot. The robot is named by its Axol hub serial.
 
 - Each measured camera is placed from the file. A lookup between the two frames in the file gives the file's values.
-- The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, and `/ee_pose`. Commands are written as they were sent. The `joint_offsets_rad` metadata lists the offsets, so you can recover the raw readings.
+- The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, `/ee_pose`, `/joint_command` and `/ee_target`. Measured and commanded positions are then in the same terms. The `joint_offsets_rad` metadata lists the offsets. Subtract them before you send recorded commands back to a robot.
 - A camera that was swapped after calibrating keeps its CAD position until you calibrate again.
 - A calibration stays in use until you replace it. To make calibrations expire, for example to enforce a recalibration schedule, run `axol calibration.cameras` with `--valid_days`. The file then gets a `due_at` time, and after it episodes use the CAD positions until you calibrate again.
 - Without a usable file, episodes use the CAD positions. When you start Collect data, it says why the file isn't used.

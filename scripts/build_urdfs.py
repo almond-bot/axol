@@ -219,14 +219,17 @@ class Body:
     )
 
     # The lift's full travel (m) and full speed (m/s) at the torso, split
-    # evenly over the stages. None keeps the export's travel and SIM_LIMITS'
-    # speed.
+    # evenly over the stages. The export's stages must agree with the travel
+    # (see check_lift). None keeps the export's travel and SIM_LIMITS' speed.
     lift_spec: tuple[float, float] | None = None
     # How far (m) the torso sits above where the export puts it with the
     # lift fully raised, measured on the robot. Split evenly over the stages,
     # and the base and floor move down by it, so the torso root stays the
     # world origin with every body joint at zero.
     lift_rise: float = 0.0
+    # A planar base whose export root is not on the floor: build() drops the
+    # base's frame (and the lift's) to the floor under its wheels.
+    base_on_floor: bool = False
 
     @property
     def links(self) -> frozenset[str]:
@@ -265,19 +268,24 @@ class Body:
 
 _TORSO_MASSES = {"s1": 3.0, "head": 0.3}
 
-# Jelly's lift at the torso: 667 mm from 0 to 100 % as the lift reports it,
-# measured with a tape on a parcel Jelly (floor to the head camera's lenses:
-# 885 mm at 25 %, 1385 mm at 100 %; the head camera's floor fit agrees at
-# 75 %), at 40 mm/s (https://almond.bot/jelly-mobile). Each of its two
-# stages travels 333.5 mm at 20 mm/s. The export's stages are the CAD's
-# (340 mm each).
-JELLY_LIFT_SPEC = (0.667, 0.04)
-# Fully raised, the lift holds the torso 74 mm higher than the exports, which
-# stack its three 345 mm sections end to end: on the parcel Jelly the head
-# camera's lenses sit 1385 mm above the floor at 100 %, the export puts them
-# at 1311 mm. Both Jellys carry the same lift (their exports differ only in
-# the base under it), so both take it.
-JELLY_LIFT_RISE = 0.074
+# Jelly's lift at the torso: 672 mm of travel (its stroke, measured on a
+# Jelly from the floor to the top of the Axol mount plate: 590 mm fully
+# lowered, 1262 mm fully raised) at 40 mm/s, so each of its two stages
+# travels 336 mm at 20 mm/s. Jelly's export (export 18) has the lift's real
+# height, so it needs no rise.
+JELLY_LIFT_SPEC = (0.672, 0.04)
+# The parcel Jelly's lift at the torso: 667 mm from 0 to 100 % as the lift
+# reports it, measured with a tape on a parcel Jelly (floor to the head
+# camera's lenses: 885 mm at 25 %, 1385 mm at 100 %; the head camera's floor
+# fit agrees at 75 %), at 40 mm/s. Each of its two stages travels 333.5 mm
+# at 20 mm/s.
+PARCEL_JELLY_LIFT_SPEC = (0.667, 0.04)
+# Fully raised, the lift holds the torso 74 mm higher than the parcel Jelly's
+# export, which stacks the column's three 345 mm sections end to end: the
+# head camera's lenses sit 1385 mm above the floor at 100 %, the export puts
+# them at 1311 mm. With the rise its model agrees with Jelly's export 18
+# within 10 mm (there the lenses sit 1395 mm above the floor fully raised).
+PARCEL_JELLY_LIFT_RISE = 0.074
 
 JELLY = Body(
     key="mobile",
@@ -358,7 +366,7 @@ JELLY = Body(
     planar=True,
     wheel_offset=0.2158,
     lift_spec=JELLY_LIFT_SPEC,
-    lift_rise=JELLY_LIFT_RISE,
+    base_on_floor=True,
 )
 
 # The parcel Jelly: a smaller base (500 mm square, wheels 183.5 mm from the
@@ -421,7 +429,12 @@ PARCEL_JELLY = replace(
     ),
     wheel_offset=0.1835,
     # The export leaves the stages unbounded; they are Jelly's.
-    lift_travel=0.3335,
+    lift_travel=PARCEL_JELLY_LIFT_SPEC[0] / 2,
+    lift_spec=PARCEL_JELLY_LIFT_SPEC,
+    lift_rise=PARCEL_JELLY_LIFT_RISE,
+    # Its export root is the jelly link, 10 mm below the floor under the
+    # wheels; the lidar's pose is in that frame.
+    base_on_floor=False,
     # The Mid-360 at the front of the deck, centred, its dome through the
     # deck plate, which tilts it 8 degrees front down. It sits turned 90
     # degrees right on that plate (its +x to the right, +y forward): about
@@ -606,7 +619,7 @@ BODY_JOINTS_NOTE = {
     "mobile": (
         "the Jelly base in the plane (base_x, base_y, base_yaw about the "
         "Jelly centre, in the world frame), the lift (lift, 0 = fully raised, "
-        "0.3335 m = fully lowered, lowering each of the two stages; lift_2 "
+        "{lift_lowered} m = fully lowered, lowering each of the two stages; lift_2 "
         "mimics it, so the torso lowers twice the lift value), the four "
         "wheels (continuous), "
     ),
@@ -841,8 +854,7 @@ VARIANTS = (
 
 # How far each finger slides from closed to fully open (m): half the
 # parallel gripper's 95 mm opening, as both fingers move. The exports' finger
-# ranges are the CAD's (58.8 mm on Jelly's, 44 mm on the others), not the
-# mechanism's.
+# ranges are the CAD's (44 mm), not the mechanism's.
 FINGER_TRAVEL_M = 0.0475
 
 
@@ -992,6 +1004,70 @@ def check_equivalent(
     _zero(export)
 
 
+# A limit beyond this (m) is no limit: Onshape exports an unlimited slider
+# as +-10000.
+_NO_LIMIT = 100.0
+
+
+def _raised_zero(path: Path, names: tuple[str, ...]) -> yourdfpy.URDF:
+    """The export with its lift stages zeroed fully raised.
+
+    An export may sit anywhere in the lift's stroke (one Jelly export is
+    fully lowered at zero and raises to -0.336 m). Each stage's origin moves
+    to the stroke's raised end (its lower limit: the stages lower along -z),
+    and every stage takes the one limited stage's range, from 0. Onshape's
+    loop-closure helpers (massless links on their own sliders, closing the
+    mechanism) are dropped when nothing in the model hangs off them. The
+    parcel Jelly's export hangs its second lift post on one, so a helper
+    with a real link below it stays.
+    """
+    root = ET.parse(path).getroot()
+    stages = [j for j in root.findall("joint") if j.get("name") in names]
+    ranges = {
+        (float(lim.get("lower")), float(lim.get("upper")))
+        for j in stages
+        if (lim := j.find("limit")) is not None
+        and max(abs(float(lim.get("lower"))), abs(float(lim.get("upper")))) < _NO_LIMIT
+    }
+    if len(ranges) > 1:
+        raise SystemExit(f"lift stages differ: {sorted(ranges)}")
+    if ranges:
+        lo, hi = ranges.pop()
+        for j in stages:
+            origin = j.find("origin")
+            rot = trimesh.transformations.euler_matrix(
+                *(float(v) for v in origin.get("rpy", "0 0 0").split()), axes="sxyz"
+            )[:3, :3]
+            axis = np.array([float(v) for v in j.find("axis").get("xyz").split()])
+            xyz = np.array([float(v) for v in origin.get("xyz", "0 0 0").split()])
+            origin.set("xyz", " ".join(f"{v:.9g}" for v in xyz + rot @ axis * lo))
+            j.find("limit").set("lower", "0")
+            j.find("limit").set("upper", f"{hi - lo:.9g}")
+        if lo:
+            print(f"lift: zeroed at the export's raised end ({lo:+.4f} m)")
+    closures = {
+        ln.get("name")
+        for ln in root.findall("link")
+        if "loop_closure" in ln.get("name")
+    }
+    edges = [
+        (j.find("parent").get("link"), j.find("child").get("link"))
+        for j in root.findall("joint")
+    ]
+    while kept := {p for p, c in edges if p in closures and c not in closures}:
+        closures -= kept
+    for el in list(root):
+        if (el.tag == "link" and el.get("name") in closures) or (
+            el.tag == "joint" and el.find("child").get("link") in closures
+        ):
+            root.remove(el)
+    return yourdfpy.URDF.load(
+        io.StringIO(ET.tostring(root, encoding="unicode")),
+        load_meshes=False,
+        build_collision_scene_graph=False,
+    )
+
+
 def check_lift(
     export: yourdfpy.URDF, names: tuple[str, ...], travel_override: float | None
 ) -> float:
@@ -1132,7 +1208,8 @@ class Frames:
         self.classic, self.export, self.tf = classic, export, tf
         self.variant = variant
         # The export root in the classic frame: the ground under the robot
-        # when its body stands on it.
+        # when its body stands on it (build() drops a planar base's to the
+        # floor, for exports whose root is elsewhere).
         self.jelly_center = tf[:3, 3].copy()
         # The floor link's pose, if the body stands on the floor; set by build().
         self.floor: np.ndarray | None = None
@@ -2062,7 +2139,13 @@ def _header(variant: Variant) -> str:
         else ""
     )
     model_note = MODEL_NOTE.format(
-        body_joints=BODY_JOINTS_NOTE.get(body.key, ""),
+        body_joints=BODY_JOINTS_NOTE.get(body.key, "").format(
+            lift_lowered=(
+                f"{body.lift_spec[0] / len(body.lift_joints):g}"
+                if body.lift_spec
+                else ""
+            )
+        ),
         gripper_joints=variant.gripper_joints,
         ik=" ".join(
             (
@@ -2253,8 +2336,14 @@ def write_urdf(
                 effort_velocity=SIM_LIMITS["plate"],
             )
         else:
-            # Fingers: 0 = the export's pose, along its axis, from the
-            # export's closed end over the gripper's travel.
+            # Fingers: 0 = the export's pose, from the export's closed end
+            # over the gripper's travel, positive opening (an export that
+            # opens toward negative gets its axis flipped).
+            axis = np.asarray(joint.axis, dtype=float)
+            lo, hi = finger_range(float(joint.limit.lower), float(joint.limit.upper))
+            if abs(hi) < abs(lo):
+                axis, lo, hi = -axis, -hi, -lo
+            lo, hi = round(lo, 6) + 0.0, round(hi, 6) + 0.0  # no -0.0
             _joint(
                 robot,
                 f"{name}_joint",
@@ -2262,8 +2351,8 @@ def write_urdf(
                 moving.parent,
                 name,
                 pose,
-                joint.axis,
-                finger_range(float(joint.limit.lower), float(joint.limit.upper)),
+                axis,
+                (lo, hi),
                 mimic=f"{moving.mimic}_joint" if moving.mimic else None,
                 effort_velocity=SIM_LIMITS["finger"],
             )
@@ -2347,6 +2436,25 @@ def graft(robot: ET.Element, links: dict[str, ET.Element], variant: Variant) -> 
     print(f"took the links above the body from {variant.donor.name}")
 
 
+def _lowest(export: yourdfpy.URDF, export_dir: Path, frames: Frames) -> float:
+    """The body's lowest point (its wheels' bottoms) in the classic root
+    frame, every joint at zero."""
+    variant = frames.variant
+    owner = groups(export, variant.all_anchors)
+    lowest = np.inf
+    for link_name, link in export.link_map.items():
+        if owner.get(link_name) not in variant.body.anchors.values():
+            continue
+        pose = frames.tf @ export.get_transform(link_name, export.base_link)
+        for vis in link.visuals:
+            origin = vis.origin if vis.origin is not None else np.eye(4)
+            pts = trimesh.transform_points(
+                _mesh(export_dir, vis.geometry.mesh.filename).vertices, pose @ origin
+            )
+            lowest = min(lowest, float(pts[:, 2].min()))
+    return lowest
+
+
 def build(args: argparse.Namespace, export_dir: Path) -> None:
     """Every URDF of one export (its gripper's Variant)."""
     urdfs = sorted((export_dir / "urdf").glob("*.urdf"))
@@ -2355,6 +2463,8 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
     classic = _load(CLASSIC_URDF)
     export = _load(urdfs[0])
     body = next(b for b in BODIES if b.matches(export))
+    if body.lift_joints:
+        export = _raised_zero(urdfs[0], body.lift_joints)
     found = [v for v in VARIANTS if v.body is body and v.marker in export.link_map]
     if len(found) != 1:
         raise SystemExit(f"{export_dir}: not a known body and gripper's export")
@@ -2366,6 +2476,11 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
     lift_velocity = SIM_LIMITS["lift"][1]
     if body.lift_spec is not None:
         stages = len(body.lift_joints)
+        if abs(lift_travel - body.lift_spec[0] / stages) > 1e-3:
+            raise SystemExit(
+                f"the export's lift stages travel {lift_travel:.4f} m, not "
+                f"{body.lift_spec[0] / stages:.4f} m (Body.lift_spec)"
+            )
         lift_travel = body.lift_spec[0] / stages
         lift_velocity = body.lift_spec[1] / stages
         print(
@@ -2382,6 +2497,10 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
         )
         print(f"  {name:12s} [{lo:+.4f}, {hi:+.4f}]{mark}")
     frames = Frames(classic, export, tf, variant)
+    if body.base_on_floor:
+        # The base's frame (and the lift's) sits on the floor it drives on,
+        # under the wheels, wherever the export puts its root.
+        frames.jelly_center[2] = _lowest(export, export_dir, frames)
     visuals, pieces, in_root = build_meshes(
         export,
         export_dir,

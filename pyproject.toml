@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "almond-axol"
-version = "0.2.50"
+version = "0.2.54"
 description = "Almond Axol SDK"
 license = { text = "MIT" }
 readme = "README.md"
@@ -18,6 +18,9 @@ dependencies = [
     # reinstalling the same Axol version cannot silently cross a breaking
     # upstream boundary; widen these caps deliberately after CI/hardware tests.
     "aiortc>=1.14.0,<1.15", # WebRTC transport for headset camera video (pulls av)
+    # Jelly's LiTime battery packs report their BMS over Bluetooth LE
+    # (almond_axol/robot/battery_packs.py). BlueZ over D-Bus on Linux.
+    "bleak>=1.1,<4",
     "draccus>=0.11.6,<0.12",
     "fastapi>=0.135.2,<0.136",
     # jax.export serialization (kinematics/aot.py: the IK solve is exported
