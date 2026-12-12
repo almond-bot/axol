@@ -3,7 +3,7 @@ title: "zed.depth-model"
 description: "Prepare the ZED SDK's neural depth so the 3D scene can use it."
 ---
 
-Prepares the ZED SDK's neural depth model for this computer's GPU. Teleop's 3D scene needs it (see [Neural depth](/operations/teleop#neural-depth)). [`axol provision`](/cli/provision) runs it for you, so you only need it by hand after a ZED SDK update or when the scene says the model isn't prepared.
+Prepares the ZED SDK's neural depth models for this computer's GPU. Teleop's 3D scene needs it (see [Neural depth](/operations/teleop#neural-depth)). [`axol provision`](/cli/provision) runs it for you, so you only need it by hand after a ZED SDK update or when the scene says the model isn't prepared.
 
 ```bash
 axol zed.depth-model
@@ -11,11 +11,20 @@ axol zed.depth-model
 
 It takes a few minutes and keeps the GPU busy, so run it when no operation is running. It opens no camera.
 
-When the model is ready, the command says so and exits. If it reports that it can't write the model, run it again with `sudo`.
+Without `--mode`, it prepares every model the computer uses:
+
+| Compute | Depth model |
+|---|---|
+| Thor 128GB | `NEURAL_PLUS` |
+| Orin NX 16GB, AGX Orin 64GB | `NEURAL_LIGHT` |
+
+Until `NEURAL_PLUS` is ready, the cameras use `NEURAL_LIGHT`.
+
+When the models are ready, the command says so and exits. If it reports that it can't write the model, run it again with `sudo`.
 
 | Flag | Description |
 |---|---|
-| `--mode` | The depth model to prepare: `NEURAL_LIGHT` (the default, used by the 3D scene), `NEURAL` or `NEURAL_PLUS`. |
+| `--mode` | Prepare only this model: `NEURAL_LIGHT`, `NEURAL`, `NEURAL_PLUS` or `NEURAL_MAX`. |
 
 <Note>
   Run [`zed.install`](/cli/zed-install) first. The command needs `pyzed`. Until the model is ready, the head camera streams video but adds nothing to the scene.

@@ -150,9 +150,10 @@ def test_the_layout_matches_the_zedsrc_patch() -> None:
     assert at == depth_frames._SDM_SLOT_HEAD == 64
 
 
-def test_the_build_applies_the_depth_patch_last() -> None:
-    assert build_zed._PATCHES[-1] == PATCH
-    assert PATCH.exists()
+def test_the_build_applies_the_depth_patches_last() -> None:
+    assert build_zed._PATCHES[-2] == PATCH
+    assert build_zed._PATCHES[-1].name == "zed-gstreamer-neural-max.patch"
+    assert all(patch_file.exists() for patch_file in build_zed._PATCHES)
 
 
 # -- the depth model -------------------------------------------------------------
@@ -170,6 +171,45 @@ def test_the_depth_model_must_be_optimized(tmp_path: Path) -> None:
     assert not ready("NEURAL", tmp_path)
     assert not ready("PERFORMANCE", tmp_path)
     assert not ready("NEURAL_LIGHT", tmp_path / "missing")
+    (tmp_path / "neural_depth_max_1.4.model2").write_bytes(b"m")
+    assert not ready("NEURAL_MAX", tmp_path)
+    # As the SDK names it: after the model's bundle.
+    optimized = ".neural_depth_max_1.4_bundle_593b113b.model2_optimized-e3-kcegl-1"
+    (tmp_path / optimized).write_bytes(b"o")
+    assert ready("NEURAL_MAX", tmp_path)
+    assert not ready("NEURAL", tmp_path)  # MAX's model isn't NEURAL's
+    # The optimized copy carries the bundle's version, not the file's.
+    (tmp_path / "neural_depth_plus_5.9.model2").write_bytes(b"m")
+    assert not ready("NEURAL_PLUS", tmp_path)
+    plus = ".neural_depth_plus_5.8_bundle_2b476793.model2_optimized-e3-kcebl-1"
+    (tmp_path / plus).write_bytes(b"o")
+    assert ready("NEURAL_PLUS", tmp_path)
+    assert not ready("NEURAL", tmp_path)
+
+
+THOR = "NVIDIA Jetson AGX Thor Developer Kit"
+
+
+def test_a_thor_runs_sharper_depth_models() -> None:
+    modes = depth_specs.depth_modes
+    assert modes("overhead", host="NVIDIA Jetson AGX Orin") == ("NEURAL_LIGHT",)
+    assert modes("overhead", host=THOR) == ("NEURAL_PLUS", "NEURAL_LIGHT")
+    assert modes("left_arm", "ZED X Nano", host=THOR) == ("NEURAL_PLUS", "NEURAL_LIGHT")
+    assert depth_specs.host_depth_modes(THOR) == ("NEURAL_PLUS", "NEURAL_LIGHT")
+    assert depth_specs.host_depth_modes("") == ("NEURAL_LIGHT",)
+
+
+def test_a_camera_falls_back_to_a_prepared_model(tmp_path: Path) -> None:
+    pick = depth_specs.pick_depth_mode
+    best = ("NEURAL_MAX", "NEURAL_PLUS", "NEURAL_LIGHT")
+    assert pick(best, resources=tmp_path) == "NEURAL_LIGHT"  # none ready
+    for name in ("neural_depth_plus_5.9", "neural_depth_max_1.4"):
+        (tmp_path / f"{name}.model2").write_bytes(b"m")
+        (tmp_path / f".{name}.model2_optimized-e3").write_bytes(b"o")
+    assert pick(best, resources=tmp_path) == "NEURAL_MAX"
+    # A camera plugin built without NEURAL_MAX.
+    supported = {"NEURAL_LIGHT", "NEURAL", "NEURAL_PLUS"}
+    assert pick(best, supported, resources=tmp_path) == "NEURAL_PLUS"
 
 
 # -- specs and sources -------------------------------------------------------------
@@ -181,11 +221,22 @@ def test_every_stereo_depth_camera_asks_for_neural_depth() -> None:
         "left_arm": {},
         "right_arm": {"stereo": True},
     }
-    with patch.object(depth_specs, "depth_fps", return_value=10):
+    with (
+        patch.object(depth_specs, "depth_fps", return_value=10),
+        patch.object(depth_specs, "_host_model", return_value="Orin NX"),
+    ):
         depth_specs.apply_depth_specs(specs, ["overhead", "left_arm", "right_arm"])
-    assert specs["overhead"]["depth"] == {"fps": 10, "mode": "NEURAL_LIGHT"}
-    assert specs["right_arm"]["depth"] == {"fps": 10, "mode": "NEURAL_LIGHT"}
+    assert specs["overhead"]["depth"] == {"fps": 10, "modes": ["NEURAL_LIGHT"]}
+    assert specs["right_arm"]["depth"] == {"fps": 10, "modes": ["NEURAL_LIGHT"]}
     assert "depth" not in specs["left_arm"]
+    specs = {"overhead": {"stereo": True}, "right_arm": {"stereo": True}}
+    with (
+        patch.object(depth_specs, "depth_fps", return_value=15),
+        patch.object(depth_specs, "_host_model", return_value=THOR),
+    ):
+        depth_specs.apply_depth_specs(specs, ["overhead", "right_arm"])
+    assert specs["overhead"]["depth"]["modes"][0] == "NEURAL_PLUS"
+    assert specs["right_arm"]["depth"]["modes"][0] == "NEURAL_PLUS"
 
 
 def test_the_depth_map_follows_the_capture_size() -> None:
@@ -367,6 +418,28 @@ def test_relay_opens_the_camera_with_the_sdk_depth() -> None:
         # HD1200's eye is 1920 x 1200: the map is half of it.
         assert (meta["width"], meta["height"], meta["fps"]) == (960, 600, 10)
         assert opened.depth_problem is None
+    finally:
+        opened.depth_writer.close()
+
+
+def test_relay_opens_the_camera_with_the_best_prepared_mode() -> None:
+    cam = _Cam()
+    fake, calls = _opener([(cam, {"overhead_sbs": cam})])
+    spec = {**SPEC, "depth": {"fps": 15, "modes": ["NEURAL_MAX", "NEURAL_PLUS"]}}
+    zedsrc, model = _can_compute_depth()
+    without_max = frozenset({"NEURAL_LIGHT", "NEURAL", "NEURAL_PLUS"})
+    with (
+        patch.object(video_proc, "_open_gst_camera", fake),
+        patch("almond_axol.video.gst_zed.zedsrc_depth_modes", return_value=without_max),
+        zedsrc,
+        model,
+    ):
+        opened = video_proc._open_camera_with_branches(
+            "overhead", spec, want_depth=True
+        )
+    try:
+        assert calls[0]["depth"]["mode"] == "NEURAL_PLUS"
+        assert opened.depth_meta["depth_mode"] == "NEURAL_PLUS"
     finally:
         opened.depth_writer.close()
 
@@ -604,4 +677,32 @@ def test_depth_model_is_a_command() -> None:
 
     args = build_parser().parse_args(["zed.depth-model", "--mode", "NEURAL"])
     assert args.mode == "NEURAL"
-    assert build_parser().parse_args(["zed.depth-model"]).mode == "NEURAL_LIGHT"
+    assert build_parser().parse_args(["zed.depth-model"]).mode is None
+
+
+def test_provisioning_needs_only_the_fastest_model(capsys) -> None:
+    from almond_axol.cli.zed import depth_model
+
+    tried: list[str] = []
+
+    def one(mode: str) -> None:
+        tried.append(mode)
+        if mode == "NEURAL_PLUS":
+            raise RuntimeError("zed.depth-model exited with 1")
+
+    with (
+        patch.object(depth_model, "_ensure_one", one),
+        patch.object(depth_specs, "_host_model", return_value=THOR),
+        patch.object(depth_model.ZED_RESOURCES.__class__, "is_dir", return_value=True),
+    ):
+        depth_model.ensure()
+        assert tried == ["NEURAL_PLUS", "NEURAL_LIGHT"]
+        assert "couldn't prepare the NEURAL_PLUS" in capsys.readouterr().out
+        tried.clear()
+
+        def light_fails(mode: str) -> None:
+            raise RuntimeError("zed.depth-model exited with 1")
+
+        with patch.object(depth_model, "_ensure_one", light_fails):
+            with pytest.raises(RuntimeError):
+                depth_model.ensure()

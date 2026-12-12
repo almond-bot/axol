@@ -22,13 +22,19 @@ import sys
 import time
 from typing import Any
 
-from ...video.depth_specs import SDK_DEPTH_MODE, ZED_RESOURCES, neural_depth_ready
+from ...video.depth_specs import (
+    SDK_DEPTH_MODE,
+    ZED_RESOURCES,
+    host_depth_modes,
+    neural_depth_ready,
+)
 
 # zedsrc depth mode -> pyzed AI_MODELS names, newest SDK spelling first.
 _AI_MODEL_NAMES: dict[str, tuple[str, ...]] = {
     "NEURAL_LIGHT": ("NEURAL_LIGHT_DEPTH",),
     "NEURAL": ("NEURAL_DEPTH",),
     "NEURAL_PLUS": ("NEURAL_PLUS_DEPTH",),
+    "NEURAL_MAX": ("NEURAL_MAX_DEPTH",),
 }
 
 
@@ -112,18 +118,38 @@ def optimize(mode: str = SDK_DEPTH_MODE, *, sl: Any = None) -> bool:
 _OPTIMIZE_TIMEOUT_S = 20 * 60.0
 
 
-def ensure(mode: str = SDK_DEPTH_MODE) -> None:
-    """``axol provision``'s step: optimize ``mode``'s model unless it is ready.
+def ensure(mode: str | None = None) -> None:
+    """``axol provision``'s step: optimize the depth models this host uses.
 
-    Returns quietly when the host has no ZED SDK resources (nothing to
-    optimize). Otherwise runs :func:`optimize` in a fresh interpreter, which
-    asks the SDK whether the model is ready (a few seconds) and optimizes it
-    when not, bounded by a timeout, through ``sudo -n`` when this account
-    can't write the SDK's resources, and raises when it fails.
+    ``mode`` prepares only that model. Otherwise every mode of
+    :func:`~almond_axol.video.depth_specs.host_depth_modes`: a Thor's
+    NEURAL_PLUS as well as :data:`SDK_DEPTH_MODE`. Only
+    :data:`SDK_DEPTH_MODE` must succeed; a camera whose better model isn't
+    ready runs on it.
     """
     if not ZED_RESOURCES.is_dir():
         print(f"No ZED SDK resources at {ZED_RESOURCES}; skipping the depth model.")
         return
+    for each in (mode,) if mode else host_depth_modes():
+        try:
+            _ensure_one(each)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            if each == SDK_DEPTH_MODE or mode:
+                raise
+            print(
+                f"WARNING: couldn't prepare the {each} depth model ({exc}). The "
+                f"cameras use {SDK_DEPTH_MODE} until `axol zed.depth-model "
+                f"--mode {each}` succeeds."
+            )
+
+
+def _ensure_one(mode: str) -> None:
+    """Run :func:`optimize` for ``mode`` in a fresh interpreter; raise on failure.
+
+    The child asks the SDK whether the model is ready (a few seconds) and
+    optimizes it when not, bounded by a timeout, through ``sudo -n`` when
+    this account can't write the SDK's resources.
+    """
     cmd = [
         sys.executable,
         "-c",
@@ -146,13 +172,23 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
     parser.add_argument(
         "--mode",
         choices=sorted(_AI_MODEL_NAMES),
-        default=SDK_DEPTH_MODE,
-        help="Depth model to prepare.",
+        default=None,
+        help="Depth model to prepare (default: every model this computer uses).",
     )
     parser.set_defaults(func=run)
 
 
 def run(args: object = None) -> None:
-    """Optimize the neural depth model, exiting non-zero on failure."""
-    if not optimize(getattr(args, "mode", None) or SDK_DEPTH_MODE):
-        sys.exit(1)
+    """Optimize the neural depth models, exiting non-zero on failure.
+
+    Without ``--mode``, every model this host uses; only
+    :data:`SDK_DEPTH_MODE` must succeed.
+    """
+    mode = getattr(args, "mode", None)
+    if mode:
+        if not optimize(mode):
+            sys.exit(1)
+        return
+    for each in host_depth_modes():
+        if not optimize(each) and each == SDK_DEPTH_MODE:
+            sys.exit(1)

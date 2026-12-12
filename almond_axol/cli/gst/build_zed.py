@@ -79,6 +79,9 @@ _PATCHES = tuple(
         # a few frames a second, written to shared memory
         # (almond_axol.video.depth_frames.DepthMapWriter).
         "zed-gstreamer-depth-shm.patch",
+        # zedsrc's depth-mode NEURAL_MAX (ZED SDK 5.6+). Too slow for the
+        # scene's cameras today (almond_axol.video.depth_specs.depth_modes).
+        "zed-gstreamer-neural-max.patch",
     )
 )
 

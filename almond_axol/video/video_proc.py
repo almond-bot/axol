@@ -823,6 +823,31 @@ def _depth_writer_for(name: str, spec: dict) -> tuple[object, dict] | None:
     return maps, {"writer": maps, "fps": fps, "mode": mode}
 
 
+def _choose_depth_mode(name: str, spec: dict) -> None:
+    """Set ``spec["depth"]["mode"]`` to the best of its ``modes`` this host can run.
+
+    That is the first mode the installed ``zedsrc`` accepts whose model is
+    prepared (:func:`~almond_axol.video.depth_specs.pick_depth_mode`).
+    """
+    from .depth_specs import SDK_DEPTH_MODE, pick_depth_mode
+    from .gst_zed import zedsrc_depth_modes
+
+    request = spec.get("depth")
+    if not isinstance(request, dict) or request.get("mode"):
+        return
+    modes = list(request.get("modes") or [SDK_DEPTH_MODE])
+    mode = pick_depth_mode(modes, zedsrc_depth_modes())
+    if mode != modes[0]:
+        _logger.info(
+            "video relay: %s computes %s depth (%s isn't prepared on this "
+            "computer: run 'axol gst.build-zed' and 'axol zed.depth-model')",
+            name,
+            mode,
+            modes[0],
+        )
+    request["mode"] = mode
+
+
 def _depth_problem(name: str, spec: dict) -> str | None:
     """Why ``spec``'s camera can't give the scene neural depth, or None.
 
@@ -913,6 +938,8 @@ def _open_camera_with_branches(
     if not spec.get("stereo") or resolution not in _RESOLUTION_DIMS:
         return None
     want = {"preview": preview_cond is not None, "depth": bool(want_depth)}
+    if want_depth:
+        _choose_depth_mode(name, spec)
     depth_problem = _depth_problem(name, spec) if want_depth else None
     if depth_problem is not None:
         want["depth"] = False

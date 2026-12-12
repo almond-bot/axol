@@ -160,7 +160,7 @@ With **Live view** on, the **Teleop** page and the headset draw what the head ca
 
 ### Neural depth
 
-The scene measures depth with the ZED SDK's neural depth, which runs on the GPU. Its model must be prepared once for each computer. [`axol provision`](/cli/provision) does this, and the one-command install and each update run it. The first time takes a few minutes.
+The scene measures depth with the ZED SDK's neural depth, which runs on the GPU. On Thor, the cameras use the sharper `NEURAL_PLUS` model. Other computers use the fastest model (`NEURAL_LIGHT`). Each model must be prepared once for each computer. [`axol provision`](/cli/provision) does this, and the one-command install and each update run it. The first time takes a few minutes.
 
 When a depth camera can't give depth, it still streams video. The scene's status line on the **Teleop** page says why:
 

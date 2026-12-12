@@ -2,7 +2,7 @@
 
 The relay subprocess owns the cameras (:mod:`almond_axol.video.video_proc`).
 A camera spec with a ``"depth"`` key opens with the patched ``zedsrc``
-computing the SDK's neural depth (:data:`SDK_DEPTH_MODE`) on the GPU. The
+computing the SDK's neural depth (:func:`depth_modes`) on the GPU. The
 camera writes each map, with the rectified left eye it belongs to, into a
 :class:`~almond_axol.video.depth_frames.DepthMapWriter` block for the scene
 worker. Only stereo cameras with depth (head ZED X Mini, ZED X Nano wrists)
@@ -55,7 +55,19 @@ _RATES: tuple[tuple[str, int], ...] = (("THOR", 15), ("AGX ORIN", 6))
 _MODEL_PATH = Path("/proc/device-tree/model")
 
 SDK_DEPTH_MODE = "NEURAL_LIGHT"
-"""The ZED SDK depth mode the scene asks for: the SDK's fastest neural depth."""
+"""The SDK's fastest neural depth: every depth camera's mode on a host without
+better ones (:func:`depth_modes`), and the fallback everywhere."""
+
+# On a Thor, the depth modes a camera asks for, best first. The relay opens
+# the camera with the first one that is prepared (:func:`pick_depth_mode`).
+# zedsrc computes a depth frame on its video thread, between two captures, so
+# a mode must finish within a frame: NEURAL_PLUS does (under 8 ms at SVGA,
+# under 17 ms at HD1200 on a Thor). NEURAL_MAX takes 66 ms at SVGA and 154 ms
+# at HD1200, which would stall the video, so no camera asks for it yet.
+_THOR_HEAD_MODES = ("NEURAL_PLUS", SDK_DEPTH_MODE)
+_THOR_WRIST_MODES = ("NEURAL_PLUS", SDK_DEPTH_MODE)
+_HEAD_CAMERA = "ZED X Mini"
+_HEAD_SLOT = "overhead"
 
 ZED_RESOURCES = Path("/usr/local/zed/resources")
 """Where the ZED SDK keeps its depth models and their optimized copies."""
@@ -65,6 +77,7 @@ _NEURAL_MODELS = {
     "NEURAL_LIGHT": "neural_depth_light_",
     "NEURAL": "neural_depth_",
     "NEURAL_PLUS": "neural_depth_plus_",
+    "NEURAL_MAX": "neural_depth_max_",
 }
 
 # Why a depth camera gives the scene nothing (shown on the Teleop page and in
@@ -84,18 +97,64 @@ NO_GSTREAMER = (
 )
 
 
+def _host_model(model: str | None) -> str:
+    if model is not None:
+        return model
+    try:
+        return _MODEL_PATH.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def depth_modes(
+    slot: str, camera: str | None = None, host: str | None = None
+) -> tuple[str, ...]:
+    """The depth modes ``slot``'s camera asks for, best first.
+
+    ``camera`` is its product name ("ZED X Mini"; None: decide by the slot,
+    the head camera is ``overhead``). ``host`` is the device-tree model
+    string (read from the host when None). A Thor runs NEURAL_PLUS; other
+    hosts run :data:`SDK_DEPTH_MODE`. The last mode is always
+    :data:`SDK_DEPTH_MODE`.
+    """
+    if "THOR" not in _host_model(host).upper():
+        return (SDK_DEPTH_MODE,)
+    head = camera == _HEAD_CAMERA if camera is not None else slot == _HEAD_SLOT
+    return _THOR_HEAD_MODES if head else _THOR_WRIST_MODES
+
+
+def host_depth_modes(host: str | None = None) -> tuple[str, ...]:
+    """Every depth mode this host's cameras may ask for, best first."""
+    modes = [*depth_modes(_HEAD_SLOT, host=host), *depth_modes("", host=host)]
+    return tuple(sorted(set(modes), key=modes.index))
+
+
+def pick_depth_mode(
+    modes: Iterable[str],
+    supported: Iterable[str] | None = None,
+    resources: Path = ZED_RESOURCES,
+) -> str:
+    """The first of ``modes`` that the camera plugin accepts and is prepared.
+
+    ``supported`` is the set the installed ``zedsrc`` accepts (None: any).
+    When none is ready, the last mode, so the scene says which model to
+    prepare.
+    """
+    modes = tuple(modes) or (SDK_DEPTH_MODE,)
+    allowed = None if supported is None else set(supported)
+    for mode in modes:
+        if (allowed is None or mode in allowed) and neural_depth_ready(mode, resources):
+            return mode
+    return modes[-1]
+
+
 def depth_fps(model: str | None = None) -> int:
     """The rate the cameras compute depth at on this host's Jetson module.
 
     ``model`` is the device-tree model string (read from the host when
     None). Unknown hosts get :data:`DEPTH_FPS`.
     """
-    if model is None:
-        try:
-            model = _MODEL_PATH.read_text(errors="replace")
-        except OSError:
-            model = ""
-    key = model.upper()
+    key = _host_model(model).upper()
     for name, fps in _RATES:
         if name in key:
             return fps
@@ -120,26 +179,30 @@ def neural_depth_ready(
 
     The SDK optimizes a neural depth model for the GPU the first time a
     camera opens with it, which takes minutes and would hold up the video.
-    True when the model and an optimized copy of it are both in
-    ``resources``.
+    True when a model of ``mode``'s family and an optimized copy of one are
+    both in ``resources``. The optimized copy is named after the bundle the
+    SDK built it from, whose version can differ from the model file's
+    (``neural_depth_plus_5.9.model2`` is optimized as
+    ``.neural_depth_plus_5.8_bundle_<hash>.model2_optimized-...``).
     """
     prefix = _NEURAL_MODELS.get(mode)
     if prefix is None:
         return False
+
+    def ours(name: str) -> bool:
+        # NEURAL's prefix also matches the other models' names.
+        return name[len(prefix) : len(prefix) + 1].isdigit()
+
     try:
-        models = sorted(resources.glob(f"{prefix}*.model2"))
+        models = [m for m in resources.glob(f"{prefix}*.model2") if ours(m.name)]
+        optimized = [
+            o
+            for o in resources.glob(f".{prefix}*.model2_optimized*")
+            if ours(o.name[1:])
+        ]
     except OSError:
         return False
-    for model in models:
-        rest = model.name[len(prefix) :]
-        if not rest[:1].isdigit():
-            continue  # NEURAL's prefix also matches the LIGHT and PLUS models
-        try:
-            if any(resources.glob(f".{model.name}_optimized*")):
-                return True
-        except OSError:
-            return False
-    return False
+    return bool(models and optimized)
 
 
 def apply_depth_specs(
@@ -150,8 +213,10 @@ def apply_depth_specs(
     ``specs`` is the relay's ``{slot: spec}`` dict (as built by
     ``cli/teleop.py::_start_video_relay``); it is changed in place. For each
     slot in ``depth_slots`` that is in ``specs`` and is a stereo camera
-    (``spec["stereo"]``), sets ``spec["depth"] = {"fps": fps, "mode":
-    SDK_DEPTH_MODE}``, with this host's rate (:func:`depth_fps`). Other slots
+    (``spec["stereo"]``), sets ``spec["depth"] = {"fps": fps, "modes":
+    [...]}``, with this host's rate (:func:`depth_fps`) and the camera's
+    modes, best first (:func:`depth_modes`). The relay picks one when it
+    opens the camera (:func:`pick_depth_mode`). Other slots
     are left alone; unknown or mono slots are skipped. A spec whose
     ``"model"`` names a camera without depth is skipped too.
     """
@@ -163,9 +228,11 @@ def apply_depth_specs(
         if spec is None or not spec.get("stereo"):
             continue
         model = spec.get("model")
-        if model is not None and not camera_info(model, "stereo").depth:
+        info = camera_info(model, "stereo") if model is not None else None
+        if info is not None and not info.depth:
             continue
-        spec["depth"] = {"fps": fps, "mode": SDK_DEPTH_MODE}
+        name = info.name if info is not None else None
+        spec["depth"] = {"fps": fps, "modes": list(depth_modes(slot, name))}
 
 
 def depth_sources_from_meta(

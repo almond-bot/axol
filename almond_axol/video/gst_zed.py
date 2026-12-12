@@ -249,6 +249,32 @@ def zedsrc_exports_depth() -> bool:
     return element is not None and element.find_property("depth-shm") is not None
 
 
+@functools.cache
+def zedsrc_depth_modes() -> frozenset[str]:
+    """The :data:`SDK_DEPTH_MODES` the installed ``zedsrc`` accepts.
+
+    ``NEURAL_MAX`` needs ``zed-gstreamer-neural-max.patch`` and ZED SDK 5.6+.
+    Empty when there is no usable ``zedsrc``.
+    """
+    if not _element_available("zedsrc"):
+        return frozenset()
+    try:
+        Gst, _ = _require_gst()
+        element = Gst.ElementFactory.make("zedsrc", None)
+        if element is None:
+            return frozenset()
+
+        def accepts(mode: str) -> bool:
+            # An unknown name leaves the property at NONE (0).
+            Gst.util_set_object_arg(element, "depth-mode", "NONE")
+            Gst.util_set_object_arg(element, "depth-mode", mode)
+            return int(element.get_property("depth-mode")) != 0
+
+        return frozenset(mode for mode in SDK_DEPTH_MODES if accepts(mode))
+    except Exception:  # noqa: BLE001 - no usable plugin
+        return frozenset()
+
+
 def _element_available(element: str) -> bool:
     """True when GStreamer can find ``element`` *and* load its plugin.
 
@@ -596,7 +622,7 @@ _PREVIEW_READY_TIMEOUT_S = 3.0
 _SDK_DEPTH_READY_TIMEOUT_S = 10.0
 # zedsrc depth-mode values the scene can ask for (the SDK's neural modes;
 # the classic ones are deprecated in SDK 5).
-SDK_DEPTH_MODES = ("NEURAL_LIGHT", "NEURAL", "NEURAL_PLUS")
+SDK_DEPTH_MODES = ("NEURAL_LIGHT", "NEURAL", "NEURAL_PLUS", "NEURAL_MAX")
 _SOURCE_GAP_WARN_MS = 25.0
 # Frame health (see _GstPipelineBase.frame_problem). A source buffer counts as
 # a fresh frame when its sensor PTS moved forward and its exposure is at most
