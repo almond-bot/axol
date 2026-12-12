@@ -52,6 +52,7 @@ import {
   Vector3,
   Vector4,
   type Camera,
+  type Object3D,
 } from "three"
 import { SHADE_PASS } from "@/lib/depth-shading"
 import { AGE_GLSL } from "@/lib/scene-cloud"
@@ -97,6 +98,41 @@ export function cloudHideUniforms(): CloudHideUniforms {
     uCloudK: { value: Array.from({ length: n }, () => new Vector4(1, 1, 0, 0)) },
     uCloudSize: { value: Array.from({ length: n }, () => new Vector2(1, 1)) },
   }
+}
+
+/**
+ * The live clouds' hiding, shared with layers outside the scene (the lidar
+ * map): the uniforms, and the scene's frame they are in (null while no scene
+ * is drawn).
+ */
+export class LiveHide {
+  readonly uniforms = cloudHideUniforms()
+  frame: Object3D | null = null
+  // The other layer's frame in the scene's frame, and whether a scene is drawn.
+  readonly toScene = { uToScene: { value: new Matrix4() }, uHideOn: { value: 0 } }
+
+  attach(frame: Object3D | null) {
+    this.frame = frame
+  }
+
+  detach(frame: Object3D | null) {
+    if (this.frame === frame) this.frame = null
+  }
+
+  /** Place `object`'s frame in the scene's, once per frame before drawing it. */
+  place(object: Object3D | null) {
+    const on = this.frame !== null && object !== null
+    this.toScene.uHideOn.value = on ? 1 : 0
+    if (on)
+      this.toScene.uToScene.value
+        .copy(this.frame!.matrixWorld)
+        .invert()
+        .multiply(object!.matrixWorld)
+  }
+}
+
+export function liveHide(): LiveHide {
+  return new LiveHide()
 }
 
 /** Point live cloud `i`'s hiding at `cloud` (null: it hides nothing). */

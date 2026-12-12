@@ -4,14 +4,45 @@
  */
 import { useEffect, useMemo, useRef } from "react"
 import { useFrame, useThree } from "@react-three/fiber"
-import { BufferAttribute, BufferGeometry, type Plane } from "three"
+import {
+  BufferAttribute,
+  BufferGeometry,
+  type Plane,
+  type Points,
+  type WebGLProgramParametersWithUniforms,
+} from "three"
+import { CLOUD_HIDE_GLSL, type LiveHide } from "@/lib/cloud-points"
 import { discTexture } from "@/lib/disc-texture"
 import { type LidarMap } from "@/lib/lidar-map"
 
 const MAP_POINT_SIZE = 0.05
 
-export function MapPoints({ map, clip }: { map: LidarMap; clip: Plane[] }) {
+/**
+ * The map's points. With `hide`, those a live camera cloud sees on its
+ * surface or in front of it are not drawn: the camera shows what is there now.
+ */
+export function MapPoints({ map, clip, hide }: { map: LidarMap; clip: Plane[]; hide?: LiveHide }) {
   const invalidate = useThree((s) => s.invalidate)
+  const points = useRef<Points>(null)
+  const compile = useMemo(() => {
+    if (!hide) return undefined
+    return (shader: WebGLProgramParametersWithUniforms) => {
+      Object.assign(shader.uniforms, hide.uniforms, hide.toScene)
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          "void main() {",
+          `uniform mat4 uToScene;\nuniform float uHideOn;\n${CLOUD_HIDE_GLSL}\nvoid main() {`
+        )
+        .replace(
+          "#include <fog_vertex>",
+          `#include <fog_vertex>
+          if (uHideOn > 0.5 && cloudHides((uToScene * vec4(transformed, 1.0)).xyz)) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            gl_PointSize = 0.0;
+          }`
+        )
+    }
+  }, [hide])
   const geometry = useMemo(() => new BufferGeometry(), [])
   const texture = useMemo(() => discTexture(), [])
   const drawn = useRef({ generation: -1, count: 0 })
@@ -19,6 +50,7 @@ export function MapPoints({ map, clip }: { map: LidarMap; clip: Plane[] }) {
   useEffect(() => () => geometry.dispose(), [geometry])
 
   useFrame(() => {
+    hide?.place(points.current)
     const last = drawn.current
     if (last.generation === map.generation && last.count === map.count) return
     if (last.generation !== map.generation) {
@@ -38,7 +70,7 @@ export function MapPoints({ map, clip }: { map: LidarMap; clip: Plane[] }) {
   })
 
   return (
-    <points geometry={geometry} frustumCulled={false}>
+    <points ref={points} geometry={geometry} frustumCulled={false}>
       {/* Dimmer than the live scan, so the scan stands out. */}
       <pointsMaterial
         vertexColors
@@ -48,6 +80,8 @@ export function MapPoints({ map, clip }: { map: LidarMap; clip: Plane[] }) {
         alphaTest={0.5}
         size={MAP_POINT_SIZE}
         clippingPlanes={clip}
+        onBeforeCompile={compile}
+        customProgramCacheKey={hide ? () => "map-points-live-hide" : undefined}
       />
     </points>
   )

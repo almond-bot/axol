@@ -57,6 +57,7 @@ import {
   cloudViewUniforms,
   setCloudView,
   type CloudHideUniforms,
+  type LiveHide,
   type CloudViewUniforms,
 } from "@/lib/cloud-points"
 import type { LiveClouds } from "@/lib/scene-clouds"
@@ -474,6 +475,7 @@ export function SceneLayer({
   picking,
   marker,
   onPick,
+  shared,
 }: {
   cloud: SceneCloud
   stream: SceneStream
@@ -490,6 +492,8 @@ export function SceneLayer({
   /** The pick to show, once the page has it. */
   marker: ScenePick | null
   onPick: (pick: ScenePick) => void
+  /** The live clouds' hiding, for layers outside the scene (the lidar map). */
+  shared?: LiveHide
 }) {
   const frame = useRef<Group>(null)
   const [pending, setPending] = useState<Pick<ScenePick, "point" | "normal"> | null>(null)
@@ -502,7 +506,13 @@ export function SceneLayer({
   const shown = pending ?? marker
   // Shared by the voxels, the live clouds and the kept views: what a live
   // cloud covers hides in the other two.
-  const hide = useMemo(() => cloudHideUniforms(), [])
+  const own = useMemo(() => cloudHideUniforms(), [])
+  const hide = shared?.uniforms ?? own
+  useEffect(() => {
+    const f = frame.current
+    shared?.attach(f)
+    return () => shared?.detach(f)
+  }, [shared])
   // Shared by the voxels and the kept views: voxels hide under a kept view.
   const viewHide = useMemo(() => viewHideUniforms(), [])
   // The drawing scale every camera cloud shares.

@@ -80,6 +80,7 @@ import { type NavLayerInput } from "@/components/nav/use-nav-controller"
 import type { SceneAge, SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
 import type { SceneFrame } from "@/lib/scene-protocol"
+import { liveHide, type LiveHide } from "@/lib/cloud-points"
 import { SceneLayer, type ScenePick } from "@/components/teleop/scene-layer"
 import { opticalToThreeCamera, viewFov } from "@/lib/camera-view"
 
@@ -394,6 +395,7 @@ function MapLayer({
   hideAbove,
   nav = null,
   showPoints = true,
+  hide,
   children,
 }: {
   map: LidarMap
@@ -404,6 +406,8 @@ function MapLayer({
   nav?: NavLayerInput | null
   /** Draw the map's points, grid and obstacles. */
   showPoints?: boolean
+  /** Map points a live camera cloud covers are hidden. */
+  hide?: LiveHide
   /** More to draw in the map frame (the scene). */
   children?: React.ReactNode
 }) {
@@ -473,7 +477,7 @@ function MapLayer({
       {showPoints && (
         <>
           <MapGrid map={map} />
-          <MapPoints map={map} clip={clip} />
+          <MapPoints map={map} clip={clip} hide={hide} />
           <ObstacleCells map={map} />
         </>
       )}
@@ -491,11 +495,14 @@ function LidarLayer({
   robot,
   lidar,
   mapChildren,
+  hide,
 }: {
   robot: URDFRobot
   lidar: JogLidar
   /** More to draw in the map frame. */
   mapChildren?: React.ReactNode
+  /** Map points a live camera cloud covers are hidden. */
+  hide?: LiveHide
 }) {
   const group = useRef<Group>(null)
   const base = robot.links.jelly ?? robot.links.cart
@@ -520,6 +527,7 @@ function LidarLayer({
           hideAbove={lidar.settings.hideAbove}
           nav={lidar.nav}
           showPoints={lidar.showMap !== false}
+          hide={hide}
         >
           {mapChildren}
         </MapLayer>
@@ -1200,10 +1208,12 @@ function SceneOverlay({
   store,
   robot,
   frame,
+  shared,
 }: {
   store: SceneStore
   robot: URDFRobot
   frame: SceneFrame
+  shared: LiveHide
 }) {
   const { scene } = useSyncExternalStore(store.subscribe, store.get)
   if (!scene || scene.frame !== frame) return null
@@ -1219,6 +1229,7 @@ function SceneOverlay({
       picking={scene.picking}
       marker={scene.marker}
       onPick={scene.onPick}
+      shared={shared}
     />
   )
 }
@@ -1458,6 +1469,8 @@ const SceneCanvas = memo(function SceneCanvas({
   onStopFollowing: () => void
   snap: MutableRefObject<number>
 }) {
+  // What the live clouds cover hides in the lidar map too.
+  const shared = useMemo(() => liveHide(), [])
   // Frame the whole robot once per model. FollowBase frames it again, at
   // the same angle to the base, once the robot's reported pose is shown.
   const view = useMemo(() => {
@@ -1502,11 +1515,14 @@ const SceneCanvas = memo(function SceneCanvas({
         <LidarLayer
           robot={live.robot}
           lidar={lidar}
-          mapChildren={<SceneOverlay store={store} robot={live.robot} frame="map" />}
+          hide={shared}
+          mapChildren={
+            <SceneOverlay store={store} robot={live.robot} frame="map" shared={shared} />
+          }
         />
       )}
       <OdometryFrame robot={live.robot}>
-        <SceneOverlay store={store} robot={live.robot} frame="base" />
+        <SceneOverlay store={store} robot={live.robot} frame="base" shared={shared} />
       </OdometryFrame>
       {/* With the lidar map on, its own grid covers the whole map. */}
       {!(lidar?.map && lidar.showMap !== false) && (
