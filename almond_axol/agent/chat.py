@@ -6,7 +6,8 @@ Agent SDK (``claude-agent-sdk``, which runs its bundled Claude Code binary)
 with the robot's tools as an in-process MCP server and none of Claude
 Code's own tools. Claude then works through the task on its own: it looks
 through the cameras, picks points in the images, moves the arms, grips,
-drives to waypoints and reports back. The operator's **Stop** ends the
+moves the lift, checks drawings of the robot and the map, drives the base
+(only on a robot with a lidar, localized on a saved map) and reports back. The operator's **Stop** ends the
 turn and stops whatever moves.
 
 Claude signs in with an Anthropic API key the operator saves in the chat
@@ -28,6 +29,7 @@ import base64
 import contextlib
 import json
 import logging
+import math
 import os
 import time
 from collections.abc import Awaitable, Callable
@@ -48,13 +50,35 @@ NAV_POLL_S = 0.25
 NAV_TIMEOUT_S = 600.0
 # Images kept in the conversation for the page are at most this wide.
 THUMB_WIDTH = 480
+# The most one move_base call drives (m) and turns (degrees).
+MAX_BASE_MOVE_M = 1.0
+MAX_BASE_TURN_DEG = 180.0
+# face_point turns until the point is this close to straight ahead (degrees,
+# about what navigation's heading tolerance allows), in at most this many turns.
+FACE_TOLERANCE_DEG = 6.0
+FACE_TURNS = 3
+
+NO_LIDAR = (
+    "This robot has no lidar, so the agent can't move the base. Ask the "
+    "operator to drive it."
+)
+NO_SAVED_MAP = (
+    "The base moves only on a saved map. Ask the operator to choose the saved "
+    "map in Teleop's map."
+)
+NOT_LOCALIZED = (
+    "The robot isn't found on the map yet. Ask the operator to press Find "
+    "robot, or to drive it to an area the map covers."
+)
+NO_MAP_RUNNING = "The map isn't running. Ask the operator to show the map in Teleop."
 
 KEY_PATH = almond_path("agent.json")
 
 SYSTEM_PROMPT = """\
 You control Axol, a dual-arm robot from Almond, for the operator who is \
 chatting with you. Each arm has a parallel gripper. On Axol on Jelly the \
-arms sit on a lift and a driving base with a lidar map of the building.
+arms sit on a lift and a driving base, and a robot with a lidar has a map \
+of the building.
 
 Do the operator's task with your tools, step by step, and report briefly \
 what you did and what you saw. You act on your own: each tool moves the \
@@ -63,24 +87,35 @@ real robot as soon as you call it. The operator can press Stop at any time.
 How to work:
 - Start with robot_state to see what is connected, which cameras there are \
 and which waypoints are on the map.
-- To go somewhere, use navigate with a waypoint name. Look before you act \
-once you get there.
 - To see, use look with a camera. Head cameras see the workspace, wrist \
 cameras see close up. Pixel coordinates are in the image you were given: \
 x to the right, y down, from the top-left corner.
-- To pick something up, look, then call pick with the pixel at the middle \
-of the object's top. The gripper comes straight down by default \
+- To see the robot itself (where the arms and grippers are, how open the \
+grippers are, how high the lift is), use see_robot. Use it when you aren't \
+sure how the arms stand, for example before a move near the robot's body.
+- To pick something up, look, then call pick with two pixels: where the two \
+fingers should touch the object, on opposite sides of it, across its \
+narrow side, at the height you want to hold it. The gripper turns so the \
+fingers close along the line between the two points, opens a little wider \
+than the object and comes in between them. Put the points on the object's \
+edges, not on the background. The gripper comes straight down by default \
 (approach "above"); use "surface" to come in along the surface instead, \
-for example for a handle on a vertical face. Set angle_deg to turn the \
-gripper so its fingers close across the narrow side of the object: 0 \
-closes the fingers left and right in the head camera's view when you face \
-forward, 90 closes them front and back.
+for example for a handle on a vertical face.
 - After a pick, look again to check the object is in the gripper. If it \
-isn't, try again with a better point or angle, at most twice, then tell the \
-operator.
+isn't, try again with better points, at most twice, then tell the operator.
 - To put something down, look, then call place with the pixel of a clear \
 spot on a surface.
+- If a table is too high or too low to reach, set_lift moves the lift \
+(0 lowered, 100 raised). Pick and place also move the lift on their own \
+when the arm can't reach, and the base too on a robot with a lidar.
 - Use go_to_rest to bring both arms back in, for example before driving.
+- Moving the base needs a lidar and a saved map the robot is localized on. \
+To go somewhere on the map, use navigate with a waypoint name. For a short \
+move, use move_base (at most 1 m and 180 degrees per call), and to turn \
+toward something you see, use face_point with its pixel. Use see_map to \
+see the map from above: where the robot is and which way it faces, the \
+waypoints, and what the lidar sees now. Look before you act once you get \
+there.
 - If a tool says something is in the way or out of reach, try another \
 point, approach or arm, or tell the operator what blocks you. Don't guess \
 coordinates you haven't seen.
@@ -194,9 +229,40 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
         return "Bringing the arms to rest"
     if name == "navigate":
         return f"Driving to {args.get('waypoint')}"
+    if name == "set_lift":
+        percent = args.get("percent")
+        if isinstance(percent, (int, float)):
+            return f"Moving the lift to {round(percent)}%"
+        return "Moving the lift"
+    if name == "move_base":
+        return _base_label(args)
+    if name == "face_point":
+        return "Turning to face a point"
+    if name == "see_robot":
+        return "Checking the robot's pose"
+    if name == "see_map":
+        return "Looking at the map"
     if name == "robot_state":
         return "Checking the robot"
     return name.replace("_", " ").capitalize()
+
+
+def _base_label(args: dict[str, Any]) -> str:
+    def num(key: str) -> float:
+        value = args.get(key)
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    forward, left, turn = num("forward_cm"), num("left_cm"), num("turn_deg")
+    parts = []
+    if abs(forward) >= 0.5:
+        parts.append(f"{round(abs(forward))} cm {'forward' if forward > 0 else 'back'}")
+    if abs(left) >= 0.5:
+        parts.append(f"{round(abs(left))} cm {'left' if left > 0 else 'right'}")
+    if abs(turn) >= 0.5:
+        parts.append(f"turning {round(abs(turn))}° {'left' if turn > 0 else 'right'}")
+    if not parts:
+        return "Moving the base"
+    return "Moving the base " + ", ".join(parts)
 
 
 class AgentChat:
@@ -207,6 +273,10 @@ class AgentChat:
         nav_request: Runs a nav request (``LidarHub.nav_request``) on the
             event loop; returns the problem or None.
         nav_now: The drive's status (``LidarHub.nav_now``), or None.
+        nav_pose: The robot's ``(x, y, yaw)`` on the saved map
+            (``LidarHub.nav_pose``), or None when it isn't localized.
+        map_snapshot: What the map shows now (``LidarHub.map_snapshot``).
+        has_lidar: Whether the robot has a lidar (``lidar_configured``).
         keys: Where the API key is.
         client_factory: Makes a connected Agent SDK client from options
             (tests pass a fake).
@@ -218,6 +288,9 @@ class AgentChat:
         *,
         nav_request: Callable[[dict[str, Any]], str | None] | None = None,
         nav_now: Callable[[], dict[str, Any] | None] | None = None,
+        nav_pose: Callable[[], tuple[float, float, float] | None] | None = None,
+        map_snapshot: Callable[[], dict[str, Any] | None] | None = None,
+        has_lidar: Callable[[], bool] | None = None,
         keys: AgentKeys | None = None,
         model: str = MODEL,
         client_factory: Callable[[Any], Awaitable[Any]] | None = None,
@@ -226,6 +299,9 @@ class AgentChat:
         self.tools = tools
         self._nav_request = nav_request
         self._nav_now = nav_now
+        self._nav_pose = nav_pose
+        self._map_snapshot = map_snapshot
+        self._has_lidar = has_lidar or (lambda: nav_request is not None)
         self.keys = keys or AgentKeys()
         self.model = model
         self._client_factory = client_factory or _connect
@@ -529,22 +605,159 @@ class AgentChat:
         )
         if problem:
             return _error(problem)
+        ended = await self._drive()
+        return _error(ended) if ended else _text({"arrived": waypoint})
+
+    async def _drive(self) -> str | None:
+        """Wait for the drive just started; None when it arrived, else why
+        it ended."""
+        assert self._nav_request is not None and self._nav_now is not None
         # The drive starts at once: any end state from here on is this drive's.
         loop = asyncio.get_running_loop()
         end = loop.time() + NAV_TIMEOUT_S
         while True:
             await asyncio.sleep(NAV_POLL_S)
             if self._stopping:
-                return _error("Stopped by the operator.")
+                return "Stopped by the operator."
             nav = self._nav_now() or {}
             state = nav.get("state")
             if state == "arrived":
-                return _text({"arrived": waypoint})
+                return None
             if state in ("failed", "stopped", "not localized", "idle"):
-                return _error(nav.get("message") or f"The drive ended ({state}).")
+                return nav.get("message") or f"The drive ended ({state})."
             if loop.time() > end:
                 self._nav_request({"type": "nav-stop"})
-                return _error("The drive took too long and was stopped.")
+                return "The drive took too long and was stopped."
+
+    def _base_blocker(self) -> str | None:
+        """Why the agent can't move the base now, or None."""
+        if self._nav_request is None or self._nav_now is None or not self._has_lidar():
+            return NO_LIDAR
+        if self._nav_now() is None:
+            return NO_SAVED_MAP
+        if self._pose() is None:
+            return NOT_LOCALIZED
+        return None
+
+    def _pose(self) -> tuple[float, float, float] | None:
+        return None if self._nav_pose is None else self._nav_pose()
+
+    async def _move_base(
+        self, forward: float, left: float, turn: float
+    ) -> tuple[str | None, dict[str, Any]]:
+        """Drive ``forward`` / ``left`` metres in the robot's frame now and
+        turn ``turn`` radians, through the map's navigation. Returns why it
+        didn't get there (or None) and how far it moved."""
+        start = self._pose()
+        if start is None:
+            return NOT_LOCALIZED, {}
+        x, y, yaw = start
+        c, s = math.cos(yaw), math.sin(yaw)
+        goal = {
+            "x": x + c * forward - s * left,
+            "y": y + s * forward + c * left,
+            "yaw": math.remainder(yaw + turn, 2 * math.pi),
+        }
+        assert self._nav_request is not None
+        problem = self._nav_request({"type": "nav-goto", "targets": [goal]})
+        if problem:
+            return problem, {}
+        ended = await self._drive()
+        moved: dict[str, Any] = {}
+        now = self._pose()
+        if now is not None:
+            dx, dy = now[0] - x, now[1] - y
+            moved = {
+                "moved_forward_cm": round((c * dx + s * dy) * 100.0, 1),
+                "moved_left_cm": round((-s * dx + c * dy) * 100.0, 1),
+                "turned_deg": round(
+                    math.degrees(math.remainder(now[2] - yaw, 2 * math.pi)), 1
+                ),
+            }
+        return ended, moved
+
+    async def move_base(
+        self, forward_cm: float, left_cm: float, turn_deg: float
+    ) -> dict[str, Any]:
+        blocker = self._base_blocker()
+        if blocker:
+            return _error(blocker)
+        values = (forward_cm, left_cm, turn_deg)
+        if not all(math.isfinite(v) for v in values):
+            return _error("Give the move as numbers.")
+        if math.hypot(forward_cm, left_cm) > MAX_BASE_MOVE_M * 100.0 + 1e-6:
+            return _error("Move the base at most 1 m per call.")
+        if abs(turn_deg) > MAX_BASE_TURN_DEG + 1e-6:
+            return _error("Turn at most 180 degrees per call.")
+        ended, moved = await self._move_base(
+            forward_cm / 100.0, left_cm / 100.0, math.radians(turn_deg)
+        )
+        if ended:
+            return _error(" ".join([ended, _moved_text(moved)]).strip())
+        return _text({"arrived": True, **moved})
+
+    async def face_point(self, camera: str, x: float, y: float) -> dict[str, Any]:
+        blocker = self._base_blocker()
+        if blocker:
+            return _error(blocker)
+        try:
+            jpeg = await asyncio.to_thread(self.tools.marked, camera, x, y)
+            point, _normal, _T = await asyncio.to_thread(
+                self.tools.locate, camera, x, y
+            )
+        except AgentError as exc:
+            return _error(str(exc))
+        self._attach("face_point", jpeg)
+        turned = 0.0
+        off = 0.0
+        for _ in range(FACE_TURNS):
+            try:
+                off = await asyncio.to_thread(self.tools.bearing, point)
+            except AgentError as exc:
+                return _error(str(exc))
+            if abs(off) <= FACE_TOLERANCE_DEG:
+                break
+            ended, moved = await self._move_base(0.0, 0.0, math.radians(off))
+            turned += float(moved.get("turned_deg", 0.0))
+            if ended:
+                return _error(f"{ended} Turned {round(turned)} degrees.")
+        else:
+            with contextlib.suppress(AgentError):
+                off = await asyncio.to_thread(self.tools.bearing, point)
+        return _text(
+            {
+                "turned_deg": round(turned, 1),
+                "point_off_straight_ahead_deg": round(off, 1),
+                "next": "Look again: the cameras see from the new heading.",
+            }
+        )
+
+    async def see_robot(self) -> dict[str, Any]:
+        try:
+            jpeg, info = await asyncio.to_thread(self.tools.robot_picture)
+        except AgentError as exc:
+            return _error(str(exc))
+        except Exception as exc:  # noqa: BLE001 - the agent reads it
+            _logger.exception("agent: drawing the robot failed")
+            return _error(f"Drawing the robot failed: {exc}")
+        self._attach("see_robot", jpeg)
+        return _image(jpeg, json.dumps(info))
+
+    async def see_map(self, around_m: float | None = None) -> dict[str, Any]:
+        if self._map_snapshot is None or not self._has_lidar():
+            return _error(NO_LIDAR.replace("move the base", "see a map"))
+        snap = self._map_snapshot()
+        if snap is None:
+            return _error(NO_MAP_RUNNING)
+        if around_m is not None and (not math.isfinite(around_m) or around_m <= 0):
+            around_m = None
+        try:
+            jpeg, info = await asyncio.to_thread(_draw_map, snap, around_m)
+        except Exception as exc:  # noqa: BLE001 - the agent reads it
+            _logger.exception("agent: drawing the map failed")
+            return _error(f"Drawing the map failed: {exc}")
+        self._attach("see_map", jpeg)
+        return _image(jpeg, json.dumps(info))
 
     def state(self) -> dict[str, Any]:
         out = self.tools.state()
@@ -556,7 +769,92 @@ class AgentChat:
             }
             if nav.get("driveBlocker"):
                 out["map"]["blocker"] = nav["driveBlocker"]
+        blocker = self._base_blocker()
+        out["base_moves"] = "available" if blocker is None else blocker
         return out
+
+
+def _moved_text(moved: dict[str, Any]) -> str:
+    if not moved:
+        return ""
+    return (
+        f"It moved {moved['moved_forward_cm']} cm forward, "
+        f"{moved['moved_left_cm']} cm left and turned {moved['turned_deg']} degrees."
+    )
+
+
+def _draw_map(
+    snap: dict[str, Any], around_m: float | None
+) -> tuple[bytes, dict[str, Any]]:
+    """The map picture (JPEG) and what the agent reads with it."""
+    from .render import map_view  # noqa: PLC0415
+    from .robot import encode_jpeg  # noqa: PLC0415
+
+    nav = snap.get("nav") or {}
+    waypoints = [w for w in nav.get("waypoints") or [] if "x" in w and "y" in w]
+    pose = snap.get("pose")
+    source = snap.get("source")
+    title = f"Map {source!r}" if source else "Live map"
+    title += " from above: +x right, +y up"
+    rgb, layout = map_view(
+        snap.get("points"),
+        pose=pose,
+        scan=snap.get("scan"),
+        waypoints=waypoints,
+        path=nav.get("path") or None,
+        obstacles=snap.get("obstacles"),
+        around_m=around_m,
+        title=title,
+    )
+    info: dict[str, Any] = {
+        "map": source or "live map (not saved)",
+        "map_state": snap.get("state"),
+        "legend": (
+            "dark grey: walls and furniture on the map; red: what the lidar "
+            "sees now; blue arrow: the robot and the way it faces; purple: "
+            "waypoints and their headings; green: the path of the drive; "
+            "orange: obstacles that aren't on the map. Grid lines are grid_m apart."
+        ),
+        **layout,
+    }
+    if pose is not None:
+        T = pose
+        info["robot"] = {
+            "x_m": round(float(T[0, 3]), 2),
+            "y_m": round(float(T[1, 3]), 2),
+            "heading_deg": round(math.degrees(math.atan2(T[1, 0], T[0, 0])), 1),
+        }
+    if waypoints:
+        info["waypoints"] = [
+            {
+                "name": w.get("name"),
+                "x_m": round(float(w["x"]), 2),
+                "y_m": round(float(w["y"]), 2),
+                "heading_deg": round(math.degrees(float(w.get("yaw") or 0.0)), 1),
+            }
+            for w in waypoints
+        ]
+    if nav.get("localization"):
+        info["localization"] = nav["localization"].get("state")
+    if not source:
+        info["note"] = (
+            "The base moves only on a saved map. On this live map you can see "
+            "the room but not drive."
+        )
+    return encode_jpeg(rgb), info
+
+
+def _image(jpeg: bytes, text: str) -> dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "image",
+                "data": base64.b64encode(jpeg).decode("ascii"),
+                "mimeType": "image/jpeg",
+            },
+            {"type": "text", "text": text},
+        ]
+    }
 
 
 def _text(result: Any) -> dict[str, Any]:
@@ -658,7 +956,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
     @tool(
         "look",
         "See through a camera: returns its newest image. Use the pixel "
-        "coordinates of this image with pick, place and reach_point.",
+        "coordinates of this image with pick, place, reach_point and face_point.",
         schema({"camera": _POINT["camera"]}, ["camera"]),
     )
     async def look(args: dict[str, Any]) -> dict[str, Any]:
@@ -666,41 +964,60 @@ def server_tools(chat: AgentChat) -> list[Any]:
 
     @tool(
         "pick",
-        "Pick up the object at a pixel of the last image from a camera: open "
-        "the gripper, line up 10 cm away, go in, close, and lift 10 cm. The lift "
-        "and base move first if the arm can't reach from here.",
+        "Pick up an object seen in the last image from a camera. Give two "
+        "pixels: where the two fingers should touch the object, on opposite "
+        "sides of it. The gripper turns so its fingers close along the line "
+        "between them, opens a little wider than the object, lines up 10 cm "
+        "away, goes in, closes and lifts 10 cm. The lift moves first if the "
+        "arm can't reach from here, and the base too on a robot with a lidar.",
         schema(
             {
-                **_POINT,
+                "camera": _POINT["camera"],
+                "x1": {
+                    "type": "number",
+                    "description": "First finger point: pixel column, from the left.",
+                },
+                "y1": {
+                    "type": "number",
+                    "description": "First finger point: pixel row, from the top.",
+                },
+                "x2": {
+                    "type": "number",
+                    "description": "Second finger point, on the other side: pixel column.",
+                },
+                "y2": {
+                    "type": "number",
+                    "description": "Second finger point: pixel row.",
+                },
                 "arm": _ARM,
                 "approach": {
                     "type": "string",
                     "enum": ["above", "surface"],
                     "description": "above: straight down (default). surface: along the surface's normal.",
                 },
-                "angle_deg": {
-                    "type": "number",
-                    "description": "Turn of the gripper about its approach (degrees). Leave out to keep its turn now.",
-                },
             },
-            ["camera", "x", "y"],
+            ["camera", "x1", "y1", "x2", "y2"],
         ),
     )
     async def pick(args: dict[str, Any]) -> dict[str, Any]:
-        camera, x, y = str(args["camera"]), float(args["x"]), float(args["y"])
-        angle = args.get("angle_deg")
-        return await chat.at_point(
+        camera = str(args["camera"])
+        x1, y1 = float(args["x1"]), float(args["y1"])
+        x2, y2 = float(args["x2"]), float(args["y2"])
+        try:
+            jpeg = await asyncio.to_thread(tools.marked_pair, camera, x1, y1, x2, y2)
+        except AgentError as exc:
+            return _error(str(exc))
+        chat._attach("pick", jpeg)  # noqa: SLF001
+        return await chat.run_tool(
             "pick",
-            camera,
-            x,
-            y,
             lambda: tools.pick(
                 camera,
-                x,
-                y,
+                x1,
+                y1,
+                x2,
+                y2,
                 arm=arm_of(args),
                 approach="surface" if args.get("approach") == "surface" else "above",
-                angle_deg=None if angle is None else float(angle),
             ),
         )
 
@@ -823,16 +1140,106 @@ def server_tools(chat: AgentChat) -> list[Any]:
     async def navigate(args: dict[str, Any]) -> dict[str, Any]:
         return await chat.navigate(str(args.get("waypoint", "")))
 
+    @tool(
+        "set_lift",
+        "Move the lift to a height and wait until it is there: 0 is fully "
+        "lowered, 100 fully raised. Only on a robot with a lift.",
+        schema(
+            {"percent": {"type": "number", "minimum": 0, "maximum": 100}},
+            ["percent"],
+        ),
+    )
+    async def set_lift(args: dict[str, Any]) -> dict[str, Any]:
+        return await chat.run_tool(
+            "set_lift", lambda: tools.set_lift(float(args["percent"]))
+        )
+
+    @tool(
+        "move_base",
+        "Drive the base a short way relative to where it is now, steering on "
+        "the lidar map and stopping for obstacles: forward_cm (negative is "
+        "back), left_cm (negative is right), then turn_deg (positive turns "
+        "left). At most 100 cm and 180 degrees per call. Needs a lidar and a "
+        "saved map the robot is localized on. Returns when it arrives, can't "
+        "get there or is stopped.",
+        schema(
+            {
+                "forward_cm": {"type": "number"},
+                "left_cm": {"type": "number"},
+                "turn_deg": {"type": "number"},
+            },
+            [],
+        ),
+    )
+    async def move_base(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            values = [
+                float(args.get(k, 0.0)) for k in ("forward_cm", "left_cm", "turn_deg")
+            ]
+        except (TypeError, ValueError):
+            return _error("Give the move as numbers.")
+        return await chat.move_base(*values)
+
+    @tool(
+        "face_point",
+        "Turn the base in place until a pixel of the last image from a camera "
+        "is straight ahead of the robot. Needs a lidar and a saved map the "
+        "robot is localized on. Look again afterwards.",
+        schema(_POINT, ["camera", "x", "y"]),
+    )
+    async def face_point(args: dict[str, Any]) -> dict[str, Any]:
+        return await chat.face_point(
+            str(args["camera"]), float(args["x"]), float(args["y"])
+        )
+
+    @tool(
+        "see_robot",
+        "A drawing of the robot in its pose now, from the front, the right "
+        "side and above, with the gripper tips marked and nearby scene points "
+        "in grey, and its numbers: each gripper's position (cm, torso frame: "
+        "x forward, y left, z up), its opening (0 closed, 1 open) and the "
+        "lift height (0 lowered, 100 raised).",
+        schema({}, []),
+    )
+    async def see_robot(args: dict[str, Any]) -> dict[str, Any]:
+        return await chat.see_robot()
+
+    @tool(
+        "see_map",
+        "A picture of the lidar map from above: walls and furniture, the "
+        "robot and the way it faces, the waypoints with their names, what the "
+        "lidar sees now, and a metre grid. Only on a robot with a lidar.",
+        schema(
+            {
+                "around_m": {
+                    "type": "number",
+                    "description": "Show only this far around the robot (m). Leave out for the whole map.",
+                }
+            },
+            [],
+        ),
+    )
+    async def see_map(args: dict[str, Any]) -> dict[str, Any]:
+        around = args.get("around_m")
+        return await chat.see_map(
+            float(around) if isinstance(around, (int, float)) else None
+        )
+
     return [
         robot_state,
         look,
+        see_robot,
         pick,
         place,
         reach_point,
         move_gripper,
         set_gripper,
+        set_lift,
         go_to_rest,
         navigate,
+        move_base,
+        face_point,
+        see_map,
     ]
 
 

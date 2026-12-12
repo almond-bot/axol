@@ -1,11 +1,12 @@
 """What the robot agent can do: look through a camera, move an arm to a
-point it picked in an image, grip, go to rest.
+point it picked in an image, grip, move the lift, see its own pose, go to
+rest.
 
 Each method blocks until the robot is done (run it off the event loop) and
 returns a short dict the agent reads. A problem the agent should know about
-raises :class:`AgentError` with a plain sentence. Driving to a waypoint
-lives with the chat (:mod:`.chat`), since the map takes its requests on the
-event loop.
+raises :class:`AgentError` with a plain sentence. Driving the base (to a
+waypoint, by a relative move, or turning to face a point) lives with the
+chat (:mod:`.chat`), since the map takes its requests on the event loop.
 
 **Seeing.** :meth:`RobotTools.look` takes a camera's newest live point cloud
 from the 3D scene (``serve/scene_link.py``: the image and the depth it lines
@@ -13,6 +14,15 @@ up with, and where the camera was), and keeps it. A pixel the agent picks in
 that image becomes a ray from where the camera was, which the scene's pick
 turns into a surface point and its normal, as an operator's click on the 3D
 view does. The gripper pose then comes from :mod:`.grasp`, the page's pick.
+A pick takes two pixels, where the fingers touch the object
+(:meth:`RobotTools.finger_grasp`): the agent chooses how the fingers close.
+
+**Its own pose.** :meth:`RobotTools.robot_picture` draws the robot's URDF in
+the pose it is in now (:mod:`.render`), from three sides.
+
+**The lift.** :meth:`RobotTools.set_lift` runs a
+:class:`~almond_axol.jog.reach.LiftJob` where the page runs a reach, so the
+page shows it and its Stop move stops it.
 
 **Moving.** An arm move is planned as the page plans it (the scene kept
 clear, the lift and base moving first when the arm can't reach from where
@@ -32,7 +42,7 @@ from typing import Any
 
 import numpy as np
 
-from .grasp import Approach, closest_arm, grasp_from_hit
+from .grasp import Approach, Grasp, axes_quat, closest_arm, grasp_from_hit, quat_axes
 
 _logger = logging.getLogger(__name__)
 
@@ -51,6 +61,12 @@ GRIP_S = 1.2
 MOVE_TIMEOUT_S = 120.0
 # A plan must end this close to its target (m).
 REACH_M = 0.01
+# A pick opens this much wider than the object (m), when the stroke is known.
+OPEN_MARGIN_M = 0.02
+# The two finger points of a pick must be at least this far apart (m).
+MIN_WIDTH_M = 0.005
+# Longest a lift move may take (s).
+LIFT_TIMEOUT_S = 60.0
 
 NOT_RUNNING = "Teleop isn't running. Ask the operator to start Teleop."
 STOPPED = "Stopped by the operator."
@@ -111,6 +127,27 @@ def mark(rgb: np.ndarray, x: float, y: float) -> np.ndarray:
     return out
 
 
+def mark_pair(
+    rgb: np.ndarray, x1: float, y1: float, x2: float, y2: float
+) -> np.ndarray:
+    """A copy of ``rgb`` with the two finger points of a pick, the line
+    between them and its middle marked."""
+    import cv2  # noqa: PLC0415
+
+    out = np.ascontiguousarray(rgb.copy())
+    a, b = (round(x1), round(y1)), (round(x2), round(y2))
+    cv2.line(out, a, b, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.line(out, a, b, (255, 214, 0), 2, cv2.LINE_AA)
+    r = max(6, round(out.shape[1] / 110))
+    for c in (a, b):
+        cv2.circle(out, c, r + 2, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.circle(out, c, r, (255, 214, 0), 2, cv2.LINE_AA)
+    m = (round((x1 + x2) / 2), round((y1 + y2) / 2))
+    cv2.circle(out, m, 3, (0, 0, 0), -1, cv2.LINE_AA)
+    cv2.circle(out, m, 2, (255, 214, 0), -1, cv2.LINE_AA)
+    return out
+
+
 def _cm(v: float) -> float:
     return round(float(v) * 100.0, 1)
 
@@ -121,6 +158,9 @@ class RobotTools:
     Args:
         session: Returns the running Teleop session (``jog.session``), or None.
         scene: The scene hub (``serve/scene_link.SceneHub``).
+        has_lidar: Whether the robot has a lidar. Without one, no move of
+            the agent's drives the base (a reach that needs the base is
+            refused).
     """
 
     def __init__(
@@ -132,9 +172,11 @@ class RobotTools:
         sleep: Callable[[float], None] = time.sleep,
         move_timeout_s: float = MOVE_TIMEOUT_S,
         grip_s: float = GRIP_S,
+        has_lidar: Callable[[], bool] = lambda: False,
     ) -> None:
         self._session_fn = session
         self._scene = scene
+        self._has_lidar = has_lidar
         self._clock = clock
         self._sleep = sleep
         self._move_timeout = move_timeout_s
@@ -198,7 +240,7 @@ class RobotTools:
             out["arms"] = "not connected"
         lift = st.get("lift")
         if lift and lift.get("raised") is not None:
-            out["lift_raised"] = round(float(lift["raised"]), 2)
+            out["lift_percent"] = round(float(lift["raised"]) * 100.0, 1)
         if st.get("execution"):
             out["moving"] = True
         reach = st.get("reach")
@@ -264,6 +306,18 @@ class RobotTools:
         """The last image from ``camera`` with pixel ``(x, y)`` marked (JPEG)."""
         return encode_jpeg(mark(self.last_look(camera).rgb, x, y))
 
+    def marked_pair(
+        self, camera: str, x1: float, y1: float, x2: float, y2: float
+    ) -> bytes:
+        """The last image from ``camera`` with a pick's two finger points
+        marked (JPEG)."""
+        look = self.last_look(camera)
+        sw, sh = look.shown
+        for x, y in ((x1, y1), (x2, y2)):
+            if not (0 <= x < sw and 0 <= y < sh):
+                raise AgentError(f"({x:g}, {y:g}) is outside the {sw} x {sh} image.")
+        return encode_jpeg(mark_pair(look.rgb, x1, y1, x2, y2))
+
     def ray(self, look: Look, x: float, y: float) -> tuple[np.ndarray, np.ndarray]:
         """The scene-frame ray through pixel ``(x, y)`` of the shown image."""
         sw, sh = look.shown
@@ -322,6 +376,120 @@ class RobotTools:
         z = float(np.median(good))
         return origin + direction * z
 
+    # -- the lift ------------------------------------------------------------------
+
+    def set_lift(self, percent: float) -> dict[str, Any]:
+        """Move the lift to ``percent`` of its travel (0 lowered, 100 raised)
+        and wait until it is there."""
+        from ..jog.reach import LiftJob  # noqa: PLC0415
+        from ..jog.session import JogError  # noqa: PLC0415
+
+        self._check()
+        session = self._session()
+        if session.lift_raised() is None:
+            raise AgentError("This robot has no lift the agent can move.")
+        controller = session.controller
+        blocker = controller.reach_blocker()
+        if blocker is not None:
+            raise AgentError(blocker)
+        goal = min(100.0, max(0.0, float(percent))) / 100.0
+        job = LiftJob(session, goal)
+        try:
+            controller.attach_reach(job)
+        except JogError as exc:
+            raise AgentError(str(exc)) from exc
+        job.start()
+        end = self._clock() + LIFT_TIMEOUT_S
+        while True:
+            if self._stop.is_set():
+                job.stop()
+                raise AgentError(STOPPED)
+            status = job.status()
+            if status["state"] == "done":
+                break
+            if status["state"] in ("stopped", "failed"):
+                raise AgentError(status.get("message") or "The lift stopped.")
+            if self._clock() > end:
+                job.stop()
+                raise AgentError("The lift took too long and was stopped.")
+            self._sleep(0.05)
+        now = session.lift_raised()
+        return {"lift_percent": None if now is None else round(float(now) * 100.0, 1)}
+
+    # -- the robot's own pose ----------------------------------------------------------
+
+    def robot_picture(self) -> tuple[bytes, dict[str, Any]]:
+        """The robot in its pose now, from the front, the right side and above
+        (JPEG), and its numbers: each gripper's position (torso frame, cm) and
+        opening, and the lift height."""
+        from ..constants import urdf_arm_joint_names  # noqa: PLC0415
+        from .render import Marker, robot_model, robot_views  # noqa: PLC0415
+
+        session = self._session()
+        controller = getattr(session, "controller", None)
+        model_path = getattr(controller, "model_path", None)
+        path = None if model_path is None else model_path()
+        if path is None:
+            raise AgentError("The arms are still starting. Try again in a moment.")
+        refresh = getattr(controller, "refresh_tips", None)
+        if refresh is not None:
+            refresh()
+        st = session.state()
+        model = robot_model(path)
+        q: dict[str, float] = {}
+        if st.get("hasArms"):
+            names = urdf_arm_joint_names(is_left=True) + urdf_arm_joint_names(
+                is_left=False
+            )
+            q.update(
+                {n: float(v) for n, v in zip(names, session.current_q(), strict=False)}
+            )
+        q.update({k: float(v) for k, v in (st.get("gripJoints") or {}).items()})
+        raised = session.lift_raised()
+        q.update(model.lift_q(raised))
+        T_floor_torso = model.torso(q)
+        info: dict[str, Any] = {}
+        markers: list[Marker] = []
+        tips = st.get("tips") or {}
+        grip = st.get("grip") or [None, None]
+        arms: dict[str, Any] = {}
+        for i, side in enumerate(("left", "right")):
+            tip = tips.get(side)
+            if not tip or not st.get("hasArms"):
+                continue
+            p = np.asarray(tip["position"], np.float64)
+            on_floor = T_floor_torso[:3, :3] @ p + T_floor_torso[:3, 3]
+            color = (214, 39, 40) if side == "left" else (31, 119, 180)
+            markers.append(Marker(on_floor, f"{side[0].upper()} tip", color))
+            arms[side] = {
+                "gripper_cm": [_cm(v) for v in p],
+                "gripper_height_above_floor_cm": _cm(on_floor[2])
+                if model.base == "floor"
+                else None,
+                "gripper_opening": None
+                if grip[i] is None
+                else round(float(grip[i]), 2),
+            }
+        info["arms"] = arms if arms else "not connected"
+        if raised is not None:
+            info["lift_percent"] = round(float(raised) * 100.0, 1)
+        points = None
+        try:
+            obstacles = self._scene.obstacles()
+        except Exception:  # noqa: BLE001 - draw without the scene
+            obstacles = None
+        if obstacles is not None and len(obstacles.points):
+            pts = np.asarray(obstacles.points, np.float64)
+            points = pts @ T_floor_torso[:3, :3].T + T_floor_torso[:3, 3]
+            info["scene_points_shown"] = len(pts)
+        rgb = robot_views(model, q, markers=markers, points=points)
+        info["views"] = (
+            "Left to right: from the front (the robot's left arm is on the "
+            "image's right), from the robot's right side (front to the right), "
+            "from above (front up). Grid squares are the size of the scale bar."
+        )
+        return encode_jpeg(rgb), info
+
     # -- moving ------------------------------------------------------------------
 
     def _tip(self, session: Any, arm: str) -> tuple[list[float], list[float]]:
@@ -364,6 +532,12 @@ class RobotTools:
                 further = plan_reach(
                     session, self._scene, arm, position, quaternion, grips, obstacles
                 )
+                if further is not None and self._moves_base(further):
+                    raise AgentError(
+                        "The arm can't reach that without moving the base, and "
+                        "the base moves only on a robot with a lidar. Ask the "
+                        "operator to drive closer."
+                    )
                 if further is not None:
                     reached = further
             result = (reached.get("arms") or {}).get(arm, reached)
@@ -388,6 +562,12 @@ class RobotTools:
             out["base_moved_cm"] = [_cm(base[0]), _cm(base[1])]
         out.update(moved)
         return out
+
+    def _moves_base(self, plan: dict[str, Any]) -> bool:
+        """Whether a reach plan drives the base on a robot without a lidar."""
+        base = (plan.get("reach") or {}).get("base") or [0.0, 0.0]
+        moves = math.hypot(float(base[0]), float(base[1])) >= 0.005
+        return moves and not self._has_lidar()
 
     def _obstacles(self) -> Any:
         try:
@@ -512,22 +692,123 @@ class RobotTools:
         out["point_cm"] = [_cm(v) for v in grasp.point]
         return out
 
-    def pick(
+    def max_width(self, session: Any, arm: str) -> float | None:
+        """How far ``arm``'s fingers open (m), or None when the code doesn't
+        know (a gripper without sliding fingers)."""
+        joints = getattr(getattr(session, "controller", None), "gripper_joints", None)
+        if joints is None:
+            return None
+        try:
+            return joints.max_width(arm)
+        except Exception:  # noqa: BLE001 - open fully
+            return None
+
+    def finger_grasp(
         self,
         camera: str,
-        x: float,
-        y: float,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
         *,
         arm: str | None = None,
         approach: Approach = "above",
-        angle_deg: float | None = None,
+    ) -> tuple[str, Grasp, float, np.ndarray]:
+        """The grasp for a pick whose fingers touch the object at pixels
+        ``(x1, y1)`` and ``(x2, y2)``: the arm, the poses, the width between
+        the two points (m) and the closing direction (torso frame).
+
+        The centre is the scene point at the midpoint pixel. The two pixels'
+        rays meet the plane through the centre, across the approach axis
+        (their own depth is often the background, past the object's edge),
+        and the fingers close along the line between those two points. The
+        fingers close along the tip frame's X axis.
+        """
+        session = self._session()
+        look = self.last_look(camera)
+        mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        point, normal, T = self.locate(camera, mx, my)
+        R, t = T[:3, :3], T[:3, 3]
+        p = R @ point + t
+        if approach == "above":
+            axis = np.array([0.0, 0.0, 1.0])
+        else:
+            n = R @ np.asarray(normal, np.float64)
+            norm = float(np.linalg.norm(n))
+            axis = n / norm if norm > 1e-9 else np.array([0.0, 0.0, 1.0])
+        ends = []
+        for x, y in ((x1, y1), (x2, y2)):
+            origin, direction = self.ray(look, x, y)
+            o, d = R @ origin + t, R @ direction
+            across = float(d @ axis)
+            if abs(across) < 1e-3:
+                raise AgentError(
+                    "The camera sees that side edge-on. Look from another camera, "
+                    "or use the other approach."
+                )
+            ends.append(o + d * (float((p - o) @ axis) / across))
+        close = ends[1] - ends[0]
+        close = close - axis * float(close @ axis)
+        width = float(np.linalg.norm(close))
+        if width < MIN_WIDTH_M:
+            raise AgentError(
+                "The two finger points are too close together. Put them on "
+                "either side of the object."
+            )
+        side = arm if arm in ("left", "right") else closest_arm(point, T)
+        stroke = self.max_width(session, side)
+        if stroke is not None and width > stroke:
+            raise AgentError(
+                f"The object is {_cm(width)} cm across there, but the gripper "
+                f"opens only {_cm(stroke)} cm. Pick a narrower part."
+            )
+        x_axis = close / width
+        _, quaternion = self._tip(session, side)
+        current_x = quat_axes(quaternion)[0]
+        if float(x_axis @ current_x) < 0:
+            x_axis = -x_axis
+        q = axes_quat(x_axis, np.cross(axis, x_axis), axis)
+        grasp = p - axis * PICK_DEPTH_M
+        back = p + axis * STANDOFF_M
+        return (
+            side,
+            Grasp(
+                grasp=([float(v) for v in grasp], q),
+                approach=([float(v) for v in back], q),
+                point=p,
+                axis=axis,
+            ),
+            width,
+            x_axis,
+        )
+
+    def pick(
+        self,
+        camera: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        arm: str | None = None,
+        approach: Approach = "above",
     ) -> dict[str, Any]:
-        """Pick what is at pixel ``(x, y)``: open, line up, go in, close and
-        lift it :data:`LIFT_M`."""
-        side, grasp = self._grasp(camera, x, y, arm, approach, angle_deg, PICK_DEPTH_M)
+        """Pick the object whose sides are at pixels ``(x1, y1)`` and
+        ``(x2, y2)`` (where the fingers should touch it): turn the gripper so
+        the fingers close along that line, open a little wider than the
+        object, line up, go in, close and lift it :data:`LIFT_M`."""
+        side, grasp, width, closing = self.finger_grasp(
+            camera, x1, y1, x2, y2, arm=arm, approach=approach
+        )
+        session = self._session()
+        stroke = self.max_width(session, side)
+        opening = 1.0 if stroke is None else min(1.0, (width + OPEN_MARGIN_M) / stroke)
         steps: list[str] = []
-        first = self.move_to(side, *grasp.approach, grip=1.0)
-        steps.append("lined up above it, gripper open")
+        first = self.move_to(side, *grasp.approach, grip=opening)
+        steps.append(
+            f"lined up {round(STANDOFF_M * 100)} cm away, fingers turned to the "
+            f"two points, gripper open {round(opening * 100)}%"
+        )
         self.move_to(side, *grasp.grasp, reach=False)
         steps.append("went in")
         closed = self.grip(side, 0.0)
@@ -545,6 +826,8 @@ class RobotTools:
         out = {
             "arm": side,
             "steps": steps,
+            "width_cm": _cm(width),
+            "closing_direction": [round(float(v), 2) for v in closing],
             "gripper_opening": closed["opening"],
             "point_cm": [_cm(v) for v in grasp.point],
             "check": "Look again to see whether the gripper holds the object.",
@@ -553,6 +836,18 @@ class RobotTools:
             if key in first:
                 out[key] = first[key]
         return out
+
+    def bearing(self, point: np.ndarray) -> float:
+        """How far (degrees, + to the left) the robot must turn to have the
+        scene point ``point`` straight ahead, from its pose now."""
+        T = self._scene.torso_from_scene()
+        if T is None:
+            raise AgentError(
+                "The 3D scene isn't running. Ask the operator to show it in Teleop."
+            )
+        T = np.asarray(T, np.float64)
+        p = T[:3, :3] @ np.asarray(point, np.float64) + T[:3, 3]
+        return math.degrees(math.atan2(float(p[1]), float(p[0])))
 
     def place(
         self,

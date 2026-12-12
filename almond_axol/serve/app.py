@@ -3549,9 +3549,12 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     from ..agent.robot import RobotTools
 
     agent_chat = AgentChat(
-        RobotTools(_jog_session, scene_hub),
+        RobotTools(_jog_session, scene_hub, has_lidar=lidar_configured),
         nav_request=lidar_hub.nav_request,
         nav_now=lidar_hub.nav_now,
+        nav_pose=lidar_hub.nav_pose,
+        map_snapshot=lidar_hub.map_snapshot,
+        has_lidar=lidar_configured,
     )
 
     @app.get("/api/agent/status")

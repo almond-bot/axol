@@ -317,3 +317,96 @@ class ReachJob:
                 raise RuntimeError("The arm move took too long and was stopped.")
             self._sleep(0.05)
         self._set(state="done", message=None)
+
+
+class LiftJob:
+    """Moves only the lift to a height, on a thread of its own.
+
+    It runs where a :class:`ReachJob` does (``JogController.attach_reach``),
+    so the page shows it as a reach in its lift stage and Stop move stops
+    it. The lift moves through a :class:`ReachAutopilot` with no base move.
+    ``host`` is the page's session (``lift_raised``, ``set_autopilot`` and
+    ``clear_autopilot``).
+    """
+
+    def __init__(
+        self,
+        host: Any,
+        raised: float,
+        *,
+        timeout_s: float = STAGE_TIMEOUT_S,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._host = host
+        self.raised = min(1.0, max(0.0, float(raised)))
+        self._timeout = timeout_s
+        self._clock = clock
+        self._sleep = sleep
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._status: dict[str, Any] = {"state": "lift", "message": None}
+        self._autopilot: ReachAutopilot | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="lift-move", daemon=True)
+        self._thread.start()
+
+    def join(self, timeout: float | None = None) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def stopping(self) -> bool:
+        return self._stop.is_set()
+
+    def stop(self) -> None:
+        """End the job; the lift stops where it is."""
+        self._stop.set()
+        autopilot = self._autopilot
+        if autopilot is not None:
+            autopilot.take_over(STOPPED)
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._status)
+
+    def _set(self, **fields: Any) -> None:
+        with self._lock:
+            self._status.update(fields)
+
+    def _run(self) -> None:
+        host = self._host
+        autopilot = ReachAutopilot(
+            self.raised, (0.0, 0.0), host.lift_raised, lambda: None, None
+        )
+        try:
+            self._autopilot = autopilot
+            if self._stop.is_set():
+                raise ReachStopped(STOPPED)
+            host.set_autopilot(autopilot)
+            end = self._clock() + self._timeout
+            while not autopilot.done:
+                if self._stop.is_set():
+                    raise ReachStopped(STOPPED)
+                if autopilot.stopped:
+                    raise ReachStopped(autopilot.stopped)
+                if self._clock() > end:
+                    autopilot.take_over("Took too long.")
+                    raise RuntimeError(
+                        "The lift took too long to get there and was stopped."
+                    )
+                self._sleep(0.05)
+            self._set(state="done", message=None)
+        except ReachStopped as exc:
+            self._set(state="stopped", message=str(exc) or STOPPED)
+        except Exception as exc:  # noqa: BLE001 - reported to the page
+            _logger.exception("lift move failed")
+            self._set(state="failed", message=str(exc) or "The lift move failed.")
+        finally:
+            host.clear_autopilot(autopilot)

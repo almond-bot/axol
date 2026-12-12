@@ -61,6 +61,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
@@ -381,6 +382,24 @@ class JogController:
     @property
     def planner(self) -> JogPlanner | None:
         return self._planner
+
+    @property
+    def gripper_joints(self) -> GripperJoints | None:
+        """The model's gripper joints, once the planner has started."""
+        return self._gripper_joints
+
+    def model_path(self) -> Path | None:
+        """The URDF of the model the planner solves for, or None before it
+        starts (or for a stand-in planner without a model)."""
+        kinematics = getattr(self._planner, "kinematics", None)
+        model = getattr(kinematics, "robot_model", None)
+        if model is None:
+            return None
+        return urdf_path(
+            model,
+            gripper=getattr(kinematics, "gripper", "parallel"),
+            jelly=getattr(kinematics, "jelly", "standard"),
+        )
 
     def _require_planner(self, timeout: float = 120.0) -> JogPlanner:
         if not self._planner_ready.wait(timeout):

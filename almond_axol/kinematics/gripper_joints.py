@@ -56,6 +56,19 @@ class GripperJoints:
                 out[joint] = out[source] * multiplier + offset
         return out
 
+    def max_width(self, side: str) -> float | None:
+        """How far apart ``side``'s fingers get when fully open (m), from
+        touching at closed. None for a gripper without sliding fingers."""
+        for s, joint, closed, opened in self.drivers:
+            if s != side or "_finger_" not in joint:
+                continue
+            width = abs(opened - closed)
+            for _mimic, source, multiplier, _offset in self.mimics:
+                if source == joint:
+                    width += abs(opened - closed) * abs(multiplier)
+            return width
+        return None
+
 
 def finger_gap(full, root: Path, driver: str, q: float, side: str = "left") -> float:  # noqa: ANN001 - yourdfpy.URDF, imported lazily
     """How far apart ``side``'s fingers' part hulls are (centroid to

@@ -170,6 +170,12 @@ class _TableHub:
         }
 
 
+def _width(xa: float, xb: float, distance: float) -> float:
+    """How far apart two pixels on one image row are, on a plane
+    ``distance`` from the camera."""
+    return float(abs(_pixel_ray(xb, 0.0)[0] - _pixel_ray(xa, 0.0)[0]) * distance)
+
+
 def test_a_pixel_becomes_the_table_point_under_it() -> None:
     at = np.array([0.5, 0.1, 0.2])
     hub = _TableHub(_camera_cloud(_looking_down(at, 1.0), 1.0), z=0.2)
@@ -221,10 +227,17 @@ class _FakeSession:
         self._id = 0
         self._last: dict[str, Any] | None = None
         self.tip = {"position": [0.3, 0.2, 0.4], "quaternion": [0.0, 0.0, 0.0, 1.0]}
-        # No lift or base to reach further with.
+        self.plan_grips: list[Any] = []
+        self.targets: list[tuple[list[float], list[float]]] = []
+        # No lift or base to reach further with; fingers that open 9.5 cm.
         self.controller = SimpleNamespace(
-            reach_blocker=lambda: "No lift.", refresh_tips=lambda: None
+            reach_blocker=lambda: "No lift.",
+            refresh_tips=lambda: None,
+            gripper_joints=SimpleNamespace(max_width=lambda arm: 0.095),
         )
+
+    def lift_raised(self) -> float | None:
+        return None
 
     def state(self) -> dict[str, Any]:
         return {
@@ -240,8 +253,10 @@ class _FakeSession:
         self, targets: dict[str, Any], grips: Any, obstacles: Any = None
     ) -> dict[str, Any]:
         self._id += 1
-        ((arm, (position, _q)),) = targets.items()
+        ((arm, (position, quaternion)),) = targets.items()
         self._pending = (arm, list(position))
+        self.plan_grips.append(grips)
+        self.targets.append((list(position), list(quaternion)))
         error = 0.05 if self.short else 0.001
         return {
             "id": self._id,
@@ -278,7 +293,7 @@ def test_pick_lines_up_goes_in_closes_and_lifts() -> None:
     session = _FakeSession()
     tools = _tools(session, hub)
     tools.look("overhead")
-    out = tools.pick("overhead", 319.5, 199.5)
+    out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
     assert out["arm"] == "left"
     zs = [m[1][2] for m in session.moves]
     assert np.allclose(
@@ -352,13 +367,34 @@ def test_a_pick_at_a_pixel_runs_on_the_sim_robot_and_ends_over_the_spot() -> Non
         )
         tools = RobotTools(lambda: session, hub, grip_s=0.3)
         tools.look("overhead")
-        out = tools.pick("overhead", 319.5, 199.5, arm="left")
+        # The fingers touch 40 px either side of the middle: 6.7 cm apart.
+        out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5, arm="left")
         assert out["steps"][-1].startswith("lifted"), out
-        tip = planner.tips(session.current_q())[0][0]
+        assert abs(out["width_cm"] - 100 * _width(299.5, 339.5, 1.0)) < 0.1
+        (tip, R), _ = planner.tips(session.current_q())
         in_scene = (np.linalg.inv(torso.torso_from_scene()) @ [*tip, 1.0])[:3]
         want = spot + (0.0, 0.0, LIFT_M - PICK_DEPTH_M)
         assert np.linalg.norm(in_scene - want) < 0.02, (in_scene, want)
+        # The fingers close along the tip's X: the line between the points,
+        # which runs along the scene's x (the camera's image x).
+        along = np.linalg.inv(torso.torso_from_scene())[:3, :3] @ np.asarray(R)[:, 0]
+        assert abs(along[0]) > 0.98, along
         assert session.state()["grip"][0] < 0.05
+
+        # The lift goes down to 90% and stays there.
+        assert tools.set_lift(90.0)["lift_percent"] == pytest.approx(90.0, abs=2.0)
+        assert session.state()["reach"]["state"] == "done"
+
+        # A drawing of the robot as it stands, and its numbers.
+        jpeg, info = tools.robot_picture()
+        assert jpeg[:2] == b"\xff\xd8"
+        assert info["lift_percent"] == pytest.approx(90.0, abs=2.0)
+        assert info["arms"]["left"]["gripper_opening"] < 0.05
+        assert np.allclose(
+            np.array(info["arms"]["left"]["gripper_cm"]) / 100.0,
+            planner.tips(session.current_q())[0][0],
+            atol=0.002,
+        )
         assert tools.rest()["done"]
     finally:
         holding.set()
@@ -593,9 +629,20 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     chat = _chat(tmp_path, RobotTools(lambda: None, None))
     names = [t.name for t in server_tools(chat)]
     assert names == [
-        "robot_state", "look", "pick", "place", "reach_point",
-        "move_gripper", "set_gripper", "go_to_rest", "navigate",
+        "robot_state", "look", "see_robot", "pick", "place", "reach_point",
+        "move_gripper", "set_gripper", "set_lift", "go_to_rest", "navigate",
+        "move_base", "face_point", "see_map",
     ]  # fmt: skip
+    assert tool_label("set_lift", {"percent": 40}) == "Moving the lift to 40%"
+    assert (
+        tool_label("move_base", {"forward_cm": 50, "turn_deg": -90})
+        == "Moving the base 50 cm forward, turning 90° right"
+    )
+    assert tool_label("face_point", {}) == "Turning to face a point"
+    assert tool_label("see_robot", {}) == "Checking the robot's pose"
+    assert tool_label("see_map", {}) == "Looking at the map"
+    pick = next(t for t in server_tools(chat) if t.name == "pick")
+    assert pick.input_schema["required"] == ["camera", "x1", "y1", "x2", "y2"]
     assert (
         tool_label("mcp__axol__pick", {"arm": "left"})
         == "Picking with the left gripper"
@@ -615,3 +662,450 @@ def test_a_robot_without_the_agent_installed_says_so() -> None:
 
     assert "isn't installed" in _problem(ModuleNotFoundError("claude_agent_sdk"))
     assert "can't reach Claude" in _problem(OSError("Cannot connect to host"))
+
+
+# -- picking between two finger points ----------------------------------------------
+
+
+def test_the_two_finger_points_set_the_turn_width_and_opening() -> None:
+    from almond_axol.agent.robot import OPEN_MARGIN_M
+
+    # The image's own depth is the floor far below (3 m): the finger points
+    # are placed on the plane through the picked middle, not on their depth.
+    at = np.array([0.5, 0.25, 0.2])
+    hub = _TableHub(_camera_cloud(_looking_down(at, 1.0), 3.0), z=0.2)
+    session = _FakeSession()
+    tools = _tools(session, hub)
+    tools.look("overhead")
+    # Two points on one image column: the fingers close along the scene's y.
+    side, grasp, width, closing = tools.finger_grasp(
+        "overhead", 319.5, 179.5, 319.5, 219.5
+    )
+    assert side == "left"
+    assert width == pytest.approx(_width(179.5, 219.5, 1.0), abs=1e-6)
+    assert abs(closing[1]) == pytest.approx(1.0, abs=1e-6)
+    x_axis, _y, z_axis = g.quat_axes(grasp.grasp[1])
+    assert np.allclose(z_axis, [0, 0, 1], atol=1e-9)
+    assert abs(float(x_axis @ [0.0, 1.0, 0.0])) == pytest.approx(1.0, abs=1e-9)
+    # The middle pixel's point is the centre.
+    assert np.allclose(grasp.point, [0.5, 0.25, 0.2], atol=1e-3)
+
+    out = tools.pick("overhead", 319.5, 179.5, 319.5, 219.5)
+    assert out["width_cm"] == pytest.approx(width * 100, abs=0.1)
+    # Open a little wider than the object before going in.
+    assert session.plan_grips[0] == {
+        "left": pytest.approx((width + OPEN_MARGIN_M) / 0.095)
+    }
+    assert np.allclose(g.quat_axes(session.targets[0][1])[0], x_axis, atol=1e-9)
+    assert tools.marked_pair("overhead", 319.5, 179.5, 319.5, 219.5)[:2] == b"\xff\xd8"
+
+    with pytest.raises(AgentError, match="opens only 9.5 cm"):
+        tools.pick("overhead", 200.0, 199.5, 440.0, 199.5)
+    with pytest.raises(AgentError, match="too close together"):
+        tools.pick("overhead", 319.5, 199.5, 320.0, 199.5)
+    with pytest.raises(AgentError, match="outside"):
+        tools.marked_pair("overhead", 319.5, 199.5, 900.0, 199.5)
+    # Without a known stroke, the gripper opens fully.
+    session.controller.gripper_joints = None
+    session.plan_grips.clear()
+    tools.pick("overhead", 319.5, 179.5, 319.5, 219.5)
+    assert session.plan_grips[0] == {"left": 1.0}
+
+
+def test_the_stroke_comes_from_the_urdf() -> None:
+    from almond_axol.constants import urdf_path
+    from almond_axol.kinematics.gripper_joints import gripper_joints
+
+    parallel = gripper_joints(urdf_path("mobile", gripper="parallel"))
+    assert parallel.max_width("left") == pytest.approx(0.095)
+    parcel = gripper_joints(urdf_path("mobile", jelly="parcel"))
+    assert parcel.max_width("left") is None
+
+
+# -- the lift --------------------------------------------------------------------
+
+
+class _LiftSession(_FakeSession):
+    """A robot with a lift: a thread steps the lift toward the autopilot's
+    command, as the control loop does."""
+
+    def __init__(self, raised: float = 1.0, stuck: bool = False) -> None:
+        from almond_axol.jog.controller import JogError
+
+        super().__init__()
+        self.raised = raised
+        self.stuck = stuck
+        self.autopilot: Any = None
+        self.job: Any = None
+        session = self
+
+        class _Controller:
+            def reach_blocker(self) -> str | None:
+                return None
+
+            def attach_reach(self, job: Any) -> None:
+                if session.job is not None and session.job.running:
+                    raise JogError("A move is already running.")
+                session.job = job
+
+            def refresh_tips(self) -> None:
+                pass
+
+        self.controller = _Controller()
+        self._run = threading.Event()
+        self._thread = threading.Thread(target=self._tick, daemon=True)
+        self._thread.start()
+
+    def _tick(self) -> None:
+        while not self._run.is_set():
+            pilot = self.autopilot
+            if pilot is not None:
+                pilot.base_command(0.0)
+                step = pilot.lift_command(0.0)
+                if step and not self.stuck:
+                    self.raised = min(1.0, max(0.0, self.raised + 0.01 * step))
+            time.sleep(0.002)
+
+    def close(self) -> None:
+        self._run.set()
+        self._thread.join(2)
+
+    def lift_raised(self) -> float | None:
+        return self.raised
+
+    def base_speed(self) -> tuple[float, float]:
+        return (0.5, 1.0)
+
+    def set_autopilot(self, autopilot: Any) -> None:
+        self.autopilot = autopilot
+
+    def clear_autopilot(self, autopilot: Any) -> None:
+        if self.autopilot is autopilot:
+            self.autopilot = None
+
+    def cancel(self) -> bool:
+        self.cancelled += 1
+        if self.job is not None and self.job.running and not self.job.stopping:
+            self.job.stop()
+        return True
+
+
+def test_set_lift_moves_the_lift_and_waits_and_stop_stops_it() -> None:
+    hub = _TableHub(_camera_cloud(_looking_down(np.zeros(3), 1.0), 1.0), z=0.0)
+    session = _LiftSession(raised=1.0)
+    try:
+        tools = RobotTools(lambda: session, hub, sleep=time.sleep)
+        out = tools.set_lift(40.0)
+        assert out["lift_percent"] == pytest.approx(40.0, abs=2.0)
+        assert session.job.status()["state"] == "done"
+        assert session.autopilot is None
+
+        # A lift that doesn't move: Stop ends the wait and the job.
+        session.stuck = True
+        result: dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                tools.set_lift(90.0)
+            except AgentError as exc:
+                result["error"] = str(exc)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        time.sleep(0.2)
+        tools.interrupt()
+        worker.join(5)
+        assert result["error"] == "Stopped by the operator."
+        session.job.join(2)
+        assert session.job.status()["state"] == "stopped"
+        assert session.autopilot is None
+    finally:
+        session.close()
+    no_lift = _tools(_FakeSession(), hub)
+    with pytest.raises(AgentError, match="no lift"):
+        no_lift.set_lift(50.0)
+
+
+# -- moving the base -----------------------------------------------------------------
+
+
+class _Nav:
+    """The map's navigation as the chat sees it: goals arrive at once."""
+
+    def __init__(self, pose: tuple[float, float, float] | None) -> None:
+        self.pose = pose
+        self.requests: list[dict[str, Any]] = []
+        self.state = "idle"
+        self.map = True
+        self.block: str | None = None
+        self.arrive = True
+
+    def request(self, message: dict[str, Any]) -> str | None:
+        self.requests.append(message)
+        if message["type"] == "nav-goto":
+            if self.block:
+                return self.block
+            goal = message["targets"][0]
+            if self.arrive:
+                self.pose = (goal["x"], goal["y"], goal["yaw"])
+                self.state = "arrived"
+            else:
+                self.state = "driving"
+        elif message["type"] == "nav-stop":
+            self.state = "stopped"
+        return None
+
+    def now(self) -> dict[str, Any] | None:
+        if not self.map:
+            return None
+        return {"state": self.state, "message": None, "waypoints": []}
+
+
+def _nav_chat(tmp_path: Path, nav: _Nav, tools: Any = None, **kw: Any) -> AgentChat:
+    return _chat(
+        tmp_path,
+        tools or RobotTools(lambda: None, None),
+        nav_request=nav.request,
+        nav_now=nav.now,
+        nav_pose=lambda: nav.pose,
+        **kw,
+    )
+
+
+@pytest.fixture
+def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from almond_axol.agent import chat as chat_module
+
+    monkeypatch.setattr(chat_module, "NAV_POLL_S", 0.001)
+
+
+def _result(reply: dict[str, Any]) -> Any:
+    text = reply["content"][-1]["text"]
+    return text if reply.get("is_error") else json.loads(text)
+
+
+@pytest.mark.usefixtures("fast_polls")
+def test_move_base_drives_relative_to_the_map_pose(tmp_path: Path) -> None:
+    nav = _Nav((1.0, 2.0, math.pi / 2))
+    chat = _nav_chat(tmp_path, nav, has_lidar=lambda: True)
+    out = _result(asyncio.run(chat.move_base(50.0, 20.0, 90.0)))
+    goal = nav.requests[-1]["targets"][0]
+    # Facing +y: forward is +y, left is -x.
+    assert goal["x"] == pytest.approx(0.8) and goal["y"] == pytest.approx(2.5)
+    assert goal["yaw"] == pytest.approx(math.pi)
+    assert out == {
+        "arrived": True,
+        "moved_forward_cm": 50.0,
+        "moved_left_cm": 20.0,
+        "turned_deg": 90.0,
+    }
+
+    def error(reply: dict[str, Any]) -> str:
+        assert reply["is_error"]
+        return reply["content"][0]["text"]
+
+    assert "at most 1 m" in error(asyncio.run(chat.move_base(90.0, 50.0, 0.0)))
+    assert "at most 180" in error(asyncio.run(chat.move_base(0.0, 0.0, 200.0)))
+    nav.block = "The goal is too close to an obstacle or outside the mapped area."
+    assert "too close" in error(asyncio.run(chat.move_base(10.0, 0.0, 0.0)))
+    nav.block = None
+    # A drive the operator stops ends the call.
+    nav.arrive = False
+
+    async def stopped() -> dict[str, Any]:
+        task = asyncio.create_task(chat.move_base(30.0, 0.0, 0.0))
+        await asyncio.sleep(0.02)
+        nav.request({"type": "nav-stop"})
+        return await task
+
+    nav.state = "idle"
+    reply = asyncio.run(stopped())
+    assert reply["is_error"] and "stopped" in reply["content"][0]["text"].lower()
+    # No base moves without a lidar, a saved map or a pose on it.
+    nav.pose = None
+    assert "isn't found" in error(asyncio.run(chat.move_base(10.0, 0.0, 0.0)))
+    nav.map = False
+    assert "saved map" in error(asyncio.run(chat.move_base(10.0, 0.0, 0.0)))
+    no_lidar = _nav_chat(tmp_path, nav, has_lidar=lambda: False)
+    assert "no lidar" in error(asyncio.run(no_lidar.move_base(10.0, 0.0, 0.0)))
+    assert "no lidar" in error(asyncio.run(no_lidar.face_point("overhead", 1, 1)))
+    assert no_lidar.state()["base_moves"].startswith("This robot has no lidar")
+    bare = _chat(tmp_path, RobotTools(lambda: None, None))
+    assert "no lidar" in error(asyncio.run(bare.move_base(10.0, 0.0, 0.0)))
+
+
+@pytest.mark.usefixtures("fast_polls")
+def test_face_point_turns_until_the_point_is_ahead(tmp_path: Path) -> None:
+    nav = _Nav((0.0, 0.0, 0.0))
+    # The scene is the map's frame; the torso sits 11 cm ahead of the base
+    # centre, which the turn is about.
+    offset = 0.11
+
+    def torso() -> np.ndarray:
+        x, y, yaw = nav.pose
+        T = np.eye(4)
+        c, s = math.cos(yaw), math.sin(yaw)
+        T[:2, :2] = [[c, -s], [s, c]]
+        T[:2, 3] = (x + c * offset, y + s * offset)
+        return np.linalg.inv(T)
+
+    # A camera looking down on a spot 1 m ahead and 1 m to the left.
+    spot = np.array([1.0, 1.0, 0.0])
+    hub = _TableHub(_camera_cloud(_looking_down(spot, 1.0), 1.0), z=0.0, torso=torso)
+    tools = RobotTools(lambda: None, hub)
+    tools.look("overhead")
+    chat = _nav_chat(tmp_path, nav, tools, has_lidar=lambda: True)
+    out = _result(asyncio.run(chat.face_point("overhead", 319.5, 199.5)))
+    want = math.degrees(math.atan2(1.0, 1.0))
+    assert nav.pose[2] == pytest.approx(math.radians(want), abs=math.radians(6.0))
+    assert abs(out["point_off_straight_ahead_deg"]) <= 6.0
+    assert out["turned_deg"] == pytest.approx(math.degrees(nav.pose[2]), abs=0.2)
+    # Every goal turns in place.
+    for request in nav.requests:
+        goal = request["targets"][0]
+        assert goal["x"] == pytest.approx(0.0) and goal["y"] == pytest.approx(0.0)
+
+
+# -- seeing the map ----------------------------------------------------------------
+
+
+def _room(size: float = 6.0) -> np.ndarray:
+    t = np.linspace(0.0, size, 200)
+    walls = [
+        np.stack([t, np.zeros_like(t)], 1),
+        np.stack([t, np.full_like(t, size)], 1),
+        np.stack([np.zeros_like(t), t], 1),
+        np.stack([np.full_like(t, size), t], 1),
+    ]
+    xy = np.concatenate(walls)
+    return np.concatenate([xy, np.full((len(xy), 1), 1.0)], 1).astype(np.float32)
+
+
+def test_the_map_picture_shows_the_room_robot_and_waypoints(tmp_path: Path) -> None:
+    from almond_axol.agent.render import map_view, pixel_xy
+
+    pose = np.eye(4)
+    pose[:2, 3] = (2.0, 3.0)
+    img, layout = map_view(
+        _room(),
+        pose=pose,
+        scan=np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]),
+        waypoints=[{"name": "table", "x": 5.0, "y": 5.0, "yaw": 0.0}],
+        path=[[2.0, 3.0], [5.0, 5.0]],
+    )
+    assert img.dtype == np.uint8 and img.shape[2] == 3
+    assert layout["grid_m"] >= 1.0
+    # The robot's pixel maps back to where it is.
+    m = layout["metres_per_pixel"]
+    px = 20 + (2.0 - layout["x_range"][0]) / m
+    py = 30 + (layout["y_range"][1] - 3.0) / m
+    assert pixel_xy(layout, px, py) == pytest.approx((2.0, 3.0), abs=1e-6)
+    r, g_, b = img[round(py), round(px)]
+    assert b > 150 and r < 80  # the blue robot marker
+
+    nav = _Nav((2.0, 3.0, 0.0))
+    snapshot = {
+        "points": _room(),
+        "pose": pose,
+        "state": "ok",
+        "source": "office",
+        "scan": None,
+        "nav": {
+            "waypoints": [{"name": "table", "x": 5.0, "y": 5.0, "yaw": 1.0}],
+            "path": [],
+            "localization": {"state": "ok"},
+        },
+        "obstacles": None,
+    }
+    chat = _nav_chat(
+        tmp_path, nav, map_snapshot=lambda: snapshot, has_lidar=lambda: True
+    )
+    reply = asyncio.run(chat.see_map())
+    assert reply["content"][0]["type"] == "image"
+    info = json.loads(reply["content"][1]["text"])
+    assert info["robot"] == {"x_m": 2.0, "y_m": 3.0, "heading_deg": 0.0}
+    assert info["waypoints"][0]["name"] == "table"
+    assert info["map"] == "office" and info["localization"] == "ok"
+    near = json.loads(asyncio.run(chat.see_map(2.0))["content"][1]["text"])
+    assert near["x_range"] == [0.0, 4.0]
+    gone = _nav_chat(tmp_path, nav, map_snapshot=lambda: None, has_lidar=lambda: True)
+    assert "isn't running" in asyncio.run(gone.see_map())["content"][0]["text"]
+    blind = _nav_chat(tmp_path, nav, map_snapshot=lambda: None, has_lidar=lambda: False)
+    assert "no lidar" in asyncio.run(blind.see_map())["content"][0]["text"]
+
+
+def test_the_lidar_hub_gives_the_map_pose_and_a_snapshot() -> None:
+    from almond_axol.nav.geometry import Pose2D
+    from almond_axol.serve.lidar_link import LidarHub
+
+    hub = LidarHub()
+    assert hub.nav_pose() is None and hub.map_snapshot() is None
+    pose = np.eye(4)
+    hub._map = SimpleNamespace(  # noqa: SLF001
+        all_points=lambda: _room(), pose=pose, state="mapping", nav=None
+    )
+    hub._last_scan = (time.monotonic(), np.ones((3, 3), np.float32))  # noqa: SLF001
+    snap = hub.map_snapshot()
+    assert snap is not None and len(snap["points"]) == len(_room())
+    assert snap["source"] is None and snap["nav"] is None and snap["scan"] is not None
+    assert hub.nav_pose() is None  # a live map: no driving
+    status = SimpleNamespace(state="idle", pose=Pose2D(1.0, 2.0, 0.5))
+    hub._map = SimpleNamespace(nav=SimpleNamespace(status=lambda: status))  # noqa: SLF001
+    assert hub.nav_pose() == (1.0, 2.0, 0.5)
+    status.state = "not localized"
+    assert hub.nav_pose() is None
+
+
+# -- seeing the robot --------------------------------------------------------------
+
+
+def test_the_robot_drawing_shows_the_urdf_from_three_sides() -> None:
+    from almond_axol.agent.render import VIEW_PX, Marker, robot_model, robot_views
+    from almond_axol.constants import urdf_path
+
+    model = robot_model(urdf_path("mobile", gripper="parallel"))
+    # Thinned well below the meshes' own detail, but still the whole robot.
+    assert 2_000 < model.triangles < 60_000
+    raised = model.torso(model.lift_q(1.0))[2, 3]
+    lowered = model.torso(model.lift_q(0.0))[2, 3]
+    assert raised > lowered + 0.3
+    q = model.lift_q(0.5)
+    tip = model.torso(q)[:3, 3]
+    img = robot_views(model, q, markers=[Marker(tip, "L tip", (214, 39, 40))])
+    assert img.shape == (VIEW_PX, 3 * VIEW_PX, 3)
+    for k in range(3):
+        view = img[:, k * VIEW_PX : (k + 1) * VIEW_PX]
+        drawn = np.any(np.abs(view.astype(int) - (246, 246, 244)) > 40, axis=2)
+        assert drawn.mean() > 0.03, k
+
+
+def test_without_a_lidar_a_reach_that_drives_the_base_is_refused() -> None:
+    at = np.array([0.9, 0.25, 0.2])
+    hub = _TableHub(_camera_cloud(_looking_down(at, 1.0), 1.0), z=0.2)
+    session = _FakeSession(short=True)
+
+    def plan_reach(arm: str, *args: Any, **kw: Any) -> dict[str, Any]:
+        session._id += 1  # noqa: SLF001
+        return {
+            "id": session._id,  # noqa: SLF001
+            "arms": {arm: {"reachable": True, "positionError": 0.001}},
+            "reach": {"lift": 0.5, "liftFrom": 1.0, "base": [0.3, 0.0]},
+        }
+
+    session.controller = SimpleNamespace(
+        reach_blocker=lambda: None,
+        refresh_tips=lambda: None,
+        gripper_joints=None,
+        plan_reach=plan_reach,
+    )
+    blind = _tools(session, hub)
+    blind.look("overhead")
+    with pytest.raises(AgentError, match="only on a robot with a lidar"):
+        blind.reach_point("overhead", 319.5, 199.5)
+    assert session.moves == []
+    seeing = RobotTools(
+        lambda: session, hub, grip_s=0.0, sleep=lambda s: None, has_lidar=lambda: True
+    )
+    seeing.look("overhead")
+    out = seeing.reach_point("overhead", 319.5, 199.5)
+    assert out["base_moved_cm"] == [30.0, 0.0]

@@ -441,6 +441,8 @@ class LidarHub:
         # Driving to goals on a saved map (see the module docs).
         self._nav = NavApi(lambda: _jog_session())
         self._obstacles_sent: int | None = None
+        # The newest thinned scan (base frame) and when it came, for the agent.
+        self._last_scan: tuple[float, np.ndarray] | None = None
 
     # -- viewers -----------------------------------------------------------
 
@@ -577,6 +579,54 @@ class LidarHub:
     def nav_now(self) -> dict[str, Any] | None:
         """The drive's status (the map status's ``nav``), or None without a map."""
         return self._nav.status(self._map)
+
+    def nav_pose(self) -> tuple[float, float, float] | None:
+        """The robot's ``(x, y, yaw)`` on the saved map it drives on (m,
+        rad), or None without one or while it isn't localized on it."""
+        nav = getattr(self._map, "nav", None)
+        if nav is None or not NavApi._on_map(nav):  # noqa: SLF001
+            return None
+        pose = nav.status().pose
+        return float(pose.x), float(pose.y), float(pose.yaw)
+
+    def map_snapshot(self, scan_age_s: float = 1.0) -> dict[str, Any] | None:
+        """What the map shows now, for the agent's picture of it, or None
+        while no map runs: ``points`` (map voxels), ``pose`` (``T_map_base``
+        or None), ``state``, ``source`` (the saved map's name, None for a
+        live map), ``scan`` (the newest scan in the base frame, or None),
+        and on a saved map the ``nav`` status and the remembered
+        ``obstacles`` (cell centres, m). Thread-safe."""
+        live = self._map
+        if live is None:
+            return None
+        points = np.zeros((0, 3), np.float32)
+        for _ in range(5):
+            try:
+                points = live.all_points()
+                break
+            except (RuntimeError, ValueError):  # the map grew meanwhile
+                continue
+        pose = getattr(live, "pose", None)
+        scan = None
+        held = self._last_scan
+        if held is not None and time.monotonic() - held[0] <= scan_age_s:
+            scan = held[1]
+        obstacles = None
+        get = getattr(getattr(live, "nav", None), "obstacle_cells", None)
+        if get is not None:
+            try:
+                obstacles = np.asarray(get(), float).reshape(-1, 2)
+            except Exception:  # noqa: BLE001 - draw the map without them
+                obstacles = None
+        return {
+            "points": points,
+            "pose": None if pose is None else np.array(pose, np.float64),
+            "state": getattr(live, "state", None),
+            "source": self._map_source,
+            "scan": scan,
+            "nav": self.nav_now(),
+            "obstacles": obstacles,
+        }
 
     def _drop_autopilot(self, message: str) -> None:
         """Stop driving and let go of Jog's base (the map is going away)."""
@@ -764,6 +814,7 @@ class LidarHub:
         xyz = frame.xyz @ rot.T.astype(np.float32) + trans.astype(np.float32)
         self._seq += 1
         thin, refl = thin_frame(xyz, frame.reflectivity, cap)
+        self._last_scan = (time.monotonic(), thin)
         if plain:
             message = _HEADER.pack(MAGIC, self._seq & 0xFFFFFFFF, len(thin))
             self._broadcast(message + _pack_points(thin, refl), plain)
