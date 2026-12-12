@@ -103,6 +103,30 @@ def test_the_publisher_keeps_each_cameras_newest_frame_at_its_rate() -> None:
     assert pub.due("overhead", 1.11)
 
 
+def test_cameras_share_the_frame_rate_the_hub_can_send() -> None:
+    pub = clouds.CloudPublisher(max_hz=10.0, total_hz=18.0)
+    slots = ("overhead", "left_arm", "right_arm")
+    made = {s: 0 for s in slots}
+    for i in range(300):  # 60 fps per camera for 5 s
+        t = i / 60.0
+        for slot in slots:
+            if pub.due(slot, t):
+                pub._last[slot] = t
+                made[slot] += 1
+    # Three cameras share 18 a second (6 each), not 10 each.
+    for n in made.values():
+        assert 25 <= n <= 36
+    # One camera alone still gets MAX_HZ.
+    solo = clouds.CloudPublisher(max_hz=10.0, total_hz=18.0)
+    count = 0
+    for i in range(300):
+        t = i / 60.0
+        if solo.due("overhead", t):
+            solo._last["overhead"] = t
+            count += 1
+    assert 45 <= count <= 56
+
+
 def test_the_image_lines_up_with_the_depth() -> None:
     pub = clouds.CloudPublisher()
     rgb = _rgb()

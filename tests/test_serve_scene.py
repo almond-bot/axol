@@ -806,6 +806,7 @@ def test_views_wait_on_their_share_of_the_allowance(depth_source) -> None:  # no
 
     async def main() -> None:
         hub = _hub(worker)
+        start = time.monotonic()
         sub = hub.subscribe("vr", views=True)
         hub._step()
         _drain(hub, sub)
@@ -813,10 +814,11 @@ def test_views_wait_on_their_share_of_the_allowance(depth_source) -> None:  # no
         hub._step()
         first = len(_view_msgs(hub, sub))
         size = len(_view(1))
-        # Up to the burst of the view share (plus the one that overdraws it,
-        # and what refills while the test runs).
-        burst = scene_link.BYTE_RATE["vr"] * scene_link.VIEW_SHARE * scene_link.BURST_S
-        assert 1 <= first <= burst / size + 2
+        # Up to the burst of the view share, plus what refilled while the
+        # test ran, plus the one that overdraws it.
+        rate = scene_link.BYTE_RATE["vr"] * scene_link.VIEW_SHARE
+        allowance = rate * (scene_link.BURST_S + time.monotonic() - start)
+        assert 1 <= first <= allowance / size + 2
         assert first < 399
         # Chunks still go while the views wait.
         worker.push(chunk((0, 0, 0), 10))

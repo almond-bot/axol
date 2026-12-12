@@ -38,7 +38,8 @@ resolution while the depth costs a quarter of the bytes.
 
 Sizes on a real head-camera frame of a cluttered table (960 x 600 depth
 map): the 480 x 300 depth is about 75 KB, the 960 x 600 JPEG about 55 KB.
-A camera's frames go out at most :data:`MAX_HZ`; the hub decides how many
+A camera's frames go out at most :data:`MAX_HZ`, and all cameras' together
+at most :data:`TOTAL_HZ`; the hub decides how many
 each viewer gets (``serve/scene_link.py``).
 
 Old clients never see these messages: a viewer opts in (``"clouds": true``).
@@ -70,6 +71,10 @@ IMAGE_WIDTH = 960
 JPEG_QUALITY = 80
 MAX_HZ = 10.0
 """Most frames a second one camera's cloud is made at."""
+TOTAL_HZ = 18.0
+"""Most clouds a second made across all cameras: about what a control panel
+viewer's share of the hub's byte rate carries (``serve/scene_link.py``), so
+frames the hub would never send are not made."""
 
 _CLOUD = struct.Struct("<4sIIIdHHHH4f12f16sII")
 HEADER = _CLOUD.size  # 120
@@ -175,10 +180,12 @@ class CloudPublisher:
         grid_width: int = GRID_WIDTH,
         image_width: int = IMAGE_WIDTH,
         max_hz: float = MAX_HZ,
+        total_hz: float = TOTAL_HZ,
     ) -> None:
         self.grid_width = int(grid_width)
         self.image_width = int(image_width)
         self.min_gap = 1.0 / max_hz if max_hz > 0 else 0.0
+        self.total_hz = float(total_hz)
         self._steady: dict[str, LiveSteady] = {}
         self._last: dict[str, float] = {}
         self._frames: dict[str, bytes] = {}
@@ -187,8 +194,15 @@ class CloudPublisher:
         self.last_ms = 0.0
 
     def due(self, slot: str, t: float) -> bool:
-        """Whether a frame captured at ``t`` should become a cloud."""
-        return t - self._last.get(slot, -np.inf) >= 0.9 * self.min_gap
+        """Whether a frame captured at ``t`` should become a cloud: each
+        camera at most :data:`MAX_HZ`, and all cameras that sent a cloud in
+        the last second together at most :data:`TOTAL_HZ`."""
+        gap = self.min_gap
+        if self.total_hz > 0:
+            active = {s for s, last in self._last.items() if t - last < 1.0}
+            active.add(slot)
+            gap = max(gap, len(active) / self.total_hz)
+        return t - self._last.get(slot, -np.inf) >= 0.9 * gap
 
     def publish(
         self,

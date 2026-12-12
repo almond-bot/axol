@@ -38,7 +38,8 @@ def _relay_specs(depth: bool | None) -> dict[str, dict[str, Any]]:
 def test_teleop_asks_the_relay_for_depth_from_stereo_cameras_only() -> None:
     specs = _relay_specs(True)
     assert specs["overhead"]["depth"]["fps"] > 0
-    assert specs["overhead"]["depth"]["mode"] == "NEURAL_LIGHT"
+    # Off a Thor the head camera runs the fastest model.
+    assert specs["overhead"]["depth"]["modes"][0] == "NEURAL_LIGHT"
     assert "depth" not in specs["left_arm"]  # a mono wrist adds nothing
 
 
@@ -70,9 +71,12 @@ def test_sim_scene_has_depth_everywhere_and_a_lidar_on_the_parcel_jelly(
     owner = object()
     try:
         teleop_cli._start_sim_scene(_cfg(design), _Arbiter(), owner)  # noqa: SLF001
-        (spec,) = feed.current_sources()
-        assert spec.kind == "sim" and spec.slot == "overhead"
-        meta = spec.shm_meta or {}
+        sources = {spec.slot: spec for spec in feed.current_sources()}
+        # The parcel Jelly's wrist cameras see depth too.
+        wrists = {"left_arm", "right_arm"} if lidar else set()
+        assert set(sources) == {"overhead"} | wrists
+        assert all(spec.kind == "sim" for spec in sources.values())
+        meta = sources["overhead"].shm_meta or {}
         assert meta["world"] == "teleop"
         assert design in meta["urdf"] or (design == "standard" and meta["urdf"])
         assert (lidar_link.sim_lidar() is not None) == lidar
