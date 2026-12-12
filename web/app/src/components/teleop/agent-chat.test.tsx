@@ -1,4 +1,4 @@
-import { act } from "react"
+import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -41,7 +41,7 @@ vi.mock("@/lib/agent", async (importOriginal) => {
   }
 })
 
-import { AgentPanel } from "./agent-chat"
+import { AgentBubble, AgentPanel } from "./agent-chat"
 
 let container: HTMLDivElement
 let root: Root
@@ -181,5 +181,58 @@ describe("AgentPanel", () => {
   it("hides the settings until the robot sends them", async () => {
     await render({})
     expect(button("Model and effort")).toBeUndefined()
+  })
+})
+
+describe("AgentBubble", () => {
+  function Bubble() {
+    const [open, setOpen] = useState(false)
+    return <AgentBubble open={open} onOpenChange={setOpen} />
+  }
+
+  const panel = () => container.querySelector('[aria-label="Agent"][class*="flex-col"]')
+
+  it("opens the chat above the round button and closes it again", async () => {
+    await act(async () => root.render(<Bubble />))
+    await act(async () =>
+      fake.onState?.({
+        items: [],
+        busy: false,
+        key: KEY,
+        settings: null,
+        choices: null,
+        connected: true,
+      })
+    )
+    const round = button("Agent") as HTMLButtonElement
+    expect(round.getAttribute("aria-pressed")).toBe("false")
+    expect(container.querySelector("textarea")).toBeNull()
+    await act(async () => round.click())
+    expect(round.getAttribute("aria-pressed")).toBe("true")
+    expect(container.querySelector("textarea")).toBeTruthy()
+    expect(panel()).toBeTruthy()
+    await act(async () => button("Close agent")?.click())
+    expect(container.querySelector("textarea")).toBeNull()
+  })
+
+  it("shows on the closed button that the agent is working", async () => {
+    await act(async () => root.render(<Bubble />))
+    const state = {
+      items: [],
+      busy: true,
+      key: KEY,
+      settings: null,
+      choices: null,
+      connected: true,
+    }
+    await act(async () => fake.onState?.(state))
+    expect(container.querySelector('[data-testid="agent-working"]')).toBeTruthy()
+    expect(button("Agent")?.title).toContain("working")
+    // Open, the chat itself shows the steps.
+    await act(async () => button("Agent")?.click())
+    expect(container.querySelector('[data-testid="agent-working"]')).toBeNull()
+    await act(async () => button("Agent")?.click())
+    await act(async () => fake.onState?.({ ...state, busy: false }))
+    expect(container.querySelector('[data-testid="agent-working"]')).toBeNull()
   })
 })

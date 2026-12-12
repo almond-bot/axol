@@ -4,6 +4,10 @@
  * step by step (see lib/agent.ts). Each step shows as a line, with the camera
  * image it used and the point it picked. Stop ends the task and stops the
  * robot.
+ *
+ * `AgentBubble` is how full screen Teleop shows it: a round button at the
+ * bottom right opens the chat above it. The button keeps the robot's socket
+ * while the chat is closed, so it can show that the agent is working.
  */
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react"
 import {
@@ -37,8 +41,10 @@ import {
 } from "@/lib/agent"
 import { cn } from "@/lib/utils"
 
-/** The robot's chat: one socket while the window is mounted. */
-function useAgent(): [AgentState, { current: AgentSocket | null }] {
+type AgentConnection = [AgentState, { current: AgentSocket | null }]
+
+/** The robot's chat: one socket while the caller is mounted. */
+function useAgent(): AgentConnection {
   const [state, setState] = useState<AgentState>(IDLE_AGENT)
   const socket = useRef<AgentSocket | null>(null)
   useEffect(() => {
@@ -228,8 +234,87 @@ function ChatLine({ item }: { item: AgentItem }) {
   return <p className="text-xs text-white/45">{item.text}</p>
 }
 
+/** The chat window on its own, with its own socket. */
 export function AgentPanel({ onClose, className }: { onClose: () => void; className?: string }) {
-  const [state, socket] = useAgent()
+  const agent = useAgent()
+  return <ChatWindow agent={agent} onClose={onClose} className={className} />
+}
+
+/**
+ * The round button at the bottom right of full screen Teleop, and the chat
+ * it opens above it. `panelClassName` places the chat (the caller keeps it
+ * clear of its own controls).
+ */
+export function AgentBubble({
+  open,
+  onOpenChange,
+  panelClassName,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  panelClassName?: string
+}) {
+  const agent = useAgent()
+  const working = agent[0].busy && !open
+  return (
+    <>
+      {open && (
+        <div
+          className={cn(
+            "pointer-events-none absolute top-14 right-3 bottom-[4.5rem] z-30 flex w-[min(380px,calc(100%-1.5rem))] flex-col justify-end",
+            panelClassName
+          )}
+        >
+          <ChatWindow
+            agent={agent}
+            onClose={() => onOpenChange(false)}
+            className="h-[min(560px,100%)]"
+          />
+        </div>
+      )}
+      <button
+        type="button"
+        aria-label="Agent"
+        aria-pressed={open}
+        title={
+          open
+            ? "Hide the agent"
+            : working
+              ? "The agent is working. Open it to see the steps."
+              : "Tell Axol what to do in plain words"
+        }
+        onClick={() => onOpenChange(!open)}
+        className={cn(
+          "pointer-events-auto absolute right-3 bottom-3 z-30 flex size-12 items-center justify-center rounded-full border shadow-lg shadow-black/40 backdrop-blur transition-colors",
+          open
+            ? "border-[#eff483] bg-[#eff483] text-black hover:bg-[#f4f7a8]"
+            : "border-[#eff483]/50 bg-black/75 text-[#eff483] hover:border-[#eff483] hover:bg-black/90"
+        )}
+      >
+        {open ? <X className="size-5" /> : <Bot className="size-6" />}
+        {working && (
+          <span
+            data-testid="agent-working"
+            className="absolute -top-1 -right-1 flex size-5 items-center justify-center rounded-full border border-black/60 bg-[#eff483] text-black"
+          >
+            <Loader2 className="size-3 animate-spin" />
+          </span>
+        )}
+      </button>
+    </>
+  )
+}
+
+function ChatWindow({
+  agent,
+  onClose,
+  className,
+}: {
+  agent: AgentConnection
+  onClose: () => void
+  className?: string
+}) {
+  const [state, socket] = agent
   const [text, setText] = useState("")
   const list = useRef<HTMLDivElement>(null)
   const count = state.items.length

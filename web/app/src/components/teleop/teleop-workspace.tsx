@@ -29,7 +29,6 @@ import {
   Crosshair,
   Eraser,
   Activity,
-  Bot,
   Gamepad2,
   Hand,
   House,
@@ -72,7 +71,7 @@ import {
 } from "@/lib/lidar"
 import { mapStatusLine } from "@/lib/lidar-map"
 import { SessionSettings } from "@/components/session-settings"
-import { AgentPanel } from "@/components/teleop/agent-chat"
+import { AgentBubble } from "@/components/teleop/agent-chat"
 import { CameraPanels } from "@/components/teleop/camera-panels"
 import { HeadsetCard, HeadsetPopover } from "@/components/teleop/headset-card"
 import { OverlayPopover, TOOLBAR_BUTTON } from "@/components/teleop/overlay"
@@ -1674,7 +1673,7 @@ export default function TeleopWorkspace({
       className={cn(
         "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/50",
         fullScreen
-          ? "pointer-events-none absolute bottom-3 left-1/2 z-10 max-w-[min(44rem,calc(100%-2rem))] -translate-x-1/2 justify-center rounded-lg border border-white/10 bg-black/65 px-3 py-1.5 backdrop-blur"
+          ? "pointer-events-none absolute bottom-3 left-1/2 z-10 max-w-[min(44rem,calc(100%-9rem))] -translate-x-1/2 justify-center rounded-lg border border-white/10 bg-black/65 px-3 py-1.5 backdrop-blur"
           : "border-t border-white/10 px-4 py-2.5"
       )}
     >
@@ -1847,20 +1846,6 @@ export default function TeleopWorkspace({
             {/* The toolbars along the top edge. */}
             <div className="pointer-events-none absolute inset-x-3 top-3 z-30 flex flex-wrap items-start gap-2">
               <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
-                {fullScreen && (
-                  <button
-                    type="button"
-                    aria-pressed={agentOpen}
-                    onClick={() => toggleAgent(!agentOpen)}
-                    title="Tell Axol what to do in plain words"
-                    className={cn(
-                      TOOLBAR_BUTTON,
-                      agentOpen && "border-[#eff483]/50 text-[#eff483]"
-                    )}
-                  >
-                    <Bot /> Agent
-                  </button>
-                )}
                 {fullScreen && headsetSupported && (
                   <HeadsetPopover
                     headset={headset}
@@ -2043,10 +2028,13 @@ export default function TeleopWorkspace({
                 )
               )}
             </div>
-            {fullScreen && agentOpen && (
-              <div className="pointer-events-none absolute top-14 bottom-3 left-3 z-20 flex w-[min(380px,calc(100%-1.5rem))] flex-col justify-end">
-                <AgentPanel onClose={() => toggleAgent(false)} className="h-[min(560px,100%)]" />
-              </div>
+            {fullScreen && (
+              // Wide enough: the chat opens left of the controls column.
+              <AgentBubble
+                open={agentOpen}
+                onOpenChange={toggleAgent}
+                panelClassName="min-[800px]:right-[calc(360px+1.5rem)]"
+              />
             )}
             {fullScreen && footer}
           </div>
@@ -2058,7 +2046,7 @@ export default function TeleopWorkspace({
           className={cn(
             "flex min-w-0 flex-col gap-3",
             fullScreen &&
-              "pointer-events-none absolute top-14 right-3 bottom-3 z-20 w-[min(360px,calc(100%-1.5rem))] overflow-y-auto"
+              "pointer-events-none absolute top-14 right-3 bottom-[4.5rem] z-20 w-[min(360px,calc(100%-1.5rem))] overflow-y-auto"
           )}
         >
           {!fullScreen && headsetSupported && (
