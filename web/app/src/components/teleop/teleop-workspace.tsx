@@ -878,7 +878,22 @@ export default function TeleopWorkspace({
     send: sendMap,
     replies: navReplies,
   })
-  const navLayer = nav ? navCtl.layer : null
+  const [tab, setTab] = useState<ControlTab>(loadControlTab)
+  // The map's tools (Go here, waypoints) belong to the Navigate tab. On the
+  // others the map only shows the pins and any drive.
+  const navTools = tab === "navigate"
+  const navShown = useMemo(
+    () => ({
+      ...navCtl.layer,
+      tool: "select" as const,
+      draft: null,
+      previewPath: [],
+      editable: false,
+      clickGo: false,
+    }),
+    [navCtl.layer]
+  )
+  const navLayer = nav ? (navTools ? navCtl.layer : navShown) : null
   const placing = navLayer !== null && navLayer.tool !== "select"
   const jogLidar = useMemo(
     () =>
@@ -1168,7 +1183,6 @@ export default function TeleopWorkspace({
       ? [{ key: "navigate" as const, label: "Navigate" }]
       : []),
   ]
-  const [tab, setTab] = useState<ControlTab>(loadControlTab)
   const shownTab = controlTabs.some((t) => t.key === tab) ? tab : "arm"
   // Driving the base: the arms can't be moved, so the 3D view drops their controls.
   const driving = shownTab === "drive" || shownTab === "navigate"

@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HeadsetState, JogPose, JogState } from "@/lib/jog"
 import type { SceneSnapshot } from "@/lib/scene-stream"
 import type { SessionInfo } from "@/lib/supervisor"
+import type { NavLayerInput } from "@/components/nav/use-nav-controller"
+import { IDLE_NAV } from "@/lib/nav-ui"
 
 const fake = vi.hoisted(() => ({
   state: null as JogState | null,
@@ -535,6 +537,40 @@ describe("TeleopWorkspace", () => {
     expect(text("nav-setup")).toContain("Press Reset map")
     // Opening Navigate shows the map.
     expect(localStorage.getItem("axolTeleopShowMap")).toBe("1")
+  })
+
+  it("keeps the map's Go here to the Navigate tab, and the arm targets off it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, json: async () => ({ configured: true, maps: [] }) }))
+    )
+    localStorage.setItem("axolTeleopShowMap", "1")
+    fake.mapStatus = {
+      source: "office",
+      updating: false,
+      points: 100,
+      save: null,
+      nav: { ...IDLE_NAV, state: "idle", localization: { state: "ok", match: 0.9 } },
+    }
+    fake.state = liveState({ owner: "page" })
+    await render({ simRobot: { model: "mobile", gripper: "parallel", jelly: "standard" } })
+    const navOf = () => (fake.viewer?.lidar as { nav: NavLayerInput } | null)?.nav
+    // Arm tab: the map shows, but a click on it doesn't place Go here.
+    expect(fake.viewer?.armControls).toBe(true)
+    expect(navOf()?.clickGo).toBe(false)
+    const tab = (name: string) =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+        (t) => t.textContent === name
+      )!
+    await act(async () => tab("Navigate").click())
+    expect(fake.viewer?.armControls).toBe(false)
+    expect(navOf()?.clickGo).toBe(true)
+    await act(async () => navOf()!.onClickGo(1, 2))
+    expect(navOf()?.draft).toMatchObject({ x: 1, y: 2 })
+    // Back on the Arm tab, the spot is gone.
+    await act(async () => tab("Arm").click())
+    expect(navOf()?.draft).toBeNull()
+    expect(navOf()?.clickGo).toBe(false)
   })
 
   it("shows Jelly's battery in full screen", async () => {
