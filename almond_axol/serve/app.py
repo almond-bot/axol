@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import logging
 import math
 import os
@@ -165,6 +166,10 @@ class JogPlanRequest(BaseModel):
 class JogGripRequest(BaseModel):
     arm: Literal["left", "right"]
     opening: float
+
+
+class AgentKeyRequest(BaseModel):
+    key: str
 
 
 class JogRestRequest(BaseModel):
@@ -3538,6 +3543,68 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
+    # -- the robot agent (a chat that drives Teleop: almond_axol/agent) --------
+
+    from ..agent.chat import AgentChat
+    from ..agent.robot import RobotTools
+
+    agent_chat = AgentChat(
+        RobotTools(_jog_session, scene_hub),
+        nav_request=lidar_hub.nav_request,
+        nav_now=lidar_hub.nav_now,
+    )
+
+    @app.get("/api/agent/status")
+    async def agent_status() -> dict[str, Any]:
+        status = agent_chat.status()
+        status.pop("type", None)
+        return status
+
+    @app.put("/api/agent/key", response_model=None)
+    async def agent_save_key(req: AgentKeyRequest) -> dict[str, Any] | JSONResponse:
+        try:
+            await asyncio.to_thread(agent_chat.keys.save, req.key)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The key couldn't be saved: {exc}"}, status_code=500
+            )
+        agent_chat.announce_key()
+        return agent_chat.keys.status()
+
+    @app.delete("/api/agent/key")
+    async def agent_forget_key() -> dict[str, Any]:
+        await asyncio.to_thread(agent_chat.keys.forget)
+        agent_chat.announce_key()
+        return agent_chat.keys.status()
+
+    @app.websocket("/api/agent/ws")
+    async def agent_ws(ws: WebSocket) -> None:
+        """The agent's conversation out, the operator's messages in
+        (``{"type": "send", "text"}``, ``"stop"``, ``"reset"``)."""
+        await ws.accept()
+        queue = agent_chat.subscribe()
+
+        def on_text(text: str) -> None:
+            try:
+                message = json.loads(text)
+            except ValueError:
+                return
+            if isinstance(message, dict):
+                asyncio.get_running_loop().create_task(agent_chat.handle(message))
+
+        try:
+            async with contextlib.aclosing(
+                _stream_until_disconnect(ws, queue, on_text)
+            ) as stream:
+                async for message in stream:
+                    await ws.send_json(message)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            agent_chat.unsubscribe(queue)
+
     @app.websocket("/api/jog/ws")
     async def jog_ws(ws: WebSocket) -> None:
         """Hold commands and previews in, jog state out.
@@ -4104,6 +4171,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     "shutting down without it",
                     _CAN_DISCOVERY_SHUTDOWN_TIMEOUT_SECONDS,
                 )
+        await agent_chat.close()
         await runner.shutdown()
         await manager.shutdown()
         await asyncio.to_thread(robot.shutdown)

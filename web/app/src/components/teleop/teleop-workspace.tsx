@@ -29,6 +29,7 @@ import {
   Crosshair,
   Eraser,
   Activity,
+  Bot,
   Gamepad2,
   Hand,
   House,
@@ -71,6 +72,7 @@ import {
 } from "@/lib/lidar"
 import { mapStatusLine } from "@/lib/lidar-map"
 import { SessionSettings } from "@/components/session-settings"
+import { AgentPanel } from "@/components/teleop/agent-chat"
 import { CameraPanels } from "@/components/teleop/camera-panels"
 import { HeadsetCard, HeadsetPopover } from "@/components/teleop/headset-card"
 import { OverlayPopover, TOOLBAR_BUTTON } from "@/components/teleop/overlay"
@@ -261,6 +263,7 @@ function loadHandles(): GizmoHandles {
   return value === "arrows" || value === "rings" ? value : "ball"
 }
 const DOCK_KEY = "axolTeleopDockOpen"
+const AGENT_KEY = "axolTeleopAgentOpen"
 const TELEMETRY_KEY = "axolTeleopTelemetryOpen"
 
 const loadFlag = (key: string, fallback: boolean, oldKey?: string) => {
@@ -1461,6 +1464,12 @@ export default function TeleopWorkspace({
       setPopover((current) => (open ? key : current === key ? null : current)),
   })
   const [dockOpen, setDockOpen] = useState(() => loadFlag(DOCK_KEY, true))
+  // The agent's chat (full screen only).
+  const [agentOpen, setAgentOpen] = useState(() => loadFlag(AGENT_KEY, false))
+  const toggleAgent = (open: boolean) => {
+    setAgentOpen(open)
+    saveSetting(AGENT_KEY, open ? "1" : "0")
+  }
   const [telemetryOpen, setTelemetryOpen] = useState(() => loadFlag(TELEMETRY_KEY, false))
   const showDock = !fullScreen || dockOpen
 
@@ -1838,6 +1847,20 @@ export default function TeleopWorkspace({
             {/* The toolbars along the top edge. */}
             <div className="pointer-events-none absolute inset-x-3 top-3 z-30 flex flex-wrap items-start gap-2">
               <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+                {fullScreen && (
+                  <button
+                    type="button"
+                    aria-pressed={agentOpen}
+                    onClick={() => toggleAgent(!agentOpen)}
+                    title="Tell Axol what to do in plain words"
+                    className={cn(
+                      TOOLBAR_BUTTON,
+                      agentOpen && "border-[#eff483]/50 text-[#eff483]"
+                    )}
+                  >
+                    <Bot /> Agent
+                  </button>
+                )}
                 {fullScreen && headsetSupported && (
                   <HeadsetPopover
                     headset={headset}
@@ -2020,6 +2043,11 @@ export default function TeleopWorkspace({
                 )
               )}
             </div>
+            {fullScreen && agentOpen && (
+              <div className="pointer-events-none absolute top-14 bottom-3 left-3 z-20 flex w-[min(380px,calc(100%-1.5rem))] flex-col justify-end">
+                <AgentPanel onClose={() => toggleAgent(false)} className="h-[min(560px,100%)]" />
+              </div>
+            )}
             {fullScreen && footer}
           </div>
           {!fullScreen && footer}

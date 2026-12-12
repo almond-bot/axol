@@ -1,0 +1,288 @@
+/**
+ * The agent's chat window in full screen Teleop: the operator types a task
+ * ("pick up the glasses from the table"), and Claude does it with the robot,
+ * step by step (see lib/agent.ts). Each step shows as a line, with the camera
+ * image it used and the point it picked. Stop ends the task and stops the
+ * robot.
+ */
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react"
+import {
+  Bot,
+  Check,
+  CircleAlert,
+  KeyRound,
+  Loader2,
+  OctagonX,
+  RotateCcw,
+  Send,
+  Square,
+  X,
+} from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import {
+  AgentSocket,
+  IDLE_AGENT,
+  forgetAgentKey,
+  saveAgentKey,
+  type AgentItem,
+  type AgentState,
+} from "@/lib/agent"
+import { cn } from "@/lib/utils"
+
+/** The robot's chat: one socket while the window is mounted. */
+function useAgent(): [AgentState, { current: AgentSocket | null }] {
+  const [state, setState] = useState<AgentState>(IDLE_AGENT)
+  const socket = useRef<AgentSocket | null>(null)
+  useEffect(() => {
+    const s = new AgentSocket(setState)
+    socket.current = s
+    return () => {
+      s.close()
+      socket.current = null
+    }
+  }, [])
+  return [state, socket]
+}
+
+function KeyForm({ onSaved }: { onSaved: () => void }) {
+  const [key, setKey] = useState("")
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    setSaving(true)
+    setError(null)
+    try {
+      await saveAgentKey(key)
+      setKey("")
+      onSaved()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <form onSubmit={submit} className="flex flex-col gap-2 p-3 text-xs text-white/65">
+      <p>
+        Tell Axol what to do in plain words, and Claude does it with the robot. Add an Anthropic API
+        key to start. You can create one at console.anthropic.com.
+      </p>
+      <Input
+        type="password"
+        autoComplete="off"
+        aria-label="Anthropic API key"
+        placeholder="sk-ant-…"
+        value={key}
+        onChange={(event) => setKey(event.target.value)}
+      />
+      {error && <p className="text-amber-300">{error}</p>}
+      <Button type="submit" size="sm" disabled={!key.trim() || saving}>
+        {saving ? <Loader2 className="animate-spin" /> : <KeyRound />} Save key
+      </Button>
+      <p className="text-white/40">The key stays on the robot. The page never shows it again.</p>
+    </form>
+  )
+}
+
+function ToolLine({ item }: { item: Extract<AgentItem, { kind: "tool" }> }) {
+  const [large, setLarge] = useState(false)
+  const icon =
+    item.status === "running" ? (
+      <Loader2 className="size-3.5 animate-spin text-[#eff483]" />
+    ) : item.status === "done" ? (
+      <Check className="size-3.5 text-emerald-300" />
+    ) : item.status === "failed" ? (
+      <CircleAlert className="size-3.5 text-amber-300" />
+    ) : (
+      <Square className="size-3 text-white/40" />
+    )
+  return (
+    <div className="flex flex-col gap-1.5" data-testid="agent-tool">
+      <div className="flex items-center gap-2 text-xs text-white/70">
+        {icon}
+        <span>{item.label}</span>
+      </div>
+      {item.status === "failed" && item.result && (
+        <p className="pl-5.5 text-xs text-amber-200/90">{item.result}</p>
+      )}
+      {item.image && (
+        <button
+          type="button"
+          onClick={() => setLarge((on) => !on)}
+          title={large ? "Show smaller" : "Show larger"}
+          className="ml-5.5 self-start overflow-hidden rounded-md border border-white/10"
+        >
+          <img
+            src={item.image}
+            alt={item.label}
+            className={cn("block h-auto", large ? "w-[min(30rem,80vw)]" : "w-40")}
+          />
+        </button>
+      )}
+    </div>
+  )
+}
+
+function ChatLine({ item }: { item: AgentItem }) {
+  if (item.kind === "tool") return <ToolLine item={item} />
+  if (item.kind === "user")
+    return (
+      <p className="max-w-[85%] self-end rounded-lg rounded-br-sm bg-[#eff483]/15 px-3 py-2 text-sm whitespace-pre-wrap text-white/90">
+        {item.text}
+      </p>
+    )
+  if (item.kind === "assistant")
+    return <p className="text-sm whitespace-pre-wrap text-white/85">{item.text}</p>
+  if (item.kind === "error")
+    return (
+      <p className="flex items-start gap-1.5 text-xs text-amber-300">
+        <CircleAlert className="mt-px size-3.5 shrink-0" />
+        {item.text}
+      </p>
+    )
+  return <p className="text-xs text-white/45">{item.text}</p>
+}
+
+export function AgentPanel({ onClose, className }: { onClose: () => void; className?: string }) {
+  const [state, socket] = useAgent()
+  const [text, setText] = useState("")
+  const list = useRef<HTMLDivElement>(null)
+  const count = state.items.length
+  const last = state.items[count - 1]
+  // Keep the newest line in view as the agent works.
+  useEffect(() => {
+    const el = list.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [count, last])
+
+  const send = () => {
+    const message = text.trim()
+    if (!message || state.busy) return
+    if (socket.current?.send({ type: "send", text: message })) setText("")
+  }
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault()
+      send()
+    }
+  }
+  const needsKey = state.key !== null && !state.key.configured
+
+  return (
+    <Card
+      aria-label="Agent"
+      className={cn(
+        "pointer-events-auto flex max-h-full min-h-0 flex-col gap-0 overflow-hidden border-white/15 bg-[#121214]/90 p-0 shadow-xl shadow-black/40 backdrop-blur",
+        className
+      )}
+    >
+      <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2">
+        <Bot className="size-4 text-[#eff483]" />
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-medium text-white/90">Agent</p>
+          <p className="text-[11px] text-white/40">
+            {state.connected ? "Powered by Claude" : "Connecting to the robot…"}
+          </p>
+        </div>
+        {state.key?.source === "saved" && (
+          <Button
+            variant="ghost"
+            size="sm"
+            title={`Remove the saved API key (${state.key.hint ?? ""})`}
+            onClick={() => void forgetAgentKey()}
+            className="px-1.5 text-white/50"
+          >
+            <KeyRound />
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          title="Start a new chat"
+          aria-label="New chat"
+          disabled={count === 0}
+          onClick={() => socket.current?.send({ type: "reset" })}
+          className="px-1.5 text-white/50"
+        >
+          <RotateCcw />
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-label="Close agent"
+          title="Close"
+          onClick={onClose}
+          className="px-1.5 text-white/50"
+        >
+          <X />
+        </Button>
+      </div>
+
+      {needsKey ? (
+        <KeyForm onSaved={() => undefined} />
+      ) : (
+        <>
+          <div
+            ref={list}
+            data-testid="agent-messages"
+            className="flex min-h-24 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3"
+          >
+            {count === 0 && (
+              <p className="text-xs text-white/45">
+                Tell Axol what to do, for example &ldquo;Go to the table and pick up the
+                glasses.&rdquo; Claude moves the robot on its own. Press Stop at any time.
+              </p>
+            )}
+            {state.items.map((item) => (
+              <ChatLine key={item.id} item={item} />
+            ))}
+            {state.busy && last?.kind !== "tool" && (
+              <span className="flex items-center gap-2 text-xs text-white/45">
+                <Loader2 className="size-3.5 animate-spin" /> Working…
+              </span>
+            )}
+          </div>
+          <form
+            className="flex items-end gap-2 border-t border-white/10 p-2"
+            onSubmit={(event) => {
+              event.preventDefault()
+              send()
+            }}
+          >
+            <textarea
+              aria-label="Message"
+              rows={2}
+              value={text}
+              placeholder="Tell Axol what to do"
+              onChange={(event) => setText(event.target.value)}
+              onKeyDown={onKeyDown}
+              className="min-h-9 flex-1 resize-none rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-sm text-white outline-none placeholder:text-white/35 focus:border-[#eff483]/40"
+            />
+            {state.busy ? (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => socket.current?.send({ type: "stop" })}
+                className="bg-red-600/90 text-white hover:bg-red-600"
+              >
+                <OctagonX /> Stop
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                size="sm"
+                aria-label="Send"
+                disabled={!text.trim() || !state.connected}
+              >
+                <Send />
+              </Button>
+            )}
+          </form>
+        </>
+      )}
+    </Card>
+  )
+}

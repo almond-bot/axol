@@ -1,0 +1,69 @@
+---
+title: "Agent"
+description: "Tell Axol a task in plain words and let Claude do it with the robot."
+---
+
+The **Agent** is a chat window on the **Teleop** page. You type a task, such as "Go to the table and pick up the glasses", and Claude does it with the robot. It drives to a saved waypoint, looks through the cameras, picks a point on the image and moves a gripper there.
+
+The agent moves the robot without asking you first. Stay near the robot and keep a hand on a stop.
+
+## Before you start
+
+- The robot needs an internet connection to reach Claude.
+- You need an Anthropic API key. Create one at [console.anthropic.com](https://console.anthropic.com). Use of the agent is billed to that key's account.
+- Start **Teleop** from the control panel and turn on the 3D scene. The agent sees what the scene's cameras see.
+- To drive to places, Axol on Jelly needs a lidar and a map with waypoints. See [Navigation](/guides/navigation).
+
+## Add your API key
+
+1. On the **Teleop** page, press **Full screen**.
+2. Press **Agent** on the toolbar.
+3. Paste the key and press **Save key**.
+
+The key is saved on the robot, and only the robot's owner account can read it. The page never shows the key again. To remove it, press the key button at the top of the chat window.
+
+If the robot's service has `ANTHROPIC_API_KEY` set, the agent uses it, and you don't need to save a key.
+
+## Give a task
+
+Type the task and press `Enter`. Use `Shift`+`Enter` for a new line.
+
+Each step shows as a line in the chat:
+
+| Line | What it means |
+|---|---|
+| A spinner | The step is running. |
+| A check mark | The step finished. |
+| A warning sign | The step failed. The reason is under it. The agent tries another way or tells you. |
+| An image | What the camera saw, with the point Claude chose marked in yellow. Click it to see it larger. |
+
+The agent can:
+
+- Drive Axol on Jelly to a saved waypoint.
+- Look through any camera in the 3D scene.
+- Pick up an object at a point in a camera image, then lift it 10 cm.
+- Put an object down at a point in a camera image.
+- Move a gripper to a point, or by a few centimeters.
+- Open and close a gripper.
+- Move the arms to the rest pose.
+
+After a pick, the agent looks again to check the object is in the gripper. It tries again at most twice.
+
+## Stop the agent
+
+- Press **Stop** in the chat window. The agent stops, and the arms and base stop.
+- Press `Esc` or **Stop motion** to stop the robot. The agent sees that the move stopped.
+
+Press **New chat** to clear the chat and start again. Claude doesn't remember the earlier chat.
+
+## Troubleshooting
+
+| Message | What to do |
+|---|---|
+| **Add an Anthropic API key to start.** | Save a key. See [Add your API key](#add-your-api-key). |
+| **The API key was refused.** | Check the key in the Anthropic Console, then save it again. |
+| **Teleop isn't running.** | Start **Teleop** from the control panel. |
+| **The robot can't reach Claude.** | Connect the robot to the internet. |
+| **No camera image yet.** | Turn on the 3D scene, and wait for the cameras to connect. |
+| **The arm can't reach that, even moving the lift and base.** | Drive closer, or ask the agent to use the other arm. |
+| **Something in the scene is in the way of that move.** | Clear the way, or ask the agent to come from another side. |

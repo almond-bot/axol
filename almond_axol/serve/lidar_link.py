@@ -566,6 +566,18 @@ class LidarHub:
 
         return self._nav.handle(self._map, message, reply)
 
+    def nav_request(self, message: dict[str, Any]) -> str | None:
+        """Run one nav request for a caller that isn't a viewer (the robot
+        agent), as a viewer's ``nav-*`` message. Returns the problem, or None.
+        Call it on the event loop, as viewers' requests are."""
+        if self._nav.handle(self._map, message, None):
+            self._broadcast(self.status(), droppable=False)
+        return self._nav.error
+
+    def nav_now(self) -> dict[str, Any] | None:
+        """The drive's status (the map status's ``nav``), or None without a map."""
+        return self._nav.status(self._map)
+
     def _drop_autopilot(self, message: str) -> None:
         """Stop driving and let go of Jog's base (the map is going away)."""
         self._nav.drop(message)

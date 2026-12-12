@@ -1315,6 +1315,26 @@ class SceneHub:
             }
         return {"type": "pick", "hit": hit_json, "T_torso_scene": _pose12(T)}
 
+    def latest_cloud(self, slot: str) -> bytes | None:
+        """Camera ``slot``'s newest live point cloud (``LPC1``), or None.
+
+        Clouds are made only while a viewer watches them (the Teleop page
+        with the scene shown)."""
+        with self._lock:
+            held = self._clouds.get(slot)
+        return None if held is None else held[1]
+
+    def cloud_slots(self) -> list[str]:
+        """The cameras with a live point cloud now."""
+        with self._lock:
+            return sorted(self._clouds)
+
+    @property
+    def epoch(self) -> int:
+        """The scene epoch: it changes when the scene starts over."""
+        with self._lock:
+            return self._epoch
+
     def torso_from_scene(self) -> np.ndarray | None:
         """``T_torso_scene`` now (4x4), or None while the scene isn't running."""
         if self._worker is None:

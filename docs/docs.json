@@ -114,6 +114,7 @@
               "guides/control-panel-settings"
             ]
           },
+          "guides/agent",
           "guides/diagnostics-dashboard",
           "guides/axol-calibration",
           "guides/vr-interface",

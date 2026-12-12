@@ -21,6 +21,9 @@ dependencies = [
     # Jelly's LiTime battery packs report their BMS over Bluetooth LE
     # (almond_axol/robot/battery_packs.py). BlueZ over D-Bus on Linux.
     "bleak>=1.1,<4",
+    # The control panel's robot agent (almond_axol/agent): Claude through the
+    # Agent SDK, which bundles the Claude Code binary it runs.
+    "claude-agent-sdk>=0.2.190,<0.3",
     "draccus>=0.11.6,<0.12",
     "fastapi>=0.135.2,<0.136",
     # jax.export serialization (kinematics/aot.py: the IK solve is exported

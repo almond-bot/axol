@@ -1,0 +1,142 @@
+/**
+ * The robot agent's chat (almond_axol/agent on the robot): Claude takes a
+ * task in plain words and does it with the robot's tools, looking through
+ * the cameras, moving the arms and driving to waypoints.
+ *
+ * One conversation lives on the robot and every open chat window shows it.
+ * `/api/agent/ws` sends the conversation as items (`items` once, then each
+ * new or changed `item`) and a `status` (busy, and whether an API key is
+ * saved); the page sends `send`, `stop` and `reset`.
+ */
+import { apiUrl, wsBaseUrl } from "@/lib/supervisor"
+
+export interface AgentKeyStatus {
+  configured: boolean
+  source: "saved" | "environment" | null
+  /** The key's last four characters, for telling keys apart. */
+  hint: string | null
+}
+
+interface ItemBase {
+  id: number
+  at: number
+}
+
+export type AgentItem =
+  | (ItemBase & { kind: "user" | "assistant" | "error" | "note"; text: string })
+  | (ItemBase & {
+      kind: "tool"
+      name: string
+      label: string
+      status: "running" | "done" | "failed" | "stopped"
+      result?: string | null
+      /** What the tool looked at, with any point it chose marked (a data URL). */
+      image?: string
+    })
+
+export interface AgentState {
+  items: AgentItem[]
+  busy: boolean
+  key: AgentKeyStatus | null
+  connected: boolean
+}
+
+export const IDLE_AGENT: AgentState = { items: [], busy: false, key: null, connected: false }
+
+export type AgentMessage =
+  | { type: "items"; items: AgentItem[] }
+  | { type: "item"; item: AgentItem }
+  | { type: "status"; busy: boolean; key: AgentKeyStatus }
+
+/** The state after one message from the robot. */
+export function applyAgentMessage(state: AgentState, msg: AgentMessage): AgentState {
+  if (msg.type === "items") return { ...state, items: msg.items }
+  if (msg.type === "status") return { ...state, busy: msg.busy, key: msg.key }
+  if (msg.type === "item") {
+    const i = state.items.findIndex((item) => item.id === msg.item.id)
+    if (i < 0) return { ...state, items: [...state.items, msg.item] }
+    const items = state.items.slice()
+    items[i] = msg.item
+    return { ...state, items }
+  }
+  return state
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(apiUrl(path), init)
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body.error ?? `Request failed (${res.status})`)
+  return body as T
+}
+
+export const saveAgentKey = (key: string) =>
+  request<AgentKeyStatus>("/api/agent/key", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ key }),
+  })
+
+export const forgetAgentKey = () => request<AgentKeyStatus>("/api/agent/key", { method: "DELETE" })
+
+/** How long to wait before connecting again after the socket drops (ms). */
+export const AGENT_RETRY_MS = 1500
+
+/** The chat's socket: reconnects until closed, and reports each new state. */
+export class AgentSocket {
+  private ws: WebSocket | null = null
+  private closed = false
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private state: AgentState = IDLE_AGENT
+  private readonly onState: (state: AgentState) => void
+  private readonly open: (url: string) => WebSocket
+
+  constructor(
+    onState: (state: AgentState) => void,
+    open: (url: string) => WebSocket = (url) => new WebSocket(url)
+  ) {
+    this.onState = onState
+    this.open = open
+    this.connect()
+  }
+
+  private set(state: AgentState) {
+    this.state = state
+    this.onState(state)
+  }
+
+  private connect() {
+    if (this.closed) return
+    const ws = this.open(`${wsBaseUrl()}/api/agent/ws`)
+    this.ws = ws
+    ws.onopen = () => this.set({ ...this.state, connected: true })
+    ws.onmessage = (event) => {
+      try {
+        this.set(applyAgentMessage(this.state, JSON.parse(String(event.data))))
+      } catch {
+        // A message the page doesn't know: skip it.
+      }
+    }
+    ws.onclose = () => {
+      if (this.ws !== ws) return
+      this.ws = null
+      this.set({ ...this.state, connected: false })
+      if (!this.closed) this.timer = setTimeout(() => this.connect(), AGENT_RETRY_MS)
+    }
+  }
+
+  /** Send a request; false when the robot isn't connected. */
+  send(message: { type: "send"; text: string } | { type: "stop" } | { type: "reset" }): boolean {
+    const ws = this.ws
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false
+    ws.send(JSON.stringify(message))
+    return true
+  }
+
+  close() {
+    this.closed = true
+    if (this.timer) clearTimeout(this.timer)
+    const ws = this.ws
+    this.ws = null
+    ws?.close()
+  }
+}
