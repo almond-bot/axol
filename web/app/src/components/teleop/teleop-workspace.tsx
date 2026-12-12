@@ -2029,11 +2029,13 @@ export default function TeleopWorkspace({
               )}
             </div>
             {fullScreen && (
-              // Wide enough: the chat opens left of the controls column.
+              // With the controls open on a wide enough screen, the chat
+              // opens left of them. With them closed, it opens at the right
+              // edge, below the collapsed controls bar.
               <AgentBubble
                 open={agentOpen}
                 onOpenChange={toggleAgent}
-                panelClassName="min-[800px]:right-[calc(360px+1.5rem)]"
+                panelClassName={dockOpen ? "min-[800px]:right-[calc(360px+1.5rem)]" : "top-32"}
               />
             )}
             {fullScreen && footer}

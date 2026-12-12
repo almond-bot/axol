@@ -38,6 +38,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -78,6 +79,10 @@ GRIP_STILL_S = 0.3
 GRIP_SETTLE_S = 2.0
 # Longest to wait for a camera frame taken after a move ended (s).
 FRESH_FRAME_S = 4.0
+# Where a refused move leaves what the planner saw, to replay it off the
+# robot, and how many of them it keeps.
+FAILED_MOVES_DIR = Path.home() / ".almond" / "agent" / "failed-moves"
+FAILED_MOVES_KEPT = 20
 # Seconds a gripper takes to open or close.
 GRIP_S = 1.2
 # Longest one move may take (s), lift and base included.
@@ -635,6 +640,11 @@ class RobotTools:
                 or not result.get("reachable", True)
                 or float(result.get("positionError", 0.0)) > REACH_M
             ):
+                self._save_failed_move(
+                    session, arm, position, quaternion, grips, obstacles,
+                    plan=plan, further=reached if reached is not plan else None,
+                    reach=reach,
+                )  # fmt: skip
                 raise AgentError(_short_message(result))
             self._check()
             started = start_reach(session, self._scene, int(reached["id"]))
@@ -651,6 +661,66 @@ class RobotTools:
             out["base_moved_cm"] = [_cm(base[0]), _cm(base[1])]
         out.update(moved)
         return out
+
+    def _save_failed_move(
+        self,
+        session: Any,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        grips: dict[str, float] | None,
+        obstacles: Any,
+        *,
+        plan: dict[str, Any],
+        further: dict[str, Any] | None,
+        reach: bool,
+    ) -> Path | None:
+        """Keep what the planner saw for a move it refused (a pickle in
+        :data:`FAILED_MOVES_DIR`), so it can be replayed off the robot.
+        Never raises."""
+        import pickle  # noqa: PLC0415
+
+        try:
+            controller = getattr(session, "controller", None)
+            snapshot: dict[str, Any] = {
+                "time": time.time(),
+                "arm": arm,
+                "position": list(map(float, position)),
+                "quaternion": list(map(float, quaternion)),
+                "grips": grips,
+                "reach": reach,
+                "plan": plan,
+                "further": further,
+                "obstacles": obstacles,
+            }
+            if controller is not None:
+                snapshot["q"] = np.asarray(controller.current_q(), np.float32)
+                snapshot["lift"] = controller.lift_raised()
+                snapshot["reach_blocker"] = controller.reach_blocker()
+                robot = getattr(controller, "_robot", None)
+                snapshot["has_base"] = bool(getattr(robot, "has_base", False))
+                snapshot["mode"] = getattr(robot, "mode", None)
+            try:
+                snapshot["T_torso_scene"] = np.asarray(
+                    self._scene.torso_from_scene(), np.float64
+                )
+            except Exception:  # noqa: BLE001 - kept without it
+                snapshot["T_torso_scene"] = None
+            FAILED_MOVES_DIR.mkdir(parents=True, exist_ok=True)
+            for old in sorted(FAILED_MOVES_DIR.glob("*.pkl"))[: -FAILED_MOVES_KEPT + 1]:
+                old.unlink(missing_ok=True)
+            stamp = (
+                time.strftime("%Y%m%d-%H%M%S")
+                + f"-{int(time.time() * 1000) % 1000:03d}"
+            )
+            path = FAILED_MOVES_DIR / f"{stamp}-{arm}.pkl"
+            with path.open("wb") as f:
+                pickle.dump(snapshot, f)
+            _logger.info("agent: kept the refused %s move in %s", arm, path)
+            return path
+        except Exception:  # noqa: BLE001 - a snapshot never stops the agent
+            _logger.warning("agent: keeping a refused move failed", exc_info=True)
+            return None
 
     def _moves_base(self, plan: dict[str, Any]) -> bool:
         """Whether a reach plan drives the base on a robot without a lidar."""

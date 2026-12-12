@@ -41,6 +41,7 @@ vi.mock("@/lib/agent", async (importOriginal) => {
   }
 })
 
+import { keepInside } from "@/lib/chat-place"
 import { AgentBubble, AgentPanel } from "./agent-chat"
 
 let container: HTMLDivElement
@@ -234,5 +235,92 @@ describe("AgentBubble", () => {
     await act(async () => button("Agent")?.click())
     await act(async () => fake.onState?.({ ...state, busy: false }))
     expect(container.querySelector('[data-testid="agent-working"]')).toBeNull()
+  })
+  it("moves by its header, stays in view and goes back on a double click", async () => {
+    await act(async () => root.render(<Bubble />))
+    await act(async () =>
+      fake.onState?.({
+        items: [],
+        busy: false,
+        key: KEY,
+        settings: null,
+        choices: null,
+        connected: true,
+      })
+    )
+    await act(async () => button("Agent")?.click())
+    const win = () => container.querySelector('[data-testid="agent-window"]') as HTMLElement
+    const header = container.querySelector('[data-testid="agent-header"]') as HTMLElement
+    // The page is 1000 x 800; the chat starts 380 x 500 at (600, 200).
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        const r =
+          this === container
+            ? { left: 0, top: 0, width: 1000, height: 800 }
+            : { left: 600, top: 200, width: 380, height: 500 }
+        return {
+          ...r,
+          x: r.left,
+          y: r.top,
+          right: r.left + r.width,
+          bottom: r.top + r.height,
+          toJSON: () => r,
+        } as DOMRect
+      })
+    const press = (target: Element, type: string, x: number, y: number) =>
+      target.dispatchEvent(
+        new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y })
+      )
+    try {
+      expect(win().style.left).toBe("")
+      // Grab the header 50 px in, drag 400 px left and 100 px up.
+      await act(async () => press(header, "pointerdown", 650, 220))
+      await act(async () => press(window as unknown as Element, "pointermove", 250, 120))
+      expect(win().style.left).toBe("200px")
+      expect(win().style.top).toBe("100px")
+      expect(win().style.width).toBe("380px")
+      // Past the edge: it stops 12 px inside.
+      await act(async () => press(window as unknown as Element, "pointermove", -500, 2000))
+      expect(win().style.left).toBe("12px")
+      expect(win().style.top).toBe(`${800 - 500 - 12}px`)
+      await act(async () => press(window as unknown as Element, "pointerup", 0, 0))
+      // Let go: moving the mouse no longer moves it.
+      await act(async () => press(window as unknown as Element, "pointermove", 400, 400))
+      expect(win().style.left).toBe("12px")
+      // A press on a header button starts no drag.
+      await act(async () => press(button("New chat") as Element, "pointerdown", 650, 220))
+      await act(async () => press(window as unknown as Element, "pointermove", 400, 400))
+      expect(win().style.left).toBe("12px")
+      await act(async () => press(window as unknown as Element, "pointerup", 0, 0))
+      // Closed and opened again, it stays where it was left.
+      await act(async () => button("Close agent")?.click())
+      await act(async () => button("Agent")?.click())
+      expect(win().style.left).toBe("12px")
+      // A double click on the header puts it back.
+      await act(async () =>
+        (container.querySelector('[data-testid="agent-header"]') as HTMLElement).dispatchEvent(
+          new MouseEvent("dblclick", { bubbles: true })
+        )
+      )
+      expect(win().style.left).toBe("")
+    } finally {
+      rect.mockRestore()
+    }
+  })
+
+  it("keeps a dragged chat inside a container that shrinks", () => {
+    expect(keepInside({ x: 900, y: 700, w: 380, h: 500 }, 1000, 800)).toEqual({
+      x: 608,
+      y: 288,
+      w: 380,
+      h: 500,
+    })
+    expect(keepInside({ x: 50, y: 50, w: 380, h: 500 }, 300, 400)).toEqual({
+      x: 12,
+      y: 12,
+      w: 276,
+      h: 376,
+    })
   })
 })

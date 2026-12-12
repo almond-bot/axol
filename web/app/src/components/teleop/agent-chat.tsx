@@ -7,9 +7,19 @@
  *
  * `AgentBubble` is how full screen Teleop shows it: a round button at the
  * bottom right opens the chat above it. The button keeps the robot's socket
- * while the chat is closed, so it can show that the agent is working.
+ * while the chat is closed, so it can show that the agent is working. The
+ * operator drags the chat by its header; a double click puts it back.
  */
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react"
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react"
 import {
   Bot,
   Check,
@@ -23,6 +33,8 @@ import {
   Square,
   X,
 } from "lucide-react"
+import { AgentText } from "@/components/teleop/agent-text"
+import { keepInside, type ChatPlace } from "@/lib/chat-place"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -222,8 +234,7 @@ function ChatLine({ item }: { item: AgentItem }) {
         {item.text}
       </p>
     )
-  if (item.kind === "assistant")
-    return <p className="text-sm whitespace-pre-wrap text-white/85">{item.text}</p>
+  if (item.kind === "assistant") return <AgentText text={item.text} />
   if (item.kind === "error")
     return (
       <p className="flex items-start gap-1.5 text-xs text-amber-300">
@@ -245,6 +256,9 @@ export function AgentPanel({ onClose, className }: { onClose: () => void; classN
  * it opens above it. `panelClassName` places the chat (the caller keeps it
  * clear of its own controls).
  */
+/** The controls a header press starts no drag on. */
+const NOT_A_HANDLE = "button, a, input, select, textarea, [role='menu'], [role='dialog']"
+
 export function AgentBubble({
   open,
   onOpenChange,
@@ -256,19 +270,85 @@ export function AgentBubble({
 }) {
   const agent = useAgent()
   const working = agent[0].busy && !open
+  // The wrapper; the chat window itself is its only child.
+  const wrapperRef = useRef<HTMLDivElement>(null)
+  // Null until the operator drags it: then it stays where they left it,
+  // also after closing and opening it again.
+  const [place, setPlace] = useState<ChatPlace | null>(null)
+
+  const container = useCallback((): HTMLElement | null => {
+    const wrapper = wrapperRef.current
+    return (wrapper?.offsetParent as HTMLElement | null) ?? wrapper?.parentElement ?? null
+  }, [])
+
+  const startDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0) return
+    if ((event.target as HTMLElement).closest(NOT_A_HANDLE)) return
+    const el = wrapperRef.current?.firstElementChild
+    const box = container()?.getBoundingClientRect()
+    if (!el || !box) return
+    event.preventDefault()
+    const card = el.getBoundingClientRect()
+    const grab = { x: event.clientX - card.left, y: event.clientY - card.top }
+    const size = { w: card.width, h: card.height }
+    const move = (e: PointerEvent) =>
+      setPlace(
+        keepInside(
+          { x: e.clientX - box.left - grab.x, y: e.clientY - box.top - grab.y, ...size },
+          box.width,
+          box.height
+        )
+      )
+    const end = () => {
+      window.removeEventListener("pointermove", move)
+      window.removeEventListener("pointerup", end)
+      window.removeEventListener("pointercancel", end)
+    }
+    window.addEventListener("pointermove", move)
+    window.addEventListener("pointerup", end)
+    window.addEventListener("pointercancel", end)
+  }
+
+  // A smaller window keeps a dragged chat in view.
+  useEffect(() => {
+    if (!place) return
+    const fit = () => {
+      const box = container()?.getBoundingClientRect()
+      if (box && box.width > 0 && box.height > 0) {
+        setPlace((p) => (p ? keepInside(p, box.width, box.height) : p))
+      }
+    }
+    window.addEventListener("resize", fit)
+    return () => window.removeEventListener("resize", fit)
+  }, [place, container])
+
   return (
     <>
       {open && (
         <div
+          ref={wrapperRef}
+          data-testid="agent-window"
           className={cn(
-            "pointer-events-none absolute top-14 right-3 bottom-[4.5rem] z-30 flex w-[min(380px,calc(100%-1.5rem))] flex-col justify-end",
-            panelClassName
+            "pointer-events-none absolute z-30 flex flex-col",
+            place
+              ? null
+              : cn(
+                  "top-14 right-3 bottom-[4.5rem] w-[min(380px,calc(100%-1.5rem))] justify-end",
+                  panelClassName
+                )
           )}
+          style={
+            place ? { left: place.x, top: place.y, width: place.w, height: place.h } : undefined
+          }
         >
           <ChatWindow
             agent={agent}
             onClose={() => onOpenChange(false)}
-            className="h-[min(560px,100%)]"
+            className={place ? "h-full" : "h-[min(560px,100%)]"}
+            onHeaderPointerDown={startDrag}
+            onHeaderDoubleClick={(event) => {
+              if (!(event.target as HTMLElement).closest(NOT_A_HANDLE)) setPlace(null)
+            }}
           />
         </div>
       )}
@@ -309,10 +389,14 @@ function ChatWindow({
   agent,
   onClose,
   className,
+  onHeaderPointerDown,
+  onHeaderDoubleClick,
 }: {
   agent: AgentConnection
   onClose: () => void
   className?: string
+  onHeaderPointerDown?: (event: ReactPointerEvent<HTMLElement>) => void
+  onHeaderDoubleClick?: (event: ReactMouseEvent<HTMLElement>) => void
 }) {
   const [state, socket] = agent
   const [text, setText] = useState("")
@@ -346,7 +430,16 @@ function ChatWindow({
         className
       )}
     >
-      <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2">
+      <div
+        data-testid="agent-header"
+        title={onHeaderPointerDown ? "Drag to move, double-click to put back" : undefined}
+        onPointerDown={onHeaderPointerDown}
+        onDoubleClick={onHeaderDoubleClick}
+        className={cn(
+          "flex items-center gap-2 border-b border-white/10 px-3 py-2",
+          onHeaderPointerDown && "cursor-grab touch-none select-none active:cursor-grabbing"
+        )}
+      >
         <Bot className="size-4 text-[#eff483]" />
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium text-white/90">Agent</p>

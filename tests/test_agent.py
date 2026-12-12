@@ -1585,3 +1585,33 @@ def test_an_address_that_routes_nowhere_fails_within_the_timeout(
     start = time.monotonic()
     assert chat_module.can_reach_api(timeout=1.0) is False
     assert time.monotonic() - start < 2.0
+
+
+def test_a_refused_move_keeps_what_the_planner_saw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pickle
+
+    from almond_axol.agent import robot as agent_robot
+
+    monkeypatch.setattr(agent_robot, "FAILED_MOVES_DIR", tmp_path)
+    monkeypatch.setattr(agent_robot, "FAILED_MOVES_KEPT", 2)
+    session = _FakeSession(short=True)
+    session.controller.current_q = lambda: np.zeros(14)
+    session.controller.lift_raised = lambda: 0.99
+    session.controller.reach_blocker = lambda: None
+    hub = _TableHub(
+        _camera_cloud(_looking_down(np.array([0.5, 0.25, 0.2]), 1.0), 1.0), z=0.2
+    )
+    tools = RobotTools(lambda: session, hub)
+    for _ in range(3):
+        with pytest.raises(AgentError):
+            tools.move_to("left", [0.9, 0.2, 0.1], [1.0, 0.0, 0.0, 0.0], reach=False)
+    kept = sorted(tmp_path.glob("*-left.pkl"))
+    # Only the newest are kept.
+    assert 1 <= len(kept) <= 2
+    snap = pickle.loads(kept[-1].read_bytes())
+    assert snap["arm"] == "left" and snap["position"] == [0.9, 0.2, 0.1]
+    assert snap["lift"] == 0.99 and snap["q"].shape == (14,)
+    assert snap["plan"]["arms"]["left"]["reachable"] is False
+    assert np.allclose(snap["T_torso_scene"], np.eye(4))
