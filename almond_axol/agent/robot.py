@@ -42,6 +42,7 @@ from typing import Any
 
 import numpy as np
 
+from ..constants import GRIPPER_TIP_OFFSET
 from .grasp import Approach, Grasp, axes_quat, closest_arm, grasp_from_hit, quat_axes
 
 _logger = logging.getLogger(__name__)
@@ -53,8 +54,20 @@ STANDOFF_M = 0.10
 # How far the gripper lifts after a pick, or backs off after a place (m).
 LIFT_M = 0.10
 # How far past the picked surface a pick reaches (m), so the fingers go
-# round the object rather than stopping at its top.
+# round the object rather than stopping at its top. Used by the one-point
+# moves, and by a pick when the scene shows no surface under the object.
 PICK_DEPTH_M = 0.01
+# A pick goes down until the lowest part of the gripper is this far above
+# the surface the object stands on (m) ...
+PICK_CLEAR_M = 0.006
+# ... but takes the fingers at most this far below the object's top (m), so
+# the gripper's body stays clear of a tall object.
+PICK_MAX_IN_M = 0.05
+# With no surface under the object in the scene, the fingers go this far
+# below its top (m).
+PICK_FALLBACK_IN_M = 0.02
+# A pick leaves this gap between a fixed jaw and the object's side (m).
+JAW_GAP_M = 0.005
 # Seconds a gripper takes to open or close.
 GRIP_S = 1.2
 # Longest one move may take (s), lift and base included.
@@ -70,6 +83,38 @@ LIFT_TIMEOUT_S = 60.0
 
 NOT_RUNNING = "Teleop isn't running. Ask the operator to start Teleop."
 STOPPED = "Stopped by the operator."
+
+
+@dataclass(frozen=True)
+class GripperShape:
+    """Where a gripper's fingers are, in its tip frame (the IK's tip,
+    ``GRIPPER_TIP_OFFSET`` out from the mount; +Z back toward the wrist,
+    fingers closing along X). Measured from the URDF meshes (see
+    tests/test_agent.py)."""
+
+    reach_m: float
+    """How far the lowest part of the fingers is past the mount (m), with the
+    gripper closing (the parcel plate's sweep included)."""
+    jaw_x_m: dict[str, float] | None = None
+    """Per arm, the X of a fixed jaw's inner face, which the object is put
+    against; None when both fingers move (the object goes in the middle)."""
+
+
+# The parallel gripper's fingers end 150 mm past the mount and meet on the
+# tip axis. The parcel gripper's fixed blade ends 138 mm past the mount, its
+# inner face 20 mm off the axis (+X on the left arm, -X on the right); the
+# plate swings in from the other side, ending 132 mm out against the blade.
+PARALLEL = GripperShape(reach_m=0.150)
+PARCEL = GripperShape(reach_m=0.138, jaw_x_m={"left": 0.020, "right": -0.020})
+
+
+def gripper_shape(joints: Any) -> GripperShape:
+    """The shape of the gripper whose joints are ``joints`` (the controller's
+    :class:`~almond_axol.kinematics.gripper_joints.GripperJoints`)."""
+    drivers = getattr(joints, "drivers", None) or ()
+    if any("plate" in joint for _side, joint, *_ in drivers):
+        return PARCEL
+    return PARALLEL
 
 
 class AgentError(Exception):
@@ -768,8 +813,20 @@ class RobotTools:
         if float(x_axis @ current_x) < 0:
             x_axis = -x_axis
         q = axes_quat(x_axis, np.cross(axis, x_axis), axis)
-        grasp = p - axis * PICK_DEPTH_M
-        back = p + axis * STANDOFF_M
+        shape = gripper_shape(
+            getattr(getattr(session, "controller", None), "gripper_joints", None)
+        )
+        # Down the approach axis: the tip frame goes as deep as puts the
+        # fingers' lowest part just above the surface under the object.
+        fingers_in = self.fingers_in(p, axis, width)
+        tip_in = fingers_in + (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
+        # Across: the object goes against a fixed jaw, or in the middle.
+        centre = 0.0
+        if shape.jaw_x_m is not None:
+            jaw = shape.jaw_x_m[side]
+            centre = jaw - math.copysign(width / 2.0 + JAW_GAP_M, jaw)
+        grasp = p - axis * tip_in - x_axis * centre
+        back = grasp + axis * (tip_in + STANDOFF_M)
         return (
             side,
             Grasp(
@@ -781,6 +838,30 @@ class RobotTools:
             width,
             x_axis,
         )
+
+    def fingers_in(self, top: np.ndarray, axis: np.ndarray, width: float) -> float:
+        """How far below the object's top ``top`` (torso frame, along the
+        approach ``axis``) the fingers should go: to :data:`PICK_CLEAR_M`
+        above the surface the object stands on, at most :data:`PICK_MAX_IN_M`.
+
+        The surface is the most common height among the scene points around
+        the object (a ring just outside its ``width``), below its top.
+        """
+        obstacles = self._scene.obstacles() if self._scene is not None else None
+        points = getattr(obstacles, "points", None)
+        if points is None or not len(points):
+            return PICK_FALLBACK_IN_M
+        rel = np.asarray(points, np.float64) - top
+        h = rel @ axis
+        r = np.linalg.norm(rel - np.outer(h, axis), axis=1)
+        inner = max(width / 2.0 + 0.02, 0.03)
+        near = (r >= inner) & (r <= inner + 0.12) & (h < -0.003) & (h > -0.25)
+        if int(near.sum()) < 20:
+            return PICK_FALLBACK_IN_M
+        bins = np.floor(h[near] / 0.005).astype(int)
+        values, counts = np.unique(bins, return_counts=True)
+        surface = -float(np.median(h[near][bins == values[np.argmax(counts)]]))
+        return float(min(max(surface - PICK_CLEAR_M, 0.003), PICK_MAX_IN_M))
 
     def pick(
         self,
@@ -810,7 +891,12 @@ class RobotTools:
             f"two points, gripper open {round(opening * 100)}%"
         )
         self.move_to(side, *grasp.grasp, reach=False)
-        steps.append("went in")
+        shape = gripper_shape(
+            getattr(getattr(session, "controller", None), "gripper_joints", None)
+        )
+        tip_in = float((grasp.point - np.asarray(grasp.grasp[0])) @ grasp.axis)
+        fingers_in = tip_in - (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
+        steps.append(f"went in, fingers {_cm(fingers_in)} cm below the top")
         closed = self.grip(side, 0.0)
         steps.append("closed the gripper")
         lift = [

@@ -33,7 +33,11 @@ from almond_axol.agent.chat import (
 )
 from almond_axol.agent.robot import (
     LIFT_M,
-    PICK_DEPTH_M,
+    PARALLEL,
+    PARCEL,
+    PICK_CLEAR_M,
+    PICK_FALLBACK_IN_M,
+    PICK_MAX_IN_M,
     STANDOFF_M,
     AgentError,
     RobotTools,
@@ -302,9 +306,10 @@ def test_pick_lines_up_goes_in_closes_and_lifts() -> None:
     out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
     assert out["arm"] == "left"
     zs = [m[1][2] for m in session.moves]
-    assert np.allclose(
-        zs, [0.2 + STANDOFF_M, 0.2 - PICK_DEPTH_M, 0.2 - PICK_DEPTH_M + LIFT_M]
-    )
+    # No surface in the scene: the fingers go PICK_FALLBACK_IN_M below the
+    # top; the parallel fingers end 5 mm past the tip frame.
+    tip_in = PICK_FALLBACK_IN_M + (PARALLEL.reach_m - 0.145)
+    assert np.allclose(zs, [0.2 + STANDOFF_M, 0.2 - tip_in, 0.2 - tip_in + LIFT_M])
     assert np.allclose(session.moves[0][1][:2], [0.5, 0.25], atol=1e-6)
     assert [o for _, o in session.grips] == [0.0]
     assert out["steps"][-1].startswith("lifted")
@@ -379,7 +384,8 @@ def test_a_pick_at_a_pixel_runs_on_the_sim_robot_and_ends_over_the_spot() -> Non
         assert abs(out["width_cm"] - 100 * _width(299.5, 339.5, 1.0)) < 0.1
         (tip, R), _ = planner.tips(session.current_q())
         in_scene = (np.linalg.inv(torso.torso_from_scene()) @ [*tip, 1.0])[:3]
-        want = spot + (0.0, 0.0, LIFT_M - PICK_DEPTH_M)
+        tip_in = PICK_FALLBACK_IN_M + (PARALLEL.reach_m - 0.145)
+        want = spot + (0.0, 0.0, LIFT_M - tip_in)
         assert np.linalg.norm(in_scene - want) < 0.02, (in_scene, want)
         # The fingers close along the tip's X: the line between the points,
         # which runs along the scene's x (the camera's image x).
@@ -1224,3 +1230,127 @@ def test_the_panel_changes_the_model_and_effort(
         assert status["choices"]["efforts"][-1] == "max"
         bad = client.put("/api/agent/settings", json={"effort": "huge"})
         assert bad.status_code == 422 and "effort" in bad.json()["error"]
+
+
+# -- how deep a pick goes, and where the object sits between the fingers -----------
+
+
+def _gripper_extent(gripper: str, jelly: str, side: str, closed: dict[str, float]):
+    """The gripper's meshes in its mount frame: how far the fingers reach
+    past the mount, and the X of each mesh's last 2 cm."""
+    import yourdfpy
+
+    from almond_axol.constants import urdf_path
+
+    u = yourdfpy.URDF.load(
+        str(urdf_path("mobile", gripper=gripper, jelly=jelly)),
+        load_meshes=True,
+        build_scene_graph=True,
+    )
+    u.update_cfg(closed)
+    graph = u.scene.graph
+    mount = np.linalg.inv(graph.get(f"{side}_gripper")[0])
+    reach, ends = 0.0, []
+    for node in graph.nodes_geometry:
+        T, geom = graph.get(node)
+        v = u.scene.geometry[geom].vertices
+        p = (mount @ T @ np.c_[v, np.ones(len(v))].T)[:3].T
+        # The fingers: meshes near the mount axis that reach 9 to 16 cm out.
+        if not (-0.16 < p[:, 2].min() < -0.09 and np.abs(p[:, :2]).max() < 0.08):
+            continue
+        reach = max(reach, -float(p[:, 2].min()))
+        far = p[p[:, 2] < p[:, 2].min() + 0.02]
+        ends.append((float(far[:, 0].min()), float(far[:, 0].max())))
+    return reach, ends
+
+
+def test_the_gripper_shapes_match_the_urdf() -> None:
+    reach, ends = _gripper_extent(
+        "parallel", "standard", "left", {"left_finger_1_joint": 0.0}
+    )
+    assert reach == pytest.approx(PARALLEL.reach_m, abs=0.002)
+    for side, sign in (("left", 1.0), ("right", -1.0)):
+        reach, ends = _gripper_extent(
+            "parcel", "parcel", side, {f"{side}_plate_joint": 0.0}
+        )
+        assert reach == pytest.approx(PARCEL.reach_m, abs=0.002)
+        # The blade is the end farthest off the axis; its inner face is the
+        # side nearer the axis.
+        blade = max(ends, key=lambda e: abs(e[0] + e[1]))
+        inner = min(blade, key=abs)
+        assert inner == pytest.approx(PARCEL.jaw_x_m[side], abs=0.002)
+        assert math.copysign(1.0, inner) == sign
+
+
+class _Obstacles:
+    def __init__(self, points: np.ndarray) -> None:
+        self.points = points
+
+
+def _table(z: float, centre: tuple[float, float], radius: float = 0.3) -> np.ndarray:
+    g = np.arange(-radius, radius, 0.01)
+    xx, yy = np.meshgrid(g + centre[0], g + centre[1])
+    return np.c_[xx.ravel(), yy.ravel(), np.full(xx.size, z)]
+
+
+def test_a_pick_goes_down_to_just_above_the_surface_under_the_object() -> None:
+    tools = RobotTools(lambda: None, None)
+    top = np.array([0.5, 0.2, 0.03])
+    up = np.array([0.0, 0.0, 1.0])
+
+    class Hub:
+        points: np.ndarray | None = None
+
+        def obstacles(self) -> Any:
+            return None if self.points is None else _Obstacles(self.points)
+
+    hub = Hub()
+    tools._scene = hub  # noqa: SLF001
+    assert tools.fingers_in(top, up, 0.04) == PICK_FALLBACK_IN_M
+    # Glasses 3 cm tall on a table: the fingers stop PICK_CLEAR_M above it,
+    # with the glasses' own top points and a wall farther off left out.
+    glasses = _table(0.03, (0.5, 0.2), radius=0.07)
+    wall = np.c_[np.full(40, 0.75), np.full(40, 0.2), np.linspace(0.0, 0.4, 40)]
+    hub.points = np.concatenate([_table(0.0, (0.5, 0.2)), glasses, wall])
+    assert tools.fingers_in(top, up, 0.04) == pytest.approx(0.03 - PICK_CLEAR_M)
+    # A tall object: at most PICK_MAX_IN_M below its top.
+    assert tools.fingers_in(top + (0, 0, 0.2), up, 0.04) == PICK_MAX_IN_M
+
+
+def test_a_parcel_pick_puts_the_object_against_the_fixed_blade() -> None:
+    from types import SimpleNamespace
+
+    from almond_axol.agent.robot import JAW_GAP_M
+
+    at = np.array([0.5, 0.25, 0.2])
+    hub = _TableHub(_camera_cloud(_looking_down(at, 1.0), 3.0), z=0.2)
+    session = _FakeSession()
+    tools = _tools(session, hub)
+    tools.look("overhead")
+    _side, parallel, width, _ = tools.finger_grasp(
+        "overhead", 319.5, 179.5, 319.5, 219.5
+    )
+    # The parallel gripper: the object in the middle, the tip frame deeper
+    # than the fingers by how far they end past it.
+    assert np.allclose(parallel.grasp[0][:2], [0.5, 0.25], atol=1e-6)
+    tip_in = PICK_FALLBACK_IN_M + (PARALLEL.reach_m - 0.145)
+    assert parallel.grasp[0][2] == pytest.approx(0.2 - tip_in)
+
+    session.controller.gripper_joints = SimpleNamespace(
+        drivers=(("left", "left_plate_joint", 0.0, -math.pi),),
+        max_width=lambda side: None,
+    )
+    _side, parcel, width, closing = tools.finger_grasp(
+        "overhead", 319.5, 179.5, 319.5, 219.5
+    )
+    x_axis = np.asarray(g.quat_axes(parcel.grasp[1])[0])
+    # Across: the object's centre sits where its side is JAW_GAP_M from the
+    # left blade's inner face (+X in the tip frame).
+    centre = float((np.asarray(at) - np.asarray(parcel.grasp[0])) @ x_axis)
+    assert centre == pytest.approx(PARCEL.jaw_x_m["left"] - width / 2 - JAW_GAP_M)
+    # Down: the plate and blade end 7 mm short of the tip frame, so it goes
+    # that much deeper for the same finger depth.
+    tip_in = PICK_FALLBACK_IN_M + (PARCEL.reach_m - 0.145)
+    assert parcel.grasp[0][2] == pytest.approx(0.2 - tip_in)
+    # The approach is straight above the grasp.
+    assert np.allclose(parcel.approach[0][:2], parcel.grasp[0][:2])

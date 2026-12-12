@@ -108,10 +108,14 @@ grippers are, how high the lift is), use see_robot. Use it when you aren't \
 sure how the arms stand, for example before a move near the robot's body.
 - To pick something up, look, then call pick with two pixels: where the two \
 fingers should touch the object, on opposite sides of it, across its \
-narrow side, at the height you want to hold it. The gripper turns so the \
-fingers close along the line between the two points, opens a little wider \
-than the object and comes in between them. Put the points on the object's \
-edges, not on the background. The gripper comes straight down by default \
+narrowest part. For a long object, such as glasses, a pen or a phone, put \
+the points on its two long edges, so the fingers close across its width, \
+never on its two ends. The gripper turns so the fingers close along the \
+line between the two points, opens a little wider than the object and goes \
+down until the fingers are just above the surface it stands on. Put the \
+points on the object's edges, not on the background. For a small object, \
+look through a wrist camera first: it sees the edges more clearly than a \
+head camera. The gripper comes straight down by default \
 (approach "above"); use "surface" to come in along the surface instead, \
 for example for a handle on a vertical face.
 - After a pick, look again to check the object is in the gripper. If it \

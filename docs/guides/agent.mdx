@@ -53,7 +53,7 @@ Each step shows as a line in the chat:
 The agent can:
 
 - Look through any camera in the 3D scene.
-- Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object. The gripper turns so the fingers close along the line between them, and opens a little wider than the object before it goes in.
+- Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object, across its narrowest part. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
 - Put an object down at a point in a camera image.
 - Move a gripper to a point, or by a few centimeters.
 - Open and close a gripper.
