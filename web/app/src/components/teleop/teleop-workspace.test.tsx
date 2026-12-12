@@ -68,7 +68,7 @@ vi.mock("@/lib/vr-socket", async (importOriginal) => ({
   useVrSocket: () => null,
 }))
 vi.mock("@/components/ui/toast", () => ({
-  useToast: () => ({ success: vi.fn(), error: vi.fn() }),
+  useToast: () => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn() }),
 }))
 vi.mock("@/lib/supervisor", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/supervisor")>()),
@@ -399,6 +399,12 @@ describe("TeleopWorkspace", () => {
         .filter(([url]) => String(url).endsWith("/api/jog/plan"))
         .map(([, init]) => JSON.parse(String(init?.body)))
     expect(bodies().at(-1)).not.toHaveProperty("avoidScene")
+    const restBodies = () =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/api/jog/rest"))
+        .map(([, init]) => JSON.parse(String(init?.body)))
+    await act(async () => button("Go to rest")!.click())
+    expect(restBodies().at(-1)).not.toHaveProperty("avoidScene")
     expect(container.textContent).toContain(
       "Closest pose clear of the scene is 120 mm and 0° from the target. Move the target, or turn off Avoid scene."
     )
@@ -413,6 +419,8 @@ describe("TeleopWorkspace", () => {
     expect(container.textContent).not.toContain("Closest pose clear of the scene")
     await act(async () => button("Plan move")!.click())
     expect(bodies().at(-1)).toMatchObject({ avoidScene: false })
+    await act(async () => button("Go to rest")!.click())
+    expect(restBodies().at(-1)).toMatchObject({ avoidScene: false })
   })
 
   it("draws the live view from the head camera feed, and remembers turning it off", async () => {

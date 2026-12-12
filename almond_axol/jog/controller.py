@@ -847,11 +847,13 @@ class JogController:
             self._last_result = None
         return {"id": plan.id, "duration": plan.duration}
 
-    def go_to_rest(self) -> dict[str, Any]:
-        """Move both arms to the rest pose, along the collision-aware path the
-        session parks on when it stops. Runs like an executed plan (Stop move
-        halts it). Blocking: run off the event loop. ``id`` is None when the
-        arms are already at rest.
+    def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
+        """Move both arms to the rest pose, clear of the body, each other and
+        ``obstacles`` (the 3D scene: the arms go up over it when the straight
+        way runs into it). Runs like an executed plan (Stop move halts it).
+        Blocking: run off the event loop. ``id`` is None when the arms are
+        already at rest; ``reached`` is False when the scene stopped the arms
+        short of rest.
         """
         from .backends import rest_q
 
@@ -868,9 +870,17 @@ class JogController:
         planner.kinematics.set_lift(self.lift_raised())
         planner.kinematics.set_gripper(*self._grip)
         speed, min_duration = _rest_settings()
-        trajectory = planner.joint_trajectory(
-            q_now, rest, speed=speed, rate=self._rate, min_duration=min_duration
+        trajectory, avoided = planner.route_to(
+            q_now,
+            rest,
+            speed=speed,
+            rate=self._rate,
+            min_duration=min_duration,
+            lift_raised=self.lift_raised(),
+            grip=self._grip,
+            obstacles=obstacles,
         )
+        reached = float(np.max(np.abs(trajectory[-1] - rest))) <= PARK_TOLERANCE_RAD
         with self._lock:
             if self._execution is not None:
                 raise JogError("A move is already running. Stop it first.")
@@ -884,7 +894,12 @@ class JogController:
             self._execution = move
             self._plans = {}
             self._last_result = None
-        return {"id": move.id, "duration": len(trajectory) / self._rate}
+        return {
+            "id": move.id,
+            "duration": len(trajectory) / self._rate,
+            "avoided": avoided,
+            "reached": reached,
+        }
 
     def park_trajectory(self) -> list[np.ndarray] | None:
         """The path from the held command to rest, or None when there is none.

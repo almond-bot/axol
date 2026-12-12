@@ -334,7 +334,18 @@ export const cancelJogMove = () => post<{ stopped: boolean }>("/api/jog/cancel")
 
 /** Move both arms to the rest pose; `id` is null when they are already there.
  * It runs like an executed plan: cancelJogMove stops it. */
-export const goToRest = () => post<{ id: number | null; duration: number }>("/api/jog/rest")
+export interface JogRestMove {
+  id: number | null
+  duration: number
+  /** Whether the move goes around the 3D scene. */
+  avoided?: boolean
+  /** False when the scene stopped the arms short of rest. */
+  reached?: boolean
+}
+
+/** Move both arms to rest, around the 3D scene unless `avoidScene` is false. */
+export const goToRest = (options?: JogPlanOptions) =>
+  post<JogRestMove>("/api/jog/rest", sceneOption(options))
 
 /**
  * Drive pad geometry: a pointer at (dx, dy) pixels from the pad centre, on a

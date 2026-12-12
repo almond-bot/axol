@@ -259,6 +259,26 @@ class PlannerSceneTest(_Scene):
                 self.gaps(plan.trajectory, scene, arm).min(), _INSIDE, arm
             )
 
+    def test_going_to_rest_from_over_the_table_goes_around_it(self) -> None:
+        # The left gripper just above the cube, as after a pick; rest is
+        # below the table top, so the straight way back runs through it.
+        above = (CUBE[0], CUBE[1], CUBE_TOP + 0.03)
+        reach = self.plan("left", above, self.table)
+        self.assertTrue(reach.moves["left"].solution.reached)
+        start = np.asarray(reach.trajectory[-1], np.float64)
+        rest = self.q
+        kw = {"speed": 0.6, "rate": 125.0, "min_duration": 1.0}
+        straight, avoided = self.planner.route_to(start, rest, **kw)
+        self.assertFalse(avoided)
+        path, avoided = self.planner.route_to(start, rest, obstacles=self.table, **kw)
+        self.assertTrue(avoided)
+        scene = self.planner.obstacles_for(
+            self.table, start, list(self.planner.tips(rest))
+        )
+        self.assertLess(self.gaps(straight, scene).min(), 0.0)
+        self.assertGreaterEqual(self.gaps(path, scene).min(), _INSIDE)
+        np.testing.assert_allclose(path[-1], rest, atol=1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

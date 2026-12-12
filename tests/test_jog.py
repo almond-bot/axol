@@ -703,6 +703,8 @@ class JogSessionArmTest(unittest.TestCase):
         self.assertGreater(float(np.max(np.abs(away - rest_q()))), 0.05)
         move = self.session.go_to_rest()
         self.assertIsNotNone(move["id"])
+        self.assertTrue(move["reached"])
+        self.assertFalse(move["avoided"])
         self.assertEqual(self.session.state()["execution"]["arm"], "both")
         with self.assertRaises(JogError):
             self.session.go_to_rest()
@@ -1492,7 +1494,8 @@ class _StubSession:
             raise JogError("The arms are still starting.")
         return {"arm": arm, "opening": min(max(opening, 0.0), 1.0)}
 
-    def go_to_rest(self) -> dict[str, Any]:
+    def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
+        self.rest_obstacles = obstacles
         return {"id": 9, "duration": 2.0}
 
     def hold(
@@ -1580,6 +1583,12 @@ def test_jog_api_plans_around_the_scene_unless_asked_not_to(tmp_path: Path) -> N
                     while message["type"] != "preview":
                         message = ws.receive_json()
                     assert stub.preview_obstacles is (scene if avoid else None)
+            # Go to rest goes around the scene too, unless the switch is off.
+            assert client.post("/api/jog/rest").status_code == 200
+            assert stub.rest_obstacles is scene
+            rest_off = client.post("/api/jog/rest", json={"avoidScene": False})
+            assert rest_off.status_code == 200
+            assert stub.rest_obstacles is None
         # A scene that fails to read plans as without one.
         with patch.object(SceneHub, "obstacles", side_effect=RuntimeError("boom")):
             assert client.post("/api/jog/plan", json=body).status_code == 200

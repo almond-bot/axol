@@ -254,8 +254,8 @@ class JogSession:
     def execute(self, plan_id: int) -> dict[str, Any]:
         return self.controller.execute(plan_id)
 
-    def go_to_rest(self) -> dict[str, Any]:
-        return self.controller.go_to_rest()
+    def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
+        return self.controller.go_to_rest(obstacles=obstacles)
 
     def cancel(self) -> bool:
         return self.controller.cancel()

@@ -1077,7 +1077,11 @@ export default function TeleopWorkspace({
   const cancel = () => run("cancel", () => cancelJogMove())
   const rest = () =>
     run("rest", async () => {
-      await goToRest()
+      const move = await goToRest({ avoidScene })
+      if (move.reached === false)
+        toast.warning(
+          "The scene blocks the way to rest, so the arms stop short. Clear the way or turn off Avoid scene, then press Go to rest again."
+        )
     })
 
   const nudge = (kind: "move" | "turn", axis: 0 | 1 | 2, sign: 1 | -1) => {

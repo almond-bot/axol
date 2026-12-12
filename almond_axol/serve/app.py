@@ -165,6 +165,11 @@ class JogGripRequest(BaseModel):
     opening: float
 
 
+class JogRestRequest(BaseModel):
+    # Go around the 3D scene (the Avoid scene switch).
+    avoidScene: bool = True
+
+
 class JogExecuteRequest(BaseModel):
     id: int
 
@@ -3472,14 +3477,21 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
     @app.post("/api/jog/rest", response_model=None)
-    async def jog_rest() -> dict[str, Any] | JSONResponse:
+    async def jog_rest(
+        req: JogRestRequest | None = None,
+    ) -> dict[str, Any] | JSONResponse:
         from ..jog.session import JogError
 
         session = _jog_session()
         if session is None:
             return _jog_not_running()
+        avoid = True if req is None else req.avoidScene
+
+        def _rest() -> dict[str, Any]:
+            return session.go_to_rest(obstacles=_scene_obstacles(avoid))
+
         try:
-            return await asyncio.to_thread(session.go_to_rest)
+            return await asyncio.to_thread(_rest)
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 

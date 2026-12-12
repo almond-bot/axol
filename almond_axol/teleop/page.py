@@ -656,8 +656,9 @@ class TeleopArbiter:
         self._require_arms()
         return self.controller.execute(plan_id)
 
-    def go_to_rest(self) -> dict[str, Any]:
-        """Move both arms to rest (see :meth:`JogController.go_to_rest`).
+    def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
+        """Move both arms to rest around ``obstacles`` (see
+        :meth:`JogController.go_to_rest`).
 
         After a contact stop the arms are limp: this plays the headset's
         guarded return to rest instead, as the headset's reset button does.
@@ -667,7 +668,7 @@ class TeleopArbiter:
             core.request_reset()
             return {"id": None, "duration": 0.0}
         self._require_arms()
-        return self.controller.go_to_rest()
+        return self.controller.go_to_rest(obstacles=obstacles)
 
     def cancel(self) -> bool:
         return self.controller.cancel()

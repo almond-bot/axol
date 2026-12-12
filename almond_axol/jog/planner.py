@@ -437,6 +437,44 @@ class JogPlanner:
 
     # -- routes around obstacles -------------------------------------------
 
+    def route_to(
+        self,
+        q_now: np.ndarray,
+        goal: np.ndarray,
+        *,
+        speed: float,
+        rate: float,
+        min_duration: float,
+        lift_raised: float | None = None,
+        grip: tuple[float, float] | None = None,
+        obstacles: Obstacles | None = None,
+    ) -> tuple[list[np.ndarray], bool]:
+        """Both arms from ``q_now`` to the joint configuration ``goal`` (such
+        as rest), kept clear of the body and each other, and of ``obstacles``
+        (as they are: prepared here as for :meth:`plan_arms`). Goes up over
+        the obstacles when the straight path runs into them, and stops short
+        when no way is clear. Returns ``(trajectory, avoided)``: ``avoided``
+        is whether any obstacle was planned around.
+        """
+        q_now = np.asarray(q_now, dtype=np.float32)
+        goal = np.asarray(goal, dtype=np.float32)
+        self._kin.set_lift(lift_raised)
+        if grip is not None:
+            self._kin.set_gripper(*grip)
+        scene = self.obstacles_for(
+            obstacles, q_now, list(self.tips(goal)), lift_raised, grip=grip
+        )
+        trajectory = self._route(
+            q_now,
+            goal,
+            ["left", "right"],
+            scene,
+            speed=speed,
+            rate=rate,
+            min_duration=min_duration,
+        )
+        return trajectory, scene is not None
+
     def _route(
         self,
         q_now: np.ndarray,
