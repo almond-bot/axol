@@ -3406,6 +3406,21 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             return _jog_not_running()
         return {"stopped": session.cancel()}
 
+    @app.post("/api/jog/scan", response_model=None)
+    async def jog_scan() -> dict[str, Any] | JSONResponse:
+        """Move the wrist cameras to fill gaps in the scene (jog/scan.py).
+        Its progress is ``scan`` in the jog state; Stop move ends it."""
+        from ..jog.session import JogError
+        from .scan_link import start_scan
+
+        session = _jog_session()
+        if session is None:
+            return _jog_not_running()
+        try:
+            return await asyncio.to_thread(start_scan, session, scene_hub)
+        except JogError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
     @app.websocket("/api/jog/ws")
     async def jog_ws(ws: WebSocket) -> None:
         """Hold commands and previews in, jog state out.

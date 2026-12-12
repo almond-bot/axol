@@ -31,6 +31,8 @@ import {
   type Quat,
   type Vec3,
   type JogState,
+  scanLine,
+  scanRunning,
 } from "./jog"
 import { nudgePose, rpyDegrees } from "./jog-pose"
 import type { JellyStatus } from "./supervisor"
@@ -596,5 +598,20 @@ describe("headset state", () => {
     expect(armOwnerLabel("right", "headset", driving)).toBe("Held by headset")
     expect(armOwnerLabel("left", "page", null)).toBe("This page")
     expect(armOwnerLabel("left", "none", null)).toBe("Free")
+  })
+})
+
+describe("scanLine", () => {
+  it("says where a scan is", () => {
+    expect(scanLine({ state: "planning", view: 0, views: 0 })).toBe("Finding gaps in the scene…")
+    expect(scanLine({ state: "looking", view: 2, views: 4 })).toBe("Looking from view 2 of 4…")
+    expect(scanLine({ state: "done", view: 3, views: 3, seen: 1 })).toBe(
+      "Scan done: 1 view added to the scene."
+    )
+    expect(scanLine({ state: "done", view: 0, views: 0, message: "No gaps." })).toBe("No gaps.")
+    expect(scanLine({ state: "failed", view: 1, views: 2, message: null })).toBe("The scan failed.")
+    expect(scanRunning({ state: "returning", view: 2, views: 2 })).toBe(true)
+    expect(scanRunning({ state: "stopped", view: 1, views: 2 })).toBe(false)
+    expect(scanRunning(null)).toBe(false)
   })
 })

@@ -47,6 +47,10 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
 ``pick(origin, direction, timeout=1.0) -> PickHit | None``
     Ray from ``origin`` along ``direction`` (scene frame) against the full-
     resolution scene. None for a miss or a timeout. Blocks for a round trip.
+``coverage(T_scene_box, shape, cell, timeout=2.0) -> ndarray | None``
+    Which cells of a box the cameras have seen: free, a surface, or unknown
+    (:mod:`almond_axol.scene.coverage`), for the arm-camera scan. Blocks for
+    a worker round trip.
 ``reset() -> None``
     Clear the scene and bump its epoch (a clear message follows). Once it
     returns, ``take_updates`` returns nothing fused before the reset.
@@ -122,6 +126,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .coverage import OBSERVE_EVERY_S, Coverage
 from .feed import BaseSample, FeedBatch, JointSample
 from .fine import GRIPPER_LINKS, FineLevel
 from .fine import MAX_VOXELS as FINE_MAX_VOXELS
@@ -235,6 +240,9 @@ class EngineOptions:
     """Extra rotation (rad, a rotation vector) between the ZED SDK's rectified
     frame and the factory calibration's, for the live view's colors
     (:func:`almond_axol.scene.live.fit_alignment`)."""
+    coverage: bool = True
+    """Record which space the cameras have seen (:mod:`almond_axol.scene.coverage`),
+    for the arm-camera scan."""
 
 
 # -- per camera ---------------------------------------------------------------
@@ -278,6 +286,8 @@ class _Cam:
     """When the camera was added (the engine's clock)."""
     fresh_at: float = -math.inf
     """When the camera last gave a fresh depth map (see ``CAMERA_FRESH_S``)."""
+    coverage_t: float = -math.inf
+    """Capture time of the newest frame added to the coverage record."""
 
     @property
     def slot(self) -> str:
@@ -361,6 +371,7 @@ class SceneEngine:
         )
         self._gripper_links = [lk for lk in GRIPPER_LINKS if poser.has_link(lk)]
         self._last_fine_ms = 0.0
+        self.coverage = Coverage() if self.options.coverage else None
         self.history = RobotHistory()
         self.live = (
             LivePublisher(
@@ -466,6 +477,8 @@ class SceneEngine:
         self.scene.clear(new_epoch=True)
         if self.fine is not None:
             self.fine.clear()
+        if self.coverage is not None:
+            self.coverage.clear()
         self._odom_anchor = None
         self._emit_clear()
 
@@ -814,6 +827,15 @@ class SceneEngine:
             )
             self.fine.review(self.scene)
             self._last_fine_ms = (time.perf_counter() - fine_start) * 1e3
+        if self.coverage is not None and frame.t - cam.coverage_t >= OBSERVE_EVERY_S:
+            cam.coverage_t = frame.t
+            self.coverage.observe(
+                depth,
+                frame.K,
+                T_world_cam,
+                min_range=cam.min_range,
+                max_range=cam.fuse_range,
+            )
         self._last_frame_ms = (time.perf_counter() - start) * 1e3
         cam.fused.append(now)
         cam.message = None
@@ -954,6 +976,18 @@ class SceneEngine:
             return now - cam.fresh_at > CAMERA_STALL_S
         # No map yet: it gets CAMERA_START_S for the first one.
         return now - cam.opened_at > CAMERA_START_S
+
+    @_scene_locked
+    def coverage_states(
+        self, T_scene_box: Any, shape: Any, cell: float
+    ) -> np.ndarray | None:
+        """States of a box of cells (see :meth:`Coverage.states`), or None
+        without a coverage record."""
+        if self.coverage is None:
+            return None
+        return self.coverage.states(
+            np.asarray(T_scene_box, float), tuple(int(n) for n in shape), float(cell)
+        )
 
     def frame_name(self) -> str:
         return "map" if self.history.base_source == "lidar" else "base"
@@ -1113,6 +1147,8 @@ class SceneEngine:
         if ok:
             if self.fine is not None:
                 self.fine.clear()
+            if self.coverage is not None:
+                self.coverage.clear()
             self._emit_clear()
         return ok
 
@@ -1350,6 +1386,9 @@ def _apply(
     elif kind == "snapshot":
         seq, lod = msg[1:]
         reply(("reply", seq, engine.snapshot(lod)))
+    elif kind == "coverage":
+        seq, T, shape, cell = msg[1:]
+        reply(("reply", seq, engine.coverage_states(T, shape, cell)))
     elif kind == "save":
         seq, path = msg[1:]
         try:
@@ -1615,6 +1654,19 @@ class SceneWorkerHandle:
         o = np.asarray(origin, float).reshape(3)
         d = np.asarray(direction, float).reshape(3)
         return self._request("pick", o, d, timeout=timeout)
+
+    def coverage(
+        self,
+        T_scene_box: Any,
+        shape: tuple[int, int, int],
+        cell: float,
+        timeout: float = 2.0,
+    ) -> np.ndarray | None:
+        """Which cells of a box the cameras have seen (see
+        :meth:`SceneEngine.coverage_states`). None without a record, or on a
+        timeout. Blocks for a worker round trip."""
+        T = np.asarray(T_scene_box, float).reshape(4, 4)
+        return self._request("coverage", T, tuple(shape), float(cell), timeout=timeout)
 
     def reset(self) -> None:
         """Clear the scene. Once this returns, :meth:`take_updates` gives

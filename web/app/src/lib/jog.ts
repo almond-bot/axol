@@ -47,6 +47,44 @@ export interface JogBaseState {
   fault?: boolean
 }
 
+/** An arm-camera scan's progress (see almond_axol/jog/scan.py). */
+export interface JogScan {
+  state: "planning" | "moving" | "looking" | "returning" | "done" | "stopped" | "failed"
+  view: number
+  views: number
+  gaps?: number
+  covered?: number
+  seen?: number
+  message?: string | null
+}
+
+/** One line on a scan's progress for the page. */
+export function scanLine(scan: JogScan): string {
+  const of = `${scan.view} of ${scan.views}`
+  switch (scan.state) {
+    case "planning":
+      return "Finding gaps in the scene…"
+    case "moving":
+      return `Moving to view ${of}…`
+    case "looking":
+      return `Looking from view ${of}…`
+    case "returning":
+      return "Moving the arm back…"
+    case "done":
+      return (
+        scan.message ??
+        `Scan done: ${scan.seen ?? scan.views} ${(scan.seen ?? scan.views) === 1 ? "view" : "views"} added to the scene.`
+      )
+    case "stopped":
+      return "Scan stopped."
+    default:
+      return scan.message ?? "The scan failed."
+  }
+}
+
+export const scanRunning = (scan: JogScan | null | undefined) =>
+  Boolean(scan && ["planning", "moving", "looking", "returning"].includes(scan.state))
+
 export interface JogState {
   running: boolean
   mode?: "sim" | "hardware"
@@ -68,6 +106,8 @@ export interface JogState {
   /** The move running: a plan of one arm, or both arms going to rest. */
   execution?: { id: number; arm: JogArm | "both"; progress: number } | null
   lastExecution?: { id: number; arm: JogArm | "both"; status: "done" | "stopped" } | null
+  /** The arm-camera scan running or last run, or null. */
+  scan?: JogScan | null
   /** The VR headset, on a host whose Teleop runs both (absent on an older one). */
   headset?: HeadsetState | null
   /** Who drives the arms now. */
@@ -279,6 +319,9 @@ export const planJogMoves = (targets: Partial<Record<JogArm, JogPose>>, options?
     ...sceneOption(options),
     ...(options?.grips && Object.keys(options.grips).length ? { grips: options.grips } : {}),
   })
+
+/** Move the wrist cameras to fill gaps in the scene. Stop it with cancelJogMove. */
+export const startJogScan = () => post<{ started: boolean }>("/api/jog/scan")
 
 /** Move a gripper to an opening, 0 closed to 1 open. */
 export const setJogGrip = (arm: JogArm, opening: number) =>

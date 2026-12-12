@@ -1119,6 +1119,53 @@ class SceneHub:
             return None
         return Obstacles(points, radius=voxel / 2.0)
 
+    def coverage(
+        self, T_torso_box: np.ndarray, shape: tuple[int, int, int], cell: float
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Which cells of a box (torso frame) the cameras have seen, and
+        ``T_scene_torso``, for the arm-camera scan
+        (:mod:`almond_axol.scene.coverage`). None while the scene isn't
+        running or keeps no coverage record. Blocks for a worker round trip.
+        """
+        worker = self._worker
+        ask = getattr(worker, "coverage", None)
+        if ask is None:
+            return None
+        T_torso_scene = np.asarray(self._torso(self._frame()), np.float64)
+        T_scene_torso = np.linalg.inv(T_torso_scene)
+        with self._worker_lock:
+            states = ask(
+                T_scene_torso @ np.asarray(T_torso_box, np.float64), shape, cell
+            )
+        if states is None:
+            return None
+        return np.asarray(states), T_scene_torso
+
+    def wrist_cameras(self) -> list[dict[str, Any]]:
+        """The wrist depth cameras streaming now: ``[{"slot", "fov"}]``
+        (``fov``: horizontal and vertical, degrees), for the arm-camera scan."""
+        if self._worker is None:
+            return []
+        status = self._worker_status
+        fov = {
+            p.get("slot"): p.get("fov")
+            for p in status.get("cameraPoses") or []
+            if isinstance(p, dict)
+        }
+        out = []
+        for cam in status.get("cameras") or []:
+            if not isinstance(cam, dict):
+                continue
+            slot = cam.get("slot")
+            if slot not in ("left_arm", "right_arm") or not cam.get("depth"):
+                continue
+            if cam.get("state") != "live":
+                continue
+            f = fov.get(slot)
+            ok = isinstance(f, (list, tuple)) and len(f) == 2
+            out.append({"slot": slot, "fov": list(f) if ok else None})
+        return out
+
     def reset(self) -> None:
         """Clear the scene for every viewer."""
         self._reset_request = True

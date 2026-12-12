@@ -44,6 +44,7 @@ import {
   RotateCw,
   ShieldCheck,
   SlidersHorizontal,
+  ScanEye,
   Square,
   Target,
   Video,
@@ -115,7 +116,10 @@ import {
   padCommand,
   planArms,
   planJogMoves,
+  scanLine,
+  scanRunning,
   setJogGrip,
+  startJogScan,
   reportedLiftRaised,
   useJogLink,
   viewState,
@@ -1055,6 +1059,15 @@ export default function TeleopWorkspace({
     if (gripDraftTimer.current) clearTimeout(gripDraftTimer.current)
     gripDraftTimer.current = setTimeout(() => setGripDraft(null), 2500)
   }
+  const scan = state?.scan ?? null
+  const scanning = scanRunning(scan)
+  const wristDepth = (scene.status?.cameras ?? []).some(
+    (c) => (c.slot === "left_arm" || c.slot === "right_arm") && c.depth && c.state === "live"
+  )
+  const startScan = () =>
+    run("scan", async () => {
+      await startJogScan()
+    })
   const execute = () =>
     run("execute", async () => {
       if (plan) await executeJogPlan(plan.id)
@@ -2054,7 +2067,7 @@ export default function TeleopWorkspace({
                     </p>
                     {sceneShown && (
                       <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <Button
                             variant={pickOn ? "default" : "outline"}
                             size="sm"
@@ -2064,6 +2077,27 @@ export default function TeleopWorkspace({
                           >
                             <Crosshair /> {pickOn ? "Stop picking" : "Pick on scene"}
                           </Button>
+                          {wristDepth &&
+                            (scanning ? (
+                              <Button variant="outline" size="sm" onClick={cancel}>
+                                <Square /> Stop scan
+                              </Button>
+                            ) : (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={startScan}
+                                disabled={!canMoveArm || Boolean(busy) || Boolean(executing)}
+                                title="Move the wrist cameras to see what the head camera can't"
+                              >
+                                {busy === "scan" ? (
+                                  <Loader2 className="animate-spin" />
+                                ) : (
+                                  <ScanEye />
+                                )}{" "}
+                                Fill gaps
+                              </Button>
+                            ))}
                           <span className="text-[11px] text-white/45">
                             {shownPick
                               ? shownPick.source === "server"
@@ -2072,6 +2106,15 @@ export default function TeleopWorkspace({
                               : "Click an object in the 3D view to aim the gripper at it."}
                           </span>
                         </div>
+                        {scan && (
+                          <p
+                            className={`text-[11px] ${scan.state === "failed" ? "text-red-300" : "text-white/55"}`}
+                            role="status"
+                            aria-label="Scan status"
+                          >
+                            {scanLine(scan)}
+                          </p>
+                        )}
                         <label className="flex items-center justify-between gap-3 text-xs text-white/55">
                           Approach
                           <Select

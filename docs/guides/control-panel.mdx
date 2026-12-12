@@ -459,6 +459,16 @@ While the scene runs, every plan and preview keeps the arms about 2 cm clear of 
 - The scene holds only what the cameras have seen. Check the 3D view before you execute a move near something the cameras haven't seen.
 - **Go to rest** doesn't avoid the scene.
 
+#### Fill gaps in the scene
+
+The head camera can't see behind objects or under overhangs. On Axol with depth wrist cameras, press **Fill gaps** next to **Pick on scene** to fill those places in.
+
+1. Axol finds the places in the arms' reach that no camera has seen yet.
+2. It moves one wrist camera at a time to look at each, along moves that keep clear of what the scene shows.
+3. It holds each view for a moment, then moves the arm back to where it started.
+
+The line under the buttons shows each step. Press **Stop scan** or **Stop move** to stop the arms where they are. Clear space around the arms before you start, since the scene can't show what no camera has seen.
+
 #### View from a camera
 
 Choose a camera under **View from** to see the 3D view as that camera sees it. The view stays with the camera as the arms, the lift and Jelly move. It works with the scene, the lidar and the robot model, so you can line up a pick from the gripper's point of view.

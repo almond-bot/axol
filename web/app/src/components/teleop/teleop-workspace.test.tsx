@@ -1,3 +1,4 @@
+import type { SceneCameraStatus } from "@/lib/scene-protocol"
 import { act, type ComponentProps } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -226,6 +227,59 @@ describe("TeleopWorkspace", () => {
     })
     expect(fake.viewer?.handles).toBe("rings")
     expect(localStorage.getItem("axolTeleopGizmoHandles")).toBe("rings")
+  })
+
+  it("fills gaps with the wrist cameras and shows the scan's progress", async () => {
+    fake.state = liveState({ owner: "page" })
+    const wrist: SceneCameraStatus = {
+      slot: "left_arm",
+      name: "ZED X Nano",
+      depth: true,
+      state: "live",
+      message: null,
+      fps: 10,
+      skipped: { moving: 0, stale: 0 },
+    }
+    fake.scene = {
+      link: "open",
+      status: {
+        type: "status",
+        state: "live",
+        message: null,
+        frame: "base",
+        epoch: 1,
+        mapEpoch: null,
+        voxel: 0.02,
+        fineVoxel: 0.01,
+        chunk: 32,
+        voxels: 2500,
+        memoryMB: 1,
+        pose: { source: "fixed", quality: "ok" },
+        cameras: [wrist],
+        sessionS: 12,
+      },
+    }
+    await render({ sceneAvailable: true })
+    await openLayers()
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<unknown>>(async () => ({
+      ok: true,
+      json: async () => ({ started: true }),
+    }))
+    vi.stubGlobal("fetch", fetchMock)
+    await act(async () => button("Fill gaps")!.click())
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/jog/scan"))).toBe(true)
+    fake.state = liveState({
+      owner: "page",
+      scan: { state: "moving", view: 1, views: 3 },
+    })
+    await render({ sceneAvailable: true })
+    expect(container.querySelector('[aria-label="Scan status"]')?.textContent).toBe(
+      "Moving to view 1 of 3…"
+    )
+    expect(button("Fill gaps")).toBeUndefined()
+    const before = fake.cancelled
+    await act(async () => button("Stop scan")!.click())
+    expect(fake.cancelled).toBe(before + 1)
   })
 
   it("shows the scene with picking once the socket is live", async () => {

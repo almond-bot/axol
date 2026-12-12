@@ -94,14 +94,21 @@ def _wall_distance(xy: np.ndarray) -> np.ndarray:
     return np.min(np.linalg.norm(xy[:, None, :] - closest, axis=2), axis=1)
 
 
+# What the arms hold: None for every joint at zero, else a callable giving
+# the ``(8,)`` command per arm (a test with a moving page sets it).
+_ARMS: list[Callable[[], Any] | None] = [None]
+
+
 def _publish_robot(stop: threading.Event) -> None:
     """What Teleop publishes while it runs: arm joints every tick, the base
     pose from odometry (the sim Jelly stands still at its start)."""
-    q = np.zeros(8)
+    zero = np.zeros(8)
     tick = 0
     while not stop.is_set():
         now = feed.now()
-        feed.publish_joints(now, q, q, 1.0)
+        arms = None if _ARMS[0] is None else _ARMS[0]()
+        left, right = (zero, zero) if arms is None else arms
+        feed.publish_joints(now, left, right, 1.0)
         if tick % 5 == 0:
             feed.publish_base(now, np.eye(4), "odometry", 0)
         tick += 1
@@ -243,8 +250,9 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         assert status["state"] == "live" and status["mapEpoch"] is not None
         assert status["pose"]["source"] == "lidar"
         assert status["sessionS"] > 0
-        (camera,) = status["cameras"]
-        assert camera["slot"] == "overhead" and camera["state"] == "live"
+        slots = {c["slot"]: c for c in status["cameras"]}
+        assert set(slots) == {"overhead", "left_arm", "right_arm"}
+        assert slots["overhead"]["state"] == "live"
 
         # The fused table top lands on the simulated table: the scene's map
         # frame is the room's frame moved to the robot's start.
@@ -256,7 +264,8 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
 
         # Pick straight down the head camera's view: it hits the table or an
         # item on it, facing back up at the camera.
-        m = np.asarray(cameras[0]["m"], float).reshape(3, 4)
+        head = next(c for c in cameras if c["slot"] == "overhead")
+        m = np.asarray(head["m"], float).reshape(3, 4)
         origin, direction = m[:, 3], m[:, 2]
         ws.send_text(
             json.dumps(
@@ -350,3 +359,84 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         )
         assert off["sessionS"] is None
     assert scene._worker is None  # noqa: SLF001
+
+
+def test_sim_scan_fills_gaps_with_the_wrist_cameras(
+    sim_teleop: tuple[TestClient, SceneHub, LidarHub],
+) -> None:
+    """Fill gaps on the sim parcel Jelly: the scan moves a wrist camera to
+    views the head camera can't see, around the scene, and back; the scene
+    then has fewer gaps."""
+    import asyncio
+
+    from almond_axol.jog.backends import SimBackend
+    from almond_axol.jog.session import JogSession
+    from almond_axol.serve.scan_link import PageScanHost, start_scan
+
+    client, scene, _lidar = sim_teleop
+    planner = teleop_cli._page_planner(_CFG)()  # noqa: SLF001
+    session = JogSession(SimBackend("mobile"), lambda: planner, rate=125.0)
+    stop = threading.Event()
+    runner = threading.Thread(
+        target=lambda: asyncio.run(session.run(stop)), daemon=True
+    )
+    runner.start()
+    try:
+        end = time.monotonic() + 30
+        while time.monotonic() < end and not (
+            session.state().get("arms") and session.controller.planner_ready
+        ):
+            time.sleep(0.05)
+        assert session.controller.planner_ready
+        _ARMS[0] = session.controller.arm_command
+        with client.websocket_connect("/api/scene/ws") as ws:
+            status: dict[str, Any] = {}
+
+            def live(item: Any) -> bool:
+                if isinstance(item, dict) and item.get("type") == "status":
+                    status.update(item)
+                cams = {c["slot"]: c["state"] for c in status.get("cameras", [])}
+                return (
+                    status.get("voxels", 0) > 2000
+                    and cams.get("overhead") == "live"
+                    and cams.get("left_arm") == "live"
+                )
+
+            _read(ws, live, 60.0)
+            draining = threading.Event()
+
+            def drain() -> None:
+                while not draining.is_set():
+                    try:
+                        ws.receive()
+                    except Exception:  # noqa: BLE001 - the socket closed
+                        return
+
+            reader = threading.Thread(target=drain, daemon=True)
+            reader.start()
+            host = PageScanHost(session, scene)
+            before = host.view_plan()
+            assert before.gaps > 0 and before.views, before
+            tips = host.tips()
+            assert start_scan(session, scene) == {"started": True}
+            end = time.monotonic() + 240
+            scan: dict[str, Any] = {}
+            while time.monotonic() < end:
+                scan = session.state().get("scan") or {}
+                if scan.get("state") in ("done", "failed", "stopped"):
+                    break
+                time.sleep(0.2)
+            assert scan.get("state") == "done", scan
+            assert scan["seen"] >= 1, scan
+            # Each arm went back to where it started.
+            for arm, (position, _rotation) in host.tips().items():
+                assert np.linalg.norm(position - tips[arm][0]) < 0.03, arm
+            # The wrist camera filled some of the gaps in.
+            time.sleep(1.0)
+            after = host.view_plan()
+            assert after.gaps < before.gaps, (before.gaps, after.gaps)
+            draining.set()
+    finally:
+        _ARMS[0] = None
+        stop.set()
+        runner.join(10)

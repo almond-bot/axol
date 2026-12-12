@@ -717,8 +717,22 @@ def _start_sim_scene(
             owner, arbiter.base_pose, world=teleop_world(), origin=TELEOP_START
         )
         _logger.info("teleop: simulated lidar on the parcel Jelly")
-    spec = sim_spec("overhead", world="teleop", origin=list(TELEOP_START))
-    feed.set_depth_sources(owner, _with_urdf([spec], _session_urdf(cfg)))
+    specs = [sim_spec("overhead", world="teleop", origin=list(TELEOP_START))]
+    if mobile and design == "parcel":
+        # The parcel Jelly's Nano wrist cameras, for the arm-camera scan.
+        from ..scene.posing import SLOT_LINKS
+
+        specs += [
+            sim_spec(
+                slot,
+                world="teleop",
+                model_name="ZED X Nano",
+                origin=list(TELEOP_START),
+                link=SLOT_LINKS[slot],
+            )
+            for slot in ("left_arm", "right_arm")
+        ]
+    feed.set_depth_sources(owner, _with_urdf(specs, _session_urdf(cfg)))
 
 
 def _stop_sim_scene(owner: object) -> None:

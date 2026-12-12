@@ -311,6 +311,8 @@ class JogController:
         # tick moves the gripper there at GRIP_RATE.
         self._grip_goal: dict[Arm, float] = {}
         self._plans: dict[int, JogPlan] = {}
+        # The arm-camera scan running or last run (see jog/scan.py).
+        self._scan: Any = None
         # The openings a plan's grippers move to when it runs, by plan id.
         self._plan_grips: dict[int, dict[Arm, float]] = {}
         self._execution: _Execution | None = None
@@ -916,12 +918,34 @@ class JogController:
         return out
 
     def cancel(self) -> bool:
-        """Stop a running move where it is. False when nothing was running."""
+        """Stop a running move (and a running scan) where it is. False when
+        nothing was running."""
+        scan = self._scan
+        stopped_scan = False
+        if scan is not None and scan.running and not scan.stopping:
+            scan.stop()
+            stopped_scan = True
         with self._lock:
             if self._execution is None:
-                return False
+                return stopped_scan
             self._execution.cancelled = True
             return True
+
+    def attach_scan(self, job: Any) -> None:
+        """Take ``job`` (a :class:`~almond_axol.jog.scan.ScanJob`, not yet
+        started) as the running scan. Refused while a move or scan runs."""
+        with self._lock:
+            if self._execution is not None or (
+                self._scan is not None and self._scan.running
+            ):
+                raise JogError("A move is already running. Stop it first.")
+            self._scan = job
+
+    def last_execution(self) -> dict[str, Any] | None:
+        """How the last move ended (``{"id", "arm", "status"}``), or None
+        while one runs or before the first."""
+        with self._lock:
+            return None if self._last_result is None else dict(self._last_result)
 
     def state(self) -> dict[str, Any]:
         """Snapshot for the page."""
@@ -979,6 +1003,7 @@ class JogController:
                 "progress": execution.step / max(1, len(execution.trajectory)),
             },
             "lastExecution": last,
+            "scan": None if self._scan is None else self._scan.status(),
         }
 
     # -- ticks (the owner's loop) --------------------------------------------
