@@ -1307,6 +1307,12 @@ class SceneHub:
             }
         return {"type": "pick", "hit": hit_json, "T_torso_scene": _pose12(T)}
 
+    def torso_from_scene(self) -> np.ndarray | None:
+        """``T_torso_scene`` now (4x4), or None while the scene isn't running."""
+        if self._worker is None:
+            return None
+        return np.array(self._torso(self._frame()), np.float64)
+
     def obstacles(self) -> Any:
         """The scene's cells near the robot for arm planning, or None.
 

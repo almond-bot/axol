@@ -901,6 +901,11 @@ class ArmKinematics:
     # -- configuration -----------------------------------------------------
 
     @property
+    def lift_travel(self) -> float:
+        """The lift's travel (m), 0 without a lift."""
+        return self._lift_travel
+
+    @property
     def num_pairs(self) -> int:
         return len(self._pair_i)
 
@@ -1241,6 +1246,65 @@ class ArmKinematics:
         if len(hand) == len(out):
             return out
         return Obstacles(out.points, radius=out.radius, margin=out.margin, hand=hand)
+
+    def body_hits(
+        self,
+        obstacles: Obstacles,
+        shift: Any = (0.0, 0.0, 0.0),
+        *,
+        within: float = OBSTACLE_MARGIN_M,
+        above: float | None = None,
+    ) -> np.ndarray:
+        """Indices of ``obstacles`` points the body (not the arms) would
+        come within ``within`` of, moved by ``shift`` in the torso frame (a
+        base move or a lift change, the scene staying where it is). Points
+        at or below ``above`` (torso-frame z) are left out, such as the
+        floor the base drives on. Place the lift first (:meth:`set_lift`).
+        """
+        points, tree = obstacles.points, obstacles.tree
+        if not len(points):
+            return np.zeros(0, dtype=np.intp)
+        d = np.asarray(shift, dtype=np.float64).reshape(3)
+        reach = within + obstacles.radius
+        body_a, body_b, box_c = self._body
+        hits: list[np.ndarray] = []
+        if len(body_a):
+            hits.append(
+                _points_near_capsules(
+                    tree,
+                    points,
+                    body_a + d,
+                    body_b + d,
+                    self._radius[self._n_arm :],
+                    reach,
+                )
+            )
+        for k in range(len(box_c)):
+            centre = box_c[k] + d
+            near = tree.query_ball_point(centre, self._box_reach[k] + reach)
+            if near:
+                near = np.asarray(near, dtype=np.intp)
+                local = (points[near] - centre) @ self._box_r[k]
+                hits.append(near[_box_sdf(local, self._box_half[k]) < reach])
+        out = np.unique(np.concatenate(hits)) if hits else np.zeros(0, np.intp)
+        if above is not None and len(out):
+            out = out[points[out, 2] > above]
+        return out
+
+    def body_floor(self) -> float:
+        """The lowest point of the body's boxes (torso-frame z) at the
+        live lift: about where the floor is under the base."""
+        _a, _b, box_c = self._body
+        if not len(box_c):
+            return -math.inf
+        low = [
+            float(
+                box_c[k][2]
+                - np.abs(self._box_r[k] @ np.diag(self._box_half[k]))[2].sum()
+            )
+            for k in range(len(box_c))
+        ]
+        return min(low)
 
     def obstacle_clearance(
         self, q: np.ndarray, obstacles: Obstacles | None, side: Side | None = None

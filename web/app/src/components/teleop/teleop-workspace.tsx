@@ -117,6 +117,9 @@ import {
   planArms,
   planJogMoves,
   scanLine,
+  reachLine,
+  reachPlanLine,
+  reachRunning,
   scanRunning,
   setJogGrip,
   startJogScan,
@@ -906,6 +909,9 @@ export default function TeleopWorkspace({
   const lidarLine = lidarStatusLine(lidarStatus)
   const mapLine = mapStatusLine(mapStatus)
   const executing = state?.execution ?? null
+  // A reach plan moves the lift and base before the arm.
+  const reachRun = state?.reach ?? null
+  const reaching = reachRunning(reachRun)
   // Edits and plans belong to one session and one arm pose: starting a new
   // session or finishing a move puts the targets back on the grippers.
   const epoch = `${jogSession?.id ?? ""}:${state?.lastExecution?.id ?? ""}`
@@ -1008,7 +1014,7 @@ export default function TeleopWorkspace({
   const planMove = () =>
     run("plan", async () => {
       if (!Object.keys(planTargets).length) return
-      setPlan(await planJogMoves(planTargets, { avoidScene }))
+      setPlan(await planJogMoves(planTargets, { avoidScene, reach: true }))
     })
   // Plan straight to a picked point, with any other target already moved,
   // opening the gripper on the way. Only the latest pick's plan is shown.
@@ -1032,6 +1038,7 @@ export default function TeleopWorkspace({
           {
             avoidScene,
             grips: { [side]: opening },
+            reach: true,
           }
         )
         if (ask === pickPlans.current) setPlan(next)
@@ -1124,7 +1131,7 @@ export default function TeleopWorkspace({
   const owner = running ? armOwner(state) : "none"
   const headset = running ? (state?.headset ?? null) : null
   const headsetDriving = owner === "headset"
-  const canMoveArm = ready && Boolean(state?.hasArms) && !executing && !headsetDriving
+  const canMoveArm = ready && Boolean(state?.hasArms) && !executing && !reaching && !headsetDriving
   // The gripper the view follows while the headset drives: the selected
   // arm's if it is engaged, else the other.
   const followArm: JogArm | null = !headsetDriving
@@ -1217,7 +1224,7 @@ export default function TeleopWorkspace({
   // Stop everything that moves on its own: an arm move and a drive to a goal.
   // Held controls stop when they are let go.
   const stopMotion = () => {
-    if (executing) cancel()
+    if (executing || reaching) cancel()
     if (navCtl.driving) navCtl.stop()
     navCtl.cancel()
   }
@@ -1682,14 +1689,16 @@ export default function TeleopWorkspace({
             planShort.length ? "text-amber-300" : "text-emerald-300"
           )}
         >
-          {planShort.length === 0
-            ? `Reaches ${plannedArms.length > 1 ? "both targets" : "the target"} in ${plan.duration.toFixed(1)} s`
-            : planShort
-                .map(
-                  ({ side, error, blocked }) =>
-                    `${plannedArms.length > 1 ? `${armName(side)}: closest` : "Closest"} ${blocked ? "pose clear of the scene" : "reachable pose"} is ${error.mm.toFixed(0)} mm and ${error.degrees.toFixed(0)}° from the target`
-                )
-                .join(". ") + (planShort.some((p) => p.blocked) ? `. ${blockedHint}` : "")}
+          {plan.reach
+            ? reachPlanLine(plan.reach)
+            : planShort.length === 0
+              ? `Reaches ${plannedArms.length > 1 ? "both targets" : "the target"} in ${plan.duration.toFixed(1)} s`
+              : planShort
+                  .map(
+                    ({ side, error, blocked }) =>
+                      `${plannedArms.length > 1 ? `${armName(side)}: closest` : "Closest"} ${blocked ? "pose clear of the scene" : "reachable pose"} is ${error.mm.toFixed(0)} mm and ${error.degrees.toFixed(0)}° from the target`
+                  )
+                  .join(". ") + (planShort.some((p) => p.blocked) ? `. ${blockedHint}` : "")}
         </span>
       )}
       {!plan && previewArms.length > 0 && (
@@ -2277,7 +2286,7 @@ export default function TeleopWorkspace({
                         {busy === "plan" ? <Loader2 className="animate-spin" /> : <Target />} Plan
                         move
                       </Button>
-                      {executing ? (
+                      {executing || reaching ? (
                         <Button variant="destructive" className="flex-1" onClick={cancel}>
                           <Square /> Stop move
                         </Button>
@@ -2292,6 +2301,15 @@ export default function TeleopWorkspace({
                         </Button>
                       )}
                     </div>
+                    {reachRun && reachRun.state !== "done" && (
+                      <p
+                        className={`text-[11px] ${reachRun.state === "failed" ? "text-red-300" : "text-white/55"}`}
+                        role="status"
+                        aria-label="Reach status"
+                      >
+                        {reachLine(reachRun)}
+                      </p>
+                    )}
                     {executing && (
                       <div
                         className="h-1.5 overflow-hidden rounded-full bg-white/10"

@@ -85,6 +85,60 @@ export function scanLine(scan: JogScan): string {
 export const scanRunning = (scan: JogScan | null | undefined) =>
   Boolean(scan && ["planning", "moving", "looking", "returning"].includes(scan.state))
 
+/** A plan that moves the lift and base before the arm (see almond_axol/jog/reach.py). */
+export interface JogReach {
+  /** The lift height to move to (0 lowered to 1 raised), or null to leave it. */
+  lift: number | null
+  liftFrom: number | null
+  /** The base move in metres: forward, left. */
+  base: [number, number]
+  /** How far the torso rises with the lift (m, negative when it lowers). */
+  rise: number
+}
+
+/** What a reach plan does before the arm moves, for the plan's line. */
+export function reachPlanLine(reach: JogReach): string {
+  const cm = (m: number) => `${Math.round(Math.abs(m) * 100)} cm`
+  const steps: string[] = []
+  if (reach.lift != null && Math.abs(reach.rise) >= 0.005)
+    steps.push(`${reach.rise > 0 ? "raises" : "lowers"} the lift ${cm(reach.rise)}`)
+  const [forward, left] = reach.base
+  const drive: string[] = []
+  if (Math.abs(forward) >= 0.005) drive.push(`${cm(forward)} ${forward > 0 ? "forward" : "back"}`)
+  if (Math.abs(left) >= 0.005) drive.push(`${cm(left)} ${left > 0 ? "left" : "right"}`)
+  if (drive.length) steps.push(`drives ${drive.join(" and ")}`)
+  const first = steps.join(", then ")
+  return `Out of reach from here. The robot ${first}, then moves the arm.`
+}
+
+/** A reach plan running, or how the last one ended. */
+export interface JogReachRun {
+  state: "lift" | "base" | "settling" | "arm" | "done" | "stopped" | "failed"
+  message?: string | null
+}
+
+export const reachRunning = (run: JogReachRun | null | undefined) =>
+  Boolean(run && ["lift", "base", "settling", "arm"].includes(run.state))
+
+/** One line on a reach plan's progress for the page. */
+export function reachLine(run: JogReachRun): string {
+  switch (run.state) {
+    case "lift":
+      return "Moving the lift…"
+    case "base":
+      return "Driving the base…"
+    case "settling":
+    case "arm":
+      return "Moving the arm…"
+    case "done":
+      return "Reached the target."
+    case "stopped":
+      return run.message ?? "Stopped."
+    default:
+      return run.message ?? "The move failed."
+  }
+}
+
 export interface JogState {
   running: boolean
   mode?: "sim" | "hardware"
@@ -108,6 +162,8 @@ export interface JogState {
   lastExecution?: { id: number; arm: JogArm | "both"; status: "done" | "stopped" } | null
   /** The arm-camera scan running or last run, or null. */
   scan?: JogScan | null
+  /** The reach plan (lift, base, then arm) running or last run, or null. */
+  reach?: JogReachRun | null
   /** The VR headset, on a host whose Teleop runs both (absent on an older one). */
   headset?: HeadsetState | null
   /** Who drives the arms now. */
@@ -228,6 +284,8 @@ export interface JogPlan extends JogArmPlan {
   duration: number
   /** The plan kept the arms clear of the 3D scene. */
   avoided?: boolean
+  /** The lift and base move first: the arm's plan is from where they end. */
+  reach?: JogReach | null
 }
 
 /** Each arm's part of a plan, from `arms` (or the top level of a plan
@@ -292,6 +350,8 @@ export interface JogPlanOptions {
   avoidScene?: boolean
   /** An opening per gripper (0 closed to 1 open) to move to while the move runs. */
   grips?: Partial<Record<JogArm, number>>
+  /** When one arm can't reach its target, move the lift and base first. */
+  reach?: boolean
 }
 
 const sceneOption = ({ avoidScene = true }: JogPlanOptions = {}) =>
@@ -318,6 +378,7 @@ export const planJogMoves = (targets: Partial<Record<JogArm, JogPose>>, options?
     ),
     ...sceneOption(options),
     ...(options?.grips && Object.keys(options.grips).length ? { grips: options.grips } : {}),
+    ...(options?.reach ? { reach: true } : {}),
   })
 
 /** Move the wrist cameras to fill gaps in the scene. Stop it with cancelJogMove. */

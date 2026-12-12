@@ -19,14 +19,20 @@ out from the mount).
 from __future__ import annotations
 
 import itertools
+import logging
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
-from ..kinematics.arm_ik import ArmKinematics, Obstacles, rotation_angle
+from ..kinematics.arm_ik import (
+    OBSTACLE_SELF_M,
+    ArmKinematics,
+    Obstacles,
+    rotation_angle,
+)
 
 Arm = Literal["left", "right"]
 Pose = tuple[np.ndarray, np.ndarray]
@@ -57,7 +63,87 @@ _DETOUR_CROSS_STEPS = 4
 # checks every waypoint), then filled in.
 _BUILD_EVERY = 4
 
+# Reaching further (JogPlanner.reach): the lift heights tried (fractions of
+# travel), the base moves tried (m, torso frame: +x forward, +y left), the
+# cost of each metre of base move against a metre of lift, and how many
+# candidates get a full plan before giving up.
+_REACH_LIFTS = tuple(round(v, 2) for v in np.linspace(0.0, 1.0, 11))
+_REACH_XS = (-0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5)
+_REACH_YS = (-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3)
+_REACH_BASE_COST = 2.0
+_REACH_PLANS = 8
+# Farther than this from its shoulder (m), a tip can't be reached: the arm
+# straight, with the gripper, and a little to spare.
+_REACH_ARM_M = 0.9
+# The base keeps this far from the scene (m), and ignores points this close
+# above the floor under it (it drives over them).
+_REACH_BASE_MARGIN_M = 0.05
+_REACH_FLOOR_M = 0.04
+
+_logger = logging.getLogger(__name__)
+
 _plan_ids = itertools.count(1)
+
+
+@dataclass(frozen=True)
+class BaseBox:
+    """Jelly's base in the torso frame now, for :meth:`JogPlanner.reach`:
+    from the floor up to ``height``, so a base move keeps clear of what is
+    low in front of it."""
+
+    centre: tuple[float, float]
+    half: tuple[float, float]
+    floor: float
+    """The floor's height (torso-frame z)."""
+    height: float = 0.45
+
+
+def base_box(kinematics: Any, raised: float | None) -> BaseBox | None:
+    """Jelly's base for ``kinematics``'s robot with the lift at ``raised``,
+    or None (no Jelly, or a URDF that can't be read)."""
+    model = getattr(kinematics, "robot_model", None)
+    if model is None:
+        return None
+    try:
+        from ..constants import urdf_path
+        from ..nav.safety import SafetyConfig
+        from ..scene.urdf_chain import BASE_LINKS, LIFT_JOINT, UrdfChain
+
+        path = urdf_path(
+            model,
+            gripper=getattr(kinematics, "gripper", "parallel"),
+            jelly=getattr(kinematics, "jelly", "standard"),
+        )
+        chain = UrdfChain.load(path)
+        base = next((b for b in BASE_LINKS if b in chain.links), None)
+        if base is None or "root" not in chain.links:
+            return None
+        travel = float(getattr(kinematics, "lift_travel", 0.0))
+        lowered = (1.0 - (1.0 if raised is None else float(raised))) * travel
+        T = chain.relative(base, "root", {LIFT_JOINT: lowered})
+    except Exception:  # noqa: BLE001 - plan with the arms' body only
+        _logger.exception("reach: placing the base failed")
+        return None
+    safety = SafetyConfig()
+    return BaseBox(
+        centre=(float(T[0, 3]), float(T[1, 3])),
+        half=(float(safety.half_length), float(safety.half_width)),
+        floor=float(T[2, 3]),
+    )
+
+
+@dataclass
+class Reach:
+    """Where the lift and base go before the arm moves (JogPlanner.reach)."""
+
+    lift_raised: float | None
+    """The lift height to move to (fraction of travel), or None to leave it."""
+    base: tuple[float, float]
+    """The base move (m) in the torso frame now: +x forward, +y left."""
+    shift: np.ndarray
+    """The torso's move (m) in its frame now: the base move and the lift's rise."""
+    plan: JogPlan
+    """The arm's plan from the moved robot (targets in its torso frame)."""
 
 
 def next_move_id() -> int:
@@ -438,6 +524,194 @@ class JogPlanner:
             rate=rate,
             avoided=scene is not None,
         )
+
+    # -- reaching further: the lift and the base ----------------------------
+
+    def reach(
+        self,
+        q_now: np.ndarray,
+        arm: Arm,
+        target: Pose,
+        *,
+        speed: float,
+        rate: float,
+        min_duration: float,
+        lift_raised: float | None,
+        lift_travel: float,
+        base: bool,
+        grip: tuple[float, float] | None = None,
+        obstacles: Obstacles | None = None,
+        base_box: BaseBox | None = None,
+    ) -> Reach | None:
+        """The smallest lift change and base move after which ``arm`` reaches
+        ``target`` (torso frame now) clear of ``obstacles``, or None.
+
+        Tries each lift height (:data:`_REACH_LIFTS`, when the robot has a
+        lift) and, with ``base``, each base move on a grid, cheapest first
+        (a metre of base move costs :data:`_REACH_BASE_COST` metres of lift).
+        A candidate counts when: the arm alone can reach the moved target;
+        the body (and ``base_box``, the base below it) keeps clear of the
+        scene at the end of the lift change and along the base move; both arms, held as they are, keep clear of it
+        through the lift change and the base move; and the arm's plan from
+        the moved robot reaches it, around the scene.
+        """
+        kin = self._kin
+        q_now = np.asarray(q_now, dtype=np.float32)
+        position = np.asarray(target[0], dtype=np.float64)
+        rotation = np.asarray(target[1], dtype=np.float64)
+        lifts = (
+            list(_REACH_LIFTS)
+            if lift_raised is not None and lift_travel > 0.0
+            else [lift_raised]
+        )
+        moves = [(x, y) for x in _REACH_XS for y in _REACH_YS] if base else [(0.0, 0.0)]
+        now = 0.0 if lift_raised is None else float(lift_raised)
+        candidates = []
+        for lift in lifts:
+            rise = 0.0 if lift is None else (float(lift) - now) * lift_travel
+            for x, y in moves:
+                if abs(rise) < 1e-6 and x == 0.0 and y == 0.0:
+                    continue
+                cost = _REACH_BASE_COST * math.hypot(x, y) + abs(rise)
+                candidates.append((cost, lift, np.array([x, y, rise])))
+        candidates.sort(key=lambda c: c[0])
+        own = self.indices(arm)
+        shoulder = kin.frames(np.asarray(q_now, np.float64)[own], arm).origins[0]
+        candidates = [
+            c
+            for c in candidates
+            if np.linalg.norm(position - c[2] - shoulder) <= _REACH_ARM_M
+        ]
+        kin.set_lift(lift_raised)
+        if grip is not None:
+            kin.set_gripper(*grip)
+        ghost = (
+            set(kin.body_hits(obstacles, within=OBSTACLE_SELF_M).tolist())
+            if obstacles is not None and len(obstacles)
+            else set()
+        )
+        floor = base_box.floor if base_box is not None else kin.body_floor()
+        planned = 0
+        try:
+            for _cost, lift, shift in candidates:
+                moved = (position - shift, rotation)
+                # The arm alone, no scene: cheap, and most candidates end here.
+                if not self.solve(q_now, arm, moved, lift, grip=grip).reached:
+                    continue
+                if obstacles is not None and len(obstacles):
+                    if not self._body_clear(
+                        obstacles, ghost, lift, shift, floor, base_box
+                    ):
+                        continue
+                    if not self._arms_clear(q_now, obstacles, now, lift, shift, grip):
+                        continue
+                    scene = Obstacles(
+                        obstacles.points - shift,
+                        radius=obstacles.radius,
+                        margin=obstacles.margin,
+                    )
+                else:
+                    scene = None
+                planned += 1
+                plan = self.plan_arms(
+                    q_now,
+                    {arm: (moved[0].astype(np.float32), moved[1].astype(np.float32))},
+                    speed=speed,
+                    rate=rate,
+                    min_duration=min_duration,
+                    lift_raised=lift,
+                    grip=grip,
+                    obstacles=scene,
+                )
+                move = plan.moves[arm]
+                if move.solution.reached and not move.blocked:
+                    return Reach(
+                        lift_raised=None
+                        if lift is None or abs(shift[2]) < 1e-6
+                        else float(lift),
+                        base=(float(shift[0]), float(shift[1])),
+                        shift=shift,
+                        plan=plan,
+                    )
+                if planned >= _REACH_PLANS:
+                    return None
+            return None
+        finally:
+            kin.set_lift(lift_raised)
+
+    def _body_clear(
+        self,
+        obstacles: Obstacles,
+        ghost: set[int],
+        lift: float | None,
+        shift: np.ndarray,
+        floor: float,
+        base_box: BaseBox | None,
+    ) -> bool:
+        """Whether the body keeps clear of the scene with the lift at
+        ``lift`` and along the base move (``shift``). The scene's points
+        inside the body to start with are its ghost, and the floor is driven
+        on."""
+        kin = self._kin
+        kin.set_lift(lift)
+        above = floor + _REACH_FLOOR_M
+        points = obstacles.points
+        in_base = None
+        if base_box is not None:
+            z = points[:, 2]
+            low = (z > above) & (z < base_box.floor + base_box.height)
+            cx, cy = base_box.centre
+            hx, hy = base_box.half
+
+            def in_base(dx: float, dy: float, margin: float) -> np.ndarray:
+                return (
+                    low
+                    & (np.abs(points[:, 0] - cx - dx) <= hx + margin)
+                    & (np.abs(points[:, 1] - cy - dy) <= hy + margin)
+                )
+
+            base_ghost = in_base(0.0, 0.0, 0.0)
+        steps = max(1, math.ceil(math.hypot(shift[0], shift[1]) / 0.05))
+        for k in range(1, steps + 1):
+            # The parts the lift carries move with the torso: the rise puts
+            # the new frame's body back in this one.
+            d = np.array([shift[0] * k / steps, shift[1] * k / steps, shift[2]])
+            hits = kin.body_hits(obstacles, d, within=_REACH_BASE_MARGIN_M, above=above)
+            if any(int(i) not in ghost for i in hits):
+                return False
+            if in_base is not None and np.any(
+                in_base(d[0], d[1], _REACH_BASE_MARGIN_M) & ~base_ghost
+            ):
+                return False
+        return True
+
+    def _arms_clear(
+        self,
+        q_now: np.ndarray,
+        obstacles: Obstacles,
+        now: float,
+        lift: float | None,
+        shift: np.ndarray,
+        grip: tuple[float, float] | None,
+    ) -> bool:
+        """Whether both arms, held as they are, keep clear of the scene while
+        the lift moves and then the base drives (the arms' own ghost left
+        out, as for a plan)."""
+        kin = self._kin
+        kin.set_lift(now)
+        trimmed = kin.scene_obstacles(obstacles, np.asarray(q_now, np.float64))
+        if trimmed is None:
+            return True
+        q = np.asarray(q_now, np.float64)
+        stops = [np.array([0.0, 0.0, shift[2] * t]) for t in (0.5, 1.0)]
+        stops += [np.array([shift[0] * t, shift[1] * t, shift[2]]) for t in (0.5, 1.0)]
+        for d in stops:
+            moved = Obstacles(
+                trimmed.points - d, radius=trimmed.radius, margin=trimmed.margin
+            )
+            if kin.obstacle_clearance(q, moved) < 0.0:
+                return False
+        return True
 
     # -- routes around obstacles -------------------------------------------
 

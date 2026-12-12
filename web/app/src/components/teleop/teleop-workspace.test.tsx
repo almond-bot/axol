@@ -213,7 +213,7 @@ describe("TeleopWorkspace", () => {
     expect((fake.viewer?.targets as Record<string, JogPose>).right).toEqual(right)
     await act(async () => button("Plan move")!.click())
     const plan = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
-    expect(JSON.parse(String(plan?.[1]?.body))).toEqual({ targets: { left, right } })
+    expect(JSON.parse(String(plan?.[1]?.body))).toEqual({ reach: true, targets: { left, right } })
   })
 
   it("shows only the ball until the operator picks other handles", async () => {

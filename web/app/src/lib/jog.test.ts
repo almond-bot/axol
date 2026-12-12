@@ -32,6 +32,9 @@ import {
   type Vec3,
   type JogState,
   scanLine,
+  reachLine,
+  reachPlanLine,
+  reachRunning,
   scanRunning,
 } from "./jog"
 import { nudgePose, rpyDegrees } from "./jog-pose"
@@ -517,6 +520,28 @@ describe("jog API client", () => {
       targets: { left },
       avoidScene: false,
     })
+    await planJogMoves({ left }, { reach: true })
+    expect(JSON.parse(String(calls[2][1]?.body))).toEqual({ targets: { left }, reach: true })
+  })
+})
+
+describe("reach plans", () => {
+  it("say what the lift and base do before the arm", () => {
+    expect(reachPlanLine({ lift: 0.2, liftFrom: 0.5, base: [0.3, -0.1], rise: -0.1 })).toBe(
+      "Out of reach from here. The robot lowers the lift 10 cm, then drives 30 cm forward and 10 cm right, then moves the arm."
+    )
+    expect(reachPlanLine({ lift: null, liftFrom: 0.5, base: [0, 0.2], rise: 0 })).toBe(
+      "Out of reach from here. The robot drives 20 cm left, then moves the arm."
+    )
+  })
+
+  it("report their progress", () => {
+    expect(reachRunning({ state: "base" })).toBe(true)
+    expect(reachRunning({ state: "done" })).toBe(false)
+    expect(reachLine({ state: "lift" })).toBe("Moving the lift…")
+    expect(reachLine({ state: "stopped", message: "Stopped: you took over the controls." })).toBe(
+      "Stopped: you took over the controls."
+    )
   })
 })
 

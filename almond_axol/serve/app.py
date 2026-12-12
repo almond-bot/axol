@@ -158,6 +158,8 @@ class JogPlanRequest(BaseModel):
     avoidScene: bool = True
     # An opening (0 closed to 1 open) per gripper to move to during the move.
     grips: dict[Literal["left", "right"], float] | None = None
+    # When one arm can't reach its target, plan a lift and base move first.
+    reach: bool = False
 
 
 class JogGripRequest(BaseModel):
@@ -3447,8 +3449,20 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             )
 
         def _plan() -> dict[str, Any]:
+            from .reach_link import falls_short, plan_reach
+
             obstacles = _scene_obstacles(req.avoidScene)
-            return session.plan_arms(targets, req.grips, obstacles=obstacles)
+            plan = session.plan_arms(targets, req.grips, obstacles=obstacles)
+            if req.reach and len(targets) == 1 and falls_short(plan):
+                # Out of the arm's reach from here: try moving the lift
+                # and base first (jog/reach.py).
+                ((arm, (position, quaternion)),) = targets.items()
+                reach = plan_reach(
+                    session, scene_hub, arm, position, quaternion, req.grips, obstacles
+                )
+                if reach is not None:
+                    return reach
+            return plan
 
         try:
             return await asyncio.to_thread(_plan)
@@ -3470,11 +3484,15 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     @app.post("/api/jog/execute", response_model=None)
     async def jog_execute(req: JogExecuteRequest) -> dict[str, Any] | JSONResponse:
         from ..jog.session import JogError
+        from .reach_link import start_reach
 
         session = _jog_session()
         if session is None:
             return _jog_not_running()
         try:
+            started = start_reach(session, scene_hub, req.id)
+            if started is not None:
+                return started
             return session.execute(req.id)
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)

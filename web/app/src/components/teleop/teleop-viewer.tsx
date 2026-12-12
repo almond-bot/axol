@@ -262,15 +262,24 @@ const BASE_SNAP_M = 1.0
 function BaseEase({
   robots,
   target,
+  offset,
 }: {
   robots: URDFRobot[]
   target: MutableRefObject<BasePose | null>
+  /** A base move (m: forward, left) for every robot after the first: the
+   * plan's ghost where a reach plan drives the base. */
+  offset?: MutableRefObject<[number, number] | null>
 }) {
+  const offsetShown = useRef<[number, number] | null>(null)
   const shown = useRef<BasePose | null>(null)
   useFrame((three, delta) => {
     const t = target.current
     if (!t) return
     const s = shown.current
+    const moved = offset?.current ?? null
+    const offsetChanged =
+      moved?.[0] !== offsetShown.current?.[0] || moved?.[1] !== offsetShown.current?.[1]
+    offsetShown.current = moved
     let next: BasePose
     let settled = true
     if (!s || Math.hypot(t.x - s.x, t.y - s.y) > BASE_SNAP_M) {
@@ -283,14 +292,21 @@ function BaseEase({
       if (settled) next = { ...t }
     }
     shown.current = next
-    for (const robot of robots) {
+    robots.forEach((robot, i) => {
+      let { x, y } = next
+      if (i > 0 && moved) {
+        const c = Math.cos(next.yaw)
+        const sn = Math.sin(next.yaw)
+        x += c * moved[0] - sn * moved[1]
+        y += sn * moved[0] + c * moved[1]
+      }
       let changed = false
-      if (robot.joints.base_x?.setJointValue(next.x)) changed = true
-      if (robot.joints.base_y?.setJointValue(next.y)) changed = true
+      if (robot.joints.base_x?.setJointValue(x)) changed = true
+      if (robot.joints.base_y?.setJointValue(y)) changed = true
       if (robot.joints.base_yaw?.setJointValue(next.yaw)) changed = true
       if (changed) robot.updateMatrixWorld(true)
-    }
-    if (!settled) three.invalidate()
+    })
+    if (!settled || offsetChanged) three.invalidate()
   })
   return null
 }
@@ -898,6 +914,11 @@ function Overlay({
       return points.length > 1 ? [{ arm, points }] : []
     })
   }, [plan])
+  // A reach plan's path and ghost are from where the lift and base end.
+  const reach = plan && ghost && plan.reach ? plan.reach : null
+  const reachShift: [number, number, number] = reach
+    ? [reach.base[0], reach.base[1], reach.rise]
+    : [0, 0, 0]
   return (
     <>
       <TorsoFrame robot={robot}>
@@ -938,22 +959,24 @@ function Overlay({
               />
             </mesh>
           ))}
-        {paths.map(({ arm, points }) => (
-          <Line
-            key={arm}
-            points={points}
-            color={PATH_COLOR}
-            lineWidth={3}
-            dashed
-            dashSize={0.02}
-            gapSize={0.012}
-            depthTest={false}
-            renderOrder={6}
-          />
-        ))}
-        {ghostArms(ghost).map((arm) => (
-          <GhostTip key={arm} reached={ghost![arm]!.reached} />
-        ))}
+        <group position={reachShift}>
+          {paths.map(({ arm, points }) => (
+            <Line
+              key={arm}
+              points={points}
+              color={PATH_COLOR}
+              lineWidth={3}
+              dashed
+              dashSize={0.02}
+              gapSize={0.012}
+              depthTest={false}
+              renderOrder={6}
+            />
+          ))}
+          {ghostArms(ghost).map((arm) => (
+            <GhostTip key={arm} reached={ghost![arm]!.reached} />
+          ))}
+        </group>
       </TorsoFrame>
     </>
   )
@@ -1421,14 +1444,26 @@ function LiveScene({
   const shown: Ghost | null = armControls
     ? (planGhost ?? (ghostArms(preview).length ? preview : null))
     : null
+  // A reach plan's ghost stands where the base drives, at the lift's new height.
+  const reach = shown && shown === planGhost ? (plan?.reach ?? null) : null
+  const ghostOffset = useRef<[number, number] | null>(null)
+  useEffect(() => {
+    ghostOffset.current = reach ? reach.base : null
+    invalidate()
+  }, [reach])
   useEffect(() => {
     if (!shown) return
     if (showArmsOnly(planned.robot, ghostArms(shown))) invalidate()
-    applyJoints(planned.robot, splitBase(jointValuesFor(state, liftTravel, shown))[0])
-  }, [planned, shown, state, liftTravel])
+    const lifted =
+      reach?.lift != null && state?.lift
+        ? { ...state, lift: { ...state.lift, raised: reach.lift } }
+        : state
+    applyJoints(planned.robot, splitBase(jointValuesFor(lifted, liftTravel, shown))[0])
+    invalidate()
+  }, [planned, shown, state, liftTravel, reach])
   return (
     <>
-      <BaseEase robots={[live.robot, planned.robot]} target={baseTarget} />
+      <BaseEase robots={[live.robot, planned.robot]} target={baseTarget} offset={ghostOffset} />
       {followArm && !viewCamera && (
         <FollowGripper robot={live.robot} tip={state?.tips?.[followArm] ?? null} />
       )}

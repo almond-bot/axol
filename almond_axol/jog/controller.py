@@ -32,6 +32,10 @@ the body.
 - **Execution** (:meth:`JogController.execute` / :meth:`JogController.cancel`):
   stream a plan's trajectory to the arms. It is refused when the arms have
   moved since planning.
+- **Reaching further** (:meth:`JogController.plan_reach`): when the arm
+  can't reach a target from here, a plan that moves the lift and the base
+  first (see :mod:`almond_axol.jog.reach`). Its Execute runs a
+  :class:`~almond_axol.jog.reach.ReachJob` (:meth:`attach_reach`).
 - **Navigation** (:meth:`JogController.set_autopilot`): a
   :class:`BaseAutopilot` (the control panel's map, driving to a goal) steers
   the base while a source is connected and holding nothing. Holding any
@@ -65,7 +69,8 @@ from scipy.spatial.transform import Rotation
 from ..constants import urdf_path
 from ..kinematics.arm_ik import Obstacles
 from ..kinematics.gripper_joints import GripperJoints, gripper_joints
-from .planner import Arm, JogPlan, JogPlanner, Pose, next_move_id
+from .planner import Arm, JogPlan, JogPlanner, Pose, base_box, next_move_id
+from .reach import ReachGoal
 from .servo import FRAMES, ArmJog, Frame, JogLimits
 
 _logger = logging.getLogger(__name__)
@@ -137,6 +142,9 @@ class BaseAutopilot(Protocol):
     def base_command(self, now: float) -> tuple[float, float, float] | None:
         """The normalized ``(vx, vy, wz)`` to send now; None when not driving."""
         ...
+
+    # An autopilot may also drive the lift: ``lift_command(now)`` returns the
+    # direction to hold (+1 up, -1 down, 0 still), or None to leave it.
 
     def take_over(self, message: str) -> None:
         """Stop driving (the operator took over, or the session is going away)."""
@@ -313,6 +321,10 @@ class JogController:
         self._plans: dict[int, JogPlan] = {}
         # The arm-camera scan running or last run (see jog/scan.py).
         self._scan: Any = None
+        # Reach plans waiting to run, by plan id, and the reach job running
+        # or last run (see jog/reach.py).
+        self._reach_goals: dict[int, ReachGoal] = {}
+        self._reach: Any = None
         # The openings a plan's grippers move to when it runs, by plan id.
         self._plan_grips: dict[int, dict[Arm, float]] = {}
         self._execution: _Execution | None = None
@@ -601,9 +613,12 @@ class JogController:
             autopilot.take_over("Stopped: you took over the controls.")
             return hold.base, False
         command = autopilot.base_command(now)
-        if command is None:
+        lift_command = getattr(autopilot, "lift_command", None)
+        lift = None if lift_command is None else lift_command(now)
+        if command is None and lift is None:
             return hold.base, False
-        return (*command, hold.lift), True
+        base = command if command is not None else (0.0, 0.0, 0.0)
+        return (*base, hold.lift if lift is None else int(lift)), True
 
     def release(self, source: str = "page") -> None:
         """``source`` let go of every control."""
@@ -723,6 +738,7 @@ class JogController:
             # Only the latest plan can be executed.
             self._plans = {plan.id: plan}
             self._plan_grips = {plan.id: openings} if openings else {}
+            self._reach_goals = {}
         return self._plan_dict(plan, planner)
 
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
@@ -935,26 +951,131 @@ class JogController:
     def cancel(self) -> bool:
         """Stop a running move (and a running scan) where it is. False when
         nothing was running."""
-        scan = self._scan
         stopped_scan = False
-        if scan is not None and scan.running and not scan.stopping:
-            scan.stop()
-            stopped_scan = True
+        for job in (self._scan, self._reach):
+            if job is not None and job.running and not job.stopping:
+                job.stop()
+                stopped_scan = True
         with self._lock:
             if self._execution is None:
                 return stopped_scan
             self._execution.cancelled = True
             return True
 
+    def _job_running(self) -> bool:
+        return self._execution is not None or any(
+            job is not None and job.running for job in (self._scan, self._reach)
+        )
+
     def attach_scan(self, job: Any) -> None:
         """Take ``job`` (a :class:`~almond_axol.jog.scan.ScanJob`, not yet
-        started) as the running scan. Refused while a move or scan runs."""
+        started) as the running scan. Refused while a move or job runs."""
         with self._lock:
-            if self._execution is not None or (
-                self._scan is not None and self._scan.running
-            ):
+            if self._job_running():
                 raise JogError("A move is already running. Stop it first.")
             self._scan = job
+
+    def attach_reach(self, job: Any) -> None:
+        """Take ``job`` (a :class:`~almond_axol.jog.reach.ReachJob`, not yet
+        started) as the running reach. Refused while a move or job runs."""
+        with self._lock:
+            if self._job_running():
+                raise JogError("A move is already running. Stop it first.")
+            self._reach = job
+
+    def take_reach(self, plan_id: int) -> ReachGoal | None:
+        """The reach plan ``plan_id`` stands for, or None when it is an
+        ordinary plan. Taking it uses it up."""
+        with self._lock:
+            return self._reach_goals.pop(plan_id, None)
+
+    def base_pose(self) -> tuple[float, float, float] | None:
+        """The base's ``(x, y, yaw)`` on the floor (estimated without
+        odometry), or None without a base."""
+        state = self._robot.base_state()
+        if not state:
+            return None
+        return float(state["x"]), float(state["y"]), float(state["yaw"])
+
+    def reach_blocker(self) -> str | None:
+        """Why the lift and base can't move for a reach plan, or None."""
+        if self.lift_raised() is None and not self._robot.has_base:
+            return "The robot has no lift or base to move."
+        return self.navigation_blocker()
+
+    def plan_reach(
+        self,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
+        T_torso_scene: np.ndarray,
+    ) -> dict[str, Any] | None:
+        """A plan that moves the lift and base so ``arm`` reaches the pose,
+        or None when no such move helps. Blocking: run off the event loop.
+
+        The answer is the arm's plan from the moved robot (in its torso
+        frame) with ``reach``: the lift height (``lift``, None to leave it,
+        and ``liftFrom``), the base move (``base``, m, +x forward, +y left)
+        and the torso's rise (``rise``, m). Execute runs it as a
+        :class:`~almond_axol.jog.reach.ReachJob`.
+        """
+        if arm not in ("left", "right"):
+            raise JogError("Choose the left or right arm.")
+        if self.reach_blocker() is not None or not self._robot.has_arms:
+            return None
+        planner = self._require_planner()
+        pose = _pose_from_request(position, quaternion)
+        openings = {a: _opening(v) for a, v in (grips or {}).items()}
+        q_now = self.current_q()
+        lift_now = self.lift_raised()
+        reach = planner.reach(
+            q_now,
+            arm,
+            pose,
+            speed=self._arm_speed,
+            rate=self._rate,
+            min_duration=self._min_duration,
+            lift_raised=lift_now,
+            lift_travel=float(getattr(planner.kinematics, "lift_travel", 0.0)),
+            base=bool(self._robot.has_base),
+            grip=(
+                max(self._grip[0], openings.get("left", 0.0)),
+                max(self._grip[1], openings.get("right", 0.0)),
+            ),
+            obstacles=obstacles,
+            base_box=(
+                base_box(planner.kinematics, lift_now) if self._robot.has_base else None
+            ),
+        )
+        if reach is None:
+            return None
+        T_torso_target = np.eye(4)
+        T_torso_target[:3, :3] = pose[1]
+        T_torso_target[:3, 3] = pose[0]
+        goal = ReachGoal(
+            arm=arm,  # type: ignore[arg-type]
+            lift_raised=reach.lift_raised,
+            base=reach.base,
+            T_scene_target=np.linalg.inv(np.asarray(T_torso_scene, np.float64))
+            @ T_torso_target,
+            grips=openings or None,
+        )
+        with self._lock:
+            # Only the latest plan can be executed.
+            self._plans = {}
+            self._plan_grips = {}
+            self._reach_goals = {reach.plan.id: goal}
+        out = self._plan_dict(reach.plan, planner)
+        out["reach"] = {
+            "lift": reach.lift_raised,
+            "liftFrom": lift_now,
+            "base": [reach.base[0], reach.base[1]],
+            "rise": float(reach.shift[2]),
+        }
+        return out
 
     def last_execution(self) -> dict[str, Any] | None:
         """How the last move ended (``{"id", "arm", "status"}``), or None
@@ -1019,6 +1140,7 @@ class JogController:
             },
             "lastExecution": last,
             "scan": None if self._scan is None else self._scan.status(),
+            "reach": None if self._reach is None else self._reach.status(),
         }
 
     # -- ticks (the owner's loop) --------------------------------------------
