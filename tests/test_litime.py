@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -13,9 +14,12 @@ from almond_axol.robot.battery_packs import (
     LoadPulser,
     LoadResponse,
     PackPairing,
+    ZERO_BAND_DRAW_A,
     PairedPack,
+    RuntimeEstimator,
     combine,
     load_windows,
+    pack_draw,
     run_load_test,
     score_load_response,
     suggest_by_signal,
@@ -401,8 +405,42 @@ class CombineTest(unittest.TestCase):
             c["soc"], 100 * (40.64 + 27.53) / (52.5 + 51.5), places=1
         )
         self.assertAlmostEqual(c["current"], -2.333)
-        self.assertIsNotNone(c["hoursLeft"])
         self.assertIsNone(combine([]))
+
+
+class RuntimeEstimatorTest(unittest.TestCase):
+    def test_needs_a_span_then_averages_the_draw(self) -> None:
+        drawing = decode_status(FRAME_DISCHARGING)  # -2.333 A
+        est = RuntimeEstimator(window_s=600, min_span_s=30)
+        est.add([drawing], 0.0)
+        est.add([drawing], 10.0)
+        self.assertIsNone(est.hours_left(50.0))
+        est.add([drawing], 40.0)
+        self.assertAlmostEqual(est.average_draw or 0, 2.333, places=3)
+        self.assertAlmostEqual(est.hours_left(46.66) or 0, 20.0, places=1)
+
+    def test_zero_band_counts_as_some_draw(self) -> None:
+        idle = replace(decode_status(FRAME_DISCHARGING), current=0.0, state="idle")
+        self.assertEqual(pack_draw(idle), ZERO_BAND_DRAW_A)
+        est = RuntimeEstimator(window_s=600, min_span_s=30)
+        for t in range(0, 61, 2):
+            est.add([idle, idle], float(t))
+        self.assertAlmostEqual(est.average_draw or 0, 2 * ZERO_BAND_DRAW_A)
+        self.assertAlmostEqual(est.hours_left(100.0) or 0, 100.0)
+
+    def test_old_samples_drop_and_charging_clears(self) -> None:
+        drawing = decode_status(FRAME_DISCHARGING)
+        busy = replace(drawing, current=-10.0)
+        est = RuntimeEstimator(window_s=60, min_span_s=30)
+        for t in range(0, 60, 2):
+            est.add([busy], float(t))
+        for t in range(60, 181, 2):
+            est.add([drawing], float(t))
+        # Only the last minute of light draw is left in the window.
+        self.assertAlmostEqual(est.average_draw or 0, 2.333, places=3)
+        est.add([replace(drawing, current=5.0, state="charging")], 182.0)
+        self.assertIsNone(est.average_draw)
+        self.assertEqual(est.span_s, 0.0)
 
 
 class PairingTest(unittest.TestCase):

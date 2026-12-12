@@ -11,6 +11,7 @@ import {
   packLabel,
   packsBattery,
   packsRowText,
+  runtimeView,
 } from "./jelly-view"
 import type {
   BatteryPack,
@@ -153,7 +154,7 @@ describe("packsBattery", () => {
     expect(batteryText(b!)).toBe("77%")
     const tip = batteryTooltip(b!)
     expect(tip).toContain("Drawing 2.3 A")
-    expect(tip).toContain("About 17 h left at this draw")
+    expect(tip).toContain("About 17 h left at the recent average draw")
     expect(tip).toContain("From the battery packs")
   })
 
@@ -204,6 +205,32 @@ describe("battery pack text", () => {
     expect(
       packsRowText(packs({ packs: [pack({ live: false, connecting: true })], allLive: false }))
     ).toBe("1 pack · connecting…")
+  })
+
+  it("shows the run time left on the packs", () => {
+    const c = packs().combined!
+    expect(
+      runtimeView(
+        packs({ combined: { ...c, hoursLeft: 6.5, averageDraw: 6.2, averageSeconds: 600 } })
+      )
+    ).toEqual({
+      dot: "ok",
+      text: "About 6.5 h left · 6.2 A average",
+      title: "Based on the average power draw over the last 10 min.",
+    })
+    expect(runtimeView(packs({ combined: { ...c, hoursLeft: null } }))?.text).toBe(
+      "Measuring the power draw…"
+    )
+    expect(runtimeView(packs({ combined: { ...c, charging: true, hoursLeft: null } }))?.text).toBe(
+      "Charging"
+    )
+    expect(runtimeView(packs({ allLive: false }))?.text).toBe("Waiting for every pack to answer")
+    expect(runtimeView(packs({ combined: { ...c, soc: 8, hoursLeft: 0.4 } }))).toMatchObject({
+      dot: "err",
+      text: "About 24 min left",
+    })
+    expect(runtimeView(packs({ paired: false, packs: [], combined: null }))).toBeNull()
+    expect(runtimeView(null)).toBeNull()
   })
 
   it("counts down the measuring step", () => {

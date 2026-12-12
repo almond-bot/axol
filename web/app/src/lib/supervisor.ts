@@ -815,7 +815,7 @@ export interface JellyBattery {
   source?: "bms" | "voltage"
   /** BMS only: amps, positive charging. */
   current?: number
-  /** BMS only: hours left at the present draw. */
+  /** BMS only: hours left at the average draw of the last few minutes. */
   hoursLeft?: number | null
   /** BMS only: active protections reported by a pack. */
   protections?: string[]
@@ -916,8 +916,15 @@ export interface BatteryCombined {
   minTemperature: number
   protections: string[]
   dischargeOff: boolean
-  /** Hours left at the present draw; null unless discharging. */
+  /**
+   * Hours left at the average draw of the last few minutes; null while
+   * charging, until the draw has been measured, or when a pack is silent.
+   */
   hoursLeft: number | null
+  /** Average amps behind hoursLeft (null until measured; older hosts omit it). */
+  averageDraw?: number | null
+  /** Seconds the average covers. */
+  averageSeconds?: number | null
 }
 
 export interface BatteryFindResult {

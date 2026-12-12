@@ -2910,38 +2910,42 @@ export default function ControlPanel() {
           </EmptyState>
         )}
 
-        {view === "settings" && connected && (
-          <div
-            role="tablist"
-            aria-label="Settings for"
-            className="flex w-full gap-1 overflow-x-auto rounded-xl border border-white/10 bg-white/[0.02] p-1 sm:w-fit"
-          >
-            {SETTINGS_SCOPES.map((s) => (
-              <button
-                key={s.key}
-                type="button"
-                role="tab"
-                aria-selected={s.key === settingsScope}
-                onClick={() => {
-                  if (s.key !== settingsScope) openSettings(defaultSettingsTab(s.key))
-                }}
-                className={cn(
-                  "flex-1 rounded-lg px-4 py-1.5 text-sm whitespace-nowrap transition-colors sm:flex-none",
-                  s.key === settingsScope
-                    ? "bg-[#eff483]/10 text-[#eff483]"
-                    : "text-white/55 hover:bg-white/[0.05] hover:text-white/85"
-                )}
-              >
-                {s.label}
-              </button>
-            ))}
-          </div>
-        )}
-
         {/* Mounted on every page so staged edits survive a trip elsewhere;
             only its body is dropped while another page shows. */}
         {connected && (
           <div hidden={view !== "settings"}>
+            {/* The scope tabs sit on the settings card: the selected one is
+                open onto it, and the line under the others is the card's top
+                edge. The card's own row of tabs then belongs to that scope. */}
+            <div
+              role="tablist"
+              aria-label="Settings for"
+              className="flex items-end overflow-x-auto"
+            >
+              {SETTINGS_SCOPES.map((s) => (
+                <button
+                  key={s.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={s.key === settingsScope}
+                  onClick={() => {
+                    if (s.key !== settingsScope) openSettings(defaultSettingsTab(s.key))
+                  }}
+                  // Sides are drawn by border width, not color: index.css
+                  // gives every border one color. The padding makes up for
+                  // the sides a tab leaves out, so both states are one size.
+                  className={cn(
+                    "flex-1 rounded-t-lg text-sm font-medium whitespace-nowrap transition-colors sm:flex-none",
+                    s.key === settingsScope
+                      ? "border-x border-t bg-white/[0.03] px-5 pt-2.5 pb-[calc(0.625rem+1px)] text-[#eff483]"
+                      : "border-b px-[calc(1.25rem+1px)] pt-[calc(0.625rem+1px)] pb-2.5 text-white/55 hover:bg-white/[0.04] hover:text-white/85"
+                  )}
+                >
+                  {s.label}
+                </button>
+              ))}
+              <div aria-hidden className="hidden flex-1 border-b sm:block" />
+            </div>
             <SettingsSection
               open={view === "settings"}
               embedded

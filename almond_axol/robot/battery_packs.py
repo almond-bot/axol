@@ -46,6 +46,7 @@ import select
 import signal
 import subprocess
 import sys
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -890,8 +891,82 @@ def combine(statuses: Sequence[PackStatus]) -> dict[str, Any] | None:
         "minTemperature": min(s.cell_temperature for s in statuses),
         "protections": protections,
         "dischargeOff": any(s.discharge_off for s in statuses),
-        # Hours left at the present draw, when discharging.
-        "hoursLeft": (
-            round(remaining / -current, 1) if current < -0.1 and remaining > 0 else None
-        ),
     }
+
+
+# -- run time ------------------------------------------------------------------
+
+# How far back the average draw looks. Long enough to cover the stop-and-go of
+# teleop or driving, short enough that a change of task shows within minutes.
+RUNTIME_WINDOW_S = 600.0
+# No estimate until the samples span this long: one burst is not a draw.
+RUNTIME_MIN_SPAN_S = 30.0
+# A pack reading inside the BMS's zero band (it reports 0 A for anything under
+# about 1 A) is still powering the robot: an idle AGX Orin robot draws about
+# 0.4 A per pack across two packs. Count such a reading as the middle of the
+# band rather than as nothing, so an idle robot gets a finite run time.
+ZERO_BAND_DRAW_A = 0.5
+# Below this a reading is in the zero band (the BMS steps in ~44 mA).
+_ZERO_A = 0.05
+
+
+def pack_draw(status: PackStatus) -> float:
+    """Amps a pack supplies (positive), counting a zero-band reading as :data:`ZERO_BAND_DRAW_A`."""
+    if status.current <= -_ZERO_A:
+        return -status.current
+    if status.current < _ZERO_A:
+        return ZERO_BAND_DRAW_A
+    return 0.0
+
+
+class RuntimeEstimator:
+    """Run time left from the packs' average draw over the last few minutes.
+
+    :meth:`add` takes one reading of every paired pack (call it once per poll
+    of the whole set). The draw is averaged over :data:`RUNTIME_WINDOW_S`, so
+    a burst of driving or a still robot does not swing the estimate. Charging
+    clears the history: the draw before a charge says little about after it.
+    """
+
+    def __init__(
+        self,
+        window_s: float = RUNTIME_WINDOW_S,
+        min_span_s: float = RUNTIME_MIN_SPAN_S,
+    ) -> None:
+        self._window = window_s
+        self._min_span = min_span_s
+        self._samples: deque[tuple[float, float]] = deque()
+
+    def add(self, statuses: Sequence[PackStatus], now: float) -> None:
+        if not statuses:
+            return
+        if any(s.current >= _ZERO_A or s.state == "charging" for s in statuses):
+            self._samples.clear()
+            return
+        self._samples.append((now, sum(pack_draw(s) for s in statuses)))
+        while self._samples and now - self._samples[0][0] > self._window:
+            self._samples.popleft()
+
+    def reset(self) -> None:
+        self._samples.clear()
+
+    @property
+    def span_s(self) -> float:
+        """Seconds the samples in the window cover."""
+        if len(self._samples) < 2:
+            return 0.0
+        return self._samples[-1][0] - self._samples[0][0]
+
+    @property
+    def average_draw(self) -> float | None:
+        """Mean amps over the window, or None until it spans :data:`RUNTIME_MIN_SPAN_S`."""
+        if self.span_s < self._min_span:
+            return None
+        return sum(d for _, d in self._samples) / len(self._samples)
+
+    def hours_left(self, remaining_ah: float) -> float | None:
+        """Hours until ``remaining_ah`` runs out at the average draw."""
+        draw = self.average_draw
+        if draw is None or draw <= 0 or remaining_ah <= 0:
+            return None
+        return remaining_ah / draw

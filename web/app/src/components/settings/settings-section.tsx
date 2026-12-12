@@ -407,7 +407,10 @@ export function SettingsSection({
   if (embedded && !open) return null
 
   return (
-    <Card className="gap-0 p-0">
+    <Card
+      // Embedded, the page's scope tabs draw the top edge and sit on it.
+      className={cn("gap-0 p-0", embedded && "rounded-t-none border-t-0")}
+    >
       <div
         className={cn(
           "flex w-full items-center gap-3 px-5 py-3.5",

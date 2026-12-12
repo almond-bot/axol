@@ -14,10 +14,10 @@ export type SettingsScope = "axol" | "mantis" | "jelly" | "general"
 export type SettingsTab = string
 
 export const SETTINGS_SCOPES: { key: SettingsScope; label: string; title: string }[] = [
+  { key: "general", label: "General", title: "General settings" },
   { key: "axol", label: "Axol", title: "Axol settings" },
   { key: "mantis", label: "Mantis", title: "Mantis settings" },
   { key: "jelly", label: "Jelly", title: "Jelly settings" },
-  { key: "general", label: "General", title: "General settings" },
 ]
 
 /** Schema categories that configure the Axol arms; every other category (and
