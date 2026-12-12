@@ -126,7 +126,12 @@ def _drain(hub: SceneHub, sub, chunks: bool = True) -> list[Any]:  # noqa: ANN00
 
 
 def _chunks(messages: list[Any]) -> list[scn.SceneChunk]:
-    return [scn.decode_chunk(m) for m in messages if isinstance(m, bytes)]
+    """The scene chunks among ``messages`` (not captured views)."""
+    return [
+        scn.decode_chunk(m)
+        for m in messages
+        if isinstance(m, bytes) and m[:4] == scn.MAGIC
+    ]
 
 
 def _run(coro):  # noqa: ANN001, ANN202
