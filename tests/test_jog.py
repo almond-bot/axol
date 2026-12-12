@@ -634,16 +634,17 @@ class JogSessionArmTest(unittest.TestCase):
 
         left = self.planner.tips(self.session.current_q())[0]
         quat = list(Rotation.from_matrix(left[1]).as_quat())
-        # A wall 7 cm in front of the left gripper, and a target behind it.
+        # A wall 10 cm in front of the left gripper (clear of the points
+        # taken for its own ghost), and a target behind it.
         ys = np.arange(left[0][1] - 0.3, left[0][1] + 0.3, 0.02)
         zs = np.arange(left[0][2] - 0.3, left[0][2] + 0.3, 0.02)
         gy, gz = np.meshgrid(ys, zs)
         wall = Obstacles(
             np.column_stack(
-                [np.full(gy.size, left[0][0] + 0.07), gy.ravel(), gz.ravel()]
+                [np.full(gy.size, left[0][0] + 0.10), gy.ravel(), gz.ravel()]
             )
         )
-        goal = [float(v) for v in left[0] + np.array([0.15, 0.0, 0.1])]
+        goal = [float(v) for v in left[0] + np.array([0.2, 0.0, 0.1])]
         # The free preview first: the next one starts from its pose, which
         # is inside the wall.
         free = self.session.preview("left", goal, quat)

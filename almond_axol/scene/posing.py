@@ -85,8 +85,9 @@ def _grip(q: np.ndarray | None) -> float | None:
 
 
 # Extra room around the robot's collision shapes when masking it out of depth
-# (m): covers the fingers, cables and stereo edge noise around the arm.
-MASK_MARGIN_M = 0.03
+# (m): covers the fingers, cables and the stereo edge noise around the arm,
+# which neural depth smears several centimetres out from its outline.
+MASK_MARGIN_M = 0.06
 
 
 @dataclass(frozen=True, slots=True)

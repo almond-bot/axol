@@ -153,6 +153,20 @@ class ObstaclesTest(_Scene):
         self.assertGreater(float(np.max(np.abs(held[-1] - goal))), 1e-3)
 
 
+class GhostTest(_Scene):
+    def test_the_arms_smeared_outline_is_its_ghost(self) -> None:
+        # Neural depth smears the arm's outline a few centimetres out; the
+        # scene keeps those cells, and they must not hold the arm in place.
+        kin, q = self.kin, self.q
+        tip = kin.tip(q, "left")[0]
+        ghost = tip[None, :] + np.array([[0.08, 0.0, 0.0], [0.0, 0.0, -0.04]])
+        self.assertIsNone(kin.scene_obstacles(Obstacles(ghost), q))
+        wall = tip[None, :] + np.array([[0.14, 0.0, 0.0]])
+        kept = kin.scene_obstacles(Obstacles(wall), q)
+        self.assertIsNotNone(kept)
+        np.testing.assert_allclose(kept.points, wall)
+
+
 class PlannerSceneTest(_Scene):
     def plan(self, arm: str, position, obstacles=None):
         return self.planner.plan(

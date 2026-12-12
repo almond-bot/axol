@@ -92,8 +92,10 @@ _NO_ROWS = (np.zeros((0, ARM_DOF)), np.zeros(0))
 # - the gap an arm capsule keeps from an obstacle point's sphere;
 OBSTACLE_MARGIN_M = 0.02
 # - the points the robot's own shapes cover, grown by this, are its ghost in
-#   the scene and are dropped (ArmKinematics.scene_obstacles);
-OBSTACLE_SELF_M = 0.02
+#   the scene and are dropped (ArmKinematics.scene_obstacles). Neural depth
+#   smears the arm's outline several centimetres, and the scene keeps those
+#   cells, so the ghost reaches about this far;
+OBSTACLE_SELF_M = 0.05
 # - and those this close to a target tip, so the gripper can reach a point
 #   on a surface (about the gripper's size). The hand's capsules (those on
 #   the last joint: the gripper and its fingers), which are fat and reach
