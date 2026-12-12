@@ -423,7 +423,7 @@ describe("TeleopWorkspace", () => {
     expect(restBodies().at(-1)).toMatchObject({ avoidScene: false })
   })
 
-  it("draws the live view from the head camera feed, and remembers turning it off", async () => {
+  it("draws the live view and earlier views without any video, and remembers turning them off", async () => {
     fake.state = liveState({ owner: "page" })
     fake.scene = {
       link: "open",
@@ -444,12 +444,10 @@ describe("TeleopWorkspace", () => {
         sessionS: 12,
       },
     }
-    const head = { name: "overhead", stream: {} as MediaStream, leftHalf: true }
-    fake.feeds = [{ name: "left_arm", stream: {} as MediaStream, leftHalf: false }, head]
+    fake.feeds = []
     await render({ sceneAvailable: true })
-    const scene = () => fake.viewer?.scene as { live: boolean; liveFeed: unknown; views: boolean }
+    const scene = () => fake.viewer?.scene as { live: boolean; views: boolean }
     expect(scene().live).toBe(true)
-    expect(scene().liveFeed).toBe(head)
     expect(scene().views).toBe(true)
     await openLayers()
     const chip = button("Live view")!
@@ -457,11 +455,12 @@ describe("TeleopWorkspace", () => {
     await act(async () => chip.click())
     expect(scene().live).toBe(false)
     expect(localStorage.getItem("axolTeleopShowLive")).toBe("0")
-    const snapshots = button("Snapshots")!
-    expect(snapshots.getAttribute("aria-pressed")).toBe("true")
-    await act(async () => snapshots.click())
+    expect(button("Snapshots")).toBeFalsy()
+    const earlier = button("Earlier views")!
+    expect(earlier.getAttribute("aria-pressed")).toBe("true")
+    await act(async () => earlier.click())
     expect(scene().views).toBe(false)
-    expect(localStorage.getItem("axolTeleopShowSnapshots")).toBe("0")
+    expect(localStorage.getItem("axolTeleopShowEarlierViews")).toBe("0")
     // The choices hold on the next visit.
     act(() => root.unmount())
     root = createRoot(container)

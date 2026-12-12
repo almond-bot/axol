@@ -134,6 +134,7 @@ describe("SceneStream", () => {
         focus: [0, 0, 0],
         fine: true,
         live: false,
+        clouds: false,
         views: false,
       },
     ])
@@ -155,6 +156,7 @@ describe("SceneStream", () => {
       focus: [3, 0, 0],
       fine: true,
       live: false,
+      clouds: false,
       views: false,
     })
     // Turning the fine level off is a change of its own.
@@ -188,7 +190,40 @@ describe("SceneStream", () => {
     expect(stream.live.frame).toBeNull()
   })
 
-  it("asks for the snapshots, hands their messages over, and drops them when off", async () => {
+  it("asks for the point clouds, hands them to the cloud store, and drops them when off", async () => {
+    const { stream, sockets, advance } = harness()
+    const taken: ArrayBuffer[] = []
+    stream.clouds.accept = async (buf: ArrayBuffer) => {
+      taken.push(buf)
+    }
+    let cleared = 0
+    const clear = stream.clouds.clear.bind(stream.clouds)
+    stream.clouds.clear = () => {
+      cleared++
+      clear()
+    }
+    stream.start()
+    sockets[0].open()
+    const base = { lod: 0 as const, budget: 1000, focus: [0, 0, 0] as [number, number, number] }
+    stream.setView({ ...base, fine: true, clouds: true })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ type: "view", clouds: true, live: false })
+    const cloud = new Uint8Array(140)
+    cloud.set([0x4c, 0x50, 0x43, 0x31]) // LPC1
+    sockets[0].message(cloud.buffer)
+    expect(taken).toHaveLength(1)
+    // The chunks' epoch reaches the clouds.
+    sockets[0].message(chunkBuffer(5, 3))
+    expect(stream.clouds.epoch).toBe(5)
+    // Turned off, the clouds go at once.
+    const before = cleared
+    stream.setView({ ...base, fine: true, clouds: false })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ clouds: false })
+    expect(cleared).toBe(before + 1)
+  })
+
+  it("asks for the earlier views, hands their messages over, and drops them when off", async () => {
     const { stream, sockets, advance } = harness()
     const taken: ArrayBuffer[] = []
     stream.views.accept = async (buf: ArrayBuffer) => {

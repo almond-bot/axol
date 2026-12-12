@@ -206,7 +206,7 @@ const SCENE_KEY = "axolTeleopShowScene"
 const SCENE_AGE_KEY = "axolTeleopSceneAge"
 const FRUSTA_KEY = "axolTeleopShowFrusta"
 const LIVE_KEY = "axolTeleopShowLive"
-const SNAPSHOTS_KEY = "axolTeleopShowSnapshots"
+const EARLIER_KEY = "axolTeleopShowEarlierViews"
 const HANDLES_KEY = "axolTeleopGizmoHandles"
 const PICK_KEY = "axolTeleopPick"
 
@@ -246,8 +246,6 @@ function loadHandles(): GizmoHandles {
   const value = loadSetting(HANDLES_KEY)
   return value === "arrows" || value === "rings" ? value : "ball"
 }
-// The head camera's feed name (its side-by-side track is `overhead_sbs`).
-const HEAD_FEED = "overhead"
 const DOCK_KEY = "axolTeleopDockOpen"
 const TELEMETRY_KEY = "axolTeleopTelemetryOpen"
 
@@ -835,7 +833,7 @@ export default function TeleopWorkspace({
   const [sceneAge, setSceneAge] = useState<SceneAge>(loadSceneAge)
   const [frustaOn, setFrustaOn] = useState(() => loadFlag(FRUSTA_KEY, true))
   const [liveOn, setLiveOn] = useState(() => loadFlag(LIVE_KEY, true))
-  const [snapshotsOn, setSnapshotsOn] = useState(() => loadFlag(SNAPSHOTS_KEY, true))
+  const [earlierOn, setEarlierOn] = useState(() => loadFlag(EARLIER_KEY, true))
   const sceneWanted = headsetSupported && sceneAvailable && sceneOn
   const scene = useSceneStream(sceneWanted)
   const sceneFrame = scene.status?.frame ?? "base"
@@ -1338,8 +1336,6 @@ export default function TeleopWorkspace({
     onSocket: setVrSocket,
   })
   const feeds = feedState.feeds
-  // The live view takes its colors from the head camera's feed.
-  const headFeed = feeds.find((f) => f.name === HEAD_FEED) ?? null
   const teleopScene = sceneShown
     ? {
         cloud: scene.cloud,
@@ -1348,8 +1344,7 @@ export default function TeleopWorkspace({
         age: sceneAge,
         frusta: frustaOn,
         live: liveOn,
-        liveFeed: headFeed,
-        views: snapshotsOn,
+        views: earlierOn,
         picking: scenePicking,
         marker: shownPick,
         onPick: onScenePick,
@@ -1467,18 +1462,18 @@ export default function TeleopWorkspace({
                   setLiveOn(on)
                   saveSetting(LIVE_KEY, on ? "1" : "0")
                 }}
-                title="What the head camera sees now, as sharp as its video"
+                title="What each depth camera sees now, in its own colors"
               />
             )}
             {sceneOn && (
               <LayerChip
-                label="Snapshots"
-                on={snapshotsOn}
+                label="Earlier views"
+                on={earlierOn}
                 onChange={(on) => {
-                  setSnapshotsOn(on)
-                  saveSetting(SNAPSHOTS_KEY, on ? "1" : "0")
+                  setEarlierOn(on)
+                  saveSetting(EARLIER_KEY, on ? "1" : "0")
                 }}
-                title="Sharp still frames from each depth camera, laid over the scene"
+                title="What the cameras saw before, until they see that spot again"
               />
             )}
             {sceneOn && (

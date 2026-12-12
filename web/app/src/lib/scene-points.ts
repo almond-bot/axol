@@ -7,9 +7,10 @@
  * its fitted normal (`surfaceLight` in `lib/depth-shading.ts`). Fresh
  * points (seen in the last few seconds) are drawn in full color; older ones
  * fade a little darker and greyer (mirrors `ageShade` in `lib/scene-cloud.ts`).
- * Points older than **Scene age** allows, parked points, points under the
- * live view (`LIVE_HIDE_GLSL`) and points on a captured view's surface
- * (`VIEW_HIDE_GLSL`) are dropped in the vertex shader.
+ * Points older than **Scene age** allows, parked points, points a live
+ * camera cloud shows or sees through (`CLOUD_HIDE_GLSL`) and points on a
+ * kept view's surface (`VIEW_HIDE_GLSL`) are dropped in the vertex shader:
+ * the voxels fill in only where no camera cloud covers.
  *
  * With the cloud's `mesh` on, {@link ScenePointsGpu.mesh} draws the
  * triangles between fitted points (`lib/scene-mesh.ts`) over the same
@@ -26,13 +27,13 @@ import {
   ShaderMaterial,
 } from "three"
 import type { SceneCloud } from "@/lib/scene-cloud"
-import { LIVE_HIDE_GLSL, type LiveHideUniforms } from "@/lib/live-mesh"
+import { CLOUD_HIDE_GLSL, cloudHideUniforms, type CloudHideUniforms } from "@/lib/cloud-points"
 import { SPLAT_FRAGMENT_GLSL, SPLAT_MAX_POINT, SPLAT_VERTEX_GLSL } from "@/lib/scene-splat"
 import { SURFACE_LIGHT_GLSL } from "@/lib/depth-shading"
 import { MAX_GRADIENT } from "@/lib/scene-surface"
 import { AGE_GLSL } from "@/lib/scene-cloud"
 import { MESH_INDICES_PER_CELL } from "@/lib/scene-mesh"
-import { VIEW_HIDE_GLSL, viewHideUniforms, type ViewHideUniforms } from "@/lib/view-mesh"
+import { VIEW_HIDE_GLSL, viewHideUniforms, type ViewHideUniforms } from "@/lib/kept-views"
 
 const vertexShader = /* glsl */ `
   attribute vec3 rgb;
@@ -48,17 +49,17 @@ const vertexShader = /* glsl */ `
   uniform float uVoxel;
   varying vec3 vColor;
   varying float vShade;
-  ${LIVE_HIDE_GLSL}
+  ${CLOUD_HIDE_GLSL}
   ${VIEW_HIDE_GLSL}
   ${SPLAT_VERTEX_GLSL}
   ${AGE_GLSL}
   void main() {
     float age = max(0.0, uNow - seen);
     // Parked points (see PARK_LIMIT in lib/scene-cloud.ts), points older
-    // than Scene age allows, points a sheet draws and points under the live
-    // view or on a captured view are dropped.
+    // than Scene age allows, points a sheet draws and points a live cloud
+    // or a kept view covers are dropped.
     if (
-      position.x > 1.0e8 || age > uMaxAge || meshed > 0.5 || liveHides(position) ||
+      position.x > 1.0e8 || age > uMaxAge || meshed > 0.5 || cloudHides(position) ||
       viewHides(position, uNow, uMaxAge)
     ) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -112,11 +113,11 @@ const meshFragmentShader = /* glsl */ `
   varying vec3 vNormal;
   varying vec3 vScene;
   varying float vAge;
-  ${LIVE_HIDE_GLSL}
+  ${CLOUD_HIDE_GLSL}
   ${VIEW_HIDE_GLSL}
   ${SURFACE_LIGHT_GLSL}
   void main() {
-    if (vAge > uMaxAge || liveHides(vScene) || viewHides(vScene, uNow, uMaxAge)) discard;
+    if (vAge > uMaxAge || cloudHides(vScene) || viewHides(vScene, uNow, uMaxAge)) discard;
     gl_FragColor = vec4(vColor * surfaceLight(vNormal), 1.0);
   }
 `
@@ -146,7 +147,7 @@ export class ScenePointsGpu {
 
   constructor(
     cloud: SceneCloud,
-    hide: LiveHideUniforms,
+    hide: CloudHideUniforms = cloudHideUniforms(),
     views: ViewHideUniforms = viewHideUniforms()
   ) {
     const position = new BufferAttribute(cloud.positions, 3)

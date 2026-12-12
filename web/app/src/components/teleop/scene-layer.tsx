@@ -19,16 +19,19 @@
  * odometry frame). It also draws the depth cameras' view cones, the picked
  * point, and turns a click into a pick while `picking` is on.
  *
- * **Live view** draws the head camera's newest depth frame over the points
- * as a surface colored from the head camera's video (`lib/live-mesh.ts`),
- * from the feed the camera panels already play. It hides while its depth
- * or video is older than half a second. Picking still uses the points.
+ * **Live view** draws every depth camera's newest frame as points in the
+ * camera's own colors (`lib/cloud-points.ts`, from `lib/scene-clouds.ts`).
+ * A camera's cloud hides once its newest frame is a second old.
  *
- * **Snapshots** draws the captured views (`lib/view-mesh.ts`): still frames
- * from the depth cameras, each a surface in its camera's own color. Where a
- * snapshot shows a surface, the points under it hide. **Scene age** hides
- * the parts of a snapshot older than its limit, like the points. Picking
- * still uses the points.
+ * **Earlier views** draws the kept views (`lib/kept-views.ts`): what each
+ * depth camera saw while it held still, as points in its colors, until a
+ * newer view covers the same surface. **Scene age** hides the parts older
+ * than its limit, like the voxels.
+ *
+ * The voxels fill in where no camera cloud covers: the voxel shader hides
+ * what a live cloud shows or sees through and what a kept view shows. A
+ * kept point hides the same way under a live cloud. Picking always uses the
+ * voxels.
  */
 import { useEffect, useMemo, useRef, useState } from "react"
 import { invalidate, useFrame, useThree } from "@react-three/fiber"
@@ -44,16 +47,21 @@ import {
   Raycaster,
   Vector2,
   Vector3,
-  VideoTexture,
 } from "three"
 import type { URDFRobot } from "urdf-loader"
 import { SCENE_AGE_LIMIT, type SceneAge, type SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
-import type { Feed } from "@/lib/camera-feeds"
-import { LiveMesh, liveHideUniforms, type LiveHideUniforms } from "@/lib/live-mesh"
-import { LIVE_STALE_MS, type LiveView } from "@/lib/live-view"
+import {
+  LiveCloudPoints,
+  cloudHideUniforms,
+  cloudViewUniforms,
+  setCloudView,
+  type CloudHideUniforms,
+  type CloudViewUniforms,
+} from "@/lib/cloud-points"
+import type { LiveClouds } from "@/lib/scene-clouds"
 import { ScenePointsGpu } from "@/lib/scene-points"
-import { ViewMeshes, viewHideUniforms, type ViewHideUniforms } from "@/lib/view-mesh"
+import { KeptViews, viewHideUniforms, type ViewHideUniforms } from "@/lib/kept-views"
 import type { CapturedViews } from "@/lib/scene-views"
 import { DepthShading } from "@/lib/depth-shading"
 import { estimateNormal, relativePose12 } from "@/lib/grasp"
@@ -88,7 +96,7 @@ function ScenePoints({
 }: {
   cloud: SceneCloud
   age: SceneAge
-  hide: LiveHideUniforms
+  hide: CloudHideUniforms
   viewHide: ViewHideUniforms
 }) {
   const gpu = useMemo(() => new ScenePointsGpu(cloud, hide, viewHide), [cloud, hide, viewHide])
@@ -104,11 +112,7 @@ function ScenePoints({
     return () => clearInterval(timer)
   }, [age, cloud, gpu])
 
-  const gl = useThree((three) => three.gl)
-  const maxPoint = useMemo(() => {
-    const range = gl.getContext().getParameter(gl.getContext().ALIASED_POINT_SIZE_RANGE)
-    return range?.[1] > 0 ? Number(range[1]) : 64
-  }, [gl])
+  const maxPoint = useMaxPoint()
 
   useFrame((three) => {
     gpu.sync(cloud)
@@ -150,160 +154,85 @@ function DepthShade() {
   return null
 }
 
-/**
- * A feed's stream in a muted <video> kept in the page (unseen) so the browser
- * keeps decoding it, as a texture, and when it last showed a new frame.
- */
-class LiveVideo {
-  readonly video: HTMLVideoElement
-  readonly texture: VideoTexture
-  /** When the video last showed a new frame (ms, performance.now()). */
-  frameAt = -Infinity
-  private stopped = true
-  private handle = 0
-  private timer: ReturnType<typeof setInterval> | null = null
+/** The largest point the GPU draws (px). */
+function useMaxPoint(): number {
+  const gl = useThree((three) => three.gl)
+  return useMemo(() => {
+    const range = gl.getContext().getParameter(gl.getContext().ALIASED_POINT_SIZE_RANGE)
+    return range?.[1] > 0 ? Number(range[1]) : 64
+  }, [gl])
+}
 
-  constructor() {
-    const el = document.createElement("video")
-    el.muted = true
-    el.autoplay = true
-    el.playsInline = true
-    el.setAttribute("aria-hidden", "true")
-    Object.assign(el.style, {
-      position: "fixed",
-      left: "0",
-      top: "0",
-      width: "2px",
-      height: "2px",
-      opacity: "0",
-      pointerEvents: "none",
-    })
-    this.video = el
-    this.texture = new VideoTexture(el)
-  }
-
-  /** Play `stream`; `onFrame` runs on each new video frame. */
-  play(stream: MediaStream, onFrame: () => void) {
-    const video = this.video
-    this.stopped = false
-    document.body.appendChild(video)
-    video.srcObject = stream
-    void video.play().catch(() => {
-      // Muted autoplay is allowed; best effort.
-    })
-    const seen = () => {
-      this.frameAt = performance.now()
-      onFrame()
-    }
-    if (typeof video.requestVideoFrameCallback === "function") {
-      const next = () => {
-        seen()
-        if (!this.stopped) this.handle = video.requestVideoFrameCallback(next)
-      }
-      this.handle = video.requestVideoFrameCallback(next)
-    } else {
-      let last = -1
-      this.timer = setInterval(() => {
-        if (video.currentTime !== last) {
-          last = video.currentTime
-          seen()
-        }
-      }, 33)
-    }
-  }
-
-  stop() {
-    this.stopped = true
-    if (this.handle) this.video.cancelVideoFrameCallback(this.handle)
-    this.handle = 0
-    if (this.timer) clearInterval(this.timer)
-    this.timer = null
-    this.video.srcObject = null
-    this.video.remove()
-  }
-
-  fresh(now: number): boolean {
-    return now - this.frameAt <= LIVE_STALE_MS
-  }
-
-  dispose() {
-    this.stop()
-    this.texture.dispose()
-  }
+/** Keeps the camera clouds' shared view uniforms in step with the view. */
+function CloudView({ view }: { view: CloudViewUniforms }) {
+  const maxPoint = useMaxPoint()
+  useFrame((three) => {
+    setCloudView(view, three.camera, three.size.height * three.viewport.dpr, maxPoint)
+  })
+  return null
 }
 
 /**
- * The live view: the head camera's newest depth frame as a surface, colored
- * from the head camera's feed (the same stream the camera panels play).
+ * The live view: each depth camera's newest frame as points. The first
+ * `MAX_LIVE_CLOUDS` cameras (by slot) also hide what they cover in the
+ * voxels and the kept views.
  */
 function LiveLayer({
-  live,
-  feed,
+  clouds,
+  view,
   hide,
 }: {
-  live: LiveView
-  feed: Feed | null
-  hide: LiveHideUniforms
+  clouds: LiveClouds
+  view: CloudViewUniforms
+  hide: CloudHideUniforms
 }) {
-  const mesh = useMemo(() => new LiveMesh(1, hide), [hide])
-  useEffect(() => () => mesh.dispose(), [mesh])
-  const stream = feed?.stream ?? null
-  const leftHalf = feed?.leftHalf ?? false
-  const source = useMemo(() => (stream ? new LiveVideo() : null), [stream])
-  useEffect(() => {
-    if (!source || !stream) return
-    source.play(stream, () => invalidate())
-    return () => source.dispose()
-  }, [source, stream])
-  useEffect(() => {
-    mesh.setVideo(source?.texture ?? null, leftHalf)
-    invalidate()
-  }, [mesh, source, leftHalf])
-  useEffect(() => live.subscribe(() => invalidate()), [live])
-  // Look again now and then, so a view that stops updating hides.
+  const live = useMemo(() => new LiveCloudPoints(view, hide), [view, hide])
+  useEffect(
+    () => () => {
+      live.dispose()
+      invalidate()
+    },
+    [live]
+  )
+  useEffect(() => clouds.subscribe(() => invalidate()), [clouds])
+  // Look again now and then, so a camera that stops sending hides.
   useEffect(() => {
     const timer = setInterval(() => {
-      if (mesh.mesh.visible) invalidate()
+      if (live.size) invalidate()
     }, 250)
     return () => clearInterval(timer)
-  }, [mesh])
-
-  useFrame(() => {
-    const now = performance.now()
-    mesh.update(live)
-    mesh.show(source !== null && source.fresh(now) && live.fresh(now))
-  })
-  return <primitive object={mesh.mesh} />
+  }, [live])
+  useFrame(() => live.sync(clouds, performance.now()))
+  return <primitive object={live.group} />
 }
 
-/** The captured views: still frames from the depth cameras, as surfaces. */
-function ViewLayer({
+/** Earlier views: what the depth cameras saw while they held still, as points. */
+function KeptLayer({
   cloud,
   views,
   age,
+  view,
   hide,
+  cloudHide,
 }: {
   cloud: SceneCloud
   views: CapturedViews
   age: SceneAge
+  view: CloudViewUniforms
   hide: ViewHideUniforms
+  cloudHide: CloudHideUniforms
 }) {
-  const gl = useThree((three) => three.gl)
-  const meshes = useMemo(
-    () =>
-      new ViewMeshes(hide, {
-        anisotropy: Math.min(8, gl.capabilities.getMaxAnisotropy()),
-        onReady: () => invalidate(),
-      }),
-    [hide, gl]
+  const kept = useMemo(
+    () => new KeptViews(view, hide, { cloudHide, onReady: () => invalidate() }),
+    [view, hide, cloudHide]
   )
-  useEffect(() => () => meshes.dispose(), [meshes])
+  useEffect(() => () => kept.dispose(), [kept])
   useEffect(() => views.subscribe(() => invalidate()), [views])
   useFrame(() => {
-    meshes.sync(views)
-    meshes.setClock(cloud.sessionNow(), SCENE_AGE_LIMIT[age])
+    kept.sync(views)
+    kept.setClock(cloud.sessionNow(), SCENE_AGE_LIMIT[age])
   })
-  return <primitive object={meshes.group} />
+  return <primitive object={kept.group} />
 }
 
 /** Each depth camera's view as a small wireframe cone, from the server's 2 Hz poses. */
@@ -523,7 +452,7 @@ function ViewReporter({
       budget: cloud.capacity,
       focus: [s.target.x, s.target.y, s.target.z],
       fine: !far,
-      live,
+      clouds: live,
       views,
     })
   })
@@ -537,7 +466,6 @@ export function SceneLayer({
   age,
   frusta,
   live,
-  liveFeed,
   views = false,
   picking,
   marker,
@@ -549,11 +477,9 @@ export function SceneLayer({
   robot: URDFRobot
   age: SceneAge
   frusta: boolean
-  /** Draw the live view: what the head camera sees now. */
+  /** Draw the live view: what each depth camera sees now. */
   live: boolean
-  /** The head camera's feed, which colors the live view. */
-  liveFeed: Feed | null
-  /** Draw the snapshots: still frames from the depth cameras. */
+  /** Draw the earlier views: what the depth cameras saw while they held still. */
   views?: boolean
   /** A click on the view picks a point on the scene. */
   picking: boolean
@@ -570,25 +496,32 @@ export function SceneLayer({
     setPending(null)
   }
   const shown = pending ?? marker
-  // Shared by the points and the live view: the points hide under it.
-  const hide = useMemo(() => liveHideUniforms(), [])
-  // Shared by the points and the snapshots: the points hide under them.
+  // Shared by the voxels, the live clouds and the kept views: what a live
+  // cloud covers hides in the other two.
+  const hide = useMemo(() => cloudHideUniforms(), [])
+  // Shared by the voxels and the kept views: voxels hide under a kept view.
   const viewHide = useMemo(() => viewHideUniforms(), [])
+  // The drawing scale every camera cloud shares.
+  const cloudView = useMemo(() => cloudViewUniforms(), [])
   return (
     <group ref={frame}>
       <DepthShade />
       <ScenePoints cloud={cloud} age={age} hide={hide} viewHide={viewHide} />
-      {views && <ViewLayer cloud={cloud} views={stream.views} age={age} hide={viewHide} />}
-      {live && liveFeed && <LiveLayer live={stream.live} feed={liveFeed} hide={hide} />}
+      {(live || views) && <CloudView view={cloudView} />}
+      {views && (
+        <KeptLayer
+          cloud={cloud}
+          views={stream.views}
+          age={age}
+          view={cloudView}
+          hide={viewHide}
+          cloudHide={hide}
+        />
+      )}
+      {live && <LiveLayer clouds={stream.clouds} view={cloudView} hide={hide} />}
       {frusta && <CameraFrusta stream={stream} />}
       {shown && <PickMarker pick={shown} />}
-      <ViewReporter
-        cloud={cloud}
-        stream={stream}
-        frame={frame}
-        live={live && liveFeed !== null}
-        views={views}
-      />
+      <ViewReporter cloud={cloud} stream={stream} frame={frame} live={live} views={views} />
       {picking && (
         <ScenePicker
           cloud={cloud}

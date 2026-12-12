@@ -9,10 +9,11 @@
  *
  * The page tells the server what it wants with {@link SceneStream.setView}
  * (level of detail, point budget, where the view is looking, whether to
- * take the 1 cm cells near the grippers, and whether to take the live view).
+ * take the 1 cm cells near the grippers, and which live layers to take).
  * Calls are cheap: only a real change goes out, at most a few times a second.
  *
  * Live view messages (`lib/live-view.ts`) go into {@link SceneStream.live},
+ * live point clouds (`lib/scene-clouds.ts`) into {@link SceneStream.clouds},
  * captured views (`lib/scene-views.ts`) into {@link SceneStream.views}.
  *
  * A host without the scene socket (an older one, or one with no depth
@@ -23,6 +24,7 @@ import { useEffect, useMemo, useSyncExternalStore } from "react"
 import { wsBaseUrl } from "@/lib/supervisor"
 import { PANEL_POINT_BUDGET, SceneCloud } from "@/lib/scene-cloud"
 import { LiveView } from "@/lib/live-view"
+import { LiveClouds, isCloudMessage } from "@/lib/scene-clouds"
 import { CapturedViews, viewMessageKind } from "@/lib/scene-views"
 import {
   cameraDown,
@@ -52,6 +54,8 @@ export interface SceneView {
   fine: boolean
   /** Take the live view: the head camera's newest depth frame. */
   live?: boolean
+  /** Take the live point clouds: every depth camera's newest frame. */
+  clouds?: boolean
   /** Take the captured views: camera-quality keyframes from the depth cameras. */
   views?: boolean
 }
@@ -83,6 +87,7 @@ export interface SceneStreamOptions {
   /** Opens a socket (tests pass a fake). */
   open?: (url: string) => SocketLike
   live?: LiveView
+  clouds?: LiveClouds
   views?: CapturedViews
   now?: () => number
   setTimer?: (fn: () => void, ms: number) => unknown
@@ -99,6 +104,8 @@ export class SceneStream {
   camerasVersion = 0
   /** The newest live view setup and frame. */
   readonly live: LiveView
+  /** Each depth camera's newest point cloud. */
+  readonly clouds: LiveClouds
   /** The captured views. */
   readonly views: CapturedViews
 
@@ -125,6 +132,7 @@ export class SceneStream {
     this.url = options.url
     this.cloud = options.cloud
     this.live = options.live ?? new LiveView()
+    this.clouds = options.clouds ?? new LiveClouds()
     this.views = options.views ?? new CapturedViews()
     this.openSocket = options.open ?? ((url) => new WebSocket(url) as SocketLike)
     this.now = options.now ?? (() => performance.now())
@@ -170,6 +178,7 @@ export class SceneStream {
     this.camerasVersion += 1
     this.cloud.dispose()
     this.live.clear()
+    this.clouds.clear()
     this.views.clear()
     this.publish({ link: "off", status: null })
   }
@@ -251,6 +260,7 @@ export class SceneStream {
       sent.budget === want.budget &&
       sent.fine === want.fine &&
       Boolean(sent.live) === Boolean(want.live) &&
+      Boolean(sent.clouds) === Boolean(want.clouds) &&
       Boolean(sent.views) === Boolean(want.views) &&
       Math.hypot(
         sent.focus[0] - want.focus[0],
@@ -275,11 +285,13 @@ export class SceneStream {
       focus: want.focus.map((v) => Math.round(v * 100) / 100) as [number, number, number],
       fine: want.fine,
       live: Boolean(want.live),
+      clouds: Boolean(want.clouds),
       views: Boolean(want.views),
     }
     // Turned off, the views are dropped here too; turned on, the server
     // sends them all again.
     if (sent && Boolean(sent.views) && !want.views) this.views.clear()
+    if (sent && Boolean(sent.clouds) && !want.clouds) this.clouds.clear()
     this.send(message)
     this.sent = { ...want }
     this.sentAt = this.now()
@@ -337,12 +349,14 @@ export class SceneStream {
     if (data instanceof ArrayBuffer) {
       if (!isSceneChunk(data)) {
         if (viewMessageKind(data)) void this.views.accept(data)
+        else if (isCloudMessage(data)) void this.clouds.accept(data)
         else void this.live.accept(data)
         return
       }
       const chunk = parseSceneChunk(data)
       if (chunk) {
         this.views.setEpoch(chunk.epoch)
+        this.clouds.setEpoch(chunk.epoch)
         this.cloud.apply(chunk, this.snapshot.status?.voxel)
         this.scheduleSettle()
       }

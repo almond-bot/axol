@@ -80,7 +80,6 @@ import { type NavLayerInput } from "@/components/nav/use-nav-controller"
 import type { SceneAge, SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
 import type { SceneFrame } from "@/lib/scene-protocol"
-import type { Feed } from "@/lib/camera-feeds"
 import { SceneLayer, type ScenePick } from "@/components/teleop/scene-layer"
 import { opticalToThreeCamera, viewFov } from "@/lib/camera-view"
 
@@ -365,11 +364,9 @@ export interface TeleopScene {
   age: SceneAge
   /** Draw the depth cameras' view cones. */
   frusta: boolean
-  /** Draw the live view: what the head camera sees now, colored from its feed. */
+  /** Draw the live view: what each depth camera sees now. */
   live: boolean
-  /** The head camera's feed (null without video). */
-  liveFeed: Feed | null
-  /** Draw the snapshots: still frames from the depth cameras. */
+  /** Draw the earlier views: what the depth cameras saw while they held still. */
   views?: boolean
   /** A click on the view picks a point on the scene. */
   picking: boolean
@@ -1218,7 +1215,6 @@ function SceneOverlay({
       age={scene.age}
       frusta={scene.frusta}
       live={scene.live}
-      liveFeed={scene.liveFeed}
       views={scene.views}
       picking={scene.picking}
       marker={scene.marker}

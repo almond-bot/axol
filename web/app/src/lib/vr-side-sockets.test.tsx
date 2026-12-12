@@ -216,7 +216,8 @@ describe("useVrSideSockets", () => {
       focus: [1, 0, 0],
       fine: true,
       live: false,
-      // The headset doesn't take the snapshots.
+      // The headset takes neither the point clouds nor the earlier views.
+      clouds: false,
       views: false,
     })
     act(() =>
