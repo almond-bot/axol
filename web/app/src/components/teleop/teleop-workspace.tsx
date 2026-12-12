@@ -2115,7 +2115,7 @@ export default function TeleopWorkspace({
                             Pick with
                             <Select
                               aria-label="Pick with"
-                              className="h-8 w-28"
+                              className="h-8 w-36"
                               value={pickArm}
                               onChange={(event) => {
                                 const next = event.target.value as PickArm

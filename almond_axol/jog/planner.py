@@ -49,6 +49,10 @@ _CHECK_STEP_RAD = 0.03
 _DETOUR_RISES_M = (0.08, 0.12, 0.2)
 _DETOUR_CORRIDOR_M = 0.15
 _DETOUR_SHARES = (0.25, 0.0)
+# A crossing whose straight joint path dips into the obstacles (the forearm
+# swings down on the way out) is also tried through this many waypoints
+# along the tips' line at the crossing height.
+_DETOUR_CROSS_STEPS = 4
 # A path that avoids obstacles is built at 1/_BUILD_EVERY of the rate (it
 # checks every waypoint), then filled in.
 _BUILD_EVERY = 4
@@ -561,7 +565,9 @@ class JogPlanner:
         between where it is and its target (seen from above). For each
         height (:data:`_DETOUR_RISES_M`, lowest first), the options are to
         rise there above the target and come down to it, or first to rise
-        where the tip is (or a quarter of the way along) and cross over.
+        where the tip is (or a quarter of the way along) and cross over:
+        straight in joint space, or through waypoints that keep the tips at
+        that height (:data:`_DETOUR_CROSS_STEPS`).
         """
         kin = self._kin
         tips = {arm: (kin.tip(q_now, arm), kin.tip(goal, arm)) for arm in arms}
@@ -569,9 +575,13 @@ class JogPlanner:
             arm: _corridor_top(scene.points, start[0], end[0])
             for arm, (start, end) in tips.items()
         }
+        steps = range(1, _DETOUR_CROSS_STEPS + 1)
         for rise in _DETOUR_RISES_M:
             above_goal = goal.copy()
             rises = {share: q_now.copy() for share in _DETOUR_SHARES}
+            crossings = {
+                share: [q_now.copy() for _ in steps] for share in _DETOUR_SHARES
+            }
             for arm in arms:
                 (start_p, _), (end_p, end_r) = tips[arm]
                 height = max(start_p[2], end_p[2], tops[arm] + rise)
@@ -588,9 +598,24 @@ class JogPlanner:
                     xy = start_p[:2] + share * (end_p[:2] - start_p[:2])
                     up = kin.solve(q, arm, (np.array([*xy, height]), end_r))
                     q[own] = up.q[own]
+                    # Across at that height, each waypoint solved from the
+                    # one before so the arm keeps its shape.
+                    seed = q
+                    for k, w in zip(steps, crossings[share]):
+                        f = k / (_DETOUR_CROSS_STEPS + 1)
+                        at = xy + f * (end_p[:2] - xy)
+                        step = kin.solve(
+                            seed, arm, (np.array([*at, height]), end_r), obstacles=scene
+                        )
+                        w[own] = step.q[own]
+                        seed = w
             yield [
                 [q_now, above_goal, goal],
                 *([q_now, q, above_goal, goal] for q in rises.values()),
+                *(
+                    [q_now, rises[share], *crossings[share], above_goal, goal]
+                    for share in _DETOUR_SHARES
+                ),
             ]
 
 

@@ -227,6 +227,30 @@ class PlannerSceneTest(_Scene):
                     self.gaps(plan.trajectory, scene).min(), _INSIDE
                 )
 
+    def test_a_pick_over_a_table_above_the_gripper_crosses_at_height(self) -> None:
+        # A table top above the resting gripper, its edge close: rising
+        # by the body and swinging out in joint space would take the
+        # forearm down through the edge, so the arm crosses at height.
+        top, edge = 0.465, 0.33
+        sheet = _grid(np.arange(edge, 1.0, _STEP), np.arange(-0.5, 0.5, _STEP))
+        table = Obstacles(np.column_stack([sheet, np.full(len(sheet), top)]))
+        down = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        position = np.array([0.6, 0.0, 0.6])
+        plan = self.planner.plan(
+            self.q,
+            "left",
+            (position.astype(np.float32), down.astype(np.float32)),
+            speed=0.6,
+            rate=125.0,
+            min_duration=1.0,
+            obstacles=table,
+        )
+        move = plan.moves["left"]
+        self.assertTrue(move.solution.reached)
+        self.assertFalse(move.blocked)
+        scene = self.kin.scene_obstacles(table, self.q, [position])
+        self.assertGreaterEqual(self.gaps(plan.trajectory, scene).min(), _INSIDE)
+
     def test_a_target_the_scene_hides_is_blocked(self) -> None:
         # Under the table, behind its front face.
         plan = self.plan("left", (0.32, 0.25, 0.05), self.table)
