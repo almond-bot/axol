@@ -6,6 +6,11 @@ The packs this robot is paired with (:class:`~almond_axol.robot.battery_packs.Pa
 pack's BMS reading and the packs combined. With nothing paired the link
 sends nothing over the air.
 
+Run time left (``combined.hoursLeft``) is the packs' remaining charge over
+their average draw in the last few minutes
+(:class:`~almond_axol.robot.battery_packs.RuntimeEstimator`), taken from the
+poll cycles in which every paired pack answered.
+
 Finding the packs (:meth:`BatteryLink.start_find`) scans for every LiTime
 pack in range, connects to each one, and runs the load test from
 :func:`~almond_axol.robot.battery_packs.run_load_test`: about 40 s in which
@@ -54,6 +59,7 @@ from ..robot.battery_packs import (
     PackClient,
     PackPairing,
     PairedPack,
+    RuntimeEstimator,
     combine,
     pack_status_dict,
     run_load_test,
@@ -132,6 +138,7 @@ class BatteryLink:
         self._unavailable: str | None = None
         self._find: dict[str, Any] = {"state": FIND_IDLE}
         self._find_task: asyncio.Task[Any] | None = None
+        self._runtime = RuntimeEstimator()
         # Polling pauses while the find test owns the radio.
         self._paused = False
         # The loop thread starts with start(): at construction by default, or
@@ -183,6 +190,20 @@ class BatteryLink:
             find = dict(self._find)
             unavailable = self._unavailable
             auto_find = self._pairing.auto_find
+            all_live = bool(packs) and len(live) == len(packs)
+            combined = combine(live)
+            if combined is not None:
+                draw = self._runtime.average_draw if all_live else None
+                hours = (
+                    self._runtime.hours_left(combined["remainingAh"])
+                    if all_live and not combined["charging"]
+                    else None
+                )
+                combined["averageDraw"] = None if draw is None else round(draw, 2)
+                combined["averageSeconds"] = (
+                    None if draw is None else round(self._runtime.span_s)
+                )
+                combined["hoursLeft"] = None if hours is None else round(hours, 1)
         return {
             "available": unavailable is None,
             "unavailableReason": unavailable,
@@ -190,8 +211,8 @@ class BatteryLink:
             "packs": packs,
             # Only packs read in the last few seconds; the panel shows the
             # combined battery only when every paired pack is live.
-            "combined": combine(live),
-            "allLive": bool(packs) and len(live) == len(packs),
+            "combined": combined,
+            "allLive": all_live,
             "find": find,
             "autoFind": auto_find,
         }
@@ -326,11 +347,31 @@ class BatteryLink:
         while True:
             start = loop.time()
             if not self._paused:
-                for state in list(self._packs.values()):
+                cycle_start = time.monotonic()
+                states = list(self._packs.values())
+                for state in states:
                     if self._paused:
                         break
                     await self._poll_one(state)
+                self._sample_runtime(states, cycle_start)
             await asyncio.sleep(max(0.2, _POLL_INTERVAL_S - (loop.time() - start)))
+
+    def _sample_runtime(self, states: list[_PackState], cycle_start: float) -> None:
+        """Feed the run-time estimate when every paired pack answered this cycle."""
+        if self._paused or not states:
+            return
+        with self._lock:
+            if [id(s) for s in states] != [id(s) for s in self._packs.values()]:
+                return  # the pairing changed mid-cycle
+            statuses = [
+                s.status
+                for s in states
+                if s.status is not None
+                and s.read_at is not None
+                and s.read_at >= cycle_start
+            ]
+            if len(statuses) == len(states):
+                self._runtime.add(statuses, time.monotonic())
 
     async def _poll_one(self, state: _PackState) -> None:
         if state.removed:
@@ -424,6 +465,7 @@ class BatteryLink:
                     self._packs[address].pack = pack
                 else:
                     self._packs[address] = _PackState(pack)
+            self._runtime.reset()
             self._pairing = PackPairing(
                 packs=list(wanted.values()),
                 auto_find=self._pairing.auto_find if auto_find is None else auto_find,
