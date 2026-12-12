@@ -173,7 +173,7 @@ describe("TeleopWorkspace", () => {
     expect(fake.viewer?.scene).toBeNull()
     expect(fake.viewer?.followArm).toBeNull()
     // No scene, no picking on it.
-    expect(button("Pick on scene")).toBeUndefined()
+    expect(container.querySelector('select[aria-label="Pick with"]')).toBeNull()
   })
 
   it("hands the arms to the headset and follows the gripper it drives", async () => {
@@ -307,12 +307,13 @@ describe("TeleopWorkspace", () => {
     await openLayers()
     expect(fake.sceneEnabled.at(-1)).toBe(true)
     expect(text("scene-status")).toBe("Live from 0 cameras · 3 k points")
+    // Picking is on with the scene: no button to press first.
     const scene = fake.viewer?.scene as { frame: string; picking: boolean; age: string }
-    expect(scene).toMatchObject({ frame: "base", picking: false, age: "all" })
-    await act(async () => button("Pick on scene")!.click())
-    expect((fake.viewer?.scene as { picking: boolean }).picking).toBe(true)
-    expect(button("Stop picking")).toBeDefined()
-    // A click on the scene plans the move there at once.
+    expect(scene).toMatchObject({ frame: "base", picking: true, age: "all" })
+    const pickWith = container.querySelector<HTMLSelectElement>('select[aria-label="Pick with"]')!
+    expect(pickWith.value).toBe("closest")
+    // A click on the scene plans the move there at once, with the arm on
+    // the point's side.
     const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<unknown>>(async () => ({
       ok: true,
       json: async () => ({ id: 9 }),
@@ -342,6 +343,36 @@ describe("TeleopWorkspace", () => {
     expect(slider("Angle")?.value).toBe("0")
     const again = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
     expect(JSON.parse(String(again?.[1]?.body)).grips).toEqual({ left: 1 })
+    // A point on the right goes to the right arm.
+    fetchMock.mockClear()
+    const pickNow = (fake.viewer?.scene as { onPick: (hit: unknown) => void }).onPick
+    await act(async () =>
+      pickNow({
+        point: [0.5, -0.2, 0.2],
+        normal: [0, 0, 1],
+        T_torso_scene: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+        source: "server",
+      })
+    )
+    const right = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
+    expect(JSON.parse(String(right?.[1]?.body)).grips).toEqual({ right: 1 })
+    // Pick with: Left arm keeps the left arm wherever the point is.
+    await act(async () => {
+      pickWith.value = "left"
+      pickWith.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    fetchMock.mockClear()
+    const pickLeft = (fake.viewer?.scene as { onPick: (hit: unknown) => void }).onPick
+    await act(async () =>
+      pickLeft({
+        point: [0.5, -0.2, 0.2],
+        normal: [0, 0, 1],
+        T_torso_scene: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+        source: "server",
+      })
+    )
+    const left = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
+    expect(JSON.parse(String(left?.[1]?.body)).grips).toEqual({ left: 1 })
   })
 
   it("says when the scene blocks a plan, and plans through it with Avoid scene off", async () => {

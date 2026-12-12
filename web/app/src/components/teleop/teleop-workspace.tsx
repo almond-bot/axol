@@ -96,7 +96,7 @@ import {
 import type { ScenePick } from "@/components/teleop/scene-layer"
 import { cameraPanelNotices, sceneStatusLine, useSceneStream } from "@/lib/scene-stream"
 import type { SceneAge } from "@/lib/scene-cloud"
-import { graspFromHit, type GraspApproach } from "@/lib/grasp"
+import { closestArm, graspFromHit, type GraspApproach } from "@/lib/grasp"
 import type { SimRobot } from "@/components/sim-robot-picker"
 import { useToast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
@@ -243,6 +243,15 @@ function loadPick(): PickSettings {
   }
 }
 const AVOID_SCENE_KEY = "axolTeleopAvoidScene"
+
+/** Which arm a click on the scene moves: the one on the point's side, or a chosen one. */
+type PickArm = "closest" | "left" | "right"
+const PICK_ARM_KEY = "axolTeleopPickArm"
+
+function loadPickArm(): PickArm {
+  const value = loadSetting(PICK_ARM_KEY)
+  return value === "left" || value === "right" ? value : "closest"
+}
 
 function loadHandles(): GizmoHandles {
   const value = loadSetting(HANDLES_KEY)
@@ -1012,7 +1021,7 @@ export default function TeleopWorkspace({
     },
     []
   )
-  const planPicked = (pose: JogPose, opening: number, delayMs = 0) => {
+  const planPicked = (side: JogArm, pose: JogPose, opening: number, delayMs = 0) => {
     const ask = ++pickPlans.current
     if (pickTimer.current) clearTimeout(pickTimer.current)
     const send = () => {
@@ -1020,10 +1029,10 @@ export default function TeleopWorkspace({
       if (ask !== pickPlans.current) return
       void run("plan", async () => {
         const next = await planJogMoves(
-          { ...editedPoses, [arm]: pose },
+          { ...editedPoses, [side]: pose },
           {
             avoidScene,
-            grips: { [arm]: opening },
+            grips: { [side]: opening },
           }
         )
         if (ask === pickPlans.current) setPlan(next)
@@ -1168,25 +1177,31 @@ export default function TeleopWorkspace({
 
   // Picking on the scene (Arm tab): click a point, and the target moves to
   // a gripper pose that comes in along the surface or from above, and the
-  // move is planned at once.
-  const [pickOn, setPickOn] = useState(false)
+  // move is planned at once. The arm on the point's side picks unless the
+  // operator chose one (Pick with).
+  const [pickArm, setPickArm] = useState<PickArm>(loadPickArm)
   const [picked, setPicked] = useState<{ epoch: string; arm: JogArm; hit: ScenePick } | null>(null)
   const [pick, setPick] = useState<PickSettings>(loadPick)
   const sceneShown = sceneWanted && scene.link === "open"
   // What to do when the scene is in the way (the switch shows with the scene).
   const blockedHint = sceneShown ? "Move the target, or turn off Avoid scene." : "Move the target."
-  const scenePicking = pickOn && sceneShown && shownTab === "arm" && canMoveArm
+  const scenePicking = sceneShown && shownTab === "arm" && canMoveArm
   const shownPick = picked?.epoch === epoch && picked.arm === arm ? picked.hit : null
-  const aimAtPick = (hit: ScenePick, settings: PickSettings = pick, settle = false) => {
-    const tip = tips?.[arm]?.quaternion ?? [0, 0, 0, 1]
+  const aimAtPick = (
+    hit: ScenePick,
+    settings: PickSettings = pick,
+    settle = false,
+    side: JogArm = arm
+  ) => {
+    const tip = tips?.[side]?.quaternion ?? [0, 0, 0, 1]
     const grasp = graspFromHit(hit.point, hit.normal, tip, hit.T_torso_scene, {
       approach: settings.approach,
       standoff: settings.stopCm / 100,
       angle: settings.angle === null ? null : (settings.angle * Math.PI) / 180,
     })
-    changeTarget(grasp.approach)
+    changeTargetOf(side, grasp.approach)
     // A slider being dragged plans once it settles.
-    planPicked(grasp.approach, settings.openPct / 100, settle ? 300 : 0)
+    planPicked(side, grasp.approach, settings.openPct / 100, settle ? 300 : 0)
   }
   const changePick = (patch: Partial<PickSettings>, settle = false) => {
     const next = { ...pick, ...patch }
@@ -1195,8 +1210,10 @@ export default function TeleopWorkspace({
     if (shownPick) aimAtPick(shownPick, next, settle)
   }
   const onScenePick = (hit: ScenePick) => {
-    setPicked({ epoch, arm, hit })
-    aimAtPick(hit)
+    const side = pickArm === "closest" ? closestArm(hit.point, hit.T_torso_scene) : pickArm
+    if (side !== arm) selectArm(side)
+    setPicked({ epoch, arm: side, hit })
+    aimAtPick(hit, pick, false, side)
   }
   // Stop everything that moves on its own: an arm move and a drive to a goal.
   // Held controls stop when they are let go.
@@ -1204,7 +1221,6 @@ export default function TeleopWorkspace({
     if (executing) cancel()
     if (navCtl.driving) navCtl.stop()
     navCtl.cancel()
-    setPickOn(false)
   }
   const keyActions = useRef({ stopMotion, execute: () => {}, canExecute: false })
   useLayoutEffect(() => {
@@ -1456,7 +1472,6 @@ export default function TeleopWorkspace({
               onChange={(on) => {
                 setSceneOn(on)
                 saveSetting(SCENE_KEY, on ? "1" : "0")
-                if (!on) setPickOn(false)
               }}
               title="The 3D scene built from the depth cameras"
             />
@@ -2095,15 +2110,25 @@ export default function TeleopWorkspace({
                     {sceneShown && (
                       <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
                         <div className="flex flex-wrap items-center gap-2">
-                          <Button
-                            variant={pickOn ? "default" : "outline"}
-                            size="sm"
-                            aria-pressed={pickOn}
-                            onClick={() => setPickOn((on) => !on)}
-                            disabled={!canMoveArm}
-                          >
-                            <Crosshair /> {pickOn ? "Stop picking" : "Pick on scene"}
-                          </Button>
+                          <label className="flex items-center gap-2 text-xs text-white/55">
+                            <Crosshair className="size-3.5" />
+                            Pick with
+                            <Select
+                              aria-label="Pick with"
+                              className="h-8 w-28"
+                              value={pickArm}
+                              onChange={(event) => {
+                                const next = event.target.value as PickArm
+                                setPickArm(next)
+                                saveSetting(PICK_ARM_KEY, next)
+                              }}
+                              title="The arm a click on the scene moves"
+                            >
+                              <SelectOption value="closest" label="Closest arm" />
+                              <SelectOption value="left" label="Left arm" />
+                              <SelectOption value="right" label="Right arm" />
+                            </Select>
+                          </label>
                           {wristDepth &&
                             (scanning ? (
                               <Button variant="outline" size="sm" onClick={cancel}>

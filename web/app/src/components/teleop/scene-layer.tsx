@@ -389,6 +389,10 @@ function ScenePicker({
         callbacks.current.onPending(null)
         return
       }
+      // A click on the robot in front of the point is not a pick.
+      const seen = new Vector3(...hit.point).applyMatrix4(group.matrixWorld)
+      const body = raycaster.intersectObject(robot, true)[0]
+      if (body && body.distance < raycaster.ray.origin.distanceTo(seen)) return
       const back: Vec3 = [-dir.x, -dir.y, -dir.z]
       const guess = estimateNormal(cloud.neighbours(hit.point, cloud.cellSize * 2.5), back)
       callbacks.current.onPending({ point: hit.point, normal: guess })

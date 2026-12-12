@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { Matrix4, Quaternion, Vector3 } from "three"
 import {
+  closestArm,
   axesQuat,
   estimateNormal,
   graspFromHit,
@@ -170,5 +171,15 @@ describe("relativePose12", () => {
     const p = new Vector3(0.1, 0.2, 0.3)
     const expected = p.clone().applyMatrix4(scene).applyMatrix4(torso.clone().invert())
     close(transformPoint(T, [0.1, 0.2, 0.3]), [expected.x, expected.y, expected.z])
+  })
+})
+
+describe("closestArm", () => {
+  it("picks the arm on the point's side of the torso", () => {
+    expect(closestArm([0.5, 0.1, 0.2])).toBe("left")
+    expect(closestArm([0.5, -0.1, 0.2])).toBe("right")
+    // In a scene frame turned half a turn about z, left and right swap.
+    const turned = [-1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0]
+    expect(closestArm([0.5, 0.1, 0.2], turned)).toBe("right")
   })
 })

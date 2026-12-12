@@ -370,7 +370,7 @@ The toolbar along the top of the 3D view has:
 
 | Tab | What it does |
 |---|---|
-| **Arm** | Drag a target in the 3D view, then press **Plan move**. Each arm has its own target, and one plan moves every target you moved. An orange preview shows where the arms will go. Press **Execute move** to move them, or **Stop move** to halt them. With a scene, press **Pick on scene** to aim a gripper at a point. See [Pick a point on the scene](#pick-a-point-on-the-scene). |
+| **Arm** | Drag a target in the 3D view, then press **Plan move**. Each arm has its own target, and one plan moves every target you moved. An orange preview shows where the arms will go. Press **Execute move** to move them, or **Stop move** to halt them. With a scene, click a point in the 3D view to aim a gripper at it. See [Pick a point on the scene](#pick-a-point-on-the-scene). |
 | **Jog** | Hold a button to move or turn the gripper along one axis. It stops when you let go. Choose the **Arm**, **Robot** or **Gripper** axes, and a speed. |
 | **Lift** | Hold **Raise** or **Lower** to move Jelly's lift. Shown on Axol on Jelly. |
 | **Drive** | Hold the drive pad to drive Jelly, and **Turn left** or **Turn right** to turn in place. The 3D view hides the arm target while you drive. Shown on Axol on Jelly. |
@@ -378,7 +378,7 @@ The toolbar along the top of the 3D view has:
 
 - In the 3D view, drag the ball on a target to move it where you look. Scroll while you drag to push it away or pull it closer.
 - To move a target along the gripper's axes or turn it, set **Handles** to **Arrows** or **Rings**. The default, **Ball only**, keeps the ball easy to grab.
-- The **Arm** setting under **Move target** picks the arm that the step buttons and **Pick on scene** move.
+- The **Arm** setting under **Move target** picks the arm that the step buttons move.
 - The **Gripper** slider under **Arm** opens or closes that arm's gripper.
 - Drag empty space to orbit, and scroll to zoom.
 - If the target is out of reach, the plan goes to the closest pose it can reach and shows how far off it is.
@@ -441,7 +441,7 @@ The **Scene** line under **Layers** says what the scene is doing, such as how ma
 - Where a camera's points show a surface, the scene's cells there hide. The cells still show where no camera looks.
 - Each camera's points update up to 10 times a second. On a slow network, they update less often.
 - A camera's points hide when they stop updating for a second, such as when the camera stops streaming.
-- **Pick on scene** picks on the scene, not on the points.
+- A click picks on the scene, not on the points.
 - Turn it off under **Layers**. The page remembers your choice.
 
 #### Earlier views
@@ -453,20 +453,20 @@ The **Scene** line under **Layers** says what the scene is doing, such as how ma
 - Where the cameras see that something has moved, that part of an earlier view hides.
 - Where **Live view** shows the same place, its points show instead.
 - **Scene age** applies to earlier views too. **Clear scene** clears them.
-- **Pick on scene** picks on the scene, not on the earlier views.
+- A click picks on the scene, not on the earlier views.
 - Turn it off under **Layers**. The page remembers your choice.
 
 #### Pick a point on the scene
 
-1. On the **Arm** tab, choose the arm under **Move target**, then press **Pick on scene**.
-2. Click an object in the 3D view. The target moves to a gripper pose aimed at that point, and the move is planned. The orange preview shows where the arm will go.
-3. Adjust the pick if you need to. Each change plans the move again.
-4. Check the preview, then press **Execute move** or `Space`.
+1. On the **Arm** tab, click an object in the 3D view. The target moves to a gripper pose aimed at that point, and the move is planned. The orange preview shows where the arm will go.
+2. Adjust the pick if you need to. Each change plans the move again.
+3. Check the preview, then press **Execute move** or `Space`.
 
-Press **Stop picking** when you are done.
+A click on the robot doesn't pick. Drag in the view to turn it without picking.
 
 | Control | What it sets |
 |---|---|
+| **Pick with** | The arm a click moves. **Closest arm** uses the arm on the side of the point. **Left arm** or **Right arm** always uses that arm. |
 | **Approach** | How the gripper comes in: **From above**, or **Along surface** (straight at the surface you clicked). |
 | **Stop before the point** | How far short of the point the gripper stops, from 0 to 20 cm. At 0 it goes to the point. |
 | **Angle** | The gripper's turn about its approach, from -90° to 90°. Check **Set** to choose it, then line the fingers up with the object in the orange preview. Leave **Set** off to turn the wrist as little as it can. |
@@ -486,7 +486,7 @@ While the scene runs, every plan and preview keeps the arms about 2 cm clear of 
 
 #### Fill gaps in the scene
 
-The head camera can't see behind objects or under overhangs. On Axol with depth wrist cameras, press **Fill gaps** next to **Pick on scene** to fill those places in.
+The head camera can't see behind objects or under overhangs. On Axol with depth wrist cameras, press **Fill gaps** on the **Arm** tab to fill those places in.
 
 1. Axol finds the places in the arms' reach that no camera has seen yet.
 2. It moves one wrist camera at a time to look at each, along moves that keep clear of what the scene shows.

@@ -71,6 +71,16 @@ export function normalize(v: readonly number[]): Vec3 | null {
 }
 
 /** A point through a pose: `R p + t`. */
+/** The arm on the side of a scene point: the left arm for a point left of
+ *  the torso's midline (+y in the torso frame), else the right. Each arm's
+ *  shoulder sits on its side, so this is the arm whose shoulder is nearer. */
+export function closestArm(
+  point: readonly number[],
+  T_torso_scene: Pose12 = IDENTITY12
+): "left" | "right" {
+  return transformPoint(T_torso_scene, point)[1] >= 0 ? "left" : "right"
+}
+
 export function transformPoint(T: Pose12, p: readonly number[]): Vec3 {
   return [
     T[0] * p[0] + T[1] * p[1] + T[2] * p[2] + T[3],
