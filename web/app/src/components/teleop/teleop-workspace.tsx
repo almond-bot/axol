@@ -943,6 +943,16 @@ export default function TeleopWorkspace({
       if (!Object.keys(planTargets).length) return
       setPlan(await planJogMoves(planTargets))
     })
+  // Plan straight to a picked point, with any other target already moved.
+  // Only the latest pick's plan is shown.
+  const pickPlans = useRef(0)
+  const planPicked = (pose: JogPose) => {
+    const ask = ++pickPlans.current
+    void run("plan", async () => {
+      const next = await planJogMoves({ ...editedPoses, [arm]: pose })
+      if (ask === pickPlans.current) setPlan(next)
+    })
+  }
   const execute = () =>
     run("execute", async () => {
       if (plan) await executeJogPlan(plan.id)
@@ -1028,7 +1038,8 @@ export default function TeleopWorkspace({
   }
 
   // Picking on the scene (Arm tab): click a point, and the target moves to
-  // a gripper pose that comes in along the surface or from above.
+  // a gripper pose that comes in along the surface or from above, and the
+  // move is planned at once.
   const [pickOn, setPickOn] = useState(false)
   const [picked, setPicked] = useState<{ epoch: string; arm: JogArm; hit: ScenePick } | null>(null)
   const [approach, setApproach] = useState<GraspApproach>("above")
@@ -1043,7 +1054,9 @@ export default function TeleopWorkspace({
   ) => {
     const tip = tips?.[arm]?.quaternion ?? [0, 0, 0, 1]
     const grasp = graspFromHit(hit.point, hit.normal, tip, hit.T_torso_scene, { approach: how })
-    changeTarget(where === "grasp" ? grasp.grasp : grasp.approach)
+    const pose = where === "grasp" ? grasp.grasp : grasp.approach
+    changeTarget(pose)
+    planPicked(pose)
   }
   const onScenePick = (hit: ScenePick) => {
     setPicked({ epoch, arm, hit })
@@ -1786,8 +1799,8 @@ export default function TeleopWorkspace({
               )}
               {scenePicking && (
                 <span className="flex items-center gap-2 rounded-full border border-[#eff483]/40 bg-black/70 px-3 py-1.5 text-xs text-[#eff483]">
-                  <Crosshair className="size-3.5" /> Click a point on the scene to aim the {arm}{" "}
-                  gripper there.
+                  <Crosshair className="size-3.5" /> Click a point on the scene to plan a move of
+                  the {arm} gripper there.
                 </span>
               )}
               {running && !ready && (

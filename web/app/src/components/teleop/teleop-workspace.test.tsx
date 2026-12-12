@@ -256,6 +256,23 @@ describe("TeleopWorkspace", () => {
     await act(async () => button("Pick on scene")!.click())
     expect((fake.viewer?.scene as { picking: boolean }).picking).toBe(true)
     expect(button("Stop picking")).toBeDefined()
+    // A click on the scene plans the move there at once.
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<unknown>>(async () => ({
+      ok: true,
+      json: async () => ({ id: 9 }),
+    }))
+    vi.stubGlobal("fetch", fetchMock)
+    const onPick = (fake.viewer?.scene as { onPick: (hit: unknown) => void }).onPick
+    await act(async () =>
+      onPick({
+        point: [0.5, 0.1, 0.2],
+        normal: [0, 0, 1],
+        T_torso_scene: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+        source: "server",
+      })
+    )
+    const plan = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/jog/plan"))
+    expect(Object.keys(JSON.parse(String(plan?.[1]?.body)).targets)).toEqual(["left"])
   })
 
   it("draws the live view from the head camera feed, and remembers turning it off", async () => {
