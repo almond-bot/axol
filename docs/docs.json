@@ -223,7 +223,8 @@
                 "pages": [
                   "cli/nav-map",
                   "cli/nav-run",
-                  "cli/nav-waypoint"
+                  "cli/nav-waypoint",
+                  "cli/nav-history"
                 ]
               },
               {

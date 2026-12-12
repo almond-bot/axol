@@ -51,6 +51,15 @@ def _common(p: argparse.ArgumentParser) -> None:
         default=None,
         help="Where the robot is on the map, if it can't find itself.",
     )
+    p.add_argument(
+        "--keep-map-updated",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Update the map with lasting changes the robot sees, such as moved "
+            "furniture (default: the Keep maps up to date setting)."
+        ),
+    )
     add_port_argument(p)
     add_sim_argument(p)
 
@@ -130,13 +139,21 @@ def run(args: argparse.Namespace) -> None:
                 drive.config
             )
 
+    from ...nav.upkeep import MapUpkeep, upkeep_enabled
+
+    keep = args.keep_map_updated
+    if keep is None:
+        keep = upkeep_enabled()
     session = NavSession(
         nav_map,
         t_base_lidar,
         drive=None,
         config=NavConfig(drive=drive_cfg),
         initial_pose=start,
+        upkeep=MapUpkeep(nav_map, t_base_lidar) if keep else None,
     )
+    if keep:
+        print("Keeping the map up to date with lasting changes the robot sees.")
     for goal in args.goals:
         try:
             session.waypoints.get(goal)
@@ -201,9 +218,30 @@ def run(args: argparse.Namespace) -> None:
                 source.stop()
             if jelly is not None:
                 await jelly.disable()
+            _finish_map_upkeep(session)
 
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
         print("Stopped.")
     time.sleep(0.1)
+
+
+def _finish_map_upkeep(session) -> None:  # noqa: ANN001 - NavSession
+    """Apply the map changes the session confirmed, and say what changed."""
+    if session.upkeep is None:
+        return
+    print("Checking the map for lasting changes...")
+    try:
+        changed = session.finish_map_upkeep()
+    except KeyboardInterrupt:
+        print("Stopped. The changes seen so far are kept for the next session.")
+        return
+    if changed:
+        print(
+            f"Updated the map: {changed['added']} cells added and "
+            f"{changed['removed']} removed. Undo it with "
+            f"`axol nav.history {session.map.name} --undo`."
+        )
+    else:
+        print("The map has no confirmed changes to save.")

@@ -50,6 +50,7 @@ from .motor import info as motor_info
 from .motor import restore_config as motor_restore_config
 from .motor import set_can_id, set_zero_pos
 from .motor import set_config as motor_set_config
+from .nav import history as nav_history
 from .nav import map as nav_map
 from .nav import run as nav_run
 from .nav import waypoint as nav_waypoint
@@ -190,6 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     lidar_view.add_parser(subparsers)
     lidar_record.add_parser(subparsers)
     nav_map.add_parser(subparsers)
+    nav_history.add_parser(subparsers)
     nav_run.add_parser(subparsers)
     nav_waypoint.add_parser(subparsers)
     safety_cmd.add_parser(subparsers)

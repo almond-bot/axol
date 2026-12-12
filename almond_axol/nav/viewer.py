@@ -312,7 +312,14 @@ class NavView(MapView):
 
     def run(self, stop: threading.Event) -> None:
         """Refresh the view until ``stop`` is set."""
+        drawn = getattr(self.session, "map_version", 0)
         while not stop.is_set():
+            version = getattr(self.session, "map_version", 0)
+            if version != drawn:
+                # Navigation switched to an updated version of the map.
+                drawn = version
+                self.show_grid(self.session.map.grid)
+                self.show_cloud(self.session.map.cloud)
             st = self.session.status()
             self.show_robot(st.pose)
             self.show_path(st.path)
@@ -328,9 +335,32 @@ class NavView(MapView):
                 lines.append(f"Distance left: {st.remaining:.1f} m")
             if math.isfinite(st.nearest_obstacle):
                 lines.append(f"Nearest obstacle: {st.nearest_obstacle:.2f} m")
+            upkeep = getattr(st, "map_upkeep", None)
+            if upkeep:
+                lines.append(upkeep_line(upkeep))
             if self.prompt:
                 lines.append(f"*{self.prompt}*")
             if not self.can_drive:
                 lines.append("Driving is off: Jelly isn't connected to this computer.")
             self.status.content = "  \n".join(lines)
             time.sleep(0.1)
+
+
+def upkeep_line(info: dict) -> str:
+    """One line on keeping the map up to date (see ``NavSession.map_upkeep_status``)."""
+    if info.get("busy"):
+        return "Map: saving changes..."
+    if info.get("error"):
+        return f"Map: {info['error']}"
+    last = info.get("last")
+    pending = info.get("pending") or {}
+    waiting = " Changes are waiting to be saved." if any(pending.values()) else ""
+    if not last:
+        return f"Map: kept up to date. No changes saved yet.{waiting}"
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last.get("time", 0))))
+    if last.get("kind") == "restore":
+        return f"Map: an earlier version was put back on {when}.{waiting}"
+    return (
+        f"Map: updated {when}, {last.get('added', 0)} cells added and "
+        f"{last.get('removed', 0)} removed.{waiting}"
+    )

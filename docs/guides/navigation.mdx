@@ -91,6 +91,36 @@ Where the robot saw a place clearly, the update replaces what the map had there.
 
 To keep the old map, save the update under a new name. The new map gets a copy of the waypoints.
 
+## Keep the map up to date
+
+Axol can also update a saved map by itself while it drives on the map. Turn on **Keep maps up to date** in **General settings → Navigation**. It is off until you turn it on. It works in the control panel and in `nav.run`.
+
+The map changes only for things that last, such as moved furniture:
+
+- The robot uses a scan only when it is sure where it is: the scan matches the map well, and the robot isn't turning fast.
+- A new object is added after the robot sees it in the same place on 3 separate visits, over at least 10 minutes. Two visits are separate when the spot was out of the robot's view for at least a minute and the robot drove at least 2 m in between.
+- An object on the map is removed after the robot sees through its place on 3 separate visits, over at least 10 minutes.
+- A person or a cart that stays for one visit never counts. If the robot sees something and later sees the spot empty, the count starts over.
+- The robot itself and its arms never count. Neither does anything within about 1.2 m of the robot.
+- A robot parked in one place counts as one visit, however long it stays.
+
+The robot saves the changes when it has been parked for 10 seconds and isn't driving to a goal, and when you stop navigating. It then keeps driving on the updated map without losing its place. Waypoints stay where they are.
+
+The **Navigate** tab and the `nav.run` map view show the last change, with how many cells were added and removed. A cell is a 5 cm square. They also say when changes are waiting to be saved.
+
+<Note>
+  Someone who sits at the same desk on every visit can be added to the map. They are removed after the robot sees the spot empty on 3 visits. To get rid of the change sooner, undo it.
+</Note>
+
+### Undo a change
+
+The last 5 versions of each map are kept.
+
+- In the control panel, press **Undo map change** on the **Navigate** tab. Stop the robot first.
+- In a terminal, run `axol nav.history office --undo`. Stop navigation on the map first.
+
+To see every change and put back an older version, see [`nav.history`](/cli/nav-history).
+
 ## Delete a map
 
 1. Press **Delete map** under the map view.
@@ -218,7 +248,7 @@ axol nav.goto office bench dock --loop
 - It drives at up to 0.3 m/s. Change this with `--speed`, up to 0.7 m/s.
 - It remembers things that aren't on the map, such as a box or a parked cart, once it has seen them for about a second. Routes leave about a third of a metre between the robot and them. Where there isn't that much room, it lines up and passes about 10 cm from them. On the Teleop map and the Sensors page, they show as pink squares.
 - It keeps clear of a low object it saw on the way in, even once the object is too close or too low for the lidar to see.
-- It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map, press **Find robot** or press **Clear remembered obstacles**. The saved map doesn't change.
+- It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map, press **Find robot** or press **Clear remembered obstacles**. The saved map changes only when you update it, or when **Keep maps up to date** is on. See [Keep the map up to date](#keep-the-map-up-to-date).
 - It stops for anything that appears in its way, such as a person. After 1.5 seconds it drives around it with the same room, if there is space. If there isn't, it waits. After 60 seconds it gives up.
 - It slows to half speed when something is within 0.7 m of the base.
 - It stops if it can no longer match its scan to the map.
