@@ -269,7 +269,7 @@ class NavSession:
         self._pending_pose: Pose2D | None = None
         self.last_points: np.ndarray | None = None  # latest scan, map frame
 
-        self._stop = threading.Event()
+        self._halt = threading.Event()
         self._threads: list[threading.Thread] = []
 
     # -- goals (any thread) ---------------------------------------------
@@ -907,7 +907,7 @@ class NavSession:
     # -- threads -------------------------------------------------------------
 
     def start(self, stream) -> None:  # noqa: ANN001 - LidarStream-like
-        self._stop.clear()
+        self._halt.clear()
         t = threading.Thread(
             target=self._frame_loop, args=(stream,), name="nav-frames", daemon=True
         )
@@ -921,7 +921,7 @@ class NavSession:
 
     def stop(self) -> None:
         self.cancel()
-        self._stop.set()
+        self._halt.set()
         for th in self._threads:
             th.join(2.0)
         self._threads = []
@@ -930,7 +930,7 @@ class NavSession:
         last_end = None
         try:
             for frame in stream.frames():
-                if self._stop.is_set():
+                if self._halt.is_set():
                     return
                 end = frame.stamp + frame.duration
                 imu = stream.imu_between(
@@ -950,7 +950,7 @@ class NavSession:
         assert self.drive is not None
         period = 1.0 / self.config.drive_rate
         sent_stop = False
-        while not self._stop.is_set():
+        while not self._halt.is_set():
             with self._lock:
                 cmd, age = self._cmd, time.monotonic() - self._cmd_time
                 active = self._goal is not None or any(abs(v) > 1e-6 for v in cmd)

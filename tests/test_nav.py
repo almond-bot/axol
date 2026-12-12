@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import os
 import tempfile
+import threading
+import time
 import unittest
 
 import numpy as np
@@ -1534,6 +1536,46 @@ class SessionTest(_TempHome):
             session.set_base_speed(0.0, 4.0)
         self.assertLess(math.hypot(base.pose.x - 4.5, base.pose.y - 3.5), 0.12)
         self.assertIsNone(session.drive_command(t))
+
+    def test_runs_a_route_on_its_own_thread_and_stops(self) -> None:
+        # nav.run and nav.goto: start() reads the lidar on a thread. A route
+        # must not break that loop, and stop() must end it.
+        m = office_map()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=11)
+        halt = threading.Event()
+        count = [0]
+
+        class Stream:
+            def frames(self):  # noqa: ANN202
+                t = 0.0
+                while not halt.is_set() and count[0] < 2000:
+                    yield lidar.scan(START, t)
+                    t += 0.1
+                    count[0] += 1
+                    time.sleep(0.002)
+
+            def imu_between(self, t0: float, t1: float) -> list:
+                return []
+
+        session = NavSession(m, MOUNT, initial_pose=Pose2D(0.0, 0.0, 0.0))
+        session.start(Stream())
+        try:
+            deadline = time.monotonic() + 30.0
+            while session.status().state == LOCALIZING:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            session.goto([world_to_map(Pose2D(4.0, 3.5, 0.0))])
+            seen = count[0]
+            while count[0] < seen + 20:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            self.assertNotEqual(
+                session.status().state, "failed", session.status().message
+            )
+        finally:
+            session.stop()
+            halt.set()
+        self.assertEqual(session.status().state, "stopped")
 
     def test_stop_when_lost_drops_the_goal(self) -> None:
         m = office_map()
