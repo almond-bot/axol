@@ -22,6 +22,10 @@ saw a cell clearly, its view replaces the old one: furniture that moved
 away is cleared, and new furniture is added. The map frame doesn't move, so
 waypoints stay valid. A map saved without keyframes is updated against
 keyframes made from its cloud.
+
+An update can be *limited* (:class:`MapChanges`): only the cells it names
+may change, and the map keeps its size. :mod:`.upkeep` uses this to apply the
+changes the robot confirmed while navigating.
 """
 
 from __future__ import annotations
@@ -201,18 +205,40 @@ def _virtual_scan(
     return near, clear
 
 
+@dataclass
+class MapChanges:
+    """Which cells of a saved map an update may change (see :class:`MapBuilder`).
+
+    Both are boolean arrays shaped like the saved map's grid.
+
+    Attributes:
+        add:    Cells that may become occupied.
+        remove: Occupied cells that may become free.
+    """
+
+    add: np.ndarray
+    remove: np.ndarray
+
+
 class MapBuilder:
     """Accumulate registered scans into a map (see the module docs).
 
     Args:
         config: How to build it. An update defaults to the saved map's.
         base: A saved map this drive updates. Scans must be in its frame.
+        limit: With ``base``, the only cells the update may change. The
+            updated map then keeps the saved map's grid size, and its cloud
+            changes only in those cells.
     """
 
     def __init__(
-        self, config: MapConfig | None = None, base: Map | None = None
+        self,
+        config: MapConfig | None = None,
+        base: Map | None = None,
+        limit: MapChanges | None = None,
     ) -> None:
         self.base = base
+        self.limit = limit if base is not None else None
         self.config = config or (base.config if base is not None else MapConfig())
         self.keyframes: list[Keyframe] = []
         self.trajectory: list[np.ndarray] = []
@@ -436,9 +462,14 @@ class MapBuilder:
             else np.zeros((0, 3), np.float32)
         )
         grid = self._grid(keyframes, traj, new_cloud, prior=base.grid)
-        cloud = _merge_clouds(
-            base.cloud, new_cloud, grid, (cfg.band_low, cfg.band_high), cfg.cloud_voxel
-        )
+        band = (cfg.band_low, cfg.band_high)
+        if self.limit is not None:
+            grid, added, cleared = _limited(grid, base.grid, self.limit)
+            cloud = _merge_limited(
+                base.cloud, new_cloud, base.grid, added, cleared, band, cfg.cloud_voxel
+            )
+        else:
+            cloud = _merge_clouds(base.cloud, new_cloud, grid, band, cfg.cloud_voxel)
         trajectory = np.concatenate(
             [
                 np.asarray(base.trajectory, np.float32).reshape(-1, 3),
@@ -523,6 +554,62 @@ def _merge_clouds(
     if not parts:
         return np.zeros((0, 3), np.float32)
     return voxel_downsample(np.concatenate(parts), voxel)
+
+
+def _limited(
+    grid: OccupancyGrid, prior: OccupancyGrid, limit: MapChanges
+) -> tuple[OccupancyGrid, np.ndarray, np.ndarray]:
+    """The saved grid with only the changes ``limit`` allows from ``grid``.
+
+    ``grid`` is an update's grid, which covers at least the saved one on the
+    same cells. Returns the limited grid (the saved grid's size) and the
+    cells it added and cleared.
+    """
+    r0 = int(round((prior.origin_y - grid.origin_y) / prior.resolution))
+    c0 = int(round((prior.origin_x - grid.origin_x) / prior.resolution))
+    h, w = prior.shape
+    new = grid.data[r0 : r0 + h, c0 : c0 + w]
+    old = prior.data
+    added = np.asarray(limit.add, bool) & (new == OCCUPIED) & (old != OCCUPIED)
+    cleared = np.asarray(limit.remove, bool) & (new == FREE) & (old == OCCUPIED)
+    data = old.copy()
+    data[added] = OCCUPIED
+    data[cleared] = FREE
+    out = OccupancyGrid(data, prior.resolution, prior.origin_x, prior.origin_y)
+    return out, added, cleared
+
+
+def _merge_limited(
+    old: np.ndarray,
+    new: np.ndarray,
+    grid: OccupancyGrid,
+    added: np.ndarray,
+    cleared: np.ndarray,
+    band: tuple[float, float],
+    voxel: float,
+) -> np.ndarray:
+    """The old cloud without its obstacle points in ``cleared`` cells, plus
+    the new cloud's points above the floor in ``added`` cells."""
+
+    def in_cells(pts: np.ndarray, cells: np.ndarray) -> np.ndarray:
+        r, c = grid.to_cell(pts[:, 0], pts[:, 1])
+        ok = grid.inside(r, c)
+        out = np.zeros(len(pts), bool)
+        out[ok] = cells[r[ok], c[ok]]
+        return out
+
+    old = np.asarray(old, np.float64).reshape(-1, 3)
+    new = np.asarray(new, np.float64).reshape(-1, 3)
+    if len(old) and cleared.any():
+        z = old[:, 2]
+        old = old[~((z >= band[0]) & (z <= band[1]) & in_cells(old, cleared))]
+    if len(new) and added.any():
+        new = new[(new[:, 2] >= band[0]) & in_cells(new, added)]
+    else:
+        new = new[:0]
+    if not len(new):
+        return old.astype(np.float32)
+    return voxel_downsample(np.concatenate([old, new]), voxel)
 
 
 def anchor_keyframes(base: Map) -> list[Keyframe]:

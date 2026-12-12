@@ -116,13 +116,20 @@ class LocalizerConfig:
 
 @dataclass
 class Fix:
-    """The localizer's answer for one frame."""
+    """The localizer's answer for one frame.
+
+    ``residual`` and ``residual_yaw`` (m, rad) are how far this scan's own
+    match against the map lies from ``pose``, the smoothed pose. They are
+    None when the frame wasn't matched against the map.
+    """
 
     stamp: float
     pose: np.ndarray  # T_map_base
     state: str
     match_ratio: float
     odometry: OdometryResult
+    residual: float | None = None
+    residual_yaw: float | None = None
 
     @property
     def pose2d(self) -> Pose2D:
@@ -138,20 +145,10 @@ class Localizer:
         odometry: OdometryConfig | None = None,
     ) -> None:
         self.sg = _gicp()
-        self.map = nav_map
         self.config = config or LocalizerConfig()
         self.odometry = LidarOdometry(t_base_lidar, odometry)
-        cloud = nav_map.cloud.astype(np.float64)
-        self.target, self.tree = self.sg.preprocess_points(
-            cloud,
-            downsampling_resolution=self.config.map_voxel,
-            num_neighbors=10,
-            num_threads=self.config.threads,
-        )
-        # Wall-height map points, for scoring a match (see LocalizerConfig).
-        band = cloud[(cloud[:, 2] > 0.3) & (cloud[:, 2] < 2.0)]
-        self._band = band if len(band) else cloud
-        self._structure = cKDTree(self._band)
+        self._field: tuple[np.ndarray, np.ndarray, float, float] | None = None
+        self.use_map(self.prepare_map(nav_map))
         self.t_map_odom = np.eye(4)
         self.state = INITIALIZING
         self._poor = 0
@@ -161,7 +158,34 @@ class Localizer:
         self._recent: deque[tuple[np.ndarray, np.ndarray]] = deque(
             maxlen=max(self.config.init_frames, 1)
         )
-        self._field: tuple[np.ndarray, np.ndarray, float, float] | None = None
+
+    # -- the map -------------------------------------------------------
+
+    def prepare_map(self, nav_map: Map) -> MapIndex:
+        """Everything matching needs from ``nav_map``. Safe on any thread."""
+        cloud = nav_map.cloud.astype(np.float64)
+        target, tree = self.sg.preprocess_points(
+            cloud,
+            downsampling_resolution=self.config.map_voxel,
+            num_neighbors=10,
+            num_threads=self.config.threads,
+        )
+        # Wall-height map points, for scoring a match (see LocalizerConfig).
+        band = cloud[(cloud[:, 2] > 0.3) & (cloud[:, 2] < 2.0)]
+        band = band if len(band) else cloud
+        return MapIndex(nav_map, target, tree, band, cKDTree(band))
+
+    def use_map(self, index: MapIndex) -> None:
+        """Localize on another version of the map from the next frame on.
+
+        The new map must share the old one's frame (an update of it): the
+        pose carries on as it was, with no jump. Call it on the thread that
+        calls :meth:`update`; :meth:`prepare_map` does the slow part anywhere.
+        """
+        self.map = index.map
+        self.target, self.tree = index.target, index.tree
+        self._band, self._structure = index.band, index.structure
+        self._field = None
 
     @property
     def scans(self) -> int:
@@ -458,9 +482,11 @@ class Localizer:
         self._frames += 1
         predicted = self.t_map_odom @ odo.pose
         ratio = self.last.match_ratio if self.last else 0.0
+        matched: np.ndarray | None = None
         if self._frames % max(cfg.every, 1) == 0 and len(odo.points) >= 100:
             source = self._source(odo.points)
             t, _, converged = self.match(source, predicted)
+            matched = t if converged else None
             ratio = self.score(t, odo.points)
             jump = np.linalg.norm(t[:2, 3] - predicted[:2, 3])
             if converged and ratio >= cfg.lost_ratio and jump < 1.0:
@@ -478,7 +504,12 @@ class Localizer:
                 self._poor += 1
                 if self._poor >= cfg.lost_frames:
                     self.state = LOST
-        fix = Fix(odo.stamp, self.t_map_odom @ odo.pose, self.state, ratio, odo)
+        pose = self.t_map_odom @ odo.pose
+        fix = Fix(odo.stamp, pose, self.state, ratio, odo)
+        if matched is not None:
+            gap = inverse(pose) @ matched
+            fix.residual = float(np.hypot(gap[0, 3], gap[1, 3]))
+            fix.residual_yaw = float(abs(math.atan2(gap[1, 0], gap[0, 0])))
         self.last = fix
         return fix
 
@@ -513,6 +544,17 @@ def wall_scores(
     kernel = np.zeros((2 * reach + 1, 2 * reach + 1), np.float32)
     np.add.at(kernel, (iy[keep] + reach, ix[keep] + reach), 1.0)
     return correlate(field, kernel, mode="same", method="fft")
+
+
+@dataclass
+class MapIndex:
+    """A map ready to match against (see :meth:`Localizer.prepare_map`)."""
+
+    map: Map
+    target: object
+    tree: object
+    band: np.ndarray
+    structure: cKDTree
 
 
 # -- remembering where the robot was -----------------------------------------

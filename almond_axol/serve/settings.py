@@ -205,6 +205,8 @@ SECTIONS: tuple[Section, ...] = (
     Section(key="mantis", label="Mantis"),
     Section(key="recording", label="Recording"),
     Section(key="system", label="System"),
+    # -- read by the control panel and nav.run themselves, not by an op ------
+    Section(key="nav", label="Navigation"),
 )
 
 _SECTIONS_BY_KEY: dict[str, Section] = {s.key: s for s in SECTIONS}
@@ -239,7 +241,8 @@ class SettingDef:
     describes what actually happens when the config default is ``None``
     (e.g. "the LeRobot cache dir", "inference runs locally") — shown as the
     placeholder instead of an unhelpful "unset"; a callable is resolved on
-    the serve host.
+    the serve host. ``default`` is the value of a setting no op config
+    declares (one the panel or a command reads itself).
     """
 
     key: str
@@ -250,6 +253,7 @@ class SettingDef:
     options: tuple[str, ...] | None = None
     ui: dict[str, Any] = field(default_factory=dict)
     effective_default: "str | Callable[[], str] | None" = None
+    default: Any = None
 
 
 @dataclass(frozen=True)
@@ -1359,6 +1363,28 @@ SETTINGS: tuple[SettingCategory, ...] = (
         ),
     ),
     SettingCategory(
+        key="navigation",
+        label="Navigation",
+        description="Driving Axol on Jelly to waypoints on a saved lidar map.",
+        settings=(
+            SettingDef(
+                key="nav.map_upkeep",
+                label="Keep maps up to date",
+                type="boolean",
+                help=(
+                    "Update a saved map with lasting changes the robot sees while it "
+                    "drives on the map, such as moved furniture. A change is saved "
+                    "only after the robot sees it on 3 separate visits over at least "
+                    "10 minutes. The map's last 5 versions are kept, so you can undo "
+                    "a change."
+                ),
+                # Read by the control panel's map and by nav.run, not an op.
+                targets={},
+                default=False,
+            ),
+        ),
+    ),
+    SettingCategory(
         key="system",
         label="System",
         description="Logging and diagnostics.",
@@ -1672,7 +1698,7 @@ def settings_schema() -> list[dict[str, Any]]:
                 for op in (*_OPS, "diag.lift-cycle")
                 if (keys := targets_for(s.key, op))
             }
-            default: Any = None
+            default: Any = s.default
             for op, keys in targets.items():
                 leaf = defaults.get(op, {}).get(keys[0])
                 if leaf is not None:

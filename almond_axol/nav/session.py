@@ -26,6 +26,15 @@ If localization or the lidar stalls, it sends one stop and then nothing, so
 Jelly's own command timeout stops the wheels. That keeps the rule
 :meth:`almond_axol.robot.jelly.Jelly.set_command` sets: never re-send a stale
 command.
+
+With a :class:`~.upkeep.MapUpkeep` (``upkeep=``), each fix also feeds the map's
+change evidence. Once the robot has been parked, not driving to a goal, for
+:attr:`~.upkeep.UpkeepConfig.apply_when_still` s and confirmed changes wait,
+a thread builds and saves the updated map. The next fix while no goal is set
+switches the localizer, planner and wall field to it, with no pose jump: the
+map frame is the same. :meth:`NavSession.finish_map_upkeep` applies what is
+left at the end of a session, and :meth:`NavSession.undo_map_change` puts the
+previous version back.
 """
 
 from __future__ import annotations
@@ -35,7 +44,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
@@ -56,7 +65,14 @@ from .safety import (
 )
 from .waypoints import NavWaypoints
 
+if TYPE_CHECKING:
+    from .upkeep import MapUpkeep
+
 _logger = logging.getLogger(__name__)
+
+# Seconds between checks for map changes to apply, and between tries.
+_UPKEEP_CHECK = 5.0
+_UPKEEP_RETRY = 60.0
 
 IDLE = "idle"
 LOCALIZING = "localizing"
@@ -128,6 +144,8 @@ class NavStatus:
     # Map-frame point that stopped it, and seconds it has waited, while blocked.
     blocked_at: tuple[float, float] | None = None
     waited: float | None = None
+    # Keeping the map up to date (see NavSession.map_upkeep_status), or None.
+    map_upkeep: dict | None = None
 
 
 @dataclass
@@ -219,6 +237,7 @@ class NavSession:
         config: NavConfig | None = None,
         initial_pose: Pose2D | None = None,
         localizer: Localizer | None = None,
+        upkeep: MapUpkeep | None = None,
     ) -> None:
         self.config = config or NavConfig()
         self.map = nav_map
@@ -268,6 +287,20 @@ class NavSession:
         self._saved_pose_at = 0.0
         self._pending_pose: Pose2D | None = None
         self.last_points: np.ndarray | None = None  # latest scan, map frame
+
+        # Keeping the map up to date (see the module docs).
+        self.upkeep = upkeep
+        #: Ticks each time the session switches to another version of the map.
+        self.map_version = 0
+        # A new version of the map, ready to switch to: (map, localizer's
+        # index, planner, wall field).
+        self._map_swap: tuple | None = None
+        self._upkeep_thread: threading.Thread | None = None
+        self._upkeep_checked = -math.inf
+        self._upkeep_tried = -math.inf
+        self._upkeep_error: str | None = None
+        # Where the robot has stood still since when: (pose, now).
+        self._still: tuple[Pose2D, float] | None = None
 
         self._halt = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -599,6 +632,8 @@ class NavSession:
             # Set by the operator while someone else localizes (the panel's
             # live map, on its thread): the next fix starts from it.
             self._apply_pose(pending)
+        if self._map_swap is not None:
+            self._take_map_swap()
         pose = fix.pose2d
         points_base = fix.odometry.points.astype(np.float64)
         points_map = transform_points(fix.pose, points_base)
@@ -617,6 +652,8 @@ class NavSession:
         level[:, 2] = heights
         level_base = points_base.copy()
         level_base[:, 2] = heights
+        if self.upkeep is not None:
+            self._keep_map(fix, heights, lidar_height, now)
         with self._lock:
             if self.state == LOCALIZING:
                 self.state = IDLE if fix.state == OK else NOT_LOCALIZED
@@ -842,6 +879,199 @@ class NavSession:
             # No way around yet: keep waiting on the current route.
             self.message = waiting
 
+    # -- keeping the map up to date ------------------------------------------
+
+    def _keep_map(
+        self, fix: Fix, heights: np.ndarray, lidar_height: float, now: float
+    ) -> None:
+        """Feed the fix to the map's upkeep, and apply confirmed changes once
+        the robot is parked and not driving to a goal (see the module docs)."""
+        up = self.upkeep
+        assert up is not None
+        try:
+            up.offer(fix, heights, lidar_height)
+        except Exception:  # noqa: BLE001 - upkeep must never stop navigation
+            _logger.exception("map upkeep failed on a scan")
+            return
+        pose = fix.pose2d
+        still = self._still
+        if (
+            still is None
+            or math.hypot(pose.x - still[0].x, pose.y - still[0].y) > 0.05
+            or abs(pose.heading_error_to(still[0])) > math.radians(2.0)
+        ):
+            self._still = (pose, now)
+            return
+        if (
+            now - still[1] < up.config.apply_when_still
+            or now - self._upkeep_checked < _UPKEEP_CHECK
+            or now - self._upkeep_tried < _UPKEEP_RETRY
+            or fix.state != OK
+            or self._goal is not None
+            or self.state not in (IDLE, ARRIVED, STOPPED)
+            or self._map_swap is not None
+            or self.upkeep_busy
+        ):
+            return
+        self._upkeep_checked = now
+        if not up.ready():
+            return
+        self._upkeep_tried = now
+        self._run_upkeep(self._apply_map_changes)
+
+    @property
+    def upkeep_busy(self) -> bool:
+        """Whether a map update or restore is running."""
+        thread = self._upkeep_thread
+        return thread is not None and thread.is_alive()
+
+    def _run_upkeep(self, work) -> None:  # noqa: ANN001 - Callable[[], None]
+        self._upkeep_thread = threading.Thread(
+            target=work, name="nav-map-upkeep", daemon=True
+        )
+        self._upkeep_thread.start()
+
+    def _apply_map_changes(self, switch: bool = True) -> dict | None:
+        """Build, save and (with ``switch``) switch to the updated map. Runs
+        off the localizer's thread. Returns what changed, or None."""
+        up = self.upkeep
+        assert up is not None
+        try:
+            result = up.build()
+            if result is None:
+                return None
+            prepared = self._prepare(result.map) if switch else None
+            up.commit(result)
+        except Exception as exc:  # noqa: BLE001 - reported, navigation goes on
+            _logger.exception("map upkeep: updating the map failed")
+            self._upkeep_error = f"The map wasn't updated: {exc}"
+            return None
+        self._upkeep_error = None
+        if prepared is not None:
+            with self._lock:
+                self._map_swap = prepared
+        return {"added": result.added, "removed": result.removed}
+
+    def _prepare(self, nav_map: Map) -> tuple:
+        """What switching to ``nav_map`` needs, made off the localizer's thread."""
+        return (
+            nav_map,
+            self.localizer.prepare_map(nav_map),
+            Planner(nav_map.grid, self.config.planner),
+            WallField(nav_map.grid),
+        )
+
+    def _take_map_swap(self) -> None:
+        """Switch to the new version of the map, once no goal is set.
+
+        Runs on the localizer's thread. The map frame is the same, so the
+        pose carries on without a jump.
+        """
+        with self._lock:
+            swap = self._map_swap
+            if swap is None or self._goal is not None:
+                return
+            self._map_swap = None
+            nav_map, index, planner, walls = swap
+            self.localizer.use_map(index)
+            self.map = nav_map
+            if planner.layer_shape == self.planner.layer_shape:
+                if self.obstacles.confirmed.any():
+                    planner.set_layer(self.obstacles.confirmed)
+            else:
+                self.obstacles = ObstacleLayer(
+                    planner.layer_shape,
+                    planner.origin,
+                    planner.layer_res,
+                    self.config.obstacles,
+                )
+                self._layer_pushed = -1
+            self.planner = planner
+            self.walls = walls
+            self.map_version += 1
+        _logger.info("navigating on the updated map %s", nav_map.name)
+
+    def finish_map_upkeep(self, wait: bool = True) -> dict | None:
+        """End the session's map upkeep: count the visits in progress, save
+        the evidence and apply confirmed changes.
+
+        With ``wait``, returns what changed (``{"added", "removed"}`` map
+        cells) or None. Without it, the update runs on a thread.
+        """
+        up = self.upkeep
+        if up is None:
+            return None
+        if not wait:
+            threading.Thread(
+                target=self.finish_map_upkeep, name="nav-map-upkeep-end", daemon=True
+            ).start()
+            return None
+        thread = self._upkeep_thread
+        if thread is not None and thread.is_alive():
+            thread.join()
+        try:
+            up.finish()
+            if not up.ready():
+                return None
+        except Exception:  # noqa: BLE001 - the session is ending anyway
+            _logger.exception("map upkeep: finishing failed")
+            return None
+        return self._apply_map_changes(switch=False)
+
+    def undo_map_change(self) -> None:
+        """Put back the version of the map from before the newest automatic
+        change, and switch to it. Runs on a thread.
+
+        Raises ``RuntimeError`` (a message for the operator) when there is
+        nothing to undo or the robot is driving.
+        """
+        from .upkeep import last_change, undo_last_change
+
+        up = self.upkeep
+        name = self.map.name
+        if up is None or not name:
+            raise RuntimeError("This map isn't kept up to date automatically.")
+        if self.navigating:
+            raise RuntimeError("Stop the robot first, then undo the map change.")
+        if self.upkeep_busy or self._map_swap is not None:
+            raise RuntimeError("The map is being updated. Try again in a moment.")
+        last = last_change(name)
+        if last is None or not last.get("canUndo"):
+            raise RuntimeError("There is no map change to undo.")
+
+        def work() -> None:
+            try:
+                undo_last_change(name)
+                restored = Map.load(name)
+                prepared = self._prepare(restored)
+                up.use_map(restored)
+            except Exception as exc:  # noqa: BLE001 - reported to the operator
+                _logger.exception("undoing the map change failed")
+                self._upkeep_error = f"The map change wasn't undone: {exc}"
+                return
+            self._upkeep_error = None
+            with self._lock:
+                self._map_swap = prepared
+
+        self._run_upkeep(work)
+
+    def map_upkeep_status(self) -> dict | None:
+        """Keeping the map up to date, for the operator, or None when off::
+
+            {"recording": bool, "pending": {"added", "removed"},
+             "last": None | {"time", "kind", "added", "removed", "canUndo"},
+             "busy": bool, "error": str | None}
+
+        ``pending`` counts cells confirmed but not applied yet.
+        """
+        up = self.upkeep
+        if up is None:
+            return None
+        out = up.status()
+        out["busy"] = self.upkeep_busy or self._map_swap is not None
+        out["error"] = self._upkeep_error
+        return out
+
     # -- driving -----------------------------------------------------------
 
     @property
@@ -902,6 +1132,7 @@ class NavSession:
                 eta=eta,
                 blocked_at=self._blocked_at,
                 waited=self._waited,
+                map_upkeep=self.map_upkeep_status(),
             )
 
     # -- threads -------------------------------------------------------------
