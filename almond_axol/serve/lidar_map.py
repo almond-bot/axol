@@ -14,7 +14,10 @@ it in, in one of two ways:
 - **update** (``source="office", update=True``): finds the robot on the
   saved map, then maps on from there in the saved map's frame, like a live
   map. :meth:`LiveMap.save` saves the saved map with the new drive added
-  (see :class:`~almond_axol.nav.mapping.MapBuilder`'s ``base``).
+  (see :class:`~almond_axol.nav.mapping.MapBuilder`'s ``base``). It runs a
+  ``NavSession`` on the saved map too, fed with the update's own poses, so
+  the robot can drive to goals and tour the map (:attr:`LiveMap.tour`, see
+  :mod:`almond_axol.nav.tour`) while it updates.
 
 The map is kept as a set of occupied voxels (:data:`VOXEL` apart), so the
 panel only needs the voxels that are new since the last update. Viewers get
@@ -94,6 +97,19 @@ def _yaw(pose: np.ndarray) -> float:
     return math.atan2(pose[1, 0], pose[0, 0])
 
 
+def _update_navigator(nav_map: Any, t_base_lidar: np.ndarray, localizer: Any) -> Any:
+    """Navigation while updating a saved map: on the saved map, without
+    keeping it up to date (the update saves it)."""
+    from ..nav.session import NavConfig, NavSession
+
+    return NavSession(
+        nav_map,
+        t_base_lidar,
+        localizer=localizer,
+        config=NavConfig(stop_when_lost=True),
+    )
+
+
 def _navigator(nav_map: Any, t_base_lidar: np.ndarray, localizer: Any) -> Any:
     """Navigation on a saved map, fed by the live map's own localizer.
 
@@ -128,8 +144,8 @@ class LiveMap:
         builder: Builds the navigation map a live map can save (tests swap
             it). An update calls it with ``base=`` the saved map.
         navigator: Builds the navigation for a saved map from ``(map, mount,
-            localizer)``. Defaults to a ``NavSession`` when the map and
-            localizer are the real ones, else none.
+            localizer)``, for an update too. Defaults to a ``NavSession``
+            when the map and localizer are the real ones, else none.
         guess: On a saved map, where to look for the robot first (a
             ``Pose2D``), such as where :func:`~almond_axol.nav.localization.find_map`
             found it. Default: where it was last localized on the map.
@@ -160,6 +176,9 @@ class LiveMap:
         )
         self.updating = bool(update and source is not None)
         self.nav: Any = None
+        # A tour of the saved map while updating it (see .nav_api), stepped
+        # after each fix navigation follows.
+        self.tour: Any = None
         self.voxel = voxel
         self.max_voxels = max_voxels
         self.pose: np.ndarray | None = None
@@ -207,7 +226,7 @@ class LiveMap:
             self._builder = builder()
         else:
             if navigator is None and load_map is None and localizer is None:
-                navigator = _navigator
+                navigator = _update_navigator if self.updating else _navigator
             if load_map is None:
                 from ..nav.mapping import Map
 
@@ -230,7 +249,7 @@ class LiveMap:
                 self._base_map = nav_map
                 self._make_odometry = odometry
                 self._make_builder = builder
-            elif navigator is not None:
+            if navigator is not None:
                 self.nav = navigator(nav_map, t_base_lidar, self._localizer)
             self._add(np.asarray(nav_map.cloud, np.float64))
 
@@ -291,8 +310,10 @@ class LiveMap:
                 self._map_on(frame, imu, start=pose)
                 pose = self._mapped_pose
         else:
-            self._map_on(frame, imu)
+            result = self._map_on(frame, imu)
             pose = self._mapped_pose
+            if self.updating and self.nav is not None:
+                self._follow(self._update_fix(result, pose))
         self._track(pose)
 
     def _map_on(
@@ -300,8 +321,9 @@ class LiveMap:
         frame: LidarFrame,
         imu: list[ImuSample] | None,
         start: np.ndarray | None = None,
-    ) -> None:
-        """Odometry on one frame, added to the map being built."""
+    ) -> Any:
+        """Odometry on one frame, added to the map being built. Returns the
+        odometry's result."""
         result = self._odometry.update(frame, imu)
         pose = np.asarray(result.pose, float)
         self.odom_pose = pose
@@ -322,6 +344,44 @@ class LiveMap:
             pts = np.asarray(result.points, np.float64)
             self._add(pts @ pose[:3, :3].T + pose[:3, 3])
         self._mapped_pose = pose
+        return result
+
+    @staticmethod
+    def _update_fix(result: Any, pose: np.ndarray) -> Any:
+        """The update's pose on the saved map, as a fix for navigation.
+
+        The update tracks the robot with odometry from where it was found,
+        in the saved map's frame, so navigation plans on the saved map.
+        """
+        from ..nav.localization import OK, WEAK, Fix
+
+        converged = bool(getattr(result, "converged", True))
+        return Fix(
+            float(getattr(result, "stamp", 0.0)),
+            np.asarray(pose, float),
+            OK if converged else WEAK,
+            float(getattr(result, "inlier_ratio", 1.0)),
+            result,
+        )
+
+    def _follow(self, fix: Any) -> None:
+        """Hand one fix to navigation, then step the tour."""
+        try:
+            self.nav.follow(fix)
+        except Exception as exc:  # noqa: BLE001 - keep mapping, stop driving
+            logging.getLogger(__name__).exception("navigation step failed")
+            if self.tour is not None:
+                self.tour.stop(f"Navigation stopped: {exc}")
+            self.nav.cancel(f"Navigation stopped: {exc}")
+            return
+        tour = self.tour
+        if tour is None:
+            return
+        try:
+            tour.step()
+        except Exception as exc:  # noqa: BLE001 - keep mapping, stop the tour
+            logging.getLogger(__name__).exception("map tour step failed")
+            tour.stop(f"The tour stopped: {exc}")
 
     def _localize(self, frame: LidarFrame, imu: list[ImuSample] | None) -> np.ndarray:
         from ..nav.geometry import pose2d
@@ -351,11 +411,7 @@ class LiveMap:
         self.state = fix.state
         self.match = float(fix.match_ratio)
         if self.nav is not None:
-            try:
-                self.nav.follow(fix)
-            except Exception as exc:  # noqa: BLE001 - keep localizing, stop driving
-                logging.getLogger(__name__).exception("navigation step failed")
-                self.nav.cancel(f"Navigation stopped: {exc}")
+            self._follow(fix)
             self._redraw_if_changed()
         return fix.pose
 
@@ -379,7 +435,10 @@ class LiveMap:
         return redrawn
 
     def close(self) -> None:
-        """The map is no longer used: finish keeping it up to date."""
+        """The map is no longer used: end a tour and finish keeping the map
+        up to date."""
+        if self.tour is not None:
+            self.tour.stop("Tour stopped: the map changed.")
         finish = getattr(self.nav, "finish_map_upkeep", None)
         if finish is None:
             return

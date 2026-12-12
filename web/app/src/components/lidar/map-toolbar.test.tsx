@@ -3,6 +3,8 @@ import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { type LidarMapStatus, type MapSave } from "@/lib/lidar-map"
+import { type NavStatus, type NavTour } from "@/lib/nav-protocol"
+import { IDLE_NAV } from "@/lib/nav-ui"
 import { MapToolbar } from "./map-toolbar"
 
 let container: HTMLDivElement
@@ -97,7 +99,7 @@ describe("MapToolbar", () => {
   it("updates a saved map and saves it under its own name", async () => {
     const send = await render({ ...status(), source: "office", state: "ok", canSave: false })
     await act(async () => button("Update map")!.click())
-    expect(send).toHaveBeenCalledWith({ type: "update-map", update: true })
+    expect(send).toHaveBeenCalledWith({ type: "update-map", update: true, tour: true })
 
     const updating = { ...status(), source: "office", updating: true, state: "updating" as const }
     await render(updating, send)
@@ -144,6 +146,87 @@ describe("MapToolbar", () => {
     })
     await act(async () => button("Cancel update")!.click())
     expect(send).toHaveBeenCalledWith({ type: "update-map", update: false })
+  })
+
+  describe("the tour of a map being updated", () => {
+    const tour = (t: Partial<NavTour>): NavTour => ({
+      state: "driving",
+      message: "",
+      total: 4,
+      done: 1,
+      skipped: 0,
+      next: 1,
+      viewpoints: [],
+      notes: [],
+      coverage: 0.97,
+      ...t,
+    })
+    const updating = (nav: Partial<NavStatus> | null): LidarMapStatus => ({
+      ...status(),
+      source: "office",
+      updating: true,
+      state: "updating",
+      nav: nav === null ? null : { ...IDLE_NAV, state: "driving", ...nav },
+    })
+    const panel = () => container.querySelector('[data-testid="map-tour"]')?.textContent ?? ""
+
+    it("shows progress and stops the tour", async () => {
+      const send = await render(updating({ tour: tour({}) }))
+      expect(panel()).toContain("Touring the map: viewpoint 2 of 4")
+      expect(panel()).toContain("1 visited")
+      const bar = container.querySelector('[role="progressbar"]')!
+      expect(bar.getAttribute("aria-valuenow")).toBe("25")
+      await act(async () => button("Stop tour")!.click())
+      expect(send).toHaveBeenCalledWith({ type: "nav-tour-stop" })
+      // Something in the way: it says so.
+      await render(
+        updating({
+          state: "blocked",
+          message: "Something is in the way. Waiting (4 s).",
+          tour: tour({ skipped: 1, notes: ["Skipped viewpoint 2: the robot can't reach it."] }),
+        }),
+        send
+      )
+      expect(panel()).toContain("Something is in the way. Waiting (4 s).")
+      expect(panel()).toContain("Skipped viewpoint 2: the robot can't reach it.")
+    })
+
+    it("prompts to save when the tour is done", async () => {
+      await render(updating({ tour: tour({ state: "done", done: 3, skipped: 1, next: null }) }))
+      expect(panel()).toContain("Tour done. Visited 3 of 4 viewpoints.")
+      expect(panel()).toContain("Press Save map to keep the changes.")
+      expect(button("Stop tour")).toBeUndefined()
+      expect(button("Start tour")).toBeUndefined()
+      expect(button("Save map")).toBeDefined()
+    })
+
+    it("says why the tour didn't start and offers it again", async () => {
+      const send = await render(
+        updating({
+          tour: tour({ state: "unavailable", message: "Start Teleop so the robot can drive." }),
+        })
+      )
+      expect(panel()).toContain("The tour didn't start. Start Teleop so the robot can drive.")
+      expect(panel()).toContain("Drive Jelly by hand past what changed, then press Save map.")
+      await act(async () => button("Start tour")!.click())
+      expect(send).toHaveBeenCalledWith({ type: "nav-tour-start" })
+
+      await render(updating({ tour: tour({ state: "stopped", message: "Tour stopped." }) }), send)
+      expect(panel()).toContain("Tour stopped.")
+      expect(button("Start tour")).toBeDefined()
+
+      await render(updating({ tour: tour({ state: "waiting" }) }), send)
+      expect(panel()).toContain("Finding the robot on the map.")
+      expect(button("Stop tour")).toBeDefined()
+    })
+
+    it("offers a tour when none runs, and none on a robot that can't tour", async () => {
+      await render(updating({ tour: null }))
+      expect(panel()).toContain("Press Start tour")
+      expect(button("Start tour")).toBeDefined()
+      await render(updating(null))
+      expect(container.querySelector('[data-testid="map-tour"]')).toBeNull()
+    })
   })
 
   it("deletes a saved map after the operator confirms", async () => {

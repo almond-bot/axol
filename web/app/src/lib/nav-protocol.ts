@@ -34,6 +34,9 @@ export type NavCommand =
   | { type: "nav-undo-map-change" }
   | { type: "nav-stop" }
   | { type: "nav-retry" }
+  // While a saved map is updated: drive a tour of it, or stop the tour.
+  | { type: "nav-tour-start" }
+  | { type: "nav-tour-stop" }
 
 /** A named place on a saved map, in metres and radians in the map frame. */
 export interface NavWaypoint {
@@ -43,7 +46,10 @@ export interface NavWaypoint {
   yaw: number
 }
 
-/** One stop of the route being driven: a waypoint (`name`) or a picked point (null). */
+/**
+ * One stop of the route being driven: a waypoint (`name`), a tour's
+ * viewpoint ("viewpoint 3") or a picked point (null).
+ */
 export interface NavRouteStop {
   name: string | null
   x: number
@@ -82,6 +88,38 @@ export interface NavMapUpkeep {
   error: string | null
 }
 
+/** A place the tour stops so the lidar sees more of the map. */
+export interface NavTourViewpoint {
+  x: number
+  y: number
+  /** `todo`, `done` (visited) or `skipped` (couldn't get there). */
+  state: "todo" | "done" | "skipped"
+}
+
+/**
+ * A tour of the saved map while it is updated (server: `MapTour` in
+ * `almond_axol/nav/tour.py`).
+ */
+export interface NavTour {
+  /**
+   * `waiting` (finding the robot on the map), `planning`, `driving`,
+   * `done`, `stopped`, or `unavailable` (it couldn't start: `message` says why).
+   */
+  state: "waiting" | "planning" | "driving" | "done" | "stopped" | "unavailable"
+  message: string
+  total: number
+  done: number
+  skipped: number
+  /** Index of the viewpoint it is going to, while driving. */
+  next: number | null
+  /** In driving order, map frame. */
+  viewpoints: NavTourViewpoint[]
+  /** The latest skipped viewpoints, for the operator. */
+  notes: string[]
+  /** Share of the map the viewpoints see (0-1), once planned. */
+  coverage: number | null
+}
+
 /**
  * Driving to goals on a saved map: the status's `map.nav` (server:
  * `NavApi.status`).
@@ -118,6 +156,8 @@ export interface NavStatus {
   localization: NavLocalization
   /** Keeping the map up to date, or null (off, or an older robot). */
   mapUpkeep?: NavMapUpkeep | null
+  /** A tour of the map being updated, or null. */
+  tour?: NavTour | null
 }
 
 /** The reply to a `nav-preview`, sent only to the viewer that asked. */
@@ -160,6 +200,47 @@ function flatPath(raw: unknown): number[] {
     }
   }
   return path
+}
+
+const TOUR_STATES = new Set<NavTour["state"]>([
+  "waiting",
+  "planning",
+  "driving",
+  "done",
+  "stopped",
+  "unavailable",
+])
+const VIEWPOINT_STATES = new Set<NavTourViewpoint["state"]>(["todo", "done", "skipped"])
+
+/** The tour from the status, or null without one. */
+export function parseTour(raw: unknown): NavTour | null {
+  if (!raw || typeof raw !== "object") return null
+  const t = raw as Record<string, unknown>
+  if (!TOUR_STATES.has(t.state as NavTour["state"])) return null
+  const count = (v: unknown) => (finite(v) && v >= 0 ? Math.floor(v) : 0)
+  const viewpoints: NavTourViewpoint[] = []
+  if (Array.isArray(t.viewpoints)) {
+    for (const v of t.viewpoints) {
+      if (!v || typeof v !== "object") continue
+      const { x, y, state } = v as Record<string, unknown>
+      if (!finite(x) || !finite(y)) continue
+      const mark = VIEWPOINT_STATES.has(state as NavTourViewpoint["state"])
+        ? (state as NavTourViewpoint["state"])
+        : "todo"
+      viewpoints.push({ x, y, state: mark })
+    }
+  }
+  return {
+    state: t.state as NavTour["state"],
+    message: typeof t.message === "string" ? t.message : "",
+    total: count(t.total),
+    done: count(t.done),
+    skipped: count(t.skipped),
+    next: finite(t.next) && t.next >= 0 ? Math.floor(t.next) : null,
+    viewpoints,
+    notes: Array.isArray(t.notes) ? t.notes.filter((n): n is string => typeof n === "string") : [],
+    coverage: finite(t.coverage) ? t.coverage : null,
+  }
 }
 
 const LOCALIZATION_STATES = new Set<NavLocalization["state"]>(["ok", "searching", "lost"])
@@ -225,6 +306,7 @@ export function parseNavStatus(raw: unknown): NavStatus | null {
         : null,
     waited: finite(n.waited) ? n.waited : null,
     localization: parseLocalization(n.localization, state),
+    tour: parseTour(n.tour),
   }
 }
 

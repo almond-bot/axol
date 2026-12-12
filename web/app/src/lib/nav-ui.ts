@@ -196,3 +196,100 @@ export function navSetupHint(status: {
     return "To save the map you're making, drive slowly through every area, then press Save map."
   return "No saved map yet? Press Reset map where the map should start, drive slowly around the space, then press Save map."
 }
+
+/** What the tour panel shows while a saved map is updated (Update map). */
+export interface TourView {
+  title: string
+  detail: string | null
+  tone: Tone
+  /** Show a spinner: finding the robot, or planning. */
+  busy: boolean
+  /** The button to offer: Stop tour, Start tour, or none. */
+  action: "stop" | "start" | null
+  /** Share of the viewpoints dealt with (0 to 1), while driving or done. */
+  progress: number | null
+}
+
+const BY_HAND = "Drive Jelly by hand past what changed, then press Save map."
+
+/**
+ * The tour of a map being updated, in plain words. `nav` is the drive's
+ * status: its `tour`, and its message while something is in the way.
+ */
+export function tourView(nav: NavStatus): TourView {
+  const tour = nav.tour ?? null
+  if (!tour)
+    return {
+      title: "Press Start tour to let the robot drive around the map.",
+      detail: "Or drive Jelly by hand past what changed, then press Save map.",
+      tone: "ok",
+      busy: false,
+      action: "start",
+      progress: null,
+    }
+  const handled = tour.done + tour.skipped
+  switch (tour.state) {
+    case "waiting":
+      return {
+        title: "Finding the robot on the map. The tour starts once it is found.",
+        detail: null,
+        tone: "wait",
+        busy: true,
+        action: "stop",
+        progress: null,
+      }
+    case "planning":
+      return {
+        title: "Planning a tour that covers the map.",
+        detail: null,
+        tone: "wait",
+        busy: true,
+        action: "stop",
+        progress: null,
+      }
+    case "driving": {
+      const at = Math.min(tour.next === null ? handled + 1 : tour.next + 1, tour.total)
+      const counts =
+        tour.skipped > 0 ? `${tour.done} visited, ${tour.skipped} skipped` : `${tour.done} visited`
+      const blocked = nav.state === "blocked"
+      return {
+        title: `Touring the map: viewpoint ${at} of ${tour.total}`,
+        detail: blocked ? nav.message : counts,
+        tone: blocked ? "wait" : "ok",
+        busy: false,
+        action: "stop",
+        progress: tour.total > 0 ? handled / tour.total : null,
+      }
+    }
+    case "done":
+      return {
+        title:
+          tour.total > 0
+            ? `Tour done. Visited ${tour.done} of ${tour.total} viewpoints.`
+            : "Tour done. The robot sees the whole map from where it is.",
+        detail: "Press Save map to keep the changes.",
+        tone: "ok",
+        busy: false,
+        action: null,
+        progress: tour.total > 0 ? 1 : null,
+      }
+    case "stopped":
+      return {
+        title: tour.message || "Tour stopped.",
+        detail: BY_HAND,
+        tone: "wait",
+        busy: false,
+        action: "start",
+        progress: null,
+      }
+    case "unavailable":
+      return {
+        title: `The tour didn't start. ${tour.message}`.trim(),
+        detail: BY_HAND,
+        tone: "bad",
+        busy: false,
+        action: "start",
+        progress: null,
+      }
+  }
+}

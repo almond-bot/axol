@@ -4,6 +4,9 @@
  * a saved map with what the robot sees now, and delete saved maps. The map is
  * shared by everyone viewing it, so these act on the same map on both pages.
  *
+ * Update map also starts a tour: the robot drives around the saved map so
+ * the lidar sees all of it (see `MapTourPanel`).
+ *
  * When the lidar starts, the robot looks for a saved map it is on and
  * switches to it; the toolbar then says which map it found.
  */
@@ -15,6 +18,7 @@ import { Select, SelectOption } from "@/components/ui/select"
 import { deleteSavedMap, fetchSavedMaps, type LidarMapStatus } from "@/lib/lidar-map"
 import { type LidarMapCommand } from "@/lib/lidar-stream"
 import { apiUrl } from "@/lib/supervisor"
+import { MapTourPanel } from "./map-tour"
 
 const LIVE = "__live__"
 
@@ -47,6 +51,9 @@ export function MapToolbar({
   const canEdit = !source || updating
   // Look again once a save adds a map.
   const savedName = save?.state === "saved" ? save.name : null
+  // The tour of a map being updated (a robot that can tour reports `nav`).
+  const tourNav = updating ? (mapStatus?.nav ?? null) : null
+  const tourDone = tourNav?.tour?.state === "done"
 
   useEffect(() => {
     if (!enabled) return
@@ -133,15 +140,15 @@ export function MapToolbar({
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => send({ type: "update-map", update: true })}
-                  title="Add what the robot sees now to this map"
+                  onClick={() => send({ type: "update-map", update: true, tour: true })}
+                  title="The robot drives around this map and adds what it sees now"
                 >
                   Update map
                 </Button>
               )}
               {canEdit && (
                 <Button
-                  variant="outline"
+                  variant={tourDone ? "default" : "outline"}
                   size="sm"
                   disabled={!mapStatus?.canSave || save?.state === "saving"}
                   onClick={() => {
@@ -185,6 +192,8 @@ export function MapToolbar({
         </div>
         {children}
       </div>
+
+      {enabled && tourNav && <MapTourPanel nav={tourNav} send={send} />}
 
       {enabled && found && (
         <div className="flex items-center gap-1 text-xs text-emerald-300">

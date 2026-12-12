@@ -15,6 +15,7 @@ import {
   progressView,
   renameInRoute,
   stopName,
+  tourView,
   undoCommand,
 } from "./nav-ui"
 
@@ -115,6 +116,42 @@ describe("nav-ui", () => {
     expect(moveItem(["a", "b"], 0, 5)).toEqual(["a", "b"])
     expect(renameInRoute(["a", "b", "a"], "a", "z")).toEqual(["z", "b", "z"])
     expect(renameInRoute(["a", "b", "a"], "a", null)).toEqual(["b"])
+  })
+})
+
+describe("tourView", () => {
+  const tour = {
+    state: "driving" as const,
+    message: "",
+    total: 5,
+    done: 2,
+    skipped: 1,
+    next: 3,
+    viewpoints: [],
+    notes: [],
+    coverage: 0.97,
+  }
+
+  it("says how far the tour got", () => {
+    const view = tourView({ ...IDLE_NAV, state: "driving", tour })
+    expect(view.title).toBe("Touring the map: viewpoint 4 of 5")
+    expect(view.detail).toBe("2 visited, 1 skipped")
+    expect(view.progress).toBeCloseTo(0.6)
+    expect(view.action).toBe("stop")
+  })
+
+  it("says what to do when the tour ends or can't start", () => {
+    expect(tourView({ ...IDLE_NAV, tour: { ...tour, state: "done", next: null } }).detail).toBe(
+      "Press Save map to keep the changes."
+    )
+    const off = tourView({
+      ...IDLE_NAV,
+      tour: { ...tour, state: "unavailable", message: "The robot isn't on the map yet." },
+    })
+    expect(off.title).toBe("The tour didn't start. The robot isn't on the map yet.")
+    expect(off.action).toBe("start")
+    expect(tourView({ ...IDLE_NAV, tour: null }).action).toBe("start")
+    expect(tourView({ ...IDLE_NAV, tour: { ...tour, state: "planning" } }).busy).toBe(true)
   })
 })
 

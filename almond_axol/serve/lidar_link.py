@@ -59,12 +59,13 @@ A viewer that connects with ``?map=1`` also gets the live map
 
 and may send ``{"type": "map-source", "source": None | "<saved map>"}`` (a
 live map, or localize on a saved one), ``{"type": "update-map", "update":
-true | false}`` (on a saved map: find the robot on it, then add what it
-sees, see :mod:`.lidar_map`), ``{"type": "reset-map"}`` and ``{"type":
-"save-map", "name": "office", "overwrite": false}`` (save the live map, or
-the updated saved map, for ``axol nav.run``). Saving an update switches back
-to driving on the saved map. The map is shared, so these change it for every
-viewer.
+true | false, "tour": bool}`` (on a saved map: find the robot on it, then
+add what it sees, see :mod:`.lidar_map`; with ``tour``, the robot also
+drives a tour of the map once found, see :class:`~.nav_api.NavApi`),
+``{"type": "reset-map"}`` and ``{"type": "save-map", "name": "office",
+"overwrite": false}`` (save the live map, or the updated saved map, for
+``axol nav.run``). Saving an update switches back to driving on the saved
+map. The map is shared, so these change it for every viewer.
 
 A live map that nobody chose (the map starts live) looks for the saved map
 the robot is on: after its first second of scans, a thread searches each
@@ -533,6 +534,7 @@ class LidarHub:
             self._map_update = False
             self._map_guess = None
             self._map_found = None
+            self._nav.cancel_tour()
         elif kind == "update-map":
             update = message.get("update") is True
             if update and self._map_source is None:
@@ -540,6 +542,12 @@ class LidarHub:
             if update == self._map_update or self._map_save_request is not None:
                 return
             self._map_update = update
+            if update and message.get("tour") is True:
+                # Checked on the map the robot is on now; it starts once the
+                # update finds the robot (see .nav_api).
+                self._nav.request_tour(self._map)
+            else:
+                self._nav.cancel_tour()
         elif kind == "save-map":
             self._request_save(message.get("name"), message.get("overwrite") is True)
             return
@@ -550,8 +558,10 @@ class LidarHub:
         elif kind != "reset-map":
             return
         else:
-            # A new map from here: leave it live.
+            # A new map from here: leave it live. Starting an update over
+            # ends its tour.
             self._auto_match = False
+            self._nav.cancel_tour()
         self._map_rebuild = True
         self._map_wake.set()
 
@@ -692,6 +702,7 @@ class LidarHub:
             # Drive on the updated map.
             self._map_source = name
             self._map_update = False
+            self._nav.cancel_tour()
             self._keep_save = True
             self._map_rebuild = True
             self._map_wake.set()
@@ -891,6 +902,7 @@ class LidarHub:
                         self._map_error = f"The map stopped: {_map_error(exc, None)}"
                         self._broadcast(self.status(), droppable=False)
                         continue
+                    self._nav.step_tour(live)
                     if self._nav_changed(live):
                         self._broadcast(self.status(), droppable=False)
                     self._find_map(live)

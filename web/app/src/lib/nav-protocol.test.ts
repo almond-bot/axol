@@ -49,8 +49,50 @@ describe("parseNavStatus", () => {
       blockedAt: [1.5, 0.5],
       waited: 4,
       localization: { state: "ok", match: 0.82 },
+      tour: null,
     })
     expect(navActive(nav)).toBe(true)
+  })
+
+  it("reads a tour of the map", () => {
+    const nav = parseNavStatus({
+      state: "driving",
+      tour: {
+        state: "driving",
+        message: "Going to viewpoint 2.",
+        total: 3,
+        done: 1,
+        skipped: 0,
+        next: 1,
+        viewpoints: [
+          { x: 1, y: 2, state: "done" },
+          { x: 3, y: 4, state: "odd" },
+          { x: "bad", y: 0 },
+          { x: 5, y: 6, state: "skipped" },
+        ],
+        notes: ["Skipped viewpoint 3: the robot can't reach it.", 7],
+        coverage: 0.97,
+      },
+    })!
+    expect(nav.tour).toEqual({
+      state: "driving",
+      message: "Going to viewpoint 2.",
+      total: 3,
+      done: 1,
+      skipped: 0,
+      next: 1,
+      viewpoints: [
+        { x: 1, y: 2, state: "done" },
+        { x: 3, y: 4, state: "todo" },
+        { x: 5, y: 6, state: "skipped" },
+      ],
+      notes: ["Skipped viewpoint 3: the robot can't reach it."],
+      coverage: 0.97,
+    })
+    expect(parseNavStatus({ tour: { state: "odd" } })!.tour).toBeNull()
+    const waiting = parseNavStatus({ tour: { state: "waiting", next: -1 } })!.tour!
+    expect(waiting.next).toBeNull()
+    expect(waiting.viewpoints).toEqual([])
   })
 
   it("fills in what an older host leaves out", () => {

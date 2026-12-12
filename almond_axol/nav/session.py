@@ -122,10 +122,15 @@ class NavConfig:
 
 @dataclass
 class RouteStop:
-    """One stop of a route: a saved waypoint (``waypoint``) or a picked point."""
+    """One stop of a route: a saved waypoint (``waypoint``) or a picked point.
+
+    ``label`` names a picked point given a name, such as a tour's
+    "viewpoint 3", and is None otherwise.
+    """
 
     waypoint: str | None
     pose: Pose2D
+    label: str | None = None
 
 
 @dataclass
@@ -172,6 +177,8 @@ class _Goal:
     pose: Pose2D
     # The saved waypoint this goal is, or None for a picked point.
     waypoint: str | None = None
+    # The name a picked point was given (see NavSession.goto), or None.
+    label: str | None = None
 
 
 # Driving averages this share of the top speed, with ramps and slow-downs.
@@ -314,18 +321,26 @@ class NavSession:
 
     # -- goals (any thread) ---------------------------------------------
 
-    def _resolve(self, target: str | Pose2D) -> _Goal:
+    def _resolve(self, target: str | Pose2D, name: str | None = None) -> _Goal:
         if isinstance(target, Pose2D):
             # Messages read "Going to the goal (3.2 m)." for a picked point.
-            return _Goal("the goal", target)
+            return _Goal(name or "the goal", target, label=name)
         return _Goal(target, self.waypoints.get(target).pose, waypoint=target)
 
-    def goto(self, targets: list[str | Pose2D], loop: bool = False) -> None:
+    def goto(
+        self,
+        targets: list[str | Pose2D],
+        loop: bool = False,
+        names: list[str] | None = None,
+    ) -> None:
         """Drive to each target in turn (waypoint names or poses).
 
-        With ``loop``, it starts over at the first after the last.
+        With ``loop``, it starts over at the first after the last. ``names``
+        names the poses in messages ("Going to viewpoint 3"), in order.
         """
-        goals = [self._resolve(t) for t in targets]
+        named = list(names or [])
+        named += [None] * (len(targets) - len(named))
+        goals = [self._resolve(t, n) for t, n in zip(targets, named, strict=False)]
         if not goals:
             return
         with self._lock:
@@ -1134,7 +1149,7 @@ class NavSession:
                 command=self._cmd,
                 nearest_obstacle=self._nearest,
                 queue=[g.name for g in later],
-                route=[RouteStop(g.waypoint, g.pose) for g in route],
+                route=[RouteStop(g.waypoint, g.pose, g.label) for g in route],
                 stop=self._stop if going else 0,
                 loop=self._loop if going else False,
                 eta=eta,

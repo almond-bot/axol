@@ -180,6 +180,7 @@ describe("lidar map", () => {
       blockedAt: null,
       waited: null,
       localization: { state: "ok", match: null },
+      tour: null,
     })
     expect(navActive(status.nav)).toBe(true)
     expect(navActive({ ...status.nav!, state: "arrived" })).toBe(false)

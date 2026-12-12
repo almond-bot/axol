@@ -34,7 +34,14 @@ way the robot travels to it):
 - ``{"type": "nav-undo-map-change"}``: put back the version of the saved map
   from before its newest automatic change (see :mod:`almond_axol.nav.upkeep`).
 - ``{"type": "nav-stop"}`` and ``{"type": "nav-retry"}`` (look for a way
-  again, or pick up a route that failed).
+  again, or pick up a route that failed). Stop also ends a tour.
+- ``{"type": "nav-tour-start"}`` and ``{"type": "nav-tour-stop"}``: while a
+  saved map is being updated, drive a tour of it (see
+  :mod:`almond_axol.nav.tour`), or stop the tour. Stopping leaves the update
+  open, so the operator can drive by hand and save. The lidar hub's
+  ``{"type": "update-map", "update": true, "tour": true}`` opens the update
+  and starts the tour once the update finds the robot
+  (:meth:`NavApi.request_tour`).
 
 A request that can't run gets ``{"type": "nav-error", "request": type,
 "message"}``, to the viewer that sent it. The shared status's ``error``
@@ -54,13 +61,25 @@ The map status's ``nav`` (see :meth:`NavApi.status`)::
                           "last": None | {"time": unix s, "kind": "update" |
                                           "restore", "added"?: int,
                                           "removed"?: int, "canUndo": bool},
-                          "busy": bool, "error": str | None}}
+                          "busy": bool, "error": str | None},
+     "tour": None | {"state": "waiting" | "planning" | "driving" | "done" |
+                              "stopped" | "unavailable",
+                     "message": str, "total": int, "done": int,
+                     "skipped": int, "next": int | None,
+                     "viewpoints": [{"x", "y", "state": "todo" | "done" |
+                                     "skipped"}],
+                     "notes": [str], "coverage": 0..1 | None}}
+
+``tour`` is None unless the map is being updated with a tour. ``waiting``:
+the update is still finding the robot on the map. ``unavailable``: the tour
+couldn't start (``message`` says why), and the update stays open for
+driving by hand. ``next`` is the index of the viewpoint it is going to.
 
 ``mapUpkeep`` is None unless **Keep maps up to date** is on. ``pending``
 counts confirmed changes not yet applied, and ``last`` is the newest change.
 
 ``queue`` is the whole route and ``stop`` the index of the stop it is going
-to (``name`` is None for a picked point).
+to (``name`` is None for a picked point, or names a tour's viewpoint).
 """
 
 from __future__ import annotations
@@ -68,6 +87,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -85,6 +105,14 @@ NOT_ON_MAP = (
     "The robot isn't on the map yet. Press Find robot or Set position, or drive "
     "it to a mapped area."
 )
+# Why a tour of the map didn't start. The panel adds what to do instead.
+TOUR_NO_SESSION = "Start Teleop so the robot can drive."
+TOUR_NOT_ON_MAP = "The robot isn't on the map yet."
+TOUR_NOT_FOUND = "The robot wasn't found on the map."
+TOUR_NOT_UPDATING = "Press Update map to tour the map."
+TOUR_NO_NAV = "This map can't be toured."
+# Seconds an update has to find the robot before its tour gives up.
+TOUR_FIND_S = 20.0
 
 Reply = Callable[[dict[str, Any]], None]
 
@@ -206,17 +234,46 @@ def _in_thread(work: Callable[[], None]) -> None:
 
 
 class _MapAutopilot:
-    """The drive session's handle on the map's navigation (a ``BaseAutopilot``)."""
+    """The drive session's handle on the map's navigation (a ``BaseAutopilot``).
+
+    Taking over also ends a tour of the map (``tour``), even one still
+    planning, so it never starts driving under the operator's hands.
+    """
 
     def __init__(self, nav: Any) -> None:
         self.nav = nav
+        self.tour: Any = None
 
     def base_command(self, now: float) -> tuple[float, float, float] | None:
         return self.nav.drive_command(now)
 
     def take_over(self, message: str) -> None:
+        tour = self.tour
+        if tour is not None:
+            tour.stop(message)
         if self.nav.navigating:
             self.nav.cancel(message)
+
+
+def _make_tour(nav: Any) -> Any:
+    from ..nav.tour import MapTour
+
+    return MapTour(nav)
+
+
+def _tour_view(state: str, message: str) -> dict[str, Any]:
+    """A tour's status with no viewpoints (waiting, or one that didn't start)."""
+    return {
+        "state": state,
+        "message": message,
+        "total": 0,
+        "done": 0,
+        "skipped": 0,
+        "next": None,
+        "viewpoints": [],
+        "notes": [],
+        "coverage": None,
+    }
 
 
 def localization(st: Any) -> dict[str, Any]:
@@ -247,6 +304,9 @@ class NavApi:
             the base (``set_autopilot``), or None.
         run_preview: Runs a preview's planning off the caller's thread
             (tests run it in place).
+        make_tour: Builds a :class:`~almond_axol.nav.tour.MapTour` for a
+            session (tests swap it).
+        clock: Seconds, for how long an update has to find the robot.
     """
 
     def __init__(
@@ -254,13 +314,22 @@ class NavApi:
         session: Callable[[], Any],
         *,
         run_preview: Callable[[Callable[[], None]], None] = _in_thread,
+        make_tour: Callable[[Any], Any] = _make_tour,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._session = session
         self._run_preview = run_preview
+        self._make_tour = make_tour
+        self._clock = clock
         self.autopilot: _MapAutopilot | None = None
         # The last request's problem, shown to every viewer.
         self.error: str | None = None
         self._seen: tuple[Any, ...] | None = None
+        # A tour asked for with Update map: when, while the update finds the
+        # robot; else the tour's state and message without a tour running
+        # ("unavailable" with why, or "stopped").
+        self._tour_requested: float | None = None
+        self._tour_idle: tuple[str, str] | None = None
         self._handlers: dict[str, Callable[[Any, dict[str, Any]], str | None]] = {
             "nav-goto": self._goto,
             "nav-stop": self._stop,
@@ -281,6 +350,29 @@ class NavApi:
         if kind == "nav-preview":
             self._preview(getattr(live, "nav", None), message, reply)
             return False
+        if kind in ("nav-tour-start", "nav-tour-stop"):
+            error = None
+            if kind == "nav-tour-start":
+                error = self._start_tour(live)
+                if error is not None:
+                    self._tour_idle = ("unavailable", error)
+            else:
+                self.stop_tour(live, "Tour stopped.")
+            self.error = error
+            if error is not None and reply is not None:
+                reply({"type": "nav-error", "request": kind, "message": error})
+            return True
+        if kind == "nav-stop":
+            self.stop_tour(live, "Tour stopped.")
+        elif kind == "nav-goto":
+            # A goal picked by hand replaces the tour's route.
+            self.stop_tour(live, "Tour stopped: you picked a place to go.")
+        elif kind == "nav-set-pose" and getattr(live, "updating", False):
+            error = "Cancel the update first, then set the robot's position."
+            self.error = error
+            if reply is not None:
+                reply({"type": "nav-error", "request": kind, "message": error})
+            return True
         handler = self._handlers.get(kind) if isinstance(kind, str) else None
         if handler is None:
             if reply is not None:
@@ -479,6 +571,115 @@ class NavApi:
             return str(exc)
         return None
 
+    # -- touring the map while updating it ---------------------------------
+
+    def _tour_blocker(self, nav: Any) -> str | None:
+        """Why the robot can't tour the map now, or None when it can."""
+        session = self._session()
+        if session is None:
+            return TOUR_NO_SESSION
+        blocker = session.navigation_blocker()
+        if blocker is not None:
+            return blocker
+        if nav is None:
+            return TOUR_NO_NAV
+        if not self._on_map(nav):
+            return TOUR_NOT_ON_MAP
+        return None
+
+    def request_tour(self, live: Any) -> None:
+        """Update map was pressed on ``live``'s saved map: tour the map once
+        the update finds the robot (:meth:`step_tour`).
+
+        The robot must be on the saved map now and free to drive, or the
+        status says why the tour won't start.
+        """
+        reason = self._tour_blocker(getattr(live, "nav", None))
+        if reason is None:
+            self._tour_requested = self._clock()
+            self._tour_idle = None
+        else:
+            self._tour_requested = None
+            self._tour_idle = ("unavailable", reason)
+
+    def cancel_tour(self) -> None:
+        """The update ended: forget a tour asked for and why one didn't start."""
+        self._tour_requested = None
+        self._tour_idle = None
+
+    def stop_tour(self, live: Any, message: str) -> None:
+        """End the tour, or a tour waiting to start. The update stays open."""
+        if self._tour_requested is not None:
+            self._tour_requested = None
+            self._tour_idle = ("stopped", message)
+        tour = getattr(live, "tour", None)
+        if tour is not None:
+            tour.stop(message)
+
+    def step_tour(self, live: Any) -> bool:
+        """Start a tour asked for once the update has found the robot. Runs
+        on the map's thread after each frame. Returns whether the status
+        should go out again."""
+        asked = self._tour_requested
+        if asked is None or not getattr(live, "updating", False):
+            return False
+        nav = getattr(live, "nav", None)
+        if nav is not None and self._on_map(nav):
+            self._tour_requested = None
+            error = self._start_tour(live)
+            if error is not None:
+                self._tour_idle = ("unavailable", error)
+            return True
+        if self._clock() - asked > TOUR_FIND_S:
+            self._tour_requested = None
+            self._tour_idle = ("unavailable", TOUR_NOT_FOUND)
+            return True
+        return False
+
+    def _start_tour(self, live: Any) -> str | None:
+        """Plan and drive a tour of the map being updated. Returns the problem."""
+        if not getattr(live, "updating", False):
+            return TOUR_NOT_UPDATING
+        tour = getattr(live, "tour", None)
+        if tour is not None and tour.active:
+            return None
+        nav = getattr(live, "nav", None)
+        reason = self._tour_blocker(nav)
+        if reason is not None:
+            return reason
+        error = self._arm(nav)
+        if error is not None:
+            return error
+        tour = self._make_tour(nav)
+        try:
+            tour.start()
+        except RuntimeError as exc:
+            return str(exc)
+        live.tour = tour
+        if self.autopilot is not None:
+            self.autopilot.tour = tour
+        self._tour_idle = None
+        return None
+
+    def _tour_status(self, live: Any) -> dict[str, Any] | None:
+        if self._tour_requested is not None:
+            return _tour_view("waiting", "Finding the robot on the map.")
+        tour = getattr(live, "tour", None)
+        if tour is not None and (tour.active or self._tour_idle is None):
+            return tour.status()
+        if self._tour_idle is not None and getattr(live, "updating", False):
+            return _tour_view(*self._tour_idle)
+        return None
+
+    def _tour_key(self, live: Any) -> tuple[Any, ...]:
+        tour = getattr(live, "tour", None)
+        key = getattr(tour, "key", None)
+        return (
+            self._tour_requested is None,
+            self._tour_idle,
+            None if key is None else key(),
+        )
+
     # -- previews ----------------------------------------------------------
 
     def _preview(self, nav: Any, message: dict[str, Any], reply: Reply | None) -> None:
@@ -587,7 +788,7 @@ class NavApi:
             "error": self.error,
             "queue": [
                 {
-                    "name": s.waypoint,
+                    "name": s.waypoint or getattr(s, "label", None),
                     "x": round(float(s.pose.x), 3),
                     "y": round(float(s.pose.y), 3),
                 }
@@ -602,6 +803,7 @@ class NavApi:
             "waited": None if waited is None else round(float(waited), 1),
             "localization": localization(st),
             "mapUpkeep": _upkeep(getattr(st, "map_upkeep", None)),
+            "tour": self._tour_status(live),
         }
 
     def changed(self, live: Any) -> bool:
@@ -622,6 +824,7 @@ class NavApi:
             blocked is None,
             getattr(st, "localization", None),
             _upkeep_key(getattr(st, "map_upkeep", None)),
+            self._tour_key(live),
         )
         if seen == self._seen:
             return False

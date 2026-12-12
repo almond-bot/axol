@@ -65,31 +65,46 @@ The map is saved in `~/.almond/maps/office/`. `map.png` is a picture of it: whit
 
 ## Update a map
 
-When furniture moves, update the map instead of making a new one. Its waypoints stay where they are.
+When furniture moves, update the map instead of making a new one. Its waypoints stay where they are. The robot drives the update for you: it tours the map and stops at places where the lidar can see each part of it.
 
 <Steps>
   <Step title="Open the map">
-    In [Teleop](/guides/control-panel#teleop), turn on the **Map** layer and choose your map in **Map**. Keep the robot still until the status says **On the map**.
+    Open [Teleop](/guides/control-panel#teleop) on the **Operations** page, turn off **Sim** and press **Start**. Turn on the **Map** layer and choose your map in **Map**. Keep the robot still until the status says **On the map**.
   </Step>
   <Step title="Start the update">
-    Press **Update map**. The status says **Updating the map**.
+    Press **Update map**. The robot finds itself on the map, plans a tour and starts to drive. The map shows the tour's stops with their numbers, and a dashed line through the stops still to visit.
   </Step>
-  <Step title="Drive past what changed">
-    Drive slowly past each place that changed. Start and finish in areas that didn't change, so the update lines up with the map.
+  <Step title="Watch the tour">
+    The panel under the map controls shows which stop the robot is driving to, how many it has visited and how many it skipped. Stay near the robot. Press **Stop tour** to stop it at any time.
   </Step>
   <Step title="Save it">
-    Press **Save map**. The map's name is filled in. Press **Save**, then **Replace it**. The robot then finds itself on the updated map.
+    When the panel says **Tour done**, press **Save map**. The map's name is filled in. Press **Save**, then **Replace it**. The robot then finds itself on the updated map.
   </Step>
 </Steps>
 
 Where the robot saw a place clearly, the update replaces what the map had there. Furniture that moved away is removed, and new furniture is added. The rest of the map stays as it was.
 
+The tour drives like the **Navigate** tab: the same speed limit, and it stops or drives around anything in its way. See [How it drives](#how-it-drives).
+
+- It picks its stops on the floor it can reach, so that together they see the walls and the floor of the whole map. It counts on seeing about 5 m from each stop.
+- It visits the stops in the order that keeps the drive short.
+- If it can't reach a stop, or something stays in its way for 20 seconds, it skips that stop and the panel says so.
+- It stops when you touch a drive control, a key or the game controller, when you press **Stop** on the **Navigate** tab, and when you pick a place to go.
+
 | Control | What it does |
 |---|---|
+| **Stop tour** | Stop the robot. The update stays open. |
+| **Start tour** | Plan a new tour from where the robot is and drive it. |
 | **Start over** | Drop the changes and find the robot on the map again. |
 | **Cancel update** | Drop the changes and go back to the map. |
 
 To keep the old map, save the update under a new name. The new map gets a copy of the waypoints.
+
+### Update a map by hand
+
+The tour needs Teleop running on Axol on Jelly, with the robot on the map. If the tour can't start, the panel says why, and the update stays open. The update also stays open after you press **Stop tour**.
+
+To finish the update by hand, drive slowly past each place that changed. Start and finish in areas that didn't change, so the update lines up with the map. Then press **Save map**.
 
 ## Keep the map up to date
 

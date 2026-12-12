@@ -49,7 +49,8 @@ export function useLidarConfigured(): boolean | null {
 export type LidarMapCommand =
   | { type: "map-source"; source: string | null }
   | { type: "reset-map" }
-  | { type: "update-map"; update: boolean }
+  // With `tour`, the robot also drives a tour of the map once it is found on it.
+  | { type: "update-map"; update: boolean; tour?: boolean }
   | { type: "save-map"; name: string; overwrite: boolean }
   | NavCommand
 

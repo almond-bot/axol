@@ -1,8 +1,10 @@
 /**
  * Navigation drawn on the lidar map in the 3D view: waypoint pins with a
  * heading arrow and a name, the planned path while driving, a dashed
- * preview before driving, the spot being placed, and a red marker where the
- * robot is blocked. It also takes the clicks and drags of the tools: place a
+ * preview before driving, the spot being placed, a red marker where the
+ * robot is blocked, and the viewpoints of a tour of the map being updated
+ * with the route through those still to visit. It also takes the clicks and
+ * drags of the tools: place a
  * spot and drag its heading, drag a pin to move it, drag its arrow to turn
  * it.
  *
@@ -15,7 +17,7 @@ import { useFrame, useThree, type ThreeEvent } from "@react-three/fiber"
 import { Html, Line } from "@react-three/drei"
 import { type Group, type Mesh, Vector3 } from "three"
 import { type LidarMap } from "@/lib/lidar-map"
-import { type NavStatus } from "@/lib/nav-protocol"
+import { type NavStatus, type NavTour } from "@/lib/nav-protocol"
 import { dragHeading, type NavDraft } from "@/lib/nav-ui"
 import { type NavLayerInput } from "./use-nav-controller"
 
@@ -24,6 +26,7 @@ const WAYPOINT_COLOR = "#7dd3fc"
 const SELECTED_COLOR = "#f8fafc"
 const DRAFT_COLOR = "#fbbf24"
 const BLOCKED_COLOR = "#f87171"
+const TOUR_COLORS = { todo: "#c4b5fd", done: NAV_COLOR, skipped: "#94a3b8" } as const
 // Pointer travel (px) that makes a press a drag rather than a click.
 const CLICK_SLOP = 5
 const Z = 0.03
@@ -121,6 +124,58 @@ function Pin({
         </span>
       </Html>
     </group>
+  )
+}
+
+/** A tour's viewpoints, numbered in driving order, and the route through
+ * those still to visit. */
+function TourMarks({ tour }: { tour: NavTour }) {
+  const going = tour.state === "driving" || tour.state === "planning"
+  const route = useMemo(() => {
+    if (!going) return []
+    return tour.viewpoints
+      .slice(tour.next ?? 0)
+      .filter((v) => v.state === "todo")
+      .map((v) => new Vector3(v.x, v.y, Z))
+  }, [tour, going])
+  return (
+    <>
+      {route.length > 1 && (
+        <Line
+          points={route}
+          color={TOUR_COLORS.todo}
+          lineWidth={2}
+          dashed
+          dashSize={0.2}
+          gapSize={0.12}
+          depthTest={false}
+          renderOrder={4}
+        />
+      )}
+      {tour.viewpoints.map((v, i) => (
+        <group key={i} position={[v.x, v.y, Z]}>
+          <mesh renderOrder={5}>
+            <ringGeometry args={[0.08, 0.13, 24]} />
+            <meshBasicMaterial
+              color={TOUR_COLORS[v.state]}
+              depthTest={false}
+              transparent
+              opacity={0.9}
+            />
+          </mesh>
+          <Html
+            center
+            position={[0, 0, 0.25]}
+            zIndexRange={[10, 0]}
+            style={{ pointerEvents: "none" }}
+          >
+            <span className="rounded bg-black/65 px-1 py-0.5 font-mono text-[0.6rem] text-violet-200">
+              {i + 1}
+            </span>
+          </Html>
+        </group>
+      ))}
+    </>
   )
 }
 
@@ -370,6 +425,7 @@ export function NavLayer({ map, input }: { map: LidarMap; input: NavLayerInput }
           {draft.yaw !== null && <Arrow color={DRAFT_COLOR} />}
         </group>
       )}
+      {nav?.tour && nav.tour.viewpoints.length > 0 && <TourMarks tour={nav.tour} />}
       {blocked && <BlockedMarker x={blocked[0]} y={blocked[1]} />}
       {/* Takes the tools' presses and the drags; invisible. */}
       <mesh
