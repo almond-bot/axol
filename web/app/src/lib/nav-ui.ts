@@ -26,7 +26,7 @@ export const IDLE_NAV: NavStatus = {
 }
 
 /** What a click or drag on the map does. */
-export type NavTool = "select" | "go-here" | "add-waypoint" | "set-position"
+export type NavTool = "select" | "go-here" | "add-waypoint"
 
 /** A spot being placed on the map: press to place it, drag to set the heading. */
 export interface NavDraft {
@@ -79,7 +79,7 @@ export type Tone = "ok" | "wait" | "bad"
 /** Where the robot is on the map, in plain words. */
 export function localizationView(nav: NavStatus): { text: string; tone: Tone; lost: boolean } {
   const { state, match } = nav.localization
-  if (state === "lost") return { text: "Lost: set its position", tone: "bad", lost: true }
+  if (state === "lost") return { text: "Lost: not on the map", tone: "bad", lost: true }
   if (state === "searching")
     return { text: "Finding the robot on the map…", tone: "wait", lost: false }
   const quality = match === null ? "" : `, ${Math.round(match * 100)}% match`

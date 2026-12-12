@@ -18,7 +18,7 @@ import { PreviewLine, WaypointList } from "@/components/nav/waypoint-list"
 import { type NavMapUpkeep } from "@/lib/nav-protocol"
 import { editLabel, type NavTool } from "@/lib/nav-ui"
 
-const HINTS: Record<Exclude<NavTool, "select" | "set-position">, string> = {
+const HINTS: Record<Exclude<NavTool, "select">, string> = {
   "go-here": "Click the map where the robot should go. Drag to set the way it faces.",
   "add-waypoint": "Click the map where the waypoint goes, and drag the way the robot should face.",
 }

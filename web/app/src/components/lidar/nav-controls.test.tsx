@@ -42,7 +42,7 @@ function nav(overrides: Partial<NavStatus> = {}): NavStatus {
 }
 
 function Harness({ status, onCtl }: { status: NavStatus; onCtl: (c: NavController) => void }) {
-  const c = useNavController({ nav: status, send, replies, robotYaw: () => 1.25 })
+  const c = useNavController({ nav: status, send, replies })
   useEffect(() => onCtl(c))
   return <NavControls ctl={c} />
 }
@@ -276,17 +276,14 @@ describe("NavControls", () => {
     expect(button("Retry", "nav-progress")).toBeDefined()
   })
 
-  it("sets the robot's position when it is lost", async () => {
+  it("says when the robot is lost, with no way to set its position by hand", async () => {
     await render(nav({ localization: { state: "lost", match: null } }))
-    expect(container.textContent).toContain("Lost: set its position")
+    expect(container.textContent).toContain("Lost: not on the map")
+    expect(container.textContent).toContain("press Find robot")
     expect(button("Go here")!.disabled).toBe(true)
     expect(button("Save position")!.disabled).toBe(true)
-    await click("Set position")
-    expect(container.textContent).toContain("Click where the robot is on the map")
-    // A click without a drag keeps the heading the robot has now.
-    await act(async () => ctl.layer.onPlace({ x: 4, y: 5, yaw: null }, true))
-    expect(sent()).toContainEqual({ type: "nav-set-pose", x: 4, y: 5, yaw: 1.25 })
-    expect(ctl.tool).toBe("select")
+    expect(button("Set position")).toBeUndefined()
+    expect(ctl.layer.clickGo).toBe(false)
   })
 
   it("Esc drops the tool and the spot being placed", async () => {

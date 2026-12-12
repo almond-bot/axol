@@ -140,7 +140,7 @@ You can send the robot to a goal from the control panel or from a terminal.
     Open [Teleop](/guides/control-panel#teleop) on the **Operations** page, turn off **Sim** and press **Start**. Open the **Navigate** tab and choose your map in **Map**.
   </Step>
   <Step title="Let the robot find itself">
-    Keep the robot still for a few seconds while it searches the map. The panel says **Finding the robot on the map** while it looks, then **On the map** with how well the scan matches. If it says **Lost: set its position**, see [When the robot can't find itself](#when-the-robot-cant-find-itself).
+    Keep the robot still for a few seconds while it searches the map. The panel says **Finding the robot on the map** while it looks, then **On the map** with how well the scan matches. If it says **Lost: not on the map**, see [When the robot can't find itself](#when-the-robot-cant-find-itself).
   </Step>
   <Step title="Add waypoints">
     Press **Add waypoint**, then click the map where the waypoint goes. Hold the button and drag to set the way the robot should face there. Type a name, or keep the one filled in, and press **Save**. To save where the robot is now, press **Save position** instead.
@@ -257,10 +257,9 @@ To see where the robot is on a saved map without driving it, pick the map on the
 
 ## When the robot can't find itself
 
-The robot searches the whole map for itself. This takes a few seconds, so keep it still while it looks. It prefers the place it was last. If it can't find a clear match, the control panel says **Lost: set its position**, `nav.run` shows **Not localized**, and it won't drive.
+The robot searches the whole map for itself. This takes a few seconds, so keep it still while it looks. It prefers the place it was last. If it can't find a clear match, the control panel says **Lost: not on the map**, `nav.run` shows **Not localized**, and it won't drive.
 
-- In the control panel, press **Set position**. Click where the robot stands on the map, and drag the way it faces. The robot then checks that spot against its scan.
-- Or drive the robot into an area the map covers, then press **Find robot**.
+- In the control panel, drive the robot into an area the map covers, then press **Find robot**.
 - In `nav.run`, press **Set robot pose by clicking** and click where the robot is, then a point it faces.
 - Or start `nav.run` with `--start X Y HEADING`, in metres and degrees on the map.
 

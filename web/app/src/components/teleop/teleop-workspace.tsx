@@ -874,7 +874,6 @@ export default function TeleopWorkspace({
     nav: nav ?? IDLE_NAV,
     send: sendMap,
     replies: navReplies,
-    robotYaw: () => (lidarMap.pose ? Math.atan2(lidarMap.pose.m[4], lidarMap.pose.m[0]) : null),
   })
   const navLayer = nav ? navCtl.layer : null
   const placing = navLayer !== null && navLayer.tool !== "select"
@@ -1167,7 +1166,7 @@ export default function TeleopWorkspace({
   // Driving the base: the arms can't be moved, so the 3D view drops their controls.
   const driving = shownTab === "drive" || shownTab === "navigate"
   const selectTab = (next: ControlTab) => {
-    // A map tool (Go here, Add waypoint, Set position) belongs to the Navigate tab.
+    // A map tool (Go here, Add waypoint) belongs to the Navigate tab.
     if (next !== "navigate") navCtl.cancel()
     // Navigating works on the map, so show it.
     if (next === "navigate" && !mapOn) toggleMap(true)

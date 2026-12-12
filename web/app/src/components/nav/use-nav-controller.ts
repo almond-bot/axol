@@ -131,13 +131,10 @@ export function useNavController({
   nav,
   send,
   replies,
-  robotYaw = () => null,
 }: {
   nav: NavStatus
   send: (command: NavCommand) => void
   replies: NavReplies | null
-  /** The robot's heading on the map now, for Set position without a drag. */
-  robotYaw?: () => number | null
 }): NavController {
   const [toolState, setToolState] = useState<NavTool>("select")
   const [draftState, setDraft] = useState<NavDraft | null>(null)
@@ -382,14 +379,9 @@ export function useNavController({
         requestPreview("spot", [{ target }])
       } else if (tool === "add-waypoint") {
         setNaming(true)
-      } else if (tool === "set-position") {
-        const yaw = d.yaw ?? robotYaw() ?? 0
-        run({ type: "nav-set-pose", x: d.x, y: d.y, yaw })
-        setDraft(null)
-        setToolState("select")
       }
     },
-    [tool, requestPreview, robotYaw, run]
+    [tool, requestPreview]
   )
 
   // A plain click on the map: Go here, without pressing it first.

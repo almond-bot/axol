@@ -23,7 +23,6 @@ const NAV_COLOR = "#34d399"
 const WAYPOINT_COLOR = "#7dd3fc"
 const SELECTED_COLOR = "#f8fafc"
 const DRAFT_COLOR = "#fbbf24"
-const POSE_COLOR = "#c4b5fd"
 const BLOCKED_COLOR = "#f87171"
 // Pointer travel (px) that makes a press a drag rather than a click.
 const CLICK_SLOP = 5
@@ -360,16 +359,9 @@ export function NavLayer({ map, input }: { map: LidarMap; input: NavLayerInput }
         <group position={[draft.x, draft.y, Z]} rotation={[0, 0, draft.yaw ?? 0]}>
           <mesh renderOrder={6}>
             <ringGeometry args={[0.12, 0.18, 32]} />
-            <meshBasicMaterial
-              color={tool === "set-position" ? POSE_COLOR : DRAFT_COLOR}
-              depthTest={false}
-              transparent
-              opacity={0.95}
-            />
+            <meshBasicMaterial color={DRAFT_COLOR} depthTest={false} transparent opacity={0.95} />
           </mesh>
-          {draft.yaw !== null && (
-            <Arrow color={tool === "set-position" ? POSE_COLOR : DRAFT_COLOR} />
-          )}
+          {draft.yaw !== null && <Arrow color={DRAFT_COLOR} />}
         </group>
       )}
       {blocked && <BlockedMarker x={blocked[0]} y={blocked[1]} />}
