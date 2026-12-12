@@ -177,6 +177,21 @@ from .types import DepthFrame, DepthSourceSpec, PickHit
 from .views import MAX_VIEWS, ViewKeeper
 from .voxels import ChunkedScene
 
+# A real wrist camera's depth stays out of the fused scene: its frames go to
+# the live view and the point clouds only. Its depth doesn't yet line up with
+# the head camera's, and each frame would carve the cells in front of it,
+# erasing real surfaces (a table) the arm plans around. Simulated wrists
+# (exact poses) still fuse.
+FUSE_REAL_WRISTS = False
+
+
+def fuses_into_scene(spec: DepthSourceSpec) -> bool:
+    """Whether ``spec``'s depth goes into the fused scene (see
+    :data:`FUSE_REAL_WRISTS`); every camera still feeds the live view and
+    the point clouds."""
+    return spec.kind == "sim" or spec.slot == HEAD_SLOT or FUSE_REAL_WRISTS
+
+
 _logger = logging.getLogger(__name__)
 
 # Depth ranges by camera (metres): (min, max).
@@ -916,6 +931,13 @@ class SceneEngine:
         ):
             cut = (frame.depth > 0) & (depth <= 0)
             self._publish_cloud(cam, frame, depth, T_world_cam, cut)
+        if not fuses_into_scene(cam.spec):
+            self._last_frame_ms = (time.perf_counter() - start) * 1e3
+            cam.fused.append(now)
+            cam.message = None
+            cam.K = frame.K
+            cam.dims = (frame.w, frame.h)
+            return 1
         self.scene.integrate(
             depth,
             frame.rgb,

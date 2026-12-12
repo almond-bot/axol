@@ -956,3 +956,22 @@ def test_scene_hub_streams_the_real_worker_in_sim() -> None:
         publisher.join(timeout=2.0)
         feed.clear(owner)
         feed.clear_history()
+
+
+def test_only_the_head_and_simulated_cameras_fuse() -> None:
+    real_wrist = DepthSourceSpec("left_arm", 7, "ZED X Nano", "depth-shm", {}, "SVGA")
+    real_head = DepthSourceSpec("overhead", 8, "ZED X Mini", "depth-shm", {}, "HD1200")
+    assert not worker_mod.fuses_into_scene(real_wrist)
+    assert worker_mod.fuses_into_scene(real_head)
+    assert worker_mod.fuses_into_scene(sim_spec("left_arm", world="tabletop"))
+
+
+def test_a_camera_left_out_of_fusion_keeps_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Its frames count, but the scene gets none of its cells.
+    monkeypatch.setattr(worker_mod, "fuses_into_scene", lambda spec: False)
+    rig = Rig([sim_spec("overhead", world="tabletop")])
+    assert rig.run(2.0) > 0
+    assert rig.engine.scene.voxel_count == 0
+    assert rig.engine.status()["cameras"][0]["state"] == "live"
