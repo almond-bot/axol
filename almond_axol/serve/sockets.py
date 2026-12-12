@@ -283,6 +283,12 @@ def handle_scene_message(
         if hub.request_pick(sub, seq, origin, direction) and run_picks is not None:
             run_picks(sub)
         return True
+    if kind == "ack":
+        nbytes = _int(message.get("bytes"))
+        if nbytes is None or nbytes < 0:
+            return False
+        hub.ack_cloud(sub, nbytes)
+        return True
     if kind == "reset":
         hub.reset()
         return True

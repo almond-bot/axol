@@ -37,7 +37,7 @@ surface as seen from the view and showing the image over that patch
 resolution while the depth costs a quarter of the bytes.
 
 Sizes on a real head-camera frame of a cluttered table (960 x 600 depth
-map): the 480 x 300 depth is about 75 KB, the 960 x 600 JPEG about 55 KB.
+map): a 480 x 300 depth is about 75 KB, the 960 x 600 JPEG about 55 KB.
 A camera's frames go out at most :data:`MAX_HZ`, and all cameras' together
 at most :data:`TOTAL_HZ`; the hub decides how many
 each viewer gets (``serve/scene_link.py``).
@@ -64,17 +64,18 @@ from .live import (
 from .views import encode_jpeg
 
 MAGIC = b"LPC1"
-GRID_WIDTH = 480
-"""Most depth grid columns a cloud has (480 x 300 for a 16:10 camera)."""
-IMAGE_WIDTH = 960
+GRID_WIDTH = 1920
+"""Most depth grid columns a cloud has: the whole 1920 x 1200 depth map a
+Thor computes at HD1200 (a smaller one is sent at its own size)."""
+IMAGE_WIDTH = 1920
 """Most image columns a cloud has: one point per image pixel."""
 JPEG_QUALITY = 80
 MAX_HZ = 10.0
 """Most frames a second one camera's cloud is made at."""
-TOTAL_HZ = 18.0
-"""Most clouds a second made across all cameras: about what a control panel
-viewer's share of the hub's byte rate carries (``serve/scene_link.py``), so
-frames the hub would never send are not made."""
+TOTAL_HZ = 15.0
+"""Most clouds a second made across all cameras: what one thread compresses
+at full size on a Thor. A viewer gets them as fast as its link takes them
+(``serve/scene_link.py``)."""
 
 _CLOUD = struct.Struct("<4sIIIdHHHH4f12f16sII")
 HEADER = _CLOUD.size  # 120

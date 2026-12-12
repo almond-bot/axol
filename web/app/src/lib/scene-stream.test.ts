@@ -212,6 +212,10 @@ describe("SceneStream", () => {
     cloud.set([0x4c, 0x50, 0x43, 0x31]) // LPC1
     sockets[0].message(cloud.buffer)
     expect(taken).toHaveLength(1)
+    // Once decoded, the cloud is acknowledged, so the robot sends the next.
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(sockets[0].sent.at(-1)).toEqual({ type: "ack", bytes: 140 })
     // The chunks' epoch reaches the clouds.
     sockets[0].message(chunkBuffer(5, 3))
     expect(stream.clouds.epoch).toBe(5)

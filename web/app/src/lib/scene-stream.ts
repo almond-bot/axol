@@ -349,8 +349,11 @@ export class SceneStream {
     if (data instanceof ArrayBuffer) {
       if (!isSceneChunk(data)) {
         if (viewMessageKind(data)) void this.views.accept(data)
-        else if (isCloudMessage(data)) void this.clouds.accept(data)
-        else void this.live.accept(data)
+        else if (isCloudMessage(data)) {
+          // The ack paces the clouds to what the link and this page keep up with.
+          const bytes = data.byteLength
+          void this.clouds.accept(data).finally(() => this.send({ type: "ack", bytes }))
+        } else void this.live.accept(data)
         return
       }
       const chunk = parseSceneChunk(data)

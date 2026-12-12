@@ -59,7 +59,11 @@ every depth camera's newest frame as a point cloud (``LPC1``,
 queued: a viewer holds at most one waiting frame per camera, a newer one
 replaces it, and one older than ``CLOUD_STALE_S`` when its turn comes is
 dropped. Frames go ahead of chunks but may use only ``CLOUD_SHARE`` of the
-viewer's byte rate. The camera whose last frame went out longest ago goes
+viewer's byte rate, unless the viewer acknowledges them: a viewer that sends
+``{"type": "ack", "bytes": n}`` for each cloud it receives gets clouds as
+fast as its link takes them, with at most ``CLOUD_WINDOW`` bytes of them
+unacknowledged, and their bytes don't hold up its chunks. The first ack
+switches the viewer over. The camera whose last frame went out longest ago goes
 first, so with the head camera at 10 frames a second the wrist cameras still
 get their turns. A viewer that doesn't ask never sees these messages.
 
@@ -87,6 +91,8 @@ Client to server
 * ``{"type": "pick", "seq", "origin": [3], "dir": [3]}``. One pick runs at a
   time per viewer; a newer pick waiting behind it replaces an older waiting
   one, which gets no reply.
+* ``{"type": "ack", "bytes": n}`` after each point cloud (``LPC1``) the
+  viewer received: ``n`` is its length. Paces the clouds to the link.
 * ``{"type": "reset"}`` clears the scene for every viewer.
 * ``{"type": "pause", "on": bool}`` pauses fusion (panel socket only; the VR
   socket ignores it).
@@ -252,6 +258,10 @@ LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.1}
 # Live point clouds: as the live view (one frame waiting per camera).
 CLOUD_STALE_S = 0.5
 CLOUD_SHARE = 0.6
+# A viewer that acknowledges clouds may have this many bytes of them on the
+# way: about two full-size frames, so the link stays busy while the newest
+# frame waits for one ack at most.
+CLOUD_WINDOW = 3_000_000
 # Captured views: the share of a viewer's byte rate new views may use.
 VIEW_SHARE = 0.3
 
@@ -522,6 +532,11 @@ class SceneSubscriber:
     cloud_tokens_at: float = 0.0
     cloud_sent: int = 0
     cloud_dropped: int = 0
+    # Acknowledged clouds: whether it sends acks, the bytes on the way, and
+    # the length of a cloud just handed out that charge() must not count.
+    cloud_acked: bool = False
+    cloud_inflight: int = 0
+    cloud_free: int = 0
     # Captured views: whether it takes them, the tile revision it holds by
     # view id (0: the view as captured), its own allowance for new views.
     views: bool = False
@@ -880,6 +895,9 @@ class SceneHub:
             if sub.control:
                 return sub.control.popleft()
             if not chunks:
+                # Acknowledged clouds don't wait for the chunks' allowance.
+                if sub.clouds and sub.cloud_acked and self._clouds:
+                    return self._cloud_next(sub)
                 return None
             if sub.live and self._live_frames:
                 msg = self._live_next(sub)
@@ -963,6 +981,18 @@ class SceneHub:
         if not due:
             return None
         now = time.monotonic()
+        if sub.cloud_acked:
+            _at, slot, n, msg = min(due, key=lambda d: d[0])
+            if sub.cloud_inflight and sub.cloud_inflight + len(msg) > CLOUD_WINDOW:
+                # The link hasn't taken the last ones yet: this waits, and a
+                # newer frame replaces it.
+                return None
+            sub.cloud_inflight += len(msg)
+            sub.cloud_free = len(msg)
+            sub.cloud_frame[slot] = n
+            sub.cloud_at[slot] = now
+            sub.cloud_sent += 1
+            return msg
         rate = sub.byte_rate * CLOUD_SHARE
         sub.cloud_tokens = min(
             rate * BURST_S, sub.cloud_tokens + (now - sub.cloud_tokens_at) * rate
@@ -1192,6 +1222,11 @@ class SceneHub:
         wait before the next chunk (0 when there is room)."""
         now = time.monotonic()
         with self._lock:
+            if sub.cloud_free and sub.cloud_free == nbytes:
+                # An acknowledged cloud: paced by its acks, not this.
+                sub.cloud_free = 0
+                sub.bytes_sent += nbytes
+                return 0.0
             sub.tokens = min(
                 sub.byte_rate * BURST_S,
                 sub.tokens + (now - sub.tokens_at) * sub.byte_rate,
@@ -1201,6 +1236,13 @@ class SceneHub:
             sub.bytes_sent += nbytes
             sub.chunks_sent += 1
             return 0.0 if sub.tokens > 0 else -sub.tokens / sub.byte_rate
+
+    def ack_cloud(self, sub: SceneSubscriber, nbytes: int) -> None:
+        """The viewer received a cloud of ``nbytes``: it may get more."""
+        with self._lock:
+            sub.cloud_acked = True
+            sub.cloud_inflight = max(0, sub.cloud_inflight - int(nbytes))
+        self._notify([sub])
 
     def post(self, sub: SceneSubscriber, message: Any) -> None:
         """Queue a JSON message for one viewer (from any thread)."""

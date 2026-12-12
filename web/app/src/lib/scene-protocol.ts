@@ -319,11 +319,18 @@ export interface ScenePauseMessage {
   on: boolean
 }
 
+/** A point cloud (`LPC1`) of `bytes` arrived and was decoded: send more. */
+export interface SceneAckMessage {
+  type: "ack"
+  bytes: number
+}
+
 export type SceneClientMessage =
   | SceneViewMessage
   | ScenePickMessage
   | SceneResetMessage
   | ScenePauseMessage
+  | SceneAckMessage
 
 const num = (v: unknown, fallback = 0): number =>
   typeof v === "number" && Number.isFinite(v) ? v : fallback

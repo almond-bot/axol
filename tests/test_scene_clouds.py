@@ -90,9 +90,10 @@ def test_the_publisher_keeps_each_cameras_newest_frame_at_its_rate() -> None:
     out = pub.take()
     assert sorted(clouds.cloud_slot(m) for m in out) == ["left_arm", "overhead"]
     head = next(clouds.decode_cloud(m) for m in out if b"overhead" in m)
-    # The newest frame, on a grid at most GRID_WIDTH wide, with the image at
-    # IMAGE_WIDTH.
-    assert head.t == 1.10 and head.depth.shape == (300, 480)
+    # The newest frame, on a grid at most GRID_WIDTH wide (the whole map
+    # here), with the image at IMAGE_WIDTH.
+    w = min(960, clouds.GRID_WIDTH)
+    assert head.t == 1.10 and head.depth.shape == (w * 600 // 960, w)
     assert head.image_size == (960, 600)
     shown = head.depth[head.depth > 0]
     assert np.allclose(shown, 1.0, atol=0.01)
@@ -417,5 +418,49 @@ def test_clouds_keep_to_their_share_of_the_byte_rate(depth_source: Any) -> None:
         worker.clouds = [_cloud("overhead", 2)]
         hub._step()
         assert [f.seq for f in _cloud_msgs(hub, sub)] == [2]
+
+    asyncio.run(main())
+
+
+def test_a_viewer_that_acks_gets_clouds_as_fast_as_it_takes_them(
+    depth_source: Any,  # noqa: ARG001
+) -> None:
+    worker = _CloudWorker()
+
+    async def main() -> None:
+        hub = _hub(worker)
+        sub = hub.subscribe("panel", clouds=True)
+        hub._step()
+        # Out of byte allowance: a viewer that doesn't ack gets nothing.
+        sub.cloud_tokens = -1e6
+        sub.cloud_tokens_at = time.monotonic()
+        worker.clouds = [_cloud("overhead", 1)]
+        hub._step()
+        assert _cloud_msgs(hub, sub) == []
+        # Its first ack switches it to acked pacing: the waiting frame goes,
+        # and its bytes don't count against the chunks' allowance.
+        assert handle_scene_message(hub, sub, json.dumps({"type": "ack", "bytes": 0}))
+        worker.clouds = [_cloud("overhead", 2)]
+        hub._step()
+        msg = hub.next_message(sub)
+        assert isinstance(msg, bytes) and clouds.decode_cloud(msg).seq == 2
+        assert hub.charge(sub, len(msg)) == 0.0
+        assert sub.cloud_inflight == len(msg)
+        # A full window: the next frame waits for an ack, even with chunks
+        # held back.
+        sub.cloud_inflight = scene_link.CLOUD_WINDOW
+        worker.clouds = [_cloud("overhead", 3)]
+        hub._step()
+        assert hub.next_message(sub, chunks=False) is None
+        handle_scene_message(
+            hub, sub, json.dumps({"type": "ack", "bytes": scene_link.CLOUD_WINDOW})
+        )
+        msg = hub.next_message(sub, chunks=False)
+        assert isinstance(msg, bytes) and clouds.decode_cloud(msg).seq == 3
+        # Bad acks are ignored.
+        assert not handle_scene_message(hub, sub, json.dumps({"type": "ack"}))
+        assert not handle_scene_message(
+            hub, sub, json.dumps({"type": "ack", "bytes": -1})
+        )
 
     asyncio.run(main())
