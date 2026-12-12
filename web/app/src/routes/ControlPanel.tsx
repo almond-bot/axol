@@ -136,8 +136,8 @@ import {
 } from "@/lib/operation-catalog"
 import { LogConsole } from "@/components/log-console"
 import { DatasetPreview } from "@/components/dataset-preview"
-import { DataCollectionOffer } from "@/components/data-collection-offer"
-import { RequestPage } from "@/components/request-data"
+import { RequestPage } from "@/components/request-teleoperator"
+import { TeleoperatorOffer } from "@/components/teleoperator-offer"
 import { requestSource } from "@/lib/data-collection"
 import {
   deviceErrorText,
@@ -177,7 +177,6 @@ type ControlView =
   | "overview"
   | "operations"
   | "datasets"
-  | "request-data"
   | "request-teleoperator"
   | "devices"
   | "settings"
@@ -187,7 +186,6 @@ const CONTROL_VIEWS: Record<string, ControlView> = {
   "": "overview",
   operations: "operations",
   datasets: "datasets",
-  "request-data": "request-data",
   "request-teleoperator": "request-teleoperator",
   devices: "devices",
   settings: "settings",
@@ -231,7 +229,7 @@ export default function ControlPanel() {
   const { view, rest: pathRest } = parseControlPath(location.pathname)
   const [commands, setCommands] = useState<CommandSpec[]>([])
 
-  // Back from Stripe's checkout page for a Teleop Data Collection request: confirm
+  // Back from Stripe's checkout page for a teleoperator request: confirm
   // the outcome once, then drop the marker from the address.
   const handledCheckoutRef = useRef<string | null>(null)
   useEffect(() => {
@@ -2247,8 +2245,8 @@ export default function ControlPanel() {
 
   // Alerts that apply wherever the operator is: an update, a version skew, a
   // robot held after a failed shutdown, and hardware still to identify. Not on
-  // Request data or Request teleoperator, which work without the robot. The connection itself shows
-  // in the header pill, and on the pages that need it.
+  // the Pilot page, which works without the robot. The connection itself
+  // shows in the header pill, and on the pages that need it.
   const notices = (
     <>
       {update && (update.updateAvailable || switchTo || fromFileVersion) && (
@@ -2306,12 +2304,8 @@ export default function ControlPanel() {
       title: "Datasets",
       description: "Watch recorded episodes, check their robot data and fix their task text.",
     },
-    "request-data": {
-      title: "Request data",
-      description: "Get a LeRobot dataset of your task, recorded by Almond and ready for training.",
-    },
     "request-teleoperator": {
-      title: "Request teleoperator",
+      title: "Pilot",
       description: "Have an Almond operator control your Axol remotely to finish a task for you.",
     },
     devices: {
@@ -2572,7 +2566,7 @@ export default function ControlPanel() {
         wide={routeOp === "jog"}
         description={page[view].description}
         actions={runningChip}
-        notices={view === "request-data" || view === "request-teleoperator" ? undefined : notices}
+        notices={view === "request-teleoperator" ? undefined : notices}
         badges={badges}
         navTargets={
           // While an operation runs, Operations opens it instead of the list.
@@ -2615,7 +2609,7 @@ export default function ControlPanel() {
 
             <QuickStart entries={quickEntries} onOpen={openOperation} />
 
-            {!isLive && <DataCollectionOffer operation="overview" />}
+            {!isLive && <TeleoperatorOffer operation="overview" />}
 
             {connected && recentDatasets && <RecentDatasets datasets={recentDatasets} />}
           </>
@@ -2779,9 +2773,7 @@ export default function ControlPanel() {
               />
             )}
 
-            {(meta.id === "teleop" || meta.id === "collect-data") && !isLive && (
-              <DataCollectionOffer operation={meta.id} />
-            )}
+            {meta.id === "teleop" && !isLive && <TeleoperatorOffer operation="teleop" />}
 
             {showsDatasetPreview(meta.id) && connected && (
               <Link
@@ -2814,15 +2806,8 @@ export default function ControlPanel() {
             </EmptyState>
           ))}
 
-        {(view === "request-data" || view === "request-teleoperator") && (
-          <RequestPage
-            key={view}
-            service={view === "request-teleoperator" ? "task" : "dataset"}
-            source={requestSource(
-              new URLSearchParams(location.search).get("from"),
-              view === "request-teleoperator" ? "task" : "dataset"
-            )}
-          />
+        {view === "request-teleoperator" && (
+          <RequestPage source={requestSource(new URLSearchParams(location.search).get("from"))} />
         )}
 
         {view === "settings" && !connected && (

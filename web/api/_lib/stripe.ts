@@ -1,8 +1,7 @@
 import Stripe from "stripe"
-import type { PriceKey } from "../../app/src/lib/data-collection.js"
 
 /**
- * Shared plumbing for the Teleop Data Collection functions. They run on Vercel with
+ * Shared plumbing for the teleoperator request functions. They run on Vercel with
  * axol.almond.bot, never on a customer's robot: the Stripe key must stay on
  * Almond's side. Files under `_lib` are not routes.
  *
@@ -10,12 +9,8 @@ import type { PriceKey } from "../../app/src/lib/data-collection.js"
  * - STRIPE_SECRET_KEY: a restricted key (`rk_…`) with write access to
  *   Checkout Sessions and read access to Prices.
  * - STRIPE_TELEOPERATOR_PRICE_ID: the hourly Price of a teleoperator for a
- *   one-off task (Request teleoperator).
- * - STRIPE_DATA_COLLECTION_PRICE_ID: the Price per hour of usable data that
- *   Almond collects on its own Axol (Request data, Almond's Axol).
- * - STRIPE_REMOTE_DATA_COLLECTION_PRICE_ID: the Price per hour of usable data
- *   collected on the customer's Axol (Request data, Your Axol).
- * The panel shows whatever amounts they have.
+ *   one-off task (the Pilot page). The panel shows whatever amount it
+ *   has.
  *
  * Fulfillment is not here: Beaver (beaver.almond.bot) already receives every
  * checkout on the account through its own Stripe webhook, and opens a Teleop
@@ -36,15 +31,9 @@ export function requiredEnv(name: string): string {
   return value
 }
 
-/** The env var holding each hourly Price. */
-const PRICE_ENV: Record<PriceKey, string> = {
-  teleoperator: "STRIPE_TELEOPERATOR_PRICE_ID",
-  almond_axol: "STRIPE_DATA_COLLECTION_PRICE_ID",
-  your_axol: "STRIPE_REMOTE_DATA_COLLECTION_PRICE_ID",
-}
-
-export function priceIdFor(key: PriceKey): string {
-  return requiredEnv(PRICE_ENV[key])
+/** The teleoperator's hourly Price. */
+export function teleoperatorPriceId(): string {
+  return requiredEnv("STRIPE_TELEOPERATOR_PRICE_ID")
 }
 
 let client: Stripe | null = null

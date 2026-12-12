@@ -1,4 +1,4 @@
-/** Helpers for the Teleop Data Collection routes, kept out of the route files so
+/** Helpers for the teleoperator request routes, kept out of the route files so
  *  each route exports only its HTTP handlers. */
 
 /** `returnUrl` with `data_collection=<outcome>`, replacing an earlier one. */
