@@ -137,7 +137,7 @@ class JellyDesignResolutionTest(unittest.TestCase):
     def test_saved_design_is_used(self) -> None:
         self.assertEqual(resolve_jelly_design(store=self.store), "standard")
         self.store.update(values={"jelly.design": "v2"})
-        self.assertEqual(resolve_jelly_design(store=self.store), "parcel")
+        self.assertEqual(resolve_jelly_design(store=self.store), "v2")
 
     def test_explicit_design_wins_and_is_validated(self) -> None:
         self.store.update(values={"jelly.design": "v2"})
@@ -150,15 +150,16 @@ class JellyDesignResolutionTest(unittest.TestCase):
     def test_the_store_refuses_an_unknown_design(self) -> None:
         with self.assertRaises(ValueError):
             self.store.update(values={"jelly.design": "tiny"})
+        # The name Jelly v2 had first still saves as v2.
         self.store.update(values={"jelly.design": "Parcel"})
-        self.assertEqual(self.store.snapshot()["values"]["jelly.design"], "parcel")
+        self.assertEqual(self.store.snapshot()["values"]["jelly.design"], "v2")
 
     def test_runs_get_the_saved_design(self) -> None:
         self.store.update(values={"jelly.design": "v2"})
         teleop = build_argv("teleop", self.store.merged_args("teleop", {}))
-        self.assertEqual(teleop[teleop.index("--jelly.design") + 1], "parcel")
+        self.assertEqual(teleop[teleop.index("--jelly.design") + 1], "v2")
         collect = self.store.merged_args("collect-data", {})
-        self.assertEqual(collect["teleop_config.jelly.design"], "parcel")
+        self.assertEqual(collect["teleop_config.jelly.design"], "v2")
         # A sim run's pick reaches the solver as the kinematics' own value.
         sim = build_argv(
             "teleop",
@@ -171,7 +172,8 @@ class JellyDesignResolutionTest(unittest.TestCase):
 _MODELS = (
     *((model, "parallel", "standard") for model in AxolModel),
     (AxolModel.MOBILE, "parcel", "standard"),
-    (AxolModel.MOBILE, "parcel", "parcel"),
+    (AxolModel.MOBILE, "parallel", "v2"),
+    (AxolModel.MOBILE, "parcel", "v2"),
 )
 
 
