@@ -13,7 +13,7 @@ import {
 test("every connection tile has a settings scope with a landing tab in that scope", () => {
   assert.deepEqual(
     SETTINGS_SCOPES.map((s) => s.key),
-    ["axol", "mantis", "jelly", "general"]
+    ["general", "axol", "mantis", "jelly"]
   )
   for (const { key } of SETTINGS_SCOPES) {
     assert.equal(settingsScopeForTab(defaultSettingsTab(key)), key, key)
