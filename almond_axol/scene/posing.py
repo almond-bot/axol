@@ -307,13 +307,7 @@ class RobotPoser:
             px = T[0, 0] * x + T[0, 1] * y + T[0, 2] * zz + T[0, 3]
             py = T[1, 0] * x + T[1, 1] * y + T[1, 2] * zz + T[1, 3]
             pz = T[2, 0] * x + T[2, 1] * y + T[2, 2] * zz + T[2, 3]
-            if shape.kind == "box":
-                hx, hy, hz = (float(v) + margin for v in shape.half)
-                inside = (np.abs(px) <= hx) & (np.abs(py) <= hy) & (np.abs(pz) <= hz)
-            else:
-                r, half_len = float(shape.half[0]), float(shape.half[1])
-                zc = np.clip(pz, -half_len, half_len)
-                inside = px * px + py * py + (pz - zc) ** 2 <= (r + margin) ** 2
+            inside = _inside(shape, px, py, pz, margin)
             small[vv[inside] + v0, uu[inside] + u0] = True
         if step == 1:
             return small & (d > 0)
@@ -326,6 +320,44 @@ class RobotPoser:
         big = np.repeat(np.repeat(grown, step, axis=0), step, axis=1)[:h, :w]
         mask[: big.shape[0], : big.shape[1]] = big
         return mask & (np.asarray(depth) > 0)
+
+    def points_on_robot(
+        self,
+        points: np.ndarray,
+        q_left: np.ndarray | None,
+        q_right: np.ndarray | None,
+        lift_raised: float | None,
+        *,
+        margin: float = MASK_MARGIN_M,
+    ) -> np.ndarray:
+        """Which of ``points`` (``(n, 3)``, base frame) are on the robot
+        itself: inside a collision shape posed at these joints, grown by
+        ``margin``. The lidar's answer to :meth:`robot_mask`."""
+        pts = np.asarray(points, np.float64).reshape(-1, 3)
+        out = np.zeros(len(pts), dtype=bool)
+        if not len(pts) or not self.shapes:
+            return out
+        q = self.q(q_left, q_right, lift_raised)
+        link_poses: dict[str, np.ndarray] = {}
+        for shape in self.shapes:
+            T_base_link = link_poses.get(shape.link)
+            if T_base_link is None:
+                T_base_link = self.chain.relative(shape.link, self.base, q)
+                link_poses[shape.link] = T_base_link
+            T = T_base_link @ shape.T_link_shape
+            if shape.kind == "box":
+                radius = float(np.linalg.norm(shape.half)) + margin
+            else:
+                radius = float(shape.half[0] + shape.half[1]) + margin
+            c = T[:3, 3]
+            d = pts - c
+            idx = np.nonzero((np.einsum("ij,ij->i", d, d) <= radius * radius) & ~out)[0]
+            if not idx.size:
+                continue
+            local = d[idx] @ T[:3, :3]
+            inside = _inside(shape, local[:, 0], local[:, 1], local[:, 2], margin)
+            out[idx[inside]] = True
+        return out
 
     def is_static(self, link: str) -> bool:
         """Whether ``link`` never moves relative to the base (no moving joint
@@ -423,6 +455,19 @@ def pose_frame(
     if speed[0] > MAX_SPEED_MPS or speed[1] > MAX_SPEED_RADPS:
         return FramePose("moving", base_source=source, speed=speed)
     return FramePose("ok", poses[1], source, speed)
+
+
+def _inside(
+    shape: Shape, px: np.ndarray, py: np.ndarray, pz: np.ndarray, margin: float
+) -> np.ndarray:
+    """Which points (in ``shape``'s own frame) are inside it, grown by
+    ``margin``."""
+    if shape.kind == "box":
+        hx, hy, hz = (float(v) + margin for v in shape.half)
+        return (np.abs(px) <= hx) & (np.abs(py) <= hy) & (np.abs(pz) <= hz)
+    r, half_len = float(shape.half[0]), float(shape.half[1])
+    zc = np.clip(pz, -half_len, half_len)
+    return px * px + py * py + (pz - zc) ** 2 <= (r + margin) ** 2
 
 
 def _sphere_box(

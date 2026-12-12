@@ -100,6 +100,7 @@ from typing import Any
 import numpy as np
 
 from ..lidar.config import LidarConfig, LidarMount, config_path
+from ..lidar.self_filter import SelfFilter
 from ..lidar.stream import LidarFrame, LidarStream, StreamStats
 from ..scene import feed as scene_feed
 from .lidar_map import LiveMap, encode_map_chunk
@@ -407,6 +408,7 @@ class LidarHub:
         self._error: str | None = None
         self._stream: LidarStream | None = None
         self._mount = np.eye(4)
+        self._self_filter = SelfFilter()
         self._mount_json: dict[str, float] = {}
         self._seq = 0
         # The live map (see .lidar_map), on its own thread.
@@ -812,6 +814,18 @@ class LidarHub:
             plain = [s for s in self._subs if not s.internal]
         rot, trans = self._mount[:3, :3], self._mount[:3, 3]
         xyz = frame.xyz @ rot.T.astype(np.float32) + trans.astype(np.float32)
+        # The robot itself (Jelly, the lift, the arms where they are now)
+        # out of the scan the page draws and the live map builds on.
+        keep = self._self_filter.keep(xyz)
+        if not keep.all():
+            xyz = xyz[keep]
+            frame = dataclasses.replace(
+                frame,
+                xyz=frame.xyz[keep],
+                reflectivity=frame.reflectivity[keep],
+                tag=frame.tag[keep],
+                times=frame.times[keep],
+            )
         self._seq += 1
         thin, refl = thin_frame(xyz, frame.reflectivity, cap)
         self._last_scan = (time.monotonic(), thin)
