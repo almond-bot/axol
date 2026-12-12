@@ -1,12 +1,22 @@
 import { useState } from "react"
 
-import type { AxolModel, GripperType, JellyDesign } from "@/lib/supervisor"
+import type { AxolModel, GripperType, JellyDesign, WristCamera } from "@/lib/supervisor"
 
 /** The robot a host drives, from its settings. */
-export type HostRobot = { model: AxolModel; gripper: GripperType; jelly: JellyDesign }
+export type HostRobot = {
+  model: AxolModel
+  gripper: GripperType
+  jelly: JellyDesign
+  camera?: WristCamera
+}
 
 function sameRobot(a: HostRobot | null, b: HostRobot | null): boolean {
-  return a?.model === b?.model && a?.gripper === b?.gripper && a?.jelly === b?.jelly
+  return (
+    a?.model === b?.model &&
+    a?.gripper === b?.gripper &&
+    a?.jelly === b?.jelly &&
+    a?.camera === b?.camera
+  )
 }
 
 /**

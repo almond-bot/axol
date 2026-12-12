@@ -43,8 +43,8 @@ from .mapping import OCCUPIED, OccupancyGrid
 class SafetyConfig:
     """Tuning for :class:`ObstacleMonitor`.
 
-    The footprint is the parcel Jelly's (the only Jelly with the lidar),
-    measured from ``axol_parcel_jelly.urdf``: the body is 0.50 x 0.50 m, and
+    The footprint is Jelly v2's (the only Jelly with the lidar),
+    measured from ``axol_jelly_v2.urdf``: the body is 0.50 x 0.50 m, and
     Axol's arms at rest reach 0.262 m to each side.
 
     Attributes:

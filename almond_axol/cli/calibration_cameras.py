@@ -217,7 +217,9 @@ def _run(cfg: CameraCalibrationCmdConfig) -> None:
         )
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    tree = UrdfTree.load(camera_urdf_path(model, gripper=gripper))
+    tree = UrdfTree.load(
+        camera_urdf_path(model, gripper=gripper, wrist_camera=cfg.axol.wrist_camera)
+    )
     stereo = stereo_serials()
     specs, problems = camera_specs(tree, dict(cfg.cameras), stereo, SETTINGS_DIR)
     for problem in problems:

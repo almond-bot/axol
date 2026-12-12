@@ -48,7 +48,7 @@ Tegra defaults trade latency for power/throughput and hurt us:
   115200-baud serial console (``console=ttyUTC0``), and boots with
   ``audit=1`` but no audit daemon, so every SSH login and ``sudo`` prints
   about ten audit records through that UART. Printing to it holds a CPU for
-  tens of milliseconds. On the parcel Jelly Thor (2026-12-12) each such
+  tens of milliseconds. On Jelly v2 Thor (2026-12-12) each such
   burst made an arm's control tick 5-13 ms late, with missed motor replies,
   and twice the Argus capture failed in the same tenth of a second, so the
   ZED X daemon restarted Argus and every camera froze.

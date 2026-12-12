@@ -19,6 +19,7 @@ import {
   parseAxolMount,
   parseGripper,
   parseJellyDesign,
+  parseWristCamera,
   visibleAdvancedSections,
   type AdvancedSection,
   type AxolModel,
@@ -606,6 +607,7 @@ export function SettingsSection({
                 robotModel={snapshot?.robotModel ?? "classic"}
                 gripper={parseGripper(snapshot?.values["axol.gripper"])}
                 jelly={parseJellyDesign(snapshot?.values["jelly.design"])}
+                camera={parseWristCamera(snapshot?.values["axol.wrist_camera"])}
               />
             ) : tab === "advanced" ? (
               <AdvancedPanel

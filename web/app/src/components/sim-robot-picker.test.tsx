@@ -38,9 +38,9 @@ describe("SimRobotPicker", () => {
       gripper: "parallel",
       jelly: "standard",
     })
-    // The parcel gripper and the parcel Jelly exist on Jelly only.
+    // The parcel gripper and Jelly v2 exist on Jelly only.
     expect(container.querySelector('[aria-label="Parcel gripper"]')).toBeNull()
-    expect(container.querySelector('[aria-label="Parcel Jelly"]')).toBeNull()
+    expect(container.querySelector('[aria-label="Jelly v2"]')).toBeNull()
   })
 
   it("picks the parcel gripper on Jelly", async () => {
@@ -53,24 +53,24 @@ describe("SimRobotPicker", () => {
     expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parcel", jelly: "standard" })
   })
 
-  it("picks the parcel Jelly with either gripper", async () => {
+  it("picks Jelly v2 with either gripper", async () => {
     const onChange = vi.fn()
     const value: SimRobot = { model: "mobile", gripper: "parallel", jelly: "standard" }
     await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
     await act(async () =>
-      container.querySelector<HTMLButtonElement>('[aria-label="Parcel Jelly"]')!.click()
+      container.querySelector<HTMLButtonElement>('[aria-label="Jelly v2"]')!.click()
     )
-    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parallel", jelly: "parcel" })
+    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parallel", jelly: "v2" })
   })
 
-  it("switches the gripper on the parcel Jelly", async () => {
+  it("switches the gripper on Jelly v2", async () => {
     const onChange = vi.fn()
-    const value: SimRobot = { model: "mobile", gripper: "parcel", jelly: "parcel" }
+    const value: SimRobot = { model: "mobile", gripper: "parcel", jelly: "v2" }
     await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
     const gripper = container.querySelector<HTMLButtonElement>('[aria-label="Parcel gripper"]')!
     expect(gripper.disabled).toBe(false)
     await act(async () => gripper.click())
-    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parallel", jelly: "parcel" })
+    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parallel", jelly: "v2" })
   })
 
   it("changes nothing while a run is live", async () => {

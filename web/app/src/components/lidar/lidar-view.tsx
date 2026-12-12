@@ -25,7 +25,13 @@ import {
   type LidarSettings,
 } from "@/lib/lidar"
 import { type LiveRobotSample } from "@/lib/live-robot"
-import { type AxolModel, type GripperType, type JellyDesign } from "@/lib/supervisor"
+import type { HostRobot } from "@/lib/held-robot"
+import {
+  type AxolModel,
+  type GripperType,
+  type JellyDesign,
+  type WristCamera,
+} from "@/lib/supervisor"
 
 const CAMERA_START = new Vector3(-3.2, 2.6, 3.2) // Y-up: behind-left of the robot, above
 const TARGET_START = new Vector3(0, 0.6, 0)
@@ -37,14 +43,16 @@ function RobotAtPose({
   robotModel,
   gripper,
   jelly,
+  camera,
   joints,
 }: {
   robotModel: AxolModel
   gripper: GripperType
   jelly: JellyDesign
+  camera?: WristCamera
   joints: RefObject<LiveRobotSample | null>
 }) {
-  const { model } = useUrdfRobot(robotModel, gripper, jelly)
+  const { model } = useUrdfRobot(robotModel, gripper, jelly, undefined, false, camera)
   // Shift the model so its base link sits on the scene's origin.
   const offset = useMemo(() => {
     if (!model) return null
@@ -82,7 +90,7 @@ export default function LidarView({
   robot,
   socket,
 }: {
-  robot: { model: AxolModel; gripper: GripperType; jelly: JellyDesign } | null
+  robot: HostRobot | null
   socket: WebSocket | null
 }) {
   const { cloud, status } = useLidarStream(true)
@@ -170,6 +178,7 @@ export default function LidarView({
               robotModel={robot.model}
               gripper={robot.gripper}
               jelly={robot.jelly}
+              camera={robot.camera}
               joints={joints}
             />
           )}

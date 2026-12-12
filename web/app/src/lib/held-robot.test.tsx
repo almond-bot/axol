@@ -7,7 +7,7 @@ import { useHeldRobot, type HostRobot } from "@/lib/held-robot"
 // Lets React's act() flush updates outside a test renderer.
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-const parcel: HostRobot = { model: "mobile", gripper: "parallel", jelly: "parcel" }
+const parcel: HostRobot = { model: "mobile", gripper: "parallel", jelly: "v2" }
 
 let root: Root
 let container: HTMLDivElement

@@ -217,6 +217,7 @@ class Sim(RobotBase):
                 resolve_gripper,
                 resolve_jelly_design,
                 resolve_robot_model,
+                resolve_wrist_camera,
             )
 
             model = resolve_robot_model(self._robot_model, mount=self._mount)
@@ -227,6 +228,9 @@ class Sim(RobotBase):
                 model,
                 gripper=resolve_gripper(self._gripper) if mobile else "parallel",
                 jelly=resolve_jelly_design(self._jelly) if mobile else "standard",
+                wrist_camera=resolve_wrist_camera(None)
+                if model is not AxolModel.CLASSIC
+                else "zed_x_one_s",
             )
             urdf = yourdfpy.URDF.load(str(path), mesh_dir=str(path.parent))
             viser_urdf = ViserUrdf(

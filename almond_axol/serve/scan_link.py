@@ -61,6 +61,7 @@ def tip_camera_mounts(kinematics: Any, lift: float | None) -> dict[str, np.ndarr
         model,
         gripper=getattr(kinematics, "gripper", "parallel"),
         jelly=getattr(kinematics, "jelly", "standard"),
+        wrist_camera=getattr(kinematics, "wrist_camera", "zed_x_one_s"),
     )
     poser = RobotPoser.from_urdf(path)
     offset = np.asarray(

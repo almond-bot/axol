@@ -1,6 +1,6 @@
 """Box mode's stow keeps the arms off Jelly's deck with the lift low.
 
-With the lift at the bottom, the parcel Jelly's deck still leaves room for
+With the lift at the bottom, Jelly v2's deck still leaves room for
 a box held ``box_stow_height`` below the shoulders. Where the set height
 comes too close to the deck, the planner stows the box at shoulder height,
 where the arms clear it.
@@ -63,7 +63,7 @@ class StowClearsTheDeckTest(unittest.TestCase):
         self.assertGreaterEqual(self.solver.lift_clearance(q), _STOW_DECK_CLEAR_M)
 
     def test_lift_down_keeps_the_set_height_clear_of_the_deck(self) -> None:
-        # With the lift all the way down, the parcel Jelly's deck still
+        # With the lift all the way down, Jelly v2's deck still
         # leaves room for the arms at the set height.
         self.worker.set_lift(0.0)
         mid = self.worker._shoulder_mid()

@@ -4,6 +4,7 @@ import type {
   AxolModel,
   GripperType,
   JellyDesign,
+  WristCamera,
   SettingsField,
   SettingValue,
 } from "@/lib/supervisor"
@@ -60,6 +61,7 @@ export function PosePanel({
   robotModel,
   gripper = "parallel",
   jelly = "standard",
+  camera = "zed_x_one_s",
 }: {
   /** Which Axol version to preview the pose on. */
   robotModel: AxolModel
@@ -67,6 +69,8 @@ export function PosePanel({
   gripper?: GripperType
   /** Which Jelly the mobile Axol rides on (it has a URDF per Jelly). */
   jelly?: JellyDesign
+  /** The camera on each parallel gripper (it has a URDF per camera). */
+  camera?: WristCamera
   /** The rest-pose settings fields (teleop.rest_pose_left / _right). */
   fields: SettingsField[]
   /** Draft settings values (sparse; unset keys mean "use the default"). */
@@ -119,10 +123,11 @@ export function PosePanel({
           }
         >
           <PoseViewer
-            key={`${robotModel}-${gripper}-${jelly}`}
+            key={`${robotModel}-${gripper}-${jelly}-${camera}`}
             robotModel={robotModel}
             gripper={gripper}
             jelly={jelly}
+            camera={camera}
             jointValues={jointValues}
             onLoaded={setLimits}
           />

@@ -50,10 +50,12 @@ def test_other_relays_get_no_depth(depth: bool | None) -> None:
     assert all("depth" not in spec for spec in specs.values())
 
 
-def _cfg(design: str) -> TeleopCmdConfig:
+def _cfg(design: str, camera: str = "zed_x_one_s") -> TeleopCmdConfig:
     cfg = TeleopCmdConfig(sim=True)
     cfg.kinematics.robot_model = "mobile"
     cfg.kinematics.jelly_design = design
+    cfg.kinematics.gripper = "parallel"
+    cfg.kinematics.wrist_camera = camera
     return cfg
 
 
@@ -64,16 +66,24 @@ class _Arbiter:
         return (0.0, 0.0, 0.0)
 
 
-@pytest.mark.parametrize(("design", "lidar"), [("parcel", True), ("standard", False)])
-def test_sim_scene_has_depth_everywhere_and_a_lidar_on_the_parcel_jelly(
-    design: str, lidar: bool
+@pytest.mark.parametrize(
+    ("design", "camera", "lidar", "nano"),
+    [
+        ("v2", "zed_x_nano", True, True),
+        ("v2", "zed_x_one_s", True, False),
+        ("standard", "zed_x_nano", False, True),
+        ("standard", "zed_x_one_s", False, False),
+    ],
+)
+def test_sim_scene_has_depth_everywhere_and_a_lidar_on_jelly_v2(
+    design: str, camera: str, lidar: bool, nano: bool
 ) -> None:
     owner = object()
     try:
-        teleop_cli._start_sim_scene(_cfg(design), _Arbiter(), owner)  # noqa: SLF001
+        teleop_cli._start_sim_scene(_cfg(design, camera), _Arbiter(), owner)  # noqa: SLF001
         sources = {spec.slot: spec for spec in feed.current_sources()}
-        # The parcel Jelly's wrist cameras see depth too.
-        wrists = {"left_arm", "right_arm"} if lidar else set()
+        # ZED X Nano wrist cameras see depth too.
+        wrists = {"left_arm", "right_arm"} if nano else set()
         assert set(sources) == {"overhead"} | wrists
         assert all(spec.kind == "sim" for spec in sources.values())
         meta = sources["overhead"].shm_meta or {}

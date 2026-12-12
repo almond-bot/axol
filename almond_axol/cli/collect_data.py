@@ -925,7 +925,11 @@ def _start_mcap_recorder(
         raw_meta={src: m for src, m in relay.raw_meta.items() if src in expected},
         config={
             "dataset_root": str(dataset_root),
-            "urdf_path": str(camera_urdf_path(model, gripper=gripper)),
+            "urdf_path": str(
+                camera_urdf_path(
+                    model, gripper=gripper, wrist_camera=axol_cfg.wrist_camera
+                )
+            ),
             "calibration_dir": str(SETTINGS_DIR),
             "has_gripper": bool(axol_cfg.has_gripper),
             "jelly_wheels": bool(jelly is not None and jelly.has_wheels),

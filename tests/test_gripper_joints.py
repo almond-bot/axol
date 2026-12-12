@@ -41,7 +41,9 @@ def test_parallel_fingers_open_from_where_they_meet(
     assert "right_finger_1_joint" not in half
 
 
-@pytest.mark.parametrize("urdf", ["axol_parcel_jelly.urdf", "axol_jelly_parcel.urdf"])
+@pytest.mark.parametrize(
+    "urdf", ["axol_jelly_v2_parcel.urdf", "axol_jelly_parcel.urdf"]
+)
 def test_the_parcel_plate_folds_back_as_it_opens(urdf: str) -> None:
     joints = gripper_joints(URDF_DIR / urdf)
     # Closed: alongside the jaw. Open: half a turn, each side its own way.
@@ -65,7 +67,9 @@ def test_the_classic_model_has_no_gripper_joints() -> None:
 
 
 def test_the_scene_mask_poses_the_open_plate() -> None:
-    poser = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly="parcel"))
+    poser = RobotPoser.from_urdf(
+        urdf_path(AxolModel.MOBILE, gripper="parcel", jelly="v2")
+    )
     arm = np.zeros(8)
     closed = poser.base_from("left_plate", arm, arm)
     arm[7] = 1.0
@@ -79,9 +83,7 @@ def test_the_scene_mask_poses_the_open_plate() -> None:
 
 
 def test_jog_state_carries_the_gripper_joints() -> None:
-    kinematics = SimpleNamespace(
-        robot_model="mobile", gripper="parcel_v1", jelly="parcel"
-    )
+    kinematics = SimpleNamespace(robot_model="mobile", gripper="parcel_v1", jelly="v2")
     joints = _model_gripper_joints(kinematics)
     assert joints is not None
     robot = SimpleNamespace(

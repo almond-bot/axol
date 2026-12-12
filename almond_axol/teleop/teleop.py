@@ -232,6 +232,7 @@ class VRTeleop:
             resolve_gripper,
             resolve_jelly_design,
             resolve_robot_model,
+            resolve_wrist_camera,
         )
 
         robot_model = resolve_robot_model(
@@ -247,6 +248,12 @@ class VRTeleop:
                 kinematics_config,
                 gripper=resolve_gripper(kinematics_config.gripper or config.gripper),
                 jelly_design=resolve_jelly_design(kinematics_config.jelly_design),
+            )
+        # Every model but the classic one has a URDF per wrist camera.
+        if robot_model is not AxolModel.CLASSIC:
+            kinematics_config = replace(
+                kinematics_config,
+                wrist_camera=resolve_wrist_camera(kinematics_config.wrist_camera),
             )
         self._robot = robot
         self._jelly = jelly
@@ -273,6 +280,7 @@ class VRTeleop:
             broadcast_json=self._broadcast_json,
             robot_model=kinematics_config.robot_model,
             jelly_design=kinematics_config.jelly_design,
+            wrist_camera=kinematics_config.wrist_camera,
         )
         # Live session settings (box mode, re-engage, grip force, …): applied
         # from `set` messages off any client, published back as `settings`.

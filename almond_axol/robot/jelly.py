@@ -306,7 +306,7 @@ class JellyConfig:
 
     Attributes:
         design:          Which Jelly this is: ``"standard"`` or ``"parcel"``
-                         (the smaller parcel Jelly). Selects the mobile Axol's URDF
+                         (the smaller Jelly v2). Selects the mobile Axol's URDF
                          (:func:`almond_axol.constants.urdf_path`): the body
                          IK keeps the arms clear of and the 3D views draw.
                          Nothing on the bus tells the two apart.

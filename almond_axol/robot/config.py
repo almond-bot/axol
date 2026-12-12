@@ -40,6 +40,7 @@ from ..constants import (
     Joint,
     is_parcel_gripper,
     normalize_gripper,
+    normalize_wrist_camera,
 )
 from ..motor.motor import _JOINT_CONFIG
 from .calibration import (
@@ -524,6 +525,7 @@ class PositionForceConfig:
 #: ``"parcel"``, the earlier name for ``"parcel_v1"``: it still parses and is
 #: stored as ``"parcel_v1"``.
 GripperType = Literal["parallel", "parcel_v1", "parcel_v2", "parcel"]
+WristCameraType = Literal["zed_x_one_s", "zed_x_nano"]
 
 #: wrist_3's default mass (kg, gripper included) with a parcel gripper
 #: fitted, in place of the stock gripper's ``ArmConfig().wrist_3.mass``.
@@ -1550,6 +1552,14 @@ class AxolConfig:
                          parcel versions apart: with the wrong one the jaws
                          rest closed after bring-up. Teleop's box mode is
                          only available with a parcel gripper.
+        wrist_camera:    Which camera rides on each parallel gripper:
+                         ``"zed_x_one_s"`` (the default, the Camera Kit's ZED
+                         X One S on its mount) or ``"zed_x_nano"`` (a ZED X
+                         Nano on its own mount). Selects the URDF
+                         (:func:`almond_axol.constants.urdf_path`): where the
+                         wrist camera's frame is, what IK keeps clear and
+                         what the 3D views draw. Only a Nano's depth goes
+                         into the 3D scene.
         max_step_rad:    Maximum allowed change in any arm joint (rad)
                          between consecutive ``motion_control`` calls.
                          Commands that exceed this are dropped and a warning
@@ -1615,6 +1625,7 @@ class AxolConfig:
     )
     has_gripper: bool = True
     gripper: GripperType = "parallel"
+    wrist_camera: WristCameraType = "zed_x_one_s"
     max_step_rad: float = 0.5
     left_stiffness: float | list[float] = 1.0
     right_stiffness: float | list[float] = 1.0
@@ -1645,6 +1656,7 @@ class AxolConfig:
 
     def __post_init__(self) -> None:
         self.gripper = normalize_gripper(self.gripper)  # type: ignore[assignment]
+        self.wrist_camera = normalize_wrist_camera(self.wrist_camera)  # type: ignore[assignment]
         if self.robot_model is not None:
             self.robot_model = AxolModel(str(self.robot_model).strip().lower()).value
         if is_parcel_gripper(self.gripper) and self.has_gripper:

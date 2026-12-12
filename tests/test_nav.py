@@ -1296,14 +1296,14 @@ class SessionTest(_TempHome):
         steps: int = 400,
         seed: int = 12,
     ) -> tuple[NavSession, list[int], list[str]]:
-        """Drive to ``goal`` (world frame) with parcel Jelly's lidar, from
+        """Drive to ``goal`` (world frame) with Jelly v2's lidar, from
         fixes at the base's true pose (no localizer).
 
         ``tilt_error`` (rad) tilts the real lidar further down than the
         mount the session is given, so the floor reads lower with distance.
         ``fix_z`` (m) is the fix's height error.
         """
-        # Parcel Jelly's lidar: 16 cm up, tilted 9.3 degrees down ahead.
+        # Jelly v2's lidar: 16 cm up, tilted 9.3 degrees down ahead.
         mount = pose_matrix(0.215, 0.0, 0.159, 0.0, math.radians(9.3), 0.0)
         real = pose_matrix(0.215, 0.0, 0.159, 0.0, math.radians(9.3) + tilt_error, 0.0)
         lidar = SimLidar(world, real, points_per_frame=6000, seed=seed)

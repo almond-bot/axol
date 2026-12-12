@@ -24,10 +24,11 @@ Camera links by slot (the camera settings' slot names):
 ``right_arm``         ``right_wrist_nano_left_optical``
 ====================  ================================================
 
-Only the parcel Jelly's model has the Nano links (the Nanos ride on its
-parcel grippers), so wrist depth stays off on every other model. The URDFs'
-``*_wrist_camera_optical`` frames are the ZED X One S lens, not a Nano's. The
-simulator, which renders from those frames, passes them explicitly.
+Only the models with a ZED X Nano on each wrist have the Nano links (the
+parallel gripper's Nano models, ``AxolConfig.wrist_camera = zed_x_nano``, and
+the parcel gripper on Jelly v2), so wrist depth stays off on every other
+model. On the One S models, ``*_wrist_camera_optical`` is the One S lens.
+The simulator, which renders from those frames, passes them explicitly.
 """
 
 from __future__ import annotations
@@ -185,6 +186,7 @@ class RobotPoser:
             resolve_gripper,
             resolve_jelly_design,
             resolve_robot_model,
+            resolve_wrist_camera,
         )
 
         model = resolve_robot_model()
@@ -193,6 +195,9 @@ class RobotPoser:
             model,
             gripper=resolve_gripper(None) if mobile else "parallel",
             jelly=resolve_jelly_design(None) if mobile else "standard",
+            wrist_camera=resolve_wrist_camera(None)
+            if model is not AxolModel.CLASSIC
+            else "zed_x_one_s",
         )
         return cls.from_urdf(path)
 

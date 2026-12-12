@@ -1,4 +1,4 @@
-"""Teleop on the parcel Jelly with the lift low.
+"""Teleop on Jelly v2 with the lift low.
 
 With the lift fully down the deck sits close under the shoulders: the upper
 arms rest in its collision shell, and an arm pulled in near the middle can
@@ -156,7 +156,7 @@ def _vr(p: np.ndarray) -> VRPosition:
 
 
 class LowLiftSimTest(unittest.TestCase):
-    """A real IK worker on the parcel Jelly with the lift fully down."""
+    """A real IK worker on Jelly v2 with the lift fully down."""
 
     HZ = 120.0
 

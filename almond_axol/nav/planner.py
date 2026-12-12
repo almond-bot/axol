@@ -52,12 +52,12 @@ class NoPath(RuntimeError):
 class PlannerConfig:
     """Tuning for :class:`Planner`.
 
-    The defaults fit the parcel Jelly with Axol's arms at rest: 0.50 x
+    The defaults fit Jelly v2 with Axol's arms at rest: 0.50 x
     0.53 m (half 0.25 x 0.265, see :class:`~.safety.SafetyConfig`).
 
     Attributes:
         robot_radius: Where obstacles are at least this far from the base's
-                      centre, it can turn on the spot (m). The parcel Jelly's
+                      centre, it can turn on the spot (m). Jelly v2's
                       corners reach 0.364 m, plus a 3 cm margin. Live and
                       remembered obstacles always keep at least this.
         tight_radius: Closest the base's centre may come to a mapped wall

@@ -75,12 +75,12 @@ export function SimRobotPicker({
       {value.model === "mobile" && (
         <>
           <div className="flex items-center justify-between gap-4">
-            <span className="text-xs text-white/55">Parcel Jelly</span>
+            <span className="text-xs text-white/55">Jelly v2</span>
             <Switch
-              checked={value.jelly === "parcel"}
+              checked={value.jelly === "v2"}
               disabled={disabled}
-              onChange={(on) => onChange({ ...value, jelly: on ? "parcel" : "standard" })}
-              aria-label="Parcel Jelly"
+              onChange={(on) => onChange({ ...value, jelly: on ? "v2" : "standard" })}
+              aria-label="Jelly v2"
             />
           </div>
           <div className="flex items-center justify-between gap-4">

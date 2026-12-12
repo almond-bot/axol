@@ -31,7 +31,7 @@ import {
   type LidarSettings,
 } from "@/lib/lidar"
 import { mapStatusLine } from "@/lib/lidar-map"
-import { type AxolModel, type GripperType, type JellyDesign } from "@/lib/supervisor"
+import type { HostRobot } from "@/lib/held-robot"
 
 const SHOW_MAP_KEY = "axolSensorsShowMap"
 
@@ -56,7 +56,7 @@ export default function SensorsWorkspace({
   video,
   cameras,
 }: {
-  robot: { model: AxolModel; gripper: GripperType; jelly: JellyDesign } | null
+  robot: HostRobot | null
   /** Where camera video comes from: the Host Computer's VR server. */
   video: { host: string; vrPort: number }
   /** An operation is streaming the cameras. */

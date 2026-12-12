@@ -142,7 +142,15 @@ You can preview any card by hovering it. You can pick one only while Axol is con
 
 Until a version is saved, **Set up** on the **Overview** shows the mount cards with a **Save** button. The **Devices** page shows the same cards under **What is Axol mounted on?**. Runs that drive the arms list *Choose what Axol is mounted on* under [Before you start](#before-you-start). Sim runs and runs with the arms off don't need it. While Jelly's wheel or lift adapter is plugged in, the panel doesn't ask what Axol is mounted on.
 
-On Axol on Jelly with the parcel gripper (**Gripper** in **Axol settings → Robot**), the panel uses the parcel gripper's model. On the parcel Jelly (**Jelly type** set to `parcel` in **Jelly settings → Setup**), it uses the parcel Jelly's model, which shows the parcel gripper. **Gripper** still sets which gripper Axol drives. To force a version, set `kinematics.robot_model` under **General settings → Advanced → Kinematics**, or pass `--kinematics.robot_model` on the CLI.
+The panel picks the robot's model from these settings:
+
+| Setting | Where | What it picks |
+|---|---|---|
+| **Gripper** | **Axol settings → Robot** | The parallel gripper or the parcel gripper. |
+| **Wrist camera** | **Axol settings → Robot** | With the parallel gripper, the ZED X One S or a ZED X Nano on its own mount. |
+| **Jelly type** | **Jelly settings → Setup** | Jelly or Jelly v2. |
+
+With the parcel gripper on Jelly v2, the model has a ZED X Nano on each wrist. To force a version, set `kinematics.robot_model` under **General settings → Advanced → Kinematics**, or pass `--kinematics.robot_model` on the CLI.
 
 ### Axol and Mantis
 
@@ -242,7 +250,7 @@ Settings that apply to every run live on the **Settings** page. Switch between *
 
 | Tab | What's in it |
 |---|---|
-| **Setup** | **Jelly type**, and the **Jelly wheels** and **Jelly lift** switches. Set **Jelly type** to `parcel` on the parcel Jelly. Turn a switch off to leave that part of Jelly still, even when it is attached. |
+| **Setup** | **Jelly type**, and the **Jelly wheels** and **Jelly lift** switches. Set **Jelly type** to `v2` on Jelly v2. Turn a switch off to leave that part of Jelly still, even when it is attached. |
 | **Parameters** | Drive speeds and other Jelly settings. |
 
 **General settings**
@@ -322,7 +330,7 @@ While the operation starts, its screen shows what it is doing and how far along 
 
 | Operation | Needs | What it does |
 |---|---|---|
-| **Teleop** | Axol, Mantis, or sim | Drive Axol from this page, from a Quest, or both. Plan arm moves, jog the grippers, drive Jelly and its lift, and pick points on the 3D scene. With Mantis selected, drive the rig grippers from their triggers. Turn on **sim** to drive a simulated Axol in the browser, and pick its version under **Sim robot**. For Axol on Jelly, turn on **Parcel Jelly**, **Parcel gripper** or both to simulate those. See [Teleop](#teleop). |
+| **Teleop** | Axol, Mantis, or sim | Drive Axol from this page, from a Quest, or both. Plan arm moves, jog the grippers, drive Jelly and its lift, and pick points on the 3D scene. With Mantis selected, drive the rig grippers from their triggers. Turn on **sim** to drive a simulated Axol in the browser, and pick its version under **Sim robot**. For Axol on Jelly, turn on **Jelly v2**, **Parcel gripper** or both to simulate those. See [Teleop](#teleop). |
 | **Gravity compensation** | Axol | Hold the arms weightless so you can move them by hand. |
 | **Waypoints** | Axol or sim | Teach a path by hand and replay it. See [Waypoints](#waypoints). |
 | **Sensors** | A lidar or cameras | See the lidar's live 3D map with the robot on it, and the camera feeds. Nothing moves. See [Sensors](#sensors). |

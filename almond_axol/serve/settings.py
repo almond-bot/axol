@@ -58,10 +58,13 @@ from ..constants import (
     GRIPPER_ALIASES,
     GRIPPER_MAX_TORQUE,
     GRIPPER_TYPES,
+    JELLY_DESIGN_ALIASES,
     JELLY_DESIGNS,
     PARCEL_GRIPPERS,
+    WRIST_CAMERAS,
     normalize_gripper,
     normalize_jelly_design,
+    normalize_wrist_camera,
 )
 from ..tracker.trigger import validate_trigger_full_scale
 from ..utils.can_channels import require_distinct_axol_channels, require_mantis_channels
@@ -479,6 +482,20 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 ),
             ),
             SettingDef(
+                key="axol.wrist_camera",
+                label="Wrist camera",
+                type="select",
+                options=WRIST_CAMERAS,
+                help=(
+                    "The camera on each parallel gripper. zed_x_one_s is the "
+                    "Camera Kit's ZED X One S. zed_x_nano is a ZED X Nano on its "
+                    "own mount. Axol uses it to keep the arms from hitting the "
+                    "cameras and to place their images, and the 3D views show it. "
+                    "Only a ZED X Nano adds depth to the 3D scene."
+                ),
+                ui={"showWhen": {"key": "axol.gripper", "oneOf": ["parallel"]}},
+            ),
+            SettingDef(
                 key="axol.left.gripper.torque_limit",
                 label="Left gripper torque limit (Nm)",
                 type="number",
@@ -599,8 +616,8 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 type="select",
                 options=JELLY_DESIGNS,
                 help=(
-                    "Which Jelly Axol rides on. standard is the stock Jelly. parcel "
-                    "is the smaller parcel Jelly. "
+                    "Which Jelly Axol rides on. standard is the stock Jelly. v2 is "
+                    "Jelly v2, the smaller base with a lidar. "
                     "Axol uses it to keep the arms from hitting Jelly, and the 3D "
                     "views show it."
                 ),
@@ -1818,7 +1835,8 @@ class SettingsStore:
 
     @staticmethod
     def _rename_gripper(values: dict[str, Any]) -> None:
-        """Read a gripper saved under an earlier name as its current one.
+        """Read a gripper or Jelly design saved under an earlier name as its
+        current one.
 
         A file saved while there was one parcel gripper names it ``parcel``;
         that gripper is ``parcel_v1`` (:data:`GRIPPER_ALIASES`). Any other
@@ -1827,6 +1845,10 @@ class SettingsStore:
         saved = values.get("axol.gripper")
         if isinstance(saved, str) and saved in GRIPPER_ALIASES:
             values["axol.gripper"] = GRIPPER_ALIASES[saved]
+        # Jelly v2 was saved as ``parcel`` (JELLY_DESIGN_ALIASES).
+        design = values.get("jelly.design")
+        if isinstance(design, str) and design in JELLY_DESIGN_ALIASES:
+            values["jelly.design"] = JELLY_DESIGN_ALIASES[design]
 
     def _repair_axol_channels(self, values: dict[str, Any]) -> None:
         """Drop a persisted Axol arm map that the store would refuse to save.
@@ -1942,6 +1964,11 @@ class SettingsStore:
                 if key == "axol.gripper" and value is not None:
                     try:
                         incoming[key] = normalize_gripper(value)
+                    except ValueError as exc:
+                        raise ValueError(f"{key}: {exc}") from exc
+                if key == "axol.wrist_camera" and value is not None:
+                    try:
+                        incoming[key] = normalize_wrist_camera(value)
                     except ValueError as exc:
                         raise ValueError(f"{key}: {exc}") from exc
                 if key == "jelly.design" and value is not None:

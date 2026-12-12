@@ -745,7 +745,7 @@ def test_the_stroke_comes_from_the_urdf() -> None:
 
     parallel = gripper_joints(urdf_path("mobile", gripper="parallel"))
     assert parallel.max_width("left") == pytest.approx(0.095)
-    parcel = gripper_joints(urdf_path("mobile", jelly="parcel"))
+    parcel = gripper_joints(urdf_path("mobile", gripper="parcel", jelly="v2"))
     assert parcel.max_width("left") is None
 
 
@@ -1286,7 +1286,7 @@ def test_the_gripper_shapes_match_the_urdf() -> None:
     assert reach == pytest.approx(PARALLEL.reach_m, abs=0.002)
     for side, sign in (("left", 1.0), ("right", -1.0)):
         reach, ends = _gripper_extent(
-            "parcel", "parcel", side, {f"{side}_plate_joint": 0.0}
+            "parcel", "v2", side, {f"{side}_plate_joint": 0.0}
         )
         assert reach == pytest.approx(PARCEL.reach_m, abs=0.002)
         # The blade is the end farthest off the axis; its inner face is the

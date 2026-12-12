@@ -21,11 +21,12 @@ pay for building it.
 
 Each :class:`~almond_axol.constants.AxolModel` (hardware version) has its own
 URDF and therefore its own robot and collision model; both are cached per
-version (and, on the mobile Axol, per Jelly design and gripper). A ``model``
-of ``None`` is inferred — mobile when Jelly is enabled — by
+version (and per Jelly design, gripper and wrist camera). A ``model`` of
+``None`` is inferred — mobile when Jelly is enabled — by
 :func:`almond_axol.settings.resolve_robot_model`, a ``gripper`` of ``None``
-by :func:`almond_axol.settings.resolve_gripper`, and a ``jelly`` design of
-``None`` by :func:`almond_axol.settings.resolve_jelly_design`.
+by :func:`almond_axol.settings.resolve_gripper`, a ``jelly`` design of
+``None`` by :func:`almond_axol.settings.resolve_jelly_design`, and a
+``wrist_camera`` of ``None`` by :func:`almond_axol.settings.resolve_wrist_camera`.
 """
 
 from __future__ import annotations
@@ -48,7 +49,12 @@ from ..constants import (
     urdf_arm_joint_names,
     urdf_path,
 )
-from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
+from ..settings import (
+    resolve_gripper,
+    resolve_jelly_design,
+    resolve_robot_model,
+    resolve_wrist_camera,
+)
 from .collision import ArmBodyCollision
 from .gripper_joints import finger_gap
 
@@ -95,7 +101,7 @@ _MARGIN_REST_BUFFER = 0.002
 _lock = threading.RLock()
 # Keyed by (version, gripper, Jelly design): the parcel gripper and the parcel
 # Jelly have their own URDFs.
-_Key = tuple[AxolModel, str, str]
+_Key = tuple[AxolModel, str, str, str]
 _urdf: dict[_Key, yourdfpy.URDF] = {}
 _robot: dict[_Key, pk.Robot] = {}
 _robot_coll: dict[_Key, ArmBodyCollision] = {}
@@ -107,17 +113,25 @@ _finger_slide: dict[_Key, tuple[np.ndarray, np.ndarray, float, float]] = {}
 _LIFT_JOINT = "lift"
 
 
-def _key(model: AxolModel | str | None, gripper: str | None, jelly: str | None) -> _Key:
+def _key(
+    model: AxolModel | str | None,
+    gripper: str | None,
+    jelly: str | None,
+    wrist_camera: str | None = None,
+) -> _Key:
     resolved = resolve_robot_model(model)
-    # Only the mobile Axol has a URDF per gripper and Jelly design: skip the
-    # settings lookups for the others.
+    # Only the mobile Axol has a URDF per gripper and Jelly design, and the
+    # classic one has no wrist camera: skip those settings lookups.
+    if resolved is AxolModel.CLASSIC:
+        return resolved, "parallel", "standard", "zed_x_one_s"
+    camera = resolve_wrist_camera(wrist_camera)
     if resolved is AxolModel.MOBILE:
-        return resolved, resolve_gripper(gripper), resolve_jelly_design(jelly)
-    return resolved, "parallel", "standard"
+        return resolved, resolve_gripper(gripper), resolve_jelly_design(jelly), camera
+    return resolved, "parallel", "standard", camera
 
 
 def _path(key: _Key) -> Path:
-    return urdf_path(key[0], gripper=key[1], jelly=key[2])
+    return urdf_path(key[0], gripper=key[1], jelly=key[2], wrist_camera=key[3])
 
 
 def ik_urdf_xml(path: Path) -> str:
@@ -168,11 +182,12 @@ def shared_urdf(
     *,
     gripper: str | None = None,
     jelly: str | None = None,
+    wrist_camera: str | None = None,
 ) -> yourdfpy.URDF:
     """The parsed bundled URDF for ``model``, as IK sees it, loaded once per
     process."""
     with _lock:
-        return _load_urdf(_key(model, gripper, jelly))
+        return _load_urdf(_key(model, gripper, jelly, wrist_camera))
 
 
 def shared_robot(
@@ -180,6 +195,7 @@ def shared_robot(
     *,
     gripper: str | None = None,
     jelly: str | None = None,
+    wrist_camera: str | None = None,
 ) -> pk.Robot:
     """The pyroki robot for ``model``'s bundled URDF, built once per process.
 
@@ -189,7 +205,7 @@ def shared_robot(
     design.
     """
     with _lock:
-        key = _key(model, gripper, jelly)
+        key = _key(model, gripper, jelly, wrist_camera)
         if key not in _robot:
             _robot[key] = pk.Robot.from_urdf(_load_urdf(key))
         return _robot[key]
@@ -200,15 +216,20 @@ def shared_robot_collision(
     *,
     gripper: str | None = None,
     jelly: str | None = None,
+    wrist_camera: str | None = None,
 ) -> ArmBodyCollision:
     """``model``'s torso<->arm collision model, built once per process."""
     with _lock:
-        key = _key(model, gripper, jelly)
+        key = _key(model, gripper, jelly, wrist_camera)
         if key not in _robot_coll:
             _robot_coll[key] = _build_robot_collision(
                 _load_urdf(key),
                 torso_links(key[0]),
-                tuple(shared_robot(key[0], gripper=key[1], jelly=key[2]).links.names),
+                tuple(
+                    shared_robot(
+                        key[0], gripper=key[1], jelly=key[2], wrist_camera=key[3]
+                    ).links.names
+                ),
             )
         return _robot_coll[key]
 
@@ -218,6 +239,7 @@ def lift_link_shift(
     *,
     gripper: str | None = None,
     jelly: str | None = None,
+    wrist_camera: str | None = None,
 ) -> tuple[np.ndarray, float]:
     """How the lift moves each IK link relative to the arms, and its travel.
 
@@ -231,9 +253,13 @@ def lift_link_shift(
     (m). A version without a lift has zero shift and travel.
     """
     with _lock:
-        key = _key(model, gripper, jelly)
+        key = _key(model, gripper, jelly, wrist_camera)
         if key not in _lift_shift:
-            names = list(shared_robot(key[0], gripper=key[1], jelly=key[2]).links.names)
+            names = list(
+                shared_robot(
+                    key[0], gripper=key[1], jelly=key[2], wrist_camera=key[3]
+                ).links.names
+            )
             _lift_shift[key] = _measure_lift_shift(_path(key), names)
         return _lift_shift[key]
 
@@ -243,6 +269,7 @@ def finger_slide(
     *,
     gripper: str | None = None,
     jelly: str | None = None,
+    wrist_camera: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """How the gripper opening moves each finger link.
 
@@ -260,9 +287,13 @@ def finger_slide(
     classic URDF) has zero axes and stroke.
     """
     with _lock:
-        key = _key(model, gripper, jelly)
+        key = _key(model, gripper, jelly, wrist_camera)
         if key not in _finger_slide:
-            names = list(shared_robot(key[0], gripper=key[1], jelly=key[2]).links.names)
+            names = list(
+                shared_robot(
+                    key[0], gripper=key[1], jelly=key[2], wrist_camera=key[3]
+                ).links.names
+            )
             _finger_slide[key] = _measure_finger_slide(_path(key), names)
         return _finger_slide[key]
 

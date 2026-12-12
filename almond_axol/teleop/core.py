@@ -50,7 +50,12 @@ from ..constants import ARM_JOINTS, AxolModel, Joint, is_parcel_gripper, urdf_pa
 from ..kinematics.gripper_joints import GripperJoints, gripper_joints
 from ..robot.control import ContactWatchdog
 from ..robot.gravity import GravityCompensator
-from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
+from ..settings import (
+    resolve_gripper,
+    resolve_jelly_design,
+    resolve_robot_model,
+    resolve_wrist_camera,
+)
 from .absolute_pose import AbsoluteCalibration
 from .box import right_stick_axis
 from .config import VRTeleopConfig
@@ -373,6 +378,9 @@ class VRTeleopCore:
         jelly_design: The Jelly design the IK solver runs
             (``KinematicsConfig.jelly_design``), which picks the mobile
             Axol's URDF too. ``None`` reads it from the shared settings.
+        wrist_camera: The wrist camera the IK solver runs
+            (``KinematicsConfig.wrist_camera``), which picks the URDF too.
+            ``None`` reads it from the shared settings.
         broadcast_mode: Optional callback ``(key: str, value) -> None`` fired
             on the IK thread whenever a live setting changes (see
             :meth:`set_live`), so the adapter can push the new state to the
@@ -393,6 +401,7 @@ class VRTeleopCore:
         robot_model: str | None = None,
         *,
         jelly_design: str | None = None,
+        wrist_camera: str | None = None,
         record_raw_tcp: bool = False,
     ) -> None:
         self.config = config
@@ -403,6 +412,9 @@ class VRTeleopCore:
             model,
             gripper=resolve_gripper(config.gripper) if mobile else "parallel",
             jelly=resolve_jelly_design(jelly_design) if mobile else "standard",
+            wrist_camera=resolve_wrist_camera(wrist_camera)
+            if model is not AxolModel.CLASSIC
+            else "zed_x_one_s",
         )
         self._urdf_file = urdf.name
         # The URDF's gripper joints, posed from each opening in the joints

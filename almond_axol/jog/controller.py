@@ -88,6 +88,7 @@ def _model_gripper_joints(kinematics: object) -> GripperJoints | None:
             model,
             gripper=getattr(kinematics, "gripper", "parallel"),
             jelly=getattr(kinematics, "jelly", "standard"),
+            wrist_camera=getattr(kinematics, "wrist_camera", "zed_x_one_s"),
         )
         return gripper_joints(path)
     except Exception:  # noqa: BLE001 - the view keeps the fingers still
@@ -399,6 +400,7 @@ class JogController:
             model,
             gripper=getattr(kinematics, "gripper", "parallel"),
             jelly=getattr(kinematics, "jelly", "standard"),
+            wrist_camera=getattr(kinematics, "wrist_camera", "zed_x_one_s"),
         )
 
     def _require_planner(self, timeout: float = 120.0) -> JogPlanner:

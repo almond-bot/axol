@@ -581,6 +581,7 @@ class _TorsoPose:
                     resolve_gripper,
                     resolve_jelly_design,
                     resolve_robot_model,
+                    resolve_wrist_camera,
                 )
 
                 model = resolve_robot_model()
@@ -589,6 +590,9 @@ class _TorsoPose:
                     model,
                     gripper=resolve_gripper(None) if mobile else "parallel",
                     jelly=resolve_jelly_design(None) if mobile else "standard",
+                    wrist_camera=resolve_wrist_camera(None)
+                    if model is not AxolModel.CLASSIC
+                    else "zed_x_one_s",
                 )
             path = Path(path)
             chain = UrdfChain.load(path)

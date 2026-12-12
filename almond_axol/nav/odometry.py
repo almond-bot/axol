@@ -61,7 +61,7 @@ class OdometryConfig:
     max_correspondence: float = 1.0
     lru_horizon: int = 100
     threads: int = 4
-    # The parcel Jelly (the only one with the lidar) and Axol at rest, plus
+    # Jelly v2 (the only one with the lidar) and Axol at rest, plus
     # 3 cm: on the robot every scan point on itself fell inside this, and
     # none between it and the old +-0.40 m box. A bigger box hides real
     # obstacles beside the base from the obstacle monitor.

@@ -35,7 +35,13 @@ import { useJointPose } from "@/components/lidar/joint-push"
 import { floorAboveBase, type LidarCloud, type LidarMount, type LidarSettings } from "@/lib/lidar"
 import { poseMatrix, type LidarMap } from "@/lib/lidar-map"
 import { type LiveRobotSample } from "@/lib/live-robot"
-import { type AxolModel, type GripperType, type JellyDesign } from "@/lib/supervisor"
+import type { HostRobot } from "@/lib/held-robot"
+import {
+  type AxolModel,
+  type GripperType,
+  type JellyDesign,
+  type WristCamera,
+} from "@/lib/supervisor"
 
 /** Camera moves the page's buttons ask for. */
 export interface SceneView {
@@ -83,14 +89,16 @@ function RobotModel({
   robotModel,
   gripper,
   jelly,
+  camera,
   joints,
 }: {
   robotModel: AxolModel
   gripper: GripperType
   jelly: JellyDesign
+  camera?: WristCamera
   joints: RefObject<LiveRobotSample | null>
 }) {
-  const { model } = useUrdfRobot(robotModel, gripper, jelly)
+  const { model } = useUrdfRobot(robotModel, gripper, jelly, undefined, false, camera)
   const robot = model?.robot ?? null
   const offset = useMemo(() => {
     if (!robot) return null
@@ -252,7 +260,7 @@ export function SensorScene({
   mapEpoch: number | null
   settings: LidarSettings
   mount: LidarMount | null
-  robot: { model: AxolModel; gripper: GripperType; jelly: JellyDesign } | null
+  robot: HostRobot | null
   joints: RefObject<LiveRobotSample | null>
   follow: boolean
   viewRef: MutableRefObject<SceneView | null>
@@ -296,6 +304,7 @@ export function SensorScene({
               robotModel={robot.model}
               gripper={robot.gripper}
               jelly={robot.jelly}
+              camera={robot.camera}
               joints={joints}
             />
           )}

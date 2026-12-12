@@ -1,4 +1,4 @@
-"""Sim Teleop on the parcel Jelly, end to end: scene, lidar map, pick, navigation.
+"""Sim Teleop on Jelly v2, end to end: scene, lidar map, pick, navigation.
 
 What ``axol teleop --sim`` sets up for the 3D scene (``cli/teleop.py``'s
 ``_start_sim_scene``: a simulated lidar plus a simulated head depth camera in
@@ -55,14 +55,21 @@ _TABLE_HALF = (0.35, 0.6)
 _WORLD_FROM_START = planar_matrix(*TELEOP_START)
 
 
-def _sim_cfg() -> TeleopCmdConfig:
+def _sim_cfg(gripper: str = "parallel") -> TeleopCmdConfig:
+    """Axol on Jelly v2 with a ZED X Nano on each wrist."""
     cfg = TeleopCmdConfig(sim=True)
     cfg.kinematics.robot_model = "mobile"
-    cfg.kinematics.jelly_design = "parcel"
+    cfg.kinematics.jelly_design = "v2"
+    cfg.kinematics.gripper = gripper
+    cfg.kinematics.wrist_camera = "zed_x_nano"
     return cfg
 
 
 _CFG = _sim_cfg()
+# The pick check starts with the hands below the table top. The parallel
+# gripper with its camera is too long to plan around the table's edge from
+# there, so it plans with the parcel gripper.
+_PICK_CFG = _sim_cfg("parcel_v2")
 
 
 class _SimArbiter:
@@ -183,7 +190,7 @@ def _check_arm_plans_avoid_the_scene(scene: SceneHub) -> None:
 
     obstacles = scene.obstacles()
     assert obstacles is not None and len(obstacles) > 500
-    planner = teleop_cli._page_planner(_CFG)()  # noqa: SLF001
+    planner = teleop_cli._page_planner(_PICK_CFG)()  # noqa: SLF001
     kin = planner._kin  # noqa: SLF001
     q = np.zeros(14, np.float32)
     # Pointing down (tip +Z up), turned like the gripper is now.
@@ -414,7 +421,7 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
 def test_sim_scan_fills_gaps_with_the_wrist_cameras(
     sim_teleop: tuple[TestClient, SceneHub, LidarHub],
 ) -> None:
-    """Fill gaps on the sim parcel Jelly: the scan moves a wrist camera to
+    """Fill gaps on the sim Jelly v2: the scan moves a wrist camera to
     views the head camera can't see, around the scene, and back; the scene
     then has fewer gaps."""
     import asyncio

@@ -162,14 +162,39 @@ describe("supervisor API client", () => {
     expect(api.urdfUrl("classic", "parcel").endsWith("/api/urdf/axol.urdf")).toBe(true)
     expect(api.urdfUrl("ox_cart").endsWith("/api/urdf/axol_ox_cart.urdf")).toBe(true)
     expect(api.urdfUrl("owl", "parcel").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
-    // The parcel Jelly has one model, with the parcel gripper, whatever the gripper.
-    for (const gripper of ["parallel", "parcel"] as const) {
-      expect(
-        api.urdfUrl("mobile", gripper, "parcel").endsWith("/api/urdf/axol_parcel_jelly.urdf")
-      ).toBe(true)
-    }
-    expect(api.urdfUrl("owl", "parcel", "parcel").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
-    expect(api.parseJellyDesign("parcel")).toBe("parcel")
+    // Jelly v2 has a model per gripper.
+    expect(api.urdfUrl("mobile", "parallel", "v2").endsWith("/api/urdf/axol_jelly_v2.urdf")).toBe(
+      true
+    )
+    expect(
+      api.urdfUrl("mobile", "parcel", "v2").endsWith("/api/urdf/axol_jelly_v2_parcel.urdf")
+    ).toBe(true)
+    expect(api.urdfUrl("owl", "parcel", "v2").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
+    // The parallel gripper has a model per wrist camera (not the classic Axol,
+    // nor the parcel gripper).
+    expect(
+      api
+        .urdfUrl("mobile", "parallel", "v2", "zed_x_nano")
+        .endsWith("/api/urdf/axol_jelly_v2_nano.urdf")
+    ).toBe(true)
+    expect(
+      api
+        .urdfUrl("standalone", "parallel", "standard", "zed_x_nano")
+        .endsWith("/api/urdf/axol_standalone_nano.urdf")
+    ).toBe(true)
+    expect(
+      api.urdfUrl("classic", "parallel", "standard", "zed_x_nano").endsWith("/api/urdf/axol.urdf")
+    ).toBe(true)
+    expect(
+      api
+        .urdfUrl("mobile", "parcel", "v2", "zed_x_nano")
+        .endsWith("/api/urdf/axol_jelly_v2_parcel.urdf")
+    ).toBe(true)
+    expect(api.parseWristCamera("zed_x_nano")).toBe("zed_x_nano")
+    expect(api.parseWristCamera(undefined)).toBe("zed_x_one_s")
+    // Hosts that predate the name call Jelly v2 parcel.
+    expect(api.parseJellyDesign("parcel")).toBe("v2")
+    expect(api.parseJellyDesign("v2")).toBe("v2")
     expect(api.parseJellyDesign(undefined)).toBe("standard")
     expect(api.parseJellyDesign("bogus")).toBe("standard")
     expect(api.parseGripper("parcel")).toBe("parcel")

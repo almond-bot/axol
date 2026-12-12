@@ -541,6 +541,7 @@ def _page_planner(cfg: TeleopCmdConfig) -> Callable[[], "JogPlanner"]:
     model = kinematics.robot_model
     gripper = kinematics.gripper or cfg.axol.gripper
     jelly_design = kinematics.jelly_design or cfg.jelly.design
+    wrist_camera = kinematics.wrist_camera or cfg.axol.wrist_camera
 
     def planner() -> "JogPlanner":
         from ..jog.planner import JogPlanner
@@ -551,6 +552,7 @@ def _page_planner(cfg: TeleopCmdConfig) -> Callable[[], "JogPlanner"]:
                 model,
                 gripper=gripper,
                 jelly=jelly_design,
+                wrist_camera=wrist_camera,
                 mount=kinematics.mount,
                 collision=kinematics.self_collision,
                 collision_margin=kinematics.self_collision_margin,
@@ -654,6 +656,7 @@ def _session_urdf(cfg: TeleopCmdConfig) -> str | None:
                 jelly=(cfg.kinematics.jelly_design or cfg.jelly.design)
                 if mobile
                 else "standard",
+                wrist_camera=cfg.kinematics.wrist_camera or cfg.axol.wrist_camera,
             )
         )
     except (ValueError, KeyError):
@@ -693,15 +696,15 @@ def _follow_relay(relay: Any, owner: object, urdf: str | None) -> None:
 def _start_sim_scene(
     cfg: TeleopCmdConfig, arbiter: "TeleopArbiter", owner: object
 ) -> None:
-    """Simulated depth (and on the parcel Jelly, a simulated lidar) for ``--sim``.
+    """Simulated depth (and on Jelly v2, a simulated lidar) for ``--sim``.
 
     The sim robot starts at :data:`~almond_axol.nav.sim.TELEOP_START` in
     :func:`~almond_axol.nav.sim.teleop_world`, facing a table. The head
-    camera renders that room into the 3D scene; on the parcel Jelly (the one
+    camera renders that room into the 3D scene; on Jelly v2 (the one
     Jelly with a lidar) the lidar scans the same room, so the scene and the
     lidar map line up. Undo with :func:`_stop_sim_scene`.
     """
-    from ..constants import AxolModel, normalize_jelly_design
+    from ..constants import AxolModel, has_wrist_depth, normalize_jelly_design
     from ..nav.sim import TELEOP_START, teleop_world
     from ..scene import feed
     from ..scene.sim import sim_spec
@@ -711,16 +714,22 @@ def _start_sim_scene(
         and AxolModel(cfg.kinematics.robot_model) is AxolModel.MOBILE
     )
     design = normalize_jelly_design(cfg.kinematics.jelly_design or cfg.jelly.design)
-    if mobile and design == "parcel" and arbiter.sim_jelly is not None:
+    if mobile and design == "v2" and arbiter.sim_jelly is not None:
         from ..serve.lidar_link import set_sim_lidar
 
         set_sim_lidar(
             owner, arbiter.base_pose, world=teleop_world(), origin=TELEOP_START
         )
-        _logger.info("teleop: simulated lidar on the parcel Jelly")
+        _logger.info("teleop: simulated lidar on Jelly v2")
     specs = [sim_spec("overhead", world="teleop", origin=list(TELEOP_START))]
-    if mobile and design == "parcel":
-        # The parcel Jelly's Nano wrist cameras, for the arm-camera scan.
+    nano = cfg.kinematics.robot_model is not None and has_wrist_depth(
+        cfg.kinematics.robot_model,
+        gripper=cfg.kinematics.gripper or cfg.axol.gripper,
+        jelly=design,
+        wrist_camera=cfg.kinematics.wrist_camera or cfg.axol.wrist_camera,
+    )
+    if nano:
+        # The Nano wrist cameras, for the arm-camera scan.
         from ..scene.posing import SLOT_LINKS
 
         specs += [
@@ -851,6 +860,9 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
     # included.
     if cfg.kinematics.jelly_design is None:
         cfg.kinematics.jelly_design = cfg.jelly.design
+    # And the wrist camera its parallel grippers carry.
+    if cfg.kinematics.wrist_camera is None:
+        cfg.kinematics.wrist_camera = cfg.axol.wrist_camera
     if cfg.kinematics.robot_model is not None:
         # The arms clip commands to the same version's joint limits the IK
         # solves against.

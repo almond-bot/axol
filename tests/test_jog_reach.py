@@ -24,7 +24,7 @@ FULL = (1.8, 4.0)  # base speed (m/s) and turn rate (rad/s) at a full command
 
 @pytest.fixture(scope="module")
 def planner() -> JogPlanner:
-    return JogPlanner(ArmKinematics("mobile", gripper="parallel", jelly="parcel"))
+    return JogPlanner(ArmKinematics("mobile", gripper="parallel", jelly="v2"))
 
 
 def _reach(planner: JogPlanner, target: tuple[float, float, float], **kw: Any):

@@ -374,6 +374,34 @@ class DiagnosticSettingsTest(unittest.TestCase):
             store.update(values={"axol.gripper": None})
             self.assertNotIn("axol.gripper", store.snapshot()["values"])
 
+    def test_jelly_saved_under_its_earlier_name_reads_as_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps({"version": 2, "jelly": {"design": "parcel"}}))
+            for strict in (False, True):
+                with self.subTest(strict=strict):
+                    store = SettingsStore(path, strict=strict)
+                    self.assertEqual(store.snapshot()["values"]["jelly.design"], "v2")
+            store = SettingsStore(path)
+            store.update(values={"jelly.design": "parcel"})
+            self.assertEqual(json.loads(path.read_text())["jelly"]["design"], "v2")
+            with self.assertRaisesRegex(ValueError, "jelly.design"):
+                store.update(values={"jelly.design": "v3"})
+
+    def test_wrist_camera_is_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            store = SettingsStore(path)
+            store.update(values={"axol.wrist_camera": "zed_x_nano"})
+            self.assertEqual(
+                json.loads(path.read_text())["axol"]["wrist_camera"], "zed_x_nano"
+            )
+            with self.assertRaisesRegex(ValueError, "axol.wrist_camera"):
+                store.update(values={"axol.wrist_camera": "gopro"})
+            self.assertEqual(
+                store.snapshot()["values"]["axol.wrist_camera"], "zed_x_nano"
+            )
+
     def test_update_rejects_unknown_sections_and_curated_only_leaves(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SettingsStore(Path(directory) / "settings.json")

@@ -94,8 +94,9 @@ _BASELINES: tuple[CameraInfo, ...] = (ZED_X_NANO, ZED_X_MINI, ZED_X)
 _BASELINE_TOLERANCE = 0.3
 
 # Camera slot (as in the camera settings) -> URDF optical frame of its left
-# lens. The wrist frames sit at a ZED X One S lens; a ZED X Nano on the wrist
-# has its own lens offset.
+# lens. The wrist frames sit at the wrist camera's lens: the ZED X One S's,
+# or on a Nano model (AxolConfig.wrist_camera = zed_x_nano) the Nano's left
+# lens.
 MOUNT_LINKS: dict[str, str] = {
     "overhead": "head_camera_left_optical",
     "left_arm": "left_wrist_camera_optical",

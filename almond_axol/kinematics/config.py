@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from ..constants import normalize_jelly_design
+from ..constants import normalize_jelly_design, normalize_wrist_camera
 
 # IK backends: "jax" (Pyroki, the default) and "mink" (MuJoCo velocity QP).
 KINEMATICS_BACKENDS = ("jax", "mink")
@@ -196,10 +196,15 @@ class KinematicsConfig:
             it. ``None`` (the default) reads ``axol.gripper`` from the shared
             settings.
         jelly_design: The Jelly the mobile Axol rides on: ``"standard"`` or
-            ``"parcel"`` (``JellyConfig.design``, which teleop passes on).
-            The parcel Jelly has its own URDF, with the parcel gripper. The
-            other versions ignore it. ``None`` (the default) reads
-            ``jelly.design`` from the shared settings.
+            ``"v2"`` (``JellyConfig.design``, which teleop passes on).
+            Jelly v2 has its own URDFs. The other versions ignore it.
+            ``None`` (the default) reads ``jelly.design`` from the shared
+            settings.
+        wrist_camera: The camera on each parallel gripper: ``"zed_x_one_s"``
+            or ``"zed_x_nano"`` (``AxolConfig.wrist_camera``, which teleop
+            passes on). Each has its own URDF (the mount IK keeps clear).
+            ``None`` (the default) reads ``axol.wrist_camera`` from the
+            shared settings.
     """
 
     pos_weight: float = 50.0
@@ -227,6 +232,7 @@ class KinematicsConfig:
     mount: str | None = None
     gripper: str | None = None
     jelly_design: str | None = None
+    wrist_camera: str | None = None
     backend: str = "jax"
 
     def __post_init__(self) -> None:
@@ -239,6 +245,8 @@ class KinematicsConfig:
             )
         if self.jelly_design is not None:
             self.jelly_design = normalize_jelly_design(self.jelly_design)
+        if self.wrist_camera is not None:
+            self.wrist_camera = normalize_wrist_camera(self.wrist_camera)
 
 
 # Solver values the Mantis profile forces (see

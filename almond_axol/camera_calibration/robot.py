@@ -1545,7 +1545,7 @@ async def run_robot_session(
     expected = set(collect.robot_config.observation_cameras().keys())
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    urdf = camera_urdf_path(model, gripper=gripper)
+    urdf = camera_urdf_path(model, gripper=gripper, wrist_camera=cfg.axol.wrist_camera)
     tree = UrdfTree.load(urdf)
     kin = ArmKinematics(tree)
     sources = {
@@ -1717,7 +1717,9 @@ def solve_recordings(
     if tree is None:
         model = resolve_robot_model()
         gripper = resolve_gripper(cfg.axol.gripper)
-        tree = UrdfTree.load(camera_urdf_path(model, gripper=gripper))
+        tree = UrdfTree.load(
+            camera_urdf_path(model, gripper=gripper, wrist_camera=cfg.axol.wrist_camera)
+        )
     collect = collect or collect_config()
     codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}

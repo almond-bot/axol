@@ -151,6 +151,7 @@ import {
   type GripperType,
   type JellyBattery,
   type JellyDesign,
+  type WristCamera,
   type JellyStatus,
   type SessionInfo,
 } from "@/lib/supervisor"
@@ -812,6 +813,8 @@ export default function TeleopWorkspace({
         ? parseJellyDesign(sessionJelly)
         : simRobot.jelly
       : (hostRobot?.jelly ?? "standard")
+  // The sim runs the host's wrist camera setting too.
+  const camera: WristCamera = hostRobot?.camera ?? "zed_x_one_s"
   const ready = running && Boolean(state?.ready)
 
   // Where the real lift is, so the model stands at its height even with no
@@ -831,7 +834,7 @@ export default function TeleopWorkspace({
   )
 
   // The live lidar scan around the base, on a robot that has one (a sim
-  // run on the parcel Jelly simulates one).
+  // run on Jelly v2 simulates one).
   const lidarConfigured = useLidarConfiguredNow(running)
   const lidarAvailable =
     lidarConfigured === true && (viewMode === "hardware" || sessionMode === "sim")
@@ -1811,10 +1814,11 @@ export default function TeleopWorkspace({
                 }
               >
                 <TeleopViewer
-                  key={`${robotModel}:${gripper}:${jelly}`}
+                  key={`${robotModel}:${gripper}:${jelly}:${camera}`}
                   robotModel={robotModel}
                   gripper={gripper}
                   jelly={jelly}
+                  camera={camera}
                   state={viewerState}
                   plan={plan}
                   preview={shownPreviews}

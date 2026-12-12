@@ -18,7 +18,7 @@ BOX = OdometryConfig().self_box
 
 @pytest.fixture(scope="module")
 def poser() -> RobotPoser:
-    return RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly="parcel"))
+    return RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly="v2"))
 
 
 def _outside_box(p: np.ndarray) -> bool:

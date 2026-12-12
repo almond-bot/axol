@@ -2085,29 +2085,43 @@ export function parseGripper(value: unknown): GripperType {
 }
 
 /** Which Jelly the mobile Axol rides on (the `jelly.design` setting): the
- * standard Jelly, or the smaller parcel Jelly. */
-export type JellyDesign = "standard" | "parcel"
+ * standard Jelly, or the smaller Jelly v2. */
+export type JellyDesign = "standard" | "v2"
 
-/** A `jelly.design` value, standard when unset or unknown. */
+/** A `jelly.design` value, standard when unset or unknown. `parcel` is what
+ * hosts that predate the name call Jelly v2. */
 export function parseJellyDesign(value: unknown): JellyDesign {
-  return value === "parcel" ? "parcel" : "standard"
+  return value === "v2" || value === "parcel" ? "v2" : "standard"
+}
+
+/** The camera on each parallel gripper (the `axol.wrist_camera` setting):
+ * the ZED X One S, or a ZED X Nano on its own mount. */
+export type WristCamera = "zed_x_one_s" | "zed_x_nano"
+
+/** An `axol.wrist_camera` value, the ZED X One S when unset or unknown. */
+export function parseWristCamera(value: unknown): WristCamera {
+  return value === "zed_x_nano" ? "zed_x_nano" : "zed_x_one_s"
 }
 
 /**
  * URL of an Axol version's URDF (meshes resolve relative to it via /api/urdf/…).
- * The mobile Axol has one per gripper on the standard Jelly, and one for the
- * parcel Jelly (showing the parcel gripper, whichever gripper is fitted); the
- * other versions show the
- * parallel gripper for either.
+ * Each Jelly has one per gripper. With the parallel gripper, every version but
+ * the classic one has one per wrist camera.
  */
 export function urdfUrl(
   model: AxolModel = "classic",
   gripper: GripperType = "parallel",
-  jelly: JellyDesign = "standard"
+  jelly: JellyDesign = "standard",
+  camera: WristCamera = "zed_x_one_s"
 ): string {
   let file = URDF_FILES[model]
-  if (model === "mobile" && jelly === "parcel") file = "axol_parcel_jelly.urdf"
-  else if (model === "mobile" && gripper === "parcel") file = "axol_jelly_parcel.urdf"
+  const v2 = model === "mobile" && jelly === "v2"
+  if (model === "mobile" && gripper === "parcel") {
+    file = v2 ? "axol_jelly_v2_parcel.urdf" : "axol_jelly_parcel.urdf"
+  } else if (model !== "classic") {
+    if (v2) file = "axol_jelly_v2.urdf"
+    if (camera === "zed_x_nano") file = file.replace(/\.urdf$/, "_nano.urdf")
+  }
   return apiUrl(`/api/urdf/${file}`)
 }
 

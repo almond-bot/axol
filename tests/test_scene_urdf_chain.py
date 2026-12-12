@@ -35,7 +35,7 @@ def test_urdf_chain_follows_the_lift_and_its_mimic() -> None:
 
 
 def test_parcel_jelly_overhead_camera_looks_ahead_and_down() -> None:
-    path = urdf_path(AxolModel.MOBILE, jelly="parcel")
+    path = urdf_path(AxolModel.MOBILE, jelly="v2")
     chain = UrdfChain.load(path)
     travel = lift_travel(path)
     up = chain.relative("head_camera_left_optical", "floor", {"lift": 0.0})
@@ -48,13 +48,13 @@ def test_parcel_jelly_overhead_camera_looks_ahead_and_down() -> None:
     assert 1.0 < up[2, 3] < 1.6
 
 
-@pytest.mark.parametrize("jelly", ["standard", "parcel"])
+@pytest.mark.parametrize("jelly", ["standard", "v2"])
 def test_the_head_camera_sits_where_the_tape_put_it(jelly: str) -> None:
-    """Floor to the head camera's lenses on a parcel Jelly, by tape: 1385 mm
+    """Floor to the head camera's lenses on a Jelly v2, by tape: 1385 mm
     at 100 % and 885 mm at 25 %. Both Jellys share the lift; Jelly's model
     (export 18, its stroke measured at the mount plate) puts the camera
     within about 1 cm of that."""
-    name = "axol_parcel_jelly.urdf" if jelly == "parcel" else "axol_jelly.urdf"
+    name = "axol_jelly_v2_parcel.urdf" if jelly == "v2" else "axol_jelly.urdf"
     chain = UrdfChain.load(URDF_DIR / name)
     travel = lift_travel(URDF_DIR / name)
 
@@ -62,12 +62,12 @@ def test_the_head_camera_sits_where_the_tape_put_it(jelly: str) -> None:
         q = {"lift": (1.0 - raised) * travel}
         return float(chain.relative("head_camera_left_optical", "floor", q)[2, 3])
 
-    if jelly == "parcel":
+    if jelly == "v2":
         assert camera(1.0) == pytest.approx(1.385, abs=0.002)
         assert camera(0.25) == pytest.approx(0.885, abs=0.002)
     assert camera(1.0) == pytest.approx(1.385, abs=0.012)
-    # From 0 to 100 %: 667 mm measured on the parcel Jelly, 672 mm on Jelly.
-    full = {"parcel": 0.667, "standard": 0.672}[jelly]
+    # From 0 to 100 %: 667 mm measured on Jelly v2, 672 mm on Jelly.
+    full = {"v2": 0.667, "standard": 0.672}[jelly]
     assert camera(1.0) - camera(0.25) == pytest.approx(0.75 * full, abs=1e-6)
     # The torso root stays the world origin with every body joint at zero.
     np.testing.assert_allclose(chain.world("root")[:3, 3], 0.0, atol=1e-9)

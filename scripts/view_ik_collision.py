@@ -30,7 +30,7 @@ not shown here.
 Run:
     uv run python scripts/view_ik_collision.py                  # Axol on Jelly
     uv run python scripts/view_ik_collision.py --gripper parcel_v1
-    uv run python scripts/view_ik_collision.py --jelly parcel     # parcel Jelly
+    uv run python scripts/view_ik_collision.py --jelly v2         # Jelly v2
     uv run python scripts/view_ik_collision.py --model owl --port 8004
 Then open http://localhost:8003.
 """
@@ -52,7 +52,9 @@ from viser.extras import ViserUrdf
 from almond_axol.constants import (
     GRIPPER_ALIASES,
     GRIPPER_TYPES,
+    JELLY_DESIGN_ALIASES,
     JELLY_DESIGNS,
+    WRIST_CAMERAS,
     AxolModel,
     torso_links,
     upper_arm_guard_links,
@@ -128,8 +130,14 @@ def main() -> None:
     parser.add_argument(
         "--jelly",
         default="standard",
-        choices=JELLY_DESIGNS,
+        choices=[*JELLY_DESIGNS, *JELLY_DESIGN_ALIASES],
         help="Jelly design (mobile only).",
+    )
+    parser.add_argument(
+        "--wrist-camera",
+        default="zed_x_one_s",
+        choices=WRIST_CAMERAS,
+        help="Camera on each parallel gripper.",
     )
     parser.add_argument("--port", type=int, default=8003)
     parser.add_argument(
@@ -146,6 +154,7 @@ def main() -> None:
     variant = {
         "gripper": args.gripper if mobile else "parallel",
         "jelly": args.jelly if mobile else "standard",
+        "wrist_camera": args.wrist_camera,
     }
 
     # --- IK collision model, exactly as the solver builds it -------------

@@ -253,9 +253,9 @@ def test_camera_mounts_put_the_camera_where_the_scene_does() -> None:
     from almond_axol.scene.posing import RobotPoser
     from almond_axol.serve.scan_link import tip_camera_mounts
 
-    kin = ArmKinematics(robot_model=AxolModel.MOBILE, gripper="parcel", jelly="parcel")
+    kin = ArmKinematics(robot_model=AxolModel.MOBILE, gripper="parcel", jelly="v2")
     poser = RobotPoser.from_urdf(
-        urdf_path(AxolModel.MOBILE, gripper="parcel", jelly="parcel")
+        urdf_path(AxolModel.MOBILE, gripper="parcel", jelly="v2")
     )
     mounts = tip_camera_mounts(kin, 0.5)
     assert set(mounts) == {"left_arm", "right_arm"}

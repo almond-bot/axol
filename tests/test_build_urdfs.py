@@ -95,7 +95,7 @@ class RaisedZeroTest(unittest.TestCase):
         self.assertNotIn("slider_2_loop_closure", export.joint_map)
 
     def test_a_loop_closure_with_a_link_below_it_stays(self) -> None:
-        # The parcel Jelly's export hangs its second lift post on one.
+        # Jelly v2's export hangs its second lift post on one.
         path = self._export()
         path.write_text(
             path.read_text().replace(

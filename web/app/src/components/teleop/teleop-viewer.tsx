@@ -59,6 +59,7 @@ import {
   type AxolModel,
   type GripperType,
   type JellyDesign,
+  type WristCamera,
 } from "@/lib/supervisor"
 import {
   jointValuesFor,
@@ -107,7 +108,12 @@ interface LoadedRobot {
   robot: URDFRobot
 }
 
-function loadRobot(model: AxolModel, gripper: GripperType, jelly: JellyDesign): Promise<URDFRobot> {
+function loadRobot(
+  model: AxolModel,
+  gripper: GripperType,
+  jelly: JellyDesign,
+  camera: WristCamera
+): Promise<URDFRobot> {
   return new Promise((resolve, reject) => {
     const manager = new LoadingManager()
     const loader = new URDFLoader(manager)
@@ -135,7 +141,7 @@ function loadRobot(model: AxolModel, gripper: GripperType, jelly: JellyDesign): 
       check()
     }
     loader.load(
-      urdfUrl(model, gripper, jelly),
+      urdfUrl(model, gripper, jelly, camera),
       (value) => {
         robot = value
       },
@@ -1620,6 +1626,7 @@ export default function JogViewer({
   robotModel,
   gripper,
   jelly = "standard",
+  camera = "zed_x_one_s",
   state,
   plan,
   preview = null,
@@ -1641,6 +1648,8 @@ export default function JogViewer({
   gripper: GripperType
   /** Which Jelly the mobile Axol rides on (it has a URDF per Jelly). */
   jelly?: JellyDesign
+  /** The camera on each parallel gripper (it has a URDF per camera). */
+  camera?: WristCamera
   state: JogState | null
   plan: JogPlan | null
   /** The live IK preview of each moved target, shown as the ghost until there is a plan. */
@@ -1704,7 +1713,10 @@ export default function JogViewer({
     // The page remounts the viewer (key) for another model, so loading
     // starts from empty state.
     let cancelled = false
-    Promise.all([loadRobot(robotModel, gripper, jelly), loadRobot(robotModel, gripper, jelly)])
+    Promise.all([
+      loadRobot(robotModel, gripper, jelly, camera),
+      loadRobot(robotModel, gripper, jelly, camera),
+    ])
       .then(([robot, ghostRobot]) => {
         if (cancelled) return
         const scene = wrap(robot)
@@ -1721,7 +1733,7 @@ export default function JogViewer({
     return () => {
       cancelled = true
     }
-  }, [robotModel, gripper, jelly])
+  }, [robotModel, gripper, jelly, camera])
 
   if (error)
     return (

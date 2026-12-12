@@ -39,7 +39,12 @@ from ..constants import (
     urdf_joint_name,
     urdf_path,
 )
-from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
+from ..settings import (
+    resolve_gripper,
+    resolve_jelly_design,
+    resolve_robot_model,
+    resolve_wrist_camera,
+)
 from .aot import ExportedJit
 from .collision import ArmBodyCollision
 from .config import KinematicsConfig
@@ -963,7 +968,16 @@ class KinematicsSolver:
         self.jelly_design = (
             resolve_jelly_design(config.jelly_design) if mobile else "standard"
         )
-        variant = {"gripper": self.gripper, "jelly": self.jelly_design}
+        self.wrist_camera = (
+            "zed_x_one_s"
+            if self.robot_model is AxolModel.CLASSIC
+            else resolve_wrist_camera(config.wrist_camera)
+        )
+        variant = {
+            "gripper": self.gripper,
+            "jelly": self.jelly_design,
+            "wrist_camera": self.wrist_camera,
+        }
 
         enable_persistent_compilation_cache()
 
@@ -1192,7 +1206,10 @@ class KinematicsSolver:
         # world — and its wrist centre, where the forearm roll (wrist_1)
         # meets wrist_2, fixed in wrist_2's link.
         urdf = shared_urdf(
-            self.robot_model, gripper=self.gripper, jelly=self.jelly_design
+            self.robot_model,
+            gripper=self.gripper,
+            jelly=self.jelly_design,
+            wrist_camera=self.wrist_camera,
         )
         fk0_np = np.asarray(fk0, np.float64)
         self._swivel: dict[str, _ArmSwivel] = {}

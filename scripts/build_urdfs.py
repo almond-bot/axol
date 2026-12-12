@@ -274,13 +274,13 @@ _TORSO_MASSES = {"s1": 3.0, "head": 0.3}
 # travels 336 mm at 20 mm/s. Jelly's export (export 18) has the lift's real
 # height, so it needs no rise.
 JELLY_LIFT_SPEC = (0.672, 0.04)
-# The parcel Jelly's lift at the torso: 667 mm from 0 to 100 % as the lift
-# reports it, measured with a tape on a parcel Jelly (floor to the head
+# Jelly v2's lift at the torso: 667 mm from 0 to 100 % as the lift
+# reports it, measured with a tape on a Jelly v2 (floor to the head
 # camera's lenses: 885 mm at 25 %, 1385 mm at 100 %; the head camera's floor
 # fit agrees at 75 %), at 40 mm/s. Each of its two stages travels 333.5 mm
 # at 20 mm/s.
 PARCEL_JELLY_LIFT_SPEC = (0.667, 0.04)
-# Fully raised, the lift holds the torso 74 mm higher than the parcel Jelly's
+# Fully raised, the lift holds the torso 74 mm higher than Jelly v2's
 # export, which stacks the column's three 345 mm sections end to end: the
 # head camera's lenses sit 1385 mm above the floor at 100 %, the export puts
 # them at 1311 mm. With the rise its model agrees with Jelly's export 18
@@ -369,13 +369,13 @@ JELLY = Body(
     base_on_floor=True,
 )
 
-# The parcel Jelly: a smaller base (500 mm square, wheels 183.5 mm from the
+# Jelly v2: a smaller base (500 mm square, wheels 183.5 mm from the
 # centre along x and y) on the same two-stage lift, with a housing on the
 # deck behind the column. Its export carries only the body and arms (no
 # head camera, the parallel gripper without wrist cameras); the shoulder bar,
 # head camera, arms and parcel grippers come from the parcel gripper's model
 # (see Variant.donor).
-PARCEL_JELLY = replace(
+JELLY_V2 = replace(
     JELLY,
     # Jelly's links and wheel joints (each wheel link carries the export joint
     # that turns it). The lift's two posts: the export hangs the second one on
@@ -417,7 +417,7 @@ PARCEL_JELLY = replace(
     },
     # The torso's masses come with the donor's links.
     masses={k: v for k, v in JELLY.masses.items() if k not in _TORSO_MASSES},
-    title="Axol on the parcel Jelly mobile base",
+    title="Axol on the Jelly v2 mobile base",
     note=(
         "IK keeps the arms clear of the shoulder bar (s1), the head-camera "
         "mount (head), the lift column's top plate (lift_plate) and its three "
@@ -544,7 +544,7 @@ OX_CART = Body(
     ),
 )
 # Matched in order (Body.matches); standalone last.
-BODIES = (JELLY, PARCEL_JELLY, OX_CART, OWL, STANDALONE)
+BODIES = (JELLY, JELLY_V2, OX_CART, OWL, STANDALONE)
 
 
 # ZED X One S fisheye: where the camera's rays converge, along its optical
@@ -559,10 +559,10 @@ PROJECTION_CENTRE_Z = 0.010696
 # lens's "FOV" solid meet on its axis 7.2 mm behind the mid-plane of its
 # "Plastron v2" cover (the 22 x 22 x 1 mm part the export carries too).
 HEAD_PROJECTION_BEHIND_COVER = 0.007205
-# The wrist ZED X Nano (stereo) on the parcel Jelly's parcel grippers (no
+# The wrist ZED X Nano (stereo) on Jelly v2's parcel grippers (no
 # other robot has one): its left lens's optical frame in the gripper's frame, as (xyz m, rpy rad). No CAD has the Nano mount,
 # so these are measured on a robot: both arms held at joint zero over the
-# parcel Jelly's deck, each Nano's depth fitted to the deck's model (median
+# Jelly v2's deck, each Nano's depth fitted to the deck's model (median
 # residual 3 mm), and the jaw's outline in its image fixing where along the
 # deck it sits (the deck alone leaves that loose). The two come out mirror
 # images in x, as the grippers are; the tilt matches the One S mount's.
@@ -678,6 +678,15 @@ HEAD_CAMERA_NOTE = (
     "Head camera frames (head_camera_*_optical, ZED X Mini Wide): each lens's "
     "projection centre from Stereolabs' model, 7.2 mm behind its front cover."
 )
+NANO_MOUNT_NOTE = (
+    "Wrist camera frames (*_wrist_camera_optical, ZED X Nano on its wrist "
+    "mount): the left lens, placed from the mount's CAD (the Nano's optical "
+    "centre on the ZED X One S's optical axis, NANO_LENS_ALONG_AXIS_M in "
+    "front of it, the left lens half the 18 mm baseline to the left), the "
+    "same frame as *_wrist_nano_left_optical. The mount and camera meshes and "
+    "the wrist_camera links' hulls are the mount's; the links' masses are "
+    "still the One S's. "
+)
 NANO_CAMERA_NOTE = (
     "Wrist camera frames (*_wrist_nano_left_optical, ZED X Nano): the left "
     "lens, measured on a robot (the Nano mount has no CAD), see "
@@ -737,9 +746,15 @@ class Variant:
     # frames are the classic ones in every generated URDF, so they carry
     # over as they are.
     donor: Path | None = None
-    # A ZED X Nano on each wrist (only the parcel gripper on the parcel
-    # Jelly): adds the measured NANO_WRIST_FRAMES.
+    # A ZED X Nano on each wrist of the parcel gripper on Jelly v2: adds the
+    # measured NANO_WRIST_FRAMES.
     nano_wrists: bool = False
+    # The parallel gripper's wrist camera and mount (AxolConfig.wrist_camera):
+    # the ZED X One S of the export, or the ZED X Nano on its own mount
+    # (derive_nano).
+    wrist_camera: str = "zed_x_one_s"
+    # A model made by --derive from this generated URDF, not from an export.
+    derived_from: Path | None = None
 
     @property
     def all_anchors(self) -> dict[str, str]:
@@ -863,17 +878,17 @@ def _mount(body: Body) -> Variant:
     )
 
 
-# The parcel gripper on the parcel Jelly. Its export has the parallel gripper
+# The parcel gripper on Jelly v2. Its export has the parallel gripper
 # without wrist cameras and no head camera, so it takes everything above the
 # body from the parcel gripper's model on Jelly. Only this robot has a ZED X
 # Nano on each wrist (NANO_WRIST_FRAMES).
-PARCEL_ON_PARCEL_JELLY = replace(
+PARCEL_ON_JELLY_V2 = replace(
     PARCEL,
-    body=PARCEL_JELLY,
+    body=JELLY_V2,
     marker="gripper_base",
     anchors={},
     moving={},
-    output=URDF_DIR / "axol_parcel_jelly.urdf",
+    output=URDF_DIR / "axol_jelly_v2_parcel.urdf",
     mesh_subdir="meshes/parcel_jelly",
     share_subdir=None,
     donor=PARCEL.output,
@@ -881,12 +896,40 @@ PARCEL_ON_PARCEL_JELLY = replace(
 )
 
 
-VARIANTS = (
+MOUNT_VARIANTS = tuple(_mount(b) for b in (STANDALONE, OWL, OX_CART))
+VARIANTS = (PARALLEL, PARCEL, PARCEL_ON_JELLY_V2, *MOUNT_VARIANTS)
+
+# Models made from the generated ones by --derive, not from an export (rerun
+# it after a build):
+# - The parallel gripper on Jelly v2: Jelly v2's body, and everything above
+#   it from the parallel gripper's model on Jelly, as the parcel gripper's
+#   model on Jelly v2 takes them from its model on Jelly.
+# - Every parallel-gripper model with the ZED X Nano wrist mount in place of
+#   the ZED X One S's (derive_nano).
+PARALLEL_ON_JELLY_V2 = replace(
     PARALLEL,
-    PARCEL,
-    PARCEL_ON_PARCEL_JELLY,
-    *(_mount(b) for b in (STANDALONE, OWL, OX_CART)),
+    body=JELLY_V2,
+    output=URDF_DIR / "axol_jelly_v2.urdf",
+    mesh_subdir="meshes/parcel_jelly",
+    share_subdir=None,
+    donor=PARALLEL.output,
+    derived_from=PARCEL_ON_JELLY_V2.output,
 )
+
+
+def _with_nano(variant: Variant) -> Variant:
+    return replace(
+        variant,
+        output=variant.output.with_name(f"{variant.output.stem}_nano.urdf"),
+        wrist_camera="zed_x_nano",
+        derived_from=variant.output,
+    )
+
+
+NANO_VARIANTS = tuple(
+    _with_nano(v) for v in (PARALLEL, PARALLEL_ON_JELLY_V2, *MOUNT_VARIANTS)
+)
+DERIVED = (PARALLEL_ON_JELLY_V2, *NANO_VARIANTS)
 
 
 # How far each finger slides from closed to fully open (m): half the
@@ -1055,7 +1098,7 @@ def _raised_zero(path: Path, names: tuple[str, ...]) -> yourdfpy.URDF:
     and every stage takes the one limited stage's range, from 0. Onshape's
     loop-closure helpers (massless links on their own sliders, closing the
     mechanism) are dropped when nothing in the model hangs off them. The
-    parcel Jelly's export hangs its second lift post on one, so a helper
+    Jelly v2's export hangs its second lift post on one, so a helper
     with a real link below it stays.
     """
     root = ET.parse(path).getroot()
@@ -2194,6 +2237,11 @@ def _header(variant: Variant) -> str:
         wrist_parts=variant.wrist_parts_note,
         sim=SIM_BODY_NOTE.get(body.key, ""),
     )
+    derived = (
+        f"Derived (scripts/build_urdfs.py, derive) from {variant.derived_from.name}. "
+        if variant.derived_from is not None
+        else ""
+    )
     donor = (
         f"The body is the export's; the shoulder bar, head camera, arms and "
         f"grippers (meshes, collision, masses and frames) are "
@@ -2205,6 +2253,7 @@ def _header(variant: Variant) -> str:
         f"{body.title}. GENERATED by scripts/build_urdfs.py "
         "from the Onshape export; do not edit by hand. "
         + gripper
+        + derived
         + donor
         + "Arm links, joints and "
         "joint frames are the classic axol.urdf's, so FK and gravity "
@@ -2213,7 +2262,9 @@ def _header(variant: Variant) -> str:
         + model_note
         + " "
         + (
-            WRIST_CAMERA_NOTE
+            NANO_MOUNT_NOTE + HEAD_CAMERA_NOTE
+            if variant.wrist_camera == "zed_x_nano"
+            else WRIST_CAMERA_NOTE
             if variant.wrist_cameras
             else (NANO_CAMERA_NOTE if variant.nano_wrists else "") + HEAD_CAMERA_NOTE
         )
@@ -2612,7 +2663,9 @@ def refit_ik(path: Path) -> None:
     if path.resolve() == CLASSIC_URDF:
         refit_classic_ik()
         return
-    variant = next((v for v in VARIANTS if v.output == path.resolve()), None)
+    variant = next(
+        (v for v in (*VARIANTS, *DERIVED) if v.output == path.resolve()), None
+    )
     if variant is None:
         raise SystemExit(f"{path}: not a generated URDF")
     text = path.read_text()
@@ -2761,6 +2814,177 @@ def refit_classic_ik() -> None:
     print(f"refit {CLASSIC_URDF.relative_to(REPO)}")
 
 
+# The ZED X Nano wrist mount (zed_x_nano_wrist_mount.py, a build123d model
+# of the ZED X One S mount's gripper plate with a shelf for the Nano). Its
+# frame: x across the gripper, y out of the plate's back face, z up the
+# plate, in mm; in a gripper's frame (both grippers carry the One S the
+# same way) that is x = x, y = -z, z = y - 45.3 mm.
+NANO_SUBDIR = "meshes/nano"
+NANO_PART_TO_GRIPPER = np.array(
+    [
+        [1e-3, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1e-3, 0.0],
+        [0.0, 1e-3, 0.0, -0.0453],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+)
+# The mount puts the Nano's optical centre on the One S's optical axis, this
+# far in front of the One S's (its report: "optical centre vs One S: 7.9 mm
+# forward along the view axis, same height and pitch"), upright, so its
+# image is the One S's turned no further.
+NANO_LENS_ALONG_AXIS_M = 0.00789
+# Half the Nano's baseline: its left lens is this far to the image's left
+# of its optical centre (ZED convention: the right lens at +x of the left).
+NANO_HALF_BASELINE_M = 0.009
+# What --derive reads from the mount's folder (the part and the Stereolabs
+# camera placed on it, both in the mount's frame, mm), and what it writes.
+NANO_SOURCES = {
+    "wrist_mount": "out/zed_x_nano_wrist_mount.stl",
+    "wrist_camera": "refs/placed-zed-x-nano.stl",
+}
+# Largest deviation from the CAD of each simplified mesh (m): the mount's
+# edge shows in wrist images, the camera's own body never does.
+NANO_TOLERANCE = {"wrist_mount": 3e-4, "wrist_camera": 1e-3}
+NANO_COLORS = {
+    "wrist_mount": (0.82, 0.82, 0.8, 1.0),
+    "wrist_camera": (0.1, 0.1, 0.1, 1.0),
+}
+
+
+def nano_lens_in_one_s() -> np.ndarray:
+    """The Nano's left lens frame in the One S's optical frame."""
+    out = np.eye(4)
+    out[:3, 3] = (-NANO_HALF_BASELINE_M, 0.0, NANO_LENS_ALONG_AXIS_M)
+    return out
+
+
+def nano_meshes(mount_dir: Path | None) -> dict[str, trimesh.Trimesh]:
+    """The Nano mount's meshes in a gripper's frame (m): the part, the
+    camera, and their hull. From ``mount_dir`` when given (written to
+    :data:`NANO_SUBDIR`), else the ones already there."""
+    out_dir = URDF_DIR / NANO_SUBDIR
+    if mount_dir is None:
+        meshes = {
+            name: trimesh.load(out_dir / f"{name}.stl", force="mesh")
+            for name in NANO_SOURCES
+        }
+    else:
+        meshes = {}
+        for name, rel in NANO_SOURCES.items():
+            mesh = trimesh.load(mount_dir / rel, force="mesh")
+            mesh.apply_transform(NANO_PART_TO_GRIPPER)
+            mesh, error = _decimate(mesh, 2000, NANO_TOLERANCE[name])
+            print(f"nano {name}: {len(mesh.faces)} faces, {error * 1e3:.2f} mm off")
+            meshes[name] = mesh
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name, mesh in meshes.items():
+            mesh.export(out_dir / f"{name}.stl")
+    meshes["hull"] = trimesh.util.concatenate(list(meshes.values())).convex_hull
+    if mount_dir is not None:
+        for side in ("left", "right"):
+            meshes["hull"].export(out_dir / f"{side}_wrist_camera_collision.stl")
+    return meshes
+
+
+def _parse_generated(path: Path) -> ET.Element:
+    text = path.read_text()
+    return ET.fromstring(text[text.index("-->") + 4 :])
+
+
+def _write_generated(variant: Variant, root: ET.Element) -> None:
+    ET.indent(root, space="    ")
+    xml = ET.tostring(root, encoding="unicode")
+    variant.output.write_text(_header(variant) + xml + "\n")
+    print(f"wrote {variant.output.relative_to(REPO)}")
+
+
+def derive_on_jelly_v2(variant: Variant) -> None:
+    """A gripper on Jelly v2 from Jelly v2's model with the other gripper:
+    its body (and the lidar), and every link above it from the donor."""
+    root = _parse_generated(variant.derived_from)
+    donor = {ln.get("name") for ln in ET.parse(variant.donor).getroot().findall("link")}
+    keep = variant.body.links | donor | {LIDAR_LINK, FLOOR_LINK}
+    gone = {ln.get("name") for ln in root.findall("link")} - keep
+    for el in list(root):
+        if el.tag == "link" and el.get("name") in gone:
+            root.remove(el)
+        elif el.tag == "joint" and el.find("child").get("link") in gone:
+            root.remove(el)
+    print(f"dropped {sorted(gone)}")
+    graft(root, {ln.get("name"): ln for ln in root.findall("link")}, variant)
+    _write_generated(variant, root)
+
+
+def derive_nano(variant: Variant, meshes: dict[str, trimesh.Trimesh]) -> None:
+    """A parallel-gripper model with the ZED X Nano wrist mount: each
+    ``<side>_wrist_camera`` link's meshes and hull are the mount's, its
+    optical frame moves to the Nano's left lens, and
+    ``<side>_wrist_nano_left_optical`` (what the 3D scene reads wrist depth
+    from) is the same frame."""
+    root = _parse_generated(variant.derived_from)
+    links = {ln.get("name"): ln for ln in root.findall("link")}
+    joints = {j.find("child").get("link"): j for j in root.findall("joint")}
+    for side in ("left", "right"):
+        name = f"{side}_wrist_camera"
+        to_gripper = _origin_pose(joints[name].find("origin"))
+        if not np.allclose(to_gripper, np.eye(4)):
+            raise SystemExit(f"{name} is not at {side}_gripper's frame")
+        link = links[name]
+        for el in link.findall("visual") + link.findall("collision"):
+            link.remove(el)
+        anchor = (
+            list(link).index(link.find("inertial"))
+            if link.find("inertial") is not None
+            else 0
+        )
+        for part in NANO_SOURCES:
+            vis = ET.Element("visual")
+            ET.SubElement(vis, "origin", xyz="0 0 0", rpy="0 0 0")
+            geom = ET.SubElement(vis, "geometry")
+            ET.SubElement(
+                geom, "mesh", filename=f"{NANO_SUBDIR}/{part}.stl", scale="1 1 1"
+            )
+            rgba = NANO_COLORS[part]
+            mat = ET.SubElement(
+                vis, "material", name="c_" + "_".join(f"{c:g}" for c in rgba)
+            )
+            ET.SubElement(mat, "color", rgba=" ".join(f"{c:g}" for c in rgba))
+            link.insert(anchor + 1, vis)
+            anchor += 1
+        col = ET.Element("collision")
+        ET.SubElement(col, "origin", xyz="0 0 0", rpy="0 0 0")
+        ET.SubElement(
+            ET.SubElement(col, "geometry"),
+            "mesh",
+            filename=f"{NANO_SUBDIR}/{side}_wrist_camera_collision.stl",
+            scale="1 1 1",
+        )
+        link.insert(anchor + 1, col)
+        optical = joints[f"{side}_wrist_camera_optical"]
+        pose = _origin_pose(optical.find("origin")) @ nano_lens_in_one_s()
+        origin = optical.find("origin")
+        origin.set("xyz", _fmt(pose[:3, 3]))
+        origin.set("rpy", _fmt(_rpy(pose[:3, :3])))
+        nano = f"{side}_wrist_nano_left_optical"
+        if nano not in links:
+            at = list(root).index(optical)
+            root.insert(at, ET.Element("link", name=nano))
+            _joint(root, f"{nano}_0", "fixed", name, nano, pose)
+    _write_generated(variant, root)
+    refit_ik(variant.output)
+
+
+def derive(mount_dir: Path | None) -> None:
+    """Every model in :data:`DERIVED`, in order (the Nano models of Jelly v2
+    need its parallel-gripper model first)."""
+    meshes = nano_meshes(mount_dir)
+    for variant in DERIVED:
+        if variant.wrist_camera == "zed_x_nano":
+            derive_nano(variant, meshes)
+        else:
+            derive_on_jelly_v2(variant)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument(
@@ -2795,13 +3019,28 @@ def main() -> None:
         help="refit these URDFs' IK collision from their own part hulls "
         "instead of building from exports (see refit_ik)",
     )
+    ap.add_argument(
+        "--derive",
+        action="store_true",
+        help="make the models in DERIVED from the generated ones: the parallel "
+        "gripper on Jelly v2, and the ZED X Nano wrist mount models",
+    )
+    ap.add_argument(
+        "--nano-mount",
+        type=Path,
+        metavar="DIR",
+        help="with --derive: the Nano wrist mount's folder (with out/ and "
+        f"refs/), to refresh {NANO_SUBDIR} from",
+    )
     args = ap.parse_args()
-    if not args.export_dirs and not args.refit_ik:
-        ap.error("give Onshape exports or --refit-ik URDFs")
+    if not args.export_dirs and not args.refit_ik and not args.derive:
+        ap.error("give Onshape exports, --refit-ik URDFs or --derive")
     for export_dir in args.export_dirs:
         build(args, export_dir)
     for path in args.refit_ik:
         refit_ik(path)
+    if args.derive:
+        derive(args.nano_mount)
 
 
 if __name__ == "__main__":

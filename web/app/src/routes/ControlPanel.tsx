@@ -20,6 +20,7 @@ import {
   parseAxolModel,
   parseGripper,
   parseJellyDesign,
+  parseWristCamera,
   JELLY_DEVICES,
   JELLY_DEVICE_LABELS,
   OPERATIONS,
@@ -2438,6 +2439,7 @@ export default function ControlPanel() {
         model: settingsSnap.robotModel ?? "classic",
         gripper: parseGripper(settingsSnap.values["axol.gripper"]),
         jelly: parseJellyDesign(settingsSnap.values["jelly.design"]),
+        camera: parseWristCamera(settingsSnap.values["axol.wrist_camera"]),
       }
     : null
   const runningEntry = runningOp

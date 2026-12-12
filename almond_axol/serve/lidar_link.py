@@ -238,7 +238,7 @@ def set_sim_lidar(
 ) -> None:
     """Read a simulated lidar posed by ``pose()`` instead of the real one.
 
-    For a simulated Teleop on a robot with a lidar (the parcel Jelly design);
+    For a simulated Teleop on a robot with a lidar (Jelly v2 design);
     the caller decides that. ``pose`` is called on the lidar thread about ten
     times a second. A later call from any owner replaces the source.
     """

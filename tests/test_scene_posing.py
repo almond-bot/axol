@@ -120,13 +120,17 @@ def test_a_fixed_mount_head_camera_never_moves() -> None:
 def test_camera_links_by_slot() -> None:
     jelly = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE))
     assert camera_link(jelly, "overhead") == ("head_camera_left_optical", None)
-    # Wrist depth needs a ZED X Nano frame: only the parcel Jelly has them.
+    # Wrist depth needs a ZED X Nano frame: the One S has none.
     assert camera_link(jelly, "left_arm") == (None, NO_WRIST_LINK)
     assert camera_link(jelly, "left_arm", SIM_WRIST_LINKS["left_arm"]) == (
         "left_wrist_camera_optical",
         None,
     )
-    parcel = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly="parcel"))
+    nano = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, wrist_camera="zed_x_nano"))
+    assert camera_link(nano, "left_arm") == ("left_wrist_nano_left_optical", None)
+    parcel = RobotPoser.from_urdf(
+        urdf_path(AxolModel.MOBILE, gripper="parcel", jelly="v2")
+    )
     assert camera_link(parcel, "left_arm") == ("left_wrist_nano_left_optical", None)
     assert camera_link(parcel, "right_arm") == (
         "right_wrist_nano_left_optical",
@@ -140,7 +144,9 @@ def test_the_parcel_jelly_wrist_nanos_look_down_past_their_jaws() -> None:
     # Measured frames (scripts/build_urdfs.py NANO_WRIST_FRAMES): at joint
     # zero the arms hang down, so each Nano looks down at the deck, and the
     # two mounts are mirror images across the robot's midplane.
-    poser = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly="parcel"))
+    poser = RobotPoser.from_urdf(
+        urdf_path(AxolModel.MOBILE, gripper="parcel", jelly="v2")
+    )
     zero = np.zeros(8)
     left = poser.base_from("left_wrist_nano_left_optical", zero, zero, 1.0)
     right = poser.base_from("right_wrist_nano_left_optical", zero, zero, 1.0)
@@ -365,7 +371,7 @@ def test_autosave_round_trip(tmp_path: Path) -> None:
 
 def test_robot_mask_cuts_the_arms_out_of_head_depth() -> None:
     """The head camera sees the arms: those pixels are cut, the room is kept."""
-    path = urdf_path(AxolModel.MOBILE, jelly="parcel")
+    path = urdf_path(AxolModel.MOBILE, jelly="v2")
     poser = RobotPoser.from_urdf(path)
     assert poser.shapes, "the parcel URDF has ik_collision shapes"
     T_base_cam = poser.base_from("head_camera_left_optical")
@@ -397,7 +403,7 @@ def test_robot_mask_cuts_the_arms_out_of_head_depth() -> None:
 
 def test_a_strided_robot_mask_covers_the_full_one() -> None:
     """Testing every 4th pixel still cuts every robot pixel, outline included."""
-    path = urdf_path(AxolModel.MOBILE, jelly="parcel")
+    path = urdf_path(AxolModel.MOBILE, jelly="v2")
     poser = RobotPoser.from_urdf(path)
     T_base_cam = poser.base_from("head_camera_left_optical")
     w, h = 640, 400
@@ -428,7 +434,7 @@ def test_engine_drops_robot_pixels_before_fusing() -> None:
     from almond_axol.scene.types import DepthFrame
     from almond_axol.scene.worker import SceneEngine
 
-    path = urdf_path(AxolModel.MOBILE, jelly="parcel")
+    path = urdf_path(AxolModel.MOBILE, jelly="v2")
     poser = RobotPoser.from_urdf(path)
     engine = SceneEngine(poser, clock=lambda: 10.0)
     T_base_cam = poser.base_from("head_camera_left_optical")

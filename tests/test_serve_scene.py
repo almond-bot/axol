@@ -945,7 +945,7 @@ def test_default_torso_transform_follows_the_base_and_lift(
     from almond_axol.constants import AxolModel
 
     monkeypatch.setattr(settings, "resolve_robot_model", lambda *a: AxolModel.MOBILE)
-    monkeypatch.setattr(settings, "resolve_jelly_design", lambda *a: "parcel")
+    monkeypatch.setattr(settings, "resolve_jelly_design", lambda *a: "v2")
     torso = scene_link._TorsoPose()
     try:
         raised = np.linalg.inv(torso("base"))
