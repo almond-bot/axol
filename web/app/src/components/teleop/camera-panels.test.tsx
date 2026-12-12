@@ -33,7 +33,7 @@ const feeds = ["overhead", "left_arm"].map(
 )
 
 /** The panels in a view of known size, with the layout kept as the page keeps it. */
-function View({ onDown }: { onDown: () => void }) {
+function View({ onDown, notices }: { onDown: () => void; notices?: Record<string, string> }) {
   const ref = useRef<HTMLDivElement>(null)
   const [layout, setLayout] = useState<PanelLayout>(loadPanelLayout)
   return (
@@ -54,6 +54,7 @@ function View({ onDown }: { onDown: () => void }) {
           savePanelLayout(next)
         }}
         container={ref}
+        notices={notices}
       />
     </div>
   )
@@ -116,5 +117,17 @@ describe("CameraPanels", () => {
     // The double-width track is pinned left, so the panel crops to the left eye.
     expect(video("overhead").className).toContain("justify-start")
     expect(video("left_arm").className).toContain("justify-center")
+  })
+
+  it("says over a frozen video that its camera is reconnecting", async () => {
+    await act(async () =>
+      root.render(<View onDown={() => {}} notices={{ left_arm: "Reconnecting…" }} />)
+    )
+    const notice = (name: string) =>
+      container.querySelector(`[data-testid="camera-panel-notice-${name}"]`)
+    expect(notice("left_arm")?.textContent).toBe("Reconnecting…")
+    expect(notice("overhead")).toBeNull()
+    await act(async () => root.render(<View onDown={() => {}} notices={{}} />))
+    expect(notice("left_arm")).toBeNull()
   })
 })

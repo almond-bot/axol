@@ -32,18 +32,25 @@ import logging
 import multiprocessing
 import multiprocessing.connection
 import os
+import signal
 import threading
 import time
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..scene.types import DepthSourceSpec
+    from .camera_watch import CameraWatch
 
 _logger = logging.getLogger(__name__)
 
 # How long the relay subprocess may take to open every camera and report
 # readiness (each camera takes a few seconds to start streaming).
 _READY_TIMEOUT_S = 60.0
+# Delays before each attempt to start a new relay after one exited (s); the
+# last one repeats. The first leaves nvargus-daemon time to come back when
+# zed_x_daemon restarted it.
+_RESTART_BACKOFF_S = (2.0, 5.0, 15.0, 30.0)
 
 _REQUEST_TIMEOUT_S = 15.0
 # ``Future.cancel()`` cannot stop a function already running in an executor.
@@ -1005,6 +1012,74 @@ def _preview_gate(cam: object, alive: object, stop: threading.Event) -> None:
         stop.wait(_PREVIEW_POLL_S)
 
 
+# The relay exits with this code when a camera can't be recovered inside it;
+# the parent then starts a new relay (see VideoRelayProcess._supervise).
+EXIT_RESTART = 75
+# Signals that mean the relay crashed (the camera libraries can take it down
+# when nvargus-daemon dies under them). The parent starts a new relay after
+# one of these too, but not after SIGINT, SIGTERM or SIGKILL: those are a
+# stop someone asked for.
+_CRASH_SIGNALS = frozenset(
+    int(getattr(signal, name))
+    for name in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL")
+    if hasattr(signal, name)
+)
+
+
+def _restartable_exit(exitcode: int | None) -> bool:
+    """Whether a relay that exited with ``exitcode`` should be started again."""
+    if exitcode == EXIT_RESTART:
+        return True
+    return exitcode is not None and exitcode < 0 and -exitcode in _CRASH_SIGNALS
+
+
+def _start_camera_watch(
+    watched: dict[str, object],
+    status_conn: multiprocessing.connection.Connection | None,
+    writers: list[object],
+    *,
+    restartable: bool,
+) -> CameraWatch:
+    """Start the relay's :class:`~almond_axol.video.camera_watch.CameraWatch`.
+
+    States go to the parent over ``status_conn``. With ``restartable``, a
+    camera the watch can't recover ends this process with
+    :data:`EXIT_RESTART`: the shared-memory blocks are unlinked first, and
+    the exit itself closes every Argus session, even one the ZED SDK holds.
+    """
+    from .camera_watch import CameraWatch
+
+    send_lock = threading.Lock()
+
+    def report(name: str, state: str, message: str | None) -> None:
+        if status_conn is None:
+            return
+        with send_lock:
+            try:
+                status_conn.send(("camera", name, state, message))
+            except (OSError, ValueError):
+                pass  # the parent is gone
+
+    def restart(_name: str) -> None:
+        for writer in writers:
+            try:
+                writer.close()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - exiting anyway
+                pass
+        logging.shutdown()
+        # Not sys.exit: a camera thread stuck in the ZED SDK would hold up
+        # the interpreter's shutdown.
+        os._exit(EXIT_RESTART)
+
+    watch = CameraWatch(
+        {n: c for n, c in watched.items() if hasattr(c, "frame_problem")},
+        report,
+        restart if restartable else None,
+    )
+    watch.start()
+    return watch
+
+
 def _relay_main(
     conn: multiprocessing.connection.Connection,
     cameras: dict[str, dict],
@@ -1012,6 +1087,7 @@ def _relay_main(
     want_raw: bool = False,
     raw_cond: object = None,
     preview_alive: object = None,
+    status_conn: multiprocessing.connection.Connection | None = None,
 ) -> None:
     """Relay subprocess entry point: open cameras, serve signaling requests.
 
@@ -1034,6 +1110,13 @@ def _relay_main(
     The ready message lists those blocks (``depth_meta``), and why a depth
     camera has none. A camera the relay records from (``want_raw``) gets no
     depth.
+
+    A :class:`~almond_axol.video.camera_watch.CameraWatch` reopens a gst
+    camera that stops delivering (not the ones the relay records from: a
+    reopen would break the recording's clock). Each camera's state goes to
+    the parent over ``status_conn`` as ``("camera", name, state, message)``.
+    When a camera can't be recovered in this process, a relay that doesn't
+    record exits with :data:`EXIT_RESTART` so the parent starts a new one.
     """
     logging.basicConfig(level=log_level)
     # aiortc logs every RTP packet it sends at DEBUG — several hundred lines a
@@ -1076,6 +1159,8 @@ def _relay_main(
     # Prefer the GPU-resident gst pipeline; fall back to the SDK grab — a bare
     # ZedSdkCamera/eye, which WebRTCManager samples on its fixed-rate NVENC track.
     owned: list[object] = []
+    # The cameras the camera watch may release and reopen, by name.
+    watched: dict[str, object] = {}
     sources: dict[str, object] = {}
     writers: list[object] = []
     raw_meta: dict[str, dict] = {}
@@ -1139,6 +1224,7 @@ def _relay_main(
             )
             if opened is not None:
                 owned.append(opened.cam)
+                watched[name] = opened.cam
                 sources.update(opened.sources)
                 if opened.preview_writer is not None:
                     writers.append(opened.preview_writer)
@@ -1155,6 +1241,7 @@ def _relay_main(
         if gst is not None:
             cam, gst_sources = gst
             owned.append(cam)
+            watched[name] = cam
             sources.update(gst_sources)
             if wants_depth:
                 from .depth_specs import NO_DEPTH_MAP
@@ -1183,6 +1270,7 @@ def _relay_main(
     conn.send(
         ("ready", sorted(sources), raw_meta, policy_meta, preview_meta, depth_meta)
     )
+    watch = _start_camera_watch(watched, status_conn, writers, restartable=not want_raw)
     preview_stop = threading.Event()
     if preview_cam is not None:
         threading.Thread(
@@ -1310,6 +1398,7 @@ def _relay_main(
     try:
         asyncio.run(serve())
     finally:
+        watch.stop()
         preview_stop.set()
         if manager is not None:
             manager.shutdown()
@@ -1421,6 +1510,22 @@ class RelayPreview:
             frame, cap, _recv = reader.read_latest_with_ts()  # type: ignore[attr-defined]
         return frame, cap
 
+    def take_reader(self) -> object | None:
+        """Hand over the frame reader (this handle then reads nothing)."""
+        with self._lock:
+            reader, self._reader = self._reader, None
+        return reader
+
+    def replace_reader(self, reader: object | None) -> None:
+        """Read from ``reader`` from now on (a restarted relay's preview)."""
+        with self._lock:
+            old, self._reader = self._reader, reader
+        if old is not None:
+            try:
+                old.disconnect()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - the old block is gone anyway
+                pass
+
     def close(self) -> None:
         with self._lock:
             reader, self._reader = self._reader, None
@@ -1466,7 +1571,10 @@ class VideoRelayProcess:
         ensure_calibration_readable()
 
         ctx = multiprocessing.get_context("spawn")
-        self._conn, child_conn = ctx.Pipe()
+        self._ctx = ctx
+        self._cameras = cameras
+        self._want_raw = want_raw
+        self._log_level = logging.getLogger().level or logging.INFO
         wants_preview = any(spec.get("preview") for spec in cameras.values())
         # One Condition guards every source's shared-memory metadata; it must be
         # created here and passed at spawn so parent (readers) and child
@@ -1475,22 +1583,14 @@ class VideoRelayProcess:
         # When the live preview was last asked for (time.monotonic, shared):
         # the relay opens it while this is recent (see RelayPreview).
         self._preview_alive = ctx.Value("d", 0.0, lock=False) if wants_preview else None
-        self._proc = ctx.Process(
-            target=_relay_main,
-            args=(
-                child_conn,
-                cameras,
-                logging.getLogger().level or logging.INFO,
-                want_raw,
-                self._raw_cond,
-                self._preview_alive,
-            ),
-            daemon=True,
-            name="video-relay",
+        self._conn, child_conn, self._status_conn, status_child, self._proc = (
+            self._spawn()
         )
         self._lock = threading.Lock()
         self._next_offer_request_id = 0
         self._shutdown_requested = threading.Event()
+        self._supervisor: threading.Thread | None = None
+        self._state_lock = threading.Lock()
 
         self.sources: list[str] = []
         self.raw_cameras: dict[str, object] = {}
@@ -1512,39 +1612,33 @@ class VideoRelayProcess:
         # :attr:`raw_cameras` are real :class:`RawFrameReader`\\ s while the
         # recorder keeps consuming the encoded ``raw_meta`` transport.
         self.policy_meta: dict[str, dict] = {}
+        # ``{camera: {"state", "message"}}`` for every camera that isn't
+        # streaming normally (see almond_axol.video.camera_watch). A camera
+        # that streams normally has no entry.
+        self.camera_states: dict[str, dict[str, str | None]] = {}
+        # Called on the relay's supervisor thread: ``on_camera_states`` with a
+        # copy of :attr:`camera_states` whenever it changes, and
+        # ``on_depth_sources`` with the new :attr:`depth_sources` after the
+        # relay restarted (its depth blocks have new names then). Keep both
+        # quick.
+        self.on_camera_states: Callable[[dict[str, dict]], None] | None = None
+        self.on_depth_sources: Callable[[list[DepthSourceSpec]], None] | None = None
         try:
             # Retain every field shutdown() needs before the fallible spawn. A
             # Process.start() interruption can arrive after the child has already
             # inherited all camera devices but before start() returns.
             self._proc.start()
             child_conn.close()
-            deadline = time.perf_counter() + _READY_TIMEOUT_S
-            while True:
-                if self._conn.poll(0.1):
-                    try:
-                        msg = self._conn.recv()
-                    except (EOFError, OSError) as exc:
-                        raise RuntimeError("video relay exited during startup") from exc
-                    if not (isinstance(msg, tuple) and msg[0] == "ready"):
-                        raise RuntimeError(
-                            f"video relay sent unexpected ready message: {msg!r}"
-                        )
-                    self.sources = list(msg[1])
-                    raw_meta = msg[2] if len(msg) > 2 else {}
-                    policy_meta = msg[3] if len(msg) > 3 else {}
-                    self.raw_meta = dict(raw_meta)
-                    self.policy_meta = dict(policy_meta)
-                    self._attach_raw_readers(raw_meta, policy_meta)
-                    self._attach_preview(msg[4] if len(msg) > 4 else None)
-                    self._attach_depth(msg[5] if len(msg) > 5 else None)
-                    break
-                if not self._proc.is_alive():
-                    raise RuntimeError(
-                        "video relay exited during startup "
-                        f"(exit code {self._proc.exitcode})"
-                    )
-                if time.perf_counter() >= deadline:
-                    raise RuntimeError("video relay did not become ready in time")
+            status_child.close()
+            msg = self._await_ready(self._conn, self._proc)
+            self.sources = list(msg[1])
+            raw_meta = msg[2] if len(msg) > 2 else {}
+            policy_meta = msg[3] if len(msg) > 3 else {}
+            self.raw_meta = dict(raw_meta)
+            self.policy_meta = dict(policy_meta)
+            self._attach_raw_readers(raw_meta, policy_meta)
+            self._attach_preview(msg[4] if len(msg) > 4 else None)
+            self._attach_depth(msg[5] if len(msg) > 5 else None)
         except BaseException as startup_error:
             try:
                 self.shutdown()
@@ -1555,10 +1649,11 @@ class VideoRelayProcess:
                 )
             raise
         finally:
-            try:
-                child_conn.close()
-            except OSError:
-                pass
+            for end in (child_conn, status_child):
+                try:
+                    end.close()
+                except OSError:
+                    pass
         if not self.sources and not self.raw_cameras:
             _logger.warning("video relay started no camera streams or raw sources")
         elif not self.sources:
@@ -1566,6 +1661,233 @@ class VideoRelayProcess:
                 "video relay: recording only (%d raw source(s), no headset streams)",
                 len(self.raw_cameras),
             )
+        self._supervisor = threading.Thread(
+            target=self._supervise, name="video-relay-supervisor", daemon=True
+        )
+        self._supervisor.start()
+
+    # -- spawning and supervising ---------------------------------------------
+
+    def _spawn(self) -> tuple[Any, Any, Any, Any, Any]:
+        """New pipes and an unstarted relay process.
+
+        Returns ``(conn, child_conn, status_conn, status_child, process)``:
+        both ends of the signaling pipe, both ends of the camera-state pipe
+        (child to parent), and the process.
+        """
+        ctx = self._ctx
+        conn, child_conn = ctx.Pipe()
+        status_conn, status_child = ctx.Pipe(duplex=False)
+        proc = ctx.Process(
+            target=_relay_main,
+            args=(
+                child_conn,
+                self._cameras,
+                self._log_level,
+                self._want_raw,
+                self._raw_cond,
+                self._preview_alive,
+                status_child,
+            ),
+            daemon=True,
+            name="video-relay",
+        )
+        return conn, child_conn, status_conn, status_child, proc
+
+    @staticmethod
+    def _await_ready(
+        conn: Any, proc: Any, abort: threading.Event | None = None
+    ) -> tuple:
+        """The relay's ready message, once its cameras stream."""
+        deadline = time.perf_counter() + _READY_TIMEOUT_S
+        while True:
+            if conn.poll(0.1):
+                try:
+                    msg = conn.recv()
+                except (EOFError, OSError) as exc:
+                    raise RuntimeError("video relay exited during startup") from exc
+                if not (isinstance(msg, tuple) and msg[0] == "ready"):
+                    raise RuntimeError(
+                        f"video relay sent unexpected ready message: {msg!r}"
+                    )
+                return msg
+            if not proc.is_alive():
+                raise RuntimeError(
+                    f"video relay exited during startup (exit code {proc.exitcode})"
+                )
+            if abort is not None and abort.is_set():
+                raise RuntimeError("video relay is shutting down")
+            if time.perf_counter() >= deadline:
+                raise RuntimeError("video relay did not become ready in time")
+
+    def _supervise(self) -> None:
+        """Pass on camera states; start a new relay when this one exits."""
+        while not self._shutdown_requested.is_set():
+            proc, status = self._proc, self._status_conn
+            waitables: list[Any] = [proc.sentinel]
+            if status is not None:
+                waitables.append(status)
+            try:
+                ready = multiprocessing.connection.wait(waitables, timeout=0.5)
+            except (OSError, ValueError):
+                ready = [proc.sentinel]
+            if status is not None and status in ready:
+                try:
+                    msg = status.recv()
+                except (EOFError, OSError):
+                    # The relay is exiting: wait on its process alone.
+                    if self._status_conn is status:
+                        self._status_conn = None
+                else:
+                    self._handle_status(msg)
+                continue
+            if proc.sentinel not in ready:
+                continue
+            if self._shutdown_requested.is_set():
+                return
+            if not self._restart(proc.exitcode):
+                return
+
+    def _handle_status(self, msg: object) -> None:
+        """One ``("camera", name, state, message)`` from the relay."""
+        if not (isinstance(msg, tuple) and len(msg) == 4 and msg[0] == "camera"):
+            return
+        _kind, name, state, message = msg
+        with self._state_lock:
+            states = dict(self.camera_states)
+        if state == "live":
+            states.pop(str(name), None)
+        else:
+            states[str(name)] = {"state": str(state), "message": message}
+        self._publish_states(states)
+
+    def _publish_states(self, states: dict[str, dict]) -> None:
+        with self._state_lock:
+            self.camera_states = {k: dict(v) for k, v in states.items()}
+        callback = self.on_camera_states
+        if callback is not None:
+            try:
+                callback({k: dict(v) for k, v in states.items()})
+            except Exception:  # noqa: BLE001 - a listener must not stop the relay
+                _logger.exception("video relay: camera-state listener failed")
+
+    def _restart(self, exitcode: int | None) -> bool:
+        """Start a new relay after this one exited. False: stop supervising.
+
+        The process exit closed every Argus session the old relay held, so
+        the new relay opens the cameras the way Teleop's start does. A relay
+        that records (``want_raw``) is not restarted: the recording can't
+        follow it.
+        """
+        from .camera_watch import RECONNECTING, RESTARTING_MESSAGE
+
+        if not _restartable_exit(exitcode):
+            # A normal exit, or one someone asked for (Stop's SIGINT, the
+            # serve watchdog's SIGKILL): a new relay would grab the cameras
+            # back from a stopping operation.
+            _logger.info("video relay exited (exit code %s)", exitcode)
+            return False
+        if self._want_raw:
+            _logger.error(
+                "video relay exited (exit code %s) while recording; the cameras "
+                "stay off until the operation restarts",
+                exitcode,
+            )
+            return False
+        _logger.warning(
+            "video relay exited (exit code %s); starting a new one", exitcode
+        )
+        self._publish_states(
+            {
+                name: {"state": RECONNECTING, "message": RESTARTING_MESSAGE}
+                for name in self._cameras
+            }
+        )
+        wanted = set(self.sources)
+        attempt = 0
+        while not self._shutdown_requested.is_set():
+            delay = _RESTART_BACKOFF_S[min(attempt, len(_RESTART_BACKOFF_S) - 1)]
+            if self._shutdown_requested.wait(delay):
+                return False
+            attempt += 1
+            conn, child_conn, status_conn, status_child, proc = self._spawn()
+            try:
+                proc.start()
+                child_conn.close()
+                status_child.close()
+                msg = self._await_ready(conn, proc, self._shutdown_requested)
+                missing = wanted - set(msg[1])
+                if missing and attempt < len(_RESTART_BACKOFF_S):
+                    # A camera that didn't open (nvargus-daemon may still be
+                    # restarting): try again rather than stream without it.
+                    raise RuntimeError(f"{', '.join(sorted(missing))} did not open")
+            except Exception as exc:  # noqa: BLE001 - try again later
+                _logger.warning(
+                    "video relay: restart attempt %d failed: %s", attempt, exc
+                )
+                self._stop_process(proc, conn, status_conn)
+                continue
+            with self._lock:
+                if self._shutdown_requested.is_set():
+                    self._stop_process(proc, conn, status_conn)
+                    return False
+                old_conn, old_status = self._conn, self._status_conn
+                self._conn, self._proc, self._status_conn = conn, proc, status_conn
+            for old in (old_conn, old_status):
+                try:
+                    if old is not None:
+                        old.close()
+                except OSError:
+                    pass
+            self._adopt_ready(msg)
+            _logger.info(
+                "video relay restarted: %s", ", ".join(self.sources) or "no cameras"
+            )
+            self._publish_states({})
+            callback = self.on_depth_sources
+            if callback is not None:
+                try:
+                    callback(list(self.depth_sources))
+                except Exception:  # noqa: BLE001 - streaming goes on without it
+                    _logger.exception("video relay: depth-source listener failed")
+            return True
+        return False
+
+    def _adopt_ready(self, msg: tuple) -> None:
+        """Take a restarted relay's streams, preview and depth blocks."""
+        self.sources = list(msg[1])
+        old_preview, self.preview = self.preview, None
+        self._attach_preview(msg[4] if len(msg) > 4 else None)
+        if old_preview is not None:
+            # Keep the handle callers hold; it reads the new relay's frames.
+            new = self.preview
+            old_preview.replace_reader(new.take_reader() if new is not None else None)
+            self.preview = old_preview
+        self.depth_meta, self.depth_sources = [], []
+        self._attach_depth(msg[5] if len(msg) > 5 else None)
+
+    @staticmethod
+    def _stop_process(proc: Any, conn: Any, status_conn: Any) -> None:
+        """Stop a relay that never became the current one (best effort)."""
+        try:
+            conn.send(None)
+        except (OSError, ValueError):
+            pass
+        for step in ("join", "terminate", "join", "kill", "join"):
+            try:
+                if step == "join":
+                    proc.join(timeout=2.0)
+                    if not proc.is_alive():
+                        break
+                else:
+                    getattr(proc, step)()
+            except Exception:  # noqa: BLE001 - keep going down the list
+                pass
+        for end in (conn, status_conn):
+            try:
+                end.close()
+            except OSError:
+                pass
 
     @property
     def raw_cond(self) -> object:
@@ -1801,6 +2123,13 @@ class VideoRelayProcess:
         # its signaling lock. Some callers own the relay outside VRTeleop's
         # context and shut it down just before VRServer cancels signaling tasks.
         self._shutdown_requested.set()
+        # A restart under way sees the flag within 0.1 s and stops the relay
+        # it was starting; after this, self._proc is the last relay.
+        supervisor = getattr(self, "_supervisor", None)
+        if supervisor is not None and supervisor is not threading.current_thread():
+            supervisor.join(timeout=10.0)
+        self.on_camera_states = None
+        self.on_depth_sources = None
         failures: list[tuple[str, BaseException]] = []
         preview, self.preview = getattr(self, "preview", None), None
         if preview is not None:
@@ -1857,6 +2186,12 @@ class VideoRelayProcess:
             self._conn.close()
         except BaseException as error:
             failures.append(("parent pipe close", error))
+        status_conn = getattr(self, "_status_conn", None)
+        if status_conn is not None:
+            try:
+                status_conn.close()
+            except OSError:
+                pass
 
         if process_alive:
             failure = RuntimeError(

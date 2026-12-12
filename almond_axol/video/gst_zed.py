@@ -598,6 +598,20 @@ _SDK_DEPTH_READY_TIMEOUT_S = 10.0
 # the classic ones are deprecated in SDK 5).
 SDK_DEPTH_MODES = ("NEURAL_LIGHT", "NEURAL", "NEURAL_PLUS")
 _SOURCE_GAP_WARN_MS = 25.0
+# Frame health (see _GstPipelineBase.frame_problem). A source buffer counts as
+# a fresh frame when its sensor PTS moved forward and its exposure is at most
+# FRAME_AGE_LIMIT_S old on arrival (normally 20-40 ms). After an Argus restart
+# the ZED SDK can stop delivering, or deliver frames whose timestamps stand
+# still or lag by seconds, so both count.
+FRAME_AGE_LIMIT_S = 1.0
+# No fresh frame for this long: the camera stopped.
+FRAME_STALL_S = 3.0
+# A depth camera that a reader keeps asking for depth, and that wrote no new
+# map for this long, stopped computing depth (it computes 3-10 maps a second).
+DEPTH_STALL_S = 5.0
+# A reader's request for depth counts as current this long (the zedsrc patch
+# honours one for 2 s).
+_DEPTH_DEMAND_S = 1.5
 _GPU_DEVFREQ_GLOB = "/sys/class/devfreq/*.gpu"
 # The Linux thread name (``comm``) is truncated to this many characters, so
 # gst task threads named ``<element>:<pad>`` may only be matched on a prefix.
@@ -1023,6 +1037,22 @@ class _GstPipelineBase:
         self._sdk_depth: Any = None
         self.sdk_depth_fps = 0
         self.sdk_depth_mode = ""
+        # Whether the preview valve should be open (kept through a reopen).
+        self._preview_on = False
+        # Frame health, written by the source pad probe (the streaming
+        # thread) and read by the relay's camera watch. See frame_problem.
+        self._last_pts: int | None = None
+        self._fresh_perf: float | None = None
+        self._opened_perf: float | None = None
+        self._bus_error: str | None = None
+        self._depth_seq = 0
+        self._depth_seq_perf: float | None = None
+        # True while the camera watch releases and reopens the pipeline: the
+        # headset tracks keep waiting for frames instead of ending.
+        self._recovering = False
+        # The branches a reopen must bring back (the ones that worked before).
+        self._need_preview = False
+        self._need_depth = False
 
     # -- live preview ------------------------------------------------------
 
@@ -1111,14 +1141,16 @@ class _GstPipelineBase:
         """
         if self._preview_sink is None or self._pipeline is None:
             return
+        wanted = self._preview_on
         self.set_preview_enabled(True)
         self.preview_ready = self._preview_first.wait(timeout) and self.alive
-        self.set_preview_enabled(False)
+        self.set_preview_enabled(wanted)
         if not self.preview_ready:
             _logger.warning("%r: the preview branch delivered no frame", self)
 
     def set_preview_enabled(self, enabled: bool) -> None:
         """Open or close the preview branch (a valve flip, no reconfiguration)."""
+        self._preview_on = bool(enabled)
         if self._preview_sink is None or self._pipeline is None:
             return
         valve = self._pipeline.get_by_name("prevvalve")
@@ -1582,6 +1614,150 @@ class _GstPipelineBase:
         return state != self._gst.State.NULL and not self._stop.is_set()
 
     @property
+    def stream_alive(self) -> bool:
+        """Whether the headset streams should keep waiting for frames.
+
+        True while the pipeline runs, and also while the camera watch
+        releases and reopens it, so a WebRTC track survives a reconnect
+        instead of ending (``PrecodedVideoTrack`` ends on a dead source).
+        """
+        return self._recovering or self.alive
+
+    # -- frame health and recovery ------------------------------------------
+
+    def _note_frame(self, pts: int, now: float) -> None:
+        """Record one source buffer (called by the source pad probe)."""
+        last = self._last_pts
+        self._last_pts = pts
+        if last is not None and pts <= last:
+            return  # the sensor timestamp stood still or went back
+        offset = self._pts_perf_offset_s
+        if offset is not None and now - (pts / 1e9 + offset) > FRAME_AGE_LIMIT_S:
+            return  # an old exposure, or a timestamp that no longer lines up
+        self._fresh_perf = now
+
+    def _poll_bus_error(self) -> str | None:
+        """The first error the pipeline posted, draining its bus."""
+        if self._bus_error is not None or self._pipeline is None or self._gst is None:
+            return self._bus_error
+        try:
+            bus = self._pipeline.get_bus()
+        except Exception:  # noqa: BLE001 - a fake or torn-down pipeline
+            return None
+        if bus is None:
+            return None
+        error_type = self._gst.MessageType.ERROR
+        # Nothing else reads this bus: drain it, so its queue can't grow.
+        for _ in range(256):
+            msg = bus.pop()
+            if msg is None:
+                break
+            if msg.type == error_type and self._bus_error is None:
+                try:
+                    err, debug = msg.parse_error()
+                    self._bus_error = f"{err}" + (f" ({debug})" if debug else "")
+                except Exception:  # noqa: BLE001 - keep the fact, lose the text
+                    self._bus_error = "pipeline error"
+        return self._bus_error
+
+    def frame_problem(self, now: float | None = None) -> str | None:
+        """Why this camera is not delivering, or None while it is.
+
+        * the pipeline posted an error (``grab()`` failed, for one);
+        * no fresh frame (see :meth:`_note_frame`) for :data:`FRAME_STALL_S`;
+        * a reader keeps asking for depth and the camera wrote no new map
+          for :data:`DEPTH_STALL_S`.
+
+        ``now`` is ``time.perf_counter`` seconds. None before the camera
+        first connected and while it is closed.
+        """
+        if self._pipeline is None or self._opened_perf is None:
+            return None
+        now = time.perf_counter() if now is None else now
+        error = self._poll_bus_error()
+        if error is not None:
+            return f"the pipeline stopped: {error}"
+        fresh = self._fresh_perf
+        since = max(self._opened_perf, fresh if fresh is not None else -math.inf)
+        if now - since > FRAME_STALL_S:
+            return f"no new frame for {now - since:.1f} s"
+        writer = self._sdk_depth
+        if writer is not None and self.depth_ready:
+            seq = writer.latest_seq()
+            if (
+                seq != self._depth_seq
+                or self._depth_seq_perf is None
+                or writer.demand_age() > _DEPTH_DEMAND_S
+            ):
+                self._depth_seq, self._depth_seq_perf = seq, now
+            elif now - self._depth_seq_perf > DEPTH_STALL_S:
+                return f"no new depth map for {now - self._depth_seq_perf:.1f} s"
+        return None
+
+    def _mark_opened(self) -> None:
+        """Start the frame-health clocks: the camera just started streaming."""
+        self._opened_perf = time.perf_counter()
+        self._depth_seq_perf = None
+
+    def release(self) -> None:
+        """Close the pipeline for a reopen. The headset tracks stay open.
+
+        Setting the pipeline to NULL stops ``zedsrc``, which closes its ZED
+        camera and with it the Argus capture session. That is what frees
+        the sensor for the reopen. It can block while the ZED SDK is stuck.
+        """
+        self._recovering = True
+        self.disconnect()
+
+    def reopen(self) -> None:
+        """Build the pipeline again on the same streams and wait for frames.
+
+        The headset streams (:class:`_AUChannel`), the preview sink and the
+        depth block are kept, so their readers carry on. Raises when the
+        camera doesn't stream, or when a branch that worked before (preview,
+        depth) doesn't come back; the pipeline is closed again then.
+        """
+        self._recovering = True
+        # The branches the camera had when it last streamed must come back.
+        self._need_preview = self._need_preview or self.preview_ready
+        self._need_depth = self._need_depth or self.depth_ready
+        if self._pipeline is not None:
+            self.disconnect()
+        self._stop.clear()
+        self._threads = []
+        self._clock = None
+        self._pts_perf_offset_s = None
+        self._last_pts = None
+        self._fresh_perf = None
+        self._opened_perf = None
+        self._bus_error = None
+        self._preview_first.clear()
+        self.preview_ready = False
+        self.depth_ready = False
+        for channel in self._au_channels():
+            channel.first_au.clear()
+        if self._sdk_depth is not None:
+            # The new zedsrc numbers its maps from 1 again.
+            self._sdk_depth.restart()
+        self.connect()  # type: ignore[attr-defined]
+        missing = [
+            what
+            for what, had, has in (
+                ("preview", self._need_preview, self.preview_ready),
+                ("depth", self._need_depth, self.depth_ready),
+            )
+            if had and not has
+        ]
+        if missing:
+            self.disconnect()
+            raise RuntimeError(f"{self!r} reopened without its {' and '.join(missing)}")
+        self._recovering = False
+
+    def _au_channels(self) -> tuple[_AUChannel, ...]:
+        """The headset streams this pipeline feeds."""
+        return ()
+
+    @property
     def is_connected(self) -> bool:
         """ZedCamera-compatible: the pipeline is built and not torn down."""
         return self._pipeline is not None and not self._stop.is_set()
@@ -1773,6 +1949,7 @@ class _GstPipelineBase:
             buf = info.get_buffer()
             if buf is None or buf.pts == Gst.CLOCK_TIME_NONE:
                 return Gst.PadProbeReturn.OK
+            self._note_frame(buf.pts, time.perf_counter())
             previous = state["pts"]
             previous_wait = state["wait_ns"]
             wait_ns = _thread_sched_wait_ns()
@@ -1920,7 +2097,7 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
         self._want_raw = want_raw
         self._raw_sink_override = raw_sink
         self._raw_socket_path = raw_socket_path
-        self._enc = _AUChannel(lambda: self.alive) if want_encoded else None
+        self._enc = _AUChannel(lambda: self.stream_alive) if want_encoded else None
         if want_encoded:
             self.stream_bitrate = _bitrate_for(
                 self.stream_width, self.stream_height, self.stream_fps
@@ -1931,10 +2108,13 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
             if want_raw and raw_sink is None and raw_socket_path is None
             else None
         )
-        self._alive_fn = lambda: self.alive
+        self._alive_fn = lambda: self.stream_alive
 
     def __repr__(self) -> str:
         return f"ZedGstCamera(serial={self.serial})"
+
+    def _au_channels(self) -> tuple[_AUChannel, ...]:
+        return (self._enc,) if self._enc is not None else ()
 
     def _pipeline_str(self) -> str:
         bitrate = self.stream_bitrate
@@ -2098,6 +2278,7 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
             raise RuntimeError(
                 "camera pipeline could not calibrate its sensor-PTS clock"
             )
+        self._mark_opened()
         _logger.info(
             "ZedGstCamera connected (sn=%d %dx%d capture=%dfps stream=%dfps, "
             "encoded=%s raw=%s).",
@@ -2133,7 +2314,7 @@ class _GstEye(_GstStreamConsumer):
         self._parent = parent
         self._enc = enc
         self._raw = raw
-        self._alive_fn = lambda: parent.alive
+        self._alive_fn = lambda: parent.stream_alive
         self.width = width
         self.height = height
         self.fps = fps
@@ -2322,7 +2503,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
             side: str, raw_sink: Any, socket_path: str | None
         ) -> tuple[_AUChannel | None, _RawBuffer | None, _GstEye]:
             enc = (
-                _AUChannel(lambda: self.alive) if side in self._encoded_sides else None
+                _AUChannel(lambda: self.stream_alive)
+                if side in self._encoded_sides
+                else None
             )
             raw = (
                 _RawBuffer(self.raw_width, self.raw_height)
@@ -2362,7 +2545,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
         self._sbs_enc: _AUChannel | None = None
         self.sbs_view: _GstEye | None = None
         if encoded_sbs:
-            self._sbs_enc = _AUChannel(lambda: self.alive)
+            self._sbs_enc = _AUChannel(lambda: self.stream_alive)
             self.sbs_view = _GstEye(
                 self,
                 self._sbs_enc,
@@ -2377,6 +2560,11 @@ class ZedGstStereoCamera(_GstPipelineBase):
 
     def __repr__(self) -> str:
         return f"ZedGstStereoCamera(serial={self.serial})"
+
+    def _au_channels(self) -> tuple[_AUChannel, ...]:
+        return tuple(
+            c for c in (self._left_enc, self._right_enc, self._sbs_enc) if c is not None
+        )
 
     def _eye_branch(self, side: str, sink_suffix: str) -> str:
         """One eye: crop its half on the VIC, then encode and/or raw appsink.
@@ -2631,6 +2819,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
             )
         self._check_preview()
         self._check_sdk_depth()
+        self._mark_opened()
         _logger.info(
             "ZedGstStereoCamera connected (sn=%d %dx%d/eye capture=%dfps "
             "stream=%dfps).",

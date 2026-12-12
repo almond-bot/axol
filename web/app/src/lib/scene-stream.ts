@@ -23,6 +23,7 @@ import { wsBaseUrl } from "@/lib/supervisor"
 import { PANEL_POINT_BUDGET, SceneCloud } from "@/lib/scene-cloud"
 import { LiveView } from "@/lib/live-view"
 import {
+  cameraDown,
   isSceneChunk,
   parseSceneChunk,
   parseSceneMessage,
@@ -413,14 +414,34 @@ export function sceneStatusLine(snapshot: SceneSnapshot): {
       if (status.pose.quality === "moving")
         return { text: status.message ?? "Waiting for the robot to stop.", tone: "wait" }
       const live = status.cameras.filter((c) => c.state === "live").length
+      const down = status.cameras.filter(cameraDown).length
+      if (down > 0 && live === 0)
+        return { text: status.message ?? "Reconnecting the cameras…", tone: "wait" }
+      const reconnecting = down > 0 ? ` · ${down} reconnecting` : ""
       return {
         text:
           status.message ??
-          `Live from ${live} camera${live === 1 ? "" : "s"} · ${formatVoxels(status.voxels)}`,
-        tone: "ok",
+          `Live from ${live} camera${live === 1 ? "" : "s"}${reconnecting} · ${formatVoxels(status.voxels)}`,
+        tone: down > 0 ? "wait" : "ok",
       }
     }
   }
+}
+
+/**
+ * A line to show over each camera's video while that camera sends no images,
+ * by camera name: "Reconnecting…", or what to do when it can't reconnect.
+ */
+export function cameraPanelNotices(status: SceneStatus | null): Record<string, string> {
+  const notices: Record<string, string> = {}
+  for (const camera of status?.cameras ?? []) {
+    if (!cameraDown(camera)) continue
+    notices[camera.slot] =
+      camera.state === "failed"
+        ? (camera.message ?? "This camera can't reconnect.")
+        : "Reconnecting…"
+  }
+  return notices
 }
 
 function formatVoxels(n: number): string {

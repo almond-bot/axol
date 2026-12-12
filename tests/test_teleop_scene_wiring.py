@@ -91,3 +91,28 @@ def test_vr_server_serves_the_scene_and_lidar() -> None:
     paths = {p for p, _ in server._routes}  # noqa: SLF001
     assert {"/scene/ws", "/lidar/ws"} <= paths
     assert "scene" in server._announce  # noqa: SLF001
+
+
+def test_the_scene_follows_the_relay_through_a_reconnect_and_a_restart() -> None:
+    from almond_axol.scene.types import DepthSourceSpec
+
+    owner = object()
+    first = DepthSourceSpec("overhead", 41, "ZED X Mini", "depth-shm", {}, "HD1200")
+    feed.set_depth_sources(owner, [first])
+    relay: Any = _Relay({})
+    try:
+        teleop_cli._follow_relay(relay, owner, "/robot.urdf")  # noqa: SLF001
+        down = {"overhead": {"state": "reconnecting", "message": "Reconnecting."}}
+        relay.on_camera_states(down)
+        assert feed.camera_health() == down
+        # A restarted relay has new depth blocks: the scene reads those.
+        again = DepthSourceSpec(
+            "overhead", 41, "ZED X Mini", "depth-shm", {"shm_name": "b"}, "HD1200"
+        )
+        relay.on_depth_sources([again])
+        (spec,) = feed.current_sources()
+        assert spec.shm_meta == {"shm_name": "b", "urdf": "/robot.urdf"}
+        relay.on_camera_states({})
+        assert feed.camera_health() == {}
+    finally:
+        feed.clear(owner)

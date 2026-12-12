@@ -536,6 +536,74 @@ def test_pause_reaches_the_worker_and_the_status(depth_source) -> None:  # noqa:
     _run(main())
 
 
+def _cam(slot: str, state: str = "live", message: str | None = None) -> dict:
+    return {
+        "slot": slot,
+        "name": "ZED X Nano",
+        "depth": True,
+        "state": state,
+        "message": message,
+        "fps": 0.0,
+        "skipped": {"moving": 0, "stale": 40},
+    }
+
+
+def test_a_reconnecting_camera_never_reads_live(depth_source) -> None:  # noqa: ANN001
+    from almond_axol.video.camera_watch import RECONNECTING_MESSAGE
+
+    worker = FakeWorker()
+    # The worker last saw the camera live (its maps simply stopped).
+    worker.extra_status["cameras"] = [_cam("head"), _cam("left_arm")]
+
+    async def main() -> None:
+        hub = _hub(worker)
+        hub._step()
+        down = {"state": "reconnecting", "message": RECONNECTING_MESSAGE}
+        feed.set_camera_health(depth_source, {"left_arm": down})
+        status = hub.status()
+        cams = {c["slot"]: c for c in status["cameras"]}
+        assert cams["left_arm"]["state"] == "reconnecting"
+        assert cams["left_arm"]["message"] == RECONNECTING_MESSAGE
+        assert cams["head"]["state"] == "live"
+        # One camera still streams: the scene stays live without a message.
+        assert status["state"] == "live" and status["message"] is None
+
+        feed.set_camera_health(depth_source, {"head": down, "left_arm": down})
+        status = hub.status()
+        assert status["state"] == "live"
+        assert status["message"] == RECONNECTING_MESSAGE
+
+        # Reconnected: the relay clears its entry.
+        feed.set_camera_health(depth_source, {})
+        assert [c["state"] for c in hub.status()["cameras"]] == ["live", "live"]
+
+    _run(main())
+
+
+def test_camera_health_follows_the_session_that_streams() -> None:
+    owner, stale = object(), object()
+    down = {"left_arm": {"state": "reconnecting", "message": "x"}}
+    feed.set_depth_sources(owner, [SPEC])
+    try:
+        feed.set_camera_health(stale, down)
+        assert feed.camera_health() == {}
+        feed.set_camera_health(owner, down)
+        assert feed.camera_health() == down
+    finally:
+        feed.clear(owner)
+    # Stopping the session forgets it.
+    assert feed.camera_health() == {}
+
+
+def test_a_camera_without_depth_keeps_saying_why() -> None:
+    cams = [_cam("head", "unavailable", "This camera has no depth.")]
+    out = scene_link.with_camera_health(
+        cams, {"head": {"state": "reconnecting", "message": "x"}}
+    )
+    assert out[0]["state"] == "unavailable"
+    assert out[0]["message"] == "This camera has no depth."
+
+
 def test_a_new_map_epoch_resets_the_scene(depth_source) -> None:  # noqa: ANN001
     worker = FakeWorker([chunk((0, 0, 0), 10)])
     lidar = SimpleNamespace(map_epoch=None)

@@ -15,6 +15,8 @@ Publishers
   lidar pose lags the scan it came from).
 * :func:`set_depth_sources` / :func:`clear` by the operation that streams the
   cameras, keyed by an owner object so a stale owner can't clear a newer one.
+* :func:`set_camera_health` by the same owner: the cameras that stopped
+  streaming and are being reconnected (the video relay's camera watch).
 * :func:`clear_history` when a session ends, so the next one can't interpolate
   across the gap.
 
@@ -26,6 +28,8 @@ Readers
 * :func:`joints_since` / :func:`base_since`: samples with ``t`` after a time.
 * :func:`latest_joints` / :func:`latest_base`: the newest sample or None.
 * :func:`current_sources` and :func:`subscribe` for depth-source changes.
+* :func:`camera_health`: ``{slot: {"state", "message"}}`` for cameras that
+  aren't streaming normally.
 
 The rings keep ``HISTORY_S`` (10 s) of samples behind the newest one, capped at
 ``MAX_SAMPLES`` each. Times are host ``time.perf_counter`` seconds (use
@@ -122,6 +126,7 @@ _base_newest_t = float("-inf")
 _sources: tuple[DepthSourceSpec, ...] = ()
 _sources_owner: object = None
 _subscribers: list[SourcesCallback] = []
+_health: dict[str, dict[str, str | None]] = {}
 
 
 def _vec(q: ArrayLike, name: str) -> NDArray[np.float64]:
@@ -249,14 +254,40 @@ def set_depth_sources(owner: object, specs: Iterable[DepthSourceSpec]) -> None:
 
 def clear(owner: object) -> None:
     """``owner`` stopped streaming. A newer owner's sources are left alone."""
-    global _sources, _sources_owner
+    global _sources, _sources_owner, _health
     with _lock:
         if _sources_owner is not owner:
             return
         changed = bool(_sources)
         _sources, _sources_owner = (), None
+        _health = {}
         callbacks = list(_subscribers) if changed else []
     _notify(callbacks, [])
+
+
+def set_camera_health(owner: object, states: dict[str, dict]) -> None:
+    """``owner``'s cameras that aren't streaming normally (replaces the last).
+
+    ``states`` maps a camera slot to ``{"state", "message"}``, for instance
+    ``{"left_arm": {"state": "reconnecting", "message": "..."}}``. A camera
+    streaming normally has no entry. Ignored unless ``owner`` set the depth
+    sources (so a stopped session can't report).
+    """
+    global _health
+    new = {
+        str(slot): {"state": str(v.get("state")), "message": v.get("message")}
+        for slot, v in states.items()
+    }
+    with _lock:
+        if _sources_owner is not owner:
+            return
+        _health = new
+
+
+def camera_health() -> dict[str, dict[str, str | None]]:
+    """``{slot: {"state", "message"}}`` for cameras not streaming normally."""
+    with _lock:
+        return {k: dict(v) for k, v in _health.items()}
 
 
 def current_sources() -> list[DepthSourceSpec]:

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
+  cameraDown,
   chunkOrigin,
   idxToXyz,
   isSceneChunk,
@@ -205,6 +206,15 @@ describe("scene JSON", () => {
     expect(s.pose).toEqual({ source: "lidar", quality: "moving" })
     expect(s.cameras).toHaveLength(1)
     expect(s.cameras[0].skipped).toEqual({ moving: 2, stale: 1 })
+
+    const cams = (state: string) =>
+      parseSceneStatus({ type: "status", cameras: [{ slot: "left_arm", state }] })!.cameras[0]
+    expect(cams("reconnecting").state).toBe("reconnecting")
+    expect(cams("stalled").state).toBe("stalled")
+    expect(cams("failed").state).toBe("failed")
+    expect(cams("weird").state).toBe("unavailable")
+    expect(cameraDown(cams("reconnecting"))).toBe(true)
+    expect(cameraDown(cams("live"))).toBe(false)
 
     const bare = parseSceneStatus({ type: "status", state: "weird" })!
     expect(bare.state).toBe("off")

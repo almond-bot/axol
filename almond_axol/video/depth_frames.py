@@ -178,6 +178,19 @@ class DepthMapWriter:
         (seq,) = _U64.unpack_from(self._shm.buf, _OFF_SEQ)
         return int(seq)
 
+    def restart(self) -> None:
+        """Forget the maps written so far, before the camera is reopened.
+
+        A reopened ``zedsrc`` numbers its maps from 1 again. With the
+        sequence back at 0 a reader sees "no map yet" until the first new
+        map, and :meth:`latest_seq` tells when that map arrived.
+        """
+        if self._shm is None:
+            return
+        _U64.pack_into(self._shm.buf, _OFF_SEQ, 0)
+        _U32.pack_into(self._shm.buf, _SDM_OFF_STATE, SDM_WAITING)
+        self._seq = 0
+
     def request(self) -> None:
         """Ask the camera for depth without reading it (the first-map check)."""
         if self._shm is not None:

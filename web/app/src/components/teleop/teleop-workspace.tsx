@@ -92,7 +92,7 @@ import {
   type ViewFrom,
 } from "@/lib/camera-view"
 import type { ScenePick } from "@/components/teleop/scene-layer"
-import { sceneStatusLine, useSceneStream } from "@/lib/scene-stream"
+import { cameraPanelNotices, sceneStatusLine, useSceneStream } from "@/lib/scene-stream"
 import type { SceneAge } from "@/lib/scene-cloud"
 import { graspFromHit, type GraspApproach } from "@/lib/grasp"
 import type { SimRobot } from "@/components/sim-robot-picker"
@@ -830,6 +830,7 @@ export default function TeleopWorkspace({
   const scene = useSceneStream(sceneWanted)
   const sceneFrame = scene.status?.frame ?? "base"
   const sceneLine = sceneStatusLine(scene)
+  const cameraNotices = cameraPanelNotices(scene.status)
   // On the lidar map, the scene needs the map's pose even with the map hidden.
   const sceneNeedsMap = sceneWanted && sceneFrame === "map"
   const lidarOn = scanOn || mapOn || sceneNeedsMap
@@ -1734,6 +1735,7 @@ export default function TeleopWorkspace({
                 layout={panels}
                 onLayout={changePanels}
                 container={stage}
+                notices={cameraNotices}
               />
             )}
 

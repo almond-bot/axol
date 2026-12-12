@@ -527,6 +527,31 @@ class _TorsoPose:
         return np.linalg.inv(T_scene_base @ T_base_torso)
 
 
+# Camera states in the status that mean "no images now" (the video relay
+# reconnects a camera that stopped; the worker says when one went quiet).
+CAMERA_DOWN_STATES = ("reconnecting", "stalled", "failed")
+
+
+def with_camera_health(
+    cameras: list[dict[str, Any]], health: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The status's camera list with the video relay's camera states applied.
+
+    A camera the relay reports as reconnecting (or failed) shows that state
+    and its message, whatever the worker last saw. A camera that has no
+    depth (``unavailable``) keeps saying why.
+    """
+    if not health:
+        return cameras
+    out = []
+    for cam in cameras:
+        h = health.get(str(cam.get("slot")))
+        if h is not None and cam.get("state") != "unavailable":
+            cam = {**cam, "state": h.get("state"), "message": h.get("message")}
+        out.append(cam)
+    return out
+
+
 def source_urdf(sources: list[DepthSourceSpec]) -> str | None:
     """The robot URDF the running operation named in its depth sources, or None."""
     for spec in sources:
@@ -1072,6 +1097,12 @@ class SceneHub:
                 }
                 for s in self._sources
             ]
+        cameras = with_camera_health(cameras, scene_feed.camera_health())
+        if state in ("live", "starting"):
+            down = [c for c in cameras if c.get("state") in CAMERA_DOWN_STATES]
+            if down and not any(c.get("state") == "live" for c in cameras):
+                # Every camera that could give depth stopped: say why.
+                message = down[0].get("message") or message
         return {
             "type": "status",
             "state": state,

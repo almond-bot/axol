@@ -477,6 +477,86 @@ def test_a_camera_without_neural_depth_says_why() -> None:
     assert cam["message"] == message
 
 
+def _drive(engine: SceneEngine, clock: dict, seconds: float, seq: int = 0) -> int:
+    """Step ``engine`` every 10 ms for ``seconds`` on a parked robot."""
+    for _ in range(round(seconds / 0.01)):
+        seq += 1
+        engine.feed(
+            FeedBatch(
+                (JointSample(seq, clock["now"], np.zeros(8), np.zeros(8), 1.0),),
+                (BaseSample(seq, clock["now"], np.eye(4), "fixed", 0),),
+            )
+        )
+        engine.step()
+        engine.take_updates()
+        clock["now"] = round(clock["now"] + 0.01, 3)
+    return seq
+
+
+def test_a_camera_whose_depth_stops_shows_as_stalled_then_comes_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    seq = _drive(engine, clock, 1.0)
+    cam = engine.status()["cameras"][0]
+    assert cam["state"] == "live" and cam["fps"] > 5
+    reader = engine.cams["overhead"].reader
+    frozen = reader._stamp()
+    reader._stamp = lambda: frozen  # the camera stopped after an Argus restart
+    seq = _drive(engine, clock, worker_mod.CAMERA_STALL_S - 0.5, seq)
+    assert engine.status()["cameras"][0]["state"] == "live"
+    seq = _drive(engine, clock, 1.0, seq)
+    status = engine.status()
+    cam = status["cameras"][0]
+    assert cam["state"] == "stalled"
+    assert cam["message"] == worker_mod.CAMERA_STALLED
+    # The only camera went quiet: the scene says so.
+    assert status["message"] == worker_mod.CAMERA_STALLED
+    # The camera is reopened: fresh maps again.
+    del reader._stamp
+    _drive(engine, clock, 0.5, seq)
+    status = engine.status()
+    assert status["cameras"][0]["state"] == "live"
+    assert status["message"] is None
+    engine.close()
+
+
+def test_maps_with_old_capture_times_do_not_count_as_live(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # After an Argus restart the camera can deliver maps whose capture
+    # times lag by seconds: each is skipped as stale, and the camera must not
+    # read "live" at 0 fps.
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    seq = _drive(engine, clock, 1.0)
+    reader = engine.cams["overhead"].reader
+    reader._stamp = lambda: float(np.floor((clock["now"] - 3.0) * 10) / 10)
+    _drive(engine, clock, worker_mod.CAMERA_STALL_S + 1.0, seq)
+    cam = engine.status()["cameras"][0]
+    assert cam["state"] == "stalled"
+    assert cam["fps"] == 0.0
+    engine.close()
+
+
+def test_a_depth_camera_that_never_gives_a_map_stalls_after_its_start_time() -> None:
+    spec = DepthSourceSpec(
+        "overhead", 1234, "ZED X Mini", "depth-shm", {"fps": 10}, "HD1200"
+    )
+    rig = Rig([spec])
+    rig.run(worker_mod.CAMERA_START_S - 1.0)
+    assert rig.engine.status()["cameras"][0]["state"] == "live"
+    rig.run(2.0)
+    assert rig.engine.status()["cameras"][0]["state"] == "stalled"
+    # Paused, nothing is read: it reads "paused", and resuming starts over.
+    rig.engine.set_paused(True)
+    rig.now += 30.0
+    assert rig.engine.status()["cameras"][0]["state"] == "paused"
+    rig.engine.set_paused(False)
+    assert rig.engine.status()["cameras"][0]["state"] == "live"
+
+
 def test_late_jittery_lidar_poses_keep_the_full_frame_rate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

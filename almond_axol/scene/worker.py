@@ -195,6 +195,16 @@ PAUSED = "Scene paused."
 LOST = "The robot is lost on its map. Set its position to resume the scene."
 CAMERA_WAITING = "Waiting for images."
 CAMERA_UNSUPPORTED = "This camera has no depth."
+CAMERA_STALLED = "No new images from this camera."
+
+# A depth map counts as fresh when its capture time is at most this old when
+# read (normally 0.1-0.2 s).
+CAMERA_FRESH_S = 1.0
+# A depth camera with no fresh map for this long shows as "stalled" (the
+# video relay reconnects such a camera, see almond_axol.video.camera_watch).
+CAMERA_STALL_S = 5.0
+# Time a depth camera gets for its first map after it was added (s).
+CAMERA_START_S = 15.0
 
 
 @dataclass
@@ -264,6 +274,10 @@ class _Cam:
     read_ms: float = 0.0
     map_size: tuple[int, int] | None = None
     """``(w, h)`` of the newest depth map read."""
+    opened_at: float = -math.inf
+    """When the camera was added (the engine's clock)."""
+    fresh_at: float = -math.inf
+    """When the camera last gave a fresh depth map (see ``CAMERA_FRESH_S``)."""
 
     @property
     def slot(self) -> str:
@@ -394,6 +408,7 @@ class SceneEngine:
 
     def _open_cam(self, spec: DepthSourceSpec) -> _Cam:
         cam = _Cam(spec)
+        cam.opened_at = self.clock()
         cam.min_range, cam.max_range = NANO_RANGE if _is_nano(spec) else HEAD_RANGE
         override = None
         if spec.kind == "sim":
@@ -471,6 +486,11 @@ class SceneEngine:
             self._out.extend(out)
 
     def set_paused(self, on: bool) -> None:
+        if self.paused and not on:
+            # Nothing was read while paused: start the stall clocks again.
+            now = self.clock()
+            for cam in self.cams.values():
+                cam.fresh_at = max(cam.fresh_at, now)
         self.paused = bool(on)
 
     def set_pose_lost(self, lost: bool) -> None:
@@ -508,6 +528,8 @@ class SceneEngine:
             cam.next_poll = now + POLL_S
             got = self._read_depth(cam)
             if got is not None:
+                if now - got[2] <= CAMERA_FRESH_S:
+                    cam.fresh_at = now
                 self._accept(cam, *got, now)
 
     def _fuse_next(self, cam: _Cam, now: float) -> int:
@@ -921,6 +943,18 @@ class SceneEngine:
                 return hit
         return fine
 
+    def _stalled(self, cam: _Cam, now: float) -> bool:
+        """A depth camera that gave no fresh map for ``CAMERA_STALL_S``.
+
+        Sim cameras render on demand and never stall.
+        """
+        if cam.spec.kind != "depth-shm" or cam.state != "live":
+            return False
+        if cam.fresh_at > -math.inf:
+            return now - cam.fresh_at > CAMERA_STALL_S
+        # No map yet: it gets CAMERA_START_S for the first one.
+        return now - cam.opened_at > CAMERA_START_S
+
     def frame_name(self) -> str:
         return "map" if self.history.base_source == "lidar" else "base"
 
@@ -935,16 +969,18 @@ class SceneEngine:
                 if len(recent) >= 2 and recent[-1] > recent[0]
                 else 0.0
             )
-            state = cam.state
+            state, message = cam.state, cam.message
             if state == "live" and self.paused:
                 state = "paused"
+            elif state == "live" and self._stalled(cam, now):
+                state, message = "stalled", CAMERA_STALLED
             cams.append(
                 {
                     "slot": cam.slot,
                     "name": cam.spec.model_name,
                     "depth": True,
                     "state": state,
-                    "message": cam.message,
+                    "message": message,
                     "fps": round(fps, 2),
                     **_live_status(cam, now),
                     "skipped": dict(cam.skipped),
@@ -952,6 +988,7 @@ class SceneEngine:
                 }
             )
         usable = [c for c in self.cams.values() if c.state != "unavailable"]
+        stalled = [c for c in usable if not self.paused and self._stalled(c, now)]
         if not self.cams:
             state, message = "off", NO_CAMERAS
         elif not usable:
@@ -963,6 +1000,10 @@ class SceneEngine:
             state, message = "paused", PAUSED
         elif self.pose_lost and self.history.base_source == "lidar":
             state, message = "live", LOST
+        elif stalled and len(stalled) == len(usable):
+            # Every camera went quiet: that is the news, not the fusion.
+            state = "live" if self._frames else "starting"
+            message = CAMERA_STALLED
         elif self._frames == 0:
             state, message = "starting", WAITING
         else:

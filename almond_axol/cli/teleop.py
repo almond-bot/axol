@@ -669,6 +669,26 @@ def _with_urdf(sources: list[Any], urdf: str | None) -> list[Any]:
     ]
 
 
+def _follow_relay(relay: Any, owner: object, urdf: str | None) -> None:
+    """Keep the 3D scene in step with the video relay's cameras.
+
+    The relay reconnects a camera that stops (an Argus restart on the
+    Jetson), and starts over as a whole when it can't: the scene shows
+    which cameras are reconnecting, and reads the new depth blocks after a
+    restart.
+    """
+    from ..scene import feed
+
+    def on_states(states: dict[str, dict]) -> None:
+        feed.set_camera_health(owner, states)
+
+    def on_depth(depth: list[Any]) -> None:
+        feed.set_depth_sources(owner, _with_urdf(depth, urdf))
+
+    relay.on_camera_states = on_states
+    relay.on_depth_sources = on_depth
+
+
 def _start_sim_scene(
     cfg: TeleopCmdConfig, arbiter: "TeleopArbiter", owner: object
 ) -> None:
@@ -913,6 +933,7 @@ async def _run_teleop(
                     "teleop: 3D scene from %s",
                     ", ".join(f"{d.slot} ({d.model_name})" for d in depth),
                 )
+            _follow_relay(relay, owner, _session_urdf(cfg))
         else:
             cameras = await asyncio.to_thread(_connect_zed_cameras, cfg, stereo_set)
             _register_zed_video(teleop, cameras)
@@ -929,7 +950,10 @@ async def _run_teleop(
             if imu_src is not None:
                 await asyncio.to_thread(imu_src.close)
             if relay is not None:
-                # Stop the scene reading the relay's depth before it goes.
+                # Stop the scene reading the relay's depth before it goes, and
+                # keep a relay restart from bringing it back.
+                relay.on_camera_states = None
+                relay.on_depth_sources = None
                 feed.clear(owner)
                 await asyncio.to_thread(relay.shutdown)
             for _name, cam in cameras:

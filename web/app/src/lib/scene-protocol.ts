@@ -194,7 +194,19 @@ export function sceneChunkPositions(chunk: SceneChunk, voxel = SCENE_VOXEL): Flo
 export type SceneState = "off" | "starting" | "live" | "paused" | "error"
 export type SceneFrame = "map" | "base"
 export type ScenePoseQuality = "ok" | "lost" | "moving"
-export type SceneCameraState = "live" | "paused" | "unavailable"
+/**
+ * - `reconnecting`: the camera stopped sending images and the robot is
+ *   reopening it.
+ * - `stalled`: no new images for a few seconds.
+ * - `failed`: the camera can't reconnect until the operation restarts.
+ */
+export type SceneCameraState =
+  | "live"
+  | "paused"
+  | "unavailable"
+  | "reconnecting"
+  | "stalled"
+  | "failed"
 
 export interface SceneCameraStatus {
   slot: string
@@ -330,7 +342,22 @@ function oneOf<T extends string>(v: unknown, options: readonly T[], fallback: T)
 }
 
 const SCENE_STATES = ["off", "starting", "live", "paused", "error"] as const
-const CAMERA_STATES = ["live", "paused", "unavailable"] as const
+const CAMERA_STATES = [
+  "live",
+  "paused",
+  "unavailable",
+  "reconnecting",
+  "stalled",
+  "failed",
+] as const
+
+/** Camera states in which the camera sends no images now. */
+export const CAMERA_DOWN_STATES: readonly SceneCameraState[] = ["reconnecting", "stalled", "failed"]
+
+/** Whether a camera sends no images now (see {@link CAMERA_DOWN_STATES}). */
+export function cameraDown(camera: SceneCameraStatus): boolean {
+  return CAMERA_DOWN_STATES.includes(camera.state)
+}
 const QUALITIES = ["ok", "lost", "moving"] as const
 
 function parseCameraStatus(raw: unknown): SceneCameraStatus | null {

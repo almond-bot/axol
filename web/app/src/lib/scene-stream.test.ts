@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { SceneCloud } from "./scene-cloud"
 import { SurfaceModel } from "./scene-surface"
-import { SceneStream, sceneStatusLine, PICK_TIMEOUT_MS, VIEW_MIN_INTERVAL_MS } from "./scene-stream"
+import {
+  cameraPanelNotices,
+  SceneStream,
+  sceneStatusLine,
+  PICK_TIMEOUT_MS,
+  VIEW_MIN_INTERVAL_MS,
+} from "./scene-stream"
 
 class FakeSocket {
   binaryType: BinaryType = "blob"
@@ -260,5 +266,54 @@ describe("sceneStatusLine", () => {
         status: { ...live, state: "error", message: "Depth failed." },
       })
     ).toEqual({ text: "Depth failed.", tone: "bad" })
+  })
+
+  it("never calls a reconnecting camera live", () => {
+    const cam = (slot: string, state: string) => ({
+      slot,
+      name: "ZED X Nano",
+      depth: true,
+      state,
+      message: null,
+      fps: 0,
+      skipped: { moving: 0, stale: 0 },
+    })
+    const live = JSON.parse(status())
+    const some = {
+      ...live,
+      cameras: [cam("overhead", "live"), cam("left_arm", "reconnecting")],
+    }
+    expect(sceneStatusLine({ link: "open", status: some })).toEqual({
+      text: "Live from 1 camera · 1 reconnecting · 12 k points",
+      tone: "wait",
+    })
+    const all = { ...live, cameras: [cam("overhead", "reconnecting"), cam("left_arm", "stalled")] }
+    expect(sceneStatusLine({ link: "open", status: all })).toEqual({
+      text: "Reconnecting the cameras…",
+      tone: "wait",
+    })
+    // The server's line wins when it sends one.
+    expect(
+      sceneStatusLine({
+        link: "open",
+        status: { ...all, message: "This camera stopped sending images. Reconnecting." },
+      }).text
+    ).toBe("This camera stopped sending images. Reconnecting.")
+  })
+})
+
+describe("cameraPanelNotices", () => {
+  it("puts a line over each camera that sends no images", () => {
+    const live = JSON.parse(status())
+    const cams = [
+      { slot: "overhead", state: "live", message: null },
+      { slot: "left_arm", state: "reconnecting", message: "x" },
+      { slot: "right_arm", state: "failed", message: "This camera can't reconnect." },
+    ]
+    expect(cameraPanelNotices({ ...live, cameras: cams })).toEqual({
+      left_arm: "Reconnecting…",
+      right_arm: "This camera can't reconnect.",
+    })
+    expect(cameraPanelNotices(null)).toEqual({})
   })
 })

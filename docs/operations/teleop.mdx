@@ -171,6 +171,19 @@ When a depth camera can't give depth, it still streams video. The scene's status
 | Neural depth needs the GStreamer camera pipeline. | Run [`axol gst.install`](/cli/gst-install) and `axol gst.build-zed`, then restart Teleop. |
 | This camera sent no depth. | Restart Teleop. |
 
+### When a camera stops
+
+A camera can stop sending images while Teleop runs. On a Jetson this happens when its camera service restarts. Axol closes the camera, waits a few seconds and opens it again, and keeps trying until it works. You don't need to restart Teleop.
+
+While a camera reconnects, its video on the **Teleop** page shows **Reconnecting…** and the scene adds nothing from it. The scene's status line says how many cameras are reconnecting:
+
+| Message | What it means |
+|---|---|
+| This camera stopped sending images. Reconnecting. | Axol is opening the camera again. This usually takes under 15 seconds. |
+| Restarting the cameras. | Axol could not get the camera back and is restarting all cameras. The headset and page video come back on their own. |
+| No new images from this camera. | The camera sent nothing new for 5 seconds. Axol reconnects it if it stays quiet. |
+| This camera can't reconnect. Stop and start the operation. | Stop the operation, then start it again. |
+
 ## Quest controller layout
 
 These bindings are for Axol. For the Mantis gestures used in data collection, see [Start gesture and recovery](/mantis/tracking#start-gesture-and-recovery).

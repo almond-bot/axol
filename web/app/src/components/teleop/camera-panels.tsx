@@ -61,11 +61,13 @@ function CameraPanel({
   place,
   bounds,
   onPlace,
+  notice,
 }: {
   feed: Feed
   place: PanelPlace
   bounds: Bounds
   onPlace: (place: PanelPlace) => void
+  notice?: string
 }) {
   const [aspect, setAspect] = useState(FEED_ASPECT)
   // The rect while a drag or resize is under way; the stored place otherwise.
@@ -135,6 +137,16 @@ function CameraPanel({
       >
         <FeedVideo feed={feed} onAspect={setAspect} />
       </div>
+      {notice && (
+        // The video holds its last frame meanwhile: say it isn't live.
+        <div
+          role="status"
+          data-testid={`camera-panel-notice-${feed.name}`}
+          className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/60 px-3 text-center text-xs text-white/90"
+        >
+          {notice}
+        </div>
+      )}
       <span className="pointer-events-none absolute top-1 left-1.5 flex items-center gap-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white/80">
         <GripVertical className="size-3 text-white/50" />
         {label}
@@ -171,11 +183,14 @@ export function CameraPanels({
   layout,
   onLayout,
   container,
+  notices,
 }: {
   feeds: Feed[]
   layout: PanelLayout
   onLayout: (layout: PanelLayout) => void
   container: RefObject<HTMLElement | null>
+  /** A short line over a camera's video, by camera name (a camera reconnecting). */
+  notices?: Record<string, string>
 }) {
   const bounds = useBounds(container)
   // Give a feed seen for the first time its default place, once the view's
@@ -203,6 +218,7 @@ export function CameraPanels({
             place={place}
             bounds={bounds}
             onPlace={(next) => onLayout({ ...layout, [feed.name]: next })}
+            notice={notices?.[feed.name]}
           />
         )
       })}
