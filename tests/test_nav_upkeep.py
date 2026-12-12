@@ -13,6 +13,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -364,6 +365,22 @@ class VersionsTest(_TempHome):
         with self.assertRaises(FileNotFoundError):
             restore_map("lab", "19700101-000000")
 
+    def test_new_versions_sort_newest_even_within_one_second(self) -> None:
+        m = base_map()
+        m.save()
+        stamp = "20261211-140503"
+        with patch("almond_axol.nav.upkeep.datetime") as dt:
+            dt.now.return_value.strftime.return_value = stamp
+            ids = [backup_map("lab", keep=3) for _ in range(12)]
+        self.assertEqual(len(set(ids)), 12)
+        self.assertEqual(map_versions("lab"), ids[-3:][::-1])
+        self.assertEqual(ids[-1], f"{stamp}-12")
+        # A clock that stepped back still makes a newer version.
+        with patch("almond_axol.nav.upkeep.datetime") as dt:
+            dt.now.return_value.strftime.return_value = "20200101-000000"
+            back = backup_map("lab", keep=3)
+        self.assertEqual(map_versions("lab")[0], back)
+
     def test_the_setting_is_off_unless_turned_on(self) -> None:
         def store(values: dict) -> SimpleNamespace:
             return SimpleNamespace(snapshot=lambda: {"values": values})
@@ -399,9 +416,7 @@ class SessionUpkeepTest(_TempHome):
             session.step(lidar.scan(START, t), now=t)
             poses.append(session.fix.pose.copy())
             t += 0.1
-            thread = session._upkeep_thread
-            if thread is not None:
-                thread.join()
+            session.wait_for_upkeep()
             if session.map_version:
                 break
         self.assertEqual(session.map_version, 1, session.map_upkeep_status())
@@ -423,7 +438,7 @@ class SessionUpkeepTest(_TempHome):
 
         # Undo: the old map comes back the same way.
         session.undo_map_change()
-        session._upkeep_thread.join()
+        session.wait_for_upkeep()
         session.step(lidar.scan(START, t), now=t)
         self.assertEqual(session.map_version, 2)
         np.testing.assert_array_equal(session.map.grid.data, saved.grid.data)

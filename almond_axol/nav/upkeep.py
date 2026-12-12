@@ -1055,8 +1055,18 @@ def map_versions(name: str) -> list[str]:
         return []
     return sorted(
         (v for v in names if (d / v / "map.npz").exists()),
+        key=_version_key,
         reverse=True,
     )
+
+
+def _version_key(version: str) -> tuple[str, int]:
+    """Sort key for a version id ``YYYYMMDD-HHMMSS[-k]``: by time, then ``k``
+    as a number (so ``-10`` comes after ``-9``)."""
+    parts = version.split("-")
+    if len(parts) == 3 and parts[2].isdigit():
+        return f"{parts[0]}-{parts[1]}", int(parts[2])
+    return version, 1
 
 
 def backup_map(name: str, keep: int = UpkeepConfig.versions) -> str:
@@ -1066,11 +1076,15 @@ def backup_map(name: str, keep: int = UpkeepConfig.versions) -> str:
     """
     src = map_path(name)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    version, k = stamp, 1
-    existing = set(map_versions(name))
-    while version in existing:
-        k += 1
-        version = f"{stamp}-{k}"
+    version = stamp
+    existing = map_versions(name)
+    if existing:
+        # Sort after every kept version, even within the same second or
+        # when the clock has stepped back (a robot without internet), so a
+        # pruned id is never reused and the newest version is never pruned.
+        newest, k = _version_key(existing[0])
+        if (stamp, 1) <= (newest, k):
+            version = f"{newest}-{k + 1}"
     dest = _versions_dir(name) / version
     for f in _MAP_FILES:
         if (src / f).exists():

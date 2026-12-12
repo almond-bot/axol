@@ -43,6 +43,8 @@ import logging
 import math
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -64,6 +66,11 @@ from .safety import (
     floor_plane,
 )
 from .waypoints import NavWaypoints
+
+# Map upkeep (building, saving and preparing a map) runs on one long-lived
+# thread for the whole process. small_gicp's OpenMP runtime can crash on macOS
+# when a new thread starts parallel work after an earlier one has exited.
+_UPKEEP_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nav-map-upkeep")
 
 if TYPE_CHECKING:
     from .upkeep import MapUpkeep
@@ -295,7 +302,7 @@ class NavSession:
         # A new version of the map, ready to switch to: (map, localizer's
         # index, planner, wall field).
         self._map_swap: tuple | None = None
-        self._upkeep_thread: threading.Thread | None = None
+        self._upkeep_job: Future | None = None
         self._upkeep_checked = -math.inf
         self._upkeep_tried = -math.inf
         self._upkeep_error: str | None = None
@@ -922,14 +929,17 @@ class NavSession:
     @property
     def upkeep_busy(self) -> bool:
         """Whether a map update or restore is running."""
-        thread = self._upkeep_thread
-        return thread is not None and thread.is_alive()
+        job = self._upkeep_job
+        return job is not None and not job.done()
 
     def _run_upkeep(self, work) -> None:  # noqa: ANN001 - Callable[[], None]
-        self._upkeep_thread = threading.Thread(
-            target=work, name="nav-map-upkeep", daemon=True
-        )
-        self._upkeep_thread.start()
+        self._upkeep_job = _UPKEEP_WORKER.submit(work)
+
+    def wait_for_upkeep(self) -> None:
+        """Wait for the map update or restore in progress, if any."""
+        job = self._upkeep_job
+        if job is not None and not _on_upkeep_worker():
+            wait_futures([job])
 
     def _apply_map_changes(self, switch: bool = True) -> dict | None:
         """Build, save and (with ``switch``) switch to the updated map. Runs
@@ -1002,13 +1012,11 @@ class NavSession:
         if up is None:
             return None
         if not wait:
-            threading.Thread(
-                target=self.finish_map_upkeep, name="nav-map-upkeep-end", daemon=True
-            ).start()
+            self._upkeep_job = _UPKEEP_WORKER.submit(self.finish_map_upkeep)
             return None
-        thread = self._upkeep_thread
-        if thread is not None and thread.is_alive():
-            thread.join()
+        if not _on_upkeep_worker():
+            # Behind any update in progress, on the upkeep thread.
+            return _UPKEEP_WORKER.submit(self.finish_map_upkeep).result()
         try:
             up.finish()
             if not up.ready():
@@ -1193,3 +1201,7 @@ class NavSession:
                 sent_stop = True
             time.sleep(period)
         self.drive.set_command(0.0, 0.0, 0.0)
+
+
+def _on_upkeep_worker() -> bool:
+    return threading.current_thread().name.startswith("nav-map-upkeep")
