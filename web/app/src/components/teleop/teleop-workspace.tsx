@@ -145,10 +145,12 @@ import {
   parseJellyDesign,
   type AxolModel,
   type GripperType,
+  type JellyBattery,
   type JellyDesign,
   type JellyStatus,
   type SessionInfo,
 } from "@/lib/supervisor"
+import { BatteryIndicator } from "@/components/jelly-status"
 
 import type { GizmoHandles } from "@/components/teleop/teleop-viewer"
 
@@ -652,6 +654,7 @@ export default function TeleopWorkspace({
   headsetSupported = true,
   sceneAvailable = false,
   cameraSlots = null,
+  battery = null,
 }: {
   /** The live Teleop run (Jog on an older host), or null while none is. */
   session: SessionInfo | null
@@ -673,6 +676,9 @@ export default function TeleopWorkspace({
   /** The camera slots set up on the robot (`overhead`, `left_arm`, ...), for
    *  **View from**; null when unknown. A sim run offers every camera its model has. */
   cameraSlots?: readonly string[] | null
+  /** Jelly's battery, shown in full screen where the page's Jelly card is
+   *  hidden (null: no battery to show). */
+  battery?: JellyBattery | null
 }) {
   const toast = useToast()
   const [busy, setBusy] = useState<string | null>(null)
@@ -1907,6 +1913,14 @@ export default function TeleopWorkspace({
                   >
                     <OctagonX /> Stop motion <Kbd>Esc</Kbd>
                   </button>
+                )}
+                {fullScreen && battery && (
+                  <span
+                    data-testid="fullscreen-battery"
+                    className="flex h-8 items-center rounded-md border border-white/15 bg-black/65 px-2.5 backdrop-blur"
+                  >
+                    <BatteryIndicator battery={battery} />
+                  </span>
                 )}
                 <button
                   type="button"

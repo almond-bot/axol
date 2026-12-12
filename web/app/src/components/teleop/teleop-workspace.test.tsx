@@ -506,6 +506,28 @@ describe("TeleopWorkspace", () => {
     expect(localStorage.getItem("axolTeleopShowMap")).toBe("1")
   })
 
+  it("shows Jelly's battery in full screen", async () => {
+    fake.state = liveState({ owner: "page" })
+    const battery = {
+      voltage: 26.4,
+      percent: 72,
+      charging: false,
+      underLoad: false,
+      ageSeconds: 1,
+      live: true,
+      source: "bms" as const,
+    }
+    await render({ battery })
+    // On the page, the Jelly card above shows it.
+    expect(container.querySelector('[data-testid="fullscreen-battery"]')).toBeNull()
+    await act(async () => button("Full screen")!.click())
+    expect(text("fullscreen-battery")).toContain("72%")
+    await act(async () => button("Exit full screen")!.click())
+    await render({ battery: null })
+    await act(async () => button("Full screen")!.click())
+    expect(container.querySelector('[data-testid="fullscreen-battery"]')).toBeNull()
+  })
+
   it("fills the window in full screen, and Esc still stops motion there", async () => {
     fake.state = liveState({ owner: "page", execution: { id: 1, arm: "left", progress: 0.3 } })
     await render()

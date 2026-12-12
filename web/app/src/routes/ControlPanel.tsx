@@ -172,7 +172,7 @@ import { loadHostHistory, recordHost } from "@/lib/host-history"
 import { AppShell, type HostSummary, type NavBadges } from "@/components/app-shell"
 import { SafetyControl } from "@/components/safety-control"
 import { motorFaultLabels } from "@/lib/safety-view"
-import { jellyDeviceView, type StatusDot } from "@/lib/jelly-view"
+import { jellyBattery, jellyDeviceView, packsBattery, type StatusDot } from "@/lib/jelly-view"
 import { installedTarget, sameTarget } from "@/lib/update-view"
 import { useToast } from "@/components/ui/toast"
 import { Button } from "@/components/ui/button"
@@ -2826,6 +2826,9 @@ export default function ControlPanel() {
                       video={{ host: viewerHost, vrPort: hostInfo?.vrPort ?? 8000 }}
                       jellyStatus={jelly}
                       cameraSlots={teleopCameraSlots}
+                      battery={
+                        packsBattery(batteryPacks) ?? (jellySupported ? jellyBattery(jelly) : null)
+                      }
                     />
                   </Suspense>
                 ) : opId === "sensors" ? (
