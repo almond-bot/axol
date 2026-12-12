@@ -36,6 +36,7 @@
  */
 import {
   BufferGeometry,
+  Data3DTexture,
   DataTexture,
   FloatType,
   GLSL3,
@@ -53,7 +54,10 @@ import {
   Vector4,
   type Camera,
   type Object3D,
+  UnsignedByteType,
+  type WebGLProgramParametersWithUniforms,
 } from "three"
+import { CoverGrid } from "@/lib/live-cover"
 import { SHADE_PASS } from "@/lib/depth-shading"
 import { AGE_GLSL } from "@/lib/scene-cloud"
 import type { CloudFrame, CloudImage, LiveClouds } from "@/lib/scene-clouds"
@@ -100,14 +104,112 @@ export function cloudHideUniforms(): CloudHideUniforms {
   }
 }
 
+/** Points a layer adds to the live cover: xyz, how many, and the layer's
+ * frame (its world matrix places them). */
+export interface CoverSource {
+  points: () => { positions: Float32Array; count: number }[]
+  frame: () => Object3D | null
+}
+
+/** How often the live cover is built again (ms). */
+export const COVER_PERIOD_MS = 300
+
+/** Hides a map point in a filled cell of the live cover (world frame). */
+export const COVER_GLSL = /* glsl */ `
+uniform highp sampler3D uCover;
+uniform vec3 uCoverOrigin;
+uniform vec3 uCoverSize;
+uniform float uCoverOn;
+bool coverHides(vec3 world) {
+  if (uCoverOn < 0.5) return false;
+  vec3 uvw = (world - uCoverOrigin) / uCoverSize;
+  if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) return false;
+  return texture(uCover, uvw).r > 0.01;
+}
+`
+
 /**
  * The live clouds' hiding, shared with layers outside the scene (the lidar
  * map): the uniforms, and the scene's frame they are in (null while no scene
- * is drawn).
+ * is drawn). It also keeps the live cover: where the live lidar scan and the
+ * fused scene have points (see lib/live-cover.ts).
  */
 export class LiveHide {
   readonly uniforms = cloudHideUniforms()
   frame: Object3D | null = null
+  readonly grid = new CoverGrid()
+  readonly coverTexture: Data3DTexture
+  readonly cover: {
+    uCover: { value: Data3DTexture }
+    uCoverOrigin: { value: Vector3 }
+    uCoverSize: { value: Vector3 }
+    uCoverOn: { value: number }
+  }
+  private sources = new Map<string, CoverSource>()
+  /** An object on the robot's floor: the live cover centres on it. */
+  private centre: Object3D | null = null
+  private builtAt = -Infinity
+  private readonly world = new Vector3()
+
+  constructor() {
+    const [nx, ny, nz] = this.grid.dims
+    const tex = new Data3DTexture(this.grid.data, nx, ny, nz)
+    tex.format = RedFormat
+    tex.type = UnsignedByteType
+    tex.minFilter = LinearFilter
+    tex.magFilter = LinearFilter
+    tex.unpackAlignment = 1
+    tex.needsUpdate = true
+    this.coverTexture = tex
+    this.cover = {
+      uCover: { value: tex },
+      uCoverOrigin: { value: new Vector3() },
+      uCoverSize: { value: new Vector3(...this.grid.size) },
+      uCoverOn: { value: 0 },
+    }
+  }
+
+  /** Centre the live cover on `object` (on the robot's floor), or stop (null). */
+  setCentre(object: Object3D | null) {
+    this.centre = object
+  }
+
+  /** Let `source` fill the live cover (`key`: one per layer). */
+  addSource(key: string, source: CoverSource) {
+    this.sources.set(key, source)
+  }
+
+  removeSource(key: string, source: CoverSource) {
+    if (this.sources.get(key) === source) this.sources.delete(key)
+  }
+
+  /**
+   * Build the live cover again around `centre` (an object on the robot's
+   * floor), at most every {@link COVER_PERIOD_MS}. Returns whether it did.
+   */
+  updateCover(centre: Object3D | null = this.centre, now = performance.now()): boolean {
+    if (now - this.builtAt < COVER_PERIOD_MS) return false
+    this.builtAt = now
+    const grid = this.grid
+    if (!centre || this.sources.size === 0) {
+      if (this.cover.uCoverOn.value === 0) return false
+      this.cover.uCoverOn.value = 0
+      return true
+    }
+    centre.getWorldPosition(this.world)
+    grid.reset([this.world.x, this.world.y, this.world.z])
+    for (const source of this.sources.values()) {
+      const frame = source.frame()
+      if (!frame) continue
+      frame.updateWorldMatrix(true, false)
+      for (const { positions, count } of source.points())
+        grid.add(positions, count, frame.matrixWorld.elements)
+    }
+    this.cover.uCoverOrigin.value.set(...grid.origin)
+    this.cover.uCoverOn.value = grid.filled > 0 ? 1 : 0
+    this.coverTexture.needsUpdate = true
+    return true
+  }
   // The other layer's frame in the scene's frame, and whether a scene is drawn.
   readonly toScene = { uToScene: { value: new Matrix4() }, uHideOn: { value: 0 } }
 
@@ -128,6 +230,28 @@ export class LiveHide {
         .copy(this.frame!.matrixWorld)
         .invert()
         .multiply(object!.matrixWorld)
+  }
+}
+
+/** The map points' shader change: skip a point a live camera cloud or the
+ * live cover hides. */
+export function mapHideShader(hide: LiveHide) {
+  return (shader: WebGLProgramParametersWithUniforms) => {
+    Object.assign(shader.uniforms, hide.uniforms, hide.toScene, hide.cover)
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "void main() {",
+        `uniform mat4 uToScene;\nuniform float uHideOn;\n${CLOUD_HIDE_GLSL}\n${COVER_GLSL}\nvoid main() {`
+      )
+      .replace(
+        "#include <fog_vertex>",
+        `#include <fog_vertex>
+        if ((uHideOn > 0.5 && cloudHides((uToScene * vec4(transformed, 1.0)).xyz)) ||
+            coverHides((modelMatrix * vec4(transformed, 1.0)).xyz)) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          gl_PointSize = 0.0;
+        }`
+      )
   }
 }
 

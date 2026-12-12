@@ -205,6 +205,11 @@ export class LidarCloud {
     return null
   }
 
+  /** The frames that arrived in the last `ms` before `now` (newest last). */
+  recent(ms: number, now = performance.now()): LidarFrame[] {
+    return this.frames.filter((f) => now - f.receivedAt <= ms)
+  }
+
   /** Call `listener` whenever the frames change; returns the unsubscribe. */
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener)

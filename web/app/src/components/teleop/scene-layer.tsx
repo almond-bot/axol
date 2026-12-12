@@ -511,8 +511,17 @@ export function SceneLayer({
   useEffect(() => {
     const f = frame.current
     shared?.attach(f)
-    return () => shared?.detach(f)
-  }, [shared])
+    // The fused scene hides the lidar map where it has points.
+    const source = {
+      points: () => [{ positions: cloud.positions, count: cloud.used }],
+      frame: () => frame.current,
+    }
+    shared?.addSource("scene", source)
+    return () => {
+      shared?.detach(f)
+      shared?.removeSource("scene", source)
+    }
+  }, [shared, cloud])
   // Shared by the voxels and the kept views: voxels hide under a kept view.
   const viewHide = useMemo(() => viewHideUniforms(), [])
   // The drawing scale every camera cloud shares.

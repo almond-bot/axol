@@ -86,6 +86,8 @@ import { opticalToThreeCamera, viewFov } from "@/lib/camera-view"
 
 const PLAN_COLOR = "#ff9a3c"
 const PATH_COLOR = "#eff483"
+// How much of the live lidar scan hides the map under it (ms).
+const LIVE_COVER_MS = 1500
 const EDGE_COLOR = "#0d0f12"
 
 /** What the orange ghost shows: each arm at a solution, and where its tip lands. */
@@ -524,6 +526,22 @@ function LidarLayer({
   const base = robot.links.jelly ?? robot.links.cart
   const floor = robot.links.floor
   const lift = useMemo(() => new Matrix4(), [])
+  // The live scan hides the map where it has points (the last 1.5 s of it),
+  // while it is shown; the cover centres on the robot's floor.
+  const scanShown = lidar.showScan !== false
+  useEffect(() => {
+    if (!hide) return
+    const source = {
+      points: () => lidar.cloud.recent(LIVE_COVER_MS),
+      frame: () => group.current,
+    }
+    hide.setCentre(group.current)
+    if (scanShown) hide.addSource("lidar", source)
+    return () => {
+      hide.removeSource("lidar", source)
+      hide.setCentre(null)
+    }
+  }, [hide, lidar.cloud, scanShown])
   useFrame(() => {
     const g = group.current
     if (!base || !g) return
