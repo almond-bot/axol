@@ -10,6 +10,10 @@ moves the lift, checks drawings of the robot and the map, drives the base
 (only on a robot with a lidar, localized on a saved map) and reports back. The operator's **Stop** ends the
 turn and stops whatever moves.
 
+The operator chooses the model and effort (:class:`AgentSettings`); a
+change applies from their next message, on a new client that resumes the
+same conversation.
+
 Claude signs in with an Anthropic API key the operator saves in the chat
 (:class:`AgentKeys`, ``~/.almond/agent.json``, readable only by its owner),
 or ``ANTHROPIC_API_KEY`` in the service's environment. The key never goes
@@ -43,6 +47,14 @@ from .robot import AgentError, RobotTools
 _logger = logging.getLogger(__name__)
 
 MODEL = "claude-opus-5-5"
+EFFORT = "high"
+# The models the operator can choose, best first, and their names on the page.
+MODELS: tuple[tuple[str, str], ...] = (
+    ("claude-opus-5-5", "Opus 5.5"),
+    ("claude-sonnet-5-5", "Sonnet 5.5"),
+    ("claude-haiku-5-5", "Haiku 5.5"),
+)
+EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 # Most tool calls in one reply to the operator.
 MAX_TURNS = 80
 # Seconds between checks while driving to a waypoint, and the longest drive.
@@ -73,6 +85,7 @@ NOT_LOCALIZED = (
 NO_MAP_RUNNING = "The map isn't running. Ask the operator to show the map in Teleop."
 
 KEY_PATH = almond_path("agent.json")
+SETTINGS_PATH = almond_path("agent-settings.json")
 
 SYSTEM_PROMPT = """\
 You control Axol, a dual-arm robot from Almond, for the operator who is \
@@ -170,6 +183,55 @@ class AgentKeys:
     def forget(self) -> None:
         with contextlib.suppress(FileNotFoundError):
             self._path.unlink()
+
+
+class AgentSettings:
+    """The model and effort the agent runs with, saved on the robot
+    (``~/.almond/agent-settings.json``, apart from the key)."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self._path = path or SETTINGS_PATH
+
+    def get(self) -> dict[str, str]:
+        try:
+            data = json.loads(self._path.read_text())
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        model = data.get("model")
+        effort = data.get("effort")
+        return {
+            "model": model if model in dict(MODELS) else MODEL,
+            "effort": effort if effort in EFFORTS else EFFORT,
+        }
+
+    def save(
+        self, model: str | None = None, effort: str | None = None
+    ) -> dict[str, str]:
+        """Change either or both. Raises :class:`ValueError` for one the
+        agent doesn't offer."""
+        now = self.get()
+        if model is not None:
+            if model not in dict(MODELS):
+                raise ValueError("Choose Opus 5.5, Sonnet 5.5 or Haiku 5.5.")
+            now["model"] = model
+        if effort is not None:
+            if effort not in EFFORTS:
+                raise ValueError("Choose low, medium, high, xhigh or max effort.")
+            now["effort"] = effort
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(now))
+        os.replace(tmp, self._path)
+        return now
+
+    @staticmethod
+    def choices() -> dict[str, Any]:
+        return {
+            "models": [{"id": m, "label": label} for m, label in MODELS],
+            "efforts": list(EFFORTS),
+        }
 
 
 @dataclass
@@ -278,6 +340,7 @@ class AgentChat:
         map_snapshot: What the map shows now (``LidarHub.map_snapshot``).
         has_lidar: Whether the robot has a lidar (``lidar_configured``).
         keys: Where the API key is.
+        settings: Where the model and effort are.
         client_factory: Makes a connected Agent SDK client from options
             (tests pass a fake).
     """
@@ -292,7 +355,7 @@ class AgentChat:
         map_snapshot: Callable[[], dict[str, Any] | None] | None = None,
         has_lidar: Callable[[], bool] | None = None,
         keys: AgentKeys | None = None,
-        model: str = MODEL,
+        settings: AgentSettings | None = None,
         client_factory: Callable[[Any], Awaitable[Any]] | None = None,
         workdir: Path | None = None,
     ) -> None:
@@ -303,7 +366,11 @@ class AgentChat:
         self._map_snapshot = map_snapshot
         self._has_lidar = has_lidar or (lambda: nav_request is not None)
         self.keys = keys or AgentKeys()
-        self.model = model
+        self.settings = settings or AgentSettings()
+        # The model and effort the connected client runs with, and the
+        # conversation's session, so a new client can pick it up.
+        self._client_settings: dict[str, str] | None = None
+        self._session_id: str | None = None
         self._client_factory = client_factory or _connect
         self._workdir = workdir or almond_path("agent")
         self._client: Any = None
@@ -316,7 +383,13 @@ class AgentChat:
     # -- the page ----------------------------------------------------------------
 
     def status(self) -> dict[str, Any]:
-        return {"type": "status", "busy": self._busy, "key": self.keys.status()}
+        return {
+            "type": "status",
+            "busy": self._busy,
+            "key": self.keys.status(),
+            "settings": self.settings.get(),
+            "choices": AgentSettings.choices(),
+        }
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -347,7 +420,8 @@ class AgentChat:
         self._send(self.status())
 
     def announce_key(self) -> None:
-        """Tell the page the key changed."""
+        """Tell the page the key or the settings changed (a new model or
+        effort applies from the next message)."""
         self._send(self.status())
 
     # -- requests ------------------------------------------------------------------
@@ -408,6 +482,7 @@ class AgentChat:
         """Stop, and start a new conversation."""
         await self.stop()
         await self._drop_client()
+        self._session_id = None
         self._items = []
         self._send({"type": "items", "items": []})
 
@@ -417,6 +492,7 @@ class AgentChat:
 
     async def _drop_client(self) -> None:
         client, self._client = self._client, None
+        self._client_settings = None
         if client is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(client.disconnect(), 5.0)
@@ -425,8 +501,14 @@ class AgentChat:
 
     async def _reply(self, text: str) -> None:
         try:
+            settings = self.settings.get()
+            if self._client is not None and self._client_settings != settings:
+                # A new model or effort: a new client that picks up this
+                # conversation where it was.
+                await self._drop_client()
             if self._client is None:
-                self._client = await self._client_factory(self._options())
+                self._client = await self._client_factory(self._options(settings))
+                self._client_settings = settings
             client = self._client
             await client.query(text)
             async for message in client.receive_response():
@@ -488,6 +570,8 @@ class AgentChat:
                 if isinstance(block, ToolResultBlock):
                     self._finish_tool(block)
         elif isinstance(message, ResultMessage):
+            if message.session_id:
+                self._session_id = message.session_id
             if message.is_error and message.subtype != "success":
                 if message.subtype == "error_max_turns":
                     self._add(
@@ -528,15 +612,18 @@ class AgentChat:
             return
         self._update(self._items[ids[0] - 1], image=image)
 
-    def _options(self) -> Any:
+    def _options(self, settings: dict[str, str] | None = None) -> Any:
         from claude_agent_sdk import ClaudeAgentOptions  # noqa: PLC0415
 
+        settings = settings or self.settings.get()
         server = build_tool_server(self)
         names = [f"mcp__axol__{t.name}" for t in server_tools(self)]
         self._workdir.mkdir(parents=True, exist_ok=True)
         key = self.keys.key() or ""
         return ClaudeAgentOptions(
-            model=self.model,
+            model=settings["model"],
+            effort=settings["effort"],
+            resume=self._session_id,
             system_prompt=SYSTEM_PROMPT,
             tools=[],
             mcp_servers={"axol": server},

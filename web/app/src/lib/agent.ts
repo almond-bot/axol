@@ -5,8 +5,10 @@
  *
  * One conversation lives on the robot and every open chat window shows it.
  * `/api/agent/ws` sends the conversation as items (`items` once, then each
- * new or changed `item`) and a `status` (busy, and whether an API key is
- * saved); the page sends `send`, `stop` and `reset`.
+ * new or changed `item`) and a `status` (busy, whether an API key is saved,
+ * and the model and effort with the choices for them); the page sends
+ * `send`, `stop` and `reset`. A new model or effort is saved with
+ * `PUT /api/agent/settings` and applies from the next message.
  */
 import { apiUrl, wsBaseUrl } from "@/lib/supervisor"
 
@@ -15,6 +17,27 @@ export interface AgentKeyStatus {
   source: "saved" | "environment" | null
   /** The key's last four characters, for telling keys apart. */
   hint: string | null
+}
+
+export type AgentEffort = "low" | "medium" | "high" | "xhigh" | "max"
+
+export interface AgentSettings {
+  model: string
+  effort: AgentEffort
+}
+
+export interface AgentChoices {
+  models: { id: string; label: string }[]
+  efforts: AgentEffort[]
+}
+
+/** How each effort reads on the page. */
+export const EFFORT_LABELS: Record<AgentEffort, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
 }
 
 interface ItemBase {
@@ -38,20 +61,42 @@ export interface AgentState {
   items: AgentItem[]
   busy: boolean
   key: AgentKeyStatus | null
+  settings: AgentSettings | null
+  choices: AgentChoices | null
   connected: boolean
 }
 
-export const IDLE_AGENT: AgentState = { items: [], busy: false, key: null, connected: false }
+export const IDLE_AGENT: AgentState = {
+  items: [],
+  busy: false,
+  key: null,
+  settings: null,
+  choices: null,
+  connected: false,
+}
 
 export type AgentMessage =
   | { type: "items"; items: AgentItem[] }
   | { type: "item"; item: AgentItem }
-  | { type: "status"; busy: boolean; key: AgentKeyStatus }
+  | {
+      type: "status"
+      busy: boolean
+      key: AgentKeyStatus
+      settings?: AgentSettings
+      choices?: AgentChoices
+    }
 
 /** The state after one message from the robot. */
 export function applyAgentMessage(state: AgentState, msg: AgentMessage): AgentState {
   if (msg.type === "items") return { ...state, items: msg.items }
-  if (msg.type === "status") return { ...state, busy: msg.busy, key: msg.key }
+  if (msg.type === "status")
+    return {
+      ...state,
+      busy: msg.busy,
+      key: msg.key,
+      settings: msg.settings ?? state.settings,
+      choices: msg.choices ?? state.choices,
+    }
   if (msg.type === "item") {
     const i = state.items.findIndex((item) => item.id === msg.item.id)
     if (i < 0) return { ...state, items: [...state.items, msg.item] }
@@ -74,6 +119,14 @@ export const saveAgentKey = (key: string) =>
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ key }),
+  })
+
+/** Save a new model or effort; it applies from the next message. */
+export const saveAgentSettings = (change: Partial<AgentSettings>) =>
+  request<AgentSettings>("/api/agent/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(change),
   })
 
 export const forgetAgentKey = () => request<AgentKeyStatus>("/api/agent/key", { method: "DELETE" })

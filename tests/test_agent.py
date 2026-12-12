@@ -24,7 +24,13 @@ import numpy as np
 import pytest
 
 from almond_axol.agent import grasp as g
-from almond_axol.agent.chat import AgentChat, AgentKeys, server_tools, tool_label
+from almond_axol.agent.chat import (
+    AgentChat,
+    AgentKeys,
+    AgentSettings,
+    server_tools,
+    tool_label,
+)
 from almond_axol.agent.robot import (
     LIFT_M,
     PICK_DEPTH_M,
@@ -456,6 +462,7 @@ class _FakeClient:
 def _chat(tmp_path: Path, tools: RobotTools, **kw: Any) -> AgentChat:
     keys = AgentKeys(tmp_path / "agent.json", env={})
     keys.save("sk-ant-api03-testkey000000000000")
+    kw.setdefault("settings", AgentSettings(tmp_path / "agent-settings.json"))
     return AgentChat(tools, keys=keys, workdir=tmp_path / "work", **kw)
 
 
@@ -542,7 +549,8 @@ def test_the_chat_shows_text_tool_calls_their_images_and_results(
     assert tool_item["image"].startswith("data:image/jpeg;base64,")
     assert "640 x 400" in tool_item["result"]
     assert json.dumps(messages)  # all of it goes to the page as JSON
-    assert messages[-1] == {"type": "status", "busy": False, "key": chat.keys.status()}
+    assert messages[-1] == chat.status()
+    assert messages[-1]["settings"] == {"model": "claude-opus-5-5", "effort": "high"}
 
 
 def test_the_chat_needs_a_key_and_one_task_at_a_time_and_stop_ends_it(
@@ -1109,3 +1117,110 @@ def test_without_a_lidar_a_reach_that_drives_the_base_is_refused() -> None:
     seeing.look("overhead")
     out = seeing.reach_point("overhead", 319.5, 199.5)
     assert out["base_moved_cm"] == [30.0, 0.0]
+
+
+# -- model and effort ---------------------------------------------------------------
+
+
+def test_the_model_and_effort_are_saved_and_checked(tmp_path: Path) -> None:
+    settings = AgentSettings(tmp_path / "agent-settings.json")
+    assert settings.get() == {"model": "claude-opus-5-5", "effort": "high"}
+    assert settings.save(model="claude-haiku-5-5") == {
+        "model": "claude-haiku-5-5",
+        "effort": "high",
+    }
+    assert settings.save(effort="max")["effort"] == "max"
+    assert AgentSettings(tmp_path / "agent-settings.json").get() == {
+        "model": "claude-haiku-5-5",
+        "effort": "max",
+    }
+    with pytest.raises(ValueError, match="Opus 5.5"):
+        settings.save(model="gpt-4")
+    with pytest.raises(ValueError, match="effort"):
+        settings.save(effort="extreme")
+    # A file edited by hand to something unknown falls back to the defaults.
+    (tmp_path / "agent-settings.json").write_text('{"model": "x", "effort": 3}')
+    assert settings.get() == {"model": "claude-opus-5-5", "effort": "high"}
+    labels = [m["label"] for m in AgentSettings.choices()["models"]]
+    assert labels == ["Opus 5.5", "Sonnet 5.5", "Haiku 5.5"]
+
+
+def test_a_new_model_applies_from_the_next_message_in_the_same_chat(
+    tmp_path: Path,
+) -> None:
+    from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
+
+    def turn(text: str) -> list[Any]:
+        return [
+            AssistantMessage(content=[TextBlock(text)], model="m"),
+            ResultMessage(
+                subtype="success",
+                duration_ms=1,
+                duration_api_ms=1,
+                is_error=False,
+                num_turns=1,
+                session_id="s-1",
+            ),
+        ]
+
+    made: list[Any] = []
+    clients: list[_FakeClient] = []
+
+    async def factory(options: Any) -> _FakeClient:
+        made.append(options)
+        client = _FakeClient(chat, [turn("one"), turn("two"), turn("three")])
+        clients.append(client)
+        return client
+
+    chat = _chat(tmp_path, RobotTools(lambda: None, None), client_factory=factory)
+
+    async def main() -> None:
+        await chat.send("first")
+        await _settle(chat)
+        await chat.send("second")
+        await _settle(chat)
+        chat.settings.save(model="claude-sonnet-5-5", effort="low")
+        await chat.send("third")
+        await _settle(chat)
+
+    asyncio.run(main())
+    # One client for the first two messages; a new one for the new model,
+    # picking up the same conversation.
+    assert len(made) == 2
+    assert (made[0].model, made[0].effort, made[0].resume) == (
+        "claude-opus-5-5",
+        "high",
+        None,
+    )
+    assert (made[1].model, made[1].effort, made[1].resume) == (
+        "claude-sonnet-5-5",
+        "low",
+        "s-1",
+    )
+    assert clients[0].disconnected and clients[1].queries == ["third"]
+
+    async def reset() -> None:
+        await chat.reset()
+
+    asyncio.run(reset())
+    assert chat._options().resume is None  # noqa: SLF001
+
+
+def test_the_panel_changes_the_model_and_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from almond_axol.agent import chat as chat_module
+    from almond_axol.serve import app as app_module
+
+    monkeypatch.setattr(chat_module, "SETTINGS_PATH", tmp_path / "s.json")
+    with TestClient(app_module.create_app()) as client:
+        ok = client.put("/api/agent/settings", json={"model": "claude-haiku-5-5"})
+        assert ok.status_code == 200
+        assert ok.json() == {"model": "claude-haiku-5-5", "effort": "high"}
+        status = client.get("/api/agent/status").json()
+        assert status["settings"]["model"] == "claude-haiku-5-5"
+        assert status["choices"]["efforts"][-1] == "max"
+        bad = client.put("/api/agent/settings", json={"effort": "huge"})
+        assert bad.status_code == 422 and "effort" in bad.json()["error"]

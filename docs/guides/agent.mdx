@@ -24,6 +24,19 @@ The key is saved on the robot, and only the robot's owner account can read it. T
 
 If the robot's service has `ANTHROPIC_API_KEY` set, the agent uses it, and you don't need to save a key.
 
+## Choose the model and effort
+
+Press the settings button at the top of the chat window to choose:
+
+| Setting | Choices | Default |
+|---|---|---|
+| **Model** | Opus 5.5, Sonnet 5.5, Haiku 5.5 | Opus 5.5 |
+| **Effort** | Low, Medium, High, Extra high, Max | High |
+
+Opus 5.5 is the most capable model. Haiku 5.5 is the fastest and costs the least. Higher effort thinks longer before each step and uses more of the key's credit.
+
+A change applies from your next message. The agent keeps the chat. The robot saves the choice, so every chat window uses it.
+
 ## Give a task
 
 Type the task and press `Enter`. Use `Shift`+`Enter` for a new line.

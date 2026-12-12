@@ -15,19 +15,25 @@ import {
   OctagonX,
   RotateCcw,
   Send,
+  Settings2,
   Square,
   X,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { Select, SelectOption } from "@/components/ui/select"
 import {
   AgentSocket,
+  EFFORT_LABELS,
   IDLE_AGENT,
   forgetAgentKey,
   saveAgentKey,
-  type AgentItem,
+  saveAgentSettings,
+  type AgentEffort,
+  type AgentSettings,
   type AgentState,
+  type AgentItem,
 } from "@/lib/agent"
 import { cn } from "@/lib/utils"
 
@@ -84,6 +90,82 @@ function KeyForm({ onSaved }: { onSaved: () => void }) {
       </Button>
       <p className="text-white/40">The key stays on the robot. The page never shows it again.</p>
     </form>
+  )
+}
+
+/** The model and effort, in a popover under a button in the header. */
+function SettingsMenu({ state }: { state: AgentState }) {
+  const [open, setOpen] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const box = useRef<HTMLDivElement>(null)
+  // A press anywhere else closes it.
+  useEffect(() => {
+    if (!open) return
+    const onDown = (event: PointerEvent) => {
+      if (box.current && !box.current.contains(event.target as Node)) setOpen(false)
+    }
+    document.addEventListener("pointerdown", onDown)
+    return () => document.removeEventListener("pointerdown", onDown)
+  }, [open])
+  const { settings, choices } = state
+  if (!settings || !choices) return null
+  const change = async (patch: Partial<AgentSettings>) => {
+    setError(null)
+    try {
+      await saveAgentSettings(patch)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    }
+  }
+  return (
+    <div ref={box} className="relative">
+      <Button
+        variant="ghost"
+        size="sm"
+        aria-label="Model and effort"
+        aria-expanded={open}
+        title="Choose the model and effort"
+        onClick={() => setOpen((on) => !on)}
+        className={cn("px-1.5 text-white/50", open && "text-[#eff483]")}
+      >
+        <Settings2 />
+      </Button>
+      {open && (
+        <div className="absolute top-full right-0 z-30 mt-1.5 flex w-56 flex-col gap-2 rounded-lg border border-white/15 bg-[#141416]/95 p-3 text-xs text-white/70 shadow-xl shadow-black/50 backdrop-blur">
+          <label className="flex flex-col gap-1">
+            Model
+            <Select
+              aria-label="Model"
+              value={settings.model}
+              onChange={(event) => void change({ model: event.target.value })}
+              className="h-8"
+            >
+              {choices.models.map((m) => (
+                <SelectOption key={m.id} value={m.id} label={m.label} />
+              ))}
+            </Select>
+          </label>
+          <label className="flex flex-col gap-1">
+            Effort
+            <Select
+              aria-label="Effort"
+              value={settings.effort}
+              onChange={(event) => void change({ effort: event.target.value as AgentEffort })}
+              className="h-8"
+            >
+              {choices.efforts.map((e) => (
+                <SelectOption key={e} value={e} label={EFFORT_LABELS[e] ?? e} />
+              ))}
+            </Select>
+          </label>
+          <p className="text-white/40">
+            Applies from your next message. Higher effort is slower and uses more of the key&apos;s
+            credit.
+          </p>
+          {error && <p className="text-amber-300">{error}</p>}
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -187,6 +269,7 @@ export function AgentPanel({ onClose, className }: { onClose: () => void; classN
             {state.connected ? "Powered by Claude" : "Connecting to the robot…"}
           </p>
         </div>
+        <SettingsMenu state={state} />
         {state.key?.source === "saved" && (
           <Button
             variant="ghost"

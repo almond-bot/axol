@@ -33,6 +33,26 @@ describe("applyAgentMessage", () => {
     expect(s.key?.hint).toBe("…1234")
     expect(applyAgentMessage(s, { type: "items", items: [] }).items).toEqual([])
   })
+
+  it("keeps the model and effort from the status", () => {
+    const key = { configured: true, source: "saved" as const, hint: "…1234" }
+    const choices = {
+      models: [{ id: "claude-opus-5-5", label: "Opus 5.5" }],
+      efforts: ["low" as const, "high" as const],
+    }
+    let s = applyAgentMessage(IDLE_AGENT, {
+      type: "status",
+      busy: false,
+      key,
+      settings: { model: "claude-opus-5-5", effort: "high" },
+      choices,
+    })
+    expect(s.settings).toEqual({ model: "claude-opus-5-5", effort: "high" })
+    // A status without them (an older robot) leaves them as they were.
+    s = applyAgentMessage(s, { type: "status", busy: true, key })
+    expect(s.settings?.effort).toBe("high")
+    expect(s.choices).toEqual(choices)
+  })
 })
 
 class FakeWs {

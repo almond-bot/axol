@@ -172,6 +172,11 @@ class AgentKeyRequest(BaseModel):
     key: str
 
 
+class AgentSettingsRequest(BaseModel):
+    model: str | None = None
+    effort: str | None = None
+
+
 class JogRestRequest(BaseModel):
     # Go around the 3D scene (the Avoid scene switch).
     avoidScene: bool = True
@@ -3581,6 +3586,23 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         await asyncio.to_thread(agent_chat.keys.forget)
         agent_chat.announce_key()
         return agent_chat.keys.status()
+
+    @app.put("/api/agent/settings", response_model=None)
+    async def agent_save_settings(
+        req: AgentSettingsRequest,
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            saved = await asyncio.to_thread(
+                agent_chat.settings.save, req.model, req.effort
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The settings couldn't be saved: {exc}"}, status_code=500
+            )
+        agent_chat.announce_key()
+        return saved
 
     @app.websocket("/api/agent/ws")
     async def agent_ws(ws: WebSocket) -> None:

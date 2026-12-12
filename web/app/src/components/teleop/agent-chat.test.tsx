@@ -13,6 +13,11 @@ const fake = vi.hoisted(() => ({
     hint: key.slice(-4),
   })),
   forgetKey: vi.fn(async () => ({ configured: false, source: null, hint: null })),
+  saveSettings: vi.fn(async (change: object) => ({
+    model: "claude-opus-5-5",
+    effort: "high",
+    ...change,
+  })),
 }))
 
 vi.mock("@/lib/agent", async (importOriginal) => {
@@ -27,7 +32,13 @@ vi.mock("@/lib/agent", async (importOriginal) => {
     }
     close() {}
   }
-  return { ...real, AgentSocket, saveAgentKey: fake.saveKey, forgetAgentKey: fake.forgetKey }
+  return {
+    ...real,
+    AgentSocket,
+    saveAgentKey: fake.saveKey,
+    forgetAgentKey: fake.forgetKey,
+    saveAgentSettings: fake.saveSettings,
+  }
 })
 
 import { AgentPanel } from "./agent-chat"
@@ -54,7 +65,15 @@ const KEY = { configured: true, source: "saved" as const, hint: "…1234" }
 async function render(state: Partial<AgentState>) {
   await act(async () => root.render(<AgentPanel onClose={() => undefined} />))
   await act(async () =>
-    fake.onState?.({ items: [], busy: false, key: KEY, connected: true, ...state })
+    fake.onState?.({
+      items: [],
+      busy: false,
+      key: KEY,
+      settings: null,
+      choices: null,
+      connected: true,
+      ...state,
+    })
   )
 }
 
@@ -115,6 +134,8 @@ describe("AgentPanel", () => {
         ],
         busy: true,
         key: KEY,
+        settings: null,
+        choices: null,
         connected: true,
       })
     )
@@ -126,5 +147,39 @@ describe("AgentPanel", () => {
     expect(fake.sent.at(-1)).toEqual({ type: "stop" })
     await act(async () => button("New chat")?.click())
     expect(fake.sent.at(-1)).toEqual({ type: "reset" })
+  })
+
+  it("changes the model and effort from the header", async () => {
+    await render({
+      settings: { model: "claude-opus-5-5", effort: "high" },
+      choices: {
+        models: [
+          { id: "claude-opus-5-5", label: "Opus 5.5" },
+          { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+        ],
+        efforts: ["low", "high", "xhigh"],
+      },
+    })
+    await act(async () => button("Model and effort")?.click())
+    const model = container.querySelector('select[aria-label="Model"]') as HTMLSelectElement
+    const effort = container.querySelector('select[aria-label="Effort"]') as HTMLSelectElement
+    expect(model.value).toBe("claude-opus-5-5")
+    expect([...effort.options].map((o) => o.textContent)).toEqual(["Low", "High", "Extra high"])
+    await act(async () => {
+      model.value = "claude-haiku-5-5"
+      model.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    expect(fake.saveSettings).toHaveBeenCalledWith({ model: "claude-haiku-5-5" })
+    await act(async () => {
+      effort.value = "xhigh"
+      effort.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    expect(fake.saveSettings).toHaveBeenLastCalledWith({ effort: "xhigh" })
+    expect(container.textContent).toContain("Applies from your next message.")
+  })
+
+  it("hides the settings until the robot sends them", async () => {
+    await render({})
+    expect(button("Model and effort")).toBeUndefined()
   })
 })
