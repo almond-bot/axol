@@ -24,6 +24,7 @@ from almond_axol.nav.localization import (
     Fix,
     Localizer,
     LocalizerConfig,
+    blend_pose,
     load_last_pose,
     save_last_pose,
     wall_scores,
@@ -486,6 +487,56 @@ class LocalizationTest(_TempHome):
         loc = Localizer(m, MOUNT)
         fix = loc.initialize(other.scan(Pose2D(2, 1, 0), 0.0))
         self.assertNotEqual(fix.state, OK)
+
+    def _noisy_matches(self, rate: float | None, lost: bool = False):
+        """A parked robot whose map matches scatter by +-2 cm, as on the Thor."""
+        m = office_map()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=3)
+        config = (
+            LocalizerConfig() if rate is None else LocalizerConfig(correction_rate=rate)
+        )
+        loc = Localizer(m, MOUNT, config)
+        truth = Pose2D(2.3, 2.6, 0.6)
+        loc.initialize(lidar.scan(truth, 0.0), guess=Pose2D(2.2, 2.5, 0.6))
+        settled = loc.last.pose.copy()
+        rng = np.random.default_rng(0)
+        if lost:
+            loc.state = LOST
+
+        def match(source, guess, max_corr=None, iters=30):
+            t = settled.copy()
+            t[:2, 3] += rng.uniform(-0.02, 0.02, 2) + (0.3 if lost else 0.0)
+            return t, 1.0, True
+
+        loc.match = match
+        loc.score = lambda *args, **kwargs: 0.9
+        poses = [loc.update(lidar.scan(truth, k * 0.1)).pose for k in range(1, 40)]
+        return settled, np.array(poses)
+
+    def test_a_parked_robot_holds_still_on_noisy_map_matches(self) -> None:
+        _, raw = self._noisy_matches(rate=1.0)
+        _, smooth = self._noisy_matches(rate=None)
+
+        def steps(p):
+            return np.linalg.norm(np.diff(p[10:, :2, 3], axis=0), axis=1)
+
+        # Taking each match whole moves the pose by centimetres per scan.
+        self.assertGreater(np.median(steps(raw)), 0.01)
+        self.assertLess(np.median(steps(smooth)), 0.004)
+        self.assertLess(np.ptp(smooth[10:, :2, 3], axis=0).max(), 0.015)
+
+    def test_the_first_match_after_being_lost_is_taken_whole(self) -> None:
+        settled, poses = self._noisy_matches(rate=None, lost=True)
+        jump = np.linalg.norm(poses[0][:2, 3] - settled[:2, 3])
+        self.assertGreater(jump, 0.25)
+
+    def test_blend_pose_moves_part_of_the_way(self) -> None:
+        a = pose_matrix(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        b = pose_matrix(1.0, -2.0, 0.4, 0.0, 0.0, 0.8)
+        np.testing.assert_allclose(blend_pose(a, b, 1.0), b)
+        half = blend_pose(a, b, 0.5)
+        np.testing.assert_allclose(half[:3, 3], [0.5, -1.0, 0.2], atol=1e-9)
+        self.assertAlmostEqual(math.atan2(half[1, 0], half[0, 0]), 0.4, places=9)
 
     def test_last_pose_round_trip(self) -> None:
         map_path("office").mkdir(parents=True)

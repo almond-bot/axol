@@ -6,8 +6,14 @@ odometry's drift::
 
     T_map_base = T_map_odom · T_odom_base
 
-``T_map_odom`` is replaced whenever a scan matches the map well. When scans
-stop matching (the robot was carried somewhere else, or the map is out of
+Each scan that matches the map well moves ``T_map_odom`` part of the way
+(:attr:`LocalizerConfig.correction_rate`) toward that scan's match. One
+scan's match against the map scatters by a centimetre or more, and taking
+each one whole made a parked robot's pose (and every map drawn around the
+robot) jitter by up to 4 cm per scan. The correction only has to follow the
+odometry's slow drift, so it is smoothed; odometry carries the motion. The
+first fix, and the first after the robot was lost, are taken whole. When
+scans stop matching (the robot was carried somewhere else, or the map is out of
 date) the state goes to ``lost`` and navigation stops.
 
 The starting pose comes from :meth:`Localizer.initialize`. It matches the
@@ -33,6 +39,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 from scipy.signal import correlate
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
 from ..lidar.stream import ImuSample, LidarFrame
 from ..utils.state_files import secure_atomic_write_json, secure_read_text
@@ -79,6 +86,10 @@ class LocalizerConfig:
                        distance from a wall in the whole-map search (m).
         global_margin: How much better a match away from the guess must
                        score to be taken over the one near it.
+        correction_rate: Share of the way each matched scan moves the map
+                       correction toward its match (1 takes every match
+                       whole). 0.1 at 10 scans per second settles in about a
+                       second.
     """
 
     map_voxel: float = 0.1
@@ -100,6 +111,7 @@ class LocalizerConfig:
     global_candidates: int = 8
     wall_sigma: float = 0.15
     global_margin: float = 0.05
+    correction_rate: float = 0.1
 
 
 @dataclass
@@ -452,7 +464,10 @@ class Localizer:
             ratio = self.score(t, odo.points)
             jump = np.linalg.norm(t[:2, 3] - predicted[:2, 3])
             if converged and ratio >= cfg.lost_ratio and jump < 1.0:
-                self.t_map_odom = t @ inverse(odo.pose)
+                rate = 1.0 if self.state == LOST else cfg.correction_rate
+                self.t_map_odom = blend_pose(
+                    self.t_map_odom, t @ inverse(odo.pose), rate
+                )
             if ratio >= cfg.good_ratio:
                 self._poor = 0
                 self.state = OK
@@ -466,6 +481,19 @@ class Localizer:
         fix = Fix(odo.stamp, self.t_map_odom @ odo.pose, self.state, ratio, odo)
         self.last = fix
         return fix
+
+
+def blend_pose(current: np.ndarray, target: np.ndarray, rate: float) -> np.ndarray:
+    """Move a rigid transform ``rate`` of the way toward another (1 returns ``target``)."""
+    if rate >= 1.0:
+        return target.copy()
+    delta = target @ inverse(current)
+    step = np.eye(4)
+    step[:3, :3] = Rotation.from_rotvec(
+        Rotation.from_matrix(delta[:3, :3]).as_rotvec() * rate
+    ).as_matrix()
+    step[:3, 3] = delta[:3, 3] * rate
+    return step @ current
 
 
 def wall_scores(
