@@ -359,15 +359,18 @@ The toolbar along the top of the 3D view has:
 
 | Tab | What it does |
 |---|---|
-| **Arm** | Pick **Left** or **Right**, drag the target in the 3D view, then press **Plan move**. An orange preview shows where the arm will go. Press **Execute move** to move it, or **Stop move** to halt it. With a scene, press **Pick on scene** to aim the gripper at a point. See [Pick a point on the scene](#pick-a-point-on-the-scene). |
-| **Jog** | Hold a button to move or turn the gripper along one axis. It stops when you let go. Choose **Robot** or **Gripper** axes, and a speed. |
+| **Arm** | Drag a target in the 3D view, then press **Plan move**. Each arm has its own target, and one plan moves every target you moved. An orange preview shows where the arms will go. Press **Execute move** to move them, or **Stop move** to halt them. With a scene, press **Pick on scene** to aim a gripper at a point. See [Pick a point on the scene](#pick-a-point-on-the-scene). |
+| **Jog** | Hold a button to move or turn the gripper along one axis. It stops when you let go. Choose the **Arm**, **Robot** or **Gripper** axes, and a speed. |
 | **Lift** | Hold **Raise** or **Lower** to move Jelly's lift. Shown on Axol on Jelly. |
 | **Drive** | Hold the drive pad to drive Jelly, and **Turn left** or **Turn right** to turn in place. The 3D view hides the arm target while you drive. Shown on Axol on Jelly. |
 | **Navigate** | Drive to waypoints on a saved lidar map. Shown on Axol on Jelly with a lidar. It turns on the **Map** layer and asks you to choose a saved map if none is open. See [Drive to waypoints](/guides/navigation#drive-to-waypoints). |
 
-- In the 3D view, drag the arrows to move the target and the rings to turn it. Drag empty space to orbit, and scroll to zoom.
+- In the 3D view, drag the ball on a target to move it where you look. Scroll while you drag to push it away or pull it closer.
+- To move a target along the gripper's axes or turn it, set **Handles** to **Arrows** or **Rings**. The default, **Ball only**, keeps the ball easy to grab.
+- The **Arm** setting under **Move target** picks the arm that the step buttons and **Pick on scene** move.
+- Drag empty space to orbit, and scroll to zoom.
 - If the target is out of reach, the plan goes to the closest pose it can reach and shows how far off it is.
-- **Reset target** puts the target back on the gripper. **Go to rest** moves both arms to the rest pose.
+- **Reset targets** puts both targets back on the grippers. **Go to rest** moves both arms to the rest pose.
 - Every plan avoids collisions between the arms and the body.
 - While the headset drives the arms, the **Arm** and **Jog** tabs say **The headset is driving the arms. Release both grips to use this page.**
 

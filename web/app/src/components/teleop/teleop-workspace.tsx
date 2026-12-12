@@ -144,6 +144,8 @@ import {
   type SessionInfo,
 } from "@/lib/supervisor"
 
+import type { GizmoHandles } from "@/components/teleop/teleop-viewer"
+
 const TeleopViewer = lazy(() => import("@/components/teleop/teleop-viewer"))
 
 const JOINT_LABELS = [
@@ -198,6 +200,12 @@ const SCENE_KEY = "axolTeleopShowScene"
 const SCENE_AGE_KEY = "axolTeleopSceneAge"
 const FRUSTA_KEY = "axolTeleopShowFrusta"
 const LIVE_KEY = "axolTeleopShowLive"
+const HANDLES_KEY = "axolTeleopGizmoHandles"
+
+function loadHandles(): GizmoHandles {
+  const value = loadSetting(HANDLES_KEY)
+  return value === "arrows" || value === "rings" ? value : "ball"
+}
 // The head camera's feed name (its side-by-side track is `overhead_sbs`).
 const HEAD_FEED = "overhead"
 const DOCK_KEY = "axolTeleopDockOpen"
@@ -638,6 +646,7 @@ export default function TeleopWorkspace({
   const [stepDeg, setStepDeg] = useState(15)
   const [driveSpeed, setDriveSpeed] = useState(0.5)
   const [jogFrame, setJogFrame] = useState<JogFrame>("torso")
+  const [handles, setHandles] = useState<GizmoHandles>(loadHandles)
   const [jogSpeed, setJogSpeed] = useState(0.5)
   // The epoch each arm's shown preview was asked for.
   const [previewFor, setPreviewFor] = useState<Partial<Record<JogArm, string>>>({})
@@ -1452,7 +1461,11 @@ export default function TeleopWorkspace({
       ? null
       : driving
         ? "Drag to orbit, scroll to zoom."
-        : "Drag the ball to move the target where you look, and scroll while dragging to push it away or pull it closer. Arrows move it along one axis and rings turn it. Drag empty space to orbit, scroll to zoom."
+        : handles === "arrows"
+          ? "Drag the ball to move the target where you look. Drag an arrow or square to move it along the gripper's axes. Drag empty space to orbit, scroll to zoom."
+          : handles === "rings"
+            ? "Drag the ball to move the target where you look. Drag a ring to turn it. Drag empty space to orbit, scroll to zoom."
+            : "Drag the ball to move the target where you look, and scroll while dragging to push it away or pull it closer. Drag empty space to orbit, scroll to zoom."
   const targetShown = target && !driving
   const footer = (viewHint || targetShown || plan || previewArms.length > 0) && (
     <div
@@ -1604,6 +1617,7 @@ export default function TeleopWorkspace({
                   preview={shownPreviews}
                   activeArm={arm}
                   targets={canMoveArm || plan ? targets : NO_TARGETS}
+                  handles={handles}
                   onTargetChange={changeTargetOf}
                   onSelectArm={selectArm}
                   lidar={jogLidar}
@@ -1965,6 +1979,24 @@ export default function TeleopWorkspace({
                         </div>
                       </div>
                     )}
+                    <label className="flex items-center justify-between text-xs text-white/55">
+                      Handles
+                      <Select
+                        aria-label="Handles"
+                        className="h-8 w-28"
+                        value={handles}
+                        title="Which handles the 3D view shows on each target."
+                        onChange={(event) => {
+                          const next = event.target.value as GizmoHandles
+                          setHandles(next)
+                          saveSetting(HANDLES_KEY, next)
+                        }}
+                      >
+                        <SelectOption value="ball" label="Ball only" />
+                        <SelectOption value="arrows" label="Arrows" />
+                        <SelectOption value="rings" label="Rings" />
+                      </Select>
+                    </label>
                     <div className="flex gap-2">
                       <Button
                         className="flex-1"

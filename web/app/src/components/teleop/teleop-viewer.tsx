@@ -566,18 +566,30 @@ function Triad({ size = 0.06, opacity = 1 }: { size?: number; opacity?: number }
  * inline props on every render, and R3F draws a frame for each, so it must
  * not re-render with the overlay's 20 Hz state.
  */
+/**
+ * Which gizmo handles the 3D view shows besides the free-move ball: none,
+ * the arrows and plane squares that slide the target along the gripper's
+ * axes, or the rings that turn it.
+ */
+export type GizmoHandles = "ball" | "arrows" | "rings"
+
 const TargetGizmo = memo(function TargetGizmo({
   matrix,
   handlers,
+  handles,
 }: {
   matrix: Matrix4
   handlers: TargetHandlers
+  handles: Exclude<GizmoHandles, "ball">
 }) {
   return (
     <PivotControls
       matrix={matrix}
       autoTransform={false}
       disableScaling
+      disableAxes={handles !== "arrows"}
+      disableSliders={handles !== "arrows"}
+      disableRotations={handles !== "rings"}
       depthTest={false}
       fixed
       scale={120}
@@ -754,10 +766,12 @@ const FreeMoveHandle = memo(function FreeMoveHandle({
 function ArmTarget({
   arm,
   target,
+  handles,
   callbacks,
 }: {
   arm: JogArm
   target: JogPose
+  handles: GizmoHandles
   callbacks: MutableRefObject<OverlayCallbacks>
 }) {
   const [matrix] = useState(() => new Matrix4())
@@ -794,7 +808,7 @@ function ArmTarget({
   )
   return (
     <>
-      <TargetGizmo matrix={matrix} handlers={handlers} />
+      {handles !== "ball" && <TargetGizmo matrix={matrix} handlers={handlers} handles={handles} />}
       <FreeMoveHandle matrix={matrix} handlers={handlers} />
     </>
   )
@@ -833,6 +847,7 @@ function Overlay({
   ghost,
   activeArm,
   targets,
+  handles,
   onTargetChange,
   onSelectArm,
   onDragging,
@@ -843,6 +858,7 @@ function Overlay({
   ghost: Ghost | null
   activeArm: JogArm
   targets: Partial<Record<JogArm, JogPose | null>>
+  handles: GizmoHandles
   onTargetChange: (arm: JogArm, pose: JogPose) => void
   onSelectArm: (arm: JogArm) => void
   onDragging: (dragging: boolean) => void
@@ -879,13 +895,20 @@ function Overlay({
     <>
       <TorsoFrame robot={robot}>
         {/* One gizmo per arm moves and turns its target: the centre ball
-          moves it freely from where the operator looks, arrows and planes
-          slide it along the gripper's own axes, rings turn it. Dragging a
-          handle pauses the orbit controls. */}
+          moves it freely from where the operator looks; the arrows and planes
+          (sliding it along the gripper's own axes) or the rings (turning it)
+          show only when the side panel asks for them. Dragging a handle
+          pauses the orbit controls. */}
         {ARMS.map((arm) => {
           const target = targets[arm]
           return target ? (
-            <ArmTarget key={arm} arm={arm} target={target} callbacks={callbacks} />
+            <ArmTarget
+              key={arm}
+              arm={arm}
+              target={target}
+              handles={handles}
+              callbacks={callbacks}
+            />
           ) : null
         })}
         {tips &&
@@ -1086,6 +1109,7 @@ interface SceneInput {
   preview: Ghost | null
   activeArm: JogArm
   targets: Partial<Record<JogArm, JogPose | null>>
+  handles: GizmoHandles
   onTargetChange: (arm: JogArm, pose: JogPose) => void
   onSelectArm: (arm: JogArm) => void
   onDragging: (dragging: boolean) => void
@@ -1363,6 +1387,7 @@ function LiveScene({
     preview,
     activeArm,
     targets,
+    handles,
     onTargetChange,
     onSelectArm,
     onDragging,
@@ -1407,6 +1432,7 @@ function LiveScene({
           ghost={shown}
           activeArm={activeArm}
           targets={targets}
+          handles={handles}
           onTargetChange={onTargetChange}
           onSelectArm={onSelectArm}
           onDragging={onDragging}
@@ -1514,6 +1540,7 @@ export default function JogViewer({
   preview = null,
   activeArm,
   targets,
+  handles = "ball",
   onTargetChange,
   onSelectArm,
   onDragging = () => undefined,
@@ -1537,6 +1564,8 @@ export default function JogViewer({
   activeArm: JogArm
   /** Each arm's target, or null for an arm without one. */
   targets: Partial<Record<JogArm, JogPose | null>>
+  /** The gizmo handles shown besides the free-move ball. */
+  handles?: GizmoHandles
   onTargetChange: (arm: JogArm, pose: JogPose) => void
   onSelectArm: (arm: JogArm) => void
   onDragging?: (dragging: boolean) => void
@@ -1569,6 +1598,7 @@ export default function JogViewer({
     preview,
     activeArm,
     targets,
+    handles,
     onTargetChange,
     onSelectArm,
     onDragging,

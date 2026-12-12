@@ -213,6 +213,19 @@ describe("TeleopWorkspace", () => {
     expect(JSON.parse(String(plan?.[1]?.body))).toEqual({ targets: { left, right } })
   })
 
+  it("shows only the ball until the operator picks other handles", async () => {
+    fake.state = liveState({ owner: "page" })
+    await render()
+    expect(fake.viewer?.handles).toBe("ball")
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Handles"]')!
+    await act(async () => {
+      select.value = "rings"
+      select.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    expect(fake.viewer?.handles).toBe("rings")
+    expect(localStorage.getItem("axolTeleopGizmoHandles")).toBe("rings")
+  })
+
   it("shows the scene with picking once the socket is live", async () => {
     fake.state = liveState({ owner: "page" })
     fake.scene = {
