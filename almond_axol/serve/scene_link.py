@@ -51,6 +51,21 @@ may use only ``LIVE_SHARE`` of the viewer's byte rate, so chunks keep at
 least the rest; a headset takes at most one frame every ``LIVE_INTERVAL_S``.
 A viewer that doesn't ask never sees these messages.
 
+Live point clouds
+─────────────────
+A viewer that asks for them (``"clouds": true``, or ``?clouds=1``) also gets
+every depth camera's newest frame as a point cloud (``LPC1``,
+:mod:`almond_axol.scene.clouds`). As with the live view, frames are never
+queued: a viewer holds at most one waiting frame per camera, a newer one
+replaces it, and one older than ``CLOUD_STALE_S`` when its turn comes is
+dropped. Frames go ahead of chunks but may use only ``CLOUD_SHARE`` of the
+viewer's byte rate. The camera whose last frame went out longest ago goes
+first, so with the head camera at 10 frames a second the wrist cameras still
+get their turns. A viewer that doesn't ask never sees these messages.
+
+The hub tells the worker (``set_outputs``) whether anyone watches the live
+view or the clouds, so it makes neither for nobody.
+
 Captured views
 ──────────────
 A viewer that asks for them (``"views": true``, or ``?views=1``) also gets
@@ -66,7 +81,7 @@ doesn't ask never sees these messages.
 Client to server
 ────────────────
 * ``{"type": "view", "lod": 0|1, "budget": points, "focus": [x, y, z],
-  "fine": bool, "live": bool, "views": bool}``. Any field may be left out to keep its value. A new LOD
+  "fine": bool, "live": bool, "clouds": bool, "views": bool}``. Any field may be left out to keep its value. A new LOD
   resends each chunk at that LOD (each chunk message replaces the chunk, so
   there is no gap).
 * ``{"type": "pick", "seq", "origin": [3], "dir": [3]}``. One pick runs at a
@@ -133,6 +148,11 @@ serialized with the rest by a lock).
     Stop or resume fusing (the scene stays).
 ``take_live() -> list[bytes]`` (optional)
     Live view messages since the last call (:mod:`almond_axol.scene.live`).
+``take_clouds() -> list[bytes]`` (optional)
+    Each depth camera's newest point cloud since the last call
+    (:mod:`almond_axol.scene.clouds`).
+``set_outputs(live: bool, clouds: bool) -> None`` (optional)
+    Whether any viewer watches the live view and the point clouds.
 ``status() -> dict``
     Polled twice a second. Any of these keys, all optional: ``state``
     (``"starting"|"live"|"paused"|"error"``), ``message``, ``frame``
@@ -171,6 +191,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 
+from ..scene import clouds as live_clouds
 from ..scene import feed as scene_feed
 from ..scene import live as live_view
 from ..scene import protocol as scn
@@ -205,7 +226,9 @@ LIDAR_CHECK_S = 5.0
 OBSTACLE_RANGE_M = 1.5
 
 # Byte rate each viewer may use, and the burst it may run ahead.
-BYTE_RATE = {"panel": 2_000_000, "vr": 1_000_000}
+# The panel's covers three live point clouds (about 130 KB a frame each) at
+# a few frames a second, beside the chunks and captured views.
+BYTE_RATE = {"panel": 4_000_000, "vr": 1_000_000}
 BURST_S = 0.5
 # Default point budget and LOD by client (Quest 3: about 300 k scene points).
 DEFAULT_BUDGET = {"panel": 2_000_000, "vr": 300_000}
@@ -226,6 +249,9 @@ _BAND_M = scn.CHUNK * scn.VOXEL * 2
 LIVE_STALE_S = 0.5
 LIVE_SHARE = 0.5
 LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.1}
+# Live point clouds: as the live view (one frame waiting per camera).
+CLOUD_STALE_S = 0.5
+CLOUD_SHARE = 0.6
 # Captured views: the share of a viewer's byte rate new views may use.
 VIEW_SHARE = 0.3
 
@@ -487,6 +513,15 @@ class SceneSubscriber:
     live_tokens_at: float = 0.0
     live_sent: int = 0
     live_dropped: int = 0
+    # Live point clouds: whether it takes them, the last frame it got and
+    # when, by camera slot, its own byte allowance, and counters.
+    clouds: bool = False
+    cloud_frame: dict[str, int] = dataclasses.field(default_factory=dict)
+    cloud_at: dict[str, float] = dataclasses.field(default_factory=dict)
+    cloud_tokens: float = 0.0
+    cloud_tokens_at: float = 0.0
+    cloud_sent: int = 0
+    cloud_dropped: int = 0
     # Captured views: whether it takes them, the tile revision it holds by
     # view id (0: the view as captured), its own allowance for new views.
     views: bool = False
@@ -715,6 +750,10 @@ class SceneHub:
         self._live_setups: dict[str, tuple[int, bytes]] = {}
         self._live_frames: dict[str, tuple[int, bytes, float]] = {}
         self._live_n = 0
+        # Live point clouds by camera slot: (hub counter, message, capture time).
+        self._clouds: dict[str, tuple[int, bytes, float]] = {}
+        # What the worker was last told anyone watches: (live, clouds).
+        self._outputs: tuple[bool, bool] | None = None
         # Captured views by id.
         self._views: dict[int, _View] = {}
         # Feed cursor for the running worker (0: everything still in the rings).
@@ -734,6 +773,7 @@ class SceneHub:
         focus: Any = None,
         fine: bool = False,
         live: bool = False,
+        clouds: bool = False,
         views: bool = False,
     ) -> SceneSubscriber:
         """A new viewer on the running event loop. Sends the status, a clear
@@ -752,12 +792,15 @@ class SceneHub:
             byte_rate=float(BYTE_RATE[client]),
             fine=bool(fine),
             live=bool(live),
+            clouds=bool(clouds),
             views=bool(views),
         )
         sub.tokens = sub.byte_rate * BURST_S
         sub.tokens_at = time.monotonic()
         sub.live_tokens = sub.byte_rate * LIVE_SHARE * BURST_S
         sub.live_tokens_at = sub.tokens_at
+        sub.cloud_tokens = sub.byte_rate * CLOUD_SHARE * BURST_S
+        sub.cloud_tokens_at = sub.tokens_at
         sub.view_tokens = sub.byte_rate * VIEW_SHARE * BURST_S
         sub.view_tokens_at = sub.tokens_at
         status = self.status()
@@ -794,10 +837,11 @@ class SceneHub:
         focus: np.ndarray | None = None,
         fine: bool | None = None,
         live: bool | None = None,
+        clouds: bool | None = None,
         views: bool | None = None,
     ) -> None:
-        """Change a viewer's LOD, point budget, focus, fine level, live view or
-        captured views."""
+        """Change a viewer's LOD, point budget, focus, fine level, live view,
+        live point clouds or captured views."""
         with self._lock:
             if lod in (0, 1) and lod != sub.lod:
                 sub.lod = int(lod)
@@ -812,6 +856,10 @@ class SceneHub:
                 # Turned on again: the setup goes out first once more.
                 sub.live_setup.clear()
                 sub.live_frame.clear()
+            if clouds is not None and bool(clouds) != sub.clouds:
+                sub.clouds = bool(clouds)
+                sub.cloud_frame.clear()
+                sub.cloud_at.clear()
             if views is not None and bool(views) != sub.views:
                 sub.views = bool(views)
                 # Turned off, the viewer drops its views; on again, all go out.
@@ -823,7 +871,8 @@ class SceneHub:
         """The next message for ``sub``, or None when there is nothing to send.
 
         JSON (dicts) and clears come first. With ``chunks``, then a live view
-        message when the viewer takes them and one is due, then the deletes it
+        message and a point cloud when the viewer takes them and one is due,
+        then the deletes it
         is owed and the newest copy of the next chunk it needs (for a fine
         viewer, one message of that chunk at a time).
         """
@@ -834,6 +883,10 @@ class SceneHub:
                 return None
             if sub.live and self._live_frames:
                 msg = self._live_next(sub)
+                if msg is not None:
+                    return msg
+            if sub.clouds and self._clouds:
+                msg = self._cloud_next(sub)
                 if msg is not None:
                     return msg
             if sub.pending:
@@ -892,6 +945,54 @@ class SceneHub:
             sub.live_sent += 1
             return msg
         return None
+
+    def _cloud_next(self, sub: SceneSubscriber) -> bytes | None:
+        """The point cloud ``sub`` should get now, if any (lock held): of the
+        cameras with a frame it lacks, the one it got a frame from longest
+        ago."""
+        clock = time.perf_counter()
+        due = []
+        for slot, (n, msg, t) in self._clouds.items():
+            if sub.cloud_frame.get(slot, -1) >= n:
+                continue
+            if clock - t > CLOUD_STALE_S:
+                sub.cloud_frame[slot] = n
+                sub.cloud_dropped += 1
+                continue
+            due.append((sub.cloud_at.get(slot, -math.inf), slot, n, msg))
+        if not due:
+            return None
+        now = time.monotonic()
+        rate = sub.byte_rate * CLOUD_SHARE
+        sub.cloud_tokens = min(
+            rate * BURST_S, sub.cloud_tokens + (now - sub.cloud_tokens_at) * rate
+        )
+        sub.cloud_tokens_at = now
+        if sub.cloud_tokens <= 0:
+            # No room: the frames wait, and newer ones replace them.
+            return None
+        _at, slot, n, msg = min(due, key=lambda d: d[0])
+        sub.cloud_tokens -= len(msg)
+        sub.cloud_frame[slot] = n
+        sub.cloud_at[slot] = now
+        sub.cloud_sent += 1
+        return msg
+
+    def _apply_clouds(self, messages: list[bytes]) -> bool:
+        """Keep each camera's newest point cloud. True when one arrived."""
+        changed = False
+        with self._lock:
+            for msg in messages:
+                if not live_clouds.is_cloud(msg):
+                    continue
+                self._live_n += 1
+                self._clouds[live_clouds.cloud_slot(msg)] = (
+                    self._live_n,
+                    live_clouds.restamp_epoch(msg, self._epoch),
+                    live_clouds.cloud_time(msg),
+                )
+                changed = True
+        return changed
 
     def _views_next(self, sub: SceneSubscriber) -> bytes | None:
         """The captured view message ``sub`` should get now, if any (lock
@@ -1536,6 +1637,7 @@ class SceneHub:
             self._chunks.clear()
             # The waiting frame was posed in the old scene frame.
             self._live_frames.clear()
+            self._clouds.clear()
             self._views.clear()
             clear = scn.encode_clear(self._epoch)
             for sub in self._subs:
@@ -1581,6 +1683,7 @@ class SceneHub:
             return
         self._error = None
         self._worker = worker
+        self._outputs = None
         self._sources = list(sources)
         # Hand the new worker the history still in the feed (a fixed mount
         # publishes its base pose once).
@@ -1602,6 +1705,7 @@ class SceneHub:
             self._chunks.clear()
             self._live_setups.clear()
             self._live_frames.clear()
+            self._clouds.clear()
             self._views.clear()
 
     def _check_lidar(self) -> None:
@@ -1689,7 +1793,9 @@ class SceneHub:
                 self._broadcast(self.status())
                 return
             self._apply(list(updates))
+            self._tell_outputs()
             self._pump_live()
+            self._pump_clouds()
             self._pump_views()
             now = time.monotonic()
             if now - self._worker_polled >= WORKER_STATUS_PERIOD_S:
@@ -1719,11 +1825,48 @@ class SceneHub:
                 break
             if live:
                 self._pump_live()
+                self._pump_clouds()
         self._wake.clear()
 
     def _watching_live(self) -> bool:
         with self._lock:
-            return any(s.live for s in self._subs)
+            return any(s.live or s.clouds for s in self._subs)
+
+    def _tell_outputs(self) -> None:
+        """Tell the worker whether anyone watches the live view or the
+        clouds, when that changed."""
+        set_outputs = getattr(self._worker, "set_outputs", None)
+        if set_outputs is None:
+            return
+        with self._lock:
+            want = (
+                any(s.live for s in self._subs),
+                any(s.clouds for s in self._subs),
+            )
+        if want == self._outputs:
+            return
+        try:
+            with self._worker_lock:
+                set_outputs(*want)
+            self._outputs = want
+        except Exception:  # noqa: BLE001 - the outputs are optional
+            _logger.exception("scene worker: set_outputs failed")
+
+    def _pump_clouds(self) -> None:
+        """Take the worker's point clouds and wake the viewers of them."""
+        take_clouds = getattr(self._worker, "take_clouds", None)
+        if take_clouds is None:
+            return
+        try:
+            with self._worker_lock:
+                msgs = take_clouds() or []
+        except Exception:  # noqa: BLE001 - the clouds are optional
+            _logger.exception("scene worker: point clouds failed")
+            return
+        if msgs and self._apply_clouds(list(msgs)):
+            with self._lock:
+                watching = [s for s in self._subs if s.clouds]
+            self._notify(watching)
 
     def _pump_live(self) -> None:
         """Take the worker's live view messages and wake the viewers of it."""

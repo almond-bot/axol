@@ -4,9 +4,11 @@ The voxel scene (:mod:`almond_axol.scene.voxels`) keeps everything the cameras
 saw, but at 2 cm with averaged color. A captured view keeps one depth camera's
 frame as it was: its depth on a grid at most :data:`GRID_WIDTH` columns wide
 and its color image at up to :data:`IMAGE_WIDTH` columns, as JPEG. A viewer
-draws it as a textured surface, so where a view exists the scene looks like
-the camera image. The voxels stay underneath as the fallback where no view
-covers, and remain what picking and obstacles use.
+draws it as points in the camera's colors, as it draws the live point clouds
+(:mod:`almond_axol.scene.clouds`), so what a camera saw stays on screen after
+it looks away: what a wrist camera saw during a scan, for one. The voxels stay
+underneath as the fallback where no view covers, and remain what picking and
+obstacles use.
 
 The worker hands every fused frame (the robot cut out, below-floor pixels
 dropped) to a :class:`ViewKeeper`, which decides on the worker's fusion thread:
@@ -86,8 +88,9 @@ from .live import _pack_planes, _unpack_planes, depth_to_mm, grid_depth
 
 VIEW_MAGIC = b"CVW1"
 UPDATE_MAGIC = b"CVU1"
-GRID_WIDTH = 320
-"""Most depth grid columns a view has (320 x 200 for a 16:10 camera)."""
+GRID_WIDTH = 480
+"""Most depth grid columns a view has (480 x 300 for a 16:10 camera), as a
+live point cloud's."""
 IMAGE_WIDTH = 960
 """Most color image columns a view has."""
 JPEG_QUALITY = 85
@@ -274,7 +277,7 @@ def restamp_epoch(msg: bytes, epoch: int) -> bytes:
 
 
 def encode_jpeg(
-    rgb: np.ndarray, width: int = IMAGE_WIDTH
+    rgb: np.ndarray, width: int = IMAGE_WIDTH, quality: int = JPEG_QUALITY
 ) -> tuple[bytes, tuple[int, int]]:
     """``rgb`` scaled to at most ``width`` columns, as JPEG, and its size."""
     import cv2  # noqa: PLC0415
@@ -287,7 +290,7 @@ def encode_jpeg(
     ok, data = cv2.imencode(
         ".jpg",
         np.ascontiguousarray(img[..., ::-1]),
-        [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY],
+        [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)],
     )
     if not ok:
         raise RuntimeError("JPEG encoding failed")

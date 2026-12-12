@@ -40,6 +40,13 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     Live view messages (:mod:`almond_axol.scene.live`) since the last call:
     a setup when the head camera's grid changes, then its newest frame.
     Never blocks.
+``take_clouds() -> list[bytes]``
+    Live point clouds (:mod:`almond_axol.scene.clouds`) since the last call:
+    the newest ``LPC1`` of each depth camera. Never blocks.
+``set_outputs(live: bool, clouds: bool) -> None``
+    Which live outputs anyone is watching: the head camera's live view and
+    the point clouds. An output nobody watches is not made (both are on
+    until this is called).
 ``take_views() -> list[bytes]``
     Captured view messages (:mod:`almond_axol.scene.views`) since the last
     call, oldest first: new views, tile updates, drops, and a clear after a
@@ -73,7 +80,8 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     ``cameras`` (section 3.3 of the plan), plus ``cameraPoses`` (as
     :meth:`camera_poses`), ``sessionS`` (seconds since the scene's session
     started, the clock ``seen`` counts in), ``backend``, ``frameMs`` (the
-    last frame's fusion time, fine level included), ``fineVoxel`` (the fine
+    last frame's fusion time, fine level included), ``cloudMs`` (the last
+    point cloud's encode time), ``fineVoxel`` (the fine
     level's cell size, or None when it is off), ``fineMs`` and ``fine``
     (``{"voxels", "chunks", "shown", "memoryMB"}``; ``memoryMB`` above
     includes it).
@@ -134,6 +142,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .clouds import CloudPublisher, cloud_slot
 from .coverage import OBSERVE_EVERY_S, Coverage
 from .feed import BaseSample, FeedBatch, JointSample
 from .fine import GRIPPER_LINKS, FineLevel
@@ -252,6 +261,9 @@ class EngineOptions:
     coverage: bool = True
     """Record which space the cameras have seen (:mod:`almond_axol.scene.coverage`),
     for the arm-camera scan."""
+    clouds: bool = True
+    """Make a live point cloud of every depth camera's frames
+    (:mod:`almond_axol.scene.clouds`)."""
     views: bool = True
     """Keep captured views: camera-quality keyframes of every depth camera
     (:mod:`almond_axol.scene.views`)."""
@@ -282,6 +294,8 @@ class _Cam:
     """Capture time of the newest frame sent to the live view."""
     live: deque = field(default_factory=lambda: deque(maxlen=64))
     """``(now, age_s)`` per frame sent to the live view."""
+    cloud_t: float = -math.inf
+    """Capture time of the newest frame made into a point cloud."""
     fuse_range: float = 4.0
     next_poll: float = 0.0
     fused: deque = field(default_factory=lambda: deque(maxlen=64))
@@ -402,6 +416,11 @@ class SceneEngine:
             if self.options.views
             else None
         )
+        self.clouds = CloudPublisher() if self.options.clouds else None
+        # Whether anyone watches the live view and the clouds (set_outputs).
+        self.want_live = True
+        self.want_clouds = True
+        self._last_cloud_ms = 0.0
         if self.views is not None:
             self.views.epoch = self.scene.epoch
         self._view_out: list[bytes] = []
@@ -485,6 +504,8 @@ class SceneEngine:
         return cam
 
     def _close_cam(self, cam: _Cam) -> None:
+        if self.clouds is not None:
+            self.clouds.forget(cam.slot)
         if cam.reader is not None:
             with contextlib.suppress(Exception):
                 cam.reader.close()
@@ -551,6 +572,13 @@ class SceneEngine:
     def set_pose_lost(self, lost: bool) -> None:
         self.pose_lost = bool(lost)
 
+    def set_outputs(self, live: bool, clouds: bool) -> None:
+        """Which live outputs anyone watches: what nobody watches isn't made."""
+        self.want_live = bool(live)
+        self.want_clouds = bool(clouds)
+        if not clouds and self.clouds is not None:
+            self.clouds.take()
+
     # -- the loop body ---------------------------------------------------------
 
     def step(self, now: float | None = None) -> int:
@@ -616,7 +644,7 @@ class SceneEngine:
             newest = cam.queue[-1].frame.t
         except IndexError:  # empty, or fusion just took the last one
             newest = cam.last_t
-        if t <= max(newest, cam.live_t):
+        if t <= max(newest, cam.live_t, cam.cloud_t):
             return
         start = time.perf_counter()
         frame = self._sdk_for(cam).frame(cam.slot, t, depth, rgb, cam.sdk_K)
@@ -632,14 +660,20 @@ class SceneEngine:
     def _publish_live(
         self, cam: _Cam, frame: DepthFrame, now: float
     ) -> np.ndarray | None:
-        """Send ``frame`` to the live view without waiting for its pose: the
-        joints at its time (or the newest), and the base pose carried forward
-        from the newest one (:meth:`RobotHistory.base_predict`). The robot is
-        cut out and the floor guard applied as in fusion (with the floor fit
-        as it stands). Returns the depth with the robot cut out when the
-        joints at the frame's time were known, for fusion to reuse."""
+        """Send ``frame`` to the live view and the point clouds without
+        waiting for its pose: the joints at its time (or the newest), and the
+        base pose carried forward from the newest one
+        (:meth:`RobotHistory.base_predict`). The robot is cut out and the
+        floor guard applied as in fusion (with the floor fit as it stands).
+        Returns the depth with the robot cut out when the joints at the
+        frame's time were known, for fusion to reuse."""
         live = self.live
-        if live is None or cam.slot not in live.slots or cam.link is None:
+        live_on = live is not None and self.want_live and cam.slot in live.slots
+        clouds = self.clouds
+        cloud_on = (
+            clouds is not None and self.want_clouds and clouds.due(cam.slot, frame.t)
+        )
+        if not (live_on or cloud_on) or cam.link is None:
             return None
         if self.pose_lost and self.history.base_source == "lidar":
             return None
@@ -664,12 +698,39 @@ class SceneEngine:
                 depth = np.where(guard, np.float32(0.0), depth)
         T_world_cam = base.T_world_base @ T_base_fixed
         cut = (frame.depth > 0) & (masked <= 0)
-        if live.publish(
+        if live_on and live.publish(  # type: ignore[union-attr]
             cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch, cut
         ):
             cam.live_t = frame.t
             cam.live.append((now, now - frame.t))
+        if cloud_on:
+            self._publish_cloud(cam, frame, depth, T_world_cam, cut)
         return masked if exact else None
+
+    def _publish_cloud(
+        self,
+        cam: _Cam,
+        frame: DepthFrame,
+        depth: np.ndarray,
+        T_world_cam: np.ndarray,
+        cut: np.ndarray | None,
+    ) -> None:
+        """Make ``frame`` (its depth as cut and guarded) into a point cloud."""
+        clouds = self.clouds
+        if clouds is None or frame.rgb is None:
+            return
+        if clouds.publish(
+            cam.slot,
+            depth,
+            frame.rgb,
+            frame.K,
+            T_world_cam,
+            frame.t,
+            self.scene.epoch,
+            cut,
+        ):
+            cam.cloud_t = frame.t
+            self._last_cloud_ms = clouds.last_ms
 
     def _base_cam(self, cam: _Cam, joints: JointState | None) -> np.ndarray:
         """The camera's pose on the robot (``T_base_cam``) at ``joints``."""
@@ -840,11 +901,21 @@ class SceneEngine:
             and frame.t > cam.live_t
             and (cam.sim is not None or self._fusion is None)
         ):
-            if self.live.publish(
+            if self.want_live and self.live.publish(
                 cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch
             ):
                 cam.live_t = frame.t
                 cam.live.append((now, now - frame.t))
+        # And to the point clouds.
+        if (
+            self.clouds is not None
+            and self.want_clouds
+            and frame.t > cam.cloud_t
+            and (cam.sim is not None or self._fusion is None)
+            and self.clouds.due(cam.slot, frame.t)
+        ):
+            cut = (frame.depth > 0) & (depth <= 0)
+            self._publish_cloud(cam, frame, depth, T_world_cam, cut)
         self.scene.integrate(
             depth,
             frame.rgb,
@@ -984,6 +1055,10 @@ class SceneEngine:
 
     def take_live(self) -> list[bytes]:
         return self.live.take() if self.live is not None else []
+
+    def take_clouds(self) -> list[bytes]:
+        """Each depth camera's newest point cloud since the last call."""
+        return self.clouds.take() if self.clouds is not None else []
 
     def take_views(self) -> list[bytes]:
         """Captured view messages (:mod:`almond_axol.scene.views`) since the
@@ -1150,6 +1225,7 @@ class SceneEngine:
             "frameMs": round(self._last_frame_ms, 1),
             "stepMs": round(self._last_step_ms, 1),
             "liveStepMs": round(self._last_live_ms, 1),
+            "cloudMs": round(self._last_cloud_ms, 1),
             "floor": self._floor_status(),
             "fineVoxel": self.fine.voxel if self.fine is not None else None,
             "fineMs": round(self._last_fine_ms, 1),
@@ -1413,6 +1489,9 @@ def _worker_main(
             live = engine.take_live()
             if live:
                 conn.send(("live", engine.reset_gen, live))
+            clouds = engine.take_clouds()
+            if clouds:
+                conn.send(("clouds", engine.reset_gen, clouds))
             views = engine.take_views()
             if views:
                 conn.send(("views", engine.reset_gen, views))
@@ -1451,6 +1530,8 @@ def _apply(
         engine.set_paused(msg[1])
     elif kind == "lost":
         engine.set_pose_lost(msg[1])
+    elif kind == "outputs":
+        engine.set_outputs(msg[1], msg[2])
     elif kind == "pick":
         seq, origin, direction = msg[1:]
         reply(("reply", seq, engine.pick(origin, direction)))
@@ -1494,6 +1575,8 @@ class SceneWorkerHandle:
         self._lock = threading.RLock()
         self._updates: list[bytes] = []
         self._live: list[bytes] = []
+        self._clouds: dict[str, bytes] = {}
+        self._outputs: tuple[bool, bool] | None = None
         self._views: list[bytes] = []
         self._status: dict[str, Any] = _off_status(self.options["voxel"])
         self._poses: list[dict[str, Any]] = []
@@ -1538,6 +1621,8 @@ class SceneWorkerHandle:
                 )
             if not self.running:
                 self._launch()
+                if self._outputs is not None:
+                    self._send(("outputs", *self._outputs))
             self._send(("sources", sources))
 
     def _launch(self) -> None:
@@ -1590,6 +1675,7 @@ class SceneWorkerHandle:
         with self._lock:
             self._updates.clear()
             self._live.clear()
+            self._clouds.clear()
             self._views.clear()
             self._status = _off_status(self.options["voxel"])
             self._poses = []
@@ -1610,6 +1696,7 @@ class SceneWorkerHandle:
                 if updates:
                     self._updates.extend(updates)
                 self._add_live(engine.take_live())
+                self._add_clouds(engine.take_clouds())
                 self._views.extend(engine.take_views())
                 now = time.perf_counter()
                 if now - last_status >= STATUS_S:
@@ -1635,6 +1722,9 @@ class SceneWorkerHandle:
                 elif kind == "live":
                     if msg[1] == self._gen:
                         self._add_live(msg[2])
+                elif kind == "clouds":
+                    if msg[1] == self._gen:
+                        self._add_clouds(msg[2])
                 elif kind == "views":
                     if msg[1] == self._gen:
                         self._views.extend(msg[2])
@@ -1726,6 +1816,26 @@ class SceneWorkerHandle:
             out, self._live = self._live, []
         return out
 
+    def _add_clouds(self, messages: list[bytes]) -> None:
+        """Keep only each camera's newest cloud (lock held)."""
+        for msg in messages:
+            self._clouds[cloud_slot(msg)] = msg
+
+    def take_clouds(self) -> list[bytes]:
+        """Each depth camera's newest ``LPC1`` since the last call."""
+        with self._lock:
+            out = list(self._clouds.values())
+            self._clouds.clear()
+        return out
+
+    def set_outputs(self, live: bool, clouds: bool) -> None:
+        """Which live outputs anyone watches (kept across a worker restart)."""
+        with self._lock:
+            self._outputs = (bool(live), bool(clouds))
+            if not clouds:
+                self._clouds.clear()
+            self._send(("outputs", *self._outputs))
+
     def take_views(self) -> list[bytes]:
         """Captured view messages since the last call, oldest first."""
         with self._lock:
@@ -1768,6 +1878,7 @@ class SceneWorkerHandle:
             self._gen += 1
             self._updates.clear()
             self._live.clear()
+            self._clouds.clear()
             self._views.clear()
             self._send(("reset", self._gen))
 

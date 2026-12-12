@@ -245,6 +245,7 @@ def handle_scene_message(
         focus = _vec3(message.get("focus")) if "focus" in message else None
         fine = message.get("fine")
         live = message.get("live")
+        clouds = message.get("clouds")
         views = message.get("views")
         if lod is not None and lod not in (0, 1):
             return False
@@ -254,12 +255,21 @@ def handle_scene_message(
             return False
         if live is not None and not isinstance(live, bool):
             return False
+        if clouds is not None and not isinstance(clouds, bool):
+            return False
         if views is not None and not isinstance(views, bool):
             return False
-        if all(v is None for v in (lod, budget, focus, fine, live, views)):
+        if all(v is None for v in (lod, budget, focus, fine, live, clouds, views)):
             return False
         hub.set_view(
-            sub, lod=lod, budget=budget, focus=focus, fine=fine, live=live, views=views
+            sub,
+            lod=lod,
+            budget=budget,
+            focus=focus,
+            fine=fine,
+            live=live,
+            clouds=clouds,
+            views=views,
         )
         return True
     if kind == "pick":
@@ -296,7 +306,8 @@ async def scene_socket(
 
     ``params`` sets the starting view: ``lod``, ``budget`` (points),
     ``focus`` (``"x,y,z"`` or a list), ``fine`` (``1`` for the fine level),
-    ``live`` (``1`` for the live view) and ``views`` (``1`` for captured views).
+    ``live`` (``1`` for the live view), ``clouds`` (``1`` for the live point
+    clouds) and ``views`` (``1`` for captured views).
     ``client`` is ``"panel"`` or ``"vr"``: it sets the byte rate and the
     defaults, and only the panel may pause.
     """
@@ -309,6 +320,7 @@ async def scene_socket(
         focus=_param_focus(params.get("focus")),
         fine=_param_bool(params.get("fine")),
         live=_param_bool(params.get("live")),
+        clouds=_param_bool(params.get("clouds")),
         views=_param_bool(params.get("views")),
     )
     loop = asyncio.get_running_loop()

@@ -5,8 +5,8 @@ What ``axol teleop --sim`` sets up for the 3D scene (``cli/teleop.py``'s
 one room) is served through the real lidar and scene hubs and their sockets,
 with the scene worker in a thread. The checks are the ones an operator relies
 on: the fused scene lands on the room's real surfaces, so it lines up with the
-lidar map; the head camera's snapshots (captured views) land on the same
-surfaces; a pick on the table hits it; arm plans to the table go around its
+lidar map; every depth camera's live point cloud and the head camera's kept
+views (captured views) land on the same surfaces; a pick on the table hits it; arm plans to the table go around its
 edge; a path preview plans on a saved map; and stopping Teleop drops the
 scene and the simulated lidar.
 
@@ -37,6 +37,7 @@ from almond_axol.cli.config import TeleopCmdConfig  # noqa: E402
 from almond_axol.lidar.config import LidarConfig  # noqa: E402
 from almond_axol.nav.geometry import planar_matrix  # noqa: E402
 from almond_axol.nav.sim import TABLE_HEIGHT, TELEOP_START, teleop_world  # noqa: E402
+from almond_axol.scene import clouds as live_clouds  # noqa: E402
 from almond_axol.scene import feed  # noqa: E402
 from almond_axol.scene import protocol as scn  # noqa: E402
 from almond_axol.scene import views as captured  # noqa: E402
@@ -226,9 +227,13 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
     status: dict[str, Any] = {}
     cameras: list[dict[str, Any]] = []
     views: dict[int, captured.ViewMessage] = {}
+    clouds: dict[str, live_clouds.CloudFrame] = {}
 
     def collect(item: Any) -> bool:
-        if isinstance(item, bytes) and captured.message_kind(item) == "view":
+        if isinstance(item, bytes) and live_clouds.is_cloud(item):
+            frame = live_clouds.decode_cloud(item)
+            clouds[frame.slot] = frame
+        elif isinstance(item, bytes) and captured.message_kind(item) == "view":
             view = captured.decode_view(item)
             views[view.id] = view
         elif isinstance(item, bytes) and captured.message_kind(item):
@@ -253,7 +258,7 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         top = pts[np.abs(pts[:, 2] - TABLE_HEIGHT) < 0.03]
         return len(top) > 200
 
-    with client.websocket_connect("/api/scene/ws?views=1") as ws:
+    with client.websocket_connect("/api/scene/ws?views=1&clouds=1") as ws:
         _read(ws, collect, 40.0)
         assert status["state"] == "live" and status["mapEpoch"] is not None
         assert status["pose"]["source"] == "lidar"
@@ -292,6 +297,20 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         assert len(top) > 500 and _on_table(top[:, :2], 0.04).mean() > 0.95
         views_status = scene.status()["views"]
         assert views_status["count"] >= 1 and views_status["bytes"] > 0
+
+        # Every depth camera's live point cloud, posed in the same frame: the
+        # head camera's lands on the table.
+        _read(ws, lambda item: collect(item) or len(clouds) == 3, 20.0)
+        assert set(clouds) == {"overhead", "left_arm", "right_arm"}
+        frame = clouds["overhead"]
+        assert frame.epoch == status["epoch"] and frame.jpeg[:2] == b"\xff\xd8"
+        ys, xs = np.nonzero(frame.depth > 0)
+        z = frame.depth[ys, xs]
+        fx, fy, cx, cy = frame.K
+        cam = np.stack([(xs - cx) / fx * z, (ys - cy) / fy * z, z, np.ones_like(z)])
+        pts = _to_world((frame.T_scene_cam @ cam)[:3].T)
+        top = pts[np.abs(pts[:, 2] - TABLE_HEIGHT) < 0.02]
+        assert len(top) > 500 and _on_table(top[:, :2], 0.04).mean() > 0.95
 
         # Pick straight down the head camera's view: it hits the table or an
         # item on it, facing back up at the camera.
@@ -466,6 +485,13 @@ def test_sim_scan_fills_gaps_with_the_wrist_cameras(
             time.sleep(1.0)
             after = host.view_plan()
             assert after.gaps < before.gaps, (before.gaps, after.gaps)
+            # What the wrist camera saw stays on the page as a kept view
+            # after the arm went back.
+            slots = {
+                captured.decode_view(v.msg).slot
+                for v in scene._views.values()  # noqa: SLF001
+            }
+            assert slots & {"left_arm", "right_arm"}, slots
             draining.set()
     finally:
         _ARMS[0] = None
