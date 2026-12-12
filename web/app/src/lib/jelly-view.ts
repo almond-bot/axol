@@ -151,7 +151,7 @@ function packsTooltip(battery: JellyBattery): string {
   if (current > 0.05) lines.push(`Charging at ${amps(current)}`)
   else if (current < -0.05) lines.push(`Drawing ${amps(current)}`)
   if (battery.hoursLeft != null)
-    lines.push(`About ${formatHours(battery.hoursLeft)} left at this draw`)
+    lines.push(`About ${formatHours(battery.hoursLeft)} left at the recent average draw`)
   for (const p of battery.protections ?? []) lines.push(`Pack protection: ${protectionLabel(p)}`)
   if (battery.packsMissing) {
     lines.push(
@@ -299,6 +299,37 @@ export function packsRowText(status: BatteryPacksStatus): string {
   }
   if (live < count) parts.push(`${count - live} not answering`)
   return parts.join(" · ")
+}
+
+export interface RuntimeView {
+  dot: StatusDot
+  text: string
+  /** Hover detail: what the estimate is based on. */
+  title?: string
+}
+
+/**
+ * The run time left on the packs, for the Jelly card. Null when no pack is
+ * paired or none has been read, since the packs' row already says why.
+ */
+export function runtimeView(status: BatteryPacksStatus | null | undefined): RuntimeView | null {
+  const c = status?.paired ? status.combined : null
+  if (!status || !c) return null
+  if (c.charging) return { dot: "busy", text: "Charging" }
+  if (!status.allLive) return { dot: "idle", text: "Waiting for every pack to answer" }
+  if (c.hoursLeft == null) return { dot: "idle", text: "Measuring the power draw…" }
+  const level =
+    c.soc <= BATTERY_CRITICAL_PERCENT ? "err" : c.soc <= BATTERY_LOW_PERCENT ? "warn" : "ok"
+  const draw = c.averageDraw
+  const minutes = c.averageSeconds != null ? formatAge(c.averageSeconds) : null
+  return {
+    dot: level,
+    text:
+      draw != null
+        ? `About ${formatHours(c.hoursLeft)} left · ${draw.toFixed(1)} A average`
+        : `About ${formatHours(c.hoursLeft)} left`,
+    title: minutes ? `Based on the average power draw over the last ${minutes}.` : undefined,
+  }
 }
 
 /** What the find-packs test is doing now. */

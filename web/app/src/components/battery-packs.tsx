@@ -78,7 +78,7 @@ export function BatteryPacksRow({
           finding && "animate-pulse"
         )}
       />
-      <span className="w-12 shrink-0 font-medium text-white/80">Packs</span>
+      <span className="w-16 shrink-0 font-medium text-white/80">Packs</span>
       <span className="min-w-0 flex-1 truncate text-white/75">{packsRowText(status)}</span>
       <BatteryPacksButton
         status={status}

@@ -8,7 +8,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from almond_axol.robot.battery_packs import LoadResponse, LoadTestResult, PackPairing
+from almond_axol.robot.battery_packs import (
+    LoadResponse,
+    LoadTestResult,
+    PackPairing,
+    RuntimeEstimator,
+)
 from almond_axol.robot.litime import PackAdvert, decode_status
 from almond_axol.serve import battery_link as bl
 from tests.test_litime import FRAME_DISCHARGING, FRAME_IDLE
@@ -155,6 +160,19 @@ class BatteryLinkTest(unittest.TestCase):
         link.unpair(OURS)
         self.assertFalse(link.status()["paired"])
         self.assertEqual(json.loads(self.path.read_text())["packs"], [])
+
+    def test_run_time_from_the_average_draw(self) -> None:
+        with patch.object(
+            bl, "RuntimeEstimator", lambda: RuntimeEstimator(min_span_s=0.5)
+        ):
+            link = self._link()
+            link.pair([{"address": OURS}])
+            _wait(lambda: (link.status()["combined"] or {}).get("hoursLeft"), 10.0)
+        combined = link.status()["combined"]
+        self.assertAlmostEqual(combined["averageDraw"], 2.33, places=2)
+        self.assertAlmostEqual(
+            combined["hoursLeft"], round(combined["remainingAh"] / 2.333, 1), places=1
+        )
 
     def test_find_suggests_the_closest_pack_when_nothing_follows(self) -> None:
         with (
