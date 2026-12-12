@@ -439,20 +439,27 @@ describe("TeleopWorkspace", () => {
     const head = { name: "overhead", stream: {} as MediaStream, leftHalf: true }
     fake.feeds = [{ name: "left_arm", stream: {} as MediaStream, leftHalf: false }, head]
     await render({ sceneAvailable: true })
-    const scene = () => fake.viewer?.scene as { live: boolean; liveFeed: unknown }
+    const scene = () => fake.viewer?.scene as { live: boolean; liveFeed: unknown; views: boolean }
     expect(scene().live).toBe(true)
     expect(scene().liveFeed).toBe(head)
+    expect(scene().views).toBe(true)
     await openLayers()
     const chip = button("Live view")!
     expect(chip.getAttribute("aria-pressed")).toBe("true")
     await act(async () => chip.click())
     expect(scene().live).toBe(false)
     expect(localStorage.getItem("axolTeleopShowLive")).toBe("0")
-    // The choice holds on the next visit.
+    const snapshots = button("Snapshots")!
+    expect(snapshots.getAttribute("aria-pressed")).toBe("true")
+    await act(async () => snapshots.click())
+    expect(scene().views).toBe(false)
+    expect(localStorage.getItem("axolTeleopShowSnapshots")).toBe("0")
+    // The choices hold on the next visit.
     act(() => root.unmount())
     root = createRoot(container)
     await render({ sceneAvailable: true })
     expect(scene().live).toBe(false)
+    expect(scene().views).toBe(false)
   })
 
   it("is the plain Jog page on a host without the Teleop page", async () => {

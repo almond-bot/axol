@@ -294,6 +294,8 @@ export interface SceneViewMessage {
   fine?: boolean
   /** Take the live view (`lib/live-view.ts`). */
   live?: boolean
+  /** Take the captured views (`lib/scene-views.ts`). */
+  views?: boolean
 }
 
 /** Cast a ray into the scene (scene frame, metres). */

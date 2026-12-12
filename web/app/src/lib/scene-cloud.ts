@@ -760,3 +760,18 @@ export function ageShade(age: number, floor = AGE_SHADE_FLOOR, fresh = 3, old = 
   const smooth = t * t * (3 - 2 * t)
   return 1 - (1 - floor) * smooth
 }
+
+/**
+ * GLSL: `vec3 ageColor(vec3 rgb, float age, out float shade)`, a color faded
+ * for its age as {@link ageShade} does, and a little greyer. Shared by the
+ * scene's points (`lib/scene-points.ts`) and the captured views
+ * (`lib/view-mesh.ts`).
+ */
+export const AGE_GLSL = /* glsl */ `
+  vec3 ageColor(vec3 rgb, float age, out float shade) {
+    float t = clamp((age - 3.0) / 177.0, 0.0, 1.0);
+    shade = 1.0 - ${(1 - AGE_SHADE_FLOOR).toFixed(4)} * t * t * (3.0 - 2.0 * t);
+    float grey = dot(rgb, vec3(0.299, 0.587, 0.114));
+    return mix(vec3(grey), rgb, 0.3 + 0.7 * shade) * shade;
+  }
+`

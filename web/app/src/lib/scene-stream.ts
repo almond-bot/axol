@@ -12,7 +12,8 @@
  * take the 1 cm cells near the grippers, and whether to take the live view).
  * Calls are cheap: only a real change goes out, at most a few times a second.
  *
- * Live view messages (`lib/live-view.ts`) go into {@link SceneStream.live}.
+ * Live view messages (`lib/live-view.ts`) go into {@link SceneStream.live},
+ * captured views (`lib/scene-views.ts`) into {@link SceneStream.views}.
  *
  * A host without the scene socket (an older one, or one with no depth
  * camera) refuses the connection. After two refusals in a row the link
@@ -22,6 +23,7 @@ import { useEffect, useMemo, useSyncExternalStore } from "react"
 import { wsBaseUrl } from "@/lib/supervisor"
 import { PANEL_POINT_BUDGET, SceneCloud } from "@/lib/scene-cloud"
 import { LiveView } from "@/lib/live-view"
+import { CapturedViews, viewMessageKind } from "@/lib/scene-views"
 import {
   cameraDown,
   isSceneChunk,
@@ -50,6 +52,8 @@ export interface SceneView {
   fine: boolean
   /** Take the live view: the head camera's newest depth frame. */
   live?: boolean
+  /** Take the captured views: camera-quality keyframes from the depth cameras. */
+  views?: boolean
 }
 
 /** The least time between two view messages (ms). */
@@ -79,6 +83,7 @@ export interface SceneStreamOptions {
   /** Opens a socket (tests pass a fake). */
   open?: (url: string) => SocketLike
   live?: LiveView
+  views?: CapturedViews
   now?: () => number
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (handle: unknown) => void
@@ -94,6 +99,8 @@ export class SceneStream {
   camerasVersion = 0
   /** The newest live view setup and frame. */
   readonly live: LiveView
+  /** The captured views. */
+  readonly views: CapturedViews
 
   private snapshot: SceneSnapshot = { link: "off", status: null }
   private listeners = new Set<() => void>()
@@ -118,6 +125,7 @@ export class SceneStream {
     this.url = options.url
     this.cloud = options.cloud
     this.live = options.live ?? new LiveView()
+    this.views = options.views ?? new CapturedViews()
     this.openSocket = options.open ?? ((url) => new WebSocket(url) as SocketLike)
     this.now = options.now ?? (() => performance.now())
     this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
@@ -162,6 +170,7 @@ export class SceneStream {
     this.camerasVersion += 1
     this.cloud.dispose()
     this.live.clear()
+    this.views.clear()
     this.publish({ link: "off", status: null })
   }
 
@@ -242,6 +251,7 @@ export class SceneStream {
       sent.budget === want.budget &&
       sent.fine === want.fine &&
       Boolean(sent.live) === Boolean(want.live) &&
+      Boolean(sent.views) === Boolean(want.views) &&
       Math.hypot(
         sent.focus[0] - want.focus[0],
         sent.focus[1] - want.focus[1],
@@ -265,7 +275,11 @@ export class SceneStream {
       focus: want.focus.map((v) => Math.round(v * 100) / 100) as [number, number, number],
       fine: want.fine,
       live: Boolean(want.live),
+      views: Boolean(want.views),
     }
+    // Turned off, the views are dropped here too; turned on, the server
+    // sends them all again.
+    if (sent && Boolean(sent.views) && !want.views) this.views.clear()
     this.send(message)
     this.sent = { ...want }
     this.sentAt = this.now()
@@ -291,6 +305,8 @@ export class SceneStream {
       this.failures = 0
       this.sent = null
       this.sentAt = -Infinity
+      // The server sends every view again on a new connection.
+      this.views.clear()
       this.publish({ ...this.snapshot, link: "open" })
       this.flushView()
     }
@@ -320,11 +336,13 @@ export class SceneStream {
   private receive(data: unknown) {
     if (data instanceof ArrayBuffer) {
       if (!isSceneChunk(data)) {
-        void this.live.accept(data)
+        if (viewMessageKind(data)) void this.views.accept(data)
+        else void this.live.accept(data)
         return
       }
       const chunk = parseSceneChunk(data)
       if (chunk) {
+        this.views.setEpoch(chunk.epoch)
         this.cloud.apply(chunk, this.snapshot.status?.voxel)
         this.scheduleSettle()
       }

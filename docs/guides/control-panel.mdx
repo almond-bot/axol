@@ -400,6 +400,7 @@ Press **Layers** on the 3D view to turn its layers on and off. The same panel ho
 | **Map** | The lidar map. Build a map as you drive, or find the robot on a saved map. Shown with a lidar. |
 | **Scene** | The 3D scene built from the depth cameras. See [Scene](#scene). |
 | **Live view** | What the head camera sees now, as sharp as its video. Shown while **Scene** is on. See [Live view](#live-view). |
+| **Snapshots** | Sharp still frames from each depth camera, laid over the scene. Shown while **Scene** is on. See [Snapshots](#snapshots). |
 | **View cones** | Where each depth camera looks. Shown while **Scene** is on. |
 
 **Lidar map.** With a [lidar](/hardware-setup/lidar), turn on **Map** to build a map while you drive Jelly. The map draws around the robot, and it is the same map the [Sensors](#sensors) page shows. The **Map**, **Reset map**, **Save map** and **Update map** controls work like they do on Sensors. See [Make a map](/guides/navigation#make-a-map). On a saved map, the **Navigate** tab drives the robot to a point you click or to a saved waypoint.
@@ -429,6 +430,17 @@ The **Scene** line under **Layers** says what the scene is doing, such as how ma
 - Live view needs the head camera's video. Turn on **Stream** for the overhead camera in **Axol settings → Cameras**.
 - Live view hides when the head camera's depth or video stops updating, such as while the head turns quickly.
 - While the head camera or Jelly moves, the colors can slide over the surface by a few centimeters. They settle when the motion stops.
+- Turn it off under **Layers**. The page remembers your choice.
+
+#### Snapshots
+
+**Snapshots** lays still frames from the depth cameras over the scene. Each one keeps the camera's own color and shape, so text, edges and small parts look as sharp as in the camera image. The scene shows where no snapshot covers.
+
+- A depth camera takes a snapshot when it holds still somewhere new. A camera that stays still takes a new one every few seconds.
+- A newer snapshot of the same place replaces the older one. A close-up from a wrist camera stays until a camera sees that place as sharply.
+- Where the cameras see that something has moved, that part of a snapshot hides.
+- **Scene age** applies to snapshots too. **Clear scene** clears them.
+- **Pick on scene** picks on the scene, not on the snapshots.
 - Turn it off under **Layers**. The page remembers your choice.
 
 #### Pick a point on the scene

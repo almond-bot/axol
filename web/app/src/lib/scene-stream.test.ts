@@ -127,7 +127,15 @@ describe("SceneStream", () => {
     stream.setView({ lod: 0, budget: 1000, focus: [0, 0, 0], fine: true })
     sockets[0].open()
     expect(sockets[0].sent).toEqual([
-      { type: "view", lod: 0, budget: 1000, focus: [0, 0, 0], fine: true, live: false },
+      {
+        type: "view",
+        lod: 0,
+        budget: 1000,
+        focus: [0, 0, 0],
+        fine: true,
+        live: false,
+        views: false,
+      },
     ])
     // A small move of the focus is not worth a message.
     stream.setView({ lod: 0, budget: 1000, focus: [0.1, 0, 0], fine: true })
@@ -147,6 +155,7 @@ describe("SceneStream", () => {
       focus: [3, 0, 0],
       fine: true,
       live: false,
+      views: false,
     })
     // Turning the fine level off is a change of its own.
     stream.setView({ lod: 0, budget: 1000, focus: [3, 0, 0], fine: false })
@@ -177,6 +186,42 @@ describe("SceneStream", () => {
     stream.live.frame = {} as never
     stream.stop()
     expect(stream.live.frame).toBeNull()
+  })
+
+  it("asks for the snapshots, hands their messages over, and drops them when off", async () => {
+    const { stream, sockets, advance } = harness()
+    const taken: ArrayBuffer[] = []
+    stream.views.accept = async (buf: ArrayBuffer) => {
+      taken.push(buf)
+    }
+    let cleared = 0
+    const clear = stream.views.clear.bind(stream.views)
+    stream.views.clear = () => {
+      cleared++
+      clear()
+    }
+    stream.start()
+    sockets[0].open()
+    const base = { lod: 0 as const, budget: 1000, focus: [0, 0, 0] as [number, number, number] }
+    stream.setView({ ...base, fine: true, views: true })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ type: "view", views: true })
+    const view = new Uint8Array(140)
+    view.set([0x43, 0x56, 0x57, 0x31]) // CVW1
+    const update = new Uint8Array(20)
+    update.set([0x43, 0x56, 0x55, 0x31]) // CVU1
+    sockets[0].message(view.buffer)
+    sockets[0].message(update.buffer)
+    expect(taken).toHaveLength(2)
+    // The chunks' epoch reaches the views.
+    sockets[0].message(chunkBuffer(5, 3))
+    expect(stream.views.epoch).toBe(5)
+    // Turned off, the views go at once.
+    const before = cleared
+    stream.setView({ ...base, fine: true, views: false })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ views: false })
+    expect(cleared).toBe(before + 1)
   })
 
   it("answers picks by sequence number, and gives up after a while", async () => {

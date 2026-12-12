@@ -369,6 +369,8 @@ export interface TeleopScene {
   live: boolean
   /** The head camera's feed (null without video). */
   liveFeed: Feed | null
+  /** Draw the snapshots: still frames from the depth cameras. */
+  views?: boolean
   /** A click on the view picks a point on the scene. */
   picking: boolean
   marker: ScenePick | null
@@ -1217,6 +1219,7 @@ function SceneOverlay({
       frusta={scene.frusta}
       live={scene.live}
       liveFeed={scene.liveFeed}
+      views={scene.views}
       picking={scene.picking}
       marker={scene.marker}
       onPick={scene.onPick}

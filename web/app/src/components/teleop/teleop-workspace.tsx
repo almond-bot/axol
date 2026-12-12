@@ -206,6 +206,7 @@ const SCENE_KEY = "axolTeleopShowScene"
 const SCENE_AGE_KEY = "axolTeleopSceneAge"
 const FRUSTA_KEY = "axolTeleopShowFrusta"
 const LIVE_KEY = "axolTeleopShowLive"
+const SNAPSHOTS_KEY = "axolTeleopShowSnapshots"
 const HANDLES_KEY = "axolTeleopGizmoHandles"
 const PICK_KEY = "axolTeleopPick"
 
@@ -834,6 +835,7 @@ export default function TeleopWorkspace({
   const [sceneAge, setSceneAge] = useState<SceneAge>(loadSceneAge)
   const [frustaOn, setFrustaOn] = useState(() => loadFlag(FRUSTA_KEY, true))
   const [liveOn, setLiveOn] = useState(() => loadFlag(LIVE_KEY, true))
+  const [snapshotsOn, setSnapshotsOn] = useState(() => loadFlag(SNAPSHOTS_KEY, true))
   const sceneWanted = headsetSupported && sceneAvailable && sceneOn
   const scene = useSceneStream(sceneWanted)
   const sceneFrame = scene.status?.frame ?? "base"
@@ -1343,6 +1345,7 @@ export default function TeleopWorkspace({
         frusta: frustaOn,
         live: liveOn,
         liveFeed: headFeed,
+        views: snapshotsOn,
         picking: scenePicking,
         marker: shownPick,
         onPick: onScenePick,
@@ -1461,6 +1464,17 @@ export default function TeleopWorkspace({
                   saveSetting(LIVE_KEY, on ? "1" : "0")
                 }}
                 title="What the head camera sees now, as sharp as its video"
+              />
+            )}
+            {sceneOn && (
+              <LayerChip
+                label="Snapshots"
+                on={snapshotsOn}
+                onChange={(on) => {
+                  setSnapshotsOn(on)
+                  saveSetting(SNAPSHOTS_KEY, on ? "1" : "0")
+                }}
+                title="Sharp still frames from each depth camera, laid over the scene"
               />
             )}
             {sceneOn && (

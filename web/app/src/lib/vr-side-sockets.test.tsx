@@ -216,6 +216,8 @@ describe("useVrSideSockets", () => {
       focus: [1, 0, 0],
       fine: true,
       live: false,
+      // The headset doesn't take the snapshots.
+      views: false,
     })
     act(() =>
       scene.onmessage!({

@@ -23,6 +23,12 @@
  * as a surface colored from the head camera's video (`lib/live-mesh.ts`),
  * from the feed the camera panels already play. It hides while its depth
  * or video is older than half a second. Picking still uses the points.
+ *
+ * **Snapshots** draws the captured views (`lib/view-mesh.ts`): still frames
+ * from the depth cameras, each a surface in its camera's own color. Where a
+ * snapshot shows a surface, the points under it hide. **Scene age** hides
+ * the parts of a snapshot older than its limit, like the points. Picking
+ * still uses the points.
  */
 import { useEffect, useMemo, useRef, useState } from "react"
 import { invalidate, useFrame, useThree } from "@react-three/fiber"
@@ -47,6 +53,8 @@ import type { Feed } from "@/lib/camera-feeds"
 import { LiveMesh, liveHideUniforms, type LiveHideUniforms } from "@/lib/live-mesh"
 import { LIVE_STALE_MS, type LiveView } from "@/lib/live-view"
 import { ScenePointsGpu } from "@/lib/scene-points"
+import { ViewMeshes, viewHideUniforms, type ViewHideUniforms } from "@/lib/view-mesh"
+import type { CapturedViews } from "@/lib/scene-views"
 import { DepthShading } from "@/lib/depth-shading"
 import { estimateNormal, relativePose12 } from "@/lib/grasp"
 import type { Vec3 } from "@/lib/jog"
@@ -76,12 +84,14 @@ function ScenePoints({
   cloud,
   age,
   hide,
+  viewHide,
 }: {
   cloud: SceneCloud
   age: SceneAge
   hide: LiveHideUniforms
+  viewHide: ViewHideUniforms
 }) {
-  const gpu = useMemo(() => new ScenePointsGpu(cloud, hide), [cloud, hide])
+  const gpu = useMemo(() => new ScenePointsGpu(cloud, hide, viewHide), [cloud, hide, viewHide])
   useEffect(() => () => gpu.dispose(), [gpu])
   useEffect(() => cloud.subscribe(() => invalidate()), [cloud])
   useEffect(() => {
@@ -264,6 +274,36 @@ function LiveLayer({
     mesh.show(source !== null && source.fresh(now) && live.fresh(now))
   })
   return <primitive object={mesh.mesh} />
+}
+
+/** The captured views: still frames from the depth cameras, as surfaces. */
+function ViewLayer({
+  cloud,
+  views,
+  age,
+  hide,
+}: {
+  cloud: SceneCloud
+  views: CapturedViews
+  age: SceneAge
+  hide: ViewHideUniforms
+}) {
+  const gl = useThree((three) => three.gl)
+  const meshes = useMemo(
+    () =>
+      new ViewMeshes(hide, {
+        anisotropy: Math.min(8, gl.capabilities.getMaxAnisotropy()),
+        onReady: () => invalidate(),
+      }),
+    [hide, gl]
+  )
+  useEffect(() => () => meshes.dispose(), [meshes])
+  useEffect(() => views.subscribe(() => invalidate()), [views])
+  useFrame(() => {
+    meshes.sync(views)
+    meshes.setClock(cloud.sessionNow(), SCENE_AGE_LIMIT[age])
+  })
+  return <primitive object={meshes.group} />
 }
 
 /** Each depth camera's view as a small wireframe cone, from the server's 2 Hz poses. */
@@ -461,11 +501,13 @@ function ViewReporter({
   stream,
   frame,
   live,
+  views,
 }: {
   cloud: SceneCloud
   stream: SceneStream
   frame: React.RefObject<Group | null>
   live: boolean
+  views: boolean
 }) {
   const s = useMemo(() => ({ target: new Vector3(), inv: new Matrix4() }), [])
   useFrame((three) => {
@@ -482,6 +524,7 @@ function ViewReporter({
       focus: [s.target.x, s.target.y, s.target.z],
       fine: !far,
       live,
+      views,
     })
   })
   return null
@@ -495,6 +538,7 @@ export function SceneLayer({
   frusta,
   live,
   liveFeed,
+  views = false,
   picking,
   marker,
   onPick,
@@ -509,6 +553,8 @@ export function SceneLayer({
   live: boolean
   /** The head camera's feed, which colors the live view. */
   liveFeed: Feed | null
+  /** Draw the snapshots: still frames from the depth cameras. */
+  views?: boolean
   /** A click on the view picks a point on the scene. */
   picking: boolean
   /** The pick to show, once the page has it. */
@@ -526,14 +572,23 @@ export function SceneLayer({
   const shown = pending ?? marker
   // Shared by the points and the live view: the points hide under it.
   const hide = useMemo(() => liveHideUniforms(), [])
+  // Shared by the points and the snapshots: the points hide under them.
+  const viewHide = useMemo(() => viewHideUniforms(), [])
   return (
     <group ref={frame}>
       <DepthShade />
-      <ScenePoints cloud={cloud} age={age} hide={hide} />
+      <ScenePoints cloud={cloud} age={age} hide={hide} viewHide={viewHide} />
+      {views && <ViewLayer cloud={cloud} views={stream.views} age={age} hide={viewHide} />}
       {live && liveFeed && <LiveLayer live={stream.live} feed={liveFeed} hide={hide} />}
       {frusta && <CameraFrusta stream={stream} />}
       {shown && <PickMarker pick={shown} />}
-      <ViewReporter cloud={cloud} stream={stream} frame={frame} live={live && liveFeed !== null} />
+      <ViewReporter
+        cloud={cloud}
+        stream={stream}
+        frame={frame}
+        live={live && liveFeed !== null}
+        views={views}
+      />
       {picking && (
         <ScenePicker
           cloud={cloud}

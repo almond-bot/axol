@@ -18,6 +18,13 @@
  * `DEPTH_SHADE_MIN_STEP` of the distance don't count: the scene's splats
  * each sit at one depth, so neighbouring splats of one surface differ by up
  * to a cell, and shading those would outline every splat.
+ *
+ * Captured views (`lib/view-mesh.ts`) are camera images: their own edges
+ * and texture already show the shape, and the full shade on their depth
+ * noise reads as a cartoon. While the depth pass draws, {@link SHADE_PASS}
+ * is 1 and they write alpha 0; the shade on those pixels is
+ * `DEPTH_SHADE_SOFT` as strong and ignores steps under
+ * `DEPTH_SHADE_SOFT_MIN_STEP`.
  */
 import {
   BufferGeometry,
@@ -49,6 +56,17 @@ export const DEPTH_SHADE_MIN_STEP = 0.03
 export const DEPTH_SHADE_RADIUS = 1.6
 /** The darkest a pixel gets, so dark outlines never hide the color under them. */
 export const DEPTH_SHADE_FLOOR = 0.25
+/** How strong the shade is on a captured view's pixels, as a share of the full shade. */
+export const DEPTH_SHADE_SOFT = 0.35
+/** On a captured view's pixels, steps smaller than this fraction of the view distance don't shade. */
+export const DEPTH_SHADE_SOFT_MIN_STEP = 0.06
+
+/**
+ * 1 while the depth shading pass draws the scene, else 0. Shared as a
+ * uniform by the materials that want a lighter shade (they write alpha 0
+ * while it is 1).
+ */
+export const SHADE_PASS = { value: 0 }
 
 /**
  * The shade of a pixel at view distance `z` (m) with neighbours at
@@ -76,6 +94,9 @@ const vertexShader = /* glsl */ `
 
 const fragmentShader = /* glsl */ `
   uniform sampler2D uDepth;
+  uniform sampler2D uColor;
+  uniform float uSoft;
+  uniform float uSoftMinStep;
   uniform vec2 uTexel;
   uniform float uNear;
   uniform float uFar;
@@ -100,12 +121,16 @@ const fragmentShader = /* glsl */ `
       vec2(1.0, 0.0), vec2(0.7071, 0.7071), vec2(0.0, 1.0), vec2(-0.7071, 0.7071),
       vec2(-1.0, 0.0), vec2(-0.7071, -0.7071), vec2(0.0, -1.0), vec2(0.7071, -0.7071)
     );
+    // A captured view's pixel (alpha 0 in the depth pass) takes a lighter shade.
+    bool soft = texture(uColor, vUv).a < 0.5;
+    float minStep = soft ? uSoftMinStep : uMinStep;
+    float strength = soft ? uStrength * uSoft : uStrength;
     float sum = 0.0;
     for (int i = 0; i < 8; i++) {
       float n = viewZ(texture(uDepth, vUv + dirs[i] * uRadius * uTexel).r);
-      if (n > 0.0) sum += max(0.0, (z - n) / z - uMinStep);
+      if (n > 0.0) sum += max(0.0, (z - n) / z - minStep);
     }
-    float shade = max(uFloor, exp(-uStrength * sum / 8.0));
+    float shade = max(uFloor, exp(-strength * sum / 8.0));
     if (shade > 0.995) discard;
     outColor = vec4(vec3(shade), 1.0);
   }
@@ -153,6 +178,9 @@ export class DepthShading {
       blendDst: SrcColorFactor,
       uniforms: {
         uDepth: { value: depthTexture },
+        uColor: { value: this.target.texture },
+        uSoft: { value: DEPTH_SHADE_SOFT },
+        uSoftMinStep: { value: DEPTH_SHADE_SOFT_MIN_STEP },
         uTexel: { value: new Vector2(1, 1) },
         uNear: { value: 0.1 },
         uFar: { value: 100 },
@@ -186,7 +214,12 @@ export class DepthShading {
     const autoClear = renderer.autoClear
     renderer.setRenderTarget(this.target)
     renderer.autoClear = true
-    renderer.render(scene, camera)
+    SHADE_PASS.value = 1
+    try {
+      renderer.render(scene, camera)
+    } finally {
+      SHADE_PASS.value = 0
+    }
     renderer.setRenderTarget(out)
     renderer.autoClear = false
     renderer.render(this.quadScene, this.quadCamera)
