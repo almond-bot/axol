@@ -5,8 +5,9 @@ What ``axol teleop --sim`` sets up for the 3D scene (``cli/teleop.py``'s
 one room) is served through the real lidar and scene hubs and their sockets,
 with the scene worker in a thread. The checks are the ones an operator relies
 on: the fused scene lands on the room's real surfaces, so it lines up with the
-lidar map; a pick on the table hits it; a path preview plans on a saved map;
-and stopping Teleop drops the scene and the simulated lidar.
+lidar map; a pick on the table hits it; arm plans to the table go around its
+edge; a path preview plans on a saved map; and stopping Teleop drops the
+scene and the simulated lidar.
 
 No sockets are bound (the app runs in a TestClient), so this can run in
 parallel with anything.
@@ -162,6 +163,52 @@ def _read(ws: Any, until: Callable[[Any], bool], timeout: float) -> Any:
     raise AssertionError("timed out waiting for a message")
 
 
+def _check_arm_plans_avoid_the_scene(scene: SceneHub) -> None:
+    """The Teleop page's arm plans keep clear of the live scene. A pick's two
+    poses on the table (the gripper pointing down, 10 cm above a point and
+    on it), planned from the arms' pose (every joint at zero, under the
+    table top), go around the table edge and arrive, where the same plans
+    without the scene go through it."""
+    from almond_axol.kinematics.arm_ik import OBSTACLE_MARGIN_M
+
+    obstacles = scene.obstacles()
+    assert obstacles is not None and len(obstacles) > 500
+    planner = teleop_cli._page_planner(_CFG)()  # noqa: SLF001
+    kin = planner._kin  # noqa: SLF001
+    q = np.zeros(14, np.float32)
+    # Pointing down (tip +Z up), turned like the gripper is now.
+    x = planner.tips(q)[0][1][:, 0].astype(np.float64)
+    x[2] = 0.0
+    x /= np.linalg.norm(x)
+    down = np.column_stack([x, np.cross([0.0, 0.0, 1.0], x), [0.0, 0.0, 1.0]])
+    # The table top in the torso frame: the most cells at one height, above
+    # the floor (which is far below the torso).
+    points = obstacles.points
+    above = points[points[:, 2] > -0.3, 2]
+    heights, counts = np.unique(np.round(above, 2), return_counts=True)
+    top = points[np.abs(points[:, 2] - heights[np.argmax(counts)]) < 0.015]
+    point = top[np.argmin(np.linalg.norm(top[:, :2] - (0.5, 0.1), axis=1))]
+    for goal in (point + (0.0, 0.0, 0.1), point):
+        target = (goal.astype(np.float32), down.astype(np.float32))
+        kw: dict[str, Any] = {"speed": 0.6, "rate": 125.0, "min_duration": 1.0}
+        free = planner.plan(q, "left", target, **kw)
+        plan = planner.plan(q, "left", target, obstacles=obstacles, **kw)
+        prepared = planner.obstacles_for(obstacles, q, [target])
+        gaps = [kin.obstacle_clearance(w, prepared, "left") for w in plan.trajectory]
+        free_gaps = [
+            kin.obstacle_clearance(w, prepared, "left") for w in free.trajectory
+        ]
+        move = plan.moves["left"]
+        assert free.moves["left"].solution.reached, goal
+        assert min(free_gaps) < 0.0, (goal, min(free_gaps))
+        assert plan.avoided
+        assert move.solution.reached and not move.blocked, (
+            goal,
+            move.solution.position_error,
+        )
+        assert min(gaps) > OBSTACLE_MARGIN_M - 2e-3, (goal, min(gaps))
+
+
 def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
     sim_teleop: tuple[TestClient, SceneHub, LidarHub],
 ) -> None:
@@ -236,6 +283,8 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         poser = RobotPoser.from_urdf(teleop_cli._session_urdf(_CFG))  # noqa: SLF001
         expected = poser.base_from("root", lift_raised=1.0)
         assert np.allclose(np.linalg.inv(T), expected, atol=0.02)
+
+        _check_arm_plans_avoid_the_scene(scene)
 
     # The lidar map is in the same frame: its walls are the room's walls.
     with client.websocket_connect("/api/lidar/ws?map=1&points=2000") as ws:

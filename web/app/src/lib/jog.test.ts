@@ -251,6 +251,15 @@ describe("PreviewQueue", () => {
     expect(queue.next(30)).toBeNull()
   })
 
+  it("asks to plan through the 3D scene only when told to", () => {
+    const queue = new PreviewQueue(1000)
+    queue.request("left", pose(1))
+    expect(queue.next(0)).not.toHaveProperty("avoidScene")
+    queue.answer(1)
+    queue.request("left", pose(2), { avoidScene: false })
+    expect(queue.next(10)).toMatchObject({ seq: 2, avoidScene: false })
+  })
+
   it("gives up on a lost answer after the timeout, and on a dropped link", () => {
     const queue = new PreviewQueue(100)
     queue.request("right", pose(1))
@@ -501,6 +510,11 @@ describe("jog API client", () => {
     const right = { position: [0.1, -0.2, 0.3] as Vec3, quaternion: [0, 0, 0, 1] as Quat }
     await planJogMoves({ left, right })
     expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ targets: { left, right } })
+    await planJogMoves({ left }, { avoidScene: false })
+    expect(JSON.parse(String(calls[1][1]?.body))).toEqual({
+      targets: { left },
+      avoidScene: false,
+    })
   })
 })
 

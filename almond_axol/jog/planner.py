@@ -6,6 +6,11 @@ arm, NumPy, about a millisecond), so the result is the reachable pose
 closest to the target, then plans a joint-space path to it that keeps the
 arms clear of the body and of each other. The other arm stays where it is.
 
+Given :class:`~almond_axol.kinematics.arm_ik.Obstacles` (the 3D scene's
+occupied cells), IK and the path also keep the arms clear of them, except
+right around each target, so a gripper can still reach a point on a
+surface. A move the obstacles stop short says so (``ArmMove.blocked``).
+
 Poses are in the torso frame IK uses (+x forward, +y left, +z up, the URDF's
 ``root`` link), at the gripper tips (:data:`~almond_axol.constants.GRIPPER_TIP_OFFSET`
 out from the mount).
@@ -14,12 +19,14 @@ out from the mount).
 from __future__ import annotations
 
 import itertools
+import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
 
-from ..kinematics.arm_ik import ArmKinematics, rotation_angle
+from ..kinematics.arm_ik import ArmKinematics, Obstacles, rotation_angle
 
 Arm = Literal["left", "right"]
 Pose = tuple[np.ndarray, np.ndarray]
@@ -29,6 +36,22 @@ REACH_POS_TOLERANCE_M = 2e-3
 REACH_ORI_TOLERANCE_RAD = np.radians(2.0)
 # Path preview resolution: tip positions sampled along the trajectory.
 _PATH_POINTS = 48
+# A move counts as blocked by obstacles when, without them, it would end at
+# least this much closer to its target (IkSolution.score, metres).
+_BLOCKED_SCORE = 5e-3
+# A route's straight segments are checked against obstacles this often
+# (radians of the joint that moves most), before its path is built.
+_CHECK_STEP_RAD = 0.03
+# Going up over obstacles: the tips pass this high above the highest one
+# within _DETOUR_CORRIDOR_M of the line from each tip to its target, seen
+# from above (each height in turn), rising first where they are or this
+# share of the way along.
+_DETOUR_RISES_M = (0.08, 0.12, 0.2)
+_DETOUR_CORRIDOR_M = 0.15
+_DETOUR_SHARES = (0.25, 0.0)
+# A path that avoids obstacles is built at 1/_BUILD_EVERY of the rate (it
+# checks every waypoint), then filled in.
+_BUILD_EVERY = 4
 
 _plan_ids = itertools.count(1)
 
@@ -67,6 +90,8 @@ class ArmMove:
     target: Pose
     solution: IkSolution
     path: list[np.ndarray]
+    blocked: bool = False
+    """Obstacles stopped this arm short of where it could otherwise reach."""
 
 
 @dataclass
@@ -79,6 +104,8 @@ class JogPlan:
     trajectory: list[np.ndarray]
     rate: float
     id: int = field(default_factory=lambda: next(_plan_ids))
+    avoided: bool = False
+    """Whether the plan kept clear of obstacles (some were within reach)."""
 
     @property
     def arm(self) -> str:
@@ -155,6 +182,7 @@ class JogPlanner:
         *,
         seed: np.ndarray | None = None,
         grip: tuple[float, float] | None = None,
+        obstacles: Obstacles | None = None,
     ) -> IkSolution:
         """Closest reachable configuration putting ``arm``'s tip at ``target``.
 
@@ -164,6 +192,9 @@ class JogPlanner:
         ``q_now``, and the closer one wins. The other arm stays at ``q_now``.
         ``lift_raised`` and ``grip`` place the lift and the fingers for the
         clearance checks (see :class:`~almond_axol.kinematics.arm_ik.ArmKinematics`).
+        ``obstacles`` (from :meth:`obstacles_for`) keeps every step clear of
+        them too: the arm then slides around them from where it starts, or
+        stops against them (see :meth:`solve_clear`).
         """
         kin = self._kin
         kin.set_lift(lift_raised)
@@ -180,7 +211,7 @@ class JogPlanner:
             starts.insert(0, start)
         best: IkSolution | None = None
         for start in starts:
-            result = kin.solve(start, arm, (position, rotation))
+            result = kin.solve(start, arm, (position, rotation), obstacles=obstacles)
             solution = IkSolution(
                 q=result.q,
                 tip=result.tip,
@@ -194,6 +225,67 @@ class JogPlanner:
         assert best is not None
         return best
 
+    def solve_clear(
+        self,
+        q_now: np.ndarray,
+        arm: Arm,
+        target: Pose,
+        lift_raised: float | None = None,
+        *,
+        seed: np.ndarray | None = None,
+        grip: tuple[float, float] | None = None,
+        obstacles: Obstacles | None = None,
+    ) -> tuple[IkSolution, IkSolution]:
+        """The closest configuration to ``target`` that keeps clear of
+        ``obstacles`` (from :meth:`obstacles_for`), and the closest without
+        them.
+
+        The pose IK finds without obstacles is kept when it is clear of them
+        (the path then finds a way there). Otherwise IK runs again with them,
+        from where the arm is (not from ``seed``: IK with obstacles lets a
+        start already inside them stay there): it stops where they block it.
+        The two are the same object when ``obstacles`` changed nothing.
+        """
+        free = self.solve(q_now, arm, target, lift_raised, seed=seed, grip=grip)
+        if obstacles is None or self._kin.keeps_clear(q_now, free.q, obstacles):
+            return free, free
+        clear = self.solve(
+            q_now, arm, target, lift_raised, grip=grip, obstacles=obstacles
+        )
+        return clear, free
+
+    def obstacles_for(
+        self,
+        obstacles: Obstacles | None,
+        q_now: np.ndarray,
+        targets: list[Pose],
+        lift_raised: float | None = None,
+        *,
+        grip: tuple[float, float] | None = None,
+    ) -> Obstacles | None:
+        """``obstacles`` ready for a move from ``q_now`` to ``targets``: those
+        either arm can come near, without the robot's own ghost or the points
+        right around each target (see
+        :meth:`~almond_axol.kinematics.arm_ik.ArmKinematics.scene_obstacles`).
+        None when none is left."""
+        if obstacles is None:
+            return None
+        kin = self._kin
+        kin.set_lift(lift_raised)
+        if grip is not None:
+            kin.set_gripper(*grip)
+        return kin.scene_obstacles(
+            obstacles,
+            np.asarray(q_now, dtype=np.float64),
+            [np.asarray(t[0], dtype=np.float64) for t in targets],
+        )
+
+    @staticmethod
+    def blocked(reached: IkSolution, free: IkSolution) -> bool:
+        """Whether obstacles stopped a move at ``reached`` clearly short of
+        ``free``, where it would end without them."""
+        return not reached.reached and free.score < reached.score - _BLOCKED_SCORE
+
     def joint_trajectory(
         self,
         q_from: np.ndarray,
@@ -202,18 +294,20 @@ class JogPlanner:
         speed: float,
         rate: float,
         min_duration: float,
+        obstacles: Obstacles | None = None,
     ) -> list[np.ndarray]:
         """Joint-space trajectory between two configurations at ``rate`` Hz.
 
         A smoothstep whose worst joint averages ``speed`` (peak ``1.5 *
         speed``), at least ``min_duration`` long, kept clear of the body and
-        the other arm (see :meth:`ArmKinematics.path`).
+        the other arm, and of ``obstacles`` when given (see
+        :meth:`ArmKinematics.path`).
         """
         q_from = np.asarray(q_from, dtype=np.float64)
         q_to = np.asarray(q_to, dtype=np.float64)
         distance = float(np.max(np.abs(q_to - q_from))) if q_from.size else 0.0
         steps = max(2, round(max(distance / speed, min_duration) * rate))
-        return self._kin.path(q_from, q_to, steps)
+        return self._kin.path(q_from, q_to, steps, obstacles=obstacles)
 
     def plan(
         self,
@@ -227,6 +321,7 @@ class JogPlanner:
         lift_raised: float | None = None,
         seed: np.ndarray | None = None,
         grip: tuple[float, float] | None = None,
+        obstacles: Obstacles | None = None,
     ) -> JogPlan:
         """IK to the closest pose, then a collision-aware trajectory to it."""
         return self.plan_arms(
@@ -238,6 +333,7 @@ class JogPlanner:
             lift_raised=lift_raised,
             seeds={arm: seed},
             grip=grip,
+            obstacles=obstacles,
         )
 
     def plan_arms(
@@ -251,43 +347,64 @@ class JogPlanner:
         lift_raised: float | None = None,
         seeds: dict[Arm, np.ndarray | None] | None = None,
         grip: tuple[float, float] | None = None,
+        obstacles: Obstacles | None = None,
     ) -> JogPlan:
         """IK for each arm's target, then one collision-aware trajectory
         that moves them together.
 
         The arms are solved in turn, each against the other's solution, so
         the goal pose is clear between them. Joints of an arm without a
-        target hold still.
+        target hold still. With ``obstacles`` (as they are: this prepares
+        them with :meth:`obstacles_for`) the goal and the path keep clear of
+        them too: when the straight path runs into them, the arms go up over
+        them (see :meth:`_detours`). Each arm they stop short is marked
+        ``blocked``.
         """
         if not targets:
             raise ValueError("plan_arms needs at least one target")
         q_now = np.asarray(q_now, dtype=np.float32)
         seeds = seeds or {}
-        goal = q_now.copy()
-        solutions: dict[Arm, IkSolution] = {}
-        poses: dict[Arm, Pose] = {}
-        for arm, target in targets.items():
-            pose = (
+        poses: dict[Arm, Pose] = {
+            arm: (
                 np.asarray(target[0], dtype=np.float32),
                 np.asarray(target[1], dtype=np.float32),
             )
-            solution = self.solve(
-                goal, arm, pose, lift_raised, seed=seeds.get(arm), grip=grip
+            for arm, target in targets.items()
+        }
+        scene = self.obstacles_for(
+            obstacles, q_now, list(poses.values()), lift_raised, grip=grip
+        )
+        goal = q_now.copy()
+        solutions: dict[Arm, IkSolution] = {}
+        free: dict[Arm, IkSolution] = {}
+        for arm, pose in poses.items():
+            solutions[arm], free[arm] = self.solve_clear(
+                goal,
+                arm,
+                pose,
+                lift_raised,
+                seed=seeds.get(arm),
+                grip=grip,
+                obstacles=scene,
             )
             own = self.indices(arm)
-            goal[own] = solution.q[own]
-            solutions[arm] = solution
-            poses[arm] = pose
-        trajectory = self.joint_trajectory(
-            q_now, goal, speed=speed, rate=rate, min_duration=min_duration
+            goal[own] = solutions[arm].q[own]
+        trajectory = self._route(
+            q_now,
+            goal,
+            list(poses),
+            scene,
+            speed=speed,
+            rate=rate,
+            min_duration=min_duration,
         )
         moving = [i for arm in targets for i in self.indices(arm)]
         held = [i for i in range(len(q_now)) if i not in moving]
         for q in trajectory:
             q[held] = q_now[held]
         if float(np.max(np.abs(trajectory[-1] - goal))) > 1e-4:
-            # The path could not clear the body all the way: the move ends
-            # where it stopped, and the plan says so.
+            # The path could not clear the body (or an obstacle) all the
+            # way: the move ends where it stopped, and the plan says so.
             solutions = {
                 arm: self._solution(trajectory[-1], arm, poses[arm]) for arm in targets
             }
@@ -306,9 +423,162 @@ class JogPlanner:
                 target=poses[arm],
                 solution=solutions[arm],
                 path=[t[0 if arm == "left" else 1][0] for t in tips],
+                blocked=scene is not None and self.blocked(solutions[arm], free[arm]),
             )
             for arm in targets
         }
         return JogPlan(
-            moves=moves, q_from=q_now.copy(), trajectory=trajectory, rate=rate
+            moves=moves,
+            q_from=q_now.copy(),
+            trajectory=trajectory,
+            rate=rate,
+            avoided=scene is not None,
         )
+
+    # -- routes around obstacles -------------------------------------------
+
+    def _route(
+        self,
+        q_now: np.ndarray,
+        goal: np.ndarray,
+        arms: list[Arm],
+        scene: Obstacles | None,
+        *,
+        speed: float,
+        rate: float,
+        min_duration: float,
+    ) -> list[np.ndarray]:
+        """The trajectory from ``q_now`` to ``goal``.
+
+        Without obstacles: the straight smoothstep (:meth:`joint_trajectory`).
+        With them, straight there when that line is clear of them (a quick
+        check), else up over them (:meth:`_detours`): the route with the
+        least joint motion whose straight segments are all clear, stopping
+        at each corner. Only the chosen route's path is built, at a lower
+        rate and then filled in. If no route is clear, or its path still
+        stops short, the straight path goes as far as it can.
+        """
+        if scene is None:
+            return self.joint_trajectory(
+                q_now, goal, speed=speed, rate=rate, min_duration=min_duration
+            )
+        kin = self._kin
+        q_now = np.asarray(q_now, dtype=np.float64)
+        goal = np.asarray(goal, dtype=np.float64)
+
+        def build(points: list[np.ndarray]) -> list[np.ndarray]:
+            out: list[np.ndarray] = []
+            start = points[0]
+            for end in points[1:]:
+                coarse = self.joint_trajectory(
+                    start,
+                    end,
+                    speed=speed,
+                    rate=rate / _BUILD_EVERY,
+                    min_duration=min_duration / (len(points) - 1),
+                    obstacles=scene,
+                )
+                out.extend(_fill(start, coarse, _BUILD_EVERY))
+                if float(np.max(np.abs(coarse[-1] - end))) > 1e-4:
+                    break
+                start = end
+            return out
+
+        def arrives(path: list[np.ndarray]) -> bool:
+            return float(np.max(np.abs(path[-1] - goal))) <= 1e-4
+
+        def clear(points: list[np.ndarray]) -> bool:
+            return all(
+                kin.keeps_clear(a, b, scene, step=_CHECK_STEP_RAD)
+                for a, b in zip(points, points[1:])
+            )
+
+        def span(route: list[np.ndarray]) -> float:
+            return sum(float(np.max(np.abs(b - a))) for a, b in zip(route, route[1:]))
+
+        route = [q_now, goal] if clear([q_now, goal]) else None
+        if route is None:
+            for options in self._detours(q_now, goal, arms, scene):
+                route = next((r for r in sorted(options, key=span) if clear(r)), None)
+                if route is not None:
+                    break
+        if route is not None:
+            path = build(route)
+            if arrives(path):
+                return path
+        # Nothing clear: go straight, as far as the obstacles let it.
+        return build([q_now, goal])
+
+    def _detours(
+        self,
+        q_now: np.ndarray,
+        goal: np.ndarray,
+        arms: list[Arm],
+        scene: Obstacles,
+    ) -> Iterator[list[list[np.ndarray]]]:
+        """Routes up over the obstacles between the grippers and their
+        targets, as joint configurations from ``q_now`` to ``goal``.
+
+        Each moving arm's tip passes at a height above the highest obstacle
+        between where it is and its target (seen from above). For each
+        height (:data:`_DETOUR_RISES_M`, lowest first), the options are to
+        rise there above the target and come down to it, or first to rise
+        where the tip is (or a quarter of the way along) and cross over.
+        """
+        kin = self._kin
+        tips = {arm: (kin.tip(q_now, arm), kin.tip(goal, arm)) for arm in arms}
+        tops = {
+            arm: _corridor_top(scene.points, start[0], end[0])
+            for arm, (start, end) in tips.items()
+        }
+        for rise in _DETOUR_RISES_M:
+            above_goal = goal.copy()
+            rises = {share: q_now.copy() for share in _DETOUR_SHARES}
+            for arm in arms:
+                (start_p, _), (end_p, end_r) = tips[arm]
+                height = max(start_p[2], end_p[2], tops[arm] + rise)
+                own = self.indices(arm)
+                # Straight up from the target: a small move, kept clear.
+                over = kin.solve(
+                    above_goal,
+                    arm,
+                    (np.array([end_p[0], end_p[1], height]), end_r),
+                    obstacles=scene,
+                )
+                above_goal[own] = over.q[own]
+                for share, q in rises.items():
+                    xy = start_p[:2] + share * (end_p[:2] - start_p[:2])
+                    up = kin.solve(q, arm, (np.array([*xy, height]), end_r))
+                    q[own] = up.q[own]
+            yield [
+                [q_now, above_goal, goal],
+                *([q_now, q, above_goal, goal] for q in rises.values()),
+            ]
+
+
+def _fill(start: np.ndarray, coarse: list[np.ndarray], every: int) -> list[np.ndarray]:
+    """``coarse`` waypoints (after ``start``) with ``every - 1`` more filled
+    in straight between each pair."""
+    out: list[np.ndarray] = []
+    previous = np.asarray(start, dtype=np.float64)
+    for point in coarse:
+        point64 = np.asarray(point, dtype=np.float64)
+        for k in range(1, every):
+            out.append(
+                (previous + (point64 - previous) * (k / every)).astype(np.float32)
+            )
+        out.append(np.asarray(point, dtype=np.float32))
+        previous = point64
+    return out
+
+
+def _corridor_top(points: np.ndarray, start: np.ndarray, end: np.ndarray) -> float:
+    """The highest of ``points`` within :data:`_DETOUR_CORRIDOR_M` (across)
+    of the line from ``start`` to ``end`` seen from above (-inf for none)."""
+    a = np.asarray(start, dtype=np.float64)[:2]
+    ab = np.asarray(end, dtype=np.float64)[:2] - a
+    rel = points[:, :2] - a
+    t = np.clip((rel * ab).sum(1) / max(float((ab * ab).sum()), 1e-12), 0.0, 1.0)
+    off = rel - t[:, None] * ab
+    near = (off * off).sum(1) <= _DETOUR_CORRIDOR_M**2
+    return float(points[near, 2].max()) if near.any() else -math.inf

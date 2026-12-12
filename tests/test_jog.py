@@ -629,6 +629,39 @@ class JogSessionArmTest(unittest.TestCase):
         # Nothing moved.
         np.testing.assert_allclose(self.session.state()["arms"]["left"], rest_q()[:7])
 
+    def test_plans_and_previews_keep_clear_of_the_scene(self) -> None:
+        from almond_axol.kinematics.arm_ik import Obstacles
+
+        left = self.planner.tips(self.session.current_q())[0]
+        quat = list(Rotation.from_matrix(left[1]).as_quat())
+        # A wall 7 cm in front of the left gripper, and a target behind it.
+        ys = np.arange(left[0][1] - 0.3, left[0][1] + 0.3, 0.02)
+        zs = np.arange(left[0][2] - 0.3, left[0][2] + 0.3, 0.02)
+        gy, gz = np.meshgrid(ys, zs)
+        wall = Obstacles(
+            np.column_stack(
+                [np.full(gy.size, left[0][0] + 0.07), gy.ravel(), gz.ravel()]
+            )
+        )
+        goal = [float(v) for v in left[0] + np.array([0.15, 0.0, 0.1])]
+        # The free preview first: the next one starts from its pose, which
+        # is inside the wall.
+        free = self.session.preview("left", goal, quat)
+        self.assertTrue(free["reachable"])
+        self.assertFalse(free["avoided"] or free["blocked"])
+        held = self.session.preview("left", goal, quat, obstacles=wall)
+        self.assertTrue(held["avoided"])
+        self.assertTrue(held["blocked"])
+        self.assertFalse(held["reachable"])
+        plan = self.session.plan("left", goal, quat, obstacles=wall)
+        self.assertTrue(plan["avoided"])
+        self.assertTrue(plan["arms"]["left"]["blocked"])
+        self.assertFalse(plan["reachable"])
+        plain = self.session.plan("left", goal, quat)
+        self.assertFalse(plain["avoided"])
+        self.assertFalse(plain["arms"]["left"]["blocked"])
+        self.assertTrue(plain["reachable"])
+
     def test_a_plan_running_owns_the_arm(self) -> None:
         left = self.planner.tips(self.session.current_q())[0]
         quat = list(Rotation.from_matrix(left[1]).as_quat())
@@ -1433,10 +1466,15 @@ class _StubSession:
         return {"mode": "sim", "ready": True}
 
     def plan_arms(
-        self, targets: dict[str, Any], grips: dict[str, float] | None = None
+        self,
+        targets: dict[str, Any],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Any = None,
     ) -> dict[str, Any]:
         self.planned = targets
         self.grips = grips
+        self.obstacles = obstacles
         if "right" in targets:
             raise JogError("The arms are still starting.")
         return {"id": 7, "arm": next(iter(targets))}
@@ -1466,12 +1504,18 @@ class _StubSession:
             self.holds.append(("arms", kw["arms"], kw["frame"], kw["speed"]))
 
     def preview(
-        self, arm: str, position: list[float], quaternion: list[float]
+        self,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        *,
+        obstacles: Any = None,
     ) -> dict[str, Any]:
         if arm != "left":
             raise JogError("Choose the left or right arm.")
         time.sleep(0.05)
         self.previews.append(position)
+        self.preview_obstacles = obstacles
         return {"arm": arm, "joints": [0.0] * 7, "reachable": True}
 
     def release(self, source: str = "") -> None:
@@ -1500,6 +1544,46 @@ def test_jog_api_without_a_session(tmp_path: Path) -> None:
         assert client.post("/api/jog/execute", json={"id": 1}).status_code == 409
         assert client.post("/api/jog/cancel").status_code == 409
         assert client.post("/api/jog/rest").status_code == 409
+
+
+def test_jog_api_plans_around_the_scene_unless_asked_not_to(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from almond_axol.serve.scene_link import SceneHub
+
+    stub = _StubSession()
+    scene = object()
+    with (
+        patch("almond_axol.jog.session.active_session", return_value=stub),
+        TestClient(_app(tmp_path)) as client,
+    ):
+        body = {"arm": "left", "position": [0.1, 0.2, 0.3], "quaternion": QUAT}
+        with patch.object(SceneHub, "obstacles", return_value=scene):
+            assert client.post("/api/jog/plan", json=body).status_code == 200
+            assert stub.obstacles is scene
+            off = {**body, "avoidScene": False}
+            assert client.post("/api/jog/plan", json=off).status_code == 200
+            assert stub.obstacles is None
+            with client.websocket_connect("/api/jog/ws") as ws:
+                for seq, avoid in ((1, True), (2, False)):
+                    ws.send_json(
+                        {
+                            "type": "preview",
+                            "seq": seq,
+                            "arm": "left",
+                            "position": [0.1, 0.2, 0.3],
+                            "quaternion": QUAT,
+                            "avoidScene": avoid,
+                        }
+                    )
+                    message = ws.receive_json()
+                    while message["type"] != "preview":
+                        message = ws.receive_json()
+                    assert stub.preview_obstacles is (scene if avoid else None)
+        # A scene that fails to read plans as without one.
+        with patch.object(SceneHub, "obstacles", side_effect=RuntimeError("boom")):
+            assert client.post("/api/jog/plan", json=body).status_code == 200
+            assert stub.obstacles is None
 
 
 def test_jog_api_routes_to_the_session(tmp_path: Path) -> None:

@@ -133,6 +133,15 @@ serialized with the rest by a lock).
 The pick reply's ``T_torso_scene`` comes from ``torso_from_scene`` (a hub
 argument): by default the latest base pose in the feed (for the ``map``
 frame) and the lift height through the robot's URDF.
+
+Arm planning
+────────────
+:meth:`SceneHub.obstacles` hands the Teleop page's arm planner the scene's
+cells within :data:`OBSTACLE_RANGE_M` of the torso, in the torso frame (the
+same ``T_torso_scene`` as picks, so a picked point and the obstacles line
+up), as :class:`~almond_axol.kinematics.arm_ik.Obstacles`. They come from
+the coarse cells the hub holds (the shown, confirmed cells at 2 cm), and the
+snapshot is reused until the scene or the torso pose changes.
 """
 
 from __future__ import annotations
@@ -178,6 +187,9 @@ WORKER_STATUS_PERIOD_S = 0.5
 LINGER_S = 30.0
 # How often to check whether a lidar appeared or went away.
 LIDAR_CHECK_S = 5.0
+# Arm planning keeps clear of the scene's cells this close to the torso (m):
+# past both arms' reach.
+OBSTACLE_RANGE_M = 1.5
 
 # Byte rate each viewer may use, and the burst it may run ahead.
 BYTE_RATE = {"panel": 2_000_000, "vr": 1_000_000}
@@ -672,6 +684,8 @@ class SceneHub:
         # Feed cursor for the running worker (0: everything still in the rings).
         self._cursor = 0
         self._worker_polled = 0.0
+        # The last obstacle snapshot: (revision, epoch, T_torso_scene, value).
+        self._obstacles: tuple[int, int, np.ndarray, Any] | None = None
 
     # -- viewers -----------------------------------------------------------
 
@@ -1036,6 +1050,74 @@ class SceneHub:
                 "normal": [round(float(v), 5) for v in np.asarray(hit.normal)[:3]],
             }
         return {"type": "pick", "hit": hit_json, "T_torso_scene": _pose12(T)}
+
+    def obstacles(self) -> Any:
+        """The scene's cells near the robot for arm planning, or None.
+
+        An :class:`~almond_axol.kinematics.arm_ik.Obstacles` of the cells
+        within :data:`OBSTACLE_RANGE_M` of the torso, in the torso frame.
+        None while the scene isn't running (no viewer, no depth camera) or
+        has no cells there. Thread-safe; cached until the scene or the
+        torso pose changes.
+        """
+        if self._worker is None:
+            return None
+        try:
+            T = np.array(self._torso(self._frame()), np.float64)
+        except Exception:  # noqa: BLE001 - plan without the scene
+            _logger.exception("scene: placing the torso failed")
+            return None
+        with self._lock:
+            rev, epoch = self._rev, self._epoch
+            cached = self._obstacles
+            if (
+                cached is not None
+                and cached[:2] == (rev, epoch)
+                and np.allclose(cached[2], T, atol=1e-4)
+            ):
+                return cached[3]
+            held = [e.lod0 for e in self._chunks.values() if e.lod0 is not None]
+        value = self._build_obstacles(held, T)
+        with self._lock:
+            self._obstacles = (rev, epoch, T, value)
+        return value
+
+    def _build_obstacles(self, held: list[bytes], T: np.ndarray) -> Any:
+        from ..kinematics.arm_ik import Obstacles
+
+        voxel = _number(self._worker_status.get("voxel"), scn.VOXEL)
+        rotation, origin = T[:3, :3], T[:3, 3]
+        # The torso in the scene frame, and the chunks that can hold a cell
+        # within range of it.
+        torso = -rotation.T @ origin
+        size = scn.CHUNK * voxel
+        reach = OBSTACLE_RANGE_M + size * math.sqrt(3.0) / 2.0
+        parts = []
+        for msg in held:
+            head = _header(msg)
+            if head is None or not head[3]:
+                continue
+            centre = (np.asarray(head[1], np.float64) + 0.5) * size
+            if float(np.linalg.norm(centre - torso)) > reach:
+                continue
+            try:
+                parts.append(scn.chunk_points(scn.decode_chunk(msg), voxel))
+            except ValueError:
+                _logger.warning("scene: skipping a malformed chunk for planning")
+        if not parts:
+            return None
+        cells = np.concatenate(parts).astype(np.float64)
+        # Per axis, not a matrix product: nothing wakes the BLAS threads.
+        points = (
+            cells[:, :1] * rotation[:, 0]
+            + cells[:, 1:2] * rotation[:, 1]
+            + cells[:, 2:] * rotation[:, 2]
+            + origin
+        )
+        points = points[(points * points).sum(1) <= OBSTACLE_RANGE_M * OBSTACLE_RANGE_M]
+        if not len(points):
+            return None
+        return Obstacles(points, radius=voxel / 2.0)
 
     def reset(self) -> None:
         """Clear the scene for every viewer."""

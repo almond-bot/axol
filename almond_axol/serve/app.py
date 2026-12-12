@@ -147,12 +147,14 @@ class JogPoseRequest(BaseModel):
 
 class JogPlanRequest(BaseModel):
     """One arm's target (``arm``, ``position``, ``quaternion``), or a target
-    per arm in ``targets`` to move both together."""
+    per arm in ``targets`` to move both together. ``avoidScene`` keeps the
+    arms clear of the 3D scene while it runs."""
 
     arm: Literal["left", "right"] | None = None
     position: list[float] | None = None
     quaternion: list[float] | None = None
     targets: dict[Literal["left", "right"], JogPoseRequest] | None = None
+    avoidScene: bool = True
     # An opening (0 closed to 1 open) per gripper to move to during the move.
     grips: dict[Literal["left", "right"], float] | None = None
 
@@ -3315,6 +3317,18 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             status_code=409,
         )
 
+    def _scene_obstacles(avoid: bool) -> Any:
+        """The 3D scene's cells for an arm plan or preview, or None (not
+        wanted, no scene running, or it failed: plan as without one).
+        Blocking."""
+        if not avoid:
+            return None
+        try:
+            return scene_hub.obstacles()
+        except Exception:  # noqa: BLE001 - plan without the scene
+            _logger.exception("jog: reading the scene for planning failed")
+            return None
+
     @app.get("/api/jog/state")
     async def jog_state() -> dict[str, Any]:
         session = _jog_session()
@@ -3339,8 +3353,13 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 {"error": "Give an arm and its target, or a target per arm."},
                 status_code=422,
             )
+
+        def _plan() -> dict[str, Any]:
+            obstacles = _scene_obstacles(req.avoidScene)
+            return session.plan_arms(targets, req.grips, obstacles=obstacles)
+
         try:
-            return await asyncio.to_thread(session.plan_arms, targets, req.grips)
+            return await asyncio.to_thread(_plan)
         except JogError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
@@ -3402,7 +3421,9 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         "quaternion": q}`` asks for the IK preview of a target; the answer
         comes back as ``{"type": "preview", "seq": n, ...}``. The latest
         request wins: one still waiting when a newer one arrives is dropped,
-        and a ``seq`` no newer than the last is ignored.
+        and a ``seq`` no newer than the last is ignored. Like a plan, a
+        preview keeps the arm clear of the 3D scene unless the request says
+        ``"avoidScene": false``.
         """
         from ..jog.session import JogError
 
@@ -3461,15 +3482,18 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 if request is None or session is None:
                     continue
                 reply: dict[str, Any] = {"type": "preview", "seq": request["seq"]}
-                try:
-                    reply.update(
-                        await asyncio.to_thread(
-                            session.preview,
-                            request.get("arm"),
-                            request.get("position") or [],
-                            request.get("quaternion") or [],
-                        )
+
+                def _preview(session: Any, request: dict[str, Any]) -> dict[str, Any]:
+                    obstacles = _scene_obstacles(request.get("avoidScene") is not False)
+                    return session.preview(
+                        request.get("arm"),
+                        request.get("position") or [],
+                        request.get("quaternion") or [],
+                        obstacles=obstacles,
                     )
+
+                try:
+                    reply.update(await asyncio.to_thread(_preview, session, request))
                 except (JogError, TypeError) as exc:
                     reply["error"] = str(exc)
                 except Exception:  # noqa: BLE001 - keep the socket's holds alive

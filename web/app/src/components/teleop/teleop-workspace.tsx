@@ -54,6 +54,7 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Select, SelectOption } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
+import { Switch } from "@/components/ui/switch"
 import { LidarControls } from "@/components/lidar/lidar-controls"
 import { MapToolbar } from "@/components/lidar/map-toolbar"
 import { NavControls } from "@/components/lidar/nav-controls"
@@ -234,6 +235,7 @@ function loadPick(): PickSettings {
     return DEFAULT_PICK
   }
 }
+const AVOID_SCENE_KEY = "axolTeleopAvoidScene"
 
 function loadHandles(): GizmoHandles {
   const value = loadSetting(HANDLES_KEY)
@@ -680,6 +682,8 @@ export default function TeleopWorkspace({
   const [driveSpeed, setDriveSpeed] = useState(0.5)
   const [jogFrame, setJogFrame] = useState<JogFrame>("torso")
   const [handles, setHandles] = useState<GizmoHandles>(loadHandles)
+  // Plans and previews keep the arms clear of the 3D scene.
+  const [avoidScene, setAvoidScene] = useState(() => loadFlag(AVOID_SCENE_KEY, true))
   const [jogSpeed, setJogSpeed] = useState(0.5)
   // The epoch each arm's shown preview was asked for.
   const [previewFor, setPreviewFor] = useState<Partial<Record<JogArm, string>>>({})
@@ -909,7 +913,7 @@ export default function TeleopWorkspace({
 
   const askPreview = (side: JogArm, pose: JogPose) => {
     if (!running || !state?.ready) return
-    requestPreview(side, pose)
+    requestPreview(side, pose, { avoidScene })
     setPreviewFor((current) => (current[side] === epoch ? current : { ...current, [side]: epoch }))
   }
   // Move one arm's target (the gizmos move either; the buttons and a
@@ -948,6 +952,17 @@ export default function TeleopWorkspace({
       }
     }
   }
+  // A plan or preview made with the other setting no longer applies.
+  const toggleAvoidScene = (on: boolean) => {
+    setAvoidScene(on)
+    saveSetting(AVOID_SCENE_KEY, on ? "1" : "0")
+    setPlan(null)
+    if (!running || !state?.ready) return
+    for (const side of ["left", "right"] as const) {
+      const pose = editedPoses[side]
+      if (pose) requestPreview(side, pose, { avoidScene: on })
+    }
+  }
   // Back on the grippers: both targets follow them again, jogs included.
   const resetTargets = () => {
     setEdits({ epoch, poses: {} })
@@ -975,7 +990,7 @@ export default function TeleopWorkspace({
   const planMove = () =>
     run("plan", async () => {
       if (!Object.keys(planTargets).length) return
-      setPlan(await planJogMoves(planTargets))
+      setPlan(await planJogMoves(planTargets, { avoidScene }))
     })
   // Plan straight to a picked point, with any other target already moved,
   // opening the gripper on the way. Only the latest pick's plan is shown.
@@ -994,7 +1009,13 @@ export default function TeleopWorkspace({
       pickTimer.current = null
       if (ask !== pickPlans.current) return
       void run("plan", async () => {
-        const next = await planJogMoves({ ...editedPoses, [arm]: pose }, { [arm]: opening })
+        const next = await planJogMoves(
+          { ...editedPoses, [arm]: pose },
+          {
+            avoidScene,
+            grips: { [arm]: opening },
+          }
+        )
         if (ask === pickPlans.current) setPlan(next)
       })
     }
@@ -1054,11 +1075,15 @@ export default function TeleopWorkspace({
   const plannedArms = (["left", "right"] as const).filter((side) => planned_[side])
   const planShort = plannedArms.flatMap((side) => {
     const part = planned_[side]!
-    return part.reachable ? [] : [{ side, error: describePlanError(part) }]
+    return part.reachable
+      ? []
+      : [{ side, error: describePlanError(part), blocked: Boolean(part.blocked) }]
   })
   const previewShort = previewArms.flatMap((side) => {
     const part = shownPreviews[side]!
-    return part.reachable ? [] : [{ side, error: describePlanError(part) }]
+    return part.reachable
+      ? []
+      : [{ side, error: describePlanError(part), blocked: Boolean(part.blocked) }]
   })
   const armName = (side: JogArm) => (side === "left" ? "Left" : "Right")
   const liftState = state?.lift ?? null
@@ -1125,6 +1150,8 @@ export default function TeleopWorkspace({
   const [picked, setPicked] = useState<{ epoch: string; arm: JogArm; hit: ScenePick } | null>(null)
   const [pick, setPick] = useState<PickSettings>(loadPick)
   const sceneShown = sceneWanted && scene.link === "open"
+  // What to do when the scene is in the way (the switch shows with the scene).
+  const blockedHint = sceneShown ? "Move the target, or turn off Avoid scene." : "Move the target."
   const scenePicking = pickOn && sceneShown && shownTab === "arm" && canMoveArm
   const shownPick = picked?.epoch === epoch && picked.arm === arm ? picked.hit : null
   const aimAtPick = (hit: ScenePick, settings: PickSettings = pick, settle = false) => {
@@ -1613,10 +1640,10 @@ export default function TeleopWorkspace({
             ? `Reaches ${plannedArms.length > 1 ? "both targets" : "the target"} in ${plan.duration.toFixed(1)} s`
             : planShort
                 .map(
-                  ({ side, error }) =>
-                    `${plannedArms.length > 1 ? `${armName(side)}: closest` : "Closest"} reachable pose is ${error.mm.toFixed(0)} mm and ${error.degrees.toFixed(0)}° from the target`
+                  ({ side, error, blocked }) =>
+                    `${plannedArms.length > 1 ? `${armName(side)}: closest` : "Closest"} ${blocked ? "pose clear of the scene" : "reachable pose"} is ${error.mm.toFixed(0)} mm and ${error.degrees.toFixed(0)}° from the target`
                 )
-                .join(". ")}
+                .join(". ") + (planShort.some((p) => p.blocked) ? `. ${blockedHint}` : "")}
         </span>
       )}
       {!plan && previewArms.length > 0 && (
@@ -1633,10 +1660,10 @@ export default function TeleopWorkspace({
               : "Preview: the gripper reaches the target"
             : previewShort
                 .map(
-                  ({ side, error }) =>
-                    `Preview${previewArms.length > 1 ? ` (${side})` : ""}: closest pose is ${error.mm.toFixed(0)} mm and ${error.degrees.toFixed(0)}° away`
+                  ({ side, error, blocked }) =>
+                    `Preview${previewArms.length > 1 ? ` (${side})` : ""}: closest ${blocked ? "pose clear of the scene" : "pose"} is ${error.mm.toFixed(0)} mm and ${error.degrees.toFixed(0)}° away`
                 )
-                .join(". ")}
+                .join(". ") + (previewShort.some((p) => p.blocked) ? `. ${blockedHint}` : "")}
         </span>
       )}
     </div>
@@ -2115,6 +2142,17 @@ export default function TeleopWorkspace({
                             onChange={(v) => changePick({ openPct: v }, true)}
                           />
                         </div>
+                        <label
+                          className="flex items-center justify-between text-xs text-white/55"
+                          title="Plans keep the arms clear of what the cameras see."
+                        >
+                          Avoid scene
+                          <Switch
+                            aria-label="Avoid scene"
+                            checked={avoidScene}
+                            onChange={toggleAvoidScene}
+                          />
+                        </label>
                       </div>
                     )}
                     <label className="flex items-center justify-between text-xs text-white/55">

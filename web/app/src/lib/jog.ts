@@ -174,6 +174,9 @@ export interface JogArmPlan {
   joints: number[]
   start: number[]
   path: Vec3[]
+  /** The 3D scene kept this arm from reaching a target it could reach
+   * without it. */
+  blocked?: boolean
 }
 
 /** A planned move of one arm or both: each arm's result under `arms`, and
@@ -183,6 +186,8 @@ export interface JogPlan extends JogArmPlan {
   arm: JogArm | "both"
   arms: Partial<Record<JogArm, JogArmPlan>>
   duration: number
+  /** The plan kept the arms clear of the 3D scene. */
+  avoided?: boolean
 }
 
 /** Each arm's part of a plan, from `arms` (or the top level of a plan
@@ -202,6 +207,10 @@ export interface JogPreview {
   positionError: number
   orientationError: number
   joints: number[]
+  /** The pose kept clear of the 3D scene. */
+  avoided?: boolean
+  /** The 3D scene kept the gripper from a target it could reach without it. */
+  blocked?: boolean
 }
 
 /** A held command: normalized base velocity, lift direction and gripper jogs. */
@@ -237,16 +246,29 @@ const post = <T>(path: string, body?: unknown) =>
 
 export const fetchJogState = () => request<JogState>("/api/jog/state")
 
-export const planJogMove = (arm: JogArm, pose: JogPose) =>
-  post<JogPlan>("/api/jog/plan", { arm, position: pose.position, quaternion: pose.quaternion })
+/** How a plan or preview treats the 3D scene: by default the arms keep
+ * clear of it while it runs. */
+export interface JogPlanOptions {
+  avoidScene?: boolean
+  /** An opening per gripper (0 closed to 1 open) to move to while the move runs. */
+  grips?: Partial<Record<JogArm, number>>
+}
+
+const sceneOption = ({ avoidScene = true }: JogPlanOptions = {}) =>
+  avoidScene ? {} : { avoidScene: false }
+
+export const planJogMove = (arm: JogArm, pose: JogPose, options?: JogPlanOptions) =>
+  post<JogPlan>("/api/jog/plan", {
+    arm,
+    position: pose.position,
+    quaternion: pose.quaternion,
+    ...sceneOption(options),
+  })
 
 /** Plan one move taking each given arm to its target, both together. */
-/** Plan one move to each target. `grips` opens or closes a gripper (0 closed
- * to 1 open) while the move runs. */
-export const planJogMoves = (
-  targets: Partial<Record<JogArm, JogPose>>,
-  grips?: Partial<Record<JogArm, number>>
-) =>
+/** Plan one move to each target. `grips` in the options opens or closes a
+ * gripper (0 closed to 1 open) while the move runs. */
+export const planJogMoves = (targets: Partial<Record<JogArm, JogPose>>, options?: JogPlanOptions) =>
   post<JogPlan>("/api/jog/plan", {
     targets: Object.fromEntries(
       Object.entries(targets).map(([arm, pose]) => [
@@ -254,7 +276,8 @@ export const planJogMoves = (
         { position: pose.position, quaternion: pose.quaternion },
       ])
     ),
-    ...(grips && Object.keys(grips).length ? { grips } : {}),
+    ...sceneOption(options),
+    ...(options?.grips && Object.keys(options.grips).length ? { grips: options.grips } : {}),
   })
 
 /** Move a gripper to an opening, 0 closed to 1 open. */
@@ -540,7 +563,9 @@ export class PreviewQueue {
   private sentAt = 0
   private shown: Record<JogArm, number> = { left: 0, right: 0 }
   private sent = new Map<number, JogArm>()
-  private pending: Partial<Record<JogArm, { seq: number; pose: JogPose }>> = {}
+  private pending: Partial<
+    Record<JogArm, { seq: number; pose: JogPose; options?: JogPlanOptions }>
+  > = {}
 
   private readonly timeoutMs: number
 
@@ -549,9 +574,9 @@ export class PreviewQueue {
   }
 
   /** Queue a target, replacing any not yet sent. */
-  request(arm: JogArm, pose: JogPose) {
+  request(arm: JogArm, pose: JogPose, options?: JogPlanOptions) {
     this.seq += 1
-    this.pending[arm] = { seq: this.seq, pose }
+    this.pending[arm] = { seq: this.seq, pose, options }
   }
 
   /** The preview message to send at time `now` (ms), if one is due. */
@@ -560,12 +585,19 @@ export class PreviewQueue {
     if (!waiting.length) return null
     if (this.inFlight && now - this.sentAt < this.timeoutMs) return null
     const arm = waiting.reduce((a, b) => (this.pending[a]!.seq <= this.pending[b]!.seq ? a : b))
-    const { seq, pose } = this.pending[arm]!
+    const { seq, pose, options } = this.pending[arm]!
     delete this.pending[arm]
     this.inFlight = seq
     this.sentAt = now
     this.sent.set(seq, arm)
-    return { type: "preview", seq, arm, position: pose.position, quaternion: pose.quaternion }
+    return {
+      type: "preview",
+      seq,
+      arm,
+      position: pose.position,
+      quaternion: pose.quaternion,
+      ...sceneOption(options),
+    }
   }
 
   /** An answer arrived; true if it is newer than any shown for its arm, so show it. */
@@ -627,8 +659,8 @@ export function useJogLink(enabled: boolean, holdRef: { current: JogHold }) {
   }, [])
 
   const requestPreview = useCallback(
-    (arm: JogArm, pose: JogPose) => {
-      ;(queueRef.current ??= new PreviewQueue()).request(arm, pose)
+    (arm: JogArm, pose: JogPose, options?: JogPlanOptions) => {
+      ;(queueRef.current ??= new PreviewQueue()).request(arm, pose, options)
       flushPreview()
     },
     [flushPreview]

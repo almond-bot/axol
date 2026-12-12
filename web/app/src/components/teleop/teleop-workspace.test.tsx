@@ -290,6 +290,77 @@ describe("TeleopWorkspace", () => {
     expect(JSON.parse(String(again?.[1]?.body)).grips).toEqual({ left: 1 })
   })
 
+  it("says when the scene blocks a plan, and plans through it with Avoid scene off", async () => {
+    fake.state = liveState({ owner: "page" })
+    fake.scene = {
+      link: "open",
+      status: {
+        type: "status",
+        state: "live",
+        message: null,
+        frame: "base",
+        epoch: 1,
+        mapEpoch: null,
+        voxel: 0.02,
+        fineVoxel: 0.01,
+        chunk: 32,
+        voxels: 2500,
+        memoryMB: 1,
+        pose: { source: "fixed", quality: "ok" },
+        cameras: [],
+        sessionS: 12,
+      },
+    }
+    await render({ sceneAvailable: true })
+    await openLayers()
+    const pose: JogPose = { position: [0.5, 0.1, 0.2], quaternion: [0, 0, 0, 1] }
+    const part = {
+      target: pose,
+      reached: pose,
+      reachable: false,
+      positionError: 0.12,
+      orientationError: 0,
+      joints: [0, 0, 0, 0, 0, 0, 0],
+      start: [0, 0, 0, 0, 0, 0, 0],
+      path: [],
+      blocked: true,
+    }
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<unknown>>(async () => ({
+      ok: true,
+      json: async () => ({
+        id: 9,
+        arm: "left",
+        ...part,
+        arms: { left: part },
+        duration: 2,
+        avoided: true,
+      }),
+    }))
+    vi.stubGlobal("fetch", fetchMock)
+    const moveTarget = fake.viewer?.onTargetChange as (arm: string, pose: JogPose) => void
+    await act(async () => moveTarget("left", pose))
+    await act(async () => button("Plan move")!.click())
+    const bodies = () =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/api/jog/plan"))
+        .map(([, init]) => JSON.parse(String(init?.body)))
+    expect(bodies().at(-1)).not.toHaveProperty("avoidScene")
+    expect(container.textContent).toContain(
+      "Closest pose clear of the scene is 120 mm and 0° from the target. Move the target, or turn off Avoid scene."
+    )
+    const avoid = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Avoid scene"]'
+    )!
+    expect(avoid.getAttribute("aria-checked")).toBe("true")
+    await act(async () => avoid.click())
+    expect(avoid.getAttribute("aria-checked")).toBe("false")
+    expect(localStorage.getItem("axolTeleopAvoidScene")).toBe("0")
+    // The old plan was made with the scene: it is gone.
+    expect(container.textContent).not.toContain("Closest pose clear of the scene")
+    await act(async () => button("Plan move")!.click())
+    expect(bodies().at(-1)).toMatchObject({ avoidScene: false })
+  })
+
   it("draws the live view from the head camera feed, and remembers turning it off", async () => {
     fake.state = liveState({ owner: "page" })
     fake.scene = {

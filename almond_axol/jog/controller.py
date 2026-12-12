@@ -23,6 +23,12 @@ The page reaches the controller from other threads with:
   tip pose, for the page's live ghost of the arm while a target is dragged.
 - **Plans** (:meth:`JogController.plan`): IK to the closest reachable tip pose
   and a trajectory to it. Nothing moves.
+
+Previews and plans take the 3D scene's cells as
+:class:`~almond_axol.kinematics.arm_ik.Obstacles` (``obstacles=``, from
+:meth:`almond_axol.serve.scene_link.SceneHub.obstacles`), so the arms keep
+clear of what the cameras see. Without them they avoid only each other and
+the body.
 - **Execution** (:meth:`JogController.execute` / :meth:`JogController.cancel`):
   stream a plan's trajectory to the arms. It is refused when the arms have
   moved since planning.
@@ -57,6 +63,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from ..constants import urdf_path
+from ..kinematics.arm_ik import Obstacles
 from ..kinematics.gripper_joints import GripperJoints, gripper_joints
 from .planner import Arm, JogPlan, JogPlanner, Pose, next_move_id
 from .servo import FRAMES, ArmJog, Frame, JogLimits
@@ -653,21 +660,32 @@ class JogController:
         return max(engaged, key=lambda s: s.engaged_at).command
 
     def plan(
-        self, arm: Arm, position: list[float], quaternion: list[float]
+        self,
+        arm: Arm,
+        position: list[float],
+        quaternion: list[float],
+        *,
+        obstacles: Obstacles | None = None,
     ) -> dict[str, Any]:
         """Plan a move of ``arm``'s tip to a pose. Blocking: run off the event loop."""
-        return self.plan_arms({arm: (position, quaternion)})
+        return self.plan_arms({arm: (position, quaternion)}, obstacles=obstacles)
 
     def plan_arms(
         self,
         targets: dict[str, tuple[list[float], list[float]]],
         grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
     ) -> dict[str, Any]:
         """Plan one move that takes each given arm's tip to its pose, both
         arms together when both are given. Blocking: run off the event loop.
 
         ``grips`` gives an opening (0 closed to 1 open) for a gripper to move
         to while the plan runs, such as opening before a grasp.
+
+        With ``obstacles`` the move also keeps clear of them. The answer
+        says whether it did (``avoided``: some were within reach) and, per
+        arm, whether they stopped it short (``blocked``).
         """
         if not targets:
             raise JogError("Move a target before planning.")
@@ -697,6 +715,7 @@ class JogController:
                 max(self._grip[0], openings.get("left", 0.0)),
                 max(self._grip[1], openings.get("right", 0.0)),
             ),
+            obstacles=obstacles,
         )
         with self._lock:
             # Only the latest plan can be executed.
@@ -718,7 +737,12 @@ class JogController:
         return {"arm": arm, "opening": value}
 
     def preview(
-        self, arm: Arm, position: list[float], quaternion: list[float]
+        self,
+        arm: Arm,
+        position: list[float],
+        quaternion: list[float],
+        *,
+        obstacles: Obstacles | None = None,
     ) -> dict[str, Any]:
         """The closest reachable pose of ``arm``'s tip to a target, for the
         page's live preview. Nothing moves. Blocking (a few milliseconds):
@@ -727,6 +751,7 @@ class JogController:
         Each preview starts from the last one's solution while the arms hold
         still, so the previewed arm moves continuously as the target is
         dragged, and a Plan of the same target lands on the same pose.
+        With ``obstacles`` the pose keeps clear of them, as a plan's does.
         """
         if arm not in ("left", "right"):
             raise JogError("Choose the left or right arm.")
@@ -735,14 +760,13 @@ class JogController:
         target = _pose_from_request(position, quaternion)
         planner = self._require_planner(timeout=0.0)
         q_now = self.current_q()
-        solution = planner.solve(
-            q_now,
-            arm,
-            target,
-            self.lift_raised(),
-            seed=self._seed(arm, q_now),
-            grip=self._grip,
+        lift = self.lift_raised()
+        seed = self._seed(arm, q_now)
+        scene = planner.obstacles_for(obstacles, q_now, [target], lift, grip=self._grip)
+        solution, free = planner.solve_clear(
+            q_now, arm, target, lift, seed=seed, grip=self._grip, obstacles=scene
         )
+        blocked = scene is not None and planner.blocked(solution, free)
         with self._lock:
             self._preview_seed[arm] = (q_now.copy(), solution.q.copy())
         own = planner.indices(arm)
@@ -754,6 +778,8 @@ class JogController:
             "positionError": float(solution.position_error),
             "orientationError": float(solution.orientation_error),
             "joints": [float(solution.q[i]) for i in own],
+            "avoided": scene is not None,
+            "blocked": bool(blocked),
         }
 
     def _seed(self, arm: Arm, q_now: np.ndarray) -> np.ndarray | None:
@@ -783,6 +809,7 @@ class JogController:
                 "joints": [float(solution.q[i]) for i in own],
                 "start": [float(plan.q_from[i]) for i in own],
                 "path": [[float(v) for v in p] for p in move.path],
+                "blocked": bool(move.blocked),
             }
         first = next(iter(arms.values()))
         return {
@@ -791,6 +818,7 @@ class JogController:
             **first,
             "arms": arms,
             "duration": float(plan.duration),
+            "avoided": bool(plan.avoided),
         }
 
     def execute(self, plan_id: int) -> dict[str, Any]:

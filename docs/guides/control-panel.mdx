@@ -372,7 +372,7 @@ The toolbar along the top of the 3D view has:
 - Drag empty space to orbit, and scroll to zoom.
 - If the target is out of reach, the plan goes to the closest pose it can reach and shows how far off it is.
 - **Reset targets** puts both targets back on the grippers. **Go to rest** moves both arms to the rest pose.
-- Every plan avoids collisions between the arms and the body.
+- Every plan avoids collisions between the arms and the body. While the scene runs, plans also keep the arms clear of what the cameras see. See [Plans and the scene](#plans-and-the-scene).
 - While the headset drives the arms, the **Arm** and **Jog** tabs say **The headset is driving the arms. Release both grips to use this page.**
 
 **Keyboard and game controller.** Open the help button on the controls card for the full list. They work on every tab.
@@ -448,6 +448,16 @@ Press **Stop picking** when you are done.
 | **Open gripper to** | How far the gripper opens on the way, from closed to fully open. |
 
 The page remembers these settings.
+
+#### Plans and the scene
+
+While the scene runs, every plan and preview keeps the arms about 2 cm clear of what the cameras see, such as the table and the objects on it. A move that would pass through them goes up and over instead, so it can take longer than a straight move. The gripper can still reach a point on a surface, such as the top of an object you picked.
+
+- If the scene blocks the way, the plan stops at the closest pose that stays clear and says how far it is from the target. Move the target, or turn off **Avoid scene**.
+- **Avoid scene** is on the **Arm** tab while the scene shows. Turn it off to plan as if the scene weren't there, for example when the scene still shows an object you moved away. The page remembers your choice.
+- The scene runs while the **Scene** layer is on, or while a headset shows it. With the scene off, plans avoid only the arms and the body.
+- The scene holds only what the cameras have seen. Check the 3D view before you execute a move near something the cameras haven't seen.
+- **Go to rest** doesn't avoid the scene.
 
 #### View from a camera
 

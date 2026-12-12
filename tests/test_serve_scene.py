@@ -841,3 +841,36 @@ def test_default_torso_transform_follows_the_base_and_lift(
         np.testing.assert_allclose(np.linalg.inv(torso("base")), lowered)
     finally:
         feed.clear_history()
+
+
+def test_obstacles_are_the_cells_near_the_torso_in_its_frame(depth_source) -> None:  # noqa: ANN001
+    near, far = chunk((0, 0, 0), 10), chunk((10, 0, 0), 5)
+    worker = FakeWorker([near, far])
+
+    async def main() -> None:
+        torso = np.eye(4)
+        torso[:3, 3] = (0.1, 0.2, -0.3)
+        hub = _hub(worker)
+        hub._torso = lambda frame: torso
+        # No scene running: plan without one.
+        assert hub.obstacles() is None
+        sub = hub.subscribe("panel")
+        hub._step()
+        obstacles = hub.obstacles()
+        assert obstacles is not None
+        cells = scn.chunk_points(scn.decode_chunk(near), scn.VOXEL)
+        np.testing.assert_allclose(obstacles.points, cells + torso[:3, 3])
+        assert obstacles.radius == pytest.approx(scn.VOXEL / 2)
+        # Reused until the scene or the torso changes.
+        assert hub.obstacles() is obstacles
+        worker.push(chunk((0, 0, 0), 12, version=2))
+        hub._step()
+        grown = hub.obstacles()
+        assert grown is not obstacles and len(grown) == 12
+        torso[:3, 3] = (0.0, 0.0, 0.0)
+        moved = hub.obstacles()
+        assert moved is not grown
+        np.testing.assert_allclose(moved.points, grown.points - (0.1, 0.2, -0.3))
+        hub.unsubscribe(sub)
+
+    _run(main())

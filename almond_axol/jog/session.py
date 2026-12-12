@@ -33,6 +33,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from ..kinematics.arm_ik import Obstacles
 from ..utils.stall_diag import (
     freeze_startup_heap,
     install_gc_pause_logger,
@@ -219,24 +220,36 @@ class JogSession:
         return self.controller.current_q()
 
     def plan(
-        self, arm: Arm, position: list[float], quaternion: list[float]
+        self,
+        arm: Arm,
+        position: list[float],
+        quaternion: list[float],
+        *,
+        obstacles: Obstacles | None = None,
     ) -> dict[str, Any]:
-        return self.controller.plan(arm, position, quaternion)
+        return self.controller.plan(arm, position, quaternion, obstacles=obstacles)
 
     def plan_arms(
         self,
         targets: dict[str, tuple[list[float], list[float]]],
         grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
     ) -> dict[str, Any]:
-        return self.controller.plan_arms(targets, grips)
+        return self.controller.plan_arms(targets, grips, obstacles=obstacles)
 
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
         return self.controller.set_grip(arm, opening)
 
     def preview(
-        self, arm: Arm, position: list[float], quaternion: list[float]
+        self,
+        arm: Arm,
+        position: list[float],
+        quaternion: list[float],
+        *,
+        obstacles: Obstacles | None = None,
     ) -> dict[str, Any]:
-        return self.controller.preview(arm, position, quaternion)
+        return self.controller.preview(arm, position, quaternion, obstacles=obstacles)
 
     def execute(self, plan_id: int) -> dict[str, Any]:
         return self.controller.execute(plan_id)
