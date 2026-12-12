@@ -655,7 +655,7 @@ def _session_urdf(cfg: TeleopCmdConfig) -> str | None:
                 else "parallel",
                 jelly=(cfg.kinematics.jelly_design or cfg.jelly.design)
                 if mobile
-                else "standard",
+                else "v1",
                 wrist_camera=cfg.kinematics.wrist_camera or cfg.axol.wrist_camera,
             )
         )

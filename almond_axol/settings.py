@@ -313,7 +313,7 @@ def resolve_jelly_design(
 
     An explicit value (``KinematicsConfig.jelly_design``, set by teleop from
     ``JellyConfig.design``) wins and is validated; otherwise it is the
-    ``jelly.design`` saved in the shared settings (``"standard"`` unless the
+    ``jelly.design`` saved in the shared settings (``"v1"`` unless the
     control panel or ``--jelly.design`` changed it). It selects the mobile
     Axol's URDF (:func:`almond_axol.constants.urdf_path`).
     """

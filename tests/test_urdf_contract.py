@@ -134,7 +134,7 @@ class MobileUrdfContractTest(unittest.TestCase):
 
     model = AxolModel.MOBILE
     gripper = "parallel"
-    jelly = "standard"
+    jelly = "v1"
     wrist_camera = "zed_x_one_s"
 
     @classmethod

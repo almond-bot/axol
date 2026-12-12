@@ -607,7 +607,7 @@ class ArmKinematics:
         model = resolve_robot_model(robot_model, mount=mount)
         mobile = model is AxolModel.MOBILE
         gripper = resolve_gripper(gripper) if mobile else "parallel"
-        jelly = resolve_jelly_design(jelly) if mobile else "standard"
+        jelly = resolve_jelly_design(jelly) if mobile else "v1"
         camera = (
             "zed_x_one_s"
             if model is AxolModel.CLASSIC

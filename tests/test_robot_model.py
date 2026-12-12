@@ -135,15 +135,13 @@ class JellyDesignResolutionTest(unittest.TestCase):
         self._dir.cleanup()
 
     def test_saved_design_is_used(self) -> None:
-        self.assertEqual(resolve_jelly_design(store=self.store), "standard")
+        self.assertEqual(resolve_jelly_design(store=self.store), "v1")
         self.store.update(values={"jelly.design": "v2"})
         self.assertEqual(resolve_jelly_design(store=self.store), "v2")
 
     def test_explicit_design_wins_and_is_validated(self) -> None:
         self.store.update(values={"jelly.design": "v2"})
-        self.assertEqual(
-            resolve_jelly_design(" Standard ", store=self.store), "standard"
-        )
+        self.assertEqual(resolve_jelly_design(" Standard ", store=self.store), "v1")
         with self.assertRaises(ValueError):
             resolve_jelly_design("tiny", store=self.store)
 
@@ -163,15 +161,15 @@ class JellyDesignResolutionTest(unittest.TestCase):
         # A sim run's pick reaches the solver as the kinematics' own value.
         sim = build_argv(
             "teleop",
-            self.store.merged_args("teleop", {"kinematics.jelly_design": "standard"}),
+            self.store.merged_args("teleop", {"kinematics.jelly_design": "v1"}),
         )
-        self.assertEqual(sim[sim.index("--kinematics.jelly_design") + 1], "standard")
+        self.assertEqual(sim[sim.index("--kinematics.jelly_design") + 1], "v1")
 
 
 # Every bundled IK model: (version, gripper, Jelly design).
 _MODELS = (
-    *((model, "parallel", "standard") for model in AxolModel),
-    (AxolModel.MOBILE, "parcel", "standard"),
+    *((model, "parallel", "v1") for model in AxolModel),
+    (AxolModel.MOBILE, "parcel", "v1"),
     (AxolModel.MOBILE, "parallel", "v2"),
     (AxolModel.MOBILE, "parcel", "v2"),
 )
@@ -267,7 +265,7 @@ class OverlayUrdfTest(unittest.TestCase):
             self._file("mobile", "parcel_v1", "parcel"), "axol_jelly_v2_parcel.urdf"
         )
         self.assertEqual(
-            self._file("mobile", "parcel_v1", "standard"), "axol_jelly_parcel.urdf"
+            self._file("mobile", "parcel_v1", "v1"), "axol_jelly_parcel.urdf"
         )
         self.assertEqual(self._file("owl", "parallel", "parcel"), "axol_owl.urdf")
 

@@ -50,7 +50,7 @@ describe("useHeldRobot", () => {
 
   it("takes a robot the host now reports", () => {
     render(parcel)
-    const standard: HostRobot = { ...parcel, jelly: "standard" }
+    const standard: HostRobot = { ...parcel, jelly: "v1" }
     render(standard)
     expect(render(null)).toEqual(standard)
   })

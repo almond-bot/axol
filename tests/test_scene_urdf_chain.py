@@ -48,7 +48,7 @@ def test_parcel_jelly_overhead_camera_looks_ahead_and_down() -> None:
     assert 1.0 < up[2, 3] < 1.6
 
 
-@pytest.mark.parametrize("jelly", ["standard", "v2"])
+@pytest.mark.parametrize("jelly", ["v1", "v2"])
 def test_the_head_camera_sits_where_the_tape_put_it(jelly: str) -> None:
     """Floor to the head camera's lenses on a Jelly v2, by tape: 1385 mm
     at 100 % and 885 mm at 25 %. Both Jellys share the lift; Jelly's model
@@ -67,7 +67,7 @@ def test_the_head_camera_sits_where_the_tape_put_it(jelly: str) -> None:
         assert camera(0.25) == pytest.approx(0.885, abs=0.002)
     assert camera(1.0) == pytest.approx(1.385, abs=0.012)
     # From 0 to 100 %: 667 mm measured on Jelly v2, 672 mm on Jelly.
-    full = {"v2": 0.667, "standard": 0.672}[jelly]
+    full = {"v2": 0.667, "v1": 0.672}[jelly]
     assert camera(1.0) - camera(0.25) == pytest.approx(0.75 * full, abs=1e-6)
     # The torso root stays the world origin with every body joint at zero.
     np.testing.assert_allclose(chain.world("root")[:3, 3], 0.0, atol=1e-9)

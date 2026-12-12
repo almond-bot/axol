@@ -812,7 +812,7 @@ export default function TeleopWorkspace({
       ? sessionMode && sessionJelly != null
         ? parseJellyDesign(sessionJelly)
         : simRobot.jelly
-      : (hostRobot?.jelly ?? "standard")
+      : (hostRobot?.jelly ?? "v1")
   // The sim runs the host's wrist camera setting too.
   const camera: WristCamera = hostRobot?.camera ?? "zed_x_one_s"
   const ready = running && Boolean(state?.ready)

@@ -195,7 +195,7 @@ class KinematicsConfig:
             arms are kept clear of the body with; the classic Axol ignores
             it. ``None`` (the default) reads ``axol.gripper`` from the shared
             settings.
-        jelly_design: The Jelly the mobile Axol rides on: ``"standard"`` or
+        jelly_design: The Jelly the mobile Axol rides on: ``"v1"`` or
             ``"v2"`` (``JellyConfig.design``, which teleop passes on).
             Jelly v2 has its own URDFs. The other versions ignore it.
             ``None`` (the default) reads ``jelly.design`` from the shared

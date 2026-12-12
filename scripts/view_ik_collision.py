@@ -129,7 +129,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--jelly",
-        default="standard",
+        default="v1",
         choices=[*JELLY_DESIGNS, *JELLY_DESIGN_ALIASES],
         help="Jelly design (mobile only).",
     )
@@ -153,7 +153,7 @@ def main() -> None:
     mobile = model is AxolModel.MOBILE
     variant = {
         "gripper": args.gripper if mobile else "parallel",
-        "jelly": args.jelly if mobile else "standard",
+        "jelly": args.jelly if mobile else "v1",
         "wrist_camera": args.wrist_camera,
     }
 

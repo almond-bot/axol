@@ -227,7 +227,7 @@ class Sim(RobotBase):
             path = urdf_path(
                 model,
                 gripper=resolve_gripper(self._gripper) if mobile else "parallel",
-                jelly=resolve_jelly_design(self._jelly) if mobile else "standard",
+                jelly=resolve_jelly_design(self._jelly) if mobile else "v1",
                 wrist_camera=resolve_wrist_camera(None)
                 if model is not AxolModel.CLASSIC
                 else "zed_x_one_s",

@@ -305,8 +305,9 @@ class JellyConfig:
     """Configuration for Jelly.
 
     Attributes:
-        design:          Which Jelly this is: ``"standard"`` or ``"parcel"``
-                         (the smaller Jelly v2). Selects the mobile Axol's URDF
+        design:          Which Jelly this is: ``"v1"`` or ``"v2"`` (the
+                         smaller Jelly v2; ``"standard"`` and ``"parcel"`` are
+                         their earlier names). Selects the mobile Axol's URDF
                          (:func:`almond_axol.constants.urdf_path`): the body
                          IK keeps the arms clear of and the 3D views draw.
                          Nothing on the bus tells the two apart.
@@ -412,7 +413,7 @@ class JellyConfig:
                          full speed is ~650).
     """
 
-    design: str = "standard"
+    design: str = "v1"
     wheels: bool = True
     channel: str | None = DEFAULT_CHANNEL
     max_speed: float = 20.0

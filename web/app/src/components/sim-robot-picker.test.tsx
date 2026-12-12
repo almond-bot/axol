@@ -27,7 +27,7 @@ const radio = (name: string) =>
 describe("SimRobotPicker", () => {
   it("offers every version unlocked, Jelly included", async () => {
     const onChange = vi.fn()
-    const value: SimRobot = { model: "classic", gripper: "parallel", jelly: "standard" }
+    const value: SimRobot = { model: "classic", gripper: "parallel", jelly: "v1" }
     await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
     const radios = container.querySelectorAll('[role="radio"]')
     expect(radios).toHaveLength(5)
@@ -36,7 +36,7 @@ describe("SimRobotPicker", () => {
     expect(onChange).toHaveBeenCalledWith({
       model: "mobile",
       gripper: "parallel",
-      jelly: "standard",
+      jelly: "v1",
     })
     // The parcel gripper and Jelly v2 exist on Jelly only.
     expect(container.querySelector('[aria-label="Parcel gripper"]')).toBeNull()
@@ -45,17 +45,17 @@ describe("SimRobotPicker", () => {
 
   it("picks the parcel gripper on Jelly", async () => {
     const onChange = vi.fn()
-    const value: SimRobot = { model: "mobile", gripper: "parallel", jelly: "standard" }
+    const value: SimRobot = { model: "mobile", gripper: "parallel", jelly: "v1" }
     await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
     await act(async () =>
       container.querySelector<HTMLButtonElement>('[aria-label="Parcel gripper"]')!.click()
     )
-    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parcel", jelly: "standard" })
+    expect(onChange).toHaveBeenCalledWith({ model: "mobile", gripper: "parcel", jelly: "v1" })
   })
 
   it("picks Jelly v2 with either gripper", async () => {
     const onChange = vi.fn()
-    const value: SimRobot = { model: "mobile", gripper: "parallel", jelly: "standard" }
+    const value: SimRobot = { model: "mobile", gripper: "parallel", jelly: "v1" }
     await act(async () => root.render(<SimRobotPicker value={value} onChange={onChange} />))
     await act(async () =>
       container.querySelector<HTMLButtonElement>('[aria-label="Jelly v2"]')!.click()
@@ -75,7 +75,7 @@ describe("SimRobotPicker", () => {
 
   it("changes nothing while a run is live", async () => {
     const onChange = vi.fn()
-    const value: SimRobot = { model: "owl", gripper: "parallel", jelly: "standard" }
+    const value: SimRobot = { model: "owl", gripper: "parallel", jelly: "v1" }
     await act(async () =>
       root.render(<SimRobotPicker value={value} onChange={onChange} disabled />)
     )

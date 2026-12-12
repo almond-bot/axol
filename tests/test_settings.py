@@ -374,6 +374,13 @@ class DiagnosticSettingsTest(unittest.TestCase):
             store.update(values={"axol.gripper": None})
             self.assertNotIn("axol.gripper", store.snapshot()["values"])
 
+    def test_jelly_saved_as_standard_reads_as_v1(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps({"version": 2, "jelly": {"design": "standard"}}))
+            store = SettingsStore(path)
+            self.assertEqual(store.snapshot()["values"]["jelly.design"], "v1")
+
     def test_jelly_saved_under_its_earlier_name_reads_as_v2(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"

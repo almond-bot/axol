@@ -589,7 +589,7 @@ class _TorsoPose:
                 path = urdf_path(
                     model,
                     gripper=resolve_gripper(None) if mobile else "parallel",
-                    jelly=resolve_jelly_design(None) if mobile else "standard",
+                    jelly=resolve_jelly_design(None) if mobile else "v1",
                     wrist_camera=resolve_wrist_camera(None)
                     if model is not AxolModel.CLASSIC
                     else "zed_x_one_s",

@@ -37,9 +37,9 @@ from almond_axol.teleop.core import VRTeleopCore
 _GRIPPERS = ("parallel", "parcel")
 # Every bundled URDF: (version, gripper, Jelly design).
 _MODELS = (
-    *((AxolModel.MOBILE, g, "standard") for g in _GRIPPERS),
+    *((AxolModel.MOBILE, g, "v1") for g in _GRIPPERS),
     (AxolModel.MOBILE, "parcel", "parcel"),
-    *((m, "parallel", "standard") for m in AxolModel if m is not AxolModel.MOBILE),
+    *((m, "parallel", "v1") for m in AxolModel if m is not AxolModel.MOBILE),
 )
 
 

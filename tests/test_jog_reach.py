@@ -369,7 +369,7 @@ class _Hub:
         from almond_axol.constants import urdf_path
         from almond_axol.scene.urdf_chain import BASE_LINKS, UrdfChain, lift_travel
 
-        path = urdf_path("mobile", gripper="parallel", jelly="standard")
+        path = urdf_path("mobile", gripper="parallel", jelly="v1")
         self.chain = UrdfChain.load(path)
         self.base = next(b for b in BASE_LINKS if b in self.chain.links)
         self.travel = lift_travel(path)

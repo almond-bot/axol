@@ -59,7 +59,7 @@ class JellyFullUrdfTest(unittest.TestCase):
     # split across, and MuJoCo's dof count (mimics import as joints).
     model = AxolModel.MOBILE
     gripper = "parallel"
-    jelly = "standard"
+    jelly = "v1"
     body_joints = {
         "base_x",
         "base_y",
@@ -403,7 +403,7 @@ class CameraFramesTest(unittest.TestCase):
         one_s = self.models[("mobile", "parallel")]
         offset = np.eye(4)
         offset[:3, 3] = (-0.009, 0.0, 0.00789)
-        for jelly in ("standard", "v2"):
+        for jelly in ("v1", "v2"):
             nano = _load(
                 urdf_path(AxolModel.MOBILE, jelly=jelly, wrist_camera="zed_x_nano")
             )

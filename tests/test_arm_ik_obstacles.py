@@ -66,7 +66,7 @@ class _Scene(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.kin = ArmKinematics("mobile", gripper="parallel", jelly="standard")
+        cls.kin = ArmKinematics("mobile", gripper="parallel", jelly="v1")
         cls.planner = JogPlanner(cls.kin)
         cls.q = rest_q().astype(np.float64)
         cls.table = Obstacles(_table())

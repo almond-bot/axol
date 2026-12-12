@@ -2084,14 +2084,14 @@ export function parseGripper(value: unknown): GripperType {
     : "parallel"
 }
 
-/** Which Jelly the mobile Axol rides on (the `jelly.design` setting): the
- * standard Jelly, or the smaller Jelly v2. */
-export type JellyDesign = "standard" | "v2"
+/** Which Jelly the mobile Axol rides on (the `jelly.design` setting): Jelly
+ * v1, or the smaller Jelly v2. */
+export type JellyDesign = "v1" | "v2"
 
-/** A `jelly.design` value, standard when unset or unknown. `parcel` is what
- * hosts that predate the name call Jelly v2. */
+/** A `jelly.design` value, v1 when unset or unknown. Hosts that predate the
+ * names save Jelly v2 as `parcel` (and v1 as `standard`). */
 export function parseJellyDesign(value: unknown): JellyDesign {
-  return value === "v2" || value === "parcel" ? "v2" : "standard"
+  return value === "v2" || value === "parcel" ? "v2" : "v1"
 }
 
 /** The camera on each parallel gripper (the `axol.wrist_camera` setting):
@@ -2111,7 +2111,7 @@ export function parseWristCamera(value: unknown): WristCamera {
 export function urdfUrl(
   model: AxolModel = "classic",
   gripper: GripperType = "parallel",
-  jelly: JellyDesign = "standard",
+  jelly: JellyDesign = "v1",
   camera: WristCamera = "zed_x_one_s"
 ): string {
   let file = URDF_FILES[model]

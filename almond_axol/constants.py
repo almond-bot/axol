@@ -167,12 +167,12 @@ _PARCEL_URDF = "axol_jelly_parcel.urdf"
 _JELLY_V2_URDF = "axol_jelly_v2.urdf"
 _JELLY_V2_PARCEL_URDF = "axol_jelly_v2_parcel.urdf"
 
-# The Jelly designs ``JellyConfig.design`` can name: the standard Jelly, and
-# Jelly v2 (a smaller base with a housing behind the lift and a lidar).
-JELLY_DESIGNS: tuple[str, ...] = ("standard", "v2")
+# The Jelly designs ``JellyConfig.design`` can name: Jelly v1, and Jelly v2
+# (a smaller base with a housing behind the lift and a lidar).
+JELLY_DESIGNS: tuple[str, ...] = ("v1", "v2")
 # Names a Jelly design went by before, still accepted wherever one is read
 # (a saved setting, ``--jelly.design``, a browser's stored sim pick).
-JELLY_DESIGN_ALIASES: dict[str, str] = {"parcel": "v2"}
+JELLY_DESIGN_ALIASES: dict[str, str] = {"standard": "v1", "parcel": "v2"}
 
 
 def normalize_jelly_design(design: object) -> str:
@@ -282,7 +282,7 @@ def urdf_path(
     model: AxolModel | str = AxolModel.CLASSIC,
     *,
     gripper: str = "parallel",
-    jelly: str = "standard",
+    jelly: str = "v1",
     wrist_camera: str = "zed_x_one_s",
 ) -> Path:
     """The bundled URDF for ``model`` (meshes resolve relative to :data:`URDF_DIR`).
@@ -317,7 +317,7 @@ def has_wrist_depth(
     model: AxolModel | str,
     *,
     gripper: str = "parallel",
-    jelly: str = "standard",
+    jelly: str = "v1",
     wrist_camera: str = "zed_x_one_s",
 ) -> bool:
     """Whether :func:`urdf_path`'s model has a ZED X Nano on each wrist

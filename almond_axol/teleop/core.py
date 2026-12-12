@@ -411,7 +411,7 @@ class VRTeleopCore:
         urdf = urdf_path(
             model,
             gripper=resolve_gripper(config.gripper) if mobile else "parallel",
-            jelly=resolve_jelly_design(jelly_design) if mobile else "standard",
+            jelly=resolve_jelly_design(jelly_design) if mobile else "v1",
             wrist_camera=resolve_wrist_camera(wrist_camera)
             if model is not AxolModel.CLASSIC
             else "zed_x_one_s",

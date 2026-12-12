@@ -68,7 +68,7 @@ export default function EpisodeReplay({
   withCommanded,
   robotModel = "classic",
   gripper = "parallel",
-  jelly = "standard",
+  jelly = "v1",
 }: {
   data: EpisodeData
   frame: number

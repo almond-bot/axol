@@ -123,11 +123,11 @@ def _key(
     # Only the mobile Axol has a URDF per gripper and Jelly design, and the
     # classic one has no wrist camera: skip those settings lookups.
     if resolved is AxolModel.CLASSIC:
-        return resolved, "parallel", "standard", "zed_x_one_s"
+        return resolved, "parallel", "v1", "zed_x_one_s"
     camera = resolve_wrist_camera(wrist_camera)
     if resolved is AxolModel.MOBILE:
         return resolved, resolve_gripper(gripper), resolve_jelly_design(jelly), camera
-    return resolved, "parallel", "standard", camera
+    return resolved, "parallel", "v1", camera
 
 
 def _path(key: _Key) -> Path:

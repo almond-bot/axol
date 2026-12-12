@@ -79,7 +79,7 @@ export function SimRobotPicker({
             <Switch
               checked={value.jelly === "v2"}
               disabled={disabled}
-              onChange={(on) => onChange({ ...value, jelly: on ? "v2" : "standard" })}
+              onChange={(on) => onChange({ ...value, jelly: on ? "v2" : "v1" })}
               aria-label="Jelly v2"
             />
           </div>

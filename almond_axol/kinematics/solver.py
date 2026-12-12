@@ -966,7 +966,7 @@ class KinematicsSolver:
         mobile = self.robot_model is AxolModel.MOBILE
         self.gripper = resolve_gripper(config.gripper) if mobile else "parallel"
         self.jelly_design = (
-            resolve_jelly_design(config.jelly_design) if mobile else "standard"
+            resolve_jelly_design(config.jelly_design) if mobile else "v1"
         )
         self.wrist_camera = (
             "zed_x_one_s"

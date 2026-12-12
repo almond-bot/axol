@@ -1625,7 +1625,7 @@ const SceneCanvas = memo(function SceneCanvas({
 export default function JogViewer({
   robotModel,
   gripper,
-  jelly = "standard",
+  jelly = "v1",
   camera = "zed_x_one_s",
   state,
   plan,

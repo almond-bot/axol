@@ -616,8 +616,8 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 type="select",
                 options=JELLY_DESIGNS,
                 help=(
-                    "Which Jelly Axol rides on. standard is the stock Jelly. v2 is "
-                    "Jelly v2, the smaller base with a lidar. "
+                    "Which Jelly Axol rides on: v1 is Jelly v1, and v2 is Jelly v2, "
+                    "the smaller base with a lidar. "
                     "Axol uses it to keep the arms from hitting Jelly, and the 3D "
                     "views show it."
                 ),
@@ -1845,7 +1845,8 @@ class SettingsStore:
         saved = values.get("axol.gripper")
         if isinstance(saved, str) and saved in GRIPPER_ALIASES:
             values["axol.gripper"] = GRIPPER_ALIASES[saved]
-        # Jelly v2 was saved as ``parcel`` (JELLY_DESIGN_ALIASES).
+        # Jelly v1 and v2 were saved as ``standard`` and ``parcel``
+        # (JELLY_DESIGN_ALIASES).
         design = values.get("jelly.design")
         if isinstance(design, str) and design in JELLY_DESIGN_ALIASES:
             values["jelly.design"] = JELLY_DESIGN_ALIASES[design]

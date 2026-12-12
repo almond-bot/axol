@@ -71,8 +71,8 @@ class _Arbiter:
     [
         ("v2", "zed_x_nano", True, True),
         ("v2", "zed_x_one_s", True, False),
-        ("standard", "zed_x_nano", False, True),
-        ("standard", "zed_x_one_s", False, False),
+        ("v1", "zed_x_nano", False, True),
+        ("v1", "zed_x_one_s", False, False),
     ],
 )
 def test_sim_scene_has_depth_everywhere_and_a_lidar_on_jelly_v2(
@@ -88,7 +88,7 @@ def test_sim_scene_has_depth_everywhere_and_a_lidar_on_jelly_v2(
         assert all(spec.kind == "sim" for spec in sources.values())
         meta = sources["overhead"].shm_meta or {}
         assert meta["world"] == "teleop"
-        assert design in meta["urdf"] or (design == "standard" and meta["urdf"])
+        assert design in meta["urdf"] or (design == "v1" and meta["urdf"])
         assert (lidar_link.sim_lidar() is not None) == lidar
     finally:
         teleop_cli._stop_sim_scene(owner)  # noqa: SLF001

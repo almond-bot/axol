@@ -21,7 +21,7 @@ export default function PoseViewer({
   onLoaded,
   robotModel = "classic",
   gripper = "parallel",
-  jelly = "standard",
+  jelly = "v1",
   camera,
   autoRotate = false,
   distance = 1,

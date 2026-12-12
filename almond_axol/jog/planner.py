@@ -112,7 +112,7 @@ def base_box(kinematics: Any, raised: float | None) -> BaseBox | None:
         path = urdf_path(
             model,
             gripper=getattr(kinematics, "gripper", "parallel"),
-            jelly=getattr(kinematics, "jelly", "standard"),
+            jelly=getattr(kinematics, "jelly", "v1"),
             wrist_camera=getattr(kinematics, "wrist_camera", "zed_x_one_s"),
         )
         chain = UrdfChain.load(path)

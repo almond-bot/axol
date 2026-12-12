@@ -179,11 +179,11 @@ describe("supervisor API client", () => {
     ).toBe(true)
     expect(
       api
-        .urdfUrl("standalone", "parallel", "standard", "zed_x_nano")
+        .urdfUrl("standalone", "parallel", "v1", "zed_x_nano")
         .endsWith("/api/urdf/axol_standalone_nano.urdf")
     ).toBe(true)
     expect(
-      api.urdfUrl("classic", "parallel", "standard", "zed_x_nano").endsWith("/api/urdf/axol.urdf")
+      api.urdfUrl("classic", "parallel", "v1", "zed_x_nano").endsWith("/api/urdf/axol.urdf")
     ).toBe(true)
     expect(
       api
@@ -192,11 +192,12 @@ describe("supervisor API client", () => {
     ).toBe(true)
     expect(api.parseWristCamera("zed_x_nano")).toBe("zed_x_nano")
     expect(api.parseWristCamera(undefined)).toBe("zed_x_one_s")
-    // Hosts that predate the name call Jelly v2 parcel.
+    // Hosts that predate the names call Jelly v2 parcel.
     expect(api.parseJellyDesign("parcel")).toBe("v2")
     expect(api.parseJellyDesign("v2")).toBe("v2")
-    expect(api.parseJellyDesign(undefined)).toBe("standard")
-    expect(api.parseJellyDesign("bogus")).toBe("standard")
+    expect(api.parseJellyDesign(undefined)).toBe("v1")
+    expect(api.parseJellyDesign("standard")).toBe("v1")
+    expect(api.parseJellyDesign("bogus")).toBe("v1")
     expect(api.parseGripper("parcel")).toBe("parcel")
     expect(api.parseGripper("parcel_v1")).toBe("parcel")
     expect(api.parseGripper("parcel_v2")).toBe("parcel")

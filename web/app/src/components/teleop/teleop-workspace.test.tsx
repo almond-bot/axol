@@ -142,7 +142,7 @@ async function render(props: Partial<ComponentProps<typeof TeleopWorkspace>> = {
       <TeleopWorkspace
         session={session}
         sim
-        simRobot={{ model: "classic", gripper: "parallel", jelly: "standard" }}
+        simRobot={{ model: "classic", gripper: "parallel", jelly: "v1" }}
         hostRobot={null}
         video={{ host: "robot.local", vrPort: 8000 }}
         {...props}
@@ -527,7 +527,7 @@ describe("TeleopWorkspace", () => {
     )
     fake.mapStatus = { source: null, updating: false, points: 0, nav: null, save: null }
     fake.state = liveState()
-    await render({ simRobot: { model: "mobile", gripper: "parallel", jelly: "standard" } })
+    await render({ simRobot: { model: "mobile", gripper: "parallel", jelly: "v1" } })
     const tab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
       (t) => t.textContent === "Navigate"
     )
@@ -553,7 +553,7 @@ describe("TeleopWorkspace", () => {
       nav: { ...IDLE_NAV, state: "idle", localization: { state: "ok", match: 0.9 } },
     }
     fake.state = liveState({ owner: "page" })
-    await render({ simRobot: { model: "mobile", gripper: "parallel", jelly: "standard" } })
+    await render({ simRobot: { model: "mobile", gripper: "parallel", jelly: "v1" } })
     const navOf = () => (fake.viewer?.lidar as { nav: NavLayerInput } | null)?.nav
     // Arm tab: the map shows, but a click on it doesn't place Go here.
     expect(fake.viewer?.armControls).toBe(true)

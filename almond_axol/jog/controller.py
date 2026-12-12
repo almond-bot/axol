@@ -87,7 +87,7 @@ def _model_gripper_joints(kinematics: object) -> GripperJoints | None:
         path = urdf_path(
             model,
             gripper=getattr(kinematics, "gripper", "parallel"),
-            jelly=getattr(kinematics, "jelly", "standard"),
+            jelly=getattr(kinematics, "jelly", "v1"),
             wrist_camera=getattr(kinematics, "wrist_camera", "zed_x_one_s"),
         )
         return gripper_joints(path)
@@ -399,7 +399,7 @@ class JogController:
         return urdf_path(
             model,
             gripper=getattr(kinematics, "gripper", "parallel"),
-            jelly=getattr(kinematics, "jelly", "standard"),
+            jelly=getattr(kinematics, "jelly", "v1"),
             wrist_camera=getattr(kinematics, "wrist_camera", "zed_x_one_s"),
         )
 

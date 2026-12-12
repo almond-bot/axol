@@ -1281,7 +1281,7 @@ def _gripper_extent(gripper: str, jelly: str, side: str, closed: dict[str, float
 
 def test_the_gripper_shapes_match_the_urdf() -> None:
     reach, ends = _gripper_extent(
-        "parallel", "standard", "left", {"left_finger_1_joint": 0.0}
+        "parallel", "v1", "left", {"left_finger_1_joint": 0.0}
     )
     assert reach == pytest.approx(PARALLEL.reach_m, abs=0.002)
     for side, sign in (("left", 1.0), ("right", -1.0)):

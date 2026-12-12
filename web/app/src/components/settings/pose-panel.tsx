@@ -60,7 +60,7 @@ export function PosePanel({
   onChange,
   robotModel,
   gripper = "parallel",
-  jelly = "standard",
+  jelly = "v1",
   camera = "zed_x_one_s",
 }: {
   /** Which Axol version to preview the pose on. */
