@@ -140,10 +140,13 @@ serialized with the rest by a lock).
     delete withdraws one). Must not block. An LOD 0 message with
     ``FLAG_DELETE_CHUNK`` drops its chunk's coarse cells, and
     :func:`~almond_axol.scene.protocol.encode_clear` drops all. The epoch
-    and version fields are ignored (the hub restamps them).
+    and version fields are ignored (the hub restamps them). A worker whose
+    ``lods`` attribute includes 1 also sends each chunk's LOD 1 copy when it
+    changes, after the chunk's LOD 0 message; the hub then keeps those
+    instead of making them (see :meth:`SceneHub._apply`).
 ``snapshot() -> list[bytes]``
-    Every chunk now, LOD 0, then the fine octants shown. Called once after
-    ``start``.
+    Every chunk now, LOD 0, then the fine octants shown (and the LOD 1
+    copies from a worker that sends them). Called once after ``start``.
 ``pick(origin, direction) -> PickHit | None``
     Cast a ray (scene frame, unit ``direction``) into the full-resolution
     scene.
@@ -268,6 +271,7 @@ VIEW_SHARE = 0.3
 _HEADER = struct.Struct("<4sIIhhhbBII")
 _EPOCH = struct.Struct("<I")
 _EPOCH_AT = 4
+_FLAGS_AT = 8
 _VERSION_AT = 20
 
 OFF_MESSAGE = (
@@ -294,10 +298,15 @@ class SceneWorker(Protocol):
 
 
 def default_worker_factory() -> SceneWorker:
-    """WS3's worker handle. Raises ImportError until it is installed."""
+    """WS3's worker handle. Raises ImportError until it is installed.
+
+    The worker sends LOD 1 copies too: making them is NumPy work per changed
+    chunk, which belongs in the worker's process, away from this one's
+    control loop.
+    """
     from ..scene.worker import SceneWorkerHandle  # type: ignore[attr-defined]
 
-    return SceneWorkerHandle()
+    return SceneWorkerHandle(lods=(0, 1))
 
 
 # -- chunks -------------------------------------------------------------------
@@ -388,6 +397,22 @@ def restamp(msg: bytes, epoch: int, version: int | None = None) -> bytes:
         + _EPOCH.pack(version & 0xFFFFFFFF)
         + msg[_VERSION_AT + 4 :]
     )
+
+
+def _stored(msg: bytes, epoch: int) -> bytes:
+    """A worker's coarse chunk message as the hub keeps it: restamped with
+    the hub's epoch, and without the replace-all flag (the hub applies that
+    flag itself; on a kept chunk it would clear a viewer's scene each time
+    the chunk goes out)."""
+    out = restamp(msg, epoch)
+    (flags,) = _EPOCH.unpack_from(out, _FLAGS_AT)
+    if flags & scn.FLAG_REPLACE_ALL:
+        out = (
+            out[:_FLAGS_AT]
+            + _EPOCH.pack(flags & ~scn.FLAG_REPLACE_ALL)
+            + out[_FLAGS_AT + 4 :]
+        )
+    return out
 
 
 def octants_of(msg: bytes) -> np.ndarray:
@@ -1626,19 +1651,59 @@ class SceneHub:
             entry.lod1, entry.n1 = entry.lod0, entry.n0
 
     def _apply(self, messages: list[bytes]) -> bool:
-        """Merge worker messages into the chunk cache. True if anything changed."""
+        """Merge worker messages into the chunk cache. True if anything changed.
+
+        The work on each message (checking it, restamping it, making the LOD 1
+        copy when the worker doesn't send one) runs before the hub's lock is
+        taken: every viewer's socket loop takes that lock for its next
+        message, and the headset's loop is also the one its poses arrive on.
+        """
+        if not messages:
+            return False
+        with self._lock:
+            need_lod1 = any(s.lod == 1 for s in self._subs)
+        # Only the pump thread changes the epoch; restamped again below if not.
+        epoch = self._epoch
+        lod1_sent = self._worker_sends_lod1()
+        ready: list[tuple[int, Any, int, int, int, bytes, Any]] = []
+        for msg in messages:
+            head = _header(msg)
+            if head is None:
+                _logger.warning("scene: dropping a malformed chunk from the worker")
+                continue
+            flags, key, lod, n, sub = head
+            if lod not in (0, 1, scn.FINE_LOD):
+                _logger.warning("scene: the worker sent an LOD-%d chunk", lod)
+                continue
+            drop = bool(flags & scn.FLAG_DELETE_CHUNK) or n == 0
+            if lod == 1:
+                # The worker's LOD 1 copy of a chunk; its LOD 0 message
+                # decides whether the chunk exists.
+                if not drop:
+                    ready.append((flags, key, lod, n, sub, _stored(msg, epoch), None))
+                continue
+            if lod == scn.FINE_LOD or drop:
+                ready.append((flags, key, lod, n, sub, msg, None))
+                continue
+            stored = _stored(msg, epoch)
+            lod1 = None
+            if need_lod1 and not lod1_sent:
+                try:
+                    lod1 = downsample(stored)
+                except ValueError:
+                    _logger.exception("scene: downsampling a chunk failed")
+                    lod1 = (stored, n)
+            ready.append((flags, key, lod, n, sub, stored, lod1))
         changed = False
         now = time.monotonic()
         with self._lock:
-            need_lod1 = any(s.lod == 1 for s in self._subs)
-            for msg in messages:
-                head = _header(msg)
-                if head is None:
-                    _logger.warning("scene: dropping a malformed chunk from the worker")
-                    continue
-                flags, key, lod, n, sub = head
-                if lod not in (0, scn.FINE_LOD):
-                    _logger.warning("scene: the worker sent an LOD-%d chunk", lod)
+            for flags, key, lod, n, sub, msg, lod1 in ready:
+                if self._epoch != epoch and lod != scn.FINE_LOD and n:
+                    msg = restamp(msg, self._epoch)
+                    if lod1 is not None:
+                        lod1 = (restamp(lod1[0], self._epoch), lod1[1])
+                if lod == 1:
+                    changed |= self._set_lod1(key, msg, n, now)
                     continue
                 if flags & scn.FLAG_REPLACE_ALL:
                     self._chunks.clear()
@@ -1658,23 +1723,54 @@ class SceneHub:
                     continue
                 if entry is None:
                     entry = self._chunks[key] = _Chunk(0, now, None, 0)
-                self._set_coarse(entry, restamp(msg, self._epoch), n, now)
-                if need_lod1:
-                    self._fill_lod1(entry)
+                self._set_coarse(entry, msg, n, now, keep_lod1=lod1_sent)
+                if lod1 is not None:
+                    entry.lod1, entry.n1 = lod1
                 changed = True
             if changed:
-                for sub in self._subs:
-                    sub.replan = True
+                for s in self._subs:
+                    s.replan = True
         return changed
 
-    def _set_coarse(self, entry: _Chunk, msg: bytes | None, n: int, now: float) -> None:
+    def _worker_sends_lod1(self) -> bool:
+        """Whether the worker sends each chunk at LOD 1 too (else the hub
+        makes the LOD 1 copies)."""
+        return 1 in tuple(getattr(self._worker, "lods", (0,)) or (0,))
+
+    def _set_coarse(
+        self,
+        entry: _Chunk,
+        msg: bytes | None,
+        n: int,
+        now: float,
+        *,
+        keep_lod1: bool = False,
+    ) -> None:
+        """New coarse cells (lock held). ``keep_lod1``: the worker sends the
+        LOD 1 copy itself, when it changed, so the one held stays until then."""
         self._rev += 1
         entry.rev = entry.crev = entry.vrev = self._rev
         entry.updated = now
         entry.lod0, entry.n0 = msg, n
-        entry.lod1, entry.n1 = None, 0
+        if msg is None or not keep_lod1:
+            entry.lod1, entry.n1 = None, 0
         entry.out.clear()
         entry.octs.clear()
+
+    def _set_lod1(
+        self, key: tuple[int, int, int], msg: bytes, n: int, now: float
+    ) -> bool:
+        """The worker's LOD 1 copy of a chunk (lock held). True if kept."""
+        entry = self._chunks.get(key)
+        if entry is None or entry.lod0 is None:
+            return False
+        self._rev += 1
+        entry.rev = entry.crev = entry.vrev = self._rev
+        entry.updated = now
+        entry.lod1, entry.n1 = msg, n
+        entry.out.clear()
+        entry.octs.pop(1, None)
+        return True
 
     def _apply_fine(
         self,

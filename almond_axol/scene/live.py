@@ -71,6 +71,7 @@ from __future__ import annotations
 import logging
 import secrets
 import struct
+import threading
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -325,35 +326,49 @@ def fill_cracks(grid: np.ndarray, keep_empty: np.ndarray | None = None) -> np.nd
     ``CRACK_REL``: the gap sits inside one surface, not on a depth step.
     ``CRACK_PASSES`` passes close gaps a few cells wide. Cells in
     ``keep_empty`` (the robot, cut out) stay empty.
+
+    Only the gaps are looked at: the neighbour counts are a few byte adds
+    over the grid, and the medians are taken for the candidate gaps alone,
+    several times faster than a median filter over every cell.
     """
     out = np.asarray(grid, np.float32).copy()
     h, w = out.shape
     if h < 3 or w < 3:
         return out
+    pw = w + 2
+    # The 8 neighbours' offsets in the padded grid, flattened.
+    offs = np.array(
+        [dy * pw + dx for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx],
+        np.int64,
+    )
     for _ in range(CRACK_PASSES):
         pad = np.pad(out, 1)
-        nb = np.stack(
-            [
-                pad[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
-                for dy in (-1, 0, 1)
-                for dx in (-1, 0, 1)
-                if dy or dx
-            ]
-        )
-        has = nb > 0
-        count = has.sum(axis=0)
+        has = (pad > 0).view(np.uint8)
+        count = np.zeros((h, w), np.uint8)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy or dx:
+                    count += has[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
         hole = (out <= 0) & (count >= CRACK_NEIGHBOURS)
         if keep_empty is not None:
             hole &= ~keep_empty
-        if not hole.any():
+        idx = np.flatnonzero(hole)
+        if not idx.size:
             break
-        vals = np.where(has, nb, np.nan)[:, hole]
-        with np.errstate(all="ignore"):
-            lo, hi = np.nanmin(vals, axis=0), np.nanmax(vals, axis=0)
-            mid = np.nanmedian(vals, axis=0)
-        ok = (hi - lo) <= CRACK_REL * mid
-        idx = np.flatnonzero(hole)[ok]
-        out.flat[idx] = mid[ok]
+        r, c = np.divmod(idx, w)
+        vals = pad.ravel()[((r + 1) * pw + (c + 1))[:, None] + offs[None, :]]
+        # Sorted with the cells without depth last: the median is the middle
+        # of each row's first ``n``.
+        vals = np.sort(np.where(vals > 0, vals, np.float32(np.inf)), axis=1)
+        n = np.count_nonzero(np.isfinite(vals), axis=1)
+        rows = np.arange(len(idx))
+        lo = vals[:, 0]
+        hi = vals[rows, n - 1]
+        a = vals[rows, (n - 1) // 2]
+        b = vals[rows, n // 2]
+        mid = np.where(a == b, a, (a + b) / np.float32(2.0))
+        ok = (hi - lo) <= np.float32(CRACK_REL) * mid
+        out.flat[idx[ok]] = mid[ok]
     return out
 
 
@@ -653,10 +668,11 @@ class _Setup:
 class LivePublisher:
     """Turns fused frames into live view messages (see the module docstring).
 
-    One per scene engine. :meth:`publish` runs on the worker's thread as a
+    One per scene engine. :meth:`publish` runs on the camera's thread as a
     frame arrives; :meth:`take` hands out what is new: a setup message when a
     camera's grid changes, then that camera's newest frame (older ones that
-    were never taken are dropped).
+    were never taken are dropped). :meth:`take` may run on another thread
+    than :meth:`publish`; a camera's frames come from one thread at a time.
     """
 
     def __init__(
@@ -681,6 +697,8 @@ class LivePublisher:
         self._seq = 0
         self.frames = 0
         self._steady: dict[str, LiveSteady] = {}
+        # Held while the messages waiting for take() change.
+        self._lock = threading.Lock()
 
     def publish(
         self,
@@ -710,11 +728,14 @@ class LivePublisher:
         grid = fill_cracks(grid, cut_grid)
         steady = self._steady.setdefault(spec.slot, LiveSteady())
         T_shown, grid = steady.update(T_scene_cam, grid, cut_grid)
-        self._seq += 1
-        self._frames[spec.slot] = encode_frame(
-            setup.setup, epoch, self._seq, t, T_shown, grid
-        )
-        self.frames += 1
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+        msg = encode_frame(setup.setup, epoch, seq, t, T_shown, grid)
+        with self._lock:
+            if self._setups.get(spec.slot) is setup:
+                self._frames[spec.slot] = msg
+            self.frames += 1
         return True
 
     def _setup_for(
@@ -743,9 +764,10 @@ class LivePublisher:
         setup = self._next_id
         self._next_id = (self._next_id % 0x7FFFFFFF) + 1
         made = _Setup(key, setup, encode_setup(setup, spec.slot, K, uv))
-        self._setups[spec.slot] = made
-        self._new_setups[spec.slot] = made.msg
-        self._frames.pop(spec.slot, None)
+        with self._lock:
+            self._setups[spec.slot] = made
+            self._new_setups[spec.slot] = made.msg
+            self._frames.pop(spec.slot, None)
         return made
 
     def _uv_for(
@@ -760,11 +782,13 @@ class LivePublisher:
 
     def take(self) -> list[bytes]:
         """New setups first, then each camera's newest frame."""
-        out = list(self._new_setups.values()) + list(self._frames.values())
-        self._new_setups.clear()
-        self._frames.clear()
+        with self._lock:
+            out = list(self._new_setups.values()) + list(self._frames.values())
+            self._new_setups.clear()
+            self._frames.clear()
         return out
 
     def setups(self) -> list[bytes]:
         """Every camera's current setup (for a restarted hub)."""
-        return [s.msg for s in self._setups.values()]
+        with self._lock:
+            return [s.msg for s in self._setups.values()]

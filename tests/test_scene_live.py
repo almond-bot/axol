@@ -779,3 +779,37 @@ def test_cracks_on_a_surface_fill_but_depth_steps_stay_open() -> None:
     keep = np.zeros(g.shape, bool)
     keep[3, 1] = True
     assert fill_cracks(g, keep)[3, 1] == 0.0
+
+
+def _cracks_reference(grid: np.ndarray, keep_empty: np.ndarray | None) -> np.ndarray:
+    """:func:`fill_cracks` cell by cell, as its docstring states it."""
+    out = grid.astype(np.float32).copy()
+    h, w = out.shape
+    for _ in range(live.CRACK_PASSES):
+        src = np.pad(out, 1)  # cells past the edge have no depth
+        for y in range(h):
+            for x in range(w):
+                if out[y, x] > 0 or (keep_empty is not None and keep_empty[y, x]):
+                    continue
+                block = src[y : y + 3, x : x + 3].ravel()
+                vals = np.sort(np.delete(block, 4)[np.delete(block, 4) > 0])
+                if len(vals) < live.CRACK_NEIGHBOURS:
+                    continue
+                n = len(vals)
+                a, b = vals[(n - 1) // 2], vals[n // 2]
+                mid = a if a == b else (a + b) / np.float32(2.0)
+                if vals[-1] - vals[0] <= np.float32(live.CRACK_REL) * mid:
+                    out[y, x] = mid
+    return out
+
+
+def test_cracks_fill_like_a_median_of_each_gaps_neighbours() -> None:
+    from almond_axol.scene.live import fill_cracks
+
+    rng = np.random.default_rng(3)
+    g = rng.uniform(1.0, 1.02, (40, 50)).astype(np.float32)
+    g[:, 25:] += 0.8  # a depth step
+    g[rng.random(g.shape) < 0.25] = 0.0
+    keep = rng.random(g.shape) < 0.05
+    for mask in (None, keep):
+        np.testing.assert_array_equal(fill_cracks(g, mask), _cracks_reference(g, mask))

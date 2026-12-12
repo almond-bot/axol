@@ -16,7 +16,7 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     ``urdf``: the robot's URDF path (None: the ``"urdf"`` a depth source's
     ``shm_meta`` names at the first ``start``, else this host's model from
     the settings). ``lods``: the levels of detail produced for every change
-    (the hub wants LOD 0 only and builds LOD 1 itself).
+    (the hub asks for LOD 0 and 1, so it doesn't build LOD 1 itself).
     ``options``: :class:`EngineOptions` fields as a dict (voxel size, voxel
     budget, ``autosave``...).
 ``start(sources: list[DepthSourceSpec]) -> None``
@@ -121,6 +121,15 @@ mask (on a grid about ``MASK_GRID_W`` wide), and the fusion, which picks its
 own samples (:meth:`~almond_axol.scene.voxels.ChunkedScene.integrate`). A
 960 x 600 map costs about 55 ms on one core of an x86 cloud host, so 10 maps
 a second take about half a core.
+
+In the worker process each depth camera has a thread (``scene-cam-<slot>``)
+that reads, cleans and publishes its maps, and one more thread fuses
+(:meth:`SceneEngine.start_intake`, :meth:`SceneEngine.start_fusion`). Most of
+that work is NumPy, OpenCV and zlib, which release the GIL, so the cameras
+spread over the cores the worker has. A map nobody needs (not fused, and no
+live view or cloud due) is not cleaned. When fusion falls behind it fuses the
+newest frame whose pose is known and counts the older ones as stale: Teleop
+doesn't record, so a fresh scene is worth more than a complete one.
 """
 
 from __future__ import annotations
@@ -381,10 +390,20 @@ class SceneEngine:
 
     :meth:`step` polls the cameras, sends each new depth map to the live view
     and fuses what is ready, all on the calling thread. The worker process
-    calls :meth:`start_fusion` instead, which moves fusion to a thread of its
-    own: a fused frame takes several times as long as a live one, and on the
-    calling thread it held up the live view and the robot's samples behind
-    it. The scene, its output and the robot history then each have a lock.
+    calls :meth:`start_fusion` and :meth:`start_intake` instead.
+    :meth:`start_fusion` moves fusion to a thread of its own: a fused frame
+    takes several times as long as a live one, and on the calling thread it
+    held up the live view and the robot's samples behind it.
+    :meth:`start_intake` gives each depth camera a thread of its own that
+    reads, cleans and publishes its maps (live view and point cloud): most
+    of that work is OpenCV, zlib and large NumPy operations that let go of
+    the GIL, so the cameras run side by side on the worker's cores instead
+    of queueing behind one another. The scene, its output and the robot
+    history each have a lock.
+
+    When fusion falls behind (a slow host, three cameras), it fuses each
+    camera's newest frame whose pose is known and drops the older ones:
+    freshness beats completeness.
     """
 
     def __init__(
@@ -446,6 +465,9 @@ class SceneEngine:
         self._out_lock = threading.Lock()
         self._fusion: threading.Thread | None = None
         self._fusion_stop = threading.Event()
+        # Per-camera intake threads (start_intake): slot -> (thread, stop).
+        self._intake_on = False
+        self._intake: dict[str, tuple[threading.Thread, threading.Event]] = {}
         self.paused = False
         self.pose_lost = False
         self._out: list[bytes] = []
@@ -475,6 +497,7 @@ class SceneEngine:
         for slot, spec in wanted.items():
             if slot not in self.cams:
                 self.cams[slot] = self._open_cam(spec)
+                self._start_intake_for(self.cams[slot])
 
     def _open_cam(self, spec: DepthSourceSpec) -> _Cam:
         cam = _Cam(spec)
@@ -519,6 +542,7 @@ class SceneEngine:
         return cam
 
     def _close_cam(self, cam: _Cam) -> None:
+        self._stop_intake_for(cam)
         if self.clouds is not None:
             self.clouds.forget(cam.slot)
         if cam.reader is not None:
@@ -615,6 +639,8 @@ class SceneEngine:
     def _step_cam(self, cam: _Cam, now: float) -> int:
         if cam.sim is not None:
             return self._step_sim(cam, now)
+        if cam.slot in self._intake:
+            return 0  # its own thread reads it
         self._poll_cam(cam, now)
         if self._fusion is not None:
             return 0
@@ -631,22 +657,33 @@ class SceneEngine:
                 self._accept(cam, *got, now)
 
     def _fuse_next(self, cam: _Cam, now: float) -> int:
-        """Fuse the oldest queued frame whose pose is known. Returns frames fused."""
-        # Oldest first: a frame waiting for its pose (the lidar's comes late)
-        # is never replaced by a newer frame that would wait even longer.
-        while True:
-            if not cam.queue:
-                return 0
+        """Fuse the newest queued frame whose pose is known. Returns frames fused.
+
+        Frames are judged oldest first, and judging stops at the first one
+        still waiting for its pose (the lidar's comes late): a newer frame
+        that would wait even longer never takes its place. Of the frames
+        whose pose is known, only the newest is fused; the older ones count
+        as stale. That only happens when fusion fell behind the cameras, and
+        then a fresh frame is worth more than an old one.
+        """
+        ready: tuple[_Pending, np.ndarray] | None = None
+        while cam.queue:
             item = cam.queue[0]
             verdict = self._judge(cam, item.frame.t, now)
             if verdict is None:
-                return 0
+                break
             cam.queue.popleft()
             cam.last_t = item.frame.t
-            if verdict[0] == "ok":
-                break
+            if verdict[0] != "ok":
+                continue
+            if ready is not None:
+                cam.skipped["stale"] += 1
+            ready = (item, verdict[1])
+        if ready is None:
+            return 0
+        item, T_world_cam = ready
         start = time.perf_counter()
-        fused = self._fuse(cam, item.frame, verdict[1], now, masked=item.masked)
+        fused = self._fuse(cam, item.frame, T_world_cam, now, masked=item.masked)
         self._last_step_ms = (time.perf_counter() - start) * 1e3
         return fused
 
@@ -661,16 +698,28 @@ class SceneEngine:
             newest = cam.last_t
         if t <= max(newest, cam.live_t, cam.cloud_t):
             return
+        gap = 1.0 / FUSE_HZ
+        fuse = t - cam.queued_t >= 0.9 * gap
+        if not fuse and not self._wants_live(cam, t):
+            return  # nobody needs this map: don't clean it
         start = time.perf_counter()
         frame = self._sdk_for(cam).frame(cam.slot, t, depth, rgb, cam.sdk_K)
         masked = self._publish_live(cam, frame, now)
         self._last_live_ms = cam.read_ms + (time.perf_counter() - start) * 1e3
-        gap = 1.0 / FUSE_HZ
-        if t - cam.queued_t >= 0.9 * gap:
+        if fuse:
             # Count the slot from where it was due, so a 15 Hz camera fuses
             # two frames in three (10 Hz), not every other one.
             cam.queued_t = max(cam.queued_t + gap, t - gap)
             cam.queue.append(_Pending(frame, masked))
+
+    def _wants_live(self, cam: _Cam, t: float) -> bool:
+        """Whether a map captured at ``t`` goes to the live view or the
+        point clouds."""
+        live = self.live
+        if live is not None and self.want_live and cam.slot in live.slots:
+            return True
+        clouds = self.clouds
+        return clouds is not None and self.want_clouds and clouds.due(cam.slot, t)
 
     def _publish_live(
         self, cam: _Cam, frame: DepthFrame, now: float
@@ -1318,6 +1367,54 @@ class SceneEngine:
             self._clear_views()
         return ok
 
+    def start_intake(self) -> None:
+        """Read each depth camera on a thread of its own from now on (see
+        the class docstring). Sim cameras stay on :meth:`step`."""
+        self._intake_on = True
+        for cam in list(self.cams.values()):
+            self._start_intake_for(cam)
+
+    def _start_intake_for(self, cam: _Cam) -> None:
+        if (
+            not self._intake_on
+            or cam.sim is not None
+            or cam.link is None
+            or cam.state == "unavailable"
+            or cam.slot in self._intake
+        ):
+            return
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=self._intake_loop,
+            args=(cam, stop),
+            name=f"scene-cam-{cam.slot}",
+            daemon=True,
+        )
+        self._intake[cam.slot] = (thread, stop)
+        thread.start()
+
+    def _stop_intake_for(self, cam: _Cam) -> None:
+        entry = self._intake.get(cam.slot)
+        if entry is None:
+            return
+        thread, stop = entry
+        stop.set()
+        if thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        if self._intake.get(cam.slot) is entry:
+            del self._intake[cam.slot]
+
+    def _intake_loop(self, cam: _Cam, stop: threading.Event) -> None:
+        while not stop.is_set():
+            if not self.paused and cam.state != "unavailable":
+                try:
+                    self._poll_cam(cam, self.clock())
+                except Exception as exc:  # noqa: BLE001 - as in step()
+                    _logger.exception("scene: camera %s failed", cam.slot)
+                    cam.state = "unavailable"
+                    cam.message = str(exc) or CAMERA_UNSUPPORTED
+            stop.wait(POLL_S)
+
     def start_fusion(self) -> None:
         """Fuse on a thread of its own from now on (see the class docstring)."""
         if self._fusion is not None:
@@ -1349,6 +1446,9 @@ class SceneEngine:
                 self._fusion_stop.wait(POLL_S)
 
     def close(self) -> None:
+        self._intake_on = False
+        for cam in list(self.cams.values()):
+            self._stop_intake_for(cam)
         if self._fusion is not None:
             self._fusion_stop.set()
             self._fusion.join(timeout=5.0)
@@ -1494,6 +1594,7 @@ def _worker_main(
             conn.send(("fatal", str(exc)))
         return
     engine.start_fusion()
+    engine.start_intake()
     last_status = 0.0
     try:
         while True:

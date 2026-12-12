@@ -687,6 +687,128 @@ def test_malformed_worker_chunks_are_dropped(depth_source) -> None:  # noqa: ANN
     _run(main())
 
 
+def _lod1(msg: bytes) -> bytes:
+    """The LOD 1 copy a worker sends with an LOD 0 chunk."""
+    return downsample(msg)[0]
+
+
+def test_a_worker_that_sends_lod1_spares_the_hub_the_downsampling(
+    depth_source,  # noqa: ANN001
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = chunk((0, 0, 0), 64)
+    worker = FakeWorker([first, _lod1(first)])
+    worker.lods = (0, 1)  # type: ignore[attr-defined]
+    made: list[bytes] = []
+    real = scene_link.downsample
+    monkeypatch.setattr(
+        scene_link, "downsample", lambda msg: made.append(msg) or real(msg)
+    )
+
+    async def main() -> None:
+        hub = _hub(worker)
+        vr = hub.subscribe("vr")
+        hub._step()
+        (c,) = [c for c in _chunks(_drain(hub, vr)) if c.n]
+        assert (c.lod, c.n) == (1, 16)
+        # A changed chunk: the worker's LOD 1 copy goes to the headset.
+        update = chunk((0, 0, 0), 2, 5)
+        worker.push(update, _lod1(update))
+        hub._step()
+        (c,) = _chunks(_drain(hub, vr))
+        assert (c.lod, c.n) == (1, 1)
+        # LOD 0 alone (the worker saw no change at LOD 1): the copy held stays.
+        worker.push(chunk((0, 0, 0), 3, 6))
+        hub._step()
+        (c,) = _chunks(_drain(hub, vr))
+        assert (c.lod, c.n) == (1, 1)
+        # A new LOD 1 copy alone still reaches the headset.
+        worker.push(_lod1(chunk((0, 0, 0), 3, 7)))
+        hub._step()
+        (c,) = _chunks(_drain(hub, vr))
+        assert (c.lod, c.n) == (1, 2)
+        # The chunk's LOD 0 delete drops it; a stray LOD 1 copy doesn't bring
+        # it back.
+        worker.push(scn.encode_delete(0, (0, 0, 0), 0), _lod1(chunk((0, 0, 0), 4)))
+        hub._step()
+        (c,) = _chunks(_drain(hub, vr))
+        assert c.delete_chunk
+        assert hub._chunks == {}
+
+    _run(main())
+    assert made == []
+
+
+def test_worker_messages_are_prepared_outside_the_hub_lock(
+    depth_source,  # noqa: ANN001
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A viewer's socket loop (the headset's also takes its poses) never
+    waits for the hub to work on the worker's messages."""
+    worker = FakeWorker([chunk((0, 0, 0), 8)])
+    inside, release = threading.Event(), threading.Event()
+    real = scene_link.downsample
+
+    def slow(msg: bytes) -> tuple[bytes, int]:
+        inside.set()
+        release.wait(5.0)
+        return real(msg)
+
+    async def main() -> None:
+        hub = _hub(worker)
+        vr = hub.subscribe("vr")
+        hub._step()
+        _drain(hub, vr)
+        hub.post(vr, {"type": "hello"})
+        monkeypatch.setattr(scene_link, "downsample", slow)
+        worker.push(chunk((1, 0, 0), 8))
+        pump = threading.Thread(target=hub._step)
+        pump.start()
+        assert inside.wait(5.0)
+        got: list[Any] = []
+        reader = threading.Thread(target=lambda: got.append(hub.next_message(vr)))
+        reader.start()
+        reader.join(1.0)
+        done = not reader.is_alive()
+        release.set()
+        pump.join(5.0)
+        reader.join(5.0)
+        assert done, "next_message waited for the hub's work on the worker's chunks"
+        assert got == [{"type": "hello"}]
+        keys = {c.key for c in _chunks(_drain(hub, vr))}
+        assert (1, 0, 0) in keys
+
+    _run(main())
+
+
+def test_a_kept_chunk_never_clears_a_viewer(depth_source) -> None:  # noqa: ANN001
+    """The worker flags the first chunk of a snapshot replace-all; the hub
+    acts on that flag itself, and never sends it again with the chunk."""
+    flagged = scn.encode_chunk(
+        0,
+        (0, 0, 0),
+        0,
+        1,
+        np.arange(4, dtype=np.uint16),
+        np.full((4, 3), 9, np.uint8),
+        np.zeros(4, np.uint16),
+        flags=scn.FLAG_REPLACE_ALL,
+    )
+    worker = FakeWorker([flagged, chunk((1, 0, 0), 4)])
+
+    async def main() -> None:
+        hub = _hub(worker)
+        for client in ("panel", "vr"):
+            hub.subscribe(client)
+        hub._step()
+        for sub in list(hub._subs):
+            got = [c for c in _chunks(_drain(hub, sub)) if c.n]
+            assert {c.key for c in got} == {(0, 0, 0), (1, 0, 0)}
+            assert not any(c.replace_all for c in got)
+
+    _run(main())
+
+
 def test_bad_client_messages_are_ignored(depth_source) -> None:  # noqa: ANN001
     async def main() -> None:
         hub = _hub(FakeWorker())

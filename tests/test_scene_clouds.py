@@ -104,6 +104,29 @@ def test_the_publisher_keeps_each_cameras_newest_frame_at_its_rate() -> None:
     assert pub.due("overhead", 1.11)
 
 
+def test_cameras_publish_from_threads_of_their_own() -> None:
+    """Each camera's thread encodes its cloud outside the publisher's lock;
+    the newest frame of each camera is the one kept."""
+    import threading
+
+    pub = clouds.CloudPublisher(max_hz=1000.0, total_hz=1000.0)
+    slots = ["overhead", "left_arm", "right_arm"]
+
+    def run(slot: str) -> None:
+        for i in range(20):
+            pub.publish(slot, _wall(), _rgb(), K, _pose(), 1.0 + i * 0.01, 0)
+
+    threads = [threading.Thread(target=run, args=(s,)) for s in slots]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    out = {clouds.cloud_slot(m): clouds.decode_cloud(m) for m in pub.take()}
+    assert sorted(out) == sorted(slots)
+    assert all(c.t == pytest.approx(1.19) for c in out.values())
+    assert len({c.seq for c in out.values()}) == 3
+
+
 def test_cameras_share_the_frame_rate_the_hub_can_send() -> None:
     pub = clouds.CloudPublisher(max_hz=10.0, total_hz=18.0)
     slots = ("overhead", "left_arm", "right_arm")

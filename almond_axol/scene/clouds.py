@@ -48,6 +48,7 @@ Old clients never see these messages: a viewer opts in (``"clouds": true``).
 from __future__ import annotations
 
 import struct
+import threading
 import time
 from dataclasses import dataclass
 
@@ -171,9 +172,14 @@ def restamp_epoch(msg: bytes, epoch: int) -> bytes:
 
 class CloudPublisher:
     """Turns depth-camera frames into ``LPC1`` messages (see the module
-    docstring). One per scene engine; :meth:`publish` runs on the worker's
+    docstring). One per scene engine; :meth:`publish` runs on the camera's
     thread as a frame arrives, :meth:`take` hands out each camera's newest
-    message (older ones never taken are dropped)."""
+    message (older ones never taken are dropped).
+
+    Thread-safe: each camera may publish from a thread of its own while
+    another takes. A camera's frames must come from one thread at a time;
+    the encoding runs outside the lock, so cameras encode in parallel.
+    """
 
     def __init__(
         self,
@@ -191,6 +197,7 @@ class CloudPublisher:
         self._last: dict[str, float] = {}
         self._frames: dict[str, bytes] = {}
         self._seq = 0
+        self._lock = threading.Lock()
         self.frames = 0
         self.last_ms = 0.0
 
@@ -198,6 +205,10 @@ class CloudPublisher:
         """Whether a frame captured at ``t`` should become a cloud: each
         camera at most :data:`MAX_HZ`, and all cameras that sent a cloud in
         the last second together at most :data:`TOTAL_HZ`."""
+        with self._lock:
+            return self._due(slot, t)
+
+    def _due(self, slot: str, t: float) -> bool:
         gap = self.min_gap
         if self.total_hz > 0:
             active = {s for s, last in self._last.items() if t - last < 1.0}
@@ -219,35 +230,43 @@ class CloudPublisher:
         """Queue a frame from ``slot``'s camera. False when it isn't due yet
         (:data:`MAX_HZ`). ``rgb`` is the image the depth belongs to, pixel for
         pixel; ``cut`` marks the depth pixels where the robot was cut out."""
-        if not self.due(slot, t):
-            return False
+        with self._lock:
+            if not self._due(slot, t):
+                return False
+            # Claimed now, so another camera's thread counts this frame.
+            self._last[slot] = t
+            self._seq += 1
+            seq = self._seq
+            steady = self._steady.setdefault(slot, LiveSteady())
         start = time.perf_counter()
-        self._last[slot] = t
         grid, Kg = grid_depth(depth, K, self.grid_width)
         cut_grid = None
         if cut is not None:
             cut_grid = grid_depth(np.asarray(cut, np.float32), K, self.grid_width)[0]
             cut_grid = cut_grid > 0.5
         grid = fill_cracks(grid, cut_grid)
-        steady = self._steady.setdefault(slot, LiveSteady())
         T_shown, grid = steady.update(T_scene_cam, grid, cut_grid)
         jpeg, size = encode_jpeg(rgb, self.image_width, JPEG_QUALITY)
-        self._seq += 1
-        self._frames[slot] = encode_cloud(
-            epoch, self._seq, t, slot, Kg, T_shown, grid, jpeg, size
-        )
-        self.frames += 1
-        self.last_ms = (time.perf_counter() - start) * 1e3
+        msg = encode_cloud(epoch, seq, t, slot, Kg, T_shown, grid, jpeg, size)
+        with self._lock:
+            held = self._frames.get(slot)
+            # A frame another call finished first stays when it is newer.
+            if held is None or cloud_time(held) <= t:
+                self._frames[slot] = msg
+            self.frames += 1
+            self.last_ms = (time.perf_counter() - start) * 1e3
         return True
 
     def take(self) -> list[bytes]:
         """Each camera's newest message since the last call."""
-        out = list(self._frames.values())
-        self._frames.clear()
+        with self._lock:
+            out = list(self._frames.values())
+            self._frames.clear()
         return out
 
     def forget(self, slot: str) -> None:
         """Drop what is held for a camera that went away."""
-        self._steady.pop(slot, None)
-        self._last.pop(slot, None)
-        self._frames.pop(slot, None)
+        with self._lock:
+            self._steady.pop(slot, None)
+            self._last.pop(slot, None)
+            self._frames.pop(slot, None)

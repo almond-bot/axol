@@ -774,6 +774,172 @@ def test_frames_fuse_while_driving_at_a_shorter_range() -> None:
     assert cam.fuse_range == pytest.approx(cam.max_range)
 
 
+def _feed_still(engine: SceneEngine, t: float, seq: int) -> None:
+    engine.feed(
+        FeedBatch(
+            (JointSample(seq, t, np.zeros(8), np.zeros(8), 1.0),),
+            (BaseSample(seq, t, np.eye(4), "fixed", 0),),
+        )
+    )
+
+
+def test_fusion_that_fell_behind_fuses_the_newest_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three maps queued with their poses known: fusion takes the newest and
+    counts the older ones as stale (Teleop doesn't record: a fresh scene is
+    worth more than a complete one)."""
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    cam = engine.cams["overhead"]
+    fused: list[float] = []
+    real = engine._fuse
+    monkeypatch.setattr(
+        engine,
+        "_fuse",
+        lambda c, frame, *a, **kw: fused.append(frame.t) or real(c, frame, *a, **kw),
+    )
+    # 400 ms of maps read but not fused, poses every 10 ms.
+    for seq in range(1, 42):
+        _feed_still(engine, clock["now"], seq)
+        if seq % 10 == 1:
+            engine._poll_cam(cam, clock["now"])
+        clock["now"] = round(clock["now"] + 0.01, 3)
+    queued = [p.frame.t for p in cam.queue]
+    assert len(queued) >= 3
+    assert engine._fuse_next(cam, clock["now"]) == 1
+    assert fused == [queued[-1]]
+    assert not cam.queue
+    assert cam.skipped["stale"] == len(queued) - 1
+    engine.close()
+
+
+def test_a_map_nobody_needs_is_not_cleaned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With nobody watching the live view or the clouds, a 15 Hz camera's
+    maps are cleaned only for the frames fusion takes (10 a second)."""
+    from almond_axol.scene import sdk_depth
+
+    clock = {"now": 100.0}
+    engine = _depth_rig(monkeypatch, clock)
+    engine.set_outputs(live=False, clouds=False)
+    cleaned: list[float] = []
+    real = sdk_depth.SdkDepth.frame
+
+    def frame(self, slot, t, *a):  # noqa: ANN001, ANN002, ANN202
+        cleaned.append(t)
+        return real(self, slot, t, *a)
+
+    monkeypatch.setattr(sdk_depth.SdkDepth, "frame", frame)
+    fake = engine.cams["overhead"]
+    for seq in range(1, 301):
+        _feed_still(engine, clock["now"], seq)
+        if fake.reader is not None:
+            fake.reader.hz = 15.0
+        engine.step()
+        clock["now"] = round(clock["now"] + 0.01, 3)
+    cam = engine.status()["cameras"][0]
+    assert cam["fps"] == pytest.approx(worker_mod.FUSE_HZ, abs=1.0)
+    # 3 s of 15 Hz maps, about 30 of them fused.
+    assert 25 <= len(cleaned) <= 33
+    engine.close()
+
+
+class _ClockDepthReader:
+    """A :class:`DepthMapReader` serving one map ``hz`` times a second of
+    real time (``time.perf_counter``, the scene's clock)."""
+
+    def __init__(self, depth: np.ndarray, rgb: np.ndarray, K: tuple, hz: float):
+        self.depth, self.rgb, self.K, self.hz = depth, rgb, K, hz
+        self.seq = 0
+
+    def _stamp(self) -> float:
+        return float(np.floor((time.perf_counter() - 0.03) * self.hz) / self.hz)
+
+    def latest_seq(self) -> int:
+        return round(self._stamp() * self.hz)
+
+    def request(self) -> None:
+        pass
+
+    def read_latest(self) -> tuple[np.ndarray, np.ndarray, float]:
+        self.seq = self.latest_seq()
+        return self.depth, self.rgb, self._stamp()
+
+    def close(self) -> None:
+        pass
+
+
+def test_each_depth_camera_is_read_on_a_thread_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In the worker process every depth camera reads, cleans and publishes
+    on a thread of its own: a wrist camera whose maps take long to clean
+    doesn't hold up the head camera's live view."""
+    import almond_axol.video.depth_frames as depth_frames
+    from almond_axol.scene import sdk_depth
+    from almond_axol.scene.live import ideal_uv_map
+
+    nano = urdf_path(
+        AxolModel.MOBILE, gripper="parallel", jelly="v2", wrist_camera="zed_x_nano"
+    )
+    poser = RobotPoser.from_urdf(nano)
+    size = (320, 200)
+    K = pinhole(*size, 100.0)
+    depth, rgb = WorldRenderer(tabletop_world()).render(
+        poser.base_from(HEAD, lift_raised=1.0), K, *size
+    )
+    monkeypatch.setattr(
+        depth_frames,
+        "DepthMapReader",
+        lambda meta: _ClockDepthReader(depth.astype(np.float32), rgb, K, 15.0),
+    )
+    real = sdk_depth.SdkDepth.frame
+
+    def frame(self, slot, *a):  # noqa: ANN001, ANN002, ANN202
+        if slot == "left_arm":
+            time.sleep(0.3)
+        return real(self, slot, *a)
+
+    monkeypatch.setattr(sdk_depth.SdkDepth, "frame", frame)
+    engine = SceneEngine(
+        poser, EngineOptions(fine=False, coverage=False, views=False, clouds=False)
+    )
+    monkeypatch.setattr(
+        engine.live, "_uv_for", lambda _spec, _K, size: ideal_uv_map(size)
+    )
+    engine.set_sources(
+        [
+            DepthSourceSpec(
+                "overhead", 1, "ZED X Mini", "depth-shm", {"fps": 15}, "HD1200"
+            ),
+            DepthSourceSpec(
+                "left_arm", 2, "ZED X Nano", "depth-shm", {"fps": 15}, "HD1200"
+            ),
+        ]
+    )
+    engine.start_fusion()
+    engine.start_intake()
+    assert set(engine._intake) == {"overhead", "left_arm"}
+    try:
+        seq = 0
+        end = time.perf_counter() + 2.0
+        while time.perf_counter() < end:
+            seq += 1
+            _feed_still(engine, time.perf_counter(), seq)
+            # The worker's own loop: step() leaves the cameras to their threads.
+            assert engine.step() == 0
+            engine.take_live()
+            engine.take_updates()
+            time.sleep(0.01)
+        cams = {c["slot"]: c for c in engine.status()["cameras"]}
+    finally:
+        engine.close()
+    assert engine._intake == {}
+    assert cams["overhead"]["liveFps"] > 10
+    assert cams["overhead"]["fps"] > 5
+    assert cams["left_arm"]["fps"] <= 4
+
+
 # -- batches and the handle ---------------------------------------------------------
 
 
