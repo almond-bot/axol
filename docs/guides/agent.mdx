@@ -63,8 +63,8 @@ Each step shows as a line in the chat:
 The agent can:
 
 - Look through any camera in the 3D scene.
-- Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object, across its narrowest part. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
-- Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera to place the fingers more closely.
+- Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object, across its narrowest part. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
+- Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera to check the object. On Axol on Jelly with wrist cameras, the agent still picks the points on the overhead camera's image.
 - Put an object down at a point in a camera image.
 - Move a gripper to a point, or by a few centimeters.
 - Open and close a gripper.
@@ -106,3 +106,4 @@ Press **New chat** to clear the chat and start again. Claude doesn't remember th
 | **The base moves only on a saved map.** | In Teleop's map, choose the saved map from the **Map** menu. |
 | **The robot isn't found on the map yet.** | Press **Find robot**, or drive the robot to an area the map covers. |
 | **The gripper opens only 9.5 cm.** | Ask the agent to pick a narrower part of the object. |
+| **I can't see the surface under that object.** | Make sure the overhead camera sees the table around the object, then ask again. |

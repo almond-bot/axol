@@ -36,7 +36,6 @@ from almond_axol.agent.robot import (
     PARALLEL,
     PARCEL,
     PICK_CLEAR_M,
-    PICK_FALLBACK_IN_M,
     PICK_MAX_IN_M,
     STANDOFF_M,
     AgentError,
@@ -306,10 +305,13 @@ def test_pick_lines_up_goes_in_closes_and_lifts() -> None:
     out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
     assert out["arm"] == "left"
     zs = [m[1][2] for m in session.moves]
-    # No surface in the scene: the fingers go PICK_FALLBACK_IN_M below the
-    # top; the parallel fingers end 5 mm past the tip frame.
-    tip_in = PICK_FALLBACK_IN_M + (PARALLEL.reach_m - 0.145)
-    assert np.allclose(zs, [0.2 + STANDOFF_M, 0.2 - tip_in, 0.2 - tip_in + LIFT_M])
+    # The point picked is on the table itself (the overhead depth is one
+    # flat plane): the fingers stop PICK_CLEAR_M above it. The parallel
+    # fingers end 5 mm past the tip frame.
+    tip_in = -PICK_CLEAR_M + (PARALLEL.reach_m - 0.145)
+    assert np.allclose(
+        zs, [0.2 + STANDOFF_M, 0.2 - tip_in, 0.2 - tip_in + LIFT_M], atol=2e-3
+    )
     assert np.allclose(session.moves[0][1][:2], [0.5, 0.25], atol=1e-6)
     assert [o for _, o in session.grips] == [0.0]
     assert out["steps"][-1].startswith("lifted")
@@ -386,7 +388,7 @@ def test_a_pick_at_a_pixel_runs_on_the_sim_robot_and_ends_over_the_spot() -> Non
         assert out["holding"] is False and out["jaws_stopped_cm"] < 0.2, out
         (tip, R), _ = planner.tips(session.current_q())
         in_scene = (np.linalg.inv(torso.torso_from_scene()) @ [*tip, 1.0])[:3]
-        tip_in = PICK_FALLBACK_IN_M + (PARALLEL.reach_m - 0.145)
+        tip_in = -PICK_CLEAR_M + (PARALLEL.reach_m - 0.145)
         want = spot + (0.0, 0.0, LIFT_M - tip_in)
         assert np.linalg.norm(in_scene - want) < 0.02, (in_scene, want)
         # The fingers close along the tip's X: the line between the points,
@@ -697,6 +699,8 @@ def test_the_two_finger_points_set_the_turn_width_and_opening() -> None:
     # are placed on the plane through the picked middle, not on their depth.
     at = np.array([0.5, 0.25, 0.2])
     hub = _TableHub(_camera_cloud(_looking_down(at, 1.0), 3.0), z=0.2)
+    # The overhead depth is the floor far below: the table is in the scene.
+    hub.obstacles = lambda: _Obstacles(_table(0.2, (0.5, 0.25)))
     session = _FakeSession()
     tools = _tools(session, hub)
     tools.look("overhead")
@@ -1315,7 +1319,9 @@ def test_a_pick_goes_down_to_just_above_the_surface_under_the_object() -> None:
 
     hub = Hub()
     tools._scene = hub  # noqa: SLF001
-    assert tools.fingers_in(top, up, 0.04) == PICK_FALLBACK_IN_M
+    # Nothing seen around it: no guess at a depth that could hit the table.
+    with pytest.raises(AgentError, match="can't see the surface"):
+        tools.fingers_in(top, up, 0.04)
     # Glasses 3 cm tall on a table: the fingers stop PICK_CLEAR_M above it,
     # with the glasses' own top points and a wall farther off left out.
     glasses = _table(0.03, (0.5, 0.2), radius=0.07)
@@ -1324,6 +1330,47 @@ def test_a_pick_goes_down_to_just_above_the_surface_under_the_object() -> None:
     assert tools.fingers_in(top, up, 0.04) == pytest.approx(0.03 - PICK_CLEAR_M)
     # A tall object: at most PICK_MAX_IN_M below its top.
     assert tools.fingers_in(top + (0, 0, 0.2), up, 0.04) == PICK_MAX_IN_M
+    # The point found is the table itself (through a clear lens): the fingers
+    # stop above the table, never below it.
+    on_table = np.array([0.5, 0.2, 0.0])
+    assert tools.fingers_in(on_table, up, 0.04) == pytest.approx(
+        -PICK_CLEAR_M, abs=3e-3
+    )
+    # The point found a bit below the table (depth noise): still above it.
+    assert tools.fingers_in(on_table - (0, 0, 0.01), up, 0.04) < -0.01
+
+
+def test_the_overhead_depth_finds_the_table_before_the_scene() -> None:
+    # The overhead camera sees a table at z = 0.2; the fused scene, with
+    # misplaced wrist depth, has a phantom surface 5 cm lower.
+    at = np.array([0.5, 0.25, 0.23])
+    hub = _TableHub(
+        _camera_cloud(_looking_down(np.array([0.5, 0.25, 0.2]), 1.0), 1.0), z=0.2
+    )
+    hub.obstacles = lambda: _Obstacles(_table(0.15, (0.5, 0.25)))
+    tools = _tools(_FakeSession(), hub)
+    up = np.array([0.0, 0.0, 1.0])
+    assert tools.support_below(at, up, 0.04) == pytest.approx(0.03, abs=3e-3)
+
+
+def test_the_real_robot_moves_to_no_wrist_camera_pixel() -> None:
+    from types import SimpleNamespace
+
+    at = np.array([0.5, 0.25, 0.2])
+    hub = _WristHub(_camera_cloud(_looking_down(at, 1.0), 1.0), z=0.2)
+    session = _FakeSession()
+    tools = _tools(session, hub)
+    tools.look("left_arm")
+    session.controller._robot = SimpleNamespace(mode="hardware")  # noqa: SLF001
+    with pytest.raises(AgentError, match="overhead camera"):
+        tools.pick("left_arm", 319.5, 179.5, 319.5, 219.5)
+    with pytest.raises(AgentError, match="overhead camera"):
+        tools.place("left_arm", 319.5, 199.5, arm="left")
+    assert session.moves == []
+    # The simulator's wrist cameras are where the model says.
+    session.controller._robot = SimpleNamespace(mode="sim")  # noqa: SLF001
+    tools.pick("left_arm", 319.5, 179.5, 319.5, 219.5)
+    assert session.moves
 
 
 def test_a_parcel_pick_puts_the_object_against_the_fixed_blade() -> None:
@@ -1333,6 +1380,7 @@ def test_a_parcel_pick_puts_the_object_against_the_fixed_blade() -> None:
 
     at = np.array([0.5, 0.25, 0.2])
     hub = _TableHub(_camera_cloud(_looking_down(at, 1.0), 3.0), z=0.2)
+    hub.obstacles = lambda: _Obstacles(_table(0.2, (0.5, 0.25)))
     session = _FakeSession()
     tools = _tools(session, hub)
     tools.look("overhead")
@@ -1342,8 +1390,8 @@ def test_a_parcel_pick_puts_the_object_against_the_fixed_blade() -> None:
     # The parallel gripper: the object in the middle, the tip frame deeper
     # than the fingers by how far they end past it.
     assert np.allclose(parallel.grasp[0][:2], [0.5, 0.25], atol=1e-6)
-    tip_in = PICK_FALLBACK_IN_M + (PARALLEL.reach_m - 0.145)
-    assert parallel.grasp[0][2] == pytest.approx(0.2 - tip_in)
+    tip_in = -PICK_CLEAR_M + (PARALLEL.reach_m - 0.145)
+    assert parallel.grasp[0][2] == pytest.approx(0.2 - tip_in, abs=2e-3)
 
     session.controller.gripper_joints = SimpleNamespace(
         drivers=(("left", "left_plate_joint", 0.0, -math.pi),),
@@ -1359,8 +1407,8 @@ def test_a_parcel_pick_puts_the_object_against_the_fixed_blade() -> None:
     assert centre == pytest.approx(PARCEL.jaw_x_m["left"] - width / 2 - JAW_GAP_M)
     # Down: the plate and blade end 7 mm short of the tip frame, so it goes
     # that much deeper for the same finger depth.
-    tip_in = PICK_FALLBACK_IN_M + (PARCEL.reach_m - 0.145)
-    assert parcel.grasp[0][2] == pytest.approx(0.2 - tip_in)
+    tip_in = -PICK_CLEAR_M + (PARCEL.reach_m - 0.145)
+    assert parcel.grasp[0][2] == pytest.approx(0.2 - tip_in, abs=2e-3)
     # The approach is straight above the grasp.
     assert np.allclose(parcel.approach[0][:2], parcel.grasp[0][:2])
 

@@ -122,8 +122,12 @@ down until the fingers are just above the surface it stands on. Put the \
 points on the object's edges, not on the background. For a small object, \
 or when you aren't sure of the points, call line_up first with the same \
 points: the gripper stops 10 cm away, turned and open, and you get its \
-wrist camera's view from there. Then call pick with the points on that \
-image (camera left_arm or right_arm). The gripper comes straight down by default \
+wrist camera's view from there, to check the object and how it lies. Then \
+pick with points on the image line_up names: on the real robot that is \
+always the overhead camera's (wrist camera positions aren't measured well \
+enough to move to). Keep the two points on the object's edges: if the \
+middle between them is a clear lens or a gap, the pick takes the table's \
+height there. The gripper comes straight down by default \
 (approach "above"); use "surface" to come in along the surface instead, \
 for example for a handle on a vertical face.
 - pick reports where the jaws stopped: holding false means they closed \
@@ -1226,8 +1230,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "line_up",
         "Before a pick, for a closer look: the gripper lines up 10 cm away "
         "from the object between two pixels, turned and open as pick would, "
-        "and you get that arm's wrist camera image from there. Then call pick "
-        "with the finger points on the wrist image.",
+        "and you get that arm's wrist camera image from there, to check the "
+        "object. Then pick with points on the image its result names.",
         schema(
             {
                 "camera": _POINT["camera"],

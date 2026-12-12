@@ -66,7 +66,15 @@ PICK_CLEAR_M = 0.006
 PICK_MAX_IN_M = 0.05
 # With no surface under the object in the scene, the fingers go this far
 # below its top (m).
-PICK_FALLBACK_IN_M = 0.02
+# Fewest points a height needs, in the ring around an object, to count as
+# the surface it stands on.
+SUPPORT_MIN_POINTS = 20
+# About this many overhead depth points are read to find that surface.
+HEAD_POINTS = 150_000
+# Wrist cameras whose pixels a pick may use on the real robot: none until
+# their poses on the parcel grippers are measured again (they place depth
+# centimetres off, and pick from a wrist image went into the table).
+PICK_WRIST_SLOTS = ("left_arm", "right_arm")
 # A pick leaves this gap between a fixed jaw and the object's side (m).
 JAW_GAP_M = 0.005
 # Jaws that close to less than this apart (m) held nothing.
@@ -433,6 +441,12 @@ class RobotTools:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The scene point and surface normal at pixel ``(x, y)`` of the last
         image from ``camera``, and ``T_torso_scene`` now."""
+        if camera in PICK_WRIST_SLOTS and self._on_hardware():
+            raise AgentError(
+                "The wrist cameras' positions aren't measured well enough to "
+                "move to a point in their images. Use points on the overhead "
+                "camera's image."
+            )
         look = self.last_look(camera)
         epoch = getattr(self._scene, "epoch", look.epoch)
         if epoch != look.epoch:
@@ -453,6 +467,14 @@ class RobotTools:
             )
         normal = -direction / np.linalg.norm(direction)
         return point, normal, T
+
+    def _on_hardware(self) -> bool:
+        try:
+            session = self._session()
+        except AgentError:
+            return False
+        robot = getattr(getattr(session, "controller", None), "_robot", None)
+        return getattr(robot, "mode", None) == "hardware"
 
     @staticmethod
     def _depth_point(
@@ -991,26 +1013,86 @@ class RobotTools:
     def fingers_in(self, top: np.ndarray, axis: np.ndarray, width: float) -> float:
         """How far below the object's top ``top`` (torso frame, along the
         approach ``axis``) the fingers should go: to :data:`PICK_CLEAR_M`
-        above the surface the object stands on, at most :data:`PICK_MAX_IN_M`.
+        above the surface the object stands on, at most :data:`PICK_MAX_IN_M`
+        below its top. Negative when the top found is the surface itself
+        (a thin or clear object): the fingers then stop above the surface.
 
-        The surface is the most common height among the scene points around
-        the object (a ring just outside its ``width``), below its top.
+        Raises :class:`AgentError` when no surface shows around the object,
+        rather than guess a depth that could drive the fingers into it.
         """
-        obstacles = self._scene.obstacles() if self._scene is not None else None
-        points = getattr(obstacles, "points", None)
-        if points is None or not len(points):
-            return PICK_FALLBACK_IN_M
-        rel = np.asarray(points, np.float64) - top
-        h = rel @ axis
-        r = np.linalg.norm(rel - np.outer(h, axis), axis=1)
+        surface = self.support_below(top, axis, width)
+        if surface is None:
+            raise AgentError(
+                "I can't see the surface under that object, so I don't know how "
+                "far down to go. Look through the overhead camera and pick with "
+                "points on its image."
+            )
+        return float(min(surface - PICK_CLEAR_M, PICK_MAX_IN_M))
+
+    def support_below(
+        self, top: np.ndarray, axis: np.ndarray, width: float
+    ) -> float | None:
+        """How far below ``top`` (m, along ``-axis``) the surface the object
+        stands on is, or None when none shows.
+
+        Looks at the points in a ring just outside the object's ``width``:
+        first the overhead camera's newest depth (one exposure, placed by the
+        head camera's calibration), then the fused scene. The surface is the
+        lowest height that many of them share (the table, not the object's
+        own top or a cable on it); the floor and walls are outside the band.
+        """
         inner = max(width / 2.0 + 0.02, 0.03)
-        near = (r >= inner) & (r <= inner + 0.12) & (h < -0.003) & (h > -0.25)
-        if int(near.sum()) < 20:
-            return PICK_FALLBACK_IN_M
-        bins = np.floor(h[near] / 0.005).astype(int)
-        values, counts = np.unique(bins, return_counts=True)
-        surface = -float(np.median(h[near][bins == values[np.argmax(counts)]]))
-        return float(min(max(surface - PICK_CLEAR_M, 0.003), PICK_MAX_IN_M))
+        for points in (self._head_points(), self._scene_points()):
+            if points is None or not len(points):
+                continue
+            rel = np.asarray(points, np.float64) - top
+            h = rel @ axis
+            r = np.linalg.norm(rel - np.outer(h, axis), axis=1)
+            near = (r >= inner) & (r <= inner + 0.12) & (h > -0.25) & (h < 0.03)
+            if int(near.sum()) < SUPPORT_MIN_POINTS:
+                continue
+            hn = h[near]
+            bins = np.floor(hn / 0.005).astype(int)
+            values, counts = np.unique(bins, return_counts=True)
+            common = values[counts >= max(SUPPORT_MIN_POINTS, 0.2 * counts.max())]
+            lowest = common.min()
+            return -float(np.median(hn[bins == lowest]))
+        return None
+
+    def _head_points(self) -> np.ndarray | None:
+        """The overhead camera's newest depth as torso-frame points, or None."""
+        from ..scene import clouds as live_clouds  # noqa: PLC0415
+        from ..scene.types import HEAD_SLOT  # noqa: PLC0415
+
+        latest = getattr(self._scene, "latest_cloud", None)
+        to_torso = getattr(self._scene, "torso_from_scene", None)
+        if latest is None or to_torso is None:
+            return None
+        try:
+            msg = latest(HEAD_SLOT)
+            if msg is None:
+                return None
+            frame = live_clouds.decode_cloud(msg)
+            depth = np.asarray(frame.depth, np.float32)
+            step = max(1, int(math.sqrt(depth.size / HEAD_POINTS)))
+            d = depth[::step, ::step]
+            v, u = np.nonzero(np.isfinite(d) & (d > 0.05))
+            z = d[v, u].astype(np.float64)
+            fx, fy, cx, cy = (float(k) for k in frame.K)
+            cam = np.c_[
+                (u * step - cx) / fx * z, (v * step - cy) / fy * z, z, np.ones(len(z))
+            ]
+            T = np.asarray(to_torso(), np.float64) @ np.asarray(
+                frame.T_scene_cam, np.float64
+            )
+            return (cam @ T.T)[:, :3]
+        except Exception:  # noqa: BLE001 - the fused scene then
+            _logger.debug("agent: reading the overhead depth failed", exc_info=True)
+            return None
+
+    def _scene_points(self) -> np.ndarray | None:
+        obstacles = self._scene.obstacles() if self._scene is not None else None
+        return getattr(obstacles, "points", None)
 
     def pick(
         self,
@@ -1118,7 +1200,11 @@ class RobotTools:
             width=info["width"],
             height=info["height"],
             next=(
-                f"This is the {wrist} camera from there. Call pick with "
+                f"This is the {wrist} camera from there, to check the object "
+                "and how it lies. Then call pick with the two finger points on "
+                f"the {camera} camera's image."
+                if self._on_hardware()
+                else f"This is the {wrist} camera from there. Call pick with "
                 f'camera "{wrist}" and the two finger points on this image.'
             ),
         )
