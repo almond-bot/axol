@@ -247,6 +247,7 @@ def handle_scene_message(
         live = message.get("live")
         clouds = message.get("clouds")
         views = message.get("views")
+        video = message.get("video")
         if lod is not None and lod not in (0, 1):
             return False
         if budget is not None and budget <= 0:
@@ -259,7 +260,15 @@ def handle_scene_message(
             return False
         if views is not None and not isinstance(views, bool):
             return False
-        if all(v is None for v in (lod, budget, focus, fine, live, clouds, views)):
+        if video is not None and not (
+            isinstance(video, list)
+            and len(video) <= 16
+            and all(isinstance(v, str) and len(v) <= 16 for v in video)
+        ):
+            return False
+        if all(
+            v is None for v in (lod, budget, focus, fine, live, clouds, views, video)
+        ):
             return False
         hub.set_view(
             sub,
@@ -270,6 +279,7 @@ def handle_scene_message(
             live=live,
             clouds=clouds,
             views=views,
+            video=video,
         )
         return True
     if kind == "pick":

@@ -54,7 +54,7 @@ A viewer that doesn't ask never sees these messages.
 Live point clouds
 ─────────────────
 A viewer that asks for them (``"clouds": true``, or ``?clouds=1``) also gets
-every depth camera's newest frame as a point cloud (``LPC1``,
+every depth camera's newest frame as a point cloud (``LPC2``,
 :mod:`almond_axol.scene.clouds`). As with the live view, frames are never
 queued: a viewer holds at most one waiting frame per camera, a newer one
 replaces it, and one older than ``CLOUD_STALE_S`` when its turn comes is
@@ -67,8 +67,16 @@ switches the viewer over. The camera whose last frame went out longest ago goes
 first, so with the head camera at 10 frames a second the wrist cameras still
 get their turns. A viewer that doesn't ask never sees these messages.
 
+A viewer that colors a camera's clouds from that camera's video says so
+(``"video": [slots]``). It then gets that camera's newest cloud without its
+image (when the cloud has a lens block to map it into the video); any other
+viewer gets the camera's newest cloud with an image. The hub keeps each
+camera's newest cloud with an image for the agent (:meth:`SceneHub.latest_cloud`).
+
 The hub tells the worker (``set_outputs``) whether anyone watches the live
-view or the clouds, so it makes neither for nobody.
+view or the clouds, so it makes neither for nobody, and
+(``set_cloud_video``) which cameras every cloud viewer colors from the video,
+so it makes their images only now and then.
 
 Captured views
 ──────────────
@@ -85,13 +93,15 @@ doesn't ask never sees these messages.
 Client to server
 ────────────────
 * ``{"type": "view", "lod": 0|1, "budget": points, "focus": [x, y, z],
-  "fine": bool, "live": bool, "clouds": bool, "views": bool}``. Any field may be left out to keep its value. A new LOD
+  "fine": bool, "live": bool, "clouds": bool, "views": bool, "video": [slots]}``.
+  Any field may be left out to keep its value. ``video`` names the cameras
+  whose clouds the viewer colors from their video. A new LOD
   resends each chunk at that LOD (each chunk message replaces the chunk, so
   there is no gap).
 * ``{"type": "pick", "seq", "origin": [3], "dir": [3]}``. One pick runs at a
   time per viewer; a newer pick waiting behind it replaces an older waiting
   one, which gets no reply.
-* ``{"type": "ack", "bytes": n}`` after each point cloud (``LPC1``) the
+* ``{"type": "ack", "bytes": n}`` after each point cloud (``LPC2``) the
   viewer received: ``n`` is its length. Paces the clouds to the link.
 * ``{"type": "reset"}`` clears the scene for every viewer.
 * ``{"type": "pause", "on": bool}`` pauses fusion (panel socket only; the VR
@@ -159,6 +169,8 @@ serialized with the rest by a lock).
     (:mod:`almond_axol.scene.clouds`).
 ``set_outputs(live: bool, clouds: bool) -> None`` (optional)
     Whether any viewer watches the live view and the point clouds.
+``set_cloud_video(slots: frozenset[str]) -> None`` (optional)
+    The cameras every cloud viewer colors from the video.
 ``status() -> dict``
     Polled twice a second. Any of these keys, all optional: ``state``
     (``"starting"|"live"|"paused"|"error"``), ``message``, ``frame``
@@ -232,8 +244,10 @@ LIDAR_CHECK_S = 5.0
 OBSTACLE_RANGE_M = 1.5
 
 # Byte rate each viewer may use, and the burst it may run ahead.
-# The panel's covers three live point clouds (about 130 KB a frame each) at
-# a few frames a second, beside the chunks and captured views.
+# The panel's covers three live point clouds (about 175 KB a frame each at
+# 960 x 600 when colored from the video) at a few frames a second, beside the
+# chunks and captured views. A viewer that acknowledges clouds gets them as
+# fast as its link takes them instead.
 BYTE_RATE = {"panel": 4_000_000, "vr": 1_000_000}
 BURST_S = 0.5
 # Default point budget and LOD by client (Quest 3: about 300 k scene points).
@@ -259,9 +273,10 @@ LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.1}
 CLOUD_STALE_S = 1.0
 CLOUD_SHARE = 0.6
 # A viewer that acknowledges clouds may have this many bytes of them on the
-# way: about two and a half full-size frames (a 1920 x 1200 cloud is about
-# 3 MB), so the next frame goes out while the viewer decodes the last.
-CLOUD_WINDOW = 8_000_000
+# way: about three full-size frames (a 1920 x 1200 cloud is about 0.6 MB
+# colored from the video, 0.9 MB with its image), so the next frame goes out
+# while the viewer decodes the last.
+CLOUD_WINDOW = 3_000_000
 # Captured views: the share of a viewer's byte rate new views may use.
 VIEW_SHARE = 0.3
 
@@ -526,6 +541,8 @@ class SceneSubscriber:
     # Live point clouds: whether it takes them, the last frame it got and
     # when, by camera slot, its own byte allowance, and counters.
     clouds: bool = False
+    # The cameras it colors from their video: their clouds go without images.
+    video: frozenset[str] = frozenset()
     cloud_frame: dict[str, int] = dataclasses.field(default_factory=dict)
     cloud_at: dict[str, float] = dataclasses.field(default_factory=dict)
     cloud_tokens: float = 0.0
@@ -765,8 +782,14 @@ class SceneHub:
         self._live_setups: dict[str, tuple[int, bytes]] = {}
         self._live_frames: dict[str, tuple[int, bytes, float]] = {}
         self._live_n = 0
-        # Live point clouds by camera slot: (hub counter, message, capture time).
-        self._clouds: dict[str, tuple[int, bytes, float]] = {}
+        # Live point clouds by camera slot: (hub counter, message, capture
+        # time, the message without its image), the newest of each camera
+        # and its newest with an image (for viewers without its video, and
+        # the agent).
+        self._clouds: dict[str, tuple[int, bytes, float, bytes]] = {}
+        self._images: dict[str, tuple[int, bytes, float, bytes]] = {}
+        # What the worker was last told every cloud viewer colors from video.
+        self._cloud_video: frozenset[str] = frozenset()
         # What the worker was last told anyone watches: (live, clouds).
         self._outputs: tuple[bool, bool] | None = None
         # Captured views by id.
@@ -862,9 +885,11 @@ class SceneHub:
         live: bool | None = None,
         clouds: bool | None = None,
         views: bool | None = None,
+        video: Any = None,
     ) -> None:
         """Change a viewer's LOD, point budget, focus, fine level, live view,
-        live point clouds or captured views."""
+        live point clouds, captured views or the cameras it colors from
+        their video."""
         with self._lock:
             if lod in (0, 1) and lod != sub.lod:
                 sub.lod = int(lod)
@@ -883,6 +908,8 @@ class SceneHub:
                 sub.clouds = bool(clouds)
                 sub.cloud_frame.clear()
                 sub.cloud_at.clear()
+            if video is not None:
+                sub.video = frozenset(str(v) for v in video)
             if views is not None and bool(views) != sub.views:
                 sub.views = bool(views)
                 # Turned off, the viewer drops its views; on again, all go out.
@@ -978,7 +1005,13 @@ class SceneHub:
         ago."""
         clock = time.perf_counter()
         due = []
-        for slot, (n, msg, t) in self._clouds.items():
+        for slot in self._clouds:
+            if slot in sub.video:
+                n, full, t, msg = self._clouds[slot]
+            elif slot in self._images:
+                n, msg, t, _ = self._images[slot]
+            else:
+                continue
             if sub.cloud_frame.get(slot, -1) >= n:
                 continue
             if clock - t > CLOUD_STALE_S:
@@ -1017,18 +1050,23 @@ class SceneHub:
         return msg
 
     def _apply_clouds(self, messages: list[bytes]) -> bool:
-        """Keep each camera's newest point cloud. True when one arrived."""
+        """Keep each camera's newest point cloud, and its newest with an
+        image. True when one arrived."""
         changed = False
         with self._lock:
             for msg in messages:
                 if not live_clouds.is_cloud(msg):
                     continue
                 self._live_n += 1
-                self._clouds[live_clouds.cloud_slot(msg)] = (
-                    self._live_n,
-                    live_clouds.restamp_epoch(msg, self._epoch),
-                    live_clouds.cloud_time(msg),
-                )
+                msg = live_clouds.restamp_epoch(msg, self._epoch)
+                slot = live_clouds.cloud_slot(msg)
+                bare = msg
+                if live_clouds.has_lens(msg):
+                    bare = live_clouds.strip_image(msg)
+                entry = (self._live_n, msg, live_clouds.cloud_time(msg), bare)
+                self._clouds[slot] = entry
+                if live_clouds.has_image(msg):
+                    self._images[slot] = entry
                 changed = True
         return changed
 
@@ -1316,18 +1354,21 @@ class SceneHub:
         return {"type": "pick", "hit": hit_json, "T_torso_scene": _pose12(T)}
 
     def latest_cloud(self, slot: str) -> bytes | None:
-        """Camera ``slot``'s newest live point cloud (``LPC1``), or None.
+        """Camera ``slot``'s newest live point cloud with its image
+        (``LPC2``), or None.
 
         Clouds are made only while a viewer watches them (the Teleop page
-        with the scene shown)."""
+        with the scene shown). A camera every viewer colors from its video
+        gets an image at least every :data:`~almond_axol.scene.clouds.
+        LOOK_IMAGE_S`."""
         with self._lock:
-            held = self._clouds.get(slot)
+            held = self._images.get(slot)
         return None if held is None else held[1]
 
     def cloud_slots(self) -> list[str]:
         """The cameras with a live point cloud now."""
         with self._lock:
-            return sorted(self._clouds)
+            return sorted(self._images)
 
     @property
     def epoch(self) -> int:
@@ -1714,6 +1755,7 @@ class SceneHub:
             # The waiting frame was posed in the old scene frame.
             self._live_frames.clear()
             self._clouds.clear()
+            self._images.clear()
             self._views.clear()
             clear = scn.encode_clear(self._epoch)
             for sub in self._subs:
@@ -1760,6 +1802,7 @@ class SceneHub:
         self._error = None
         self._worker = worker
         self._outputs = None
+        self._cloud_video = frozenset()
         self._sources = list(sources)
         # Hand the new worker the history still in the feed (a fixed mount
         # publishes its base pose once).
@@ -1782,6 +1825,7 @@ class SceneHub:
             self._live_setups.clear()
             self._live_frames.clear()
             self._clouds.clear()
+            self._images.clear()
             self._views.clear()
 
     def _check_lidar(self) -> None:
@@ -1910,7 +1954,9 @@ class SceneHub:
 
     def _tell_outputs(self) -> None:
         """Tell the worker whether anyone watches the live view or the
-        clouds, when that changed."""
+        clouds, when that changed (and which cameras every cloud viewer
+        colors from the video)."""
+        self._tell_cloud_video()
         set_outputs = getattr(self._worker, "set_outputs", None)
         if set_outputs is None:
             return
@@ -1927,6 +1973,24 @@ class SceneHub:
             self._outputs = want
         except Exception:  # noqa: BLE001 - the outputs are optional
             _logger.exception("scene worker: set_outputs failed")
+
+    def _tell_cloud_video(self) -> None:
+        """Tell the worker which cameras every cloud viewer colors from the
+        video, when that changed."""
+        set_video = getattr(self._worker, "set_cloud_video", None)
+        if set_video is None:
+            return
+        with self._lock:
+            sets = [s.video for s in self._subs if s.clouds]
+        want = frozenset.intersection(*sets) if sets else frozenset()
+        if want == self._cloud_video:
+            return
+        try:
+            with self._worker_lock:
+                set_video(want)
+            self._cloud_video = want
+        except Exception:  # noqa: BLE001 - the clouds keep their images
+            _logger.exception("scene worker: set_cloud_video failed")
 
     def _pump_clouds(self) -> None:
         """Take the worker's point clouds and wake the viewers of them."""

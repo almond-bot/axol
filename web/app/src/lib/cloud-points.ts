@@ -20,7 +20,10 @@
  *   patch and takes the image's color there, so the points show the image
  *   at its full resolution (twice the depth grid's), and a close look shows
  *   the image, not flat squares. Fragments outside the patch draw nothing.
- *   There is no blur or lighting: the color is the camera's.
+ *   There is no blur or lighting: the color is the camera's. A live cloud
+ *   colored from the camera's video (`lib/cloud-video.ts`) maps the place
+ *   on the patch through the camera's lens into the raw video frame instead
+ *   ({@link lensUV}); a fragment the video doesn't cover draws nothing.
  * - **Kept views** also carry per-tile states from the server: tiles not to
  *   draw and when each tile's surface was last seen, so **Scene age** hides
  *   and fades them like the voxels. A kept point also hides where a live
@@ -42,6 +45,7 @@ import {
   GLSL3,
   Group,
   LinearFilter,
+  Matrix3,
   Matrix4,
   NearestFilter,
   Points,
@@ -72,7 +76,7 @@ import {
 } from "@/lib/live-range"
 import { SHADE_PASS } from "@/lib/depth-shading"
 import { AGE_GLSL } from "@/lib/scene-cloud"
-import type { CloudFrame, CloudImage, LiveClouds } from "@/lib/scene-clouds"
+import type { CloudFrame, CloudImage, LiveClouds, VideoLens } from "@/lib/scene-clouds"
 
 /** Neighbouring cells within this share of a cell's depth are on its surface. */
 export const CLOUD_JUMP = 0.04
@@ -460,12 +464,71 @@ const vertexShader = /* glsl */ `
   }
 `
 
+/**
+ * Where grid position `(x, y)` (cells; the grid's rectified intrinsics `K`)
+ * lands in the camera's raw video eye, as fractions of its width and
+ * height, or null outside it. The fragment shader's `lensUV` does the same;
+ * `almond_axol/scene/clouds.py::video_uv` is the reference.
+ */
+export function lensUV(
+  lens: VideoLens,
+  K: readonly number[],
+  x: number,
+  y: number
+): [number, number] | null {
+  const rx = (x - K[2]) / K[0]
+  const ry = (y - K[3]) / K[1]
+  const R = lens.R
+  const X = R[0] * rx + R[1] * ry + R[2]
+  const Y = R[3] * rx + R[4] * ry + R[5]
+  const Z = R[6] * rx + R[7] * ry + R[8]
+  if (Z <= 1e-6) return null
+  const nx = X / Z
+  const ny = Y / Z
+  const r2 = nx * nx + ny * ny
+  if (r2 > lens.maxR2) return null
+  const [k1, k2, p1, p2, k3, k4, k5, k6] = lens.dist
+  const radial = (1 + r2 * (k1 + r2 * (k2 + r2 * k3))) / (1 + r2 * (k4 + r2 * (k5 + r2 * k6)))
+  const dx = nx * radial + 2 * p1 * nx * ny + p2 * (r2 + 2 * nx * nx)
+  const dy = ny * radial + p1 * (r2 + 2 * ny * ny) + 2 * p2 * nx * ny
+  const u = (lens.K[0] * dx + lens.K[2] + 0.5) / lens.width
+  const v = (lens.K[1] * dy + lens.K[3] + 0.5) / lens.height
+  if (u < 0 || u > 1 || v < 0 || v > 1) return null
+  return [u, v]
+}
+
 const fragmentShader = /* glsl */ `
   uniform sampler2D uImage;
   uniform vec2 uDepthSize;
   uniform vec2 uImageSize;
   uniform float uGrow;
   uniform float uShadePass;
+  uniform vec4 uK;
+  // Coloring from the video (lensUV in cloud-points.ts).
+  uniform float uLensOn;
+  uniform vec2 uLensSize;
+  uniform vec4 uLensK;
+  uniform vec4 uLensD0;
+  uniform vec4 uLensD1;
+  uniform mat3 uLensR;
+  uniform float uLensMaxR2;
+  vec2 lensUV(vec2 g) {
+    vec3 ray = uLensR * vec3((g - uK.zw) / uK.xy, 1.0);
+    if (ray.z <= 1.0e-6) return vec2(-1.0);
+    vec2 n = ray.xy / ray.z;
+    float r2 = dot(n, n);
+    if (r2 > uLensMaxR2) return vec2(-1.0);
+    float radial = (1.0 + r2 * (uLensD0.x + r2 * (uLensD0.y + r2 * uLensD1.x)))
+      / (1.0 + r2 * (uLensD1.y + r2 * (uLensD1.z + r2 * uLensD1.w)));
+    float p1 = uLensD0.z;
+    float p2 = uLensD0.w;
+    vec2 d = n * radial + vec2(
+      2.0 * p1 * n.x * n.y + p2 * (r2 + 2.0 * n.x * n.x),
+      p1 * (r2 + 2.0 * n.y * n.y) + 2.0 * p2 * n.x * n.y);
+    vec2 uv = (uLensK.xy * d + uLensK.zw + 0.5) / uLensSize;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec2(-1.0);
+    return uv;
+  }
   in vec2 vPc;
   flat in mat2 vToCell;
   flat in float vSize;
@@ -479,7 +542,15 @@ const fragmentShader = /* glsl */ `
     vec2 c = vToCell * ((gl_PointCoord - 0.5) * vSize);
     if (max(abs(c.x), abs(c.y)) > 0.5 * uGrow) discard;
     vec2 px = vPc + c * uImageSize / uDepthSize;
-    vec3 rgb = texture(uImage, (px + 0.5) / uImageSize).rgb;
+    vec3 rgb;
+    if (uLensOn > 0.5) {
+      // px is a grid position here (the image size is the grid's).
+      vec2 uv = lensUV(px);
+      if (uv.x < 0.0) discard;
+      rgb = texture(uImage, uv).rgb;
+    } else {
+      rgb = texture(uImage, (px + 0.5) / uImageSize).rgb;
+    }
     #ifdef KEPT
     float shade;
     rgb = ageColor(rgb, vAge, shade);
@@ -612,6 +683,13 @@ export class CloudPoints {
       uDepthSize: { value: new Vector2(1, 1) },
       uImageSize: { value: new Vector2(1, 1) },
       uK: { value: new Vector4(1, 1, 0, 0) },
+      uLensOn: { value: 0 },
+      uLensSize: { value: new Vector2(1, 1) },
+      uLensK: { value: new Vector4(1, 1, 0, 0) },
+      uLensD0: { value: new Vector4() },
+      uLensD1: { value: new Vector4() },
+      uLensR: { value: new Matrix3() },
+      uLensMaxR2: { value: 0 },
       uShadePass: SHADE_PASS,
       ...view,
     }
@@ -667,7 +745,8 @@ export class CloudPoints {
     const u = this.uniforms
     u.uDepth.value = tex
     ;(u.uDepthSize.value as Vector2).set(w, h)
-    ;(u.uImageSize.value as Vector2).set(data.imageWidth, data.imageHeight)
+    if (u.uLensOn.value) (u.uImageSize.value as Vector2).set(w, h)
+    else (u.uImageSize.value as Vector2).set(data.imageWidth, data.imageHeight)
     ;(u.uK.value as Vector4).set(data.K[0], data.K[1], data.K[2], data.K[3])
     this.points.geometry.setDrawRange(0, w * h)
     if (this.points.frustumCulled) {
@@ -678,8 +757,24 @@ export class CloudPoints {
     if (u.uSceneFromCam) (u.uSceneFromCam.value as Matrix4).copy(this.points.matrix)
   }
 
-  /** The image over the grid (a decoded JPEG). The caller keeps it until replaced. */
-  setImage(image: CloudImage) {
+  /**
+   * The image over the grid: a decoded JPEG, or with `lens` a raw video
+   * frame (one eye) the lens maps the grid into. Call before
+   * {@link setDepth}. The caller keeps the image until replaced.
+   */
+  setImage(image: CloudImage, lens: VideoLens | null = null) {
+    const u = this.uniforms
+    u.uLensOn.value = lens ? 1 : 0
+    if (lens) {
+      ;(u.uLensSize.value as Vector2).set(lens.width, lens.height)
+      ;(u.uLensK.value as Vector4).set(lens.K[0], lens.K[1], lens.K[2], lens.K[3])
+      const d = lens.dist
+      ;(u.uLensD0.value as Vector4).set(d[0], d[1], d[2], d[3])
+      ;(u.uLensD1.value as Vector4).set(d[4], d[5], d[6], d[7])
+      const R = lens.R
+      ;(u.uLensR.value as Matrix3).set(R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8])
+      u.uLensMaxR2.value = lens.maxR2
+    }
     this.imageTex?.dispose()
     const tex = new Texture(image as TexImageSource)
     tex.flipY = false
@@ -768,8 +863,8 @@ export class LiveCloudPoints {
       }
       if (item.frame !== cloud.frame) {
         item.frame = cloud.frame
+        item.points.setImage(cloud.image, cloud.fromVideo ? cloud.frame.lens : null)
         item.points.setDepth(cloud.frame)
-        item.points.setImage(cloud.image)
       }
       item.points.points.visible = item.points.ready && store.fresh(slot, now)
     }

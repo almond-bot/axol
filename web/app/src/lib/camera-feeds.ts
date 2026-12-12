@@ -5,6 +5,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useAxolVideo, type CameraStreams } from "@almond/axol-vr-client"
+import { cameraVideoFeeds } from "@/lib/cloud-video"
 import { vrHostname } from "@/lib/vr-socket"
 
 /**
@@ -162,6 +163,11 @@ export function useCameraFeeds(
   }, [available])
 
   const feeds = useMemo(() => (enabled ? selectFeeds(streams) : []), [streams, enabled])
+  // The scene's live point clouds color themselves from these videos.
+  useEffect(() => {
+    cameraVideoFeeds.set(feeds)
+  }, [feeds])
+  useEffect(() => () => cameraVideoFeeds.set([]), [])
   return {
     feeds,
     wsOpen,

@@ -330,30 +330,29 @@ def fill_cracks(grid: np.ndarray, keep_empty: np.ndarray | None = None) -> np.nd
     h, w = out.shape
     if h < 3 or w < 3:
         return out
+    offsets = [(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx]
     for _ in range(CRACK_PASSES):
-        pad = np.pad(out, 1)
-        nb = np.stack(
-            [
-                pad[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
-                for dy in (-1, 0, 1)
-                for dx in (-1, 0, 1)
-                if dy or dx
-            ]
-        )
-        has = nb > 0
-        count = has.sum(axis=0)
+        # Only the empty cells with enough neighbours are looked at closely:
+        # a few percent of the grid.
+        has = np.pad(out > 0, 1).view(np.uint8)
+        count = np.zeros((h, w), np.uint8)
+        for dy, dx in offsets:
+            count += has[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
         hole = (out <= 0) & (count >= CRACK_NEIGHBOURS)
         if keep_empty is not None:
             hole &= ~keep_empty
-        if not hole.any():
+        idx = np.flatnonzero(hole)
+        if not len(idx):
             break
-        vals = np.where(has, nb, np.nan)[:, hole]
+        ys, xs = np.divmod(idx, w)
+        pad = np.pad(out, 1)
+        nb = np.stack([pad[ys + 1 + dy, xs + 1 + dx] for dy, dx in offsets])
+        vals = np.where(nb > 0, nb, np.nan)
         with np.errstate(all="ignore"):
             lo, hi = np.nanmin(vals, axis=0), np.nanmax(vals, axis=0)
             mid = np.nanmedian(vals, axis=0)
         ok = (hi - lo) <= CRACK_REL * mid
-        idx = np.flatnonzero(hole)[ok]
-        out.flat[idx] = mid[ok]
+        out.flat[idx[ok]] = mid[ok]
     return out
 
 

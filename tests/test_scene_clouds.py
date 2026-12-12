@@ -1,11 +1,13 @@
-"""Live point clouds: the LPC1 coding, the publisher, the worker's clouds of
-every depth camera, the hub's share and turn-taking, and the socket."""
+"""Live point clouds: the LPC2 coding, the publisher, the worker's clouds of
+every depth camera, the hub's share and turn-taking, coloring from the
+video, and the socket."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+import zlib
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,6 +27,7 @@ from almond_axol.scene.worker import EngineOptions, SceneEngine, SceneWorkerHand
 from almond_axol.serve import scene_link
 from almond_axol.serve.scene_link import SceneHub
 from almond_axol.serve.sockets import handle_scene_message
+from tests.test_scene_live import CONF, SERIAL
 
 JELLY = urdf_path(AxolModel.MOBILE)
 K = (600.0, 600.0, 479.5, 299.5)
@@ -462,5 +465,250 @@ def test_a_viewer_that_acks_gets_clouds_as_fast_as_it_takes_them(
         assert not handle_scene_message(
             hub, sub, json.dumps({"type": "ack", "bytes": -1})
         )
+
+    asyncio.run(main())
+
+
+# -- the depth code -------------------------------------------------------------
+
+
+def test_depth_keeps_millimetres_near_and_coarser_steps_far() -> None:
+    z = np.concatenate([np.linspace(0.05, 1.0, 2000), np.linspace(1.0, 20.0, 2000)])
+    back = clouds.dequantize_depth(clouds.quantize_depth(z))
+    err = np.abs(back - z)
+    near = z <= 1.0
+    assert err[near].max() <= 0.0005 + 1e-6
+    # About half a step, (z / NEAR)^2 mm, beyond it.
+    step = (z[~near] * 1000 / clouds.NEAR_MM) ** 2 / 1000
+    assert np.all(err[~near] <= 0.51 * step + 1e-5)
+    assert err[~near].max() / z[~near].max() < 0.011
+    # No depth stays no depth; NaN and negative count as none.
+    q = clouds.quantize_depth(np.array([0.0, np.nan, -1.0, 1e-5, 1e6], np.float32))
+    assert list(q[:3]) == [0, 0, 0] and q[3] == 1 and q[4] == 2 * clouds.NEAR_MM - 1
+
+
+def test_the_depth_code_round_trips_and_beats_the_millimetre_code() -> None:
+    from almond_axol.scene.live import depth_to_mm, gradient_encode
+
+    rng = np.random.default_rng(3)
+    h, w = 120, 200
+    v, u = np.mgrid[0:h, 0:w]
+    depth = (0.6 + 0.01 * u + 0.004 * v + rng.normal(0, 0.0008, (h, w))).astype(
+        np.float32
+    )
+    depth[rng.random((h, w)) < 0.05] = 0.0
+    depth[40:60, 50:90] = 0.45  # a box nearer than the wall
+    data = clouds.encode_depth(depth)
+    back = clouds.decode_depth(data, w, h)
+    q = clouds.quantize_depth(depth)
+    np.testing.assert_array_equal(clouds.quantize_depth(back), q)
+    assert np.array_equal(back > 0, depth > 0)
+    lpc1 = len(zlib.compress(gradient_encode(depth_to_mm(depth)).tobytes(), 1))
+    assert len(data) < 0.9 * lpc1
+    with pytest.raises(ValueError):
+        clouds.decode_depth(data, w + 1, h)
+
+
+def _lens(calib_dir: Any) -> clouds.VideoLens:
+    from almond_axol.scene.live import rectification_rotation
+
+    raw, R = rectification_rotation(SERIAL, "HD1200", calib_dir)
+    return clouds.VideoLens.from_lens(raw, R)
+
+
+@pytest.fixture
+def calib(tmp_path: Any) -> Any:
+    (tmp_path / f"SN{SERIAL}.conf").write_text(CONF)
+    return tmp_path
+
+
+def test_a_cloud_with_a_lens_round_trips_and_its_image_can_be_left_out(
+    calib: Any,
+) -> None:
+    lens = _lens(calib)
+    depth = np.full((30, 48), 1.5, np.float32)
+    msg = clouds.encode_cloud(
+        2, 5, 3.25, "overhead", K, _pose(), depth, _JPEG, (96, 60), lens=lens
+    )
+    assert clouds.has_lens(msg) and clouds.has_image(msg)
+    frame = clouds.decode_cloud(msg)
+    assert frame.lens is not None and frame.flags & clouds.FLAG_LENS
+    assert (frame.lens.width, frame.lens.height) == (1920, 1200)
+    assert frame.lens.fx == pytest.approx(lens.fx)
+    assert frame.lens.dist == pytest.approx(lens.dist, rel=1e-5)
+    assert frame.lens.R_lens_rect == pytest.approx(lens.R_lens_rect, abs=1e-7)
+    assert frame.jpeg == _JPEG and frame.image_size == (96, 60)
+    bare = clouds.strip_image(msg)
+    assert len(bare) == len(msg) - len(_JPEG)
+    assert clouds.has_lens(bare) and not clouds.has_image(bare)
+    got = clouds.decode_cloud(bare)
+    assert got.jpeg == b"" and got.image_size == (0, 0)
+    np.testing.assert_array_equal(got.depth, frame.depth)
+    assert (got.seq, got.t, got.slot) == (5, 3.25, "overhead")
+    assert clouds.strip_image(bare) == bare
+    # Without a lens there is no block.
+    plain = clouds.encode_cloud(2, 5, 3.25, "x", K, _pose(), depth, _JPEG, (96, 60))
+    assert not clouds.has_lens(plain) and clouds.decode_cloud(plain).lens is None
+    with pytest.raises(ValueError):
+        clouds.decode_cloud(msg[: clouds.HEADER + 10])
+
+
+def test_video_uv_lands_where_the_live_view_maps_the_grid(calib: Any) -> None:
+    from almond_axol.scene.live import raw_uv_map, rectification_rotation
+
+    raw, R = rectification_rotation(SERIAL, "HD1200", calib)
+    lens = clouds.VideoLens.from_lens(raw, R)
+    Kg = (367.5, 367.4, 479.5, 299.5)  # a 960 x 600 rectified grid
+    want = raw_uv_map(Kg, (960, 600), raw, R)
+    v, u = np.mgrid[0:600, 0:960]
+    got = clouds.video_uv(lens, Kg, np.stack([u, v], -1))
+    ok = np.isfinite(want[..., 0])
+    assert ok.mean() > 0.95
+    np.testing.assert_array_equal(np.isfinite(got[..., 0]), ok)
+    # Within a tenth of a pixel of the 1920 x 1200 eye.
+    assert np.abs(got[ok] - want[ok]).max() * 1920 < 0.1
+
+
+# -- images only where they are needed --------------------------------------------
+
+
+def test_a_camera_colored_from_video_gets_an_image_only_now_and_then(
+    calib: Any,
+) -> None:
+    lens = _lens(calib)
+    pub = clouds.CloudPublisher(max_hz=0, total_hz=0)
+    pub.set_video({"overhead"})
+
+    def run(slot: str, t: float, lens: Any) -> bytes:
+        assert pub.publish(slot, _wall(), _rgb(), K, _pose(), t, 0, lens=lens)
+        (msg,) = pub.take()
+        return msg
+
+    seen = [clouds.has_image(run("overhead", 1 + i / 15, lens)) for i in range(17)]
+    # The first, then every LOOK_IMAGE_S (15 frames a second).
+    assert seen[0] and sum(seen) == 3
+    assert all(clouds.has_lens(run("overhead", 3.0 + i / 15, lens)) for i in range(2))
+    # Without a lens, or not colored from the video: always an image.
+    assert all(clouds.has_image(run("overhead", 5 + i / 15, None)) for i in range(3))
+    assert all(clouds.has_image(run("left_arm", 6 + i / 15, lens)) for i in range(3))
+    # A frame with an image that a newer one without replaced before it was
+    # taken still goes out, ahead of it.
+    pub.set_video({"overhead", "left_arm"})
+    pub.publish("left_arm", _wall(), _rgb(), K, _pose(), 10.0, 0, lens=lens)
+    pub.publish("left_arm", _wall(), _rgb(), K, _pose(), 10.07, 0, lens=lens)
+    out = pub.take()
+    assert [clouds.has_image(m) for m in out] == [True, False]
+    assert [clouds.cloud_time(m) for m in out] == [10.0, 10.07]
+
+
+def test_the_handle_keeps_a_cameras_newest_image_for_the_agent(calib: Any) -> None:
+    lens = _lens(calib)
+    handle = SceneWorkerHandle(urdf=JELLY, mode="thread")
+    pub = clouds.CloudPublisher(max_hz=0)
+    pub.set_video({"overhead"})
+    for t in (1.0, 1.1, 1.2):
+        pub.publish("overhead", _wall(), _rgb(), K, _pose(), t, 0, lens=lens)
+        handle._add_clouds(pub.take())
+    out = handle.take_clouds()
+    assert [(clouds.cloud_time(m), clouds.has_image(m)) for m in out] == [
+        (1.0, True),
+        (1.2, False),
+    ]
+    handle.set_cloud_video({"overhead"})
+    assert handle._cloud_video == frozenset({"overhead"})
+
+
+def test_the_worker_finds_a_cameras_lens_and_sim_cameras_have_none(
+    calib: Any,
+) -> None:
+    from almond_axol.scene.worker import _Cam
+
+    rig = _Rig(live_calib_dir=str(calib))
+    cam = next(iter(rig.engine.cams.values()))
+    assert isinstance(cam, _Cam) and rig.engine._lens_for(cam) is None
+    real = SimpleNamespace(
+        slot="overhead",
+        spec=DepthSourceSpec(
+            "overhead", SERIAL, "ZED X Mini", "depth-shm", {}, "HD1200"
+        ),  # type: ignore[arg-type]
+    )
+    lens = rig.engine._lens_for(real)  # type: ignore[arg-type]
+    assert lens is not None and lens.width == 1920
+    # No calibration file: no lens, and the clouds keep their images.
+    other = SimpleNamespace(
+        slot="left_arm",
+        spec=DepthSourceSpec("left_arm", 1234, "ZED X Nano", "depth-shm", {}, "HD1200"),  # type: ignore[arg-type]
+    )
+    assert rig.engine._lens_for(other) is None  # type: ignore[arg-type]
+
+
+class _VideoWorker(_CloudWorker):
+    def __init__(self) -> None:
+        super().__init__()
+        self.video: list[frozenset[str]] = []
+
+    def set_cloud_video(self, slots: frozenset[str]) -> None:
+        self.video.append(slots)
+
+
+def test_viewers_with_the_video_get_clouds_without_images(
+    depth_source: Any,  # noqa: ARG001
+    calib: Any,
+) -> None:
+    lens = _lens(calib)
+    worker = _VideoWorker()
+
+    def cloud(seq: int, image: bool = True) -> bytes:
+        depth = np.full((30, 48), 1.0, np.float32)
+        return clouds.encode_cloud(
+            0, seq, time.perf_counter(), "overhead", K, np.eye(4), depth,
+            _JPEG if image else b"", (96, 60), lens=lens,
+        )  # fmt: skip
+
+    async def main() -> None:
+        hub = _hub(worker)
+        video = hub.subscribe("panel", clouds=True)
+        jpeg = hub.subscribe("panel", clouds=True)
+        assert handle_scene_message(
+            hub, video, json.dumps({"type": "view", "video": ["overhead"]})
+        )
+        hub._step()
+        # One viewer still needs the images: the worker makes them.
+        assert worker.video in ([], [frozenset()])
+        worker.clouds = [cloud(1)]
+        hub._step()
+        (a,) = _cloud_msgs(hub, video)
+        (b,) = _cloud_msgs(hub, jpeg)
+        assert a.jpeg == b"" and a.lens is not None and b.jpeg == _JPEG
+        # A newer frame without its image: only the video viewer gets it,
+        # the other keeps waiting for one with an image.
+        worker.clouds = [cloud(2, image=False)]
+        hub._step()
+        assert [f.seq for f in _cloud_msgs(hub, video)] == [2]
+        assert _cloud_msgs(hub, jpeg) == []
+        worker.clouds = [cloud(3)]
+        hub._step()
+        assert [f.seq for f in _cloud_msgs(hub, jpeg)] == [3]
+        # The agent always gets a frame with its image.
+        worker.clouds = [cloud(4, image=False)]
+        hub._step()
+        held = hub.latest_cloud("overhead")
+        assert held is not None and clouds.decode_cloud(held).seq == 3
+        assert hub.cloud_slots() == ["overhead"]
+        # Every viewer colors the head from its video: the worker is told.
+        hub.unsubscribe(jpeg)
+        hub._step()
+        assert worker.video[-1] == frozenset({"overhead"})
+        # Bad video lists are ignored.
+        for bad in ("overhead", [1], ["x" * 17]):
+            assert not handle_scene_message(
+                hub, video, json.dumps({"type": "view", "video": bad})
+            )
+        assert video.video == frozenset({"overhead"})
+        assert handle_scene_message(
+            hub, video, json.dumps({"type": "view", "video": []})
+        )
+        hub._step()
+        assert worker.video[-1] == frozenset()
 
     asyncio.run(main())

@@ -119,6 +119,8 @@ export class SceneStream {
   private settleTimer: unknown = null
   private wanted: SceneView | null = null
   private sent: SceneView | null = null
+  /** The cameras last named as colored from their video (joined). */
+  private sentVideo = ""
   private sentAt = -Infinity
   private seq = 0
   private picks = new Map<number, { resolve: (r: PickReply | null) => void; timer: unknown }>()
@@ -139,6 +141,8 @@ export class SceneStream {
     this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
     this.clearTimer =
       options.clearTimer ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout>))
+    // The cameras the page can color from their video changed: tell the server.
+    this.clouds.video?.subscribe(() => this.flushView())
   }
 
   /** The link and the server's status, for `useSyncExternalStore`. */
@@ -254,8 +258,10 @@ export class SceneStream {
     const want = this.wanted
     if (!want || !this.isOpen()) return
     const sent = this.sent
+    const video = want.clouds ? (this.clouds.video?.slots() ?? []) : []
     if (
       sent &&
+      video.join() === this.sentVideo &&
       sent.lod === want.lod &&
       sent.budget === want.budget &&
       sent.fine === want.fine &&
@@ -287,6 +293,7 @@ export class SceneStream {
       live: Boolean(want.live),
       clouds: Boolean(want.clouds),
       views: Boolean(want.views),
+      video,
     }
     // Turned off, the views are dropped here too; turned on, the server
     // sends them all again.
@@ -294,6 +301,7 @@ export class SceneStream {
     if (sent && Boolean(sent.clouds) && !want.clouds) this.clouds.clear()
     this.send(message)
     this.sent = { ...want }
+    this.sentVideo = video.join()
     this.sentAt = this.now()
   }
 

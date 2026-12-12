@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
+import type { CloudVideo } from "./cloud-video"
 import { SceneCloud } from "./scene-cloud"
+import { LiveClouds } from "./scene-clouds"
 import { SurfaceModel } from "./scene-surface"
 import {
   cameraPanelNotices,
@@ -33,7 +35,7 @@ class FakeSocket {
   }
 }
 
-function harness(cloud = new SceneCloud(1000)) {
+function harness(cloud = new SceneCloud(1000), clouds?: LiveClouds) {
   let now = 0
   const timers: { at: number; fn: () => void; id: number }[] = []
   let nextId = 1
@@ -41,6 +43,7 @@ function harness(cloud = new SceneCloud(1000)) {
   const stream = new SceneStream({
     url: "ws://host/api/scene/ws",
     cloud,
+    clouds,
     open: () => {
       const s = new FakeSocket()
       sockets.push(s)
@@ -136,6 +139,7 @@ describe("SceneStream", () => {
         live: false,
         clouds: false,
         views: false,
+        video: [],
       },
     ])
     // A small move of the focus is not worth a message.
@@ -158,6 +162,7 @@ describe("SceneStream", () => {
       live: false,
       clouds: false,
       views: false,
+      video: [],
     })
     // Turning the fine level off is a change of its own.
     stream.setView({ lod: 0, budget: 1000, focus: [3, 0, 0], fine: false })
@@ -209,7 +214,7 @@ describe("SceneStream", () => {
     advance(VIEW_MIN_INTERVAL_MS)
     expect(sockets[0].sent.at(-1)).toMatchObject({ type: "view", clouds: true, live: false })
     const cloud = new Uint8Array(140)
-    cloud.set([0x4c, 0x50, 0x43, 0x31]) // LPC1
+    cloud.set([0x4c, 0x50, 0x43, 0x32]) // LPC2
     sockets[0].message(cloud.buffer)
     expect(taken).toHaveLength(1)
     // Once decoded, the cloud is acknowledged, so the robot sends the next.
@@ -225,6 +230,39 @@ describe("SceneStream", () => {
     advance(VIEW_MIN_INTERVAL_MS)
     expect(sockets[0].sent.at(-1)).toMatchObject({ clouds: false })
     expect(cleared).toBe(before + 1)
+  })
+
+  it("names the cameras it colors from their video, and again when they change", () => {
+    let slots: string[] = []
+    const listeners: (() => void)[] = []
+    const video = {
+      slots: () => slots,
+      subscribe: (fn: () => void) => {
+        listeners.push(fn)
+        return () => {}
+      },
+    } as unknown as CloudVideo
+    const { stream, sockets, advance } = harness(undefined, new LiveClouds({ video }))
+    stream.start()
+    sockets[0].open()
+    const base = { lod: 0 as const, budget: 1000, focus: [0, 0, 0] as [number, number, number] }
+    stream.setView({ ...base, fine: true, clouds: true })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ clouds: true, video: [] })
+    const sent = sockets[0].sent.length
+    slots = ["left_arm", "overhead"]
+    for (const fn of listeners) fn()
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent).toHaveLength(sent + 1)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ video: ["left_arm", "overhead"] })
+    // No change, no message.
+    for (const fn of listeners) fn()
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent).toHaveLength(sent + 1)
+    // Without the clouds, no camera is named.
+    stream.setView({ ...base, fine: true, clouds: false })
+    advance(VIEW_MIN_INTERVAL_MS)
+    expect(sockets[0].sent.at(-1)).toMatchObject({ clouds: false, video: [] })
   })
 
   it("asks for the earlier views, hands their messages over, and drops them when off", async () => {

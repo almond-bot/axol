@@ -42,11 +42,15 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     Never blocks.
 ``take_clouds() -> list[bytes]``
     Live point clouds (:mod:`almond_axol.scene.clouds`) since the last call:
-    the newest ``LPC1`` of each depth camera. Never blocks.
+    the newest ``LPC2`` of each depth camera (and its newest with an image,
+    ahead of it, when a newer one has none). Never blocks.
 ``set_outputs(live: bool, clouds: bool) -> None``
     Which live outputs anyone is watching: the head camera's live view and
     the point clouds. An output nobody watches is not made (both are on
     until this is called).
+``set_cloud_video(slots: frozenset[str]) -> None``
+    The cameras every cloud viewer colors from the video: their clouds carry
+    an image only now and then, for the agent (:data:`clouds.LOOK_IMAGE_S`).
 ``take_views() -> list[bytes]``
     Captured view messages (:mod:`almond_axol.scene.views`) since the last
     call, oldest first: new views, tile updates, drops, and a clear after a
@@ -142,7 +146,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from .clouds import CloudPublisher, cloud_slot
+from .clouds import CloudPublisher, VideoLens, cloud_slot, has_image
 from .coverage import OBSERVE_EVERY_S, Coverage
 from .feed import BaseSample, FeedBatch, JointSample
 from .fine import GRIPPER_LINKS, FineLevel
@@ -421,6 +425,9 @@ class SceneEngine:
         self.want_live = True
         self.want_clouds = True
         self._last_cloud_ms = 0.0
+        # Each camera's video lens for the clouds: (calibration key, lens or
+        # None when the camera has none).
+        self._cloud_lens: dict[str, tuple[tuple[Any, ...], VideoLens | None]] = {}
         if self.views is not None:
             self.views.epoch = self.scene.epoch
         self._view_out: list[bytes] = []
@@ -579,6 +586,43 @@ class SceneEngine:
         if not clouds and self.clouds is not None:
             self.clouds.take()
 
+    def set_cloud_video(self, slots: Any) -> None:
+        """The cameras every cloud viewer colors from the video."""
+        if self.clouds is not None:
+            self.clouds.set_video(slots)
+
+    def _lens_for(self, cam: _Cam) -> VideoLens | None:
+        """Where ``cam``'s depth lands in its raw video, or None (a sim
+        camera, or no calibration): its clouds then always carry the image."""
+        spec = cam.spec
+        if spec.kind == "sim":
+            return None
+        key = (
+            spec.kind,
+            int(spec.serial),
+            spec.calib_resolution,
+            self.options.live_calib_dir,
+            self.options.live_align,
+        )
+        held = self._cloud_lens.get(cam.slot)
+        if held is not None and held[0] == key:
+            return held[1]
+        lens = None
+        try:
+            from .live import rectification_rotation  # noqa: PLC0415
+
+            raw, R = rectification_rotation(
+                int(spec.serial),
+                spec.calib_resolution,
+                self.options.live_calib_dir,
+                self.options.live_align,
+            )
+            lens = VideoLens.from_lens(raw, R)
+        except Exception as exc:  # noqa: BLE001 - the clouds keep their images
+            _logger.info("scene: %s clouds carry their images: %s", cam.slot, exc)
+        self._cloud_lens[cam.slot] = (key, lens)
+        return lens
+
     # -- the loop body ---------------------------------------------------------
 
     def step(self, now: float | None = None) -> int:
@@ -728,6 +772,7 @@ class SceneEngine:
             frame.t,
             self.scene.epoch,
             cut,
+            lens=self._lens_for(cam),
         ):
             cam.cloud_t = frame.t
             self._last_cloud_ms = clouds.last_ms
@@ -1532,6 +1577,8 @@ def _apply(
         engine.set_pose_lost(msg[1])
     elif kind == "outputs":
         engine.set_outputs(msg[1], msg[2])
+    elif kind == "cloud_video":
+        engine.set_cloud_video(msg[1])
     elif kind == "pick":
         seq, origin, direction = msg[1:]
         reply(("reply", seq, engine.pick(origin, direction)))
@@ -1577,6 +1624,10 @@ class SceneWorkerHandle:
         self._live: list[bytes] = []
         self._clouds: dict[str, bytes] = {}
         self._outputs: tuple[bool, bool] | None = None
+        self._cloud_video: frozenset[str] = frozenset()
+        # Each camera's newest cloud with an image, when a newer one without
+        # an image replaced it before it was taken.
+        self._cloud_images: dict[str, bytes] = {}
         self._views: list[bytes] = []
         self._status: dict[str, Any] = _off_status(self.options["voxel"])
         self._poses: list[dict[str, Any]] = []
@@ -1623,6 +1674,8 @@ class SceneWorkerHandle:
                 self._launch()
                 if self._outputs is not None:
                     self._send(("outputs", *self._outputs))
+                if self._cloud_video:
+                    self._send(("cloud_video", self._cloud_video))
             self._send(("sources", sources))
 
     def _launch(self) -> None:
@@ -1676,6 +1729,7 @@ class SceneWorkerHandle:
             self._updates.clear()
             self._live.clear()
             self._clouds.clear()
+            self._cloud_images.clear()
             self._views.clear()
             self._status = _off_status(self.options["voxel"])
             self._poses = []
@@ -1817,16 +1871,32 @@ class SceneWorkerHandle:
         return out
 
     def _add_clouds(self, messages: list[bytes]) -> None:
-        """Keep only each camera's newest cloud (lock held)."""
+        """Keep each camera's newest cloud, and its newest with an image
+        when that is older (lock held)."""
         for msg in messages:
-            self._clouds[cloud_slot(msg)] = msg
+            slot = cloud_slot(msg)
+            held = self._clouds.get(slot)
+            if has_image(msg):
+                self._cloud_images.pop(slot, None)
+            elif held is not None and has_image(held):
+                self._cloud_images[slot] = held
+            self._clouds[slot] = msg
 
     def take_clouds(self) -> list[bytes]:
-        """Each depth camera's newest ``LPC1`` since the last call."""
+        """Each depth camera's newest ``LPC2`` since the last call (its newest
+        with an image ahead of it, when that is older)."""
         with self._lock:
-            out = list(self._clouds.values())
+            out = list(self._cloud_images.values()) + list(self._clouds.values())
+            self._cloud_images.clear()
             self._clouds.clear()
         return out
+
+    def set_cloud_video(self, slots: Any) -> None:
+        """The cameras every cloud viewer colors from the video (kept across
+        a worker restart)."""
+        with self._lock:
+            self._cloud_video = frozenset(slots)
+            self._send(("cloud_video", self._cloud_video))
 
     def set_outputs(self, live: bool, clouds: bool) -> None:
         """Which live outputs anyone watches (kept across a worker restart)."""
@@ -1834,6 +1904,7 @@ class SceneWorkerHandle:
             self._outputs = (bool(live), bool(clouds))
             if not clouds:
                 self._clouds.clear()
+                self._cloud_images.clear()
             self._send(("outputs", *self._outputs))
 
     def take_views(self) -> list[bytes]:
@@ -1879,6 +1950,7 @@ class SceneWorkerHandle:
             self._updates.clear()
             self._live.clear()
             self._clouds.clear()
+            self._cloud_images.clear()
             self._views.clear()
             self._send(("reset", self._gen))
 

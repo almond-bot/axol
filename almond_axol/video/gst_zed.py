@@ -333,13 +333,29 @@ def _split_nals(data: bytes) -> list[bytes]:
     return [n for n in nals if n]
 
 
+class _AU(list):  # type: ignore[type-arg]
+    """One H.264 access unit: its NAL units (a list, as subscribers expect),
+    and its sensor exposure time on ``time.perf_counter`` (None: unknown)."""
+
+    __slots__ = ("cap_perf",)
+
+    def __init__(self, nals: list[bytes], cap_perf: float | None = None) -> None:
+        super().__init__(nals)
+        self.cap_perf = cap_perf
+
+
 class _AUChannel:
     """Fan-out of one H.264 stream's access units to subscriber queues.
 
     Satisfies the pre-encoded source duck type the WebRTC relay expects
     (``subscribe`` / ``unsubscribe`` / ``alive``). A mono camera has one
     channel; a stereo camera has one per eye.
+
+    Each access unit carries its exposure time (:class:`_AU`), so the relay
+    stamps the video's RTP timestamps with it (:attr:`capture_times`).
     """
+
+    capture_times = True
 
     def __init__(self, alive: Any) -> None:
         self._alive = alive
@@ -512,6 +528,9 @@ class _GstStreamConsumer:
             )
             return False
         return True
+
+    capture_times = True
+    """Its access units carry their exposure times (:class:`_AU`)."""
 
     def subscribe(self) -> queue.Queue[list[bytes]]:
         if self._enc is None:
@@ -1875,7 +1894,12 @@ class _GstPipelineBase:
         # if fps/bytes collapse, NVENC itself isn't keeping up.
         stat = {"frames": 0, "bytes": 0, "last": time.perf_counter()}
 
-        def handle(buf: Any, _recv_perf: float) -> None:
+        def handle(buf: Any, recv_perf: float) -> None:
+            # The encoder keeps the source's PTS: the exposure instant.
+            try:
+                cap_perf: float | None = self._cap_perf_from_pts(buf.pts, recv_perf)
+            except Exception:  # noqa: BLE001 - the relay stamps it on arrival
+                cap_perf = None
             ok, mapinfo = buf.map(self._gst.MapFlags.READ)
             if not ok:
                 return
@@ -1900,7 +1924,7 @@ class _GstPipelineBase:
                 stat["bytes"] = 0
                 stat["last"] = now
             if nals:
-                channel.broadcast(nals)
+                channel.broadcast(_AU(nals, cap_perf))
 
         return handle
 

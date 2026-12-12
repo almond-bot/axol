@@ -298,6 +298,9 @@ export interface SceneViewMessage {
   clouds?: boolean
   /** Take the captured views (`lib/scene-views.ts`). */
   views?: boolean
+  /** The cameras whose clouds this page colors from their video: the server
+   * leaves their images out (`lib/cloud-video.ts`). */
+  video?: string[]
 }
 
 /** Cast a ray into the scene (scene frame, metres). */
@@ -319,7 +322,7 @@ export interface ScenePauseMessage {
   on: boolean
 }
 
-/** A point cloud (`LPC1`) of `bytes` arrived and was decoded: send more. */
+/** A point cloud (`LPC2`) of `bytes` arrived and was decoded: send more. */
 export interface SceneAckMessage {
   type: "ack"
   bytes: number

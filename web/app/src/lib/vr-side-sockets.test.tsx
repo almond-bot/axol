@@ -219,6 +219,7 @@ describe("useVrSideSockets", () => {
       // The headset takes neither the point clouds nor the earlier views.
       clouds: false,
       views: false,
+      video: [],
     })
     act(() =>
       scene.onmessage!({

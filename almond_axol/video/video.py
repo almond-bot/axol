@@ -34,6 +34,7 @@ falls back to software H.264.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import queue
 import time
@@ -226,6 +227,16 @@ class PrecodedVideoTrack(MediaStreamTrack):
     The track stays silent until the first access unit carrying an IDR (the
     pipeline's ``insert-sps-pps`` puts SPS/PPS on every IDR), so a late-joining
     client always starts on a decodable frame.
+
+    **Capture clock.** When the source's access units carry their sensor
+    exposure times (``source.capture_times``, :class:`~almond_axol.video.
+    gst_zed._AU`), each frame's RTP timestamp is its exposure time on
+    ``time.perf_counter``, in 90 kHz ticks modulo 2^32, with no random
+    offset (:func:`install_capture_clock`). A browser reads it from
+    ``requestVideoFrameCallback``'s ``rtpTimestamp`` and so knows which video
+    frame goes with a depth frame of the same exposure (the scene's live
+    point clouds, :mod:`almond_axol.scene.clouds`). Otherwise the timestamps
+    count from the track's first frame, as aiortc's own tracks do.
     """
 
     kind = "video"
@@ -237,6 +248,8 @@ class PrecodedVideoTrack(MediaStreamTrack):
         self._synced = False  # set once the first IDR AU has been sent
         self._ts_origin: float | None = None
         self._sent = RateMeter()
+        self.capture_clock = bool(getattr(source, "capture_times", False))
+        self._last_pts = -1
 
     def stop(self) -> None:
         self._source.unsubscribe(self._queue)
@@ -257,6 +270,19 @@ class PrecodedVideoTrack(MediaStreamTrack):
             self._ts_origin = perf_ts
         return max(0, int((perf_ts - self._ts_origin) * VIDEO_CLOCK_RATE))
 
+    def _frame_pts(self, au: list[bytes]) -> int:
+        """The frame's timestamp (90 kHz): its exposure time on the capture
+        clock, or the time it was taken off the queue."""
+        if not self.capture_clock:
+            return self._clock_pts(time.perf_counter())
+        cap = getattr(au, "cap_perf", None)
+        if cap is None:
+            cap = time.perf_counter()
+        # Never backwards, or the receiver would reorder frames.
+        pts = max(round(cap * VIDEO_CLOCK_RATE), self._last_pts + 1)
+        self._last_pts = pts
+        return pts
+
     async def recv(self) -> av.Packet:
         loop = asyncio.get_running_loop()
         while True:
@@ -272,10 +298,44 @@ class PrecodedVideoTrack(MediaStreamTrack):
                     continue
                 self._synced = True
             packet = av.Packet(b"".join(_ANNEXB_START + nal for nal in au))
-            packet.pts = self._clock_pts(time.perf_counter())
+            packet.pts = self._frame_pts(au)
             packet.time_base = VIDEO_TIME_BASE
             self._sent.add(packet.size)
             return packet
+
+
+_ZERO_RTP_ORIGIN = contextvars.ContextVar("axol_zero_rtp_origin", default=False)
+
+
+def install_capture_clock() -> None:
+    """Make aiortc send a capture-clock track's timestamps as they are.
+
+    aiortc's sender adds a random offset (``random32()``) to every RTP
+    timestamp of a track. For a :class:`PrecodedVideoTrack` with
+    ``capture_clock`` the offset is 0, so a frame's RTP timestamp is its
+    exposure time and a browser can match it to depth frames. Other tracks
+    keep the random offset. Patches ``aiortc.rtcrtpsender`` once; the sender
+    reads the flag from its track when its RTP loop starts.
+    """
+    from aiortc import rtcrtpsender  # noqa: PLC0415
+
+    if getattr(rtcrtpsender, "_axol_capture_clock", False):
+        return
+    random32 = rtcrtpsender.random32
+    run_rtp = rtcrtpsender.RTCRtpSender._run_rtp
+
+    def origin_random32() -> int:
+        return 0 if _ZERO_RTP_ORIGIN.get() else random32()
+
+    async def _run_rtp(self: Any, codec: Any) -> None:
+        # The loop runs in its own task, so the flag stays with this sender.
+        if getattr(self.track, "capture_clock", False):
+            _ZERO_RTP_ORIGIN.set(True)
+        await run_rtp(self, codec)
+
+    rtcrtpsender.random32 = origin_random32
+    rtcrtpsender.RTCRtpSender._run_rtp = _run_rtp  # type: ignore[method-assign]
+    rtcrtpsender._axol_capture_clock = True  # type: ignore[attr-defined]
 
 
 def _track_for_source(source: Any) -> MediaStreamTrack:
@@ -448,6 +508,7 @@ class WebRTCManager:
         # H.264 by construction, so their transceivers must negotiate it
         # regardless of the encoder patch.
         hw = install_hw_encoder()
+        install_capture_clock()
         h264 = [
             c
             for c in RTCRtpSender.getCapabilities("video").codecs
