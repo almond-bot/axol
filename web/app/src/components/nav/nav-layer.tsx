@@ -103,7 +103,13 @@ function Pin({
           <meshBasicMaterial color={SELECTED_COLOR} depthTest={false} />
         </mesh>
       )}
-      <Html center position={[0, 0, 0.3]} style={{ pointerEvents: "none" }}>
+      <Html
+        center
+        position={[0, 0, 0.3]}
+        // Below the controls that float over the map.
+        zIndexRange={[10, 0]}
+        style={{ pointerEvents: "none" }}
+      >
         <span
           className={
             selected

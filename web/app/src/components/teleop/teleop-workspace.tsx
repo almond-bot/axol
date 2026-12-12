@@ -2064,7 +2064,7 @@ export default function TeleopWorkspace({
               <div
                 role="tablist"
                 aria-label="Controls"
-                className="flex min-w-0 flex-1 flex-wrap rounded-lg border border-white/10 bg-white/[0.02] p-0.5"
+                className="flex min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.02] p-0.5"
               >
                 {controlTabs.map((t) => (
                   <button
@@ -2080,7 +2080,7 @@ export default function TeleopWorkspace({
                       }
                     }}
                     className={cn(
-                      "flex-1 rounded-md px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors",
+                      "min-w-0 flex-auto rounded-md px-2 py-1.5 text-xs whitespace-nowrap transition-colors",
                       shownTab === t.key
                         ? "bg-[#eff483]/10 text-[#eff483]"
                         : "text-white/55 hover:bg-white/[0.05] hover:text-white/85"
