@@ -16,7 +16,7 @@ from almond_axol.nav.geometry import Pose2D, planar_matrix
 from almond_axol.nav.waypoints import NavWaypoints
 from almond_axol.serve import lidar_link, nav_api
 from almond_axol.serve.lidar_link import LidarHub, _MapAutopilot
-from almond_axol.serve.lidar_map import LiveMap
+from almond_axol.serve.lidar_map import LiveMap, decode_map_chunk
 
 MOUNT = pose_matrix(0.2, 0.0, 0.9, 0.0, 0.0, 0.0)
 
@@ -347,3 +347,94 @@ def test_remembered_obstacles_reach_viewers_when_they_change() -> None:
     assert message["cells"] == [105, -20, 315, 40]
     assert message["size"] == 0.1
     assert hub._nav_status(live)["obstacles"] == 0  # the fake has no layer
+
+
+def test_an_updated_map_is_drawn_again_and_finished_when_dropped() -> None:
+    # Navigation switched to a kept-up-to-date version of the saved map:
+    # every viewer gets the whole new map, and dropping the map lets the
+    # session save what it confirmed.
+    cloud = np.array([[0, 0, 0], [1, 2, 1]], np.float32)
+    nav = FakeNav()
+    nav.map_version = 0  # type: ignore[attr-defined]
+    finished: list[bool] = []
+    nav.finish_map_upkeep = lambda wait=True: finished.append(wait)  # type: ignore[attr-defined]
+    live = LiveMap(
+        MOUNT,
+        "office",
+        load_map=lambda name: SimpleNamespace(name=name, cloud=cloud),
+        localizer=_FakeLocalizer,
+        navigator=lambda *a: nav,
+    )
+    hub = LidarHub()
+    sent: list[tuple[Any, Any]] = []
+    hub._broadcast = lambda message, subs=None, droppable=True: sent.append(  # type: ignore[method-assign]
+        (message, subs)
+    )
+    viewer = SimpleNamespace(map=True, fresh=False, max_points=1000)
+    hub._subs = [viewer]  # type: ignore[list-item]
+    z = np.zeros(1, np.uint8)
+    frame = LidarFrame(0.0, 0, np.zeros((1, 3), np.float32), z, z, z, 0.1, 0)
+    live.update(frame)
+    hub._send_map(live)
+    assert not live.take_redraw()
+    sent.clear()
+
+    nav.map = SimpleNamespace(cloud=np.array([[3, 1, 0.5]], np.float32))  # type: ignore[attr-defined]
+    nav.map_version = 1  # type: ignore[attr-defined]
+    live.update(frame)
+    assert live.size == 1
+    hub._send_map(live)
+    whole = [m for m, _ in sent if isinstance(m, bytes) and m.startswith(b"LDM1")]
+    assert len(whole) == 1
+    _, replace, pts = decode_map_chunk(whole[0])
+    assert replace and len(pts) == 1
+    np.testing.assert_allclose(pts[0], [3.0, 1.0, 0.5], atol=0.04)
+
+    hub._map = live
+    hub._close_map()
+    assert hub._map is None and finished == [False]
+
+
+def test_status_reports_map_changes_and_undoes_them(hub: LidarHub) -> None:
+    nav = FakeNav()
+    last = {"time": 5.0, "kind": "update", "added": 40, "removed": 36}
+    upkeep = {
+        "recording": True,
+        "pending": {"added": 2, "removed": 0},
+        "last": {**last, "backup": "x", "canUndo": True},
+        "busy": False,
+        "error": None,
+    }
+    base = nav.status
+
+    def status() -> Any:
+        st = base()
+        st.map_upkeep = upkeep
+        return st
+
+    nav.status = status  # type: ignore[method-assign]
+    undone: list[bool] = []
+
+    def undo() -> None:
+        if undone:
+            raise RuntimeError("There is no map change to undo.")
+        undone.append(True)
+
+    nav.undo_map_change = undo  # type: ignore[attr-defined]
+    _with_nav(hub, nav)
+    assert hub._nav_status(hub._map)["mapUpkeep"] == {
+        "recording": True,
+        "pending": {"added": 2, "removed": 0},
+        "last": {**last, "canUndo": True},
+        "busy": False,
+        "error": None,
+    }
+    replies: list[dict[str, Any]] = []
+    message = {"type": "nav-undo-map-change"}
+    assert hub._nav.handle(hub._map, message, replies.append)
+    assert undone == [True] and replies == []
+    hub._nav.handle(hub._map, message, replies.append)
+    assert replies[-1]["message"] == "There is no map change to undo."
+    # Off: no map upkeep in the status.
+    nav.status = base  # type: ignore[method-assign]
+    assert hub._nav_status(hub._map)["mapUpkeep"] is None

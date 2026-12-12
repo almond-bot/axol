@@ -95,14 +95,23 @@ def _yaw(pose: np.ndarray) -> float:
 
 
 def _navigator(nav_map: Any, t_base_lidar: np.ndarray, localizer: Any) -> Any:
-    """Navigation on a saved map, fed by the live map's own localizer."""
-    from ..nav.session import NavConfig, NavSession
+    """Navigation on a saved map, fed by the live map's own localizer.
 
+    With the **Keep maps up to date** setting on, it also keeps the map up
+    to date (see :mod:`almond_axol.nav.upkeep`).
+    """
+    from ..nav.session import NavConfig, NavSession
+    from ..nav.upkeep import MapUpkeep, upkeep_enabled
+
+    upkeep = None
+    if nav_map.name and upkeep_enabled():
+        upkeep = MapUpkeep(nav_map, t_base_lidar)
     return NavSession(
         nav_map,
         t_base_lidar,
         localizer=localizer,
         config=NavConfig(stop_when_lost=True),
+        upkeep=upkeep,
     )
 
 
@@ -177,6 +186,10 @@ class LiveMap:
         self._offset: np.ndarray | None = None
         self._mapped_pose = np.eye(4)
         self._guess = guess if source is not None else None
+        # The navigation's map version drawn, and whether the drawing was
+        # redone since the hub last asked (a kept-up-to-date map changed).
+        self._nav_version = 0
+        self._redrawn = False
         # A live map's latest odometry pose (T_odom_base) and recent scans
         # (pose, points in the base frame), for :meth:`match_scans`.
         self.odom_pose: np.ndarray | None = None
@@ -343,7 +356,37 @@ class LiveMap:
             except Exception as exc:  # noqa: BLE001 - keep localizing, stop driving
                 logging.getLogger(__name__).exception("navigation step failed")
                 self.nav.cancel(f"Navigation stopped: {exc}")
+            self._redraw_if_changed()
         return fix.pose
+
+    def _redraw_if_changed(self) -> None:
+        """Draw the saved map again after navigation switched to a new
+        version of it (kept up to date, or a change undone)."""
+        version = getattr(self.nav, "map_version", 0)
+        if not isinstance(version, int) or version == self._nav_version:
+            return
+        self._nav_version = version
+        self._keys = set()
+        self._pending = []
+        self.full = False
+        self._add(np.asarray(self.nav.map.cloud, np.float64))
+        self._redrawn = True
+
+    def take_redraw(self) -> bool:
+        """Whether the map was drawn again since the last call: viewers need
+        the whole map."""
+        redrawn, self._redrawn = self._redrawn, False
+        return redrawn
+
+    def close(self) -> None:
+        """The map is no longer used: finish keeping it up to date."""
+        finish = getattr(self.nav, "finish_map_upkeep", None)
+        if finish is None:
+            return
+        try:
+            finish(wait=False)
+        except Exception:  # noqa: BLE001 - closing must not fail
+            logging.getLogger(__name__).exception("finishing map upkeep failed")
 
     def match_scans(self) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
         """A live map's last :data:`MATCH_SCANS` scans, for finding the saved

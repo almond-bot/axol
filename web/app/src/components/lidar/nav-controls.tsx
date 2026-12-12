@@ -15,6 +15,7 @@ import { ProgressCard } from "@/components/nav/progress-card"
 import { RouteCard } from "@/components/nav/route-card"
 import { type NavController } from "@/components/nav/use-nav-controller"
 import { PreviewLine, WaypointList } from "@/components/nav/waypoint-list"
+import { type NavMapUpkeep } from "@/lib/nav-protocol"
 import { editLabel, type NavTool } from "@/lib/nav-ui"
 
 const HINTS: Record<Exclude<NavTool, "select" | "set-position">, string> = {
@@ -57,6 +58,58 @@ function NameForm({
         Cancel
       </Button>
     </form>
+  )
+}
+
+function when(seconds: number): string {
+  return new Date(seconds * 1000).toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  })
+}
+
+/** What the robot last changed on the saved map, with Undo map change. */
+function MapUpkeepLine({
+  upkeep,
+  driving,
+  onUndo,
+}: {
+  upkeep: NavMapUpkeep
+  driving: boolean
+  onUndo: () => void
+}) {
+  const { last, pending, busy, error } = upkeep
+  let text = "Keeping the map up to date. No changes saved yet."
+  if (busy) text = "Saving map changes..."
+  else if (last?.kind === "restore") text = `Earlier map put back ${when(last.time)}.`
+  else if (last)
+    text = `Map updated ${when(last.time)}: ${last.added ?? 0} cells added, ${last.removed ?? 0} removed.`
+  const waiting = !busy && (pending.added > 0 || pending.removed > 0)
+  return (
+    <div
+      className="flex flex-wrap items-center gap-2 text-xs text-white/45"
+      data-testid="nav-map-upkeep"
+    >
+      <span className="min-w-0 flex-1">
+        {text}
+        {waiting && " More changes are saved when the robot is parked."}
+      </span>
+      {last?.canUndo && !busy && (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={driving}
+          onClick={onUndo}
+          title="Put back the map from before this change"
+        >
+          <Undo2 />
+          Undo map change
+        </Button>
+      )}
+      {error && <span className="w-full text-amber-300">{error}</span>}
+    </div>
   )
 }
 
@@ -196,6 +249,9 @@ export function NavControls({ ctl }: { ctl: NavController }) {
             Clear remembered obstacles
           </Button>
         </div>
+      )}
+      {nav.mapUpkeep && (
+        <MapUpkeepLine upkeep={nav.mapUpkeep} driving={ctl.driving} onUndo={ctl.undoMapChange} />
       )}
     </div>
   )

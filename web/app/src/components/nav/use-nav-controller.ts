@@ -91,6 +91,8 @@ export interface NavController {
   stop: () => void
   retry: () => void
   clearObstacles: () => void
+  /** Put back the saved map from before its newest automatic change. */
+  undoMapChange: () => void
   /** This page's last request problem, or null. */
   error: string | null
   dismissError: () => void
@@ -451,6 +453,7 @@ export function useNavController({
     stop: () => run({ type: "nav-stop" }),
     retry: () => run({ type: "nav-retry" }),
     clearObstacles: () => run({ type: "nav-clear-obstacles" }),
+    undoMapChange: () => run({ type: "nav-undo-map-change" }),
     error: error ?? (nav.error !== dismissed ? nav.error : null),
     dismissError: () => {
       setError(null)

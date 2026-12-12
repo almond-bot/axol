@@ -31,6 +31,8 @@ way the robot travels to it):
 - ``{"type": "nav-set-pose", "x", "y", "yaw"}``: tell the localizer where the
   robot is.
 - ``{"type": "nav-clear-obstacles"}``: forget the remembered obstacles.
+- ``{"type": "nav-undo-map-change"}``: put back the version of the saved map
+  from before its newest automatic change (see :mod:`almond_axol.nav.upkeep`).
 - ``{"type": "nav-stop"}`` and ``{"type": "nav-retry"}`` (look for a way
   again, or pick up a route that failed).
 
@@ -46,7 +48,16 @@ The map status's ``nav`` (see :meth:`NavApi.status`)::
      "queue": [{"name": str | None, "x", "y"}], "loop": bool, "stop": int,
      "eta": s | None, "blockedAt": [x, y] | None, "waited": s | None,
      "localization": {"state": "ok" | "searching" | "lost",
-                      "match": 0..1 | None}}
+                      "match": 0..1 | None},
+     "mapUpkeep": None | {"recording": bool,
+                          "pending": {"added": int, "removed": int},
+                          "last": None | {"time": unix s, "kind": "update" |
+                                          "restore", "added"?: int,
+                                          "removed"?: int, "canUndo": bool},
+                          "busy": bool, "error": str | None}}
+
+``mapUpkeep`` is None unless **Keep maps up to date** is on. ``pending``
+counts confirmed changes not yet applied, and ``last`` is the newest change.
 
 ``queue`` is the whole route and ``stop`` the index of the stop it is going
 to (``name`` is None for a picked point).
@@ -150,6 +161,46 @@ def _key_message(exc: BaseException) -> str:
     return str(exc.args[0] if exc.args else exc)
 
 
+def _upkeep(info: Any) -> dict[str, Any] | None:
+    """The status's ``mapUpkeep`` from :meth:`NavSession.map_upkeep_status`."""
+    if not isinstance(info, dict):
+        return None
+    last = info.get("last")
+    if isinstance(last, dict):
+        last = {
+            k: last[k]
+            for k in ("time", "kind", "added", "removed", "canUndo")
+            if k in last
+        }
+    else:
+        last = None
+    pending = info.get("pending") or {}
+    return {
+        "recording": bool(info.get("recording")),
+        "pending": {
+            "added": int(pending.get("added", 0)),
+            "removed": int(pending.get("removed", 0)),
+        },
+        "last": last,
+        "busy": bool(info.get("busy")),
+        "error": info.get("error"),
+    }
+
+
+def _upkeep_key(info: Any) -> tuple[Any, ...] | None:
+    """What of the map upkeep, when changed, should reach viewers at once."""
+    if not isinstance(info, dict):
+        return None
+    last = info.get("last") or {}
+    pending = info.get("pending") or {}
+    return (
+        bool(info.get("busy")),
+        info.get("error"),
+        last.get("time"),
+        bool(pending.get("added")) or bool(pending.get("removed")),
+    )
+
+
 def _in_thread(work: Callable[[], None]) -> None:
     threading.Thread(target=work, name="nav-preview", daemon=True).start()
 
@@ -219,6 +270,7 @@ class NavApi:
             "nav-delete-waypoint": self._delete_waypoint,
             "nav-set-pose": self._set_pose,
             "nav-clear-obstacles": self._clear_obstacles,
+            "nav-undo-map-change": self._undo_map_change,
         }
 
     # -- requests ------------------------------------------------------------
@@ -417,6 +469,16 @@ class NavApi:
         clear()
         return None
 
+    def _undo_map_change(self, nav: Any, message: dict[str, Any]) -> str | None:
+        undo = getattr(nav, "undo_map_change", None)
+        if undo is None:
+            return "The robot can't do that. Update Axol on the robot."
+        try:
+            undo()
+        except RuntimeError as exc:
+            return str(exc)
+        return None
+
     # -- previews ----------------------------------------------------------
 
     def _preview(self, nav: Any, message: dict[str, Any], reply: Reply | None) -> None:
@@ -539,6 +601,7 @@ class NavApi:
             else [round(float(blocked[0]), 3), round(float(blocked[1]), 3)],
             "waited": None if waited is None else round(float(waited), 1),
             "localization": localization(st),
+            "mapUpkeep": _upkeep(getattr(st, "map_upkeep", None)),
         }
 
     def changed(self, live: Any) -> bool:
@@ -558,6 +621,7 @@ class NavApi:
             getattr(st, "stop", 0),
             blocked is None,
             getattr(st, "localization", None),
+            _upkeep_key(getattr(st, "map_upkeep", None)),
         )
         if seen == self._seen:
             return False

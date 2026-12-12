@@ -31,6 +31,7 @@ export type NavCommand =
   | { type: "nav-delete-waypoint"; name: string }
   | { type: "nav-set-pose"; x: number; y: number; yaw: number }
   | { type: "nav-clear-obstacles" }
+  | { type: "nav-undo-map-change" }
   | { type: "nav-stop" }
   | { type: "nav-retry" }
 
@@ -54,6 +55,31 @@ export interface NavLocalization {
   state: "ok" | "searching" | "lost"
   /** How well the scan matches the map, 0 to 1, when known. */
   match: number | null
+}
+
+/** The newest automatic change to the saved map. */
+export interface NavMapChange {
+  /** Unix seconds. */
+  time: number
+  /** `update` (changes saved) or `restore` (an earlier version put back). */
+  kind: "update" | "restore"
+  /** Map cells (5 cm squares) added and removed, for an update. */
+  added?: number
+  removed?: number
+  /** Undo map change can put back the version from before it. */
+  canUndo: boolean
+}
+
+/** Keeping the saved map up to date (the Keep maps up to date setting). */
+export interface NavMapUpkeep {
+  /** The latest scan was used. */
+  recording: boolean
+  /** Confirmed changes waiting to be saved. */
+  pending: { added: number; removed: number }
+  last: NavMapChange | null
+  /** Saving or undoing a change now. */
+  busy: boolean
+  error: string | null
 }
 
 /**
@@ -90,6 +116,8 @@ export interface NavStatus {
   /** Seconds it has waited, while blocked. */
   waited: number | null
   localization: NavLocalization
+  /** Keeping the map up to date, or null (off, or an older robot). */
+  mapUpkeep?: NavMapUpkeep | null
 }
 
 /** The reply to a `nav-preview`, sent only to the viewer that asked. */

@@ -319,4 +319,33 @@ describe("NavControls", () => {
     await click("Clear remembered obstacles")
     expect(sent()).toContainEqual({ type: "nav-clear-obstacles" })
   })
+
+  it("says what changed on the map and undoes it", async () => {
+    await render(nav())
+    expect(container.querySelector('[data-testid="nav-map-upkeep"]')).toBeNull()
+    const upkeep = {
+      recording: true,
+      pending: { added: 0, removed: 0 },
+      last: null,
+      busy: false,
+      error: null,
+    }
+    await render(nav({ mapUpkeep: upkeep }))
+    expect(container.textContent).toContain("Keeping the map up to date. No changes saved yet.")
+    expect(button("Undo map change")).toBeUndefined()
+    await render(
+      nav({
+        mapUpkeep: {
+          ...upkeep,
+          pending: { added: 4, removed: 0 },
+          last: { time: 1_765_000_000, kind: "update", added: 40, removed: 36, canUndo: true },
+        },
+      })
+    )
+    const line = container.querySelector('[data-testid="nav-map-upkeep"]')!.textContent
+    expect(line).toContain("40 cells added, 36 removed.")
+    expect(line).toContain("More changes are saved when the robot is parked.")
+    await click("Undo map change")
+    expect(sent()).toContainEqual({ type: "nav-undo-map-change" })
+  })
 })

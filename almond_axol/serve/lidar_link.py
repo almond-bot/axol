@@ -826,7 +826,7 @@ class LidarHub:
             self._drop_autopilot("Stopped: nobody is watching the map.")
             if self._map_save_request is not None:
                 self._do_save(None)
-            self._map = None
+            self._close_map()
             self._map_error = None
             self._map_seq = None
             self._map_rebuild = True
@@ -916,7 +916,7 @@ class LidarHub:
         self._map_epoch += 1
         self._obstacles_sent = None
         self._drop_autopilot("Stopped: the map changed.")
-        self._map = None
+        self._close_map()
         self._map_error = None
         if self._map_save_request is None and not self._keep_save:
             self._map_save = None
@@ -944,9 +944,22 @@ class LidarHub:
             self._map_error = _map_error(exc, source)
         self._broadcast(self.status(), droppable=False)
 
+    def _close_map(self) -> None:
+        """Drop the live map, letting it finish keeping a saved map up to date."""
+        live, self._map = self._map, None
+        close = getattr(live, "close", None)
+        if close is not None:
+            close()
+
     def _send_map(self, live: LiveMap) -> None:
         epoch = self._map_epoch
         subs = self._map_subs()
+        if getattr(live, "take_redraw", lambda: False)():
+            # Navigation switched to an updated version of the saved map.
+            with self._lock:
+                for sub in self._subs:
+                    sub.fresh = True
+            self._broadcast(self.status(), droppable=False)
         new = live.take_new()
         fresh = [s for s in subs if s.fresh]
         if fresh:
