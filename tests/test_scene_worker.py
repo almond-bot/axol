@@ -1124,12 +1124,17 @@ def test_scene_hub_streams_the_real_worker_in_sim() -> None:
         feed.clear_history()
 
 
-def test_only_the_head_and_simulated_cameras_fuse() -> None:
+def test_real_wrist_cameras_fuse_unless_turned_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     real_wrist = DepthSourceSpec("left_arm", 7, "ZED X Nano", "depth-shm", {}, "SVGA")
     real_head = DepthSourceSpec("overhead", 8, "ZED X Mini", "depth-shm", {}, "HD1200")
+    sim_wrist = sim_spec("left_arm", world="tabletop")
+    assert worker_mod.fuses_into_scene(real_wrist)
+    monkeypatch.setattr(worker_mod, "FUSE_REAL_WRISTS", False)
     assert not worker_mod.fuses_into_scene(real_wrist)
     assert worker_mod.fuses_into_scene(real_head)
-    assert worker_mod.fuses_into_scene(sim_spec("left_arm", world="tabletop"))
+    assert worker_mod.fuses_into_scene(sim_wrist)
 
 
 def test_a_camera_left_out_of_fusion_keeps_streaming(

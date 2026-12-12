@@ -398,11 +398,13 @@ class CameraFramesTest(unittest.TestCase):
                     np.testing.assert_allclose(joint.origin, other.origin, atol=5e-5)
 
     def test_the_nano_lens_sits_on_its_mount(self) -> None:
-        # The Nano's left lens (from the mount CAD) faces the way the One S
-        # does, 7.89 mm further along the view and 9 mm to the image-left.
+        # The Nano's left lens (from the mount CAD) looks the way the One S
+        # does, 7.89 mm further along the view, but rolled half a turn about
+        # it (its image is upside down against the One S's), with the left
+        # lens 9 mm to its own image-left.
         one_s = self.models[("mobile", "parallel")]
-        offset = np.eye(4)
-        offset[:3, 3] = (-0.009, 0.0, 0.00789)
+        offset = np.diag([-1.0, -1.0, 1.0, 1.0])
+        offset[:3, 3] = (0.009, 0.0, 0.00789)
         for jelly in ("v1", "v2"):
             nano = _load(
                 urdf_path(AxolModel.MOBILE, jelly=jelly, wrist_camera="zed_x_nano")

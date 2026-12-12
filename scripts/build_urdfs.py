@@ -2830,8 +2830,11 @@ NANO_PART_TO_GRIPPER = np.array(
 )
 # The mount puts the Nano's optical centre on the One S's optical axis, this
 # far in front of the One S's (its report: "optical centre vs One S: 7.9 mm
-# forward along the view axis, same height and pitch"), upright, so its
-# image is the One S's turned no further.
+# forward along the view axis, same height and pitch"). The Nano sits rolled
+# half a turn about that axis against the One S: its image is the One S's
+# upside down. Fitting a Nano's depth at the rest pose to the robot's own
+# body and the floor confirms it: 99% of the points within 1.5 cm with the
+# roll, 1% without (needing a 60 degree correction).
 NANO_LENS_ALONG_AXIS_M = 0.00789
 # Half the Nano's baseline: its left lens is this far to the image's left
 # of its optical centre (ZED convention: the right lens at +x of the left).
@@ -2852,9 +2855,11 @@ NANO_COLORS = {
 
 
 def nano_lens_in_one_s() -> np.ndarray:
-    """The Nano's left lens frame in the One S's optical frame."""
-    out = np.eye(4)
-    out[:3, 3] = (-NANO_HALF_BASELINE_M, 0.0, NANO_LENS_ALONG_AXIS_M)
+    """The Nano's left lens frame in the One S's optical frame: rolled half a
+    turn about the optical axis, so the left lens (the image's left) sits on
+    the One S's +x side."""
+    out = np.diag([-1.0, -1.0, 1.0, 1.0])
+    out[:3, 3] = (NANO_HALF_BASELINE_M, 0.0, NANO_LENS_ALONG_AXIS_M)
     return out
 
 

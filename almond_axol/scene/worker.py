@@ -186,12 +186,12 @@ from .types import DepthFrame, DepthSourceSpec, PickHit
 from .views import MAX_VIEWS, ViewKeeper
 from .voxels import ChunkedScene
 
-# A real wrist camera's depth stays out of the fused scene: its frames go to
-# the live view and the point clouds only. Its depth doesn't yet line up with
-# the head camera's, and each frame would carve the cells in front of it,
-# erasing real surfaces (a table) the arm plans around. Simulated wrists
-# (exact poses) still fuse.
-FUSE_REAL_WRISTS = False
+# Whether a real wrist camera's depth goes into the fused scene (else only
+# to the live view and the point clouds). Each fused frame carves the cells
+# in front of it, so a wrist camera placed wrongly erases real surfaces (a
+# table) the arm plans around: turn this off if a wrist camera's frame is in
+# doubt. Simulated wrists (exact poses) always fuse.
+FUSE_REAL_WRISTS = True
 
 
 def fuses_into_scene(spec: DepthSourceSpec) -> bool:
