@@ -51,10 +51,22 @@ may use only ``LIVE_SHARE`` of the viewer's byte rate, so chunks keep at
 least the rest; a headset takes at most one frame every ``LIVE_INTERVAL_S``.
 A viewer that doesn't ask never sees these messages.
 
+Captured views
+──────────────
+A viewer that asks for them (``"views": true``, or ``?views=1``) also gets
+the worker's captured views (``CVW1`` views and ``CVU1`` tile updates, drops
+and clears, :mod:`almond_axol.scene.views`). The hub keeps every view the
+worker holds and its newest tile states. A viewer gets the newest views
+first, each followed by its tile states when they changed since it was
+captured, then each later change. New views may use only ``VIEW_SHARE`` of
+the viewer's byte rate, so chunks keep the rest; updates and drops are small
+and go as soon as they are due. A new epoch drops every view. A viewer that
+doesn't ask never sees these messages.
+
 Client to server
 ────────────────
 * ``{"type": "view", "lod": 0|1, "budget": points, "focus": [x, y, z],
-  "fine": bool, "live": bool}``. Any field may be left out to keep its value. A new LOD
+  "fine": bool, "live": bool, "views": bool}``. Any field may be left out to keep its value. A new LOD
   resends each chunk at that LOD (each chunk message replaces the chunk, so
   there is no gap).
 * ``{"type": "pick", "seq", "origin": [3], "dir": [3]}``. One pick runs at a
@@ -162,6 +174,7 @@ import numpy as np
 from ..scene import feed as scene_feed
 from ..scene import live as live_view
 from ..scene import protocol as scn
+from ..scene import views as captured
 from ..scene.urdf_chain import LIFT_JOINT
 
 if TYPE_CHECKING:
@@ -213,6 +226,8 @@ _BAND_M = scn.CHUNK * scn.VOXEL * 2
 LIVE_STALE_S = 0.5
 LIVE_SHARE = 0.5
 LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.1}
+# Captured views: the share of a viewer's byte rate new views may use.
+VIEW_SHARE = 0.3
 
 _HEADER = struct.Struct("<4sIIhhhbBII")
 _EPOCH = struct.Struct("<I")
@@ -300,6 +315,18 @@ class _Chunk:
         for s in self.fine:
             m |= 1 << s
         return m
+
+
+@dataclasses.dataclass(eq=False, slots=True)
+class _View:
+    """One captured view as the hub holds it (restamped)."""
+
+    msg: bytes
+    t: float
+    """Capture time (session seconds): newer views go out first."""
+    update: bytes | None = None
+    rev: int = 0
+    """Revision of ``update``: bumped on each new tile state."""
 
 
 @dataclasses.dataclass(eq=False, slots=True)
@@ -460,6 +487,13 @@ class SceneSubscriber:
     live_tokens_at: float = 0.0
     live_sent: int = 0
     live_dropped: int = 0
+    # Captured views: whether it takes them, the tile revision it holds by
+    # view id (0: the view as captured), its own allowance for new views.
+    views: bool = False
+    views_held: dict[int, int] = dataclasses.field(default_factory=dict)
+    view_tokens: float = 0.0
+    view_tokens_at: float = 0.0
+    views_sent: int = 0
 
 
 def _clamp_budget(value: int) -> int:
@@ -681,6 +715,8 @@ class SceneHub:
         self._live_setups: dict[str, tuple[int, bytes]] = {}
         self._live_frames: dict[str, tuple[int, bytes, float]] = {}
         self._live_n = 0
+        # Captured views by id.
+        self._views: dict[int, _View] = {}
         # Feed cursor for the running worker (0: everything still in the rings).
         self._cursor = 0
         self._worker_polled = 0.0
@@ -698,6 +734,7 @@ class SceneHub:
         focus: Any = None,
         fine: bool = False,
         live: bool = False,
+        views: bool = False,
     ) -> SceneSubscriber:
         """A new viewer on the running event loop. Sends the status, a clear
         and then the snapshot."""
@@ -715,11 +752,14 @@ class SceneHub:
             byte_rate=float(BYTE_RATE[client]),
             fine=bool(fine),
             live=bool(live),
+            views=bool(views),
         )
         sub.tokens = sub.byte_rate * BURST_S
         sub.tokens_at = time.monotonic()
         sub.live_tokens = sub.byte_rate * LIVE_SHARE * BURST_S
         sub.live_tokens_at = sub.tokens_at
+        sub.view_tokens = sub.byte_rate * VIEW_SHARE * BURST_S
+        sub.view_tokens_at = sub.tokens_at
         status = self.status()
         with self._lock:
             sub.control.append(status)
@@ -754,8 +794,10 @@ class SceneHub:
         focus: np.ndarray | None = None,
         fine: bool | None = None,
         live: bool | None = None,
+        views: bool | None = None,
     ) -> None:
-        """Change a viewer's LOD, point budget, focus, fine level or live view."""
+        """Change a viewer's LOD, point budget, focus, fine level, live view or
+        captured views."""
         with self._lock:
             if lod in (0, 1) and lod != sub.lod:
                 sub.lod = int(lod)
@@ -770,6 +812,10 @@ class SceneHub:
                 # Turned on again: the setup goes out first once more.
                 sub.live_setup.clear()
                 sub.live_frame.clear()
+            if views is not None and bool(views) != sub.views:
+                sub.views = bool(views)
+                # Turned off, the viewer drops its views; on again, all go out.
+                sub.views_held.clear()
             self._plan(sub)
         self._notify([sub])
 
@@ -792,6 +838,10 @@ class SceneHub:
                     return msg
             if sub.pending:
                 return sub.pending.popleft()
+            if sub.views:
+                msg = self._views_next(sub)
+                if msg is not None:
+                    return msg
             while sub.deletes:
                 key = sub.deletes.popleft()
                 if key in sub.sent and key not in sub.want:
@@ -842,6 +892,69 @@ class SceneHub:
             sub.live_sent += 1
             return msg
         return None
+
+    def _views_next(self, sub: SceneSubscriber) -> bytes | None:
+        """The captured view message ``sub`` should get now, if any (lock
+        held): drops, then tile updates, then the newest view it lacks."""
+        held = sub.views_held
+        for vid in list(held):
+            if vid not in self._views:
+                del held[vid]
+                return captured.encode_update(
+                    vid, self._epoch, flags=captured.FLAG_DROP
+                )
+        for vid, rev in held.items():
+            entry = self._views[vid]
+            if entry.update is not None and entry.rev > rev:
+                held[vid] = entry.rev
+                return entry.update
+        if len(held) >= len(self._views):
+            return None
+        now = time.monotonic()
+        rate = sub.byte_rate * VIEW_SHARE
+        sub.view_tokens = min(
+            rate * BURST_S, sub.view_tokens + (now - sub.view_tokens_at) * rate
+        )
+        sub.view_tokens_at = now
+        if sub.view_tokens <= 0:
+            return None
+        vid, entry = max(
+            ((k, v) for k, v in self._views.items() if k not in held),
+            key=lambda kv: kv[1].t,
+        )
+        sub.view_tokens -= len(entry.msg)
+        held[vid] = 0
+        sub.views_sent += 1
+        return entry.msg
+
+    def _apply_views(self, messages: list[bytes]) -> bool:
+        """Keep the worker's captured views and their newest tile states.
+        True when anything changed."""
+        changed = False
+        with self._lock:
+            for msg in messages:
+                kind = captured.message_kind(msg)
+                if kind is None:
+                    continue
+                msg = captured.restamp_epoch(msg, self._epoch)
+                vid = captured.message_id(msg)
+                if kind == "view":
+                    self._views[vid] = _View(msg, captured.view_time(msg))
+                    changed = True
+                    continue
+                flags = captured.update_flags(msg)
+                if flags & captured.FLAG_CLEAR:
+                    changed |= bool(self._views)
+                    self._views.clear()
+                elif flags & captured.FLAG_DROP:
+                    changed |= self._views.pop(vid, None) is not None
+                else:
+                    entry = self._views.get(vid)
+                    if entry is not None:
+                        entry.update = msg
+                        entry.rev += 1
+                        changed = True
+        return changed
 
     def _apply_live(self, messages: list[bytes]) -> bool:
         """Keep the worker's newest live view setup and frame per camera.
@@ -1212,6 +1325,7 @@ class SceneHub:
         if not isinstance(pose, dict):
             sample = scene_feed.latest_base()
             pose = {"source": sample.source if sample else "", "quality": "ok"}
+        views = ws.get("views")
         cameras = ws.get("cameras")
         if not isinstance(cameras, list):
             cameras = [
@@ -1249,6 +1363,8 @@ class SceneHub:
             "cameras": cameras,
             # The scene's clock, which chunk ``seen`` values count in.
             "sessionS": _number(ws.get("sessionS"), 0.0) if running else None,
+            # The captured views the worker keeps ({count, bytes, ...}).
+            "views": views if running and isinstance(views, dict) else None,
         }
 
     def shutdown(self) -> None:
@@ -1420,10 +1536,13 @@ class SceneHub:
             self._chunks.clear()
             # The waiting frame was posed in the old scene frame.
             self._live_frames.clear()
+            self._views.clear()
             clear = scn.encode_clear(self._epoch)
             for sub in self._subs:
                 sub.sent.clear()
                 sub.pending.clear()
+                # The clear drops the viewer's views too.
+                sub.views_held.clear()
                 sub.control.append(clear)
                 self._plan(sub)
             subs = list(self._subs)
@@ -1483,6 +1602,7 @@ class SceneHub:
             self._chunks.clear()
             self._live_setups.clear()
             self._live_frames.clear()
+            self._views.clear()
 
     def _check_lidar(self) -> None:
         lidar = self._lidar
@@ -1570,6 +1690,7 @@ class SceneHub:
                 return
             self._apply(list(updates))
             self._pump_live()
+            self._pump_views()
             now = time.monotonic()
             if now - self._worker_polled >= WORKER_STATUS_PERIOD_S:
                 self._worker_polled = now
@@ -1618,6 +1739,22 @@ class SceneHub:
         if live and self._apply_live(list(live)):
             with self._lock:
                 watching = [s for s in self._subs if s.live]
+            self._notify(watching)
+
+    def _pump_views(self) -> None:
+        """Take the worker's captured view messages and wake their viewers."""
+        take_views = getattr(self._worker, "take_views", None)
+        if take_views is None:
+            return
+        try:
+            with self._worker_lock:
+                msgs = take_views() or []
+        except Exception:  # noqa: BLE001 - views are optional
+            _logger.exception("scene worker: captured views failed")
+            return
+        if msgs and self._apply_views(list(msgs)):
+            with self._lock:
+                watching = [s for s in self._subs if s.views]
             self._notify(watching)
 
     def _reset_worker(self) -> None:

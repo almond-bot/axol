@@ -361,6 +361,44 @@ def test_cameras_without_a_frame_in_the_model_are_unavailable() -> None:
     assert rig.engine.status()["state"] == "off"
 
 
+def test_a_parked_camera_keeps_one_snapshot_and_refreshes_it() -> None:
+    from almond_axol.scene import views as captured
+
+    rig = Rig([sim_spec("overhead", world="tabletop")])
+    rig.run(2.0)
+    first = [m for m in rig.engine.take_views() if captured.message_kind(m) == "view"]
+    assert len(first) == 1
+    view = captured.decode_view(first[0])
+    assert view.slot == "overhead" and view.epoch == rig.engine.scene.epoch
+    assert rig.engine.status()["views"]["count"] == 1
+    # The table and its items: some view shows them, the floor behind not
+    # necessarily; a point far off is a gap.
+    assert rig.engine.view_coverage(
+        np.array([[*BARE_TABLE, TABLE_HEIGHT], [40.0, 0.0, 0.0]])
+    ).tolist() == [True, False]
+    # Parked past the refresh: a new one replaces it.
+    rig.run(captured.REFRESH_S + 0.5)
+    kinds = [
+        (captured.message_kind(m), captured.message_id(m))
+        for m in rig.engine.take_views()
+    ]
+    assert ("update", view.id) in kinds
+    assert sum(k == "view" for k, _ in kinds) == 1
+    assert rig.engine.status()["views"]["count"] == 1
+    # A reset drops them all.
+    rig.engine.reset()
+    (clear,) = rig.engine.take_views()
+    assert captured.update_flags(clear) == captured.FLAG_CLEAR
+    assert rig.engine.status()["views"]["count"] == 0
+
+
+def test_snapshots_can_be_turned_off() -> None:
+    rig = Rig([sim_spec("overhead", world="tabletop")], views=False)
+    rig.run(2.0)
+    assert rig.engine.take_views() == []
+    assert rig.engine.status()["views"] is None
+
+
 def test_reset_clears_and_bumps_the_epoch() -> None:
     rig = Rig([sim_spec("overhead", world="tabletop")])
     rig.run(1.5)

@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from almond_axol.scene import feed
 from almond_axol.scene import protocol as scn
+from almond_axol.scene import views as captured
 from almond_axol.scene.types import DepthSourceSpec, PickHit
 from almond_axol.serve import app as app_module
 from almond_axol.serve import scene_link
@@ -40,6 +41,7 @@ class FakeWorker:
     def __init__(self, snapshot: list[bytes] | None = None) -> None:
         self.snap = list(snapshot or [])
         self.updates: list[bytes] = []
+        self.views: list[bytes] = []
         self.started: list[list[DepthSourceSpec]] = []
         self.batches: list[Any] = []
         self.resets = 0
@@ -67,6 +69,11 @@ class FakeWorker:
             raise RuntimeError("worker died")
         with self._lock:
             out, self.updates = self.updates, []
+        return out
+
+    def take_views(self) -> list[bytes]:
+        with self._lock:
+            out, self.views = self.views, []
         return out
 
     def push(self, *messages: bytes) -> None:
@@ -723,6 +730,116 @@ def test_bad_client_messages_are_ignored(depth_source) -> None:  # noqa: ANN001
         assert hub._pause_request is True
         assert handle_scene_message(hub, sub, json.dumps({"type": "reset"}))
         assert hub._reset_request
+
+    _run(main())
+
+
+# -- captured views --------------------------------------------------------
+
+
+def _view(view_id: int, t: float = 1.0, epoch: int = 77) -> bytes:
+    depth = np.full((32, 48), 1.5, np.float32)
+    tiles = np.full(int(np.prod(captured.tile_grid(48, 32))), 3, np.uint16)
+    return captured.encode_view(
+        view_id, epoch, t, "overhead", (40.0, 40.0, 23.5, 15.5), np.eye(4), depth,
+        b"\xff\xd8" + bytes(2000) + b"\xff\xd9", (48, 32), tiles,
+    )  # fmt: skip
+
+
+def _view_msgs(hub: SceneHub, sub) -> list[tuple[str, int, int]]:  # noqa: ANN001
+    """(kind, id, flags) of the captured view messages ``sub`` gets now."""
+    out = []
+    for m in _drain(hub, sub):
+        if isinstance(m, bytes) and (kind := captured.message_kind(m)):
+            flags = captured.update_flags(m) if kind == "update" else 0
+            out.append((kind, captured.message_id(m), flags))
+    return out
+
+
+def test_only_viewers_that_ask_get_the_captured_views(depth_source) -> None:  # noqa: ANN001
+    worker = FakeWorker()
+
+    async def main() -> None:
+        hub = _hub(worker)
+        plain = hub.subscribe("panel")
+        watcher = hub.subscribe("panel", views=True)
+        hub._step()
+        _drain(hub, plain), _drain(hub, watcher)
+        worker.views = [_view(1, 1.0), _view(2, 2.0)]
+        hub._step()
+        assert _view_msgs(hub, plain) == []
+        got = [m for m in _drain(hub, watcher) if isinstance(m, bytes)]
+        # The newest first, stamped with the hub's epoch.
+        assert [captured.message_id(m) for m in got] == [2, 1]
+        assert {captured.decode_view(m).epoch for m in got} == {hub.status()["epoch"]}
+        # New tile states, then a drop, reach it once each.
+        tiles = np.full(6, captured.SEEN_HIDDEN, np.uint16)
+        worker.views = [captured.encode_update(1, 77, tiles)]
+        hub._step()
+        worker.views = [captured.encode_update(2, 77, flags=captured.FLAG_DROP)]
+        hub._step()
+        assert _view_msgs(hub, watcher) == [
+            ("update", 2, captured.FLAG_DROP),
+            ("update", 1, 0),
+        ]
+        assert _view_msgs(hub, watcher) == []
+        # Turned on later, a viewer gets the views kept now, with their tiles.
+        assert handle_scene_message(
+            hub, plain, json.dumps({"type": "view", "views": True})
+        )
+        assert _view_msgs(hub, plain) == [("view", 1, 0), ("update", 1, 0)]
+        assert not handle_scene_message(
+            hub, plain, json.dumps({"type": "view", "views": "yes"})
+        )
+        assert hub.status()["views"] == worker.status().get("views")
+
+    _run(main())
+
+
+def test_views_wait_on_their_share_of_the_allowance(depth_source) -> None:  # noqa: ANN001
+    worker = FakeWorker()
+
+    async def main() -> None:
+        hub = _hub(worker)
+        sub = hub.subscribe("vr", views=True)
+        hub._step()
+        _drain(hub, sub)
+        worker.views = [_view(i, float(i)) for i in range(1, 400)]
+        hub._step()
+        first = len(_view_msgs(hub, sub))
+        size = len(_view(1))
+        # Up to the burst of the view share (plus the one that overdraws it,
+        # and what refills while the test runs).
+        burst = scene_link.BYTE_RATE["vr"] * scene_link.VIEW_SHARE * scene_link.BURST_S
+        assert 1 <= first <= burst / size + 2
+        assert first < 399
+        # Chunks still go while the views wait.
+        worker.push(chunk((0, 0, 0), 10))
+        hub._step()
+        assert _chunks(_drain(hub, sub))
+
+    _run(main())
+
+
+def test_a_reset_drops_the_views(depth_source) -> None:  # noqa: ANN001
+    worker = FakeWorker()
+
+    async def main() -> None:
+        hub = _hub(worker)
+        sub = hub.subscribe("panel", views=True)
+        hub._step()
+        worker.views = [_view(1)]
+        hub._step()
+        assert _view_msgs(hub, sub) == [("view", 1, 0)]
+        hub.reset()
+        hub._step()
+        # The clear at the new epoch drops the client's views; none are owed.
+        assert _view_msgs(hub, sub) == []
+        assert hub._views == {}
+        worker.views = [_view(5, epoch=1)]
+        hub._step()
+        (msg,) = [m for m in _drain(hub, sub) if isinstance(m, bytes)]
+        assert captured.decode_view(msg).epoch == hub.status()["epoch"]
 
     _run(main())
 

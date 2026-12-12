@@ -40,6 +40,13 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     Live view messages (:mod:`almond_axol.scene.live`) since the last call:
     a setup when the head camera's grid changes, then its newest frame.
     Never blocks.
+``take_views() -> list[bytes]``
+    Captured view messages (:mod:`almond_axol.scene.views`) since the last
+    call, oldest first: new views, tile updates, drops, and a clear after a
+    reset. Never blocks.
+``view_coverage(points, timeout=1.0) -> np.ndarray | None``
+    Which scene-frame points some captured view shows; the others are the
+    gaps no view has seen. Blocks for a round trip.
 ``snapshot(lod: int | None = None, timeout=2.0) -> list[bytes]``
     The whole scene for a new viewer: at each LOD (or only ``lod``), the first
     message flagged replace-all (a clear if the scene is empty), then the shown
@@ -116,6 +123,7 @@ import logging
 import math
 import multiprocessing as mp
 import os
+import secrets
 import threading
 import time
 from collections import deque
@@ -157,6 +165,7 @@ from .posing import (
 )
 from .protocol import CHUNK, FINE_LOD, encode_clear
 from .types import DepthFrame, DepthSourceSpec, PickHit
+from .views import MAX_VIEWS, ViewKeeper
 from .voxels import ChunkedScene
 
 _logger = logging.getLogger(__name__)
@@ -243,6 +252,10 @@ class EngineOptions:
     coverage: bool = True
     """Record which space the cameras have seen (:mod:`almond_axol.scene.coverage`),
     for the arm-camera scan."""
+    views: bool = True
+    """Keep captured views: camera-quality keyframes of every depth camera
+    (:mod:`almond_axol.scene.views`)."""
+    max_views: int = MAX_VIEWS
 
 
 # -- per camera ---------------------------------------------------------------
@@ -288,6 +301,8 @@ class _Cam:
     """When the camera last gave a fresh depth map (see ``CAMERA_FRESH_S``)."""
     coverage_t: float = -math.inf
     """Capture time of the newest frame added to the coverage record."""
+    speed: tuple[float, float] = (math.inf, math.inf)
+    """The camera's speed (m/s, rad/s) at the frame being fused."""
 
     @property
     def slot(self) -> str:
@@ -380,6 +395,16 @@ class SceneEngine:
             if self.options.live
             else None
         )
+        self.views = (
+            ViewKeeper(
+                max_views=self.options.max_views, start_id=secrets.randbits(30) + 1
+            )
+            if self.options.views
+            else None
+        )
+        if self.views is not None:
+            self.views.epoch = self.scene.epoch
+        self._view_out: list[bytes] = []
         self.cams: dict[str, _Cam] = {}
         # Held while the scene (coarse and fine) changes or is read.
         self._scene_lock = threading.RLock()
@@ -474,6 +499,7 @@ class SceneEngine:
     def reset(self) -> None:
         with self._out_lock:
             self._out.clear()  # nothing fused before the reset may come out
+            self._view_out.clear()
         self.scene.clear(new_epoch=True)
         if self.fine is not None:
             self.fine.clear()
@@ -481,6 +507,22 @@ class SceneEngine:
             self.coverage.clear()
         self._odom_anchor = None
         self._emit_clear()
+        self._clear_views()
+
+    def _clear_views(self) -> None:
+        """Drop every captured view (scene lock held)."""
+        if self.views is None:
+            return
+        self.views.clear(self.scene.epoch)
+        self._collect_views()
+
+    def _collect_views(self) -> None:
+        if self.views is None:
+            return
+        out = self.views.take()
+        if out:
+            with self._out_lock:
+                self._view_out.extend(out)
 
     @_scene_locked
     def _emit_clear(self) -> None:
@@ -762,6 +804,7 @@ class SceneEngine:
                         self.reset()
                 self._odom_anchor = base.T_world_base
         lin, ang = fp.speed
+        cam.speed = (lin, ang)
         steady = lin <= STEADY_MPS and ang <= STEADY_RADPS
         cam.fuse_range = cam.max_range if steady else min(cam.max_range, MOVING_RANGE_M)
         self._mark(cam, "ok", now)
@@ -836,6 +879,13 @@ class SceneEngine:
                 min_range=cam.min_range,
                 max_range=cam.fuse_range,
             )
+        if self.views is not None:
+            t_s = frame.t - self.t0
+            self.views.offer(
+                cam.slot, depth, frame.rgb, frame.K, T_world_cam, t_s, speed=cam.speed
+            )
+            self.views.check(self.scene, t_s)
+            self._collect_views()
         self._last_frame_ms = (time.perf_counter() - start) * 1e3
         cam.fused.append(now)
         cam.message = None
@@ -934,6 +984,22 @@ class SceneEngine:
 
     def take_live(self) -> list[bytes]:
         return self.live.take() if self.live is not None else []
+
+    def take_views(self) -> list[bytes]:
+        """Captured view messages (:mod:`almond_axol.scene.views`) since the
+        last call, oldest first."""
+        with self._out_lock:
+            out, self._view_out = self._view_out, []
+        return out
+
+    @_scene_locked
+    def view_coverage(self, points: Any) -> np.ndarray:
+        """Which scene points some captured view shows (see
+        :meth:`~almond_axol.scene.views.ViewKeeper.coverage`); all False
+        without views."""
+        if self.views is None:
+            return np.zeros(len(np.asarray(points).reshape(-1, 3)), bool)
+        return self.views.coverage(points)
 
     @_scene_locked
     def snapshot(self, lod: int | None = None) -> list[bytes]:
@@ -1088,6 +1154,7 @@ class SceneEngine:
             "fineVoxel": self.fine.voxel if self.fine is not None else None,
             "fineMs": round(self._last_fine_ms, 1),
             "fine": self.fine.status() if self.fine is not None else None,
+            "views": self.views.status() if self.views is not None else None,
         }
 
     def _floor_status(self) -> dict[str, Any] | None:
@@ -1150,6 +1217,7 @@ class SceneEngine:
             if self.coverage is not None:
                 self.coverage.clear()
             self._emit_clear()
+            self._clear_views()
         return ok
 
     def start_fusion(self) -> None:
@@ -1345,6 +1413,9 @@ def _worker_main(
             live = engine.take_live()
             if live:
                 conn.send(("live", engine.reset_gen, live))
+            views = engine.take_views()
+            if views:
+                conn.send(("views", engine.reset_gen, views))
             now = time.perf_counter()
             if now - last_status >= STATUS_S:
                 last_status = now
@@ -1389,6 +1460,9 @@ def _apply(
     elif kind == "coverage":
         seq, T, shape, cell = msg[1:]
         reply(("reply", seq, engine.coverage_states(T, shape, cell)))
+    elif kind == "view-coverage":
+        seq, points = msg[1:]
+        reply(("reply", seq, engine.view_coverage(points)))
     elif kind == "save":
         seq, path = msg[1:]
         try:
@@ -1420,6 +1494,7 @@ class SceneWorkerHandle:
         self._lock = threading.RLock()
         self._updates: list[bytes] = []
         self._live: list[bytes] = []
+        self._views: list[bytes] = []
         self._status: dict[str, Any] = _off_status(self.options["voxel"])
         self._poses: list[dict[str, Any]] = []
         self._torso: list[float] | None = None
@@ -1515,6 +1590,7 @@ class SceneWorkerHandle:
         with self._lock:
             self._updates.clear()
             self._live.clear()
+            self._views.clear()
             self._status = _off_status(self.options["voxel"])
             self._poses = []
             self._torso = None
@@ -1534,6 +1610,7 @@ class SceneWorkerHandle:
                 if updates:
                     self._updates.extend(updates)
                 self._add_live(engine.take_live())
+                self._views.extend(engine.take_views())
                 now = time.perf_counter()
                 if now - last_status >= STATUS_S:
                     last_status = now
@@ -1558,6 +1635,9 @@ class SceneWorkerHandle:
                 elif kind == "live":
                     if msg[1] == self._gen:
                         self._add_live(msg[2])
+                elif kind == "views":
+                    if msg[1] == self._gen:
+                        self._views.extend(msg[2])
                 elif kind == "status":
                     self._status, self._poses, self._torso = msg[1], msg[2], msg[3]
                 elif kind == "reply":
@@ -1646,6 +1726,19 @@ class SceneWorkerHandle:
             out, self._live = self._live, []
         return out
 
+    def take_views(self) -> list[bytes]:
+        """Captured view messages since the last call, oldest first."""
+        with self._lock:
+            out, self._views = self._views, []
+        return out
+
+    def view_coverage(self, points: Any, timeout: float = 1.0) -> np.ndarray | None:
+        """Which scene points some captured view shows (None on a timeout).
+        The points no view shows are the gaps a scan should fill."""
+        p = np.asarray(points, np.float64).reshape(-1, 3)
+        out = self._request("view-coverage", p, timeout=timeout)
+        return None if out is None else np.asarray(out, bool)
+
     def snapshot(self, lod: int | None = None, timeout: float = 2.0) -> list[bytes]:
         out = self._request("snapshot", lod, timeout=timeout)
         return list(out) if out else []
@@ -1675,6 +1768,7 @@ class SceneWorkerHandle:
             self._gen += 1
             self._updates.clear()
             self._live.clear()
+            self._views.clear()
             self._send(("reset", self._gen))
 
     def set_paused(self, on: bool) -> None:

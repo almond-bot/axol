@@ -766,6 +766,37 @@ class ChunkedScene:
             out[m] = chunk.idx[pos] == lidx[m]
         return out
 
+    def lookup(self, cells: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(state, seen)`` of ``(n, 3)`` integer cell coordinates.
+
+        ``state`` is int8: -1 for no cell, 0 for a cell not yet shown, 1 for
+        a shown cell. ``seen`` is int32: the cell's ``seen`` (whole seconds
+        since the session started), -1 for no cell.
+        """
+        cells = np.asarray(cells, np.int64).reshape(-1, 3)
+        state = np.full(len(cells), -1, np.int8)
+        seen = np.full(len(cells), -1, np.int32)
+        if not len(cells) or not self._chunks:
+            return state, seen
+        keys = _cell_key(cells)
+        cp = keys >> 15
+        lidx = keys & (_S3 - 1)
+        uniq, inverse = np.unique(cp, return_inverse=True)
+        order = np.argsort(inverse, kind="stable")
+        bounds = np.r_[0, np.cumsum(np.bincount(inverse, minlength=len(uniq)))]
+        for j, k in enumerate(_chunk_unkey(uniq)):
+            chunk = self._chunks.get((int(k[0]), int(k[1]), int(k[2])))
+            if chunk is None or chunk.n == 0:
+                continue
+            m = order[bounds[j] : bounds[j + 1]]
+            pos = np.minimum(np.searchsorted(chunk.idx, lidx[m]), chunk.n - 1)
+            found = chunk.idx[pos] == lidx[m]
+            at = m[found]
+            p = pos[found]
+            state[at] = np.where((chunk.hits[p] & SHOWN) != 0, 1, 0)
+            seen[at] = chunk.seen[p]
+        return state, seen
+
     def pick(
         self, origin: np.ndarray, direction: np.ndarray, max_range: float = 10.0
     ) -> PickHit | None:

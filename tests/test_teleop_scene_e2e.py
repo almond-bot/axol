@@ -5,7 +5,8 @@ What ``axol teleop --sim`` sets up for the 3D scene (``cli/teleop.py``'s
 one room) is served through the real lidar and scene hubs and their sockets,
 with the scene worker in a thread. The checks are the ones an operator relies
 on: the fused scene lands on the room's real surfaces, so it lines up with the
-lidar map; a pick on the table hits it; arm plans to the table go around its
+lidar map; the head camera's snapshots (captured views) land on the same
+surfaces; a pick on the table hits it; arm plans to the table go around its
 edge; a path preview plans on a saved map; and stopping Teleop drops the
 scene and the simulated lidar.
 
@@ -38,6 +39,7 @@ from almond_axol.nav.geometry import planar_matrix  # noqa: E402
 from almond_axol.nav.sim import TABLE_HEIGHT, TELEOP_START, teleop_world  # noqa: E402
 from almond_axol.scene import feed  # noqa: E402
 from almond_axol.scene import protocol as scn  # noqa: E402
+from almond_axol.scene import views as captured  # noqa: E402
 from almond_axol.scene.posing import RobotPoser  # noqa: E402
 from almond_axol.scene.worker import SceneWorkerHandle  # noqa: E402
 from almond_axol.serve import lidar_link  # noqa: E402
@@ -223,9 +225,15 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
     chunks: dict[tuple[int, int, int], np.ndarray] = {}
     status: dict[str, Any] = {}
     cameras: list[dict[str, Any]] = []
+    views: dict[int, captured.ViewMessage] = {}
 
     def collect(item: Any) -> bool:
-        if isinstance(item, bytes):
+        if isinstance(item, bytes) and captured.message_kind(item) == "view":
+            view = captured.decode_view(item)
+            views[view.id] = view
+        elif isinstance(item, bytes) and captured.message_kind(item):
+            pass
+        elif isinstance(item, bytes):
             c = scn.decode_chunk(item)
             if c.flags & scn.FLAG_REPLACE_ALL:
                 chunks.clear()
@@ -245,7 +253,7 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         top = pts[np.abs(pts[:, 2] - TABLE_HEIGHT) < 0.03]
         return len(top) > 200
 
-    with client.websocket_connect("/api/scene/ws") as ws:
+    with client.websocket_connect("/api/scene/ws?views=1") as ws:
         _read(ws, collect, 40.0)
         assert status["state"] == "live" and status["mapEpoch"] is not None
         assert status["pose"]["source"] == "lidar"
@@ -261,6 +269,29 @@ def test_sim_teleop_scene_lines_up_with_the_lidar_map_and_picks_hit(
         assert _on_table(top[:, :2]).mean() > 0.95
         items = world[world[:, 2] > TABLE_HEIGHT + 0.04]
         assert len(items) and _on_table(items[:, :2]).mean() > 0.95
+
+        # The head camera's snapshot: its surface is the same table, and its
+        # image is the camera's at the grid's aspect.
+        def head_view() -> captured.ViewMessage | None:
+            return next((v for v in views.values() if v.slot == "overhead"), None)
+
+        _read(ws, lambda item: collect(item) or head_view() is not None, 20.0)
+        view = head_view()
+        assert view is not None
+        assert view.epoch == status["epoch"]
+        h, w = view.depth.shape
+        iw, ih = view.image_size
+        assert iw >= w and abs(iw / ih - w / h) < 0.02
+        assert view.jpeg[:2] == b"\xff\xd8"
+        ys, xs = np.nonzero(view.depth > 0)
+        z = view.depth[ys, xs]
+        fx, fy, cx, cy = view.K
+        cam = np.stack([(xs - cx) / fx * z, (ys - cy) / fy * z, z, np.ones_like(z)])
+        snap = _to_world((view.T_scene_cam @ cam)[:3].T)
+        top = snap[np.abs(snap[:, 2] - TABLE_HEIGHT) < 0.02]
+        assert len(top) > 500 and _on_table(top[:, :2], 0.04).mean() > 0.95
+        views_status = scene.status()["views"]
+        assert views_status["count"] >= 1 and views_status["bytes"] > 0
 
         # Pick straight down the head camera's view: it hits the table or an
         # item on it, facing back up at the camera.

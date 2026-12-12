@@ -245,6 +245,7 @@ def handle_scene_message(
         focus = _vec3(message.get("focus")) if "focus" in message else None
         fine = message.get("fine")
         live = message.get("live")
+        views = message.get("views")
         if lod is not None and lod not in (0, 1):
             return False
         if budget is not None and budget <= 0:
@@ -253,9 +254,13 @@ def handle_scene_message(
             return False
         if live is not None and not isinstance(live, bool):
             return False
-        if all(v is None for v in (lod, budget, focus, fine, live)):
+        if views is not None and not isinstance(views, bool):
             return False
-        hub.set_view(sub, lod=lod, budget=budget, focus=focus, fine=fine, live=live)
+        if all(v is None for v in (lod, budget, focus, fine, live, views)):
+            return False
+        hub.set_view(
+            sub, lod=lod, budget=budget, focus=focus, fine=fine, live=live, views=views
+        )
         return True
     if kind == "pick":
         seq = _int(message.get("seq"))
@@ -290,8 +295,8 @@ async def scene_socket(
     """The fused 3D scene (see :mod:`.scene_link`).
 
     ``params`` sets the starting view: ``lod``, ``budget`` (points),
-    ``focus`` (``"x,y,z"`` or a list), ``fine`` (``1`` for the fine level) and
-    ``live`` (``1`` for the live view).
+    ``focus`` (``"x,y,z"`` or a list), ``fine`` (``1`` for the fine level),
+    ``live`` (``1`` for the live view) and ``views`` (``1`` for captured views).
     ``client`` is ``"panel"`` or ``"vr"``: it sets the byte rate and the
     defaults, and only the panel may pause.
     """
@@ -304,6 +309,7 @@ async def scene_socket(
         focus=_param_focus(params.get("focus")),
         fine=_param_bool(params.get("fine")),
         live=_param_bool(params.get("live")),
+        views=_param_bool(params.get("views")),
     )
     loop = asyncio.get_running_loop()
 
