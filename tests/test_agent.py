@@ -382,6 +382,8 @@ def test_a_pick_at_a_pixel_runs_on_the_sim_robot_and_ends_over_the_spot() -> Non
         out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5, arm="left")
         assert out["steps"][-1].startswith("lifted"), out
         assert abs(out["width_cm"] - 100 * _width(299.5, 339.5, 1.0)) < 0.1
+        # The sim has nothing between the fingers: they close all the way.
+        assert out["holding"] is False and out["jaws_stopped_cm"] < 0.2, out
         (tip, R), _ = planner.tips(session.current_q())
         in_scene = (np.linalg.inv(torso.torso_from_scene()) @ [*tip, 1.0])[:3]
         tip_in = PICK_FALLBACK_IN_M + (PARALLEL.reach_m - 0.145)
@@ -643,7 +645,7 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     chat = _chat(tmp_path, RobotTools(lambda: None, None))
     names = [t.name for t in server_tools(chat)]
     assert names == [
-        "robot_state", "look", "see_robot", "pick", "place", "reach_point",
+        "robot_state", "look", "see_robot", "line_up", "pick", "place", "reach_point",
         "move_gripper", "set_gripper", "set_lift", "go_to_rest", "navigate",
         "move_base", "face_point", "see_map",
     ]  # fmt: skip
@@ -655,6 +657,12 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     assert tool_label("face_point", {}) == "Turning to face a point"
     assert tool_label("see_robot", {}) == "Checking the robot's pose"
     assert tool_label("see_map", {}) == "Looking at the map"
+    assert (
+        tool_label("line_up", {"arm": "right"})
+        == "Lining up the right gripper for a closer look"
+    )
+    line_up = next(t for t in server_tools(chat) if t.name == "line_up")
+    assert line_up.input_schema["required"] == ["camera", "x1", "y1", "x2", "y2"]
     pick = next(t for t in server_tools(chat) if t.name == "pick")
     assert pick.input_schema["required"] == ["camera", "x1", "y1", "x2", "y2"]
     assert (
@@ -1354,3 +1362,120 @@ def test_a_parcel_pick_puts_the_object_against_the_fixed_blade() -> None:
     assert parcel.grasp[0][2] == pytest.approx(0.2 - tip_in)
     # The approach is straight above the grasp.
     assert np.allclose(parcel.approach[0][:2], parcel.grasp[0][:2])
+
+
+# -- where the jaws stopped, and a close look before a pick --------------------------
+
+
+class _Clock:
+    """A clock that a sleep moves on."""
+
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += s
+
+
+def test_a_pick_says_whether_the_jaws_stopped_on_something() -> None:
+    from almond_axol.agent.robot import MISSED_GAP_M, _holding
+
+    unknown = _holding(None, PARCEL, 0.02)
+    assert unknown["holding"] == "unknown" and "Look again" in unknown["check"]
+    missed = _holding(0.0, PARALLEL, 0.03)
+    assert missed["holding"] is False and "missed" in missed["check"]
+    assert (
+        _holding(MISSED_GAP_M / PARALLEL.gap_m / 2, PARALLEL, 0.03)["holding"] is False
+    )
+    held = _holding(0.2, PARALLEL, 0.03)
+    assert held["holding"] is True
+    assert held["jaws_stopped_cm"] == pytest.approx(0.2 * 9.5, abs=0.1)
+    # The parcel plate's tip swings on a 96 mm radius: 0.02 of its half
+    # turn leaves about 6 mm.
+    assert _holding(0.02, PARCEL, 0.006)["jaws_stopped_cm"] == pytest.approx(
+        0.6, abs=0.05
+    )
+
+
+def test_a_grip_waits_until_the_jaws_stop_moving() -> None:
+    clock = _Clock()
+    session = _FakeSession()
+    # The jaws close from open and stop at 0.3 after about half a second.
+    session.measured_grip = lambda: (max(0.3, 1.0 - 1.5 * clock.t), None)
+    tools = RobotTools(
+        lambda: session, None, clock=clock, sleep=clock.sleep, grip_s=0.0
+    )
+    out = tools.grip("left", 0.0)
+    assert out["measured_opening"] == pytest.approx(0.3, abs=0.01)
+    assert 0.4 < clock.t < 1.2
+    # A robot that doesn't report its grippers: no measured opening.
+    session.measured_grip = lambda: (None, None)
+    assert "measured_opening" not in tools.grip("left", 0.0)
+    # Jaws that never settle: given up on after GRIP_SETTLE_S.
+    from almond_axol.agent.robot import GRIP_SETTLE_S
+
+    clock.t = 0.0
+    session.measured_grip = lambda: (0.5 + 0.4 * math.sin(clock.t * 40), None)
+    tools.grip("left", 0.0)
+    assert clock.t == pytest.approx(GRIP_SETTLE_S, abs=0.1)
+
+
+class _WristHub(_TableHub):
+    """The table hub plus a left wrist camera whose frames keep coming."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.wrist_seq = 0
+
+    def latest_cloud(self, slot: str) -> bytes | None:
+        if slot != "left_arm":
+            return super().latest_cloud(slot)
+        self.wrist_seq += 1
+        cloud = live_clouds.decode_cloud(self.cloud)
+        return live_clouds.encode_cloud(
+            cloud.epoch,
+            self.wrist_seq // 3,
+            0.0,
+            "left_arm",
+            cloud.K,
+            cloud.T_scene_cam,
+            cloud.depth,
+            cloud.jpeg,
+            cloud.image_size,
+        )
+
+    def cloud_slots(self) -> list[str]:
+        return ["overhead", "left_arm"]
+
+
+def test_lining_up_stops_short_and_shows_the_wrist_camera() -> None:
+    at = np.array([0.5, 0.25, 0.2])
+    hub = _WristHub(_camera_cloud(_looking_down(at, 1.0), 1.0), z=0.2)
+    session = _FakeSession()
+    clock = _Clock()
+    tools = RobotTools(lambda: session, hub, clock=clock, sleep=clock.sleep, grip_s=0.0)
+    tools.look("overhead")
+    jpeg, out = tools.line_up("overhead", 319.5, 179.5, 319.5, 219.5)
+    assert jpeg is not None and jpeg[:2] == b"\xff\xd8"
+    assert out["camera"] == "left_arm" and out["arm"] == "left"
+    assert 'camera "left_arm"' in out["next"]
+    # One move: the pick's approach pose, turned and open, and no grip.
+    _side, grasp, width, _ = tools.finger_grasp("overhead", 319.5, 179.5, 319.5, 219.5)
+    assert len(session.moves) == 1
+    assert np.allclose(session.moves[0][1], grasp.approach[0], atol=1e-6)
+    assert session.grips == []
+    assert out["width_cm"] == pytest.approx(width * 100, abs=0.1)
+    # It waited for wrist frames taken after the move.
+    assert hub.wrist_seq >= 6
+    # The wrist image is now the one pick's pixels refer to.
+    assert tools.last_look("left_arm").camera == "left_arm"
+
+    # No wrist camera in the scene: it lines up and says to pick as planned.
+    hub2 = _TableHub(_camera_cloud(_looking_down(at, 1.0), 1.0), z=0.2)
+    tools2 = RobotTools(lambda: _FakeSession(), hub2, clock=clock, sleep=clock.sleep)
+    tools2.look("overhead")
+    jpeg, out = tools2.line_up("overhead", 319.5, 179.5, 319.5, 219.5)
+    assert jpeg is None and out["wrist_camera"] is None

@@ -54,6 +54,7 @@ The agent can:
 
 - Look through any camera in the 3D scene.
 - Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object, across its narrowest part. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
+- Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera to place the fingers more closely.
 - Put an object down at a point in a camera image.
 - Move a gripper to a point, or by a few centimeters.
 - Open and close a gripper.
@@ -70,7 +71,7 @@ On Axol on Jelly with a lidar, the agent can also move the base:
 
 The base moves only on a saved map, after the robot is found on it. It steers around obstacles as it does for **Go here**. On a robot without a lidar, the agent never moves the base. Pick and place can still move the lift on their own to reach.
 
-After a pick, the agent looks again to check the object is in the gripper. It tries again at most twice.
+After a pick, the agent checks how far apart the jaws stopped. If they closed all the way, the pick missed. If they stopped on something, the agent looks again to check it holds the object. It tries again at most twice.
 
 ## Stop the agent
 

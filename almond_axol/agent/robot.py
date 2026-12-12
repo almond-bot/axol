@@ -68,6 +68,16 @@ PICK_MAX_IN_M = 0.05
 PICK_FALLBACK_IN_M = 0.02
 # A pick leaves this gap between a fixed jaw and the object's side (m).
 JAW_GAP_M = 0.005
+# Jaws that close to less than this apart (m) held nothing.
+MISSED_GAP_M = 0.002
+# After a grip command, the jaws count as stopped once their measured
+# opening moves less than this ...
+GRIP_STILL = 0.005
+# ... for this long (s), or once this much longer than GRIP_S has passed.
+GRIP_STILL_S = 0.3
+GRIP_SETTLE_S = 2.0
+# Longest to wait for a camera frame taken after a move ended (s).
+FRESH_FRAME_S = 4.0
 # Seconds a gripper takes to open or close.
 GRIP_S = 1.2
 # Longest one move may take (s), lift and base included.
@@ -95,6 +105,10 @@ class GripperShape:
     reach_m: float
     """How far the lowest part of the fingers is past the mount (m), with the
     gripper closing (the parcel plate's sweep included)."""
+    gap_m: float
+    """How far apart the jaws are per unit of opening near closed (m): the
+    parallel fingers' full stroke, the parcel plate's tip travel per half
+    turn (its tip swings on a 96 mm radius)."""
     jaw_x_m: dict[str, float] | None = None
     """Per arm, the X of a fixed jaw's inner face, which the object is put
     against; None when both fingers move (the object goes in the middle)."""
@@ -104,8 +118,10 @@ class GripperShape:
 # tip axis. The parcel gripper's fixed blade ends 138 mm past the mount, its
 # inner face 20 mm off the axis (+X on the left arm, -X on the right); the
 # plate swings in from the other side, ending 132 mm out against the blade.
-PARALLEL = GripperShape(reach_m=0.150)
-PARCEL = GripperShape(reach_m=0.138, jaw_x_m={"left": 0.020, "right": -0.020})
+PARALLEL = GripperShape(reach_m=0.150, gap_m=0.095)
+PARCEL = GripperShape(
+    reach_m=0.138, gap_m=0.096 * math.pi, jaw_x_m={"left": 0.020, "right": -0.020}
+)
 
 
 def gripper_shape(joints: Any) -> GripperShape:
@@ -115,6 +131,34 @@ def gripper_shape(joints: Any) -> GripperShape:
     if any("plate" in joint for _side, joint, *_ in drivers):
         return PARCEL
     return PARALLEL
+
+
+def _holding(measured: float | None, shape: GripperShape, width: float) -> dict:
+    """What a pick tells the agent about its grasp, from where the jaws
+    stopped (``measured`` opening, None when the robot doesn't report it)."""
+    if measured is None:
+        return {
+            "holding": "unknown",
+            "check": "Look again to see whether the gripper holds the object.",
+        }
+    gap = max(0.0, measured) * shape.gap_m
+    if gap < MISSED_GAP_M:
+        return {
+            "holding": False,
+            "jaws_stopped_cm": _cm(gap),
+            "check": (
+                "The gripper closed all the way: it missed. Look again and "
+                "try with better points."
+            ),
+        }
+    return {
+        "holding": True,
+        "jaws_stopped_cm": _cm(gap),
+        "check": (
+            f"The jaws stopped {_cm(gap)} cm apart on something (the points "
+            f"were {_cm(width)} cm apart). Look again to check it is the object."
+        ),
+    }
 
 
 class AgentError(Exception):
@@ -662,7 +706,42 @@ class RobotTools:
             self._sleep(0.05)
         grip = session.state().get("grip") or [None, None]
         now = grip[0 if arm == "left" else 1]
-        return {"arm": arm, "opening": None if now is None else round(float(now), 2)}
+        out: dict[str, Any] = {
+            "arm": arm,
+            "opening": None if now is None else round(float(now), 2),
+        }
+        measured = self._settled_grip(session, arm)
+        if measured is not None:
+            out["measured_opening"] = round(measured, 3)
+        return out
+
+    def _measured(self, session: Any, arm: str) -> float | None:
+        read = getattr(session, "measured_grip", None)
+        if read is None:
+            return None
+        value = read()[0 if arm == "left" else 1]
+        return None if value is None or not math.isfinite(value) else float(value)
+
+    def _settled_grip(self, session: Any, arm: str) -> float | None:
+        """``arm``'s measured opening once the jaws stop moving (at most
+        :data:`GRIP_SETTLE_S`), or None when the robot doesn't report it."""
+        last = self._measured(session, arm)
+        if last is None:
+            return None
+        end = self._clock() + GRIP_SETTLE_S
+        still_since = self._clock()
+        while self._clock() < end:
+            self._check()
+            self._sleep(0.05)
+            value = self._measured(session, arm)
+            if value is None:
+                return last
+            if abs(value - last) > GRIP_STILL:
+                still_since = self._clock()
+                last = value
+            elif self._clock() - still_since >= GRIP_STILL_S:
+                break
+        return last
 
     def rest(self) -> dict[str, Any]:
         """Both arms to the rest pose, round the scene."""
@@ -898,6 +977,7 @@ class RobotTools:
         fingers_in = tip_in - (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
         steps.append(f"went in, fingers {_cm(fingers_in)} cm below the top")
         closed = self.grip(side, 0.0)
+        measured = closed.get("measured_opening")
         steps.append("closed the gripper")
         lift = [
             grasp.grasp[0][0],
@@ -916,12 +996,82 @@ class RobotTools:
             "closing_direction": [round(float(v), 2) for v in closing],
             "gripper_opening": closed["opening"],
             "point_cm": [_cm(v) for v in grasp.point],
-            "check": "Look again to see whether the gripper holds the object.",
         }
+        out.update(_holding(measured, shape, width))
         for key in ("lift_moved_to", "base_moved_cm"):
             if key in first:
                 out[key] = first[key]
         return out
+
+    def line_up(
+        self,
+        camera: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        arm: str | None = None,
+        approach: Approach = "above",
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Hold the gripper :data:`STANDOFF_M` back from the object between
+        pixels ``(x1, y1)`` and ``(x2, y2)``, turned and open as a pick
+        would, and return that arm's wrist camera image taken there (None
+        when it has none), so the points can be set again close up."""
+        side, grasp, width, _closing = self.finger_grasp(
+            camera, x1, y1, x2, y2, arm=arm, approach=approach
+        )
+        session = self._session()
+        stroke = self.max_width(session, side)
+        opening = 1.0 if stroke is None else min(1.0, (width + OPEN_MARGIN_M) / stroke)
+        moved = self.move_to(side, *grasp.approach, grip=opening)
+        out: dict[str, Any] = {
+            "arm": side,
+            "step": f"lined up {round(STANDOFF_M * 100)} cm away, turned and open",
+            "width_cm": _cm(width),
+        }
+        for key in ("lift_moved_to", "base_moved_cm"):
+            if key in moved:
+                out[key] = moved[key]
+        wrist = f"{side}_arm"
+        if wrist not in self.cameras():
+            out["wrist_camera"] = None
+            out["next"] = (
+                "This arm's wrist camera isn't in the scene. Pick with the "
+                "points you have."
+            )
+            return None, out
+        self._wait_fresh(wrist)
+        jpeg, info = self.look(wrist)
+        out.update(
+            camera=wrist,
+            width=info["width"],
+            height=info["height"],
+            next=(
+                f"This is the {wrist} camera from there. Call pick with "
+                f'camera "{wrist}" and the two finger points on this image.'
+            ),
+        )
+        return jpeg, out
+
+    def _wait_fresh(self, camera: str) -> None:
+        """Wait for ``camera``'s image to be one taken after now: two new
+        frames, since the first may have been under way during the move."""
+        from ..scene import clouds as live_clouds  # noqa: PLC0415
+
+        def seq() -> int | None:
+            msg = self._scene.latest_cloud(camera)
+            return None if msg is None else live_clouds.decode_cloud(msg).seq
+
+        last, seen = seq(), 0
+        end = self._clock() + FRESH_FRAME_S
+        while self._clock() < end and seen < 2:
+            self._check()
+            self._sleep(0.05)
+            now = seq()
+            if now is not None and now != last:
+                seen += 1
+                last = now
 
     def bearing(self, point: np.ndarray) -> float:
         """How far (degrees, + to the left) the robot must turn to have the

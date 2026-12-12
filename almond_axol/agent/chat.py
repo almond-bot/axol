@@ -114,12 +114,16 @@ never on its two ends. The gripper turns so the fingers close along the \
 line between the two points, opens a little wider than the object and goes \
 down until the fingers are just above the surface it stands on. Put the \
 points on the object's edges, not on the background. For a small object, \
-look through a wrist camera first: it sees the edges more clearly than a \
-head camera. The gripper comes straight down by default \
+or when you aren't sure of the points, call line_up first with the same \
+points: the gripper stops 10 cm away, turned and open, and you get its \
+wrist camera's view from there. Then call pick with the points on that \
+image (camera left_arm or right_arm). The gripper comes straight down by default \
 (approach "above"); use "surface" to come in along the surface instead, \
 for example for a handle on a vertical face.
-- After a pick, look again to check the object is in the gripper. If it \
-isn't, try again with better points, at most twice, then tell the operator.
+- pick reports where the jaws stopped: holding false means they closed \
+all the way and missed. holding true means they stopped on something; look \
+again to check it is the object. If a pick missed, try again with better \
+points, at most twice, then tell the operator.
 - To put something down, look, then call place with the pixel of a clear \
 spot on a surface.
 - If a table is too high or too low to reach, set_lift moves the lift \
@@ -273,6 +277,12 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
         return f"Looking through the {camera} camera"
     if name == "pick":
         return f"Picking with the {side}gripper" if side else "Picking"
+    if name == "line_up":
+        return (
+            f"Lining up the {side}gripper for a closer look"
+            if side
+            else "Lining up a gripper for a closer look"
+        )
     if name == "place":
         return f"Putting it down with the {side}gripper"
     if name == "reach_point":
@@ -677,6 +687,41 @@ class AgentChat:
             ]
         }
 
+    async def line_up(self, args: dict[str, Any], arm: str | None) -> dict[str, Any]:
+        """Line a gripper up over the object between two pixels and return
+        its wrist camera's view from there."""
+        camera = str(args["camera"])
+        x1, y1 = float(args["x1"]), float(args["y1"])
+        x2, y2 = float(args["x2"]), float(args["y2"])
+        approach = "surface" if args.get("approach") == "surface" else "above"
+        try:
+            marked = await asyncio.to_thread(
+                self.tools.marked_pair, camera, x1, y1, x2, y2
+            )
+            self._attach("line_up", marked)
+            jpeg, info = await asyncio.to_thread(
+                lambda: self.tools.line_up(
+                    camera, x1, y1, x2, y2, arm=arm, approach=approach
+                )
+            )
+        except AgentError as exc:
+            return _error(str(exc))
+        except Exception as exc:  # noqa: BLE001 - the agent reads it
+            _logger.exception("agent: line_up failed")
+            return _error(f"line_up failed: {exc}")
+        content: list[dict[str, Any]] = []
+        if jpeg is not None:
+            self._attach("line_up", jpeg)
+            content.append(
+                {
+                    "type": "image",
+                    "data": base64.b64encode(jpeg).decode("ascii"),
+                    "mimeType": "image/jpeg",
+                }
+            )
+        content.append({"type": "text", "text": json.dumps(info)})
+        return {"content": content}
+
     async def at_point(
         self, name: str, camera: str, x: float, y: float, work: Callable[[], Any]
     ) -> dict[str, Any]:
@@ -1060,7 +1105,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "sides of it. The gripper turns so its fingers close along the line "
         "between them, opens a little wider than the object, lines up 10 cm "
         "away, goes in, closes and lifts 10 cm. The lift moves first if the "
-        "arm can't reach from here, and the base too on a robot with a lidar.",
+        "arm can't reach from here, and the base too on a robot with a lidar. "
+        "It reports where the jaws stopped: holding false means they missed.",
         schema(
             {
                 "camera": _POINT["camera"],
@@ -1111,6 +1157,44 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 approach="surface" if args.get("approach") == "surface" else "above",
             ),
         )
+
+    @tool(
+        "line_up",
+        "Before a pick, for a closer look: the gripper lines up 10 cm away "
+        "from the object between two pixels, turned and open as pick would, "
+        "and you get that arm's wrist camera image from there. Then call pick "
+        "with the finger points on the wrist image.",
+        schema(
+            {
+                "camera": _POINT["camera"],
+                "x1": {
+                    "type": "number",
+                    "description": "First finger point: pixel column, from the left.",
+                },
+                "y1": {
+                    "type": "number",
+                    "description": "First finger point: pixel row, from the top.",
+                },
+                "x2": {
+                    "type": "number",
+                    "description": "Second finger point, on the other side: pixel column.",
+                },
+                "y2": {
+                    "type": "number",
+                    "description": "Second finger point: pixel row.",
+                },
+                "arm": _ARM,
+                "approach": {
+                    "type": "string",
+                    "enum": ["above", "surface"],
+                    "description": "above: straight down (default). surface: along the surface's normal.",
+                },
+            },
+            ["camera", "x1", "y1", "x2", "y2"],
+        ),
+    )
+    async def line_up(args: dict[str, Any]) -> dict[str, Any]:
+        return await chat.line_up(args, arm_of(args))
 
     @tool(
         "place",
@@ -1320,6 +1404,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         robot_state,
         look,
         see_robot,
+        line_up,
         pick,
         place,
         reach_point,

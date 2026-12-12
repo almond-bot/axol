@@ -72,6 +72,11 @@ class SimBackend:
     async def arm_positions(self) -> tuple[np.ndarray, np.ndarray]:
         return self._left.copy(), self._right.copy()
 
+    def measured_grip(self) -> tuple[float | None, float | None]:
+        """Each gripper's opening (0 closed, 1 open). The simulator has no
+        objects to close on: a gripper is where it was last sent."""
+        return float(self._left[-1]), float(self._right[-1])
+
     async def send_arms(self, left: np.ndarray, right: np.ndarray) -> None:
         self._left = np.asarray(left, dtype=np.float32).copy()
         self._right = np.asarray(right, dtype=np.float32).copy()
@@ -200,6 +205,18 @@ class HardwareBackend:
         if axol.right is not None:
             right = np.asarray(axol.right.positions, dtype=np.float32)
         return left.copy(), right.copy()
+
+    def measured_grip(self) -> tuple[float | None, float | None]:
+        """Each gripper's measured opening (0 closed, 1 open) from the
+        telemetry cache, or None for an absent arm or one not reporting."""
+        axol = self._axol
+        out: list[float | None] = []
+        for arm in (axol.left, axol.right):
+            try:
+                out.append(None if arm is None else float(arm.positions[-1]))
+            except Exception:  # noqa: BLE001 - not reporting yet
+                out.append(None)
+        return out[0], out[1]
 
     async def send_arms(self, left: np.ndarray, right: np.ndarray) -> None:
         axol = self._axol

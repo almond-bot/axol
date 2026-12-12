@@ -216,6 +216,19 @@ class JogSession:
     def clear_autopilot(self, autopilot: BaseAutopilot) -> None:
         self.controller.clear_autopilot(autopilot)
 
+    def measured_grip(self) -> tuple[float | None, float | None]:
+        """Each gripper's measured opening (0 closed, 1 open), or None where
+        the robot doesn't report it. Unlike ``state()["grip"]`` (the
+        command), this shows where a gripper stopped on an object."""
+        read = getattr(self._backend, "measured_grip", None)
+        if read is None:
+            return None, None
+        try:
+            return read()
+        except Exception:  # noqa: BLE001 - treated as not reported
+            _logger.debug("reading the grippers failed", exc_info=True)
+            return None, None
+
     def current_q(self) -> np.ndarray:
         return self.controller.current_q()
 
