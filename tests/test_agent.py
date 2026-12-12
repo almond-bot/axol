@@ -650,7 +650,8 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     chat = _chat(tmp_path, RobotTools(lambda: None, None))
     names = [t.name for t in server_tools(chat)]
     assert names == [
-        "robot_state", "look", "see_robot", "line_up", "pick", "place", "reach_point",
+        "robot_state", "look", "see_robot", "line_up", "pick", "servo_to", "place",
+        "reach_point",
         "move_gripper", "set_gripper", "set_lift", "go_to_rest", "navigate",
         "move_base", "face_point", "see_map",
     ]  # fmt: skip
@@ -2064,3 +2065,147 @@ def test_a_slowed_move_takes_longer_on_the_same_path() -> None:
     steps = np.diff(np.asarray(slow)[:, 0])
     assert np.allclose(steps, 0.025, atol=1e-6)
     assert len(_slowed(path[:1], 0.25)) == 1
+
+
+# -- visual servoing (almond_axol/servo) ---------------------------------------------
+
+
+class _Servo:
+    """The servo runner's part the agent uses: records each servo and ends it
+    with ``outcome``, putting the fake session's tip on the goal when done."""
+
+    def __init__(self, session: _FakeSession, outcome: str = "done") -> None:
+        self.session = session
+        self.outcome = outcome
+        self.runs: list[dict[str, Any]] = []
+        self.missing: str | None = None
+
+    def unavailable(self, *, sim: bool) -> str | None:
+        return self.missing
+
+    def run(self, session, arm, camera, prompt, target, **kw: Any) -> Any:
+        from almond_axol.servo.control import ServoResult
+
+        self.runs.append(
+            {"arm": arm, "camera": camera, "prompt": prompt, "target": target, **kw}
+        )
+        if self.outcome == "done" and target.pose is not None:
+            self.session.tip = {
+                "position": [float(v) for v in target.pose[0]],
+                "quaternion": [0.0, 0.0, 0.0, 1.0],
+            }
+        messages = {
+            "done": "The gripper is lined up on the object.",
+            "lost": "Lost sight of the object for 1.5 s. Look again.",
+            "stopped": "Stopped by the operator.",
+            "failed": "Visual servoing needs SAM 3.",
+        }
+        return ServoResult(
+            self.outcome, messages[self.outcome], error_m=0.002, shift_m=0.012,
+            duration_s=2.0,
+        )  # fmt: skip
+
+
+def _servo_tools(outcome: str = "done") -> tuple[RobotTools, _FakeSession, _Servo]:
+    at = np.array([0.5, 0.25, 0.2])
+    hub = _TableHub(_camera_cloud(_looking_down(at, 1.0), 1.0), z=0.2)
+    session = _FakeSession()
+    servo = _Servo(session, outcome)
+    tools = RobotTools(
+        lambda: session, hub, grip_s=0.0, sleep=lambda s: None, servo=servo
+    )
+    tools.look("overhead")
+    return tools, session, servo
+
+
+def test_a_pick_goes_in_with_the_servo_watching_the_object() -> None:
+    tools, session, servo = _servo_tools()
+
+    def guard(status: Any) -> None:
+        return None
+
+    tools.servo_guards.append(guard)
+    out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
+    # Lined up and lifted by plans; the servo went in between.
+    zs = [m[1][2] for m in session.moves]
+    tip_in = -PICK_CLEAR_M + (PARALLEL.reach_m - 0.145)
+    assert np.allclose(zs, [0.2 + STANDOFF_M, 0.2 - tip_in + LIFT_M], atol=2e-3)
+    (run,) = servo.runs
+    assert run["arm"] == "left" and run["camera"] == "overhead"
+    assert run["until"] == "aligned" and guard in run["guards"]
+    # The prompt is the two points' middle, in the camera image's pixels
+    # (the image is shown at its own size here).
+    assert np.allclose(run["prompt"].point, (319.5, 199.5))
+    assert np.allclose(run["target"].approach, [0, 0, 1], atol=1e-6)
+    assert np.allclose(run["target"].pose[0], [0.5, 0.25, 0.2 - tip_in], atol=2e-3)
+    assert np.allclose(run["target"].pose[1][:, 2], [0, 0, 1], atol=1e-6)
+    steps = " ".join(out["steps"])
+    assert "watching the overhead camera" in steps
+    assert "following the object 1.2 cm" in steps
+    assert out["servo"]["result"] == "done"
+
+
+def test_a_pick_without_a_servo_moves_in_as_planned() -> None:
+    tools, session, servo = _servo_tools("failed")
+    tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
+    assert len(session.moves) == 3  # the servo couldn't start: planned
+    servo.missing = "No SAM 3."
+    session.moves.clear()
+    tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
+    assert len(session.moves) == 3 and len(servo.runs) == 1
+
+
+def test_a_servo_that_loses_the_object_or_is_stopped_ends_the_pick() -> None:
+    tools, session, _servo = _servo_tools("lost")
+    with pytest.raises(AgentError, match="on its way in, open.*Lost sight"):
+        tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
+    assert len(session.moves) == 1 and session.grips == []  # never closed
+    tools, session, _servo = _servo_tools("stopped")
+    with pytest.raises(AgentError, match="Stopped"):
+        tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
+
+
+def test_servo_to_follows_a_pixel_a_box_or_words() -> None:
+    tools, _session, servo = _servo_tools()
+    out = tools.servo_to("overhead", x=299.5, y=199.5, standoff_cm=8)
+    run = servo.runs[-1]
+    assert out["arm"] == "left" and out["result"] == "done"
+    assert out["target_moved_cm"] == 1.2 and out["off_by_cm"] == 0.2
+    assert np.allclose(run["prompt"].point, (299.5, 199.5))
+    assert run["target"].pose is None
+    assert run["target"].standoff_m == pytest.approx(0.08)
+    tools.servo_to("overhead", box=(280, 180, 340, 220), until="contact")
+    run = servo.runs[-1]
+    assert run["prompt"].box == pytest.approx((280, 180, 340, 220))
+    assert run["until"] == "contact"
+    tools.servo_to("overhead", text="red block", arm="right")
+    assert servo.runs[-1]["prompt"].text == "red block"
+    with pytest.raises(AgentError, match="which arm"):
+        tools.servo_to("overhead", text="red block")
+    with pytest.raises(AgentError, match="outside"):
+        tools.servo_to("overhead", x=900, y=10)
+    with pytest.raises(AgentError, match="until"):
+        tools.servo_to("overhead", x=10, y=10, until="never")
+    servo.missing = "Visual servoing needs SAM 3."
+    with pytest.raises(AgentError, match="needs SAM 3"):
+        tools.servo_to("overhead", x=10, y=10)
+    with pytest.raises(AgentError, match="no visual servo"):
+        RobotTools(lambda: _FakeSession(), None).servo_to("overhead", x=10, y=10)
+
+
+def test_the_servo_tool_runs_from_the_chat(tmp_path: Path) -> None:
+    tools, _session, servo = _servo_tools()
+    chat = _chat(tmp_path, tools)
+    tool = next(t for t in server_tools(chat) if t.name == "servo_to")
+    assert tool.input_schema["required"] == ["camera"]
+    args = {"camera": "overhead", "box": [280, 180, 340, 220]}
+    out = _result(asyncio.run(chat.servo_to(args, "left")))
+    assert out["result"] == "done"
+    assert servo.runs[-1]["prompt"].box == pytest.approx((280, 180, 340, 220))
+    reply = asyncio.run(chat.servo_to({"camera": "overhead"}, None))
+    assert reply.get("is_error")
+    assert tool_label("servo_to", {"arm": "left"}) == "Following with the left gripper"
+    assert (
+        tool_label("servo_to", {"text": "red block"})
+        == "Following red block with a gripper"
+    )

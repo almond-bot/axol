@@ -83,6 +83,7 @@ The browser UIs live under `web/` (a Vite + React monorepo: the WebXR `/vr` tele
 | Extra | Purpose |
 |-------|---------|
 | `sim` | viser (browser 3D visualizer) — needed for sim mode |
+| `sam3` | SAM 3 (transformers 5 + torch) for the agent's visual servoing (`almond_axol/servo`). Optional: without it the servo runs only in sim (colour segmenter) and a pick goes in as planned. The `facebook/sam3` weights are gated (accept the SAM License, then `hf auth login`). Tests never load it; `scripts/servo_bench.py` times it |
 | `lerobot` | LeRobot data collection/policy — requires hardware + ZED cameras. Not needed for teleop camera streaming: the ZED SDK cameras live in `almond_axol/video/zed_sdk.py` and `almond_axol/lerobot/camera` only wraps them in LeRobot's `Camera`/`CameraConfig` |
 
 For cloud development: `uv sync --extra sim --extra lerobot` (the `lerobot` extra is import-time required by part of the test suite; `--extra sim` alone is enough to run sim teleop).

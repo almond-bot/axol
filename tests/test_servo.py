@@ -1,0 +1,536 @@
+"""The servo against the sim Teleop table: perception, the loop, its stops.
+
+The head camera renders the Teleop world (the office table with four
+coloured items at TELEOP_START, as ``axol teleop --sim`` shows it), and a
+segmenter that knows which box each pixel shows stands in for SAM 3. The
+gripper here moves exactly as commanded and the clock is faked, so each run
+is deterministic; ``tests/test_servo_jog.py`` drives the real Teleop jog.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+
+import numpy as np
+import pytest
+
+from almond_axol.servo.contact import TorqueContact
+from almond_axol.servo.control import Servo, ServoConfig, ServoTarget
+from almond_axol.servo.geometry import place_target, rotvec, turn_about
+from almond_axol.servo.segmenter import ColourSegmenter, make_segmenter
+from almond_axol.servo.sim import IdSegmenter, SimContact
+from almond_axol.servo.sources import CloudSource
+from almond_axol.servo.tracker import Tracker, decode
+from almond_axol.servo.types import FramePacket, Prompt, TargetEstimate
+from almond_axol.servo.worker import TrackerHandle
+from tests.servo_sim import BLUE, DOWN, GREEN, RED, FakeClock, PointArm, sim_camera
+
+UP = np.array([0.0, 0.0, 1.0])
+DT = 0.02
+
+
+def _setup(item: int = RED, *, fps: float = 15.0, segmenter=None):
+    clock = FakeClock()
+    camera = sim_camera(clock, fps=fps)
+    seg = segmenter or IdSegmenter(camera)
+    handle = TrackerHandle(lambda: seg, mode="inline")
+    top = camera.box_top(item)
+    prompt = Prompt(point=camera.pixel_of(top))
+    return clock, camera, handle, prompt, top
+
+
+def _run(servo: Servo, arm: PointArm, clock: FakeClock, *, during=None, limit_s=60.0):
+    while clock.t < limit_s:
+        result = servo.tick(clock.t)
+        if result is not None:
+            return result
+        if during is not None:
+            during(clock.t)
+        arm.step(DT)
+        clock.t += DT
+    raise AssertionError("the servo never ended")
+
+
+# -- perception ---------------------------------------------------------------------
+
+
+def test_prompt_scales_pixel_centres() -> None:
+    p = Prompt(point=(9.5, 4.5)).scaled(2.0, 2.0)
+    assert p.point == (19.5, 9.5)
+    with pytest.raises(ValueError):
+        Prompt(point=(1.0, 2.0), text="cup")
+    with pytest.raises(ValueError):
+        Prompt()
+
+
+def test_tracker_places_each_item_on_its_top() -> None:
+    clock, camera, handle, _prompt, _top = _setup()
+    seg = IdSegmenter(camera)
+    tracker = Tracker(seg)
+    frame = camera.render()
+    for item in (RED, GREEN, BLUE):
+        top = camera.box_top(item)
+        est = tracker.start(frame, Prompt(point=camera.pixel_of(top)), UP)
+        assert est.found, est.note
+        assert np.linalg.norm(np.asarray(est.top) - top) < 0.012
+        assert abs(np.asarray(est.normal) @ UP) > 0.95
+    # The green box is 16 cm along x and 12 cm along y: the fingers close
+    # across y.
+    est = tracker.start(frame, Prompt(point=camera.pixel_of(camera.box_top(GREEN))), UP)
+    assert abs(np.asarray(est.grasp_axis)[1]) > 0.9
+    assert 0.09 < est.width_m < 0.14
+    assert 0.13 < est.length_m < 0.18
+
+
+def test_place_target_needs_depth() -> None:
+    clock, camera, *_ = _setup()
+    frame = camera.render()
+    empty = np.zeros(frame.rgb.shape[:2], bool)
+    assert place_target(empty, frame, UP) is None
+
+
+def test_colour_segmenter_finds_and_follows_an_item() -> None:
+    clock, camera, *_ = _setup()
+    frame = camera.render()
+    ids = camera.ids(frame.seq)
+    seg = ColourSegmenter()
+    got = seg.start(frame, Prompt(point=camera.pixel_of(camera.box_top(BLUE))))
+    assert got.mask is not None
+    truth = ids == BLUE
+    overlap = (got.mask & truth).sum() / max(1, (got.mask | truth).sum())
+    assert overlap > 0.7
+    camera.move_box(BLUE, 0.03, 0.0)
+    frame = camera.render()
+    again = seg.track(frame)
+    assert (
+        again.mask is not None
+        and (again.mask & (camera.ids(frame.seq) == BLUE)).sum() > 0
+    )
+
+
+def test_tracker_reprompts_from_the_last_box() -> None:
+    clock, camera, *_ = _setup()
+
+    class Forgetful(IdSegmenter):
+        """Drops the target every other frame, like a tracker that loses it."""
+
+        n = 0
+
+        def track(self, frame):
+            self.n += 1
+            if self.n % 2 == 0:
+                from almond_axol.servo.types import Segmentation
+
+                return Segmentation(None, 0.0)
+            return super().track(frame)
+
+    seg = Forgetful(camera)
+    tracker = Tracker(seg)
+    tracker.start(
+        camera.render(), Prompt(point=camera.pixel_of(camera.box_top(RED))), UP
+    )
+    tracker.update(camera.render())
+    est = tracker.update(camera.render())
+    assert est.found and est.reprompted
+
+
+def test_cloud_packets_decode_to_torso_frames() -> None:
+    from almond_axol.scene.clouds import encode_cloud
+    from almond_axol.scene.views import encode_jpeg
+
+    clock, camera, *_ = _setup()
+    frame = camera.render()
+    T_scene_torso = np.eye(4)
+    T_scene_torso[:3, 3] = [1.0, 2.0, 0.5]
+    T_scene_cam = T_scene_torso @ frame.T_torso_cam
+    msg = encode_cloud(
+        3, 7, 1.5, "overhead", frame.K, T_scene_cam, frame.depth,
+        encode_jpeg(frame.rgb, quality=90)[0], frame.image_size,
+    )  # fmt: skip
+
+    class Hub:
+        def latest_cloud(self, slot):
+            return msg if slot == "overhead" else None
+
+        def torso_from_scene(self):
+            return np.linalg.inv(T_scene_torso)
+
+    packet = CloudSource(Hub(), "overhead").latest()
+    assert packet is not None and packet.key == (3, 7)
+    assert CloudSource(Hub(), "left_arm").latest() is None
+    decoded = decode(packet)
+    assert np.allclose(decoded.T_torso_cam, frame.T_torso_cam, atol=1e-5)
+    assert np.abs(decoded.depth - frame.depth).max() < 0.002
+    assert decoded.rgb.shape == frame.rgb.shape
+
+
+def test_estimates_round_trip_as_dicts() -> None:
+    est = TargetEstimate(seq=3, t=1.0, found=True, top=[1.0, 2.0, 3.0])
+    assert TargetEstimate.from_dict(est.to_dict()).top == [1.0, 2.0, 3.0]
+
+
+def test_geometry_helpers() -> None:
+    from almond_axol.servo.geometry import rodrigues
+
+    R = rodrigues(np.array([0.0, 0.0, 1.0]), 0.3)
+    assert np.allclose(rotvec(R), [0.0, 0.0, 0.3])
+    assert abs(turn_about(UP, np.array([1.0, 0, 0]), np.array([-1.0, 0.1, 0]))) < 0.2
+
+
+# -- the loop -----------------------------------------------------------------------
+
+
+def _servo(arm, handle, camera, prompt, target, **kwargs):
+    clock = kwargs.pop("clock")
+    return Servo(arm, handle, camera, prompt, target, clock=clock, **kwargs)
+
+
+def test_converges_on_a_static_item() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.03, -0.04, 0.15])
+    target = ServoTarget(approach=UP, standoff_m=0.06)
+    result = _run(_servo(arm, handle, camera, prompt, target, clock=clock), arm, clock)
+    assert result.outcome == "done", result.message
+    assert np.linalg.norm(arm.p - (top + UP * 0.06)) < 0.006
+    assert arm.released and not arm.halted
+    assert result.found >= 5 and result.estimate_hz is not None
+    summary = result.summary()
+    assert summary["result"] == "done" and "off_by_cm" in summary
+
+
+def test_planned_goal_follows_an_item_moved_mid_servo() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.12])
+    grasp = (top + UP * 0.02, DOWN)
+    target = ServoTarget(approach=UP, pose=grasp)
+    moved = []
+
+    def push_it(t: float) -> None:
+        if t >= 1.0 and not moved:
+            camera.move_box(RED, 0.03, 0.02)  # 3 cm forward, 2 cm left
+            moved.append(t)
+
+    servo = _servo(arm, handle, camera, prompt, target, clock=clock)
+    result = _run(servo, arm, clock, during=push_it)
+    assert result.outcome == "done", result.message
+    new_top = camera.box_top(RED)
+    # Across the approach axis the gripper followed; along it, the plan.
+    assert np.linalg.norm(arm.p[:2] - new_top[:2]) < 0.008
+    assert abs(arm.p[2] - grasp[0][2]) < 0.006
+    assert 0.03 < result.shift_m < 0.042
+
+
+def test_turns_with_a_long_item() -> None:
+    from almond_axol.servo.geometry import frame_from_axes
+
+    clock, camera, handle, prompt, top = _setup(GREEN)
+    # Long along x: the fingers close across y.
+    start = frame_from_axes(np.array([0.0, 1.0, 0.0]), UP)
+    arm = PointArm(top + [0.0, 0.0, 0.12], start)
+    target = ServoTarget(approach=UP, pose=(top + UP * 0.1, start))
+    config = ServoConfig(min_elongation=1.2)
+    servo = _servo(arm, handle, camera, prompt, target, clock=clock, config=config)
+    turned = []
+
+    def turn_it(t: float) -> None:
+        if t >= 0.5 and not turned:
+            # Swap the box's sides: a quarter turn of its footprint.
+            import dataclasses
+
+            box = camera.world.boxes[GREEN]
+            camera.world.boxes[GREEN] = dataclasses.replace(box, sx=box.sy, sy=box.sx)
+            camera.move_box(GREEN, 0.0, 0.0)
+            turned.append(t)
+
+    result = _run(servo, arm, clock, during=turn_it)
+    assert result.outcome == "done", result.message
+    assert abs(abs(result.turn_deg) - 90.0) < 10.0
+    # The fingers now close across x.
+    assert abs(arm.R[:, 0] @ [1.0, 0.0, 0.0]) > 0.97
+
+
+def test_stops_lost_when_the_item_vanishes() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.05, 0.2])
+    target = ServoTarget(approach=UP, standoff_m=0.05)
+
+    def hide(t: float) -> None:
+        if abs(t - 0.6) < DT / 2:
+            camera.hide_box(RED)
+
+    config = ServoConfig(lost_s=1.0)
+    servo = _servo(arm, handle, camera, prompt, target, clock=clock, config=config)
+    result = _run(servo, arm, clock, during=hide)
+    assert result.outcome == "lost"
+    assert arm.halted
+    assert 1.5 < result.duration_s < 2.0
+
+
+def test_stops_lost_when_the_item_jumps_too_far() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.2])
+    target = ServoTarget(approach=UP, standoff_m=0.05)
+
+    def jump(t: float) -> None:
+        if abs(t - 0.4) < DT / 2:
+            camera.move_box(RED, 0.0, -0.12)
+
+    config = ServoConfig(goal_alpha=1.0)
+    result = _run(
+        _servo(arm, handle, camera, prompt, target, clock=clock, config=config),
+        arm, clock, during=jump,
+    )  # fmt: skip
+    assert result.outcome == "lost" and "moved 12 cm" in result.message
+
+
+def test_never_found_is_lost() -> None:
+    clock, camera, handle, _prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.2])
+    sky = Prompt(point=(2.0, 2.0))  # a wall, no box there
+    config = ServoConfig(first_estimate_s=1.0)
+    result = _run(
+        _servo(arm, handle, camera, sky, ServoTarget(approach=UP), clock=clock, config=config),
+        arm, clock,
+    )  # fmt: skip
+    assert result.outcome == "lost" and "didn't find" in result.message
+
+
+def test_until_contact_goes_in_and_stops_on_contact() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.02, 0.0, 0.1])
+    contact = SimContact(camera, arm.tip)
+    target = ServoTarget(approach=UP, standoff_m=0.02)
+    servo = _servo(
+        arm,
+        handle,
+        camera,
+        prompt,
+        target,
+        clock=clock,
+        until="contact",
+        contact=contact,
+    )
+    result = _run(servo, arm, clock)
+    assert result.outcome == "contact", result.message
+    assert "the object" in result.message
+    assert abs(arm.p[2] - top[2]) < 0.004
+    assert 0.015 < result.pressed_m < 0.03
+
+
+def test_until_contact_with_nothing_there() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.15])
+    target = ServoTarget(approach=UP, standoff_m=0.1)
+    config = ServoConfig(press_m=0.03)
+    servo = _servo(
+        arm, handle, camera, prompt, target, clock=clock, until="contact",
+        contact=lambda: None, config=config,
+    )  # fmt: skip
+    result = _run(servo, arm, clock)
+    assert result.outcome == "no_contact"
+
+
+def test_contact_while_lining_up_is_a_guard_stop() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.2])
+    touches = iter([None] * 20 + ["something"] * 100)
+    servo = _servo(
+        arm, handle, camera, prompt, ServoTarget(approach=UP, standoff_m=0.05),
+        clock=clock, contact=lambda: next(touches),
+    )  # fmt: skip
+    result = _run(servo, arm, clock)
+    assert result.outcome == "guard" and "touched something" in result.message
+    assert arm.halted
+
+
+def test_operator_stop_halts_at_once() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.25])
+    stop = []
+    servo = _servo(
+        arm, handle, camera, prompt, ServoTarget(approach=UP, standoff_m=0.05),
+        clock=clock, stopped=lambda: bool(stop),
+    )  # fmt: skip
+
+    def press(t: float) -> None:
+        if t >= 0.8:
+            stop.append(True)
+
+    result = _run(servo, arm, clock, during=press)
+    assert result.outcome == "stopped"
+    assert arm.halted and not np.any(arm.v)
+    assert result.duration_s < 0.85
+
+
+def test_a_plugged_in_guard_stops_it() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.25])
+    seen = []
+
+    def new_obstacle(status) -> str | None:
+        seen.append(status)
+        if status.elapsed_s > 0.5:
+            return "Something new is in the way."
+        return None
+
+    servo = _servo(
+        arm, handle, camera, prompt, ServoTarget(approach=UP, standoff_m=0.05),
+        clock=clock, guards=[new_obstacle],
+    )  # fmt: skip
+    result = _run(servo, arm, clock)
+    assert (
+        result.outcome == "guard" and result.message == "Something new is in the way."
+    )
+    assert arm.halted
+    assert any(s.goal is not None and s.error_m is not None for s in seen)
+
+
+def test_times_out() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.3])
+    config = ServoConfig(timeout_s=1.0, max_lin=0.01, stall_s=100.0)
+    result = _run(
+        _servo(arm, handle, camera, prompt, ServoTarget(approach=UP), clock=clock, config=config),
+        arm, clock,
+    )  # fmt: skip
+    assert result.outcome == "timeout" and arm.halted
+
+
+def test_an_arm_that_doesnt_move_is_blocked() -> None:
+    clock, camera, handle, prompt, top = _setup()
+    arm = PointArm(top + [0.0, 0.0, 0.3], moves=False)
+    result = _run(
+        _servo(arm, handle, camera, prompt, ServoTarget(approach=UP), clock=clock),
+        arm, clock,
+    )  # fmt: skip
+    assert result.outcome == "blocked"
+
+
+def test_an_arm_that_refuses_is_a_guard_stop() -> None:
+    from almond_axol.servo.control import ArmBlocked
+
+    clock, camera, handle, prompt, top = _setup()
+
+    class Refusing(PointArm):
+        def drive(self, linear, angular):
+            if np.any(linear):
+                raise ArmBlocked("The headset is driving the arms.")
+
+    arm = Refusing(top + [0.0, 0.0, 0.3])
+    result = _run(
+        _servo(arm, handle, camera, prompt, ServoTarget(approach=UP), clock=clock),
+        arm, clock,
+    )  # fmt: skip
+    assert result.outcome == "guard" and "headset" in result.message
+
+
+def test_tracker_failure_ends_it() -> None:
+    clock, camera, _handle, prompt, top = _setup()
+
+    def broken():
+        raise RuntimeError("no access to facebook/sam3")
+
+    handle = TrackerHandle(broken, mode="inline")
+    arm = PointArm(top + [0.0, 0.0, 0.3])
+    result = _run(
+        _servo(arm, handle, camera, prompt, ServoTarget(approach=UP), clock=clock),
+        arm, clock,
+    )  # fmt: skip
+    assert result.outcome == "failed" and "facebook/sam3" in result.message
+
+
+# -- contact from torques ------------------------------------------------------------
+
+
+def test_torque_contact_trips_on_a_sustained_change() -> None:
+    clock = FakeClock()
+    values = {"left": np.zeros(7)}
+    contact = TorqueContact(lambda: (values["left"], None), "left", clock=clock)
+    assert contact() is None  # the baseline
+    values["left"] = np.full(7, 0.5)
+    assert contact() is None
+    values["left"] = np.array([0, 0, 2.0, 0, 0, 0, 0])
+    assert contact() is None
+    clock.t += 0.1
+    assert contact() == "something"
+    values["left"] = np.zeros(7)
+    assert contact() is None
+    right = TorqueContact(lambda: (np.zeros(7), None), "right", clock=clock)
+    assert right() is None and right() is None
+
+
+def test_registered_residuals_make_a_sensor() -> None:
+    from almond_axol.servo import contact as servo_contact
+
+    assert servo_contact.torque_contact("left") is None
+    servo_contact.register_residuals(lambda: (np.zeros(7), np.zeros(7)))
+    try:
+        assert servo_contact.torque_contact("left") is not None
+    finally:
+        servo_contact.register_residuals(None)
+
+
+# -- the tracker off this thread ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["thread", "process"])
+def test_tracker_handle_off_thread(mode: str) -> None:
+    clock, camera, *_ = _setup()
+    top = camera.box_top(BLUE)
+    handle = TrackerHandle(functools.partial(make_segmenter, "colour"), mode=mode)
+    try:
+        frame = camera.render()
+        handle.begin(
+            FramePacket(key=(0, frame.seq), frame=frame),
+            Prompt(point=camera.pixel_of(top)),
+            UP,
+        )
+        est = _wait(handle)
+        assert est.found and np.linalg.norm(np.asarray(est.top) - top) < 0.015
+        assert handle.info is not None and handle.info["backend"] == "colour"
+        camera.move_box(BLUE, 0.02, 0.0)
+        frame = camera.render()
+        handle.push(FramePacket(key=(0, frame.seq), frame=frame))
+        est = _wait(handle)
+        assert est.found and est.top[0] - top[0] > 0.015
+        assert est.total_ms >= est.segment_ms > 0
+    finally:
+        handle.close()
+    assert not handle.running
+
+
+def test_tracker_handle_reports_a_segmenter_that_wont_load() -> None:
+    handle = TrackerHandle(functools.partial(make_segmenter, "nope"), mode="thread")
+    try:
+        handle.ensure_started()
+        for _ in range(200):
+            if handle.error:
+                break
+            import time
+
+            time.sleep(0.01)
+        assert handle.error and "nope" in handle.error
+    finally:
+        handle.close()
+
+
+def _wait(handle: TrackerHandle, timeout: float = 60.0) -> TargetEstimate:
+    import time
+
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        est = handle.poll()
+        if est is not None:
+            return est
+        assert handle.error is None, handle.error
+        time.sleep(0.01)
+    raise AssertionError("no estimate")
+
+
+def test_noise_free_target_heights_match() -> None:
+    # The red block is 8 cm tall on a 73 cm table.
+    clock, camera, *_ = _setup()
+    top = camera.box_top(RED)
+    table = camera.box_top(4)
+    assert math.isclose(top[2] - table[2], 0.08, abs_tol=1e-6)

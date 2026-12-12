@@ -341,6 +341,8 @@ class JogController:
         # or last run (see jog/reach.py).
         self._reach_goals: dict[int, ReachGoal] = {}
         self._reach: Any = None
+        # Other motions Stop also stops (the agent's servo): see on_cancel.
+        self._cancel_hooks: list[Callable[[], bool]] = []
         # The openings a plan's grippers move to when it runs, by plan id.
         self._plan_grips: dict[int, dict[Arm, float]] = {}
         self._execution: _Execution | None = None
@@ -364,6 +366,11 @@ class JogController:
     @property
     def rate(self) -> float:
         return self._rate
+
+    @property
+    def jog_limits(self) -> JogLimits:
+        """The gripper jog's speeds and ramps (a full twist is these speeds)."""
+        return self._jog_limits
 
     # -- planner -----------------------------------------------------------
 
@@ -1004,18 +1011,38 @@ class JogController:
         return out
 
     def cancel(self) -> bool:
-        """Stop a running move (and a running scan) where it is. False when
-        nothing was running."""
+        """Stop a running move (and a running scan, and what :meth:`on_cancel`
+        hooks run) where it is. False when nothing was running."""
         stopped_scan = False
         for job in (self._scan, self._reach):
             if job is not None and job.running and not job.stopping:
                 job.stop()
                 stopped_scan = True
+        for hook in list(self._cancel_hooks):
+            try:
+                stopped_scan = bool(hook()) or stopped_scan
+            except Exception:  # noqa: BLE001 - Stop must reach the rest
+                _logger.exception("jog: a stop hook failed")
         with self._lock:
             if self._execution is None:
                 return stopped_scan
             self._execution.cancelled = True
             return True
+
+    def on_cancel(self, hook: Callable[[], bool]) -> Callable[[], None]:
+        """Run ``hook`` when Stop (:meth:`cancel`) is pressed, outside the
+        controller's lock; it stops its motion and says whether one ran. For
+        motions driven from outside, like the agent's servo. Returns the call
+        that removes the hook."""
+        self._cancel_hooks.append(hook)
+
+        def remove() -> None:
+            try:
+                self._cancel_hooks.remove(hook)
+            except ValueError:
+                pass
+
+        return remove
 
     def _job_running(self) -> bool:
         return self._execution is not None or any(

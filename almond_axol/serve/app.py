@@ -3552,9 +3552,15 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     from ..agent.chat import AgentChat
     from ..agent.robot import RobotTools
+    from ..servo.runner import ServoRunner
 
+    # Visual servoing for the agent: its tracker process (SAM 3) starts at
+    # the first servo, never with Teleop.
+    servo_runner = ServoRunner(scene_hub)
     agent_chat = AgentChat(
-        RobotTools(_jog_session, scene_hub, has_lidar=lidar_configured),
+        RobotTools(
+            _jog_session, scene_hub, has_lidar=lidar_configured, servo=servo_runner
+        ),
         nav_request=lidar_hub.nav_request,
         nav_now=lidar_hub.nav_now,
         nav_pose=lidar_hub.nav_pose,
@@ -4197,6 +4203,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                     _CAN_DISCOVERY_SHUTDOWN_TIMEOUT_SECONDS,
                 )
         await agent_chat.close()
+        await asyncio.to_thread(servo_runner.close)
         await runner.shutdown()
         await manager.shutdown()
         await asyncio.to_thread(robot.shutdown)

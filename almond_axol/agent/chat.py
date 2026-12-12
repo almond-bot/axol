@@ -130,6 +130,14 @@ middle between them is a clear lens or a gap, the pick takes the table's \
 height there. The gripper comes straight down by default \
 (approach "above"); use "surface" to come in along the surface instead, \
 for example for a handle on a vertical face.
+- When the robot has a visual servo, pick goes the last 10 cm watching \
+the object through the camera, so it lands even when the object moved a \
+little. If it says it lost the object or stopped on its way in, the \
+gripper is open near the object: look again and pick again.
+- servo_to brings a gripper over what a camera sees (a pixel, a box \
+around it, or a few words naming it) and follows it while it moves. Use \
+it to hover over something, or with until "contact" to come down until \
+the gripper touches it. Relay its result in plain words.
 - pick reports where the jaws stopped: holding false means they closed \
 all the way and missed. holding true means they stopped on something; look \
 again to check it is the object. If a pick missed, try again with better \
@@ -339,6 +347,14 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
             f"Lining up the {side}gripper for a closer look"
             if side
             else "Lining up a gripper for a closer look"
+        )
+    if name == "servo_to":
+        what = args.get("text")
+        target = f" {what}" if isinstance(what, str) and what.strip() else ""
+        return (
+            f"Following{target} with the {side}gripper"
+            if side
+            else f"Following{target or ' the object'} with a gripper"
         )
     if name == "place":
         return f"Putting it down with the {side}gripper"
@@ -811,6 +827,42 @@ class AgentChat:
         self._attach(name, jpeg)
         return await self.run_tool(name, work)
 
+    async def servo_to(self, args: dict[str, Any], arm: str | None) -> dict[str, Any]:
+        """Servo a gripper onto an object: shows the pixel (or the box's
+        middle) when the target is in the image, then runs the servo."""
+        camera = str(args.get("camera", ""))
+        x, y, box = args.get("x"), args.get("y"), args.get("box")
+        text = args.get("text")
+        until = "contact" if args.get("until") == "contact" else "aligned"
+        standoff = args.get("standoff_cm", 10.0)
+        standoff = float(standoff) if isinstance(standoff, (int, float)) else 10.0
+        mark: tuple[float, float] | None = None
+        if isinstance(box, list) and len(box) == 4:
+            box = tuple(float(v) for v in box)
+            mark = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+        else:
+            box = None
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                mark = (float(x), float(y))
+        if mark is None and not (isinstance(text, str) and text.strip()):
+            return _error("Give a pixel on the object, a box around it, or a text.")
+
+        def work() -> dict[str, Any]:
+            return self.tools.servo_to(
+                camera,
+                x=None if box is not None or mark is None else mark[0],
+                y=None if box is not None or mark is None else mark[1],
+                box=box,
+                text=None if mark is not None else str(text),
+                arm=arm,
+                until=until,
+                standoff_cm=standoff,
+            )
+
+        if mark is not None:
+            return await self.at_point("servo_to", camera, mark[0], mark[1], work)
+        return await self.run_tool("servo_to", work)
+
     async def navigate(self, waypoint: str) -> dict[str, Any]:
         if self._nav_request is None or self._nav_now is None:
             return _error("This robot has no map to drive on.")
@@ -1182,7 +1234,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "pixels: where the two fingers should touch the object, on opposite "
         "sides of it. The gripper turns so its fingers close along the line "
         "between them, opens a little wider than the object, lines up 10 cm "
-        "away, goes in, closes and lifts 10 cm. The lift moves first if the "
+        "away, goes in (watching the object, on a robot with a visual servo), "
+        "closes and lifts 10 cm. The lift moves first if the "
         "arm can't reach from here, and the base too on a robot with a lidar. "
         "It runs as one checked sequence: it stops and says why if something "
         "is in the way, the arm pushes on something or the object moves. "
@@ -1275,6 +1328,54 @@ def server_tools(chat: AgentChat) -> list[Any]:
     )
     async def line_up(args: dict[str, Any]) -> dict[str, Any]:
         return await chat.line_up(args, arm_of(args))
+
+    @tool(
+        "servo_to",
+        "Bring a gripper over an object the camera sees and follow it while it "
+        "moves: the camera keeps watching it and the gripper keeps lining up. "
+        "Name the object by a pixel on it (x, y), a box around it, or a few "
+        "words (text, then give the arm). The gripper ends standoff_cm above "
+        "the object's top, pointing down, fingers across its narrow side. "
+        'With until "contact" it then comes down slowly until it touches. '
+        "It reports done, lost the object, stopped by a guard, or timed out.",
+        schema(
+            {
+                "camera": _POINT["camera"],
+                "x": {
+                    "type": "number",
+                    "description": "Pixel column of a point on the object, from the left.",
+                },
+                "y": {
+                    "type": "number",
+                    "description": "Pixel row of that point, from the top.",
+                },
+                "box": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "A box around the object instead: x1, y1, x2, y2 in pixels.",
+                },
+                "text": {
+                    "type": "string",
+                    "description": 'The object in a few words instead ("red block").',
+                },
+                "arm": _ARM,
+                "until": {
+                    "type": "string",
+                    "enum": ["aligned", "contact"],
+                    "description": "aligned: stop lined up above it (default). contact: then come down until the gripper touches it.",
+                },
+                "standoff_cm": {
+                    "type": "number",
+                    "description": "How far above the object's top to line up (cm, default 10).",
+                },
+            },
+            ["camera"],
+        ),
+    )
+    async def servo_to(args: dict[str, Any]) -> dict[str, Any]:
+        return await chat.servo_to(args, arm_of(args))
 
     @tool(
         "place",
@@ -1487,6 +1588,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         see_robot,
         line_up,
         pick,
+        servo_to,
         place,
         reach_point,
         move_gripper,

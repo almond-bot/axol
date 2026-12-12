@@ -1,0 +1,142 @@
+"""Segmenters: find the target in the first frame, then follow it.
+
+A :class:`Segmenter` answers two calls with a :class:`~.types.Segmentation`:
+
+- ``start(frame, prompt)``: segment what the prompt points at and start
+  following it (any earlier target is forgotten).
+- ``track(frame)``: the same target in a later frame.
+
+Backends, by name (:func:`make_segmenter`):
+
+``sam3``
+    Meta's SAM 3 through Hugging Face transformers (:mod:`.sam3`). Needs the
+    ``sam3`` extra and access to the gated ``facebook/sam3`` weights. The
+    model loads when the tracker process builds the segmenter, which is at
+    the first servo.
+``colour``
+    The connected region of the prompted pixel's colour. Only good for the
+    simulator's flat-coloured world, where it lets the servo run with no
+    weights.
+
+Tests pass their own segmenter (a factory, see
+:class:`~almond_axol.servo.worker.TrackerHandle`).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from typing import Protocol
+
+import numpy as np
+
+from .types import Prompt, Segmentation, ServoFrame
+
+BACKENDS = ("sam3", "colour")
+
+
+class Segmenter(Protocol):
+    name: str
+
+    def start(self, frame: ServoFrame, prompt: Prompt) -> Segmentation: ...
+    def track(self, frame: ServoFrame) -> Segmentation: ...
+    def close(self) -> None: ...
+
+
+def sam3_installed() -> bool:
+    """Whether the ``sam3`` extra (transformers with SAM 3) is installed."""
+    try:
+        return importlib.util.find_spec("transformers") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def make_segmenter(name: str) -> Segmenter:
+    """The segmenter called ``name`` (see the module docs)."""
+    if name == "sam3":
+        from .sam3 import Sam3Segmenter  # noqa: PLC0415
+
+        return Sam3Segmenter()
+    if name == "colour":
+        return ColourSegmenter()
+    raise ValueError(
+        f"Unknown segmenter {name!r}. Choose one of {', '.join(BACKENDS)}."
+    )
+
+
+class ColourSegmenter:
+    """The region around a pixel that has its colour (see the module docs).
+
+    ``start`` takes the hue and brightness at the prompt's pixel (a box's
+    middle) and keeps the connected region of pixels close to them; ``track``
+    keeps the region of that colour nearest to where the target was.
+    """
+
+    name = "colour"
+
+    def __init__(self, hue_tol: float = 12.0, sat_min: int = 60) -> None:
+        self.hue_tol = hue_tol
+        self.sat_min = sat_min
+        self._hue: float | None = None
+        self._centre: tuple[float, float] | None = None
+
+    def _matching(self, frame: ServoFrame) -> np.ndarray:
+        import cv2  # noqa: PLC0415
+
+        assert self._hue is not None
+        hsv = cv2.cvtColor(np.ascontiguousarray(frame.rgb), cv2.COLOR_RGB2HSV)
+        hue = hsv[..., 0].astype(np.float32)
+        diff = np.abs(hue - self._hue)
+        diff = np.minimum(diff, 180.0 - diff)
+        return (diff <= self.hue_tol) & (hsv[..., 1] >= self.sat_min)
+
+    def _region(self, frame: ServoFrame, near: tuple[float, float]) -> Segmentation:
+        import cv2  # noqa: PLC0415
+
+        match = self._matching(frame).astype(np.uint8)
+        count, labels, stats, centres = cv2.connectedComponentsWithStats(match, 8)
+        if count <= 1:
+            return Segmentation(None, 0.0)
+        x, y = near
+        h, w = labels.shape
+        xi, yi = min(w - 1, max(0, round(x))), min(h - 1, max(0, round(y)))
+        label = int(labels[yi, xi])
+        if label == 0:
+            d = np.hypot(centres[1:, 0] - x, centres[1:, 1] - y)
+            big = stats[1:, cv2.CC_STAT_AREA] >= 6
+            if not big.any():
+                return Segmentation(None, 0.0)
+            d[~big] = np.inf
+            label = int(np.argmin(d)) + 1
+        mask = labels == label
+        cx, cy = centres[label]
+        self._centre = (float(cx), float(cy))
+        return Segmentation(mask, 1.0)
+
+    def start(self, frame: ServoFrame, prompt: Prompt) -> Segmentation:
+        import cv2  # noqa: PLC0415
+
+        if prompt.text is not None:
+            raise ValueError("The colour segmenter takes a point or a box, not text.")
+        if prompt.point is not None:
+            x, y = prompt.point
+        else:
+            assert prompt.box is not None
+            x1, y1, x2, y2 = prompt.box
+            x, y = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        h, w = frame.rgb.shape[:2]
+        xi, yi = min(w - 1, max(0, round(x))), min(h - 1, max(0, round(y)))
+        hsv = cv2.cvtColor(np.ascontiguousarray(frame.rgb), cv2.COLOR_RGB2HSV)
+        self._hue = float(hsv[yi, xi, 0])
+        if int(hsv[yi, xi, 1]) < self.sat_min:
+            self._hue = None
+            return Segmentation(None, 0.0)
+        return self._region(frame, (x, y))
+
+    def track(self, frame: ServoFrame) -> Segmentation:
+        if self._hue is None or self._centre is None:
+            return Segmentation(None, 0.0)
+        return self._region(frame, self._centre)
+
+    def close(self) -> None:
+        self._hue = None
+        self._centre = None

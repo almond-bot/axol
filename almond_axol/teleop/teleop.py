@@ -1055,6 +1055,11 @@ class VRTeleop:
             _logger.warning("could not publish teleop timing boundary: %s", exc)
         # Lets the control panel ask what to do with the arms at Stop.
         register_arms_probe(self._arms_away_from_rest)
+        if guard:
+            # The agent's servo feels contact from the arms' torques.
+            from ..servo.contact import register_residuals
+
+            register_residuals(self._robot.torque_residuals)  # type: ignore[attr-defined]
         _logger.info("VRTeleop loop started at %.0f Hz", self._config.frequency)
         progress.ready()
         # Track an absolute deadline so late wakeups are corrected in the next
@@ -1225,6 +1230,10 @@ class VRTeleop:
             if set_caps is not None and caps_applied:
                 set_caps(None)
             register_arms_probe(None)
+            if guard:
+                from ..servo.contact import register_residuals
+
+                register_residuals(None)
             activity.stop()
             diag.stop()
             tegra.stop()

@@ -40,6 +40,13 @@ pick or line-up) the object in the overhead camera's depth
 reports that to the agent. A move meant to touch ends at the first contact
 as done. An object that moved a little is followed: the move is planned
 again to its new place, at most :data:`MAX_FOLLOWS` times.
+
+**Servoing.** With a servo (:mod:`almond_axol.servo`), :meth:`RobotTools.servo_to`
+brings a gripper onto what a camera sees and follows it there, and a pick's
+last stage, from 10 cm away to the grasp, is a servo instead of a planned
+move: the camera keeps watching the object, so a pick still lands when the
+object moved or the first look placed it a little off. ``servo_guards`` are
+extra stop checks every servo runs (see :data:`~almond_axol.servo.control.Guard`).
 """
 
 from __future__ import annotations
@@ -309,6 +316,9 @@ class RobotTools:
         has_lidar: Whether the robot has a lidar. Without one, no move of
             the agent's drives the base (a reach that needs the base is
             refused).
+        servo: Runs visual servos (``servo.runner.ServoRunner``). Without
+            one, :meth:`servo_to` is refused and a pick's last stage is a
+            planned move.
     """
 
     def __init__(
@@ -321,8 +331,14 @@ class RobotTools:
         move_timeout_s: float = MOVE_TIMEOUT_S,
         grip_s: float = GRIP_S,
         has_lidar: Callable[[], bool] = lambda: False,
+        servo: Any | None = None,
     ) -> None:
         self._session_fn = session
+        # The servo runner (almond_axol.servo.runner.ServoRunner), or None.
+        self._servo = servo
+        # Extra stop checks every servo runs: each takes the servo's status
+        # and returns why to stop, or None.
+        self.servo_guards: list[Callable[[Any], str | None]] = []
         self._scene = scene
         self._has_lidar = has_lidar
         self._clock = clock
@@ -1349,16 +1365,21 @@ class RobotTools:
             steps.append(
                 f"followed the object, which moved {_cm(np.linalg.norm(shift))} cm"
             )
-        going_in = self._followed(grasp.grasp[0], to_scene, shift)
-        try:
-            went = self.move_to(
-                side, list(going_in), grasp.grasp[1], reach=False, touch=True,
-                track=track,
-            )  # fmt: skip
-        except AgentError as exc:
-            raise AgentError(
-                f"{exc} The gripper stopped on its way in, open, and holds nothing."
-            ) from None
+        # The last stage: a servo watching the object when one can run,
+        # else the planned move in, guarded, ending at the first touch.
+        servoed = self._servo_in(side, camera, (x1 + x2) / 2, (y1 + y2) / 2, grasp)
+        went: dict[str, Any] = {}
+        if servoed is None:
+            going_in = self._followed(grasp.grasp[0], to_scene, shift)
+            try:
+                went = self.move_to(
+                    side, list(going_in), grasp.grasp[1], reach=False, touch=True,
+                    track=track,
+                )  # fmt: skip
+            except AgentError as exc:
+                raise AgentError(
+                    f"{exc} The gripper stopped on its way in, open, and holds nothing."
+                ) from None
         shape = gripper_shape(
             getattr(getattr(session, "controller", None), "gripper_joints", None)
         )
@@ -1366,7 +1387,14 @@ class RobotTools:
         point = self._followed(list(grasp.point), to_scene, shift)
         tip_in = float((point - np.asarray(tip)) @ grasp.axis)
         fingers_in = tip_in - (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
-        if went.get("touched"):
+        if servoed is not None:
+            moved = servoed.get("target_moved_cm")
+            steps.append(
+                f"went in watching the {camera} camera, fingers "
+                f"{_cm(fingers_in)} cm below the top"
+                + (f", following the object {moved} cm" if moved else "")
+            )
+        elif went.get("touched"):
             steps.append(
                 f"went in until the fingers touched something, {_cm(fingers_in)} "
                 "cm below the top"
@@ -1393,10 +1421,146 @@ class RobotTools:
         if went.get("touched"):
             out["touched"] = True
         out.update(_holding(measured, shape, width))
+        if servoed is not None:
+            out["servo"] = servoed
         for key in ("lift_moved_to", "base_moved_cm", "object_moved_cm"):
             if key in first:
                 out[key] = first[key]
         return out
+
+    # -- servoing ------------------------------------------------------------------
+
+    def _servo_ready(self) -> str | None:
+        """Why no servo can run now, or None when one can."""
+        if self._servo is None:
+            return "This robot has no visual servo."
+        return self._servo.unavailable(sim=not self._on_hardware())
+
+    def _prompt_pixels(self, look: Look, x: float, y: float) -> tuple[float, float]:
+        """A pixel of the shown image in the camera image's pixels."""
+        sw, sh = look.shown
+        if not (0 <= x < sw and 0 <= y < sh):
+            raise AgentError(f"({x:g}, {y:g}) is outside the {sw} x {sh} image.")
+        iw, ih = look.image
+        return (x + 0.5) * iw / sw - 0.5, (y + 0.5) * ih / sh - 0.5
+
+    def _run_servo(
+        self,
+        session: Any,
+        arm: str,
+        camera: str,
+        prompt: Any,
+        target: Any,
+        until: str,
+    ) -> Any:
+        result = self._servo.run(
+            session,
+            arm,
+            camera,
+            prompt,
+            target,
+            until=until,
+            sim=not self._on_hardware(),
+            stopped=self._stop.is_set,
+            guards=list(self.servo_guards),
+        )
+        if result.outcome == "stopped":
+            raise AgentError(STOPPED)
+        return result
+
+    def _servo_in(
+        self, arm: str, camera: str, x: float, y: float, grasp: Grasp
+    ) -> dict[str, Any] | None:
+        """A pick's last stage as a servo: from where the gripper lined up
+        to ``grasp``, watching the object at pixel ``(x, y)`` of the last
+        image from ``camera``. None when no servo can run (the pick then
+        moves there as planned); raises when the servo ends short."""
+        from ..servo.control import ServoTarget  # noqa: PLC0415
+        from ..servo.types import Prompt  # noqa: PLC0415
+
+        if self._servo_ready() is not None:
+            return None
+        self._check()
+        session = self._session()
+        look = self.last_look(camera)
+        prompt = Prompt(point=self._prompt_pixels(look, x, y))
+        target = ServoTarget(
+            approach=np.asarray(grasp.axis, np.float64),
+            pose=(
+                np.asarray(grasp.grasp[0], np.float64),
+                np.column_stack(quat_axes(grasp.grasp[1])),
+            ),
+        )
+        result = self._run_servo(session, arm, camera, prompt, target, "aligned")
+        if result.outcome == "failed":
+            _logger.warning("agent: no servo for the pick: %s", result.message)
+            return None
+        if not result.ok:
+            raise AgentError(
+                "The gripper stopped on its way in, open, near the object: "
+                f"{result.message}"
+            )
+        return result.summary()
+
+    def servo_to(
+        self,
+        camera: str,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        box: tuple[float, float, float, float] | None = None,
+        text: str | None = None,
+        arm: str | None = None,
+        until: str = "aligned",
+        standoff_cm: float = 10.0,
+    ) -> dict[str, Any]:
+        """Bring ``arm``'s gripper onto what ``camera`` sees at pixel
+        ``(x, y)``, inside ``box`` (``x1, y1, x2, y2``) or named by ``text``,
+        following it while it moves: it lines up ``standoff_cm`` above the
+        object's top, pointing down, fingers across its narrow side, and with
+        ``until="contact"`` then comes down until it touches."""
+        from ..servo.control import ServoTarget  # noqa: PLC0415
+        from ..servo.types import Prompt  # noqa: PLC0415
+
+        self._check()
+        if until not in ("aligned", "contact"):
+            raise AgentError('until is "aligned" or "contact".')
+        reason = self._servo_ready()
+        if reason is not None:
+            raise AgentError(reason)
+        if camera in PICK_WRIST_SLOTS and self._on_hardware():
+            raise AgentError(
+                "The wrist cameras' positions aren't measured well enough to "
+                "move to what they see. Use the overhead camera."
+            )
+        session = self._session()
+        side = arm if arm in ("left", "right") else None
+        if text is not None:
+            if not text.strip():
+                raise AgentError("Say what to look for.")
+            if side is None:
+                raise AgentError("Say which arm to use for a target named in words.")
+            prompt = Prompt(text=text.strip())
+        else:
+            look = self.last_look(camera)
+            if box is not None:
+                x1, y1, x2, y2 = (float(v) for v in box)
+                a = self._prompt_pixels(look, min(x1, x2), min(y1, y2))
+                b = self._prompt_pixels(look, max(x1, x2), max(y1, y2))
+                prompt = Prompt(box=(a[0], a[1], b[0], b[1]))
+                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            elif x is not None and y is not None:
+                prompt = Prompt(point=self._prompt_pixels(look, float(x), float(y)))
+                cx, cy = float(x), float(y)
+            else:
+                raise AgentError("Give a pixel, a box or a text for the target.")
+            if side is None:
+                point, _normal, T = self.locate(camera, cx, cy)
+                side = closest_arm(point, T)
+        standoff = min(max(float(standoff_cm), 0.0), 30.0) / 100.0
+        target = ServoTarget(approach=np.array([0.0, 0.0, 1.0]), standoff_m=standoff)
+        result = self._run_servo(session, side, camera, prompt, target, until)
+        return {"arm": side, **result.summary()}
 
     def line_up(
         self,

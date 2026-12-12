@@ -95,6 +95,16 @@ lerobot = [
     "torchvision==0.25.0",
 ]
 sim = ["viser>=1.0.24,<1.1"]
+# SAM 3 (Meta's Segment Anything 3, through Hugging Face transformers) for the
+# agent's visual servoing (almond_axol/servo). Loaded only while a servo runs.
+# The weights (facebook/sam3) are gated: accept the SAM License on Hugging Face
+# and sign in with a token (`hf auth login` or HF_TOKEN). Torch stays on the
+# pair the lerobot extra pins, for the same JetPack reason.
+sam3 = [
+    "transformers>=5.0,<6",
+    "torch==2.10.0",
+    "torchvision==0.25.0",
+]
 # Vive tracker bridge (axol tracker.bridge). websockets is the bridge's WSS
 # client; libsurvive is installed by `axol provision`.
 tracker = ["websockets>=12,<16"]

@@ -64,6 +64,7 @@ The agent can:
 
 - Look through any camera in the 3D scene.
 - Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object, across its narrowest part. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
+- Follow an object with a gripper, watching it through a camera. See [Follow an object](#follow-an-object).
 - Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera to check the object. On Axol on Jelly with wrist cameras, the agent still picks the points on the overhead camera's image.
 - Put an object down at a point in a camera image.
 - Move a gripper to a point, or by a few centimeters.
@@ -99,6 +100,36 @@ Some stops are part of the task:
 - Going down to pick or to put an object down runs at a third of the usual speed. It ends at the first touch, and the step finishes there.
 - Moves between surfaces, such as lining up and lifting, keep 4 cm from the table and the object.
 
+## Follow an object
+
+On a robot with visual servoing installed, the agent can follow an object with a gripper. It keeps watching the object through the head camera and keeps the gripper lined up over it, even when the object moves.
+
+- **Pick.** The last 10 cm of a pick follow the object. The pick still lands when the object moved a little, or the first look placed it a little off.
+- **Follow.** Ask the agent to hold a gripper over an object, or to come down until the gripper touches it. The gripper stops 10 cm above the object's top unless you ask for another height. It points down, with the fingers across the object's narrow side.
+
+The gripper moves at most 4 cm/s while it follows. It stops when one of these happens:
+
+| What happens | What the agent tells you |
+|---|---|
+| The gripper is lined up on the object. | The step finished. |
+| The gripper touched the object. Only when you asked it to come down until it touches. | The step finished. |
+| The camera lost the object for 1.5 s, or the object jumped more than 8 cm. | It lost sight of the object. |
+| The arm met something, the headset took over the arms, or a guard stopped it. | What stopped it. |
+| 30 s passed. | It ran out of time. |
+| You pressed **Stop**, `Esc` or **Stop motion**. | It stopped. |
+
+When a pick stops on its way in, the gripper is open near the object. The agent can look again and pick again.
+
+The first time the agent follows an object, the camera model loads. Plan for up to a minute, and longer the first time on a robot, while it downloads. It stays loaded for 5 minutes after the last use.
+
+### Install visual servoing
+
+Visual servoing uses Meta's SAM 3 camera model. Without it, a pick goes in along the path it planned.
+
+1. On Hugging Face, open the [facebook/sam3](https://huggingface.co/facebook/sam3) page and accept the SAM License. You need a free Hugging Face account.
+2. Add the `sam3` extra to the robot's install. See [Optional extras](/advanced/development-install#optional-extras).
+3. On the robot, run `hf auth login` and paste a Hugging Face access token.
+
 ## Stop the agent
 
 - Press **Stop** in the chat window. The agent stops, and the arms, lift and base stop.
@@ -127,4 +158,7 @@ Press **New chat** to clear the chat and start again. Claude doesn't remember th
 | **The base moves only on a saved map.** | In Teleop's map, choose the saved map from the **Map** menu. |
 | **The robot isn't found on the map yet.** | Press **Find robot**, or drive the robot to an area the map covers. |
 | **The gripper opens only 9.5 cm.** | Ask the agent to pick a narrower part of the object. |
+| **Visual servoing needs SAM 3, which isn't installed on this robot.** | See [Install visual servoing](#install-visual-servoing). |
+| **Lost sight of the object.** | Make sure the head camera sees the object and nothing covers it, then ask again. |
+| **This robot can't feel contact through its arms.** | Ask the agent to stop lined up over the object instead. |
 | **I can't see the surface under that object.** | Make sure the overhead camera sees the table around the object, then ask again. |
