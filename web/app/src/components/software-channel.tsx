@@ -7,10 +7,9 @@ import {
   type UpdateTarget,
 } from "@/lib/supervisor"
 import { CHANNEL_LABEL, describeChange, installedTarget, sameTarget } from "@/lib/update-view"
-import { Button, buttonVariants } from "@/components/ui/button"
+import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { SuggestInput } from "@/components/suggest-input"
-import { cn } from "@/lib/utils"
 
 const CHANNELS: UpdateChannel[] = ["release", "main", "branch"]
 
@@ -174,25 +173,26 @@ export function SoftwareChannel({
               </div>
             )}
             <div className="flex flex-col gap-1">
-              {!branchMissing && <p className="font-mono text-xs text-white/70">{jump}</p>}
+              {!branchMissing && (
+                <div className="flex items-center justify-between gap-3">
+                  <p className="min-w-0 truncate font-mono text-xs text-white/70">{jump}</p>
+                  <a
+                    href={link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex shrink-0 items-center gap-1 text-xs text-white/60 hover:text-white [&_svg]:size-3.5"
+                  >
+                    {linkLabel}
+                    <ExternalLink />
+                  </a>
+                </div>
+              )}
               <p className="text-sm leading-relaxed whitespace-normal text-white/45">
                 {CHANNEL_BODY[channel]} {RESTART_NOTE}
               </p>
             </div>
             {blocker && <p className="text-xs whitespace-normal text-amber-200/70">{blocker}</p>}
-            <div className="flex items-center gap-2 pt-1">
-              {!branchMissing && (
-                <a
-                  href={link}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "text-white/60")}
-                >
-                  {linkLabel}
-                  <ExternalLink />
-                </a>
-              )}
-              <span className="ml-auto" />
+            <div className="flex items-center justify-end gap-2 pt-1">
               <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
                 Cancel
               </Button>

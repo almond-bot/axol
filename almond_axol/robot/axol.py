@@ -28,6 +28,7 @@ from ..constants import (
     ARM_JOINTS,
     GRIPPER_TYPES,
     RT_TARGET_FIELDS,
+    AxolModel,
     is_parcel_gripper,
 )
 from ..motor import (
@@ -70,6 +71,12 @@ SHOULDER_2_LEFT_LIMITS = (math.radians(-180), math.radians(20))
 SHOULDER_2_RIGHT_LIMITS = (math.radians(-20), math.radians(180))
 ELBOW_LEFT_LIMITS = (math.radians(0), math.radians(150))
 ELBOW_RIGHT_LIMITS = (math.radians(-150), math.radians(0))
+# How far past straight the elbow bends on every Axol version except the
+# legacy one (AxolModel.CLASSIC, whose elbow stops at straight): the e1 limit
+# in their URDFs, which the IK solves against. ``ELBOW_*_LIMITS`` above are
+# the legacy range, and stay the reference for zeroing: the elbow is zeroed at
+# its fully bent stop on every version (see closer_end_stop).
+ELBOW_HYPEREXTENSION = 0.4189
 
 LIMITS: dict[Joint, tuple[float, float]] = {
     Joint.SHOULDER_3: (math.radians(-135), math.radians(135)),
@@ -669,20 +676,33 @@ async def measure_gripper_stops(
     return open_pos, close_pos
 
 
-def arm_limits(joint: Joint, is_left: bool) -> tuple[float, float]:
+def arm_limits(
+    joint: Joint, is_left: bool, model: AxolModel | str | None = None
+) -> tuple[float, float]:
     """Return (min, max) position limits for a joint on the given arm.
 
     Arm joints are in radians.  The gripper returns the normalised API range
     (0.0, 1.0) since gripper positions are always exposed as [0 = closed,
     1 = open] — the raw motor limits vary per unit and are calibrated at
     runtime by AxolArm._calibrate_gripper().
+
+    ``model`` is the Axol version. Only the elbow depends on it: on every
+    version but the legacy one it bends :data:`ELBOW_HYPEREXTENSION` past
+    straight, matching that version's URDF. ``None`` (the default) and
+    ``AxolModel.CLASSIC`` give the legacy range, which stops at straight.
     """
     if joint == Joint.SHOULDER_1:
         return SHOULDER_1_LEFT_LIMITS if is_left else SHOULDER_1_RIGHT_LIMITS
     if joint == Joint.SHOULDER_2:
         return SHOULDER_2_LEFT_LIMITS if is_left else SHOULDER_2_RIGHT_LIMITS
     if joint == Joint.ELBOW:
-        return ELBOW_LEFT_LIMITS if is_left else ELBOW_RIGHT_LIMITS
+        lo, hi = ELBOW_LEFT_LIMITS if is_left else ELBOW_RIGHT_LIMITS
+        if model is not None and AxolModel(model) is not AxolModel.CLASSIC:
+            if is_left:
+                lo -= ELBOW_HYPEREXTENSION
+            else:
+                hi += ELBOW_HYPEREXTENSION
+        return lo, hi
     if joint == Joint.GRIPPER:
         return (0.0, 1.0)
     return LIMITS.get(joint, (-math.inf, math.inf))
@@ -818,7 +838,9 @@ def fixed_stop_wrap_correction(joint: Joint, is_left: bool, motor_pos: float) ->
     if joint in EITHER_STOP_JOINTS or joint == Joint.GRIPPER:
         raise ValueError(f"{joint} is not zeroed at a fixed end stop")
     offset, _ = closer_end_stop(joint, is_left)
-    lo, hi = arm_limits(joint, is_left)
+    # The widest travel any Axol version has: an elbow that can bend past
+    # straight may power on there.
+    lo, hi = arm_limits(joint, is_left, AxolModel.MOBILE)
     band_lo = lo - offset - _STOP_SIDE_RANGE_SLACK_RAD
     band_hi = hi - offset + _STOP_SIDE_RANGE_SLACK_RAD
     for correction in (0.0, math.tau, -math.tau):
@@ -833,6 +855,29 @@ def fixed_stop_wrap_correction(joint: Joint, is_left: bool, motor_pos: float) ->
         f"not been set (or is stale). "
         f"Re-run `axol motor.set-zero-pos --guided`."
     )
+
+
+def _robot_model(config: AxolConfig) -> AxolModel:
+    """The Axol version whose joint limits the arms run under.
+
+    ``config.robot_model`` when set. Otherwise inferred the way the IK picks
+    its URDF (:func:`almond_axol.settings.resolve_robot_model`), falling back
+    to the legacy version, whose limits are the narrowest, if the settings
+    can't be read.
+    """
+    if config.robot_model is not None:
+        return AxolModel(config.robot_model)
+    from ..settings import resolve_robot_model
+
+    try:
+        return resolve_robot_model()
+    except Exception as exc:  # noqa: BLE001 - fall back to the safe range
+        _logger.warning(
+            "Could not tell which Axol version this is (%s); using the legacy "
+            "joint limits",
+            exc,
+        )
+        return AxolModel.CLASSIC
 
 
 def closer_end_stop(joint: Joint, is_left: bool) -> tuple[float, int]:
@@ -861,6 +906,10 @@ def closer_end_stop(joint: Joint, is_left: bool) -> tuple[float, int]:
     """
     if joint == Joint.GRIPPER:
         raise ValueError("closer_end_stop is undefined for the gripper")
+    # The legacy limits on purpose: the zero reference is the same on every
+    # Axol version. With the elbow's past-straight travel the rule below
+    # would pick that end instead of the fully bent stop the elbow is zeroed
+    # at, and every elbow would read 174° off.
     lo, hi = arm_limits(joint, is_left)
     if lo == 0.0:
         return hi, +1
@@ -1067,14 +1116,25 @@ class AxolArm:
         # motor radians (``arm_limits`` returns normalised [0, 1] for the
         # gripper, so the gripper bounds are seeded with raw defaults here
         # and ``_calibrate_gripper()`` overwrites them on enable).
+        # The limits follow the Axol version (see ``AxolConfig.robot_model``)
+        # so they match the URDF the IK solves against: an elbow the IK
+        # bends past straight is sent there, not clipped back to straight.
         joints = list(Joint)
         self._gripper_i: int = joints.index(Joint.GRIPPER)
+        self._robot_model = _robot_model(config)
+        model = self._robot_model
         self._limits_lo = np.array(
-            [0.0 if j == Joint.GRIPPER else arm_limits(j, is_left)[0] for j in joints],
+            [
+                0.0 if j == Joint.GRIPPER else arm_limits(j, is_left, model)[0]
+                for j in joints
+            ],
             dtype=float,
         )
         self._limits_hi = np.array(
-            [0.0 if j == Joint.GRIPPER else arm_limits(j, is_left)[1] for j in joints],
+            [
+                0.0 if j == Joint.GRIPPER else arm_limits(j, is_left, model)[1]
+                for j in joints
+            ],
             dtype=float,
         )
         # Raw motor angles of the gripper's two hard stops. The jaw closes in

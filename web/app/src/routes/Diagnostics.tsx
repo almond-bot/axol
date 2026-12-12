@@ -62,6 +62,7 @@ import {
   discoverCanHardware,
   fetchCanInterfaces,
   fetchCommands,
+  fetchBatteryStatus,
   fetchJellyStatus,
   fetchRobotStatus,
   fetchSafetyStatus,
@@ -86,6 +87,7 @@ import {
   type FormValue,
   type HardwareProfile,
   type JellyDevice,
+  type BatteryPacksStatus,
   type JellyStatus,
   type RobotChannels,
   type RobotState,
@@ -245,6 +247,7 @@ export default function Diagnostics() {
   // false on a host that predates the Jelly links (its status endpoint 404s).
   const [canDevices, setCanDevices] = useState<CanDeviceInventory | null>(null)
   const [jelly, setJelly] = useState<JellyStatus | null>(null)
+  const [batteryPacks, setBatteryPacks] = useState<BatteryPacksStatus | null>(null)
   const [jellySupported, setJellySupported] = useState(true)
   const [jellyBusy, setJellyBusy] = useState<Partial<Record<JellyDevice, boolean>>>({})
   const autoJellyAttemptsRef = useRef(new Set<string>())
@@ -365,6 +368,13 @@ export default function Diagnostics() {
           if (!active) return
           if (String(error).includes("HTTP 404")) setJellySupported(false)
           setJelly(null)
+        })
+      fetchBatteryStatus()
+        .then((status) => {
+          if (active) setBatteryPacks(status)
+        })
+        .catch(() => {
+          if (active) setBatteryPacks(null)
         })
       fetchRobotStatus()
         .then((r) => {
@@ -1373,6 +1383,8 @@ export default function Diagnostics() {
                 canDevices={canDevices}
                 onJellyConnect={(device) => void connectJelly(device)}
                 onJellyDisconnect={(device) => void disconnectJelly(device)}
+                batteryPacks={batteryPacks}
+                onBatteryPacks={setBatteryPacks}
               />
             </PageSection>
 

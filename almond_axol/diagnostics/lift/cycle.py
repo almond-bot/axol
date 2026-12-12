@@ -4,8 +4,9 @@ diag.lift-cycle
 Mounted-robot endurance test for the Jelly Legs telescoping lift. The selected
 Axol arms first move to a mirrored shoulder-1 clearance pose (left +90 degrees,
 right -90 degrees) while every other joint holds its measured position. The
-lift is then raised to establish a safe starting point and driven through the
-requested number of complete down/up cycles. A successful run finishes with
+lift is then raised to establish a safe starting point and driven through
+complete down/up cycles for ``--duration`` minutes (default 60; 0 runs until
+Ctrl-C), or for ``--cycles`` cycles when that is set. A successful run finishes with
 the lift fully up, ramps shoulder-1 back to its zero-degree rest pose, then
 disables the selected arm motors.
 
@@ -20,7 +21,8 @@ control path as teleop: it owns the arm CAN buses, renders the S1 ramps at
 240 Hz, and keeps the held joints damped while the lift cycles.
 
 Usage:
-    axol diag.lift-cycle                    # prompts for cycle count
+    axol diag.lift-cycle                    # one hour
+    axol diag.lift-cycle --duration 30
     axol diag.lift-cycle --cycles 10
     axol diag.lift-cycle --cycles 3 --speed 300
     axol diag.lift-cycle --cycles 2 --no-right
@@ -82,16 +84,6 @@ class DiagnosticFailure(RuntimeError):
     """A safety, communication, or endpoint check failed."""
 
 
-def _positive_int(value: str) -> int:
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be an integer") from exc
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("must be greater than zero")
-    return parsed
-
-
 def _speed_value(value: str) -> int:
     try:
         parsed = int(value)
@@ -107,19 +99,24 @@ def _speed_value(value: str) -> int:
     return parsed
 
 
-def _resolve_cycles(value: int | None) -> int:
-    if value is not None:
-        if value <= 0:
-            raise SystemExit("ERROR: --cycles must be greater than zero.")
-        return value
-    if not sys.stdin.isatty():
-        raise SystemExit("ERROR: --cycles is required when stdin is not a terminal.")
-    while True:
-        raw = input("Number of full down/up cycles: ").strip()
-        try:
-            return _positive_int(raw)
-        except argparse.ArgumentTypeError as exc:
-            print(f"Please enter a positive integer ({exc}).")
+DEFAULT_DURATION_MIN = 60.0
+
+
+def _resolve_limits(cycles: int | None, duration_min: float) -> tuple[int, float]:
+    """``(cycles, seconds)`` to run for; 0 means no limit on either."""
+    if cycles is not None and cycles <= 0:
+        raise SystemExit("ERROR: --cycles must be greater than zero.")
+    if duration_min < 0:
+        raise SystemExit("ERROR: --duration can't be negative.")
+    return cycles or 0, duration_min * 60.0
+
+
+def _limit_text(cycles: int, seconds: float) -> str:
+    if cycles:
+        return f"{cycles} cycle(s)"
+    if seconds:
+        return f"{seconds / 60:g} min"
+    return "until stopped"
 
 
 def _status_line(status: LiftStatus) -> str:
@@ -867,7 +864,9 @@ async def _run(args: argparse.Namespace) -> None:
     if args.no_left and args.no_right:
         raise SystemExit("ERROR: cannot skip both arms on a mounted-robot lift test.")
 
-    cycles = _resolve_cycles(args.cycles)
+    cycles, seconds = _resolve_limits(
+        args.cycles, getattr(args, "duration", DEFAULT_DURATION_MIN)
+    )
     lift_channel = resolve_lift_channel(args.lift_channel)
     lift: Lift | None = None
     axol: Axol | None = None
@@ -875,13 +874,14 @@ async def _run(args: argparse.Namespace) -> None:
     arms_disabled = False
     arms_at_clearance = False
     completed = False
+    completed_cycles = 0
     upper_verified = False
     primary_error: BaseException | None = None
     primary_traceback = None
 
     print("=== MOUNTED LIFT CYCLE TEST ===")
     print(
-        f"Cycles: {cycles}  |  lift: {lift_channel}  |  "
+        f"Runs: {_limit_text(cycles, seconds)}  |  lift: {lift_channel}  |  "
         "S1 clearance: left +90 deg / right -90 deg"
     )
     print("Clear the full arm and lift travel before continuing. Ctrl-C stops.\n")
@@ -1003,15 +1003,19 @@ async def _run(args: argparse.Namespace) -> None:
                 )
                 upper_verified = True
 
-            for cycle in range(1, cycles + 1):
-                print(f"\n--- Cycle {cycle}/{cycles} ---")
+            started = time.monotonic()
+            cycle = 0
+            while True:
+                cycle += 1
+                label = f"Cycle {cycle}/{cycles}" if cycles else f"Cycle {cycle}"
+                print(f"\n--- {label} ---")
                 upper_verified = False
                 await _move_lift(
                     lift,
                     _LOWER,
                     args.speed,
                     interrupted,
-                    f"Cycle {cycle}/{cycles} down",
+                    f"{label} down",
                     ensure_arm_clearance,
                 )
                 await _move_lift(
@@ -1019,10 +1023,15 @@ async def _run(args: argparse.Namespace) -> None:
                     _UPPER,
                     args.speed,
                     interrupted,
-                    f"Cycle {cycle}/{cycles} up",
+                    f"{label} up",
                     ensure_arm_clearance,
                 )
                 upper_verified = True
+                completed_cycles = cycle
+                if cycles and cycle >= cycles:
+                    break
+                if seconds and time.monotonic() - started >= seconds:
+                    break
 
             # Stop explicitly and verify a fresh upper-endpoint status before
             # declaring success or releasing ownership of either CAN bus.
@@ -1184,22 +1193,24 @@ async def _run(args: argparse.Namespace) -> None:
     if primary_error is not None:
         raise primary_error.with_traceback(primary_traceback)
 
-    print(f"\nPASS — {cycles} complete down/up cycle(s).")
+    print(f"\nPASS — {completed_cycles} complete down/up cycle(s).")
     print("Lift is up; arm motors are disabled after verified S1 rest.")
 
 
-def _add_arguments(
-    parser: argparse.ArgumentParser,
-    *,
-    cycles_required: bool,
-) -> None:
+def _add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=DEFAULT_DURATION_MIN,
+        metavar="MINUTES",
+        help="How long to run, in minutes. The cycle in progress finishes first. "
+        "0 runs until you stop it (default: %(default)g).",
+    )
     parser.add_argument(
         "--cycles",
         type=int,
-        required=cycles_required,
         default=None,
-        help="Number of full down-and-up cycles. The command asks for it if you "
-        "leave it out.",
+        help="Run this many down-and-up cycles instead of running for a set time.",
     )
     parser.add_argument(
         "--lift-channel",
@@ -1239,7 +1250,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
     )
-    _add_arguments(parser, cycles_required=True)
+    _add_arguments(parser)
     parser.set_defaults(func=run_cli)
 
 
@@ -1260,7 +1271,7 @@ def main(argv: list[str] | None = None) -> None:
         prog="axol diag.lift-cycle",
         description="Run the Jelly lift down and up with the Axol arms raised clear.",
     )
-    _add_arguments(parser, cycles_required=False)
+    _add_arguments(parser)
     run_cli(parser.parse_args(argv))
 
 

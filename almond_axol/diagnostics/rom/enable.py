@@ -6,7 +6,8 @@ range, except wrist_2 and wrist_3, which stop ROM_LIMIT_MARGIN (5°) short of
 each limit so those motors are never driven hard into the ends of travel.
 
 Enables the motors, eases to home, then prompts to close each gripper onto the
-item and loops the sweep for two hours. The item's mass (``--payload-kg``,
+item and loops the sweep for ``--duration`` minutes (default 60; 0 runs until
+Ctrl-C). The item's mass (``--payload-kg``,
 default 2 kg per gripper) is added to the gravity model as each gripper closes
 on it, so the arms carry the load on feedforward instead of sagging behind
 their targets on the position spring. When the soak finishes (or on Ctrl-C)
@@ -15,7 +16,7 @@ the robot returns home but keeps holding the item with the motors left enabled
 and retrieve the item.
 
 Each gripper holds the item with a light force (``GRIPPER_TORQUE_LIMIT``) so
-its motor does not overheat over two hours. The test watches each gripper's
+its motor does not overheat over a long soak. The test watches each gripper's
 torque while it holds. If a gripper lets go, the test stops, returns home with
 the motors still enabled, and exits with an error. The gripper type comes from
 the robot's settings, the same as for ``rom.disable``.
@@ -55,11 +56,13 @@ point of a bench sweep is only to prove the joint actuates through its
 range, which the soft PD does without exciting anything. See
 :func:`bench_config`.
 
-The grasp-an-item clamp (hold with force, then soak while holding) only runs
-when every joint is selected. Any subset run drops the grasp step and simply
-loops the range-of-motion sweeps for the selected joints; if the gripper is one
-of them it is cycled through its full open↔close range like any other joint
-(holding nothing, at the default gentle torque).
+The grasp-an-item clamp (hold with force, then soak while holding) runs on
+every Axol arm whose gripper answers on the bus, whatever ``--joints``
+selects: the operator places the item, the gripper closes on it, and the
+``--payload-kg`` mass goes into the gravity model while the selected joints
+sweep. A bench run (partial arm, gravity off) still grips the item but leaves
+its mass out of the model. An arm with no gripper on the bus skips the step.
+Mantis grippers never grasp: they sweep open and closed.
 
 ``--web-prompts`` makes each hands-on gripper step emit a ``[prompt] ...``
 marker on stdout and then block on stdin, so the web dashboard can turn the
@@ -69,8 +72,15 @@ positions and torques are captured to a CSV under
 ``~/.almond/diagnostics/captures`` for the diagnostics dashboard;
 ``--no-capture`` disables that.
 
+The test also checks the cameras, unless ``--no-camera-check`` is given: it
+restarts the camera service, streams every connected camera for the whole run
+(:mod:`almond_axol.diagnostics.zed.stream_check`), and prints a camera report
+when the test ends, however it ends. A GMSL cable pinched or pulled at a wrist
+stops the stream only at some poses, so the report tags each stop with the
+sweep that was running.
+
 Run via the CLI or directly:
-    axol diag.rom-enable
+    axol diag.arm-cycle
     uv run -m almond_axol.diagnostics.rom.enable
     uv run -m almond_axol.diagnostics.rom.enable --no-right
     uv run -m almond_axol.diagnostics.rom.enable --joints wrist_1,wrist_2,wrist_3
@@ -81,9 +91,9 @@ import asyncio
 import math
 import sys
 import time
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
 
@@ -111,6 +121,9 @@ from ...rt import Axol, Mantis
 from ...settings import resolve_gripper
 from ..telemetry_log import TelemetryCsvLogger
 
+if TYPE_CHECKING:
+    from ..zed.stream_check import CameraStreamCheck
+
 CONTROL_RATE_HZ = 100.0  # Hz
 
 # Marker prefix a --web-prompts step prints before blocking on stdin. The web
@@ -130,7 +143,7 @@ AXOL_PRE_POSE_SPEED = 0.3  # rad/s
 # end-of-soak homing feels identical to a teleop return-to-rest.
 AXOL_HOME_SPEED = 0.1 * 2 * math.pi  # rad/s
 AXOL_WAYPOINT_PAUSE = 1.0  # seconds
-SOAK_DURATION = 7200  # seconds (2 hours)
+DEFAULT_DURATION_MIN = 60.0  # minutes; 0 runs until Ctrl-C
 CYCLE_PAUSE = 2.0  # seconds
 
 # wrist_2 and wrist_3 stop this far inside each joint limit. Commanding their
@@ -171,7 +184,7 @@ SHOULDER_PRE_POSE_ANGLE = -25 * math.pi / 180  # rad
 GRIPPER_TORQUE_LIMIT = 1.2  # Nm — POSITION_FORCE grasp force (output cap)
 GRIPPER_SPEED = 1.0  # normalized [0, 1] per second — open/close speed
 
-# Mass of the item each gripper holds on a full-robot run, added to the gravity
+# Mass of the item each gripper holds during the soak, added to the gravity
 # model at the fingertips once the gripper closes on it. Unmodelled, the
 # soak's 2 kg weights left ~17 Nm on shoulder_2's position spring at the T pose
 # (a ~4.8° sag behind the sweep), and that loaded spring rang the joint at
@@ -190,7 +203,7 @@ class CoreLimp(RuntimeError):
     """The realtime core dropped the arms to gravity comp mid-run."""
 
 
-# Gripper let-go watch (full-robot grasp runs). The realtime core does not
+# Gripper let-go watch (grasp runs). The realtime core does not
 # report a gripper motor's fault flags while armed, so a gripper that cuts out
 # (over-temperature, overload) is seen only as its torque collapsing while
 # the command is still "closed". Without this watch the soak kept sweeping
@@ -726,6 +739,7 @@ async def run_rom_cycle(
     run_left: bool = True,
     run_right: bool = True,
     sweep_gripper: bool = False,
+    on_step: Callable[[str], None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sweep the selected joints through their ranges on the selected arms.
 
@@ -737,9 +751,17 @@ async def run_rom_cycle(
 
     When ``sweep_gripper`` is set the gripper is cycled through its full
     open↔close range at the end (holding nothing). This is left off for a
-    full-robot grasp run, where the gripper is instead clamped on the item.
+    grasp run, where the gripper is instead clamped on the item.
+
+    ``on_step`` is called with a short label (``"WRIST 2 (right)"``) as each
+    sweep starts, so the camera check can say what the arms were doing when a
+    camera stopped.
     """
     arm_sel = "both" if run_left and run_right else ("left" if run_left else "right")
+
+    def mark(label: str) -> None:
+        if on_step is not None:
+            on_step(f"{label} ({arm_sel})")
 
     async def step(
         joint: Joint,
@@ -770,6 +792,7 @@ async def run_rom_cycle(
             f"  SHOULDER_1  ({arm_sel}, mirrored)  "
             f"[{round(s1_left_high, 3)}, {round(s1_left_low, 3)}] → 0"
         )
+        mark("SHOULDER 1")
         for value in (s1_left_high, s1_left_low, 0.0):
             await step(Joint.SHOULDER_1, value, -value)
 
@@ -779,6 +802,7 @@ async def run_rom_cycle(
         print(
             f"  SHOULDER_2  ({arm_sel})  → [{round(left_low, 3)}, {round(right_high, 3)}] → 0"
         )
+        mark("SHOULDER 2")
         await step(Joint.SHOULDER_2, left_low, right_high)
         await step(Joint.SHOULDER_2, 0.0, 0.0)
 
@@ -791,6 +815,7 @@ async def run_rom_cycle(
                 f"  SHOULDER_3 pre-pose: arms forward "
                 f"{round(math.degrees(SHOULDER_PRE_POSE_ANGLE), 1)}°"
             )
+            mark("SHOULDER 3 pre-pose")
             await step(
                 Joint.SHOULDER_1,
                 -SHOULDER_PRE_POSE_ANGLE,
@@ -801,6 +826,7 @@ async def run_rom_cycle(
         print(f"  SHOULDER_3  ({arm_sel} fwd)  [{round(low, 3)}, {round(high, 3)}] → 0")
         shoulder3_left_low = low if shoulder3_mirror else -low
         shoulder3_left_high = high if shoulder3_mirror else -high
+        mark("SHOULDER 3")
         await step(Joint.SHOULDER_3, shoulder3_left_low, -low)
         await step(Joint.SHOULDER_3, shoulder3_left_high, -high)
         await step(Joint.SHOULDER_3, 0.0, 0.0)
@@ -814,6 +840,7 @@ async def run_rom_cycle(
             f"  ELBOW       ({arm_sel})  "
             f"[{round(elbow_right_low, 3)}, {round(elbow_left_high, 3)}] → 0"
         )
+        mark("ELBOW")
         await step(Joint.ELBOW, elbow_left_high, elbow_right_low)
         await step(Joint.ELBOW, 0.0, 0.0)
 
@@ -825,11 +852,13 @@ async def run_rom_cycle(
     elbow_prepose = Joint.ELBOW in present and bool(wrist_joints)
     if elbow_prepose:
         print("  Pre-pose: elbows at 90°")
+        mark("elbows to 90°")
         await step(Joint.ELBOW, +WRIST_TEST_ELBOW_ANGLE, -WRIST_TEST_ELBOW_ANGLE)
 
     for wrist in wrist_joints:
         low, high = LIMITS[wrist]
         label = f"{wrist.value.replace('_', ' ').upper():<11} ({arm_sel})"
+        mark(wrist.value.replace("_", " ").upper())
         left_q, right_q = await sweep_joint_range(
             robot,
             left_q,
@@ -843,6 +872,7 @@ async def run_rom_cycle(
         )
 
     if elbow_prepose:
+        mark("elbows back")
         await step(Joint.ELBOW, 0.0, 0.0)
 
     # Gripper full range of motion (normalized 1 = open, 0 = closed). Only when
@@ -850,6 +880,7 @@ async def run_rom_cycle(
     # so closing on nothing simply drives gently to the closed stop.
     if sweep_gripper and Joint.GRIPPER in present:
         print(f"  GRIPPER     ({arm_sel})  open ↔ close")
+        mark("GRIPPER")
         await step(Joint.GRIPPER, 0.0, 0.0)
         await step(Joint.GRIPPER, 1.0, 1.0)
 
@@ -929,16 +960,63 @@ async def run_axol(
     right_channel: str = CAN_RIGHT,
     target: str = "axol",
     payload_kg: float = DEFAULT_PAYLOAD_KG,
+    duration_min: float = DEFAULT_DURATION_MIN,
+    camera_check: bool = False,
+) -> None:
+    """Run the ROM soak; with ``camera_check``, stream the cameras throughout.
+
+    The camera report is printed on every way out: the soak finishing, a stop
+    (Ctrl-C, or the control panel's SIGINT), and any error. The normal and
+    interrupted paths report before returning home, so the panel's stop grace
+    period never cuts the report off.
+    """
+    cameras = None
+    if camera_check:
+        from ..zed.stream_check import CameraStreamCheck
+
+        cameras = CameraStreamCheck()
+    try:
+        await _run_axol(
+            present=present,
+            no_left=no_left,
+            no_right=no_right,
+            web_prompts=web_prompts,
+            capture=capture,
+            left_channel=left_channel,
+            right_channel=right_channel,
+            target=target,
+            payload_kg=payload_kg,
+            duration_min=duration_min,
+            cameras=cameras,
+        )
+    finally:
+        if cameras is not None:
+            await asyncio.to_thread(cameras.finish)
+
+
+async def _run_axol(
+    present: set[Joint],
+    no_left: bool,
+    no_right: bool,
+    web_prompts: bool,
+    capture: bool,
+    left_channel: str,
+    right_channel: str,
+    target: str,
+    payload_kg: float,
+    duration_min: float,
+    cameras: "CameraStreamCheck | None",
 ) -> None:
     run_left = not no_left
     run_right = not no_right
-    has_gripper = Joint.GRIPPER in present
-    # The grasp-an-item clamp (hold with force, soak while holding) only runs
-    # when every joint is selected. Any subset that includes the gripper
-    # instead sweeps it through its full open↔close range like any other joint
-    # (holding nothing).
-    grasp = present == set(Joint)
-    sweep_gripper = has_gripper and not grasp
+
+    def note(label: str) -> None:
+        if cameras is not None:
+            cameras.note_step(label)
+
+    async def report_cameras() -> None:
+        if cameras is not None:
+            await asyncio.to_thread(cameras.finish)
 
     print(f"=== ROM TEST — {target.upper()} ===")
     print("Make sure the area is clear.")
@@ -952,8 +1030,10 @@ async def run_axol(
         if present == set(Joint)
         else ", ".join(j.value for j in Joint if j in present)
     )
-    payload_desc = f"  |  item: {payload_kg:g} kg per gripper" if grasp else ""
-    print(f"Running {arms_desc}  |  joints: {joints_desc}{payload_desc}\n")
+    print(f"Running {arms_desc}  |  joints: {joints_desc}\n")
+    if cameras is not None:
+        await asyncio.to_thread(cameras.start)
+        note("getting ready")
 
     # The gripper type comes from the robot's settings, like every other
     # command (rom.disable included): it sets the close direction and stroke
@@ -962,11 +1042,12 @@ async def run_axol(
     config = AxolConfig(
         left_stiffness=1.0, right_stiffness=1.0, gripper=resolve_gripper()
     )
-    if grasp:
-        # Raised grasp force is only needed to hold the item; a bare gripper
-        # ROM sweep keeps the default (gentle) torque cap.
-        config.left.gripper.torque_limit = GRIPPER_TORQUE_LIMIT
-        config.right.gripper.torque_limit = GRIPPER_TORQUE_LIMIT
+    # The sides whose gripper clamps the item for the soak (see the module
+    # docstring): every running Axol arm whose gripper is on the bus,
+    # whatever ``--joints`` selects. Mantis grippers are handheld and only
+    # sweep open/close.
+    grasp_sides: list[str] = []
+    bench = False
     # Production control path: the Rust core owns the buses and runs the
     # 240 Hz loop; this script only streams targets (see the module docstring).
     robot: Axol | Mantis
@@ -1003,13 +1084,25 @@ async def run_axol(
                 )
         # A partial arm is off the robot (a bench kit): the production gains
         # and model feedforwards do not apply there — see bench_config.
-        if is_bench_run(arm_joints, candidates):
+        grasp_sides = [
+            side
+            for side in ("left", "right")
+            if arm_joints[side] is not None and Joint.GRIPPER in arm_joints[side]
+        ]
+        bench = is_bench_run(arm_joints, candidates)
+        if bench:
             config = bench_config(config)
             print(
                 "Partial arm — bench gains: soft PD "
                 f"(stiffness {BENCH_STIFFNESS:g}), no gravity/friction/inertia/"
                 "host-damping feedforward."
             )
+        # Raised grasp force is only needed to hold the item; a gripper that
+        # holds nothing keeps the default (gentle) torque cap.
+        for side in grasp_sides:
+            getattr(config, side).gripper.torque_limit = GRIPPER_TORQUE_LIMIT
+        if grasp_sides:
+            print(f"Item: {payload_kg:g} kg per gripper ({', '.join(grasp_sides)}).")
         robot = Axol(
             config=config,
             left_channel=None if no_left else left_channel,
@@ -1037,10 +1130,16 @@ async def run_axol(
         assert closed_left_q is not None and closed_right_q is not None
         return closed_left_q.copy(), closed_right_q.copy()
 
-    # Only meaningful on a full-robot grasp run, where the gripper is holding an
-    # item: on a normal soak completion or Ctrl-C the motors are left enabled so
-    # the grasp is kept and ``rom.disable`` can release it later. Any subset run
+    # Only meaningful on a grasp run, where a gripper is holding an item: on a
+    # normal soak completion or Ctrl-C the motors are left enabled so the grasp
+    # is kept and ``rom.disable`` can release it later. A run with no gripper
     # holds nothing, so the motors are always disabled in the finally block.
+    grasp = bool(grasp_sides)
+    # A selected gripper that holds nothing (Mantis) sweeps open and closed.
+    sweep_gripper = Joint.GRIPPER in present and not grasp
+    # The item's mass only goes into the gravity model on a mounted arm: a
+    # bench kit runs with gravity off (see bench_config).
+    model_payload = 0.0 if bench else payload_kg
     keep_enabled = False
     grip_lost: GripLost | None = None
 
@@ -1064,11 +1163,10 @@ async def run_axol(
         )
         left_q, right_q = ready_left, ready_right
 
-        # Grasp the item only on a full-robot run; any subset (including one
-        # that contains the gripper) skips the grasp and sweeps the selected
-        # joints instead (see module docstring).
+        # Grasp the item in every gripper on the bus, whatever joints are
+        # selected (see the module docstring).
         if grasp:
-            if run_right:
+            if "right" in grasp_sides:
                 await _confirm(
                     "Position the item in the RIGHT gripper, then close it.",
                     web_prompts,
@@ -1079,8 +1177,8 @@ async def run_axol(
                 left_q, right_q = await move_grippers(
                     robot, left_q, right_q, left_q[gripper_i], 0.0, GRIPPER_SPEED
                 )
-                apply_grasp_payload(robot, "right", payload_kg)
-            if run_left:
+                apply_grasp_payload(robot, "right", model_payload)
+            if "left" in grasp_sides:
                 await _confirm(
                     "Position the item in the LEFT gripper, then close it.",
                     web_prompts,
@@ -1091,7 +1189,7 @@ async def run_axol(
                 left_q, right_q = await move_grippers(
                     robot, left_q, right_q, 0.0, right_q[gripper_i], GRIPPER_SPEED
                 )
-                apply_grasp_payload(robot, "left", payload_kg)
+                apply_grasp_payload(robot, "left", model_payload)
             print("Grippers closed.")
 
         closed_left_q = left_q.copy()
@@ -1099,9 +1197,9 @@ async def run_axol(
 
         print("Starting ROM test in 5 s ...")
         grip_watch: GripWatch | None = None
-        if grasp and target == "axol":
+        if grasp:
             await hold_pose(robot, left_q, right_q, 5.0 - GRIP_HOLD_SAMPLE_SECONDS)
-            sides = [s for s, run in (("left", run_left), ("right", run_right)) if run]
+            sides = grasp_sides
             grip_watch = GripWatch(
                 await measure_grip_hold(robot, left_q, right_q, sides)
             )
@@ -1117,13 +1215,21 @@ async def run_axol(
 
         async def soak_cycles() -> tuple[np.ndarray, np.ndarray, int]:
             left_q, right_q = home_with_grippers_closed()
-            deadline = time.monotonic() + SOAK_DURATION
+            deadline = (
+                time.monotonic() + duration_min * 60.0 if duration_min > 0 else math.inf
+            )
             cycle = 0
 
             while time.monotonic() < deadline:
                 cycle += 1
                 remaining = deadline - time.monotonic()
-                print(f"\n--- Cycle {cycle}  ({remaining / 60:.1f} min remaining) ---")
+                left = (
+                    f"{remaining / 60:.1f} min remaining"
+                    if math.isfinite(remaining)
+                    else "runs until stopped"
+                )
+                print(f"\n--- Cycle {cycle}  ({left}) ---")
+                note(f"cycle {cycle}, starting")
 
                 left_q, right_q = home_with_grippers_closed()
 
@@ -1139,10 +1245,12 @@ async def run_axol(
                     run_left=run_left,
                     run_right=run_right,
                     sweep_gripper=sweep_gripper,
+                    on_step=lambda label, c=cycle: note(f"cycle {c}, {label}"),
                 )
 
                 print(f"\nCycle {cycle} complete.")
                 if time.monotonic() < deadline:
+                    note(f"cycle {cycle}, pause between cycles")
                     print(f"Waiting {CYCLE_PAUSE}s ...")
                     await hold_pose(robot, left_q, right_q, CYCLE_PAUSE)
             return left_q, right_q, cycle
@@ -1156,6 +1264,7 @@ async def run_axol(
 
         print(f"\n2-hour soak complete — {cycle} cycle(s) finished.")
 
+        await report_cameras()
         print("Returning to home position ...")
         home_left, home_right = home_with_grippers_closed()
         left_q, right_q = await sweep_to_target(
@@ -1168,12 +1277,13 @@ async def run_axol(
             AXOL_WAYPOINT_PAUSE,
         )
 
-        # On a full-robot grasp run, leave the robot holding the item with the
+        # On a grasp run, leave the robot holding the item with the
         # motors enabled; the operator runs rom.disable to open the grippers and
         # retrieve it. Otherwise there is nothing to hold and we disable.
         keep_enabled = grasp
 
     except (KeyboardInterrupt, asyncio.CancelledError):
+        await report_cameras()
         if robot.limp is not None:
             print(f"\nInterrupted — core is limp ({robot.limp}); not moving.")
         else:
@@ -1219,7 +1329,7 @@ async def run_axol(
     if grip_lost is not None:
         raise SystemExit(
             f"Test stopped: the {grip_lost.side} gripper let go. Let the gripper "
-            "cool, then run diag.rom-disable to release the items."
+            "cool, then run diag.arm-cycle-release to release the items."
         )
 
 
@@ -1242,13 +1352,21 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Test the Axol arms or Mantis grippers (default: %(default)s).",
     )
     parser.add_argument(
+        "--duration",
+        type=float,
+        default=DEFAULT_DURATION_MIN,
+        metavar="MINUTES",
+        help="How long to run, in minutes. The cycle in progress finishes first. "
+        "0 runs until you stop it (default: %(default)g).",
+    )
+    parser.add_argument(
         "--payload-kg",
         type=float,
         default=DEFAULT_PAYLOAD_KG,
         metavar="KG",
-        help="Mass of the item each gripper holds during a full run, from 0 "
+        help="Mass of the item each gripper holds, from 0 "
         f"to {MAX_PAYLOAD_KG:g} kg (default: {DEFAULT_PAYLOAD_KG:g}). Set 0 if "
-        "the grippers hold nothing. Ignored when you sweep only some joints.",
+        "the grippers hold nothing.",
     )
     parser.add_argument(
         "--left-channel",
@@ -1276,13 +1394,20 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Skip writing the telemetry CSV capture for the dashboard.",
     )
+    parser.add_argument(
+        "--no-camera-check",
+        action="store_true",
+        help="Don't stream the cameras during the test. By default the test "
+        "restarts the camera service, streams every connected camera while "
+        "the arms move, and reports any camera that stops.",
+    )
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    """Register the ``diag.rom-enable`` subcommand."""
+    """Register the ``diag.arm-cycle`` subcommand."""
     p = subparsers.add_parser(
-        "diag.rom-enable",
-        help="Range-of-motion soak test: sweep every joint for two hours.",
+        "diag.arm-cycle",
+        help="Arm cycle: sweep every joint through its range in a loop.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
     )
@@ -1294,6 +1419,8 @@ def run_cli(args: argparse.Namespace) -> None:
     """Run the ROM soak from parsed arguments."""
     if args.no_left and args.no_right:
         raise SystemExit("Cannot skip both arms.")
+    if args.duration < 0:
+        raise SystemExit("--duration can't be negative.")
     present = parse_joints(args.joints)
     if args.target == "mantis":
         if args.joints and present != {Joint.GRIPPER}:
@@ -1315,6 +1442,8 @@ def run_cli(args: argparse.Namespace) -> None:
             right_channel=args.right_channel or defaults[1],
             target=args.target,
             payload_kg=check_payload_kg(args.payload_kg),
+            duration_min=args.duration,
+            camera_check=not args.no_camera_check,
         )
     )
 

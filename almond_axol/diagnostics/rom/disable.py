@@ -8,6 +8,13 @@ still clamped on the item, and every motor left enabled. This script attaches
 to that already-enabled robot, opens each gripper one at a time (right first,
 then left) so an operator can catch the item, and finally disables all motors.
 
+Each bus is probed first (read-only status reads), and only the motors that
+answer are brought up, so a partial bench arm or an arm without a gripper
+releases cleanly. Only grippers on the bus are opened. The motors are
+disabled only once every one of them is open: if a gripper fails to open, or
+the run is stopped part-way, the motors stay enabled so no gripper still
+holding an item drops it, and the run exits with an error.
+
 It deliberately does NOT bring the realtime core up or call ``Axol.enable()``:
 that would recalibrate the grippers (forcing them open and dropping the item)
 and reset the arm motors. Instead it only opens the maintenance CAN proxies and
@@ -34,6 +41,7 @@ from ...constants import (
 )
 from ...motor import ControlMode
 from ...robot.axol import AxolArm, AxolHardware
+from .enable import probe_bus_joints
 
 # Marker prefix a --web-prompts step prints before blocking on stdin, matching
 # rom.enable; the dashboard turns it into a Continue button.
@@ -88,10 +96,34 @@ async def run(
     left_channel: str = CAN_LEFT,
     right_channel: str = CAN_RIGHT,
 ) -> None:
-    """Open each gripper sequentially, then disable every motor."""
+    """Open each gripper sequentially, then disable every motor.
+
+    Raises:
+        SystemExit: A gripper failed to open (the motors are left enabled),
+            or an arm has no motor answering on its bus.
+    """
+    # Bring up only the motors on each bus (see the module docstring), the
+    # same probe rom.enable runs.
+    arm_joints: dict[str, set[Joint] | None] = {"left": None, "right": None}
+    for side, channel, skip in (
+        ("left", left_channel, no_left),
+        ("right", right_channel, no_right),
+    ):
+        if skip:
+            continue
+        on_bus = await probe_bus_joints(channel, set(Joint))
+        if not on_bus:
+            raise SystemExit(
+                f"No motor answers on {channel} for the {side} arm. Check power "
+                f"and the CAN cable, or pass --no-{side}."
+            )
+        arm_joints[side] = on_bus
+
     axol = AxolHardware(
         left_channel=None if no_left else left_channel,
         right_channel=None if no_right else right_channel,
+        left_joints=arm_joints["left"],
+        right_joints=arm_joints["right"],
     )
 
     # The motors are already enabled and holding (rom.enable detached its
@@ -99,12 +131,16 @@ async def run(
     # command them. Do NOT call enable().
     await axol.connect()
 
+    released = False
+    failed: list[str] = []
     try:
-        targets: list[tuple[str, AxolArm]] = []
-        if axol.right is not None:
-            targets.append(("RIGHT", axol.right))
-        if axol.left is not None:
-            targets.append(("LEFT", axol.left))
+        targets: list[tuple[str, AxolArm]] = [
+            (side, arm)
+            for side, arm in (("RIGHT", axol.right), ("LEFT", axol.left))
+            if arm is not None and Joint.GRIPPER in arm.motors
+        ]
+        if not targets:
+            print("No gripper on the bus, so there is nothing to release.")
 
         for side, arm in targets:
             instruction = f"Get ready to catch the item, then open the {side} gripper."
@@ -117,13 +153,30 @@ async def run(
                 await asyncio.to_thread(
                     input, f"{instruction} Press Enter to continue ..."
                 )
-            await open_gripper(arm, side)
+            try:
+                await open_gripper(arm, side)
+            except Exception as exc:  # noqa: BLE001 - keep the other grips safe
+                print(f"  {side} gripper did not open: {exc}")
+                failed.append(side.lower())
 
-        print("\nGrippers open — item released.")
+        if targets and not failed:
+            print("\nGrippers open — item released.")
+        released = not failed
     finally:
-        print("Disabling motors ...")
-        await axol.disable()
-        print("Motors disabled.")
+        if released:
+            print("Disabling motors ...")
+            await axol.disable()
+            print("Motors disabled.")
+        else:
+            # Torque-off would drop anything a gripper still holds.
+            await axol.disconnect()
+            print("Motors left enabled, so no gripper drops its item.")
+
+    if failed:
+        raise SystemExit(
+            f"The {' and '.join(failed)} gripper did not open. Check its power "
+            "and CAN cable, then run diag.arm-cycle-release again."
+        )
 
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -159,10 +212,10 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    """Register the ``diag.rom-disable`` subcommand."""
+    """Register the ``diag.arm-cycle-release`` subcommand."""
     p = subparsers.add_parser(
-        "diag.rom-disable",
-        help="Open the grippers left clamped by the ROM test and power down.",
+        "diag.arm-cycle-release",
+        help="Open the grippers left closed by the arm cycle and power down.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
     )

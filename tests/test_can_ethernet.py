@@ -20,8 +20,7 @@ from unittest.mock import patch
 from almond_axol.cli import build_parser
 from almond_axol.cli.can import ethernet, setup
 from almond_axol.constants import CAN_BASE, CAN_CHEST, CAN_LEFT, CAN_RIGHT
-
-from .test_can_setup_rev2 import _fake_net, _rev2
+from tests.test_can_setup_rev2 import _fake_net, _rev2
 
 
 class _Tmp(unittest.TestCase):

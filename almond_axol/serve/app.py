@@ -48,6 +48,7 @@ from ..utils.can_channels import require_distinct_axol_channels, require_mantis_
 from ..utils.certs import ACCEPT_PAGE_HTML
 from ..utils.state_files import mark_privileged_service
 from ..utils.sudo import prime_sudo
+from .battery_link import BatteryLink
 from .bundle_upload import BundleStore, UploadError
 from .commands import (
     COMMANDS,
@@ -189,6 +190,15 @@ class RobotConnectRequest(BaseModel):
     automatic: bool = False
 
 
+class BatteryPackRef(BaseModel):
+    address: str
+    name: str | None = None
+
+
+class BatteryPairRequest(BaseModel):
+    packs: list[BatteryPackRef]
+
+
 class JellyConnectRequest(BaseModel):
     """Connect one of Jelly's idle links (the wheel bus or the lift controller).
 
@@ -260,7 +270,8 @@ class EpisodeRequest(BaseModel):
     """A control command for the running op, as named in its own snapshot.
 
     ``run-policy`` takes ``start`` | ``s`` | ``r`` | ``q``; ``collect-data``
-    takes ``start`` | ``s`` | ``r`` | ``continue``; ``waypoints`` takes
+    takes ``start`` | ``s`` | ``r`` | ``continue`` | ``meta <text>`` (the
+    episode's own metadata); ``waypoints`` takes
     ``record`` | ``undo`` | ``clear`` | ``grip-left`` | ``grip-right`` |
     ``play`` | ``stop`` | ``quit``. A managed Mantis bridge also accepts
     ``bridge-reset``. The panel sends back whatever the operation published
@@ -393,7 +404,7 @@ def _lift_cycle_link_error(
     return None
 
 
-_ROM_COMMANDS = frozenset({"diag.rom-enable", "diag.rom-disable"})
+_ROM_COMMANDS = frozenset({"diag.arm-cycle", "diag.arm-cycle-release"})
 
 
 def _survey_timestamp_is_fresh(last_ping: Any, *, now: float | None = None) -> bool:
@@ -561,7 +572,7 @@ def _prepare_motor_launch_args(
             if requested != profile:
                 return (
                     prepared,
-                    f"ROM target {requested!r} does not match the connected "
+                    f"Arm cycle target {requested!r} does not match the connected "
                     f"{profile_label} profile.",
                 )
         prepared["target"] = profile
@@ -578,14 +589,17 @@ def _prepare_motor_launch_args(
         )
         if profile == "mantis":
             if joint_names and joint_names != {"gripper"}:
-                return prepared, "Mantis ROM supports only the gripper joint."
+                return (
+                    prepared,
+                    "On Mantis, the arm cycle supports only the gripper joint.",
+                )
             prepared["joints"] = "gripper"
         elif status.get("hasGripper") is False:
             if "gripper" in joint_names:
                 return (
                     prepared,
                     "The connected Axol survey has no grippers; remove gripper "
-                    "from the ROM joint selection.",
+                    "from the arm cycle joint selection.",
                 )
             if not joint_names:
                 prepared["joints"] = ",".join(joint.value for joint in ARM_JOINTS)
@@ -593,7 +607,7 @@ def _prepare_motor_launch_args(
         error = _prepare_two_side_motor_args(
             prepared,
             active,
-            command_label="ROM",
+            command_label="Arm cycle",
         )
         return prepared, error
 
@@ -1011,6 +1025,19 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     # work most of all while something is running.
     safety = SafetyLink()
     runner = OperationRunner(robot, settings=settings, jelly_link=jelly)
+    # Jelly's LiTime packs over Bluetooth. On a Jelly with nothing paired it
+    # finds and pairs them by itself once the robot is idle; elsewhere it sends
+    # nothing over the air until packs are paired. The find-packs test loads
+    # the CPU, so it refuses (and stops) while anything runs.
+    # Its thread starts with the server (see startup below), so an app that
+    # is built but never served leaves nothing running.
+    battery = BatteryLink(
+        start=False,
+        busy=lambda: runner.is_running() or _diagnostic_session_active(),
+        jelly_present=lambda: any(
+            device_presence(device)["present"] for device in JELLY_DEVICES
+        ),
+    )
     runs = DiagnosticsRunStore(hub)
     # ZED devices are exclusive. Hold this across preview capture and operation
     # startup so both paths make their idle check while owning one reservation.
@@ -1980,6 +2007,55 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 manually_disconnected_jelly[device] = channel
             return result
 
+    # -- Jelly battery packs (LiTime BMS over Bluetooth) ---------------------
+
+    @app.get("/api/battery/status")
+    async def battery_status() -> dict[str, Any]:
+        """The paired packs' BMS readings, combined, and the find-packs test."""
+        return battery.status()
+
+    @app.post("/api/battery/scan", response_model=None)
+    async def battery_scan() -> dict[str, Any] | JSONResponse:
+        """Every LiTime pack in Bluetooth range (takes about 8 s)."""
+        try:
+            return await asyncio.to_thread(battery.scan)
+        except Exception as exc:  # noqa: BLE001 - shown to the operator
+            return JSONResponse({"error": str(exc)}, status_code=503)
+
+    @app.post("/api/battery/find", response_model=None)
+    async def battery_find() -> dict[str, Any] | JSONResponse:
+        """Start the load test that finds the packs powering this robot."""
+        try:
+            return await asyncio.to_thread(battery.start_find)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.post("/api/battery/find/cancel")
+    async def battery_find_cancel() -> dict[str, Any]:
+        return await asyncio.to_thread(battery.cancel_find)
+
+    @app.post("/api/battery/pair", response_model=None)
+    async def battery_pair(req: BatteryPairRequest) -> dict[str, Any] | JSONResponse:
+        """Pair this robot with these packs (replaces the paired list)."""
+        try:
+            return await asyncio.to_thread(
+                battery.pair, [p.model_dump() for p in req.packs]
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @app.post("/api/battery/unpair", response_model=None)
+    async def battery_unpair(
+        req: BatteryPackRef | None = None,
+    ) -> dict[str, Any] | JSONResponse:
+        """Forget one pack, or every pack with no body."""
+        try:
+            return await asyncio.to_thread(
+                battery.unpair, None if req is None else req.address
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     # -- Jelly safety board (software E-stop) --------------------------------
     #
     # Never gated on the launch reservation or a running operation: a stop
@@ -2353,7 +2429,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 # absent (a bench wrist assembly on a single adapter) and
                 # must not block it — while any fault on a selected joint, or
                 # an error state on a reachable unselected one, still does.
-                rom_enable = command_id == "diag.rom-enable"
+                rom_enable = command_id == "diag.arm-cycle"
                 if command_id == "diag.lift-cycle":
                     # Lift cycle never touches grippers. Keep its arm/side
                     # scoping, but do not block it on an unrelated gripper
@@ -3976,6 +4052,11 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         finally:
             owner.unsubscribe(session, queue)
 
+    @app.on_event("startup")
+    async def _start_battery_link() -> None:
+        # Poll the paired packs and, on a Jelly, pair them by itself.
+        battery.start()
+
     @app.on_event("shutdown")
     async def _shutdown() -> None:
         if can_discovery_task is not None and not can_discovery_task.done():
@@ -3998,6 +4079,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         await asyncio.to_thread(scene_hub.shutdown)
         await asyncio.to_thread(lidar_hub.shutdown)
         clear_process_hubs(lidar_hub, scene_hub)
+        await asyncio.to_thread(battery.shutdown)
 
     if static_dir is not None:
         _mount_spa(app, static_dir)

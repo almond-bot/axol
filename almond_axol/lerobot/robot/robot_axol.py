@@ -683,6 +683,17 @@ class AxolRobot(Robot):
         """
         self._disconnect(preserve_position=True)
 
+    def hold_on_disconnect(self) -> None:
+        """Make the next :meth:`disconnect` leave the motors on their last command.
+
+        For a start refused with the arms far from zero (see
+        :mod:`almond_axol.robot.start_pose`): enabling only held the measured
+        pose, and those arms may be raised, so the flow's ordinary teardown
+        must not turn the motors off beneath them. Cleared once that
+        disconnect completes.
+        """
+        self._preserve_disconnect_requested = True
+
     def _disconnect(self, *, preserve_position: bool) -> None:
         # A generic cleanup retry after a preserving teardown failure must
         # not reinterpret that fault as permission to remove motor support.

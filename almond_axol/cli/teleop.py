@@ -850,6 +850,10 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
     # included.
     if cfg.kinematics.jelly_design is None:
         cfg.kinematics.jelly_design = cfg.jelly.design
+    if cfg.kinematics.robot_model is not None:
+        # The arms clip commands to the same version's joint limits the IK
+        # solves against.
+        cfg.axol.robot_model = cfg.kinematics.robot_model
     if cfg.sim:
         robot = Sim(
             robot_model=cfg.kinematics.robot_model,

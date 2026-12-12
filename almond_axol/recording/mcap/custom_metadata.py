@@ -6,6 +6,10 @@ separated by commas or new lines, such as::
     task_id=pick-12, site=lab-2, difficulty=3
 
 Each MCAP episode stores them as given in a ``custom`` metadata record.
+
+The panel's per-episode field (:func:`episode_notes`) takes the same pairs,
+or any other text, which is kept as a ``note``. They are added to that
+episode's ``custom`` record over the session's pairs.
 """
 
 from __future__ import annotations
@@ -47,3 +51,18 @@ def parse_episode_metadata(text: str | None) -> dict[str, str]:
             raise ValueError(f"Episode metadata: the value of {key} is too long.")
         out[key] = value
     return out
+
+
+def episode_notes(text: str | None) -> dict[str, str]:
+    """One episode's own metadata from the panel's per-episode field.
+
+    Text that reads as ``key=value`` pairs gives those pairs; any other text
+    is kept whole as ``note`` (cut to the longest value a pair may have).
+    Empty text gives nothing.
+    """
+    if not text or not text.strip():
+        return {}
+    try:
+        return parse_episode_metadata(text)
+    except ValueError:
+        return {"note": text.strip()[:_MAX_VALUE]}

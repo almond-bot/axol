@@ -20,7 +20,7 @@ Every sample is stored at its own time, on one clock. Nothing is resampled and n
 1. In the control panel, open **Settings**, then **Recording**, and set **Recording format** to `mcap`. On the command line, add `--format mcap`.
 2. Choose the video size and rate. In **Axol settings**, open **Cameras** and set **Recording resolution**. Set **Recording fps** under **Settings**, then **Recording**. For 1920x1200 at 60 fps, choose `HD1200` and `60`.
 3. In the **Collect data** form, type your name or ID in **Operator**. It is saved in every episode and kept for the next session.
-4. To save more details with every episode, fill in **Episode metadata** in the same form, as `key=value` pairs separated by commas. For example: `task_id=pick-12, site=lab-2`. On the command line, use `--episode_metadata`.
+4. To save more details with every episode, fill in **Episode metadata** in the same form, as `key=value` pairs separated by commas. For example: `task_id=pick-12, site=lab-2`. On the command line, use `--episode_metadata`. To give one episode its own details, see [Metadata for one episode](#metadata-for-one-episode).
 5. [Calibrate the cameras](/operations/camera-calibration), so episodes place them from measurements.
 
 **Streaming resolution** only sets the headset's picture. Collect data captures at the larger of the two resolutions, so you can record at `HD1200` and stream `SVGA` to keep the headset and the Jetson's encoders lighter.
@@ -35,6 +35,17 @@ Every sample is stored at its own time, on one clock. Nothing is resampled and n
 On the command line, use `--mcap_keyframe_interval`.
 
 MCAP recording works with Collect data on Axol. Mantis, Collect DAgger data and Run policy save LeRobot datasets. **Push to HuggingFace Hub** doesn't apply to MCAP episodes.
+
+## Metadata for one episode
+
+While Collect data runs from the control panel, the episode controls show a text field for the current episode. Type that episode's details in it before you save the episode:
+
+- `key=value` pairs separated by commas, such as `object=mug, lighting=dim`, are saved as those keys.
+- Any other text is saved as `note`.
+
+The text is saved with the episode in its `custom` metadata, beside the session's **Episode metadata** pairs. A key in both takes the episode's value.
+
+When you save the episode, the field empties for the next one. A discarded episode keeps the text, so the take you record again gets it too. To remove the text, clear the field.
 
 ## Where the files go
 
@@ -53,10 +64,10 @@ Plan for storage. With every frame a keyframe, each 1920x1200 camera at 60 fps r
 | `/head/imu` | `sensor_msgs/Imu` | About 200 Hz | The head camera's IMU. See [Head camera IMU](#head-camera-imu). |
 | `<camera>/camera_info` | `sensor_msgs/CameraInfo` | With every frame | The camera's calibration at the recorded size. |
 | `/joint_states` | `sensor_msgs/JointState` | 240 Hz | Measured position, velocity and torque of every joint. Arm positions include the camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets). |
-| `/joint_command` | `sensor_msgs/JointState` | 120 Hz | Joint and gripper targets sent to the arms. |
+| `/joint_command` | `sensor_msgs/JointState` | 120 Hz | Joint and gripper targets sent to the arms. Arm targets include the same joint offsets as `/joint_states`, so the difference between the two is the tracking error. |
 | `/joint_command/info` | `almond_msgs/CommandInfo` | 120 Hz | When each `/joint_command` was sent and how each device follows it. See [Commands](#commands). |
 | `/ee_pose/left`, `/ee_pose/right` | `geometry_msgs/PoseStamped` | 240 Hz | Measured pose of `left_tcp` / `right_tcp`, in the `root` frame. |
-| `/ee_target/left`, `/ee_target/right` | `geometry_msgs/PoseStamped` | 120 Hz | Commanded pose of `left_tcp` / `right_tcp`, in the `root` frame. |
+| `/ee_target/left`, `/ee_target/right` | `geometry_msgs/PoseStamped` | 120 Hz | Commanded pose of `left_tcp` / `right_tcp`, in the `root` frame. It is computed from `/joint_command`, so it is in the same terms as `/ee_pose`. |
 | `/teleop/left/pose`, `/teleop/right/pose` | `geometry_msgs/PoseStamped` | Headset rate | Controller poses as the headset sent them, in the headset's tracking space (`vr_world`). |
 | `/teleop/joy` | `sensor_msgs/Joy` | Headset rate | Grips, thumbsticks and buttons. See [Teleop input](#teleop-input). |
 | `/base/odom` | `nav_msgs/Odometry` | 50 Hz | Jelly's pose and velocity, worked out from its wheels. |
@@ -199,7 +210,7 @@ The `calibration` metadata says what was used:
 | `calibration_skipped` | Transforms in the file that were not used, and why. |
 | `tf_sources` | The source of every `/tf_static` transform: `calibration`, `zed_factory`, `urdf`, `gripper_model`, or `urdf_at_zero` for a moving joint nothing measures. |
 | `<camera>.extrinsics` | The source of each camera's mount. |
-| `joint_offsets_rad` | The camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets) added to every arm joint position in `/joint_states`, `/tf` and `/ee_pose`, in radians by joint name, as JSON. Subtract them to get the raw readings. `{}` when none were added. |
+| `joint_offsets_rad` | The camera calibration's [joint offsets](/operations/camera-calibration#joint-offsets) added to every arm joint position in `/joint_states`, `/tf`, `/ee_pose`, `/joint_command` and `/ee_target`, in radians by joint name, as JSON. Subtract them to get the raw readings and the targets as the arms received them. `{}` when none were added. |
 | `intrinsics_validation`, `intrinsics_validation_id` | `PASS` or `FAIL` from the calibration's check of the factory intrinsics and head stereo, and that calibration's ID. Empty when no calibration was used. |
 | `arm_accuracy` | `MEASURED`, `PASS` or `FAIL` from the calibration's [arm accuracy check](/operations/camera-calibration#arm-accuracy-check). The numbers are in the attached `camera_calibration.json`. Empty when no calibration was used. |
 
@@ -246,7 +257,7 @@ Each file has these metadata records.
 | `joint_zero` | The joint zeroing each arm was on (see [Joint zero](#joint-zero)) |
 | `hardware` | Each part's hardware ID and firmware (see [Hardware IDs](#hardware-ids)) |
 | `jelly` | On Axol on Jelly, the stick and drive settings in use (see [Jelly drive](#jelly-drive)) |
-| `custom` | The **Episode metadata** pairs, when there are any |
+| `custom` | The **Episode metadata** pairs and the episode's own metadata, when there are any |
 
 A camera that drops an exposure leaves a gap, counted in `recording` as `gaps` and `missing_frames`.
 

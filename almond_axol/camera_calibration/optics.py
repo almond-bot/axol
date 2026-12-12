@@ -178,6 +178,10 @@ class Lens:
         out = np.eye(4)
         out[:3, :3] = cv2.Rodrigues(rvec)[0]
         out[:3, 3] = tvec.reshape(3)
+        # A degenerate set of corners (nearly in a line) can come back "ok"
+        # with NaNs, which would poison every average it joins.
+        if not np.all(np.isfinite(out)):
+            return None
         # Every corner used is in front of the lens. (The board's origin can
         # be behind it when the board is far off the axis of a wide lens.)
         if np.any(obj @ out[:3, :3].T[:, 2] + out[2, 3] <= 0):

@@ -1179,8 +1179,8 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         cases = (
-            ("diag.rom-enable", "mantis", {"arm": "left"}, "GRIPPER"),
-            ("diag.rom-enable", "axol", {"arm": "left"}, "SHOULDER_1"),
+            ("diag.arm-cycle", "mantis", {"arm": "left"}, "GRIPPER"),
+            ("diag.arm-cycle", "axol", {"arm": "left"}, "SHOULDER_1"),
         )
         for command, profile, injected, joint in cases:
             with self.subTest(command=command):
@@ -1255,7 +1255,7 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
                 ) as client:
                     response = await client.post(
                         "/api/run",
-                        json={"command": "diag.rom-enable", "args": dict(args)},
+                        json={"command": "diag.arm-cycle", "args": dict(args)},
                     )
 
                 self.assertEqual(response.status_code, status, response.json())
@@ -1280,14 +1280,14 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         cases = (
             (
-                "diag.rom-enable",
+                "diag.arm-cycle",
                 {"target": "axol"},
                 "does not match the connected Mantis profile",
             ),
             (
-                "diag.rom-enable",
+                "diag.arm-cycle",
                 {"target": "mantis", "left_channel": "can-wrong"},
-                "ROM's left CAN channel override",
+                "Arm cycle's left CAN channel override",
             ),
         )
         for command, args, message in cases:
@@ -1316,7 +1316,7 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
             last_ping=now,
         ).status()
         prepared, error = app_module._prepare_motor_launch_args(
-            "diag.rom-enable", mantis, {}, now=now
+            "diag.arm-cycle", mantis, {}, now=now
         )
         self.assertIsNone(error)
         self.assertEqual(
@@ -1334,7 +1334,7 @@ class SessionReservationApiTest(unittest.IsolatedAsyncioTestCase):
             last_ping=now,
         ).status()
         prepared, error = app_module._prepare_motor_launch_args(
-            "diag.rom-disable", axol, {}, now=now
+            "diag.arm-cycle-release", axol, {}, now=now
         )
         self.assertIsNone(error)
         self.assertTrue(prepared["no_left"])

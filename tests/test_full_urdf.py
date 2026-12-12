@@ -77,6 +77,10 @@ class JellyFullUrdfTest(unittest.TestCase):
     wrist_parts = ("w2", "gripper", "finger_1", "finger_2", "wrist_camera")
     # 14 arms + 8 body + 2 fingers driven, + the lift's and fingers' mimics.
     dofs = 27
+    # Each lift stage's travel (m), and the top of the Axol mount plate above
+    # the floor (m) at lift values, as measured on the robot.
+    lift_stage = 0.336
+    plate_heights: tuple[tuple[float, float], ...] = ((0.0, 1.262), (0.336, 0.590))
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -120,12 +124,12 @@ class JellyFullUrdfTest(unittest.TestCase):
                     )
 
     def test_the_lift_lowers_the_torso(self) -> None:
-        # Two equal stages: 667 mm of travel, so 333.5 mm each. The velocity
+        # Two equal stages: 672 mm of travel, so 336 mm each. The velocity
         # limit is the desk legs' 20 mm/s rating per stage (the firmware runs
         # them at ~16.7 mm/s).
         for name in ("lift", "lift_2"):
             limit = self.sim.joint_map[name].limit
-            self.assertEqual((limit.lower, limit.upper), (0.0, 0.3335))
+            self.assertEqual((limit.lower, limit.upper), (0.0, self.lift_stage))
             self.assertAlmostEqual(limit.velocity, 0.02)
         # The torso lowers twice the lift value.
         self.sim.update_cfg(self.zero)
@@ -133,6 +137,25 @@ class JellyFullUrdfTest(unittest.TestCase):
         self.sim.update_cfg({**self.zero, "lift": 0.2})
         lowered = self.sim.get_transform("root", "jelly")[:3, 3]
         np.testing.assert_allclose(lowered - raised, [0, 0, -0.4], atol=1e-9)
+        # Floor to the top of the Axol mount plate (the top lift section,
+        # link base), measured on a Jelly: 1262 mm fully raised, 590 mm fully
+        # lowered.
+        plate = np.vstack(
+            [
+                trimesh.transform_points(
+                    trimesh.load(
+                        self.path.parent / v.geometry.mesh.filename, force="mesh"
+                    ).vertices,
+                    np.eye(4) if v.origin is None else v.origin,
+                )
+                for v in self.sim.link_map["base"].visuals
+            ]
+        )
+        for lift, height in self.plate_heights:
+            self.sim.update_cfg({**self.zero, "lift": lift})
+            to_floor = self.sim.get_transform("base", "floor")
+            top = trimesh.transform_points(plate, to_floor)[:, 2].max()
+            self.assertAlmostEqual(top, height, delta=0.002, msg=f"lift {lift}")
 
     def test_fingers_open_together(self) -> None:
         # Driving the first finger's joint moves both fingers their full
@@ -273,6 +296,11 @@ class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
     gripper and the head camera."""
 
     jelly = "parcel"
+    # 667 mm of travel, measured on a parcel Jelly at the head camera (see
+    # PARCEL_JELLY_LIFT_SPEC in scripts/build_urdfs.py); the mount plate was
+    # not measured there.
+    lift_stage = 0.3335
+    plate_heights = ()
 
     def test_the_lift_is_jellys(self) -> None:
         for joint in ("lift", "lift_2"):
@@ -282,7 +310,7 @@ class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
 
     def test_a_smaller_base_under_a_lower_torso(self) -> None:
         # The wheels sit 183.5 mm from the base centre along x and y (the
-        # standard Jelly's 215.8 mm), and the torso about 97 mm lower.
+        # standard Jelly's 215.8 mm), and the torso about 10 mm lower.
         self.sim.update_cfg(self.zero)
         for k in range(1, 5):
             wheel = self.sim.get_transform(f"wheel_{k}_link", "jelly")[:3, 3]

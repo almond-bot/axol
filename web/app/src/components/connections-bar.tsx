@@ -3,6 +3,7 @@ import { DEVICE_ICONS } from "@/lib/device-icons"
 import { deviceErrorText } from "@/lib/hardware-status"
 import { useCallback, useState, type ReactNode } from "react"
 import type { ConnState } from "@/components/setup-dialog"
+import { BatteryPacksRow } from "@/components/battery-packs"
 import { BatteryIndicator, WheelGrid } from "@/components/jelly-status"
 import { InstallFromFile } from "@/components/install-from-file"
 import { SoftwareChannel } from "@/components/software-channel"
@@ -11,6 +12,7 @@ import {
   jellyBattery,
   jellyDeviceView,
   liftSummaryText,
+  packsBattery,
   STATUS_DOT_CLASS,
   type StatusDot,
 } from "@/lib/jelly-view"
@@ -19,6 +21,7 @@ import {
   JELLY_DEVICES,
   restartHost,
   shutdownHost,
+  type BatteryPacksStatus,
   type CanDeviceInventory,
   type CanProfileInventory,
   type HardwareProfile,
@@ -227,6 +230,8 @@ export function ConnectionsBar({
   canDevices,
   onJellyConnect,
   onJellyDisconnect,
+  batteryPacks,
+  onBatteryPacks,
   selectedProfile,
   onSelectProfile,
   selectDisabled = false,
@@ -273,6 +278,10 @@ export function ConnectionsBar({
   canDevices?: CanDeviceInventory | null
   onJellyConnect?: (device: JellyDevice) => void
   onJellyDisconnect?: (device: JellyDevice) => void
+  /** Jelly's battery packs over Bluetooth (null until fetched or on an older host). */
+  batteryPacks?: BatteryPacksStatus | null
+  /** A battery-pack action returned a fresh status. */
+  onBatteryPacks?: (status: BatteryPacksStatus) => void
   /** The system-wide device selection, marked on its tile. */
   selectedProfile?: HardwareProfile
   /** Switches the system-wide device selection (offered on the other tile). */
@@ -487,7 +496,8 @@ export function ConnectionsBar({
         : jellyViews.some((v) => v.label === "Detected")
           ? "Detected"
           : "Disconnected"
-  const battery = jellySupported ? jellyBattery(jelly) : null
+  // The packs' own BMS when paired and read; else the lift board's estimate.
+  const battery = packsBattery(batteryPacks) ?? (jellySupported ? jellyBattery(jelly) : null)
   const jellyParts = JELLY_DEVICES.map((device, i) => ({ device, view: jellyViews[i] }))
   const jellyLiveParts = jellyParts.filter(
     (p) => p.view.state === "connected" || p.view.state === "busy"
@@ -662,7 +672,16 @@ export function ConnectionsBar({
         }
       >
         {jellySupported ? (
-          <div className="flex flex-col gap-2">{JELLY_DEVICES.map(jellyRow)}</div>
+          <div className="flex flex-col gap-2">
+            {JELLY_DEVICES.map(jellyRow)}
+            {batteryPacks && online && (
+              <BatteryPacksRow
+                status={batteryPacks}
+                opRunning={opRunning}
+                onStatus={(status) => onBatteryPacks?.(status)}
+              />
+            )}
+          </div>
         ) : undefined}
       </DeviceCard>
 

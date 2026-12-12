@@ -84,6 +84,9 @@ from .types import MotorStatus
 # against its own slower cadence.
 _CONTROL_TARGET_HZ = 240.0
 _TIMING_WINDOW_S = 1.0
+# MIT feedback this recent means the joint's torque and speed already come
+# from the motion stream, so a 0x9C status reply only updates temperature.
+_MIT_FRESH_S = 0.1
 
 
 @dataclass
@@ -131,6 +134,8 @@ class _MyActuatorDecoder:
         self.p_max = _MA_P_MAX_LEGACY
         self.t_max = _MA_T_MAX_LEGACY
         self.synced = False
+        # Newest MIT feedback frame (see on_standard_reply).
+        self.mit_ts = 0.0
 
     def set_ranges(self, p_max: float, t_max: float) -> None:
         self.p_max = p_max
@@ -154,6 +159,7 @@ class _MyActuatorDecoder:
     def on_motion_feedback(self, data: bytes, ts: float) -> None:
         """MIT feedback on 0x500+id: fixed-point position/velocity/torque."""
         self.obs.note_feedback(ts)
+        self.mit_ts = ts
         pos_int = (data[1] << 8) | data[2]
         vel_int = (data[3] << 4) | (data[4] >> 4)
         torq_int = ((data[4] & 0x0F) << 8) | data[5]
@@ -173,10 +179,15 @@ class _MyActuatorDecoder:
             # 0x9C and the 0xA2/0xA4 control replies share one layout:
             # [cmd, temp °C, current 0.01A ×2, speed dps ×2, encoder ×2].
             self.obs.temperature = float(struct.unpack_from("b", data, 1)[0])
+            self.obs.slow_ts = ts
+            if cmd == _MA_MOTOR_STATUS_2 and ts - self.mit_ts < _MIT_FRESH_S:
+                # The realtime core's temperature reads during MIT control:
+                # the MIT feedback already carries this joint's torque and
+                # speed, so keep only the temperature from this reply.
+                return
             self.obs.torque = struct.unpack_from("<h", data, 2)[0] * 0.01 * self.kt
             self.obs.velocity = struct.unpack_from("<h", data, 4)[0] * (math.pi / 180.0)
             self.obs.fast_ts = ts
-            self.obs.slow_ts = ts
             if cmd in (_MA_VELOCITY_CONTROL, _MA_POS_CONTROL):
                 self.obs.note_feedback(ts)
         elif cmd == _MA_READ_STATUS1:  # 0x9A: voltage + error bitmask

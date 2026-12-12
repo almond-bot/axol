@@ -141,7 +141,7 @@ The pose source works like this:
 
 ## Starting and stopping
 
-**Starting needs the arms near zero.** On Axol, collect-data refuses to start while `shoulder_1`, `shoulder_2` or `elbow` is more than 25° from zero, the arms' natural resting pose. It names each joint that is out. Move them back by hand, for example under [`axol gravity-comp`](/cli/gravity-comp), and start again. The first move then goes through zero on its way to the rest pose. See [Starting needs the arms near zero](/operations/teleop).
+**Starting needs the arms near zero.** On Axol, collect-data refuses to start while `shoulder_1`, `shoulder_2` or `elbow` is more than 25° from zero, the arms' natural resting pose. It names each joint that is out. The motors stay on and hold the arms. Guide them back by hand under [`axol gravity-comp`](/cli/gravity-comp), then start again. The first move then goes through zero on its way to the rest pose. See [Starting needs the arms near zero](/operations/teleop).
 
 **Stopping parks the arms.** When you end a session with `Ctrl+C` or **Stop** in the control panel:
 
@@ -149,7 +149,11 @@ The pose source works like this:
 2. With `--teleop_config.vr_teleop_config.park_to_zero` (the default), they continue to the all-zero pose, hanging straight down, holding their grasp.
 3. The motors turn off.
 
-The return to rest has 6 s and the move to zero has 10 s. If a move runs out of time or hits something, the motors turn off where the arms are. A second `Ctrl+C` stops the park, and the motors still turn off. Set `park_to_zero` to `false` to stop at the rest pose.
+The return to rest has 6 s and the move to zero has 10 s. Set `park_to_zero` to `false` to stop at the rest pose.
+
+If a move runs out of time or hits something, the arms hold where they stopped and the motors stay on. A second `Ctrl+C` stops the park the same way. To lower the arms, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand.
+
+In the control panel, **Stop** asks what the arms should do when they are not at rest: **Go to rest**, **Hold position** or **Gravity comp**. See [Stopping](/operations/teleop#stopping). The choice doesn't change what happens to an episode in progress. With **Gravity comp**, gravity compensation starts once the session finishes saving, and the motors hold the arms until then.
 
 The park is skipped on Mantis, when a contact hold has left the arms limp, when the IK process has stopped, or when the CAN bus has stopped reporting positions.
 

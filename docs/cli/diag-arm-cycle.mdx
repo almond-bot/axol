@@ -1,0 +1,87 @@
+---
+title: "diag.arm-cycle"
+description: "Run the arm cycle: a range-of-motion soak test that sweeps every joint."
+---
+
+Enables the motors, moves to home, then sweeps every joint through its range of motion in a loop. It runs for 1 hour by default. In the control panel this test is called **Arm cycle**. `wrist_2` and `wrist_3` stop 5° short of each limit, so their motors are never driven into the ends of travel. Every other joint sweeps to its full limit.
+
+The command first asks you to clamp each gripper onto an item, and the grippers hold it for the whole test. This happens whatever joints you select, as long as the arm has a gripper. When the time is up, the sweep in progress finishes first. When the test finishes, or when you press Ctrl-C, the robot returns home with the item still gripped and the motors still enabled. Run [`diag.arm-cycle-release`](/cli/diag-arm-cycle-release) afterwards to release the item and power down.
+
+The arms run on the same controller as [`teleop`](/cli/teleop), so the test exercises the controller Axol ships with. Joint positions and torques are saved to a CSV under `~/.almond/diagnostics/captures` five times a second. You can chart the run in the [diagnostics dashboard](/guides/diagnostics-dashboard)'s run history.
+
+With `--target mantis`, the test cycles only the two Mantis grippers, ID 8 on `can_mantis_l` and `can_mantis_r`. The arm-joint and grip steps don't apply.
+
+```bash
+axol diag.arm-cycle
+axol diag.arm-cycle --duration 120                      # two hours
+axol diag.arm-cycle --duration 0                        # until Ctrl-C
+axol diag.arm-cycle --no-right                          # left arm only
+axol diag.arm-cycle --joints wrist_1,wrist_2,wrist_3    # sweep only these joints
+axol diag.arm-cycle --web-prompts                       # dashboard-driven prompts
+axol diag.arm-cycle --no-capture                        # skip the telemetry CSV
+axol diag.arm-cycle --no-camera-check                   # don't stream the cameras
+axol diag.arm-cycle --payload-kg 3                      # each gripper holds a 3 kg item
+axol diag.arm-cycle --no-right --left-channel can0      # one arm on a non-hub CAN adapter
+axol diag.arm-cycle --target mantis                     # both Mantis grippers
+```
+
+| Flag | Description |
+|---|---|
+| `--duration MINUTES` | How long to run (default: 60). `0` runs until you stop it. |
+| `--joints LIST` | Comma-separated joints to sweep. Every other joint holds home. |
+| `--payload-kg KG` | Mass of the item each gripper holds (default: 2). See below. |
+| `--target axol\|mantis` | What to test (default: `axol`) |
+| `--no-left` / `--no-right` | Leave out one arm |
+| `--left-channel IFACE` / `--right-channel IFACE` | CAN interface for each side (default: set by `--target`). With a single-channel adapter, combine an override with `--no-left` or `--no-right`. |
+| `--web-prompts` | Show each hands-on gripper step as a **Continue** button in the dashboard instead of a terminal prompt. The dashboard sets this for you. |
+| `--no-capture` | Don't save the telemetry CSV |
+| `--no-camera-check` | Don't stream the cameras during the test. See below. |
+
+## Camera check
+
+The test also checks the cameras while the arms move. A camera cable that is pinched or pulled at a wrist can drop the camera at some poses only, and a check on a still robot doesn't catch that.
+
+1. Before the arms move, the test restarts the camera service and finds every connected camera.
+2. It streams all of them at 1920x1200 and 60 fps for the whole test.
+3. When a camera stops sending frames for 10 seconds, the test restarts the camera service and starts the stream again. The arms keep moving.
+
+When the test ends, it prints a camera report. This happens when the time is up, when you press **Stop** or Ctrl-C, and when the test stops on an error. The report lists:
+
+- each camera's frame count and lowest frame rate,
+- each time the stream stopped, which camera stopped first, which joint was sweeping, and how long the camera took to come back,
+- 2-second windows below 54 fps,
+- camera errors from the kernel log, such as `GAIN control error` or a camera IMU `I/O error`.
+
+The report is also saved as `cameras_<time>.txt` under `~/.almond/diagnostics/captures`. If no cameras are found, or the camera software isn't installed, the test runs without the check and prints why. The message names the install command to run, such as [`axol gst.install`](/cli/gst-install). While the test runs, the control panel's camera preview and camera detection wait until it ends.
+
+If a camera stops at the same sweep in every cycle, check that arm's camera cable at that joint. The 5-second [`diag.zed-cable`](/cli/diag-zed-cable) check tests one camera on a still robot.
+
+## Testing part of an arm
+
+With `--joints`, the command first checks which motors answer on each bus.
+
+- Every selected joint must answer, or the run fails and names the missing joint.
+- A joint you didn't select that doesn't answer is treated as absent and left out. This lets a partly built arm on the bench run, for example `--joints wrist_2,wrist_3,gripper`.
+- Every motor that answers is enabled and held, and the skipped joints are printed at the start. Make sure they really aren't attached, because an unpowered motor looks the same as a missing one.
+
+A full-robot run still needs every motor. Every arm whose gripper answers runs the grip step, whatever joints you select.
+
+When arm joints are missing, the arm isn't on the robot, so the command drives it with soft gains and turns off gravity, friction, inertia and host damping. These are all set up for a full arm mounted on the robot, and the normal gains vibrate on a wrist clamped to a bench. The command prints `Partial arm — bench gains` when this applies. A fully built arm with only some joints selected keeps the normal gains, and so does a mounted arm whose gripper doesn't answer.
+
+## Payload
+
+`--payload-kg` is the mass of the item each gripper holds. It is added to the gravity model as each gripper closes, so the arms carry the item without sagging.
+
+An item heavier than the setting makes the shoulders sag and buzz when the arm is held out. Set it to the item's real mass, or `0` for none. The dashboard shows it as **Payload kg per gripper**. A partial arm on the bench still grips the item, but its mass is not added because gravity is off.
+
+## Grip
+
+Each gripper clamps the item with a light, fixed force and holds it for the whole test. The force stays low so the gripper motors don't overheat over a long run. The test uses the gripper type set in **Robot → Gripper** in the control panel.
+
+The test watches each gripper while it holds the item. If a gripper's torque drops and stays low, that gripper has let go, most likely because its motor overheated. The test then:
+
+- stops sweeping and returns the arms home,
+- keeps the motors enabled, so the other gripper keeps holding its item,
+- exits with an error that names the gripper.
+
+Let the gripper cool, then run [`diag.arm-cycle-release`](/cli/diag-arm-cycle-release) to release the items. A gripper that closed on nothing holds almost no torque, so the test can't watch it and prints a note at the start.

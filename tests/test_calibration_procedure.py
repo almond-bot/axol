@@ -140,7 +140,7 @@ class HeadProgressTest(unittest.TestCase):
         from almond_axol.camera_calibration.robot import head_enough, head_progress
 
         # Everything but the image's top-right quarter (the robot's right,
-        # farther out) and one bottom-left cell.
+        # so the operator's left, and higher) and one bottom-left cell.
         cells = {(u, v) for u in range(4) for v in range(4)}
         cells -= {(2, 0), (3, 0), (2, 1), (3, 1), (0, 3)}
         covs = [self._cov(cells)]
@@ -148,8 +148,7 @@ class HeadProgressTest(unittest.TestCase):
         self.assertEqual(
             text,
             "Head camera: 24 of 24 spots. Tilt it toward the camera from 2 more "
-            "sides. Hold it farther out on the robot's right and closer in on "
-            "the robot's left.",
+            "sides. Hold it higher on your left and lower on your right.",
         )
         self.assertFalse(head_enough(24, 24, 2, covs))
 
@@ -166,6 +165,72 @@ class HeadProgressTest(unittest.TestCase):
         short = self._cov({(0, 0), (3, 3)})
         self.assertFalse(head_enough(24, 24, 4, [full, short]))
         self.assertIn("Hold it", head_progress(24, 24, 4, [full, short]))
+
+    def test_two_quarters_on_one_side_read_as_one_place(self) -> None:
+        from almond_axol.camera_calibration.robot import head_progress
+
+        # Only the image's left half (the operator's right) is seen.
+        covs = [self._cov({(u, v) for u in range(2) for v in range(4)})]
+        self.assertTrue(
+            head_progress(14, 14, 4, covs).endswith(
+                "Hold it higher and lower on your left."
+            )
+        )
+
+    def test_the_spot_count_stops_at_what_is_wanted(self) -> None:
+        from almond_axol.camera_calibration.robot import head_progress
+
+        short = self._cov({(0, 0), (3, 3)})
+        text = head_progress(21, 14, 4, [short])
+        self.assertTrue(text.startswith("Head camera: 14 of 14 spots."), text)
+
+
+class HeadGuideTest(unittest.TestCase):
+    """What the control panel draws for the head camera step."""
+
+    def test_counts_each_cell_by_the_eyes_that_saw_it(self) -> None:
+        from almond_axol.camera_calibration.robot import head_guide
+
+        left, right = Coverage(1920, 1200), Coverage(1920, 1200)
+        left.cells.update({(0, 0), (1, 0), (3, 3)})
+        right.cells.update({(0, 0)})
+        board = [[0.1, 0.1], [0.4, 0.1], [0.4, 0.3]]
+        guide = head_guide(21, 14, 5, [left, right], board)
+        self.assertEqual(guide["kind"], "head")
+        self.assertEqual(guide["aspect"], 1.6)
+        self.assertEqual(guide["eyes"], 2)
+        # Rows top to bottom, columns left to right in the image.
+        self.assertEqual(guide["cells"][0], [2, 1, 0, 0])
+        self.assertEqual(guide["cells"][3], [0, 0, 0, 1])
+        self.assertEqual(guide["board"], board)
+        self.assertEqual(guide["spots"], [14, 14])
+        self.assertEqual(guide["tilts"], [4, 4])
+        # Both eyes are short: the quarters with the most cells missing.
+        self.assertEqual(len(guide["targets"]), 2)
+        for target in guide["targets"]:
+            self.assertIn(target, [[1, 0], [0, 1], [1, 1], [0, 0]])
+
+    def test_no_targets_once_every_eye_is_covered(self) -> None:
+        from almond_axol.camera_calibration.robot import head_guide
+
+        full = Coverage(1920, 1200)
+        full.cells.update({(u, v) for u in range(4) for v in range(4)})
+        guide = head_guide(3, 14, 1, [full], None)
+        self.assertEqual(guide["targets"], [])
+        self.assertIsNone(guide["board"])
+
+    def test_the_board_outline_is_in_image_fractions(self) -> None:
+        from almond_axol.camera_calibration.robot import board_outline
+
+        # A grid of corners: its outline is the four outer corners.
+        u, v = np.meshgrid(np.linspace(480, 960, 9), np.linspace(300, 600, 6))
+        pixels = np.stack([u.ravel(), v.ravel()], axis=1)
+        outline = board_outline(pixels, 1920, 1200)
+        self.assertEqual(
+            sorted(map(tuple, outline)),
+            [(0.25, 0.25), (0.25, 0.5), (0.5, 0.25), (0.5, 0.5)],
+        )
+        self.assertEqual(board_outline(pixels[:2], 1920, 1200), [])
 
 
 class PackageTest(unittest.TestCase):
@@ -241,6 +306,16 @@ class ProcedureTest(unittest.TestCase):
         }
         cls.rng = np.random.default_rng(3)
         cls.offset_recording = cls._recording(cls.offsets)
+
+    def test_wrist_views_keep_shoulder_2_off_the_top(self) -> None:
+        from almond_axol.camera_calibration.poses import MAX_SHOULDER_2_RAD
+
+        for key in ("left_wrist", "right_wrist"):
+            frames = self.recording.frames[key]
+            self.assertTrue(frames)
+            for frame in frames:
+                s2 = next(v for n, v in frame.joints.items() if n.endswith("s2_0"))
+                self.assertLessEqual(abs(s2), MAX_SHOULDER_2_RAD)
 
     @classmethod
     def _detect(
@@ -483,6 +558,44 @@ class ProcedureTest(unittest.TestCase):
         self.assertLess(cross["cross_p95_px"], 0.05)
         self.assertLess(cross["epipolar_p95_px"], 0.05)
 
+    def test_the_head_eye_to_eye_transform_is_fitted_from_the_views(self) -> None:
+        from scipy.spatial.transform import Rotation
+
+        from almond_axol.camera_calibration.checks import fit_stereo, stereo_change
+
+        # Started 3 mm and 0.5 degrees off, the fit finds the true transform.
+        off = _pose(
+            Rotation.from_euler("y", 0.5, degrees=True).as_matrix(), [0.003, 0, 0]
+        )
+        fitted = fit_stereo(self.recording, self.board, self.stereo @ off)
+        assert fitted is not None
+        d = stereo_change(self.stereo, fitted)
+        self.assertLess(d["translation_mm"], 0.05)
+        self.assertLess(d["rotation_deg"], 0.01)
+        self.assertLess(d["baseline_change_pct"], 0.1)
+
+    def test_a_view_without_joint_readings_doesnt_break_the_placements(
+        self,
+    ) -> None:
+        import dataclasses
+
+        from almond_axol.camera_calibration.checks import Rig, placements
+
+        rig = Rig(self.tree, self.truth, self.stereo)
+        want = placements(rig, self.recording, self.board)
+        frames = {k: list(v) for k, v in self.recording.frames.items()}
+        good = frames["right_wrist"][0]
+        frames["right_wrist"].append(
+            dataclasses.replace(
+                good, joints={n: float("nan") for n in good.joints}, stamp_ns=10_000
+            )
+        )
+        recording = dataclasses.replace(self.recording, frames=frames)
+        got = placements(rig, recording, self.board)
+        self.assertEqual(set(got), set(want))
+        for placement, pose in got.items():
+            np.testing.assert_allclose(pose, want[placement], atol=1e-6)
+
     def test_a_wrong_mount_shows_in_the_errors(self) -> None:
         from almond_axol.camera_calibration.checks import Rig, camera_errors, placements
 
@@ -579,15 +692,25 @@ class ProcedureTest(unittest.TestCase):
 
 
 class JudgeTest(unittest.TestCase):
-    def test_arm_accuracy_is_reported_by_default(self) -> None:
+    def test_arm_accuracy_is_judged_at_10_mm_and_5_deg_by_default(self) -> None:
+        from almond_axol.camera_calibration.checks import ProcedureLimits
+
+        limits = ProcedureLimits()
+        self.assertEqual(limits.arm_translation_rmse_mm, 10.0)
+        self.assertEqual(limits.arm_rotation_rmse_deg, 5.0)
+
+    def test_arm_accuracy_without_limits_is_reported(self) -> None:
         from almond_axol.camera_calibration.checks import (
             ProcedureLimits,
             arm_accuracy_report,
             arm_stats,
         )
 
+        unjudged = ProcedureLimits(
+            arm_translation_rmse_mm=None, arm_rotation_rmse_deg=None
+        )
         checks, block = arm_accuracy_report(
-            ProcedureLimits(),
+            unjudged,
             {
                 "left": arm_stats("left_tcp", [2.0] * 12, [0.4] * 12),
                 "right": arm_stats("right_tcp", [40.0] * 3, [9.0] * 3),
@@ -600,7 +723,11 @@ class JudgeTest(unittest.TestCase):
         self.assertIsNone(block["limits"]["translation_rmse_mm"])
         self.assertAlmostEqual(block["results"]["right"]["translation_rmse_mm"], 40.0)
         # Nothing measured and nothing to judge: no result.
-        self.assertEqual(arm_accuracy_report(ProcedureLimits(), {})[1]["result"], "")
+        self.assertEqual(arm_accuracy_report(unjudged, {})[1]["result"], "")
+        # A set limit with no arm measured fails.
+        self.assertEqual(
+            arm_accuracy_report(ProcedureLimits(), {})[1]["result"], "FAIL"
+        )
 
     def test_the_arm_accuracy_limits(self) -> None:
         from almond_axol.camera_calibration.checks import (
@@ -634,7 +761,7 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(len(checks), 4)
         # A limit on one error judges that one only.
         checks, block = arm_accuracy_report(
-            ProcedureLimits(arm_translation_rmse_mm=10.0),
+            ProcedureLimits(arm_translation_rmse_mm=10.0, arm_rotation_rmse_deg=None),
             {"left": arm_stats("left_tcp", [2.0] * 12, [9.0] * 12)},
         )
         self.assertEqual([c.passed for c in checks], [True, None])
@@ -689,10 +816,31 @@ class JudgeTest(unittest.TestCase):
         )
         failed = {(c.name, c.camera) for c in bad.checks if c.passed is False}
         self.assertIn(("reprojection median", "head_left"), failed)
-        # The wrist cameras, seen through the arm joints, have wider limits.
+        # The wrist cameras, seen through the arm joints, are reported.
         self.assertNotIn(("reprojection median", "left_wrist"), failed)
+        wrist_checks = {c.name: c for c in bad.checks if c.camera == "left_wrist"}
+        self.assertIsNone(wrist_checks["reprojection median"].passed)
+        self.assertIsNone(wrist_checks["reprojection p95"].passed)
+        # So is each mount's repeatability, unless its limits are set.
+        self.assertNotIn(("repeatability: translation", "head camera"), failed)
+        strict = judge(
+            ProcedureLimits(repeat_deg=0.5, repeat_mm=2.5),
+            errors_b={c: good for c in cameras},
+            counts_a={c: views for c in cameras},
+            counts_b={c: views for c in cameras},
+            cross_a=pair,
+            cross_b=pair,
+            mounts_a=mounts,
+            mounts_b={"head": _pose(np.eye(3), [0.004, 0, 0])},
+            cad=mounts,
+            cameras=cameras,
+        )
+        self.assertIn(
+            ("repeatability: translation", "head camera"),
+            {(c.name, c.camera) for c in strict.checks if c.passed is False},
+        )
         wrist = judge(
-            ProcedureLimits(),
+            ProcedureLimits(wrist_median_px=2.0, wrist_p95_px=6.0),
             errors_b={
                 "left_wrist": {
                     **good,
@@ -744,8 +892,118 @@ class JudgeTest(unittest.TestCase):
         self.assertFalse(checks["joint offset: elbow"].passed)
         self.assertEqual(checks["joint offset: elbow"].value, "+6.00 deg")
         self.assertIn(("distinct poses A / B", "left_wrist"), failed)
-        self.assertIn(("repeatability: translation", "head pair"), failed)
         self.assertFalse(bad.passed)
+
+    def test_the_head_pair_repeatability(self) -> None:
+        from almond_axol.camera_calibration.checks import ProcedureLimits, judge
+
+        pair = {"simultaneous_views": 12, "cross_median_px": 0.4, "cross_p95_px": 1.2}
+        mounts = {"head": np.eye(4)}
+        factory = _pose(np.eye(3), [0.05, 0, 0])
+
+        def head_pair(stereo: dict) -> dict:
+            outcome = judge(
+                ProcedureLimits(),
+                errors_b={},
+                counts_a={},
+                counts_b={},
+                cross_a=pair,
+                cross_b=pair,
+                mounts_a=mounts,
+                mounts_b=mounts,
+                cad=mounts,
+                cameras=[],
+                stereo=stereo,
+            )
+            return {c.name: c for c in outcome.checks if c.camera == "head pair"}
+
+        close = head_pair(
+            {
+                "factory": factory,
+                "A": _pose(np.eye(3), [0.0499, 0, 0]),
+                "B": _pose(np.eye(3), [0.0500, 0, 0]),
+            }
+        )
+        for name in ("rotation", "translation", "baseline"):
+            self.assertTrue(close[f"repeatability: {name}"].passed, name)
+        self.assertEqual(
+            close["repeatability: baseline"].value,
+            "0.20% (49.90 mm in A, 50.00 mm in B)",
+        )
+        self.assertIsNone(close["fitted on A against the factory value"].passed)
+        apart = head_pair(
+            {
+                "factory": factory,
+                "A": _pose(np.eye(3), [0.050, 0, 0]),
+                "B": _pose(np.eye(3), [0.053, 0, 0]),
+            }
+        )
+        self.assertFalse(apart["repeatability: translation"].passed)
+        self.assertFalse(apart["repeatability: baseline"].passed)
+        unfitted = head_pair({"factory": factory, "A": factory, "B": None})
+        self.assertFalse(unfitted["repeatability"].passed)
+        self.assertIn("on B", unfitted["repeatability"].value)
+
+    def test_the_head_is_judged_on_its_hand_held_views(self) -> None:
+        from almond_axol.camera_calibration.checks import ProcedureLimits, judge
+
+        def stats(median: float, p95: float, views: int) -> dict:
+            return {
+                "median_px": median,
+                "p95_px": p95,
+                "within_3px": 1.0,
+                "edge_p95_px": 1.0,
+                "edge_corners": 50,
+                "rms_px": median,
+                "views": views,
+            }
+
+        # Clean hand-held views, and table views that carry the arms' error.
+        errors = {
+            "head_left": {
+                **stats(0.4, 2.4, 200),
+                "by_phase": {
+                    "head": stats(0.3, 0.7, 160),
+                    "table": stats(1.2, 3.5, 40),
+                },
+            }
+        }
+        views = {
+            "distinct_poses": 22,
+            "tilted_views": 6,
+            "coverage_cells": 14,
+            "quadrants": 4,
+        }
+        pair = {"simultaneous_views": 12, "cross_median_px": 0.4, "cross_p95_px": 1.2}
+        mounts = {"head": np.eye(4)}
+
+        def head_checks(limits: ProcedureLimits) -> dict:
+            outcome = judge(
+                limits,
+                errors_b=errors,
+                counts_a={"head_left": views},
+                counts_b={"head_left": views},
+                cross_a=pair,
+                cross_b=pair,
+                mounts_a=mounts,
+                mounts_b=mounts,
+                cad=mounts,
+                cameras=["head_left"],
+            )
+            return {c.name: c for c in outcome.checks if c.camera == "head_left"}
+
+        checks = head_checks(ProcedureLimits())
+        self.assertTrue(checks["reprojection p95"].passed)
+        self.assertEqual(
+            checks["reprojection p95"].value, "0.700 px (160 hand-held views)"
+        )
+        table = checks["reprojection on the table, through the arms"]
+        self.assertIsNone(table.passed)
+        self.assertEqual(table.value, "median 1.200 px, p95 3.500 px (40 views)")
+        # head_table_views judges every view, the table views included.
+        checks = head_checks(ProcedureLimits(head_table_views=True))
+        self.assertFalse(checks["reprojection p95"].passed)
+        self.assertNotIn("reprojection on the table, through the arms", checks)
 
     def test_the_factory_intrinsics_check(self) -> None:
         import json
@@ -1039,3 +1297,138 @@ class RobotSessionTest(unittest.TestCase):
         self.assertTrue(
             any(m.startswith("Head camera:") and "Hold it" in m for m in said)
         )
+
+
+class FailedCalibrationSaveTest(unittest.TestCase):
+    """A failed run always saves its file, and says when it replaced a pass."""
+
+    def _write(
+        self, path: Path, status: str, serial: str, at: datetime, due: str = ""
+    ) -> None:
+        from almond_axol.camera_calibration.file import (
+            document,
+            transform_entry,
+            utc_text,
+            write,
+        )
+
+        write(
+            document(
+                robot_serial=serial,
+                calibration_id=f"{serial}-old",
+                calibrated_at=utc_text(at),
+                status=status,
+                due_at=due,
+                transforms=[
+                    transform_entry("root", "head_camera_left_optical", np.eye(4))
+                ],
+            ),
+            path,
+        )
+
+    def test_saved_pass(self) -> None:
+        from almond_axol.camera_calibration.procedure import _saved_pass
+
+        now = datetime.now(UTC)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "camera_calibration.json"
+            # No file, or a broken one: nothing passing is replaced.
+            self.assertIsNone(_saved_pass(path, "AB"))
+            path.write_text("not json")
+            self.assertIsNone(_saved_pass(path, "AB"))
+            # A usable pass for this robot is named.
+            self._write(path, "pass", "AB", now)
+            self.assertEqual(_saved_pass(path, "AB"), "AB-old")
+            # A pass for another robot, or an expired one, isn't.
+            self.assertIsNone(_saved_pass(path, "CD"))
+            self._write(
+                path,
+                "pass",
+                "AB",
+                datetime(2020, 1, 1, tzinfo=UTC),
+                due="2020-02-01T00:00:00Z",
+            )
+            self.assertIsNone(_saved_pass(path, "AB"))
+            # Nor is a saved failure.
+            self._write(path, "fail", "AB", now)
+            self.assertIsNone(_saved_pass(path, "AB"))
+
+    def test_report_says_what_was_saved(self) -> None:
+        from almond_axol.camera_calibration.checks import Outcome
+        from almond_axol.camera_calibration.procedure import SessionResult, report
+
+        def text(**kw) -> str:
+            base = dict(
+                passed=False,
+                calibration_id="AB-1",
+                package=Path("/pkg"),
+                outcome=Outcome(),
+                mounts={},
+                file=None,
+            )
+            return "\n".join(report(SessionResult(**{**base, **kw})))
+
+        failed = text(file=Path("/c.json"))
+        self.assertIn("Saved the failed calibration", failed)
+        self.assertIn("Allow failed camera calibration", failed)
+        self.assertNotIn("replaces", failed)
+        replaced = text(file=Path("/c.json"), replaced="AB-old")
+        self.assertIn("It replaces the passing calibration AB-old", replaced)
+        self.assertIn("Saved the calibration", text(passed=True, file=Path("/c.json")))
+
+
+class WristViewStillnessTest(unittest.TestCase):
+    """A view counts only when the board holds still in the frames around it,
+    and a pose over the top of the shoulder is never planned."""
+
+    def test_steady(self) -> None:
+        from almond_axol.camera_calibration.recording import _steady
+
+        ids = np.arange(20)
+        px = np.stack([np.arange(20.0) * 10, np.arange(20.0) * 5], axis=1)
+        here = Detection(ids, px)
+        same = Detection(ids, px + 0.2)
+        moved = Detection(ids, px + 2.0)
+        self.assertTrue(_steady(here, [same, same]))
+        self.assertTrue(_steady(here, [None, same]))
+        self.assertFalse(_steady(here, [same, moved]))
+        self.assertFalse(_steady(here, [None, None]))
+
+    def test_over_the_top_poses_left_out(self) -> None:
+        from almond_axol.camera_calibration.poses import wrist_poses
+
+        names = [f"right_{j}" for j in ("s1_0", "s2_0", "s3_0", "e1_0", "e2_0")]
+        names += ["right_w1_0", "right_w2_0"]
+
+        class Kin:
+            joints = {"right": names}
+            limits = {"right": np.array([[-np.pi, np.pi]] * 7)}
+            tool = np.eye(4)
+            solved = 0
+
+            def solve(self, side, target, seed, iterations):
+                self.solved += 1
+                return {n: (2.8 if n.endswith("s2_0") else 0.1) for n in names}, 0.0
+
+            def tcp(self, side, q):
+                raise AssertionError("an over-the-top pose got past the check")
+
+        kin = Kin()
+        board = np.eye(4)
+        found = wrist_poses(
+            kin,
+            "right",
+            board_in_root=board,
+            board_size=Board().size_m,
+            points=Board().points,
+            lens=_lens(True),
+            camera_in_gripper=np.eye(4),
+            table_z=0.0,
+            seed={n: 0.0 for n in names},
+            count=3,
+            rng=np.random.default_rng(1),
+            tries=6,
+            limit_pad=0.0,
+        )
+        self.assertEqual(found, [])
+        self.assertEqual(kin.solved, 6)

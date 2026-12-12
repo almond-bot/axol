@@ -49,9 +49,12 @@ class _FakeArm:
 class _FakeRobot:
     """Stands in for the Axol hardware driver at the CAN boundary.
 
-    Records what teardown commanded (``commands``, ``gravity_cycles``) and can
-    play the failure modes the park has to survive: a bus that never answers a
-    position read, and a bus that refuses commands.
+    Records what teardown commanded (``commands``, ``gravity_cycles``) and
+    how it let go (``disabled``: motors off; ``released``: buses closed with
+    the motors still holding), and can play the failure modes the park has
+    to survive: a bus that never answers a position read, and a bus that
+    refuses commands. The arms track every command exactly, so a hold at
+    the measured pose is a hold at the last commanded one.
     """
 
     def __init__(
@@ -67,6 +70,7 @@ class _FakeRobot:
         self.commands: list[np.ndarray] = []
         self.gravity_cycles = 0
         self.disabled = False
+        self.released = False
         self._positions_error = positions_error
         self._positions_hang = positions_hang
         self._command_error = command_error
@@ -83,6 +87,8 @@ class _FakeRobot:
         if self._command_error is not None:
             raise self._command_error
         self.commands.append(np.asarray(left, dtype=np.float32))
+        self.left.positions = np.asarray(left, dtype=np.float32).copy()
+        self.right.positions = np.asarray(right, dtype=np.float32).copy()
 
     async def gravity_compensate(self, kd: float = 0.5) -> None:
         self.gravity_cycles += 1
@@ -96,6 +102,9 @@ class _FakeRobot:
 
     async def disable(self) -> None:
         self.disabled = True
+
+    async def disconnect(self) -> None:
+        self.released = True
 
 
 class _FakeIKProcess:
@@ -333,8 +342,13 @@ class ParkTeardownTest(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(outcome, "aborted")
-        self.assertLess(len(robot.commands), 10)
+        hold_steps = round(shutdown._HOLD_SETTLE_S * core.config.frequency)  # noqa: SLF001
+        self.assertLess(len(robot.commands), 10 + hold_steps)
         self.assertFalse(_visited(robot, _REST))
+        # The abort leaves the arms holding where they stopped.
+        np.testing.assert_allclose(
+            robot.commands[-1][:7], robot.commands[-hold_steps - 1][:7], atol=1e-3
+        )
 
     def test_abort_on_sigint_turns_ctrl_c_into_a_flag(self) -> None:
         abort = threading.Event()
@@ -430,9 +444,10 @@ class ParkTeardownTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(teleop_module, "PARK_ZERO_TIMEOUT_S", 5.0),
         ):
             started = time.perf_counter()
-            await session._park_arms()  # noqa: SLF001
+            held = await session._park_arms()  # noqa: SLF001
             elapsed = time.perf_counter() - started
 
+        self.assertTrue(held, "a park stopped on contact must keep the motors on")
         self.assertGreater(len(robot.commands), 0)
         self.assertEqual(robot.gravity_cycles, 0)
         self.assertLess(elapsed, 1.0)
@@ -499,7 +514,10 @@ class ParkTeardownTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(robot.commands, [])
 
-    async def test_a_failing_park_still_torques_the_arms_off(self) -> None:
+    async def test_a_failing_park_keeps_the_motors_on(self) -> None:
+        # A park that raised left the arms wherever they were: turning the
+        # motors off could drop them, so teardown releases the robot with
+        # the motors still holding.
         robot = _FakeRobot(command_error=OSError("CAN write failed"))
         session = self._session(robot)
         _leave_rest(session)
@@ -507,7 +525,133 @@ class ParkTeardownTest(unittest.IsolatedAsyncioTestCase):
         await session.disable()
 
         self.assertEqual(robot.commands, [])
-        self.assertTrue(robot.disabled, "a failed park swallowed the torque-off")
+        self.assertTrue(robot.released, "a failed park did not release the robot")
+        self.assertFalse(robot.disabled, "a failed park turned the motors off")
+
+    async def test_a_finished_park_turns_the_motors_off(self) -> None:
+        robot = _FakeRobot()
+        session = self._session(robot)
+        _leave_rest(session)
+
+        await session.disable()
+
+        np.testing.assert_allclose(robot.commands[-1][:7], 0.0, atol=1e-5)
+        self.assertTrue(robot.disabled)
+        self.assertFalse(robot.released)
+
+    async def test_a_park_stopped_on_contact_keeps_the_arms_up(self) -> None:
+        # A false contact trip on a heavily loaded move (a rest pose with the
+        # shoulders out at 90 degrees) must not turn into a fall: the arms
+        # hold where they stopped, with the motors on.
+        robot = _FakeRobot(residual=100.0)
+        session = self._session(robot)
+        _leave_rest(session)
+
+        with self.assertLogs(teleop_module._logger, level="WARNING") as logs:
+            await session.disable()
+
+        self.assertTrue(robot.released)
+        self.assertFalse(robot.disabled, "the arms were dropped after a contact")
+        self.assertFalse(_visited(robot, 0.0))
+        self.assertTrue(
+            any("motors on" in line and "Gravity comp" in line for line in logs.output),
+            logs.output,
+        )
+
+    async def test_the_hold_after_contact_is_the_measured_pose_and_grasp(self) -> None:
+        # The held command must not keep pressing on toward the abandoned
+        # path, and a gripper that holds something must not let go.
+        robot = _FakeRobot(residual=100.0)
+        session = self._session(robot)
+        _leave_rest(session)
+        core = session._core  # noqa: SLF001
+        core.set_initial_grips(0.3, 0.6)
+        core.seed_filters(robot.left.positions, robot.right.positions)
+        # The planner's path starts somewhere else; the arms are measured here.
+        measured = np.full(8, 0.4, dtype=np.float32)
+
+        def _positions() -> tuple[np.ndarray, np.ndarray]:
+            return measured.copy(), measured.copy()
+
+        outcome = await shutdown.park_arms(
+            core,
+            park_to_zero=True,
+            send_step=session._guard_send_step,  # noqa: SLF001
+            gravity_step=session._guard_gravity_step,  # noqa: SLF001
+            torque_residuals=robot.torque_residuals,
+            reset_command_state=robot.reset_command_state,
+            get_positions=_positions,
+            announce=lambda _msg: None,
+            rest_timeout_s=_TEST_PARK_TIMEOUT_S,
+            zero_timeout_s=_TEST_PARK_TIMEOUT_S,
+        )
+
+        self.assertEqual(outcome, "contact")
+        self.assertTrue(shutdown.park_held(outcome))
+        np.testing.assert_allclose(robot.commands[-1][:7], 0.4, atol=1e-3)
+        grips = {round(float(cmd[7]), 6) for cmd in robot.commands}
+        self.assertEqual(grips, {0.3}, "the hold let go of the grasp")
+        self.assertTrue(core.ik_paused, "the hold left the IK loop dispatching")
+        self.assertFalse(core.is_resetting, "the hold kept a reset playing")
+
+    async def test_a_park_that_raises_still_holds_the_measured_pose(self) -> None:
+        # A leg that raises partway must not leave a point on the abandoned
+        # path as the command the motors keep holding.
+        robot = _FakeRobot()
+        session = self._session(robot)
+        _leave_rest(session)
+        core = session._core  # noqa: SLF001
+        measured = np.full(8, 0.4, dtype=np.float32)
+        calls = 0
+
+        def _residuals() -> tuple[object, object]:
+            nonlocal calls
+            calls += 1
+            if calls > 3:
+                raise RuntimeError("bus read failed")
+            return robot.torque_residuals()
+
+        with self.assertRaises(RuntimeError):
+            await shutdown.park_arms(
+                core,
+                park_to_zero=True,
+                send_step=session._guard_send_step,  # noqa: SLF001
+                gravity_step=session._guard_gravity_step,  # noqa: SLF001
+                torque_residuals=_residuals,
+                reset_command_state=robot.reset_command_state,
+                get_positions=lambda: (measured.copy(), measured.copy()),
+                announce=lambda _msg: None,
+                rest_timeout_s=_TEST_PARK_TIMEOUT_S,
+                zero_timeout_s=_TEST_PARK_TIMEOUT_S,
+            )
+
+        self.assertGreater(calls, 3, "the park never reached the failing read")
+        np.testing.assert_allclose(robot.commands[-1][:7], 0.4, atol=1e-3)
+
+    async def test_a_refused_zero_plan_keeps_the_motors_on(self) -> None:
+        robot = _FakeRobot()
+        session = self._session(robot, pipe=_FakeIKPipe(honour_goal=False))
+        _leave_rest(session)
+
+        await session.disable()
+
+        np.testing.assert_allclose(robot.commands[-1][:7], _REST, atol=1e-3)
+        self.assertTrue(robot.released)
+        self.assertFalse(robot.disabled)
+
+    async def test_a_skipped_park_still_turns_the_motors_off(self) -> None:
+        # Arms limp in a contact hold are in the operator's hands: the park
+        # is skipped and the motors turn off as before.
+        robot = _FakeRobot()
+        session = self._session(robot)
+        _leave_rest(session)
+        session._core.pause_ik()  # noqa: SLF001
+
+        await session.disable()
+
+        self.assertEqual(robot.commands, [])
+        self.assertTrue(robot.disabled)
+        self.assertFalse(robot.released)
 
 
 class ArmsReportingTest(unittest.TestCase):

@@ -33,6 +33,7 @@ import {
   fetchCanInterfaces,
   fetchCommands,
   fetchInfo,
+  fetchBatteryStatus,
   fetchJellyStatus,
   fetchOpStatus,
   fetchRobotStatus,
@@ -77,6 +78,7 @@ import {
   type FormValue,
   type HardwareProfile,
   type JellyDevice,
+  type BatteryPacksStatus,
   type JellyStatus,
   type OperationId,
   type PolicyState,
@@ -314,6 +316,8 @@ export default function ControlPanel() {
   // Mantis one. null until fetched; jellySupported drops to false on a host
   // too old to expose them (404), so their tiles say so instead of failing.
   const [jelly, setJelly] = useState<JellyStatus | null>(null)
+  // Null until fetched, and on a host that predates the battery link.
+  const [batteryPacks, setBatteryPacks] = useState<BatteryPacksStatus | null>(null)
   const [jellySupported, setJellySupported] = useState(true)
   const [jellyBusy, setJellyBusy] = useState<Partial<Record<JellyDevice, boolean>>>({})
   // One automatic connect per (device, interface, server epoch); a manual
@@ -528,6 +532,7 @@ export default function ControlPanel() {
       setCanProfiles(null)
       setCanDevices(null)
       setJelly(null)
+      setBatteryPacks(null)
       setJellySupported(true)
       setJellyBusy({})
       autoJellyAttemptsRef.current.clear()
@@ -601,10 +606,12 @@ export default function ControlPanel() {
       fetchOpStatus()
         .then((op) => {
           if (generation !== connectionGenerationRef.current) return
-          if (op.running && op.session) {
-            setSession(op.session)
-            setSelectedOp(op.session.command as OperationId)
-          }
+          // Restore the runner's latest session even after it ended, so a
+          // reload or reconnect keeps the last run's log and error on screen
+          // (the server keeps both until the next run starts). Only a live
+          // run takes over the operation selection.
+          if (op.session) setSession(op.session)
+          if (op.running && op.session) setSelectedOp(op.session.command as OperationId)
           setPolicy(op.running ? op.policy : null)
           setLockout(op.lockout === true)
           setOpBusy(op.running)
@@ -697,6 +704,13 @@ export default function ControlPanel() {
           // as unavailable rather than as a disconnected device.
           if (String(error).includes("HTTP 404")) setJellySupported(false)
           setJelly(null)
+        })
+      fetchBatteryStatus()
+        .then((status) => {
+          if (active) setBatteryPacks(status)
+        })
+        .catch(() => {
+          if (active) setBatteryPacks(null)
         })
     }
     poll()
@@ -887,6 +901,7 @@ export default function ControlPanel() {
     setCanProfiles(null)
     setCanDevices(null)
     setJelly(null)
+    setBatteryPacks(null)
     setJellySupported(true)
     setJellyBusy({})
     autoJellyAttemptsRef.current.clear()
@@ -2051,8 +2066,8 @@ export default function ControlPanel() {
     const generation = connectionGenerationRef.current
     setBusy(true)
     try {
-      // Teleop with the arms away from rest stops nothing yet: the operator
-      // picks what the arms do first (StopArmsDialog).
+      // Teleop or data collection with the arms away from rest stops nothing
+      // yet: the operator picks what the arms do first (StopArmsDialog).
       const stopped = await stopOperationOrAsk()
       if (generation !== connectionGenerationRef.current) return
       if ("needsChoice" in stopped) {
@@ -2068,11 +2083,13 @@ export default function ControlPanel() {
     }
   }
 
-  // Stop teleop the way the operator chose. Gravity comp leaves the motors
-  // holding, waits for teleop to exit, then starts gravity compensation, so
-  // the arms are never unpowered in between.
+  // Stop the operation the way the operator chose. Gravity comp leaves the
+  // motors holding, waits for the operation to exit, then starts gravity
+  // compensation, so the arms are never unpowered in between. Data collection
+  // can take minutes to finish saving after Stop, so it gets a longer wait.
   async function handleStopChoice(choice: StopArmsChoice) {
     const generation = connectionGenerationRef.current
+    const stopping = session?.command ?? "teleop"
     setStopChoiceOpen(false)
     setBusy(true)
     // Reflect "Stopping…" immediately — the server stop returns right away and
@@ -2083,7 +2100,7 @@ export default function ControlPanel() {
       if (generation !== connectionGenerationRef.current) return
       setSession(stopped)
       if (choice !== "gravity") return
-      const deadline = Date.now() + 60_000
+      const deadline = Date.now() + (stopping === "collect-data" ? 300_000 : 60_000)
       for (;;) {
         await new Promise((r) => setTimeout(r, 500))
         if (generation !== connectionGenerationRef.current) return
@@ -2092,7 +2109,9 @@ export default function ControlPanel() {
         if (op.session) setSession(op.session)
         if (!op.running) break
         if (Date.now() > deadline) {
-          toast.error("Teleop is still stopping. Start Gravity compensation when it ends.")
+          toast.error(
+            `${commandLabel(stopping)} is still stopping. Start Gravity compensation when it ends.`
+          )
           return
         }
       }
@@ -2697,6 +2716,8 @@ export default function ControlPanel() {
               canDevices={canDevices}
               onJellyConnect={(device) => void jellyConnectClick(device)}
               onJellyDisconnect={(device) => void jellyDisconnectClick(device)}
+              batteryPacks={batteryPacks}
+              onBatteryPacks={setBatteryPacks}
               selectedProfile={hardwareProfile}
               onSelectProfile={(profile) => void selectHardwareProfile(profile)}
               selectDisabled={isLive || hardwareProfileSaving}

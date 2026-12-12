@@ -79,6 +79,10 @@ _STOP_GRACE_S = 6.0
 # returns the arms to rest on Stop too.
 _PARK_STOP_GRACE_S = PARK_TIMEOUT_S + PARK_ZERO_TIMEOUT_S + 4.0
 _FORCE_GRACE_S = 5.0
+# The ops whose Stop can ask what the arms do (park, hold, or gravity comp)
+# when they are away from rest. Both read the choice in their teardown
+# (``almond_axol.teleop.shutdown.take_stop_choice``).
+_STOP_CHOICE_OPS = frozenset({"teleop", "collect-data"})
 
 # Subprocesses the serve process itself owns, though one may start while an
 # op runs: the 3D scene worker (``SceneHub``) is shared by every viewer and
@@ -1156,13 +1160,14 @@ class OperationRunner:
     def arms_need_stop_choice(self) -> bool:
         """Whether a Stop now should first ask what to do with the arms.
 
-        True while a teleop session runs on hardware arms that are away from
-        rest (see ``almond_axol.teleop.shutdown.arms_away_from_rest``).
+        True while a teleop or collect-data session runs on hardware arms
+        that are away from rest (see
+        ``almond_axol.teleop.shutdown.arms_away_from_rest``).
         """
         from ..teleop.shutdown import arms_away_from_rest
 
         session = self._session
-        if session is None or session.command_id != "teleop":
+        if session is None or session.command_id not in _STOP_CHOICE_OPS:
             return False
         if session.status not in ("starting", "running") or self._stopping:
             return False
@@ -1171,8 +1176,9 @@ class OperationRunner:
     def stop(self, arms: str | None = None) -> Session | None:
         """Begin stopping the current op and return immediately.
 
-        ``arms`` (teleop only): ``"rest"`` parks the arms (the default),
-        ``"hold"`` leaves the motors holding them where they are.
+        ``arms`` (teleop and collect-data, see :data:`_STOP_CHOICE_OPS`):
+        ``"rest"`` parks the arms (the default), ``"hold"`` leaves the motors
+        holding them where they are.
 
         Signals the op to unwind and hands off to a background watchdog that
         force-kills the op's child subprocesses if it doesn't exit within the
@@ -1187,13 +1193,13 @@ class OperationRunner:
             # Already finished (or finishing): nothing to stop, and we must not
             # flip a terminal session back to "stopping".
             return session
-        if arms is not None and session.command_id == "teleop":
+        if arms is not None and session.command_id in _STOP_CHOICE_OPS:
             from ..teleop.shutdown import request_stop_choice
 
             request_stop_choice(arms)
         if not self._begin_stop(session):
             return session
-        if arms == "hold" and session.command_id == "teleop":
+        if arms == "hold" and session.command_id in _STOP_CHOICE_OPS:
             session.emit("[serve] the arms stay where they are; the motors stay on")
         thread = self._thread
         watchdog = threading.Thread(

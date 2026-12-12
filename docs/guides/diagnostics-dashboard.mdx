@@ -16,6 +16,8 @@ The dashboard has four pages, listed under **Diagnostics** in the sidebar:
 
 The **Hardware** section at the top of **Live** lists each device on CAN (Axol or Mantis, and Jelly's wheels and lift), and lets you connect or disconnect each one.
 
+On Axol on Jelly, the **Battery packs** row shows the paired packs and their charge over Bluetooth. Press **Find packs** or **Details** to open the battery packs dialog. See [Battery packs](/hardware-setup/jelly#battery-packs).
+
 ## Motor status
 
 Each motor has a card with its status, temperature, bus voltage and position, updated once a second. Axol shows 8 motors per arm. Mantis shows the gripper (ID 8) on each side.
@@ -122,21 +124,22 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 
 | Test | What it does |
 |---|---|
-| **ROM enable** ([`diag.rom-enable`](/cli/diag-rom-enable)) | Moves every joint through its full range of motion for two hours. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. |
+| **Arm cycle** ([`diag.arm-cycle`](/cli/diag-arm-cycle)) | Moves every joint through its full range of motion in a loop. On Axol you can pick which joints to test, and the rest hold their home position. On Mantis it tests the grippers only. It also streams every camera and reports any that stop. |
 | **Lift cycle** ([`diag.lift-cycle`](/cli/diag-lift-cycle)) | Runs the lift up and down on a mounted Axol. Axol only. |
+| **Base cycle** ([`diag.base-cycle`](/cli/diag-base-cycle)) | Drives Jelly up to 0.5 m in each direction, turns it both ways and runs the lift up and down. Jelly only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
 | **Motor burn-in** ([`motor.burn-in`](/cli/motor-burn-in)) | Sets the IDs and zeros of loose motors on a test stand, then turns each one a full turn both ways for hours. Pick the CAN interface the motors are on. Never run it on an assembled arm. |
 | **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID and pick the board. Each step you take shows a button on the run panel. You lift the arms at the start and lower them at the end. In between they move on their own. Axol only. |
 
 While a test runs, a panel in the corner shows the elapsed time and the run's latest line. Press **Show output** to read every line the run printed so far. When the run ends, the panel says **Finished**, **Stopped** or **Failed** and keeps the output open until you press **Close**. The full log is also kept in [Run history](#run-history).
 
-The ROM and lift tests take over the CAN bus while they run. They drive the arms with the same controller as teleop.
+The arm, lift and base cycles run for 1 hour by default. Set **Duration** in the dialog to change it, in minutes. A cycle that is running when the time is up finishes first. Set **Duration** to `0` to run until you press **Stop**.
+
+These three tests take over the CAN bus while they run. They drive the arms and Jelly with the same controllers as teleop.
 
 To check Mantis triggers against their grippers, run [Teleop](/operations/teleop) with Mantis selected. It needs only CAN.
 
 ### Lift cycle
-
-Enter how many cycles to run.
 
 1. The selected arms move their first shoulder joint to 90°, clear of the lift.
 2. The lift runs the full down and up cycles while the test checks that the arms hold their pose.
@@ -149,11 +152,11 @@ The test uses the lift bus set by [`can.setup`](/cli/can-setup): `can_alm_axol_c
 
 A test that moves motors won't start while one of its motors has a fault. Motors it doesn't use don't block it, so a one-arm run or a bench arm with some motors missing can still run.
 
-In the ROM test, a deselected motor that doesn't answer is skipped. A deselected motor that answers with an error still blocks the run, because the run holds it in place.
+In the arm cycle, a deselected motor that doesn't answer is skipped. A deselected motor that answers with an error still blocks the run, because the run holds it in place.
 
 ### Steps that need you
 
-Some tests pause for you, for example to put an item in the gripper. The card then shows the instruction and a **Continue** button, such as "Position the item in the RIGHT gripper, then close it." Nothing moves until you press **Continue**. Press **Stop** to end the run instead.
+Some tests pause for you, for example to put an item in the gripper or to clear the area around Jelly. The card then shows the instruction and a **Continue** button, such as "Position the item in the RIGHT gripper, then close it." Nothing moves until you press **Continue**. Press **Stop** to end the run instead.
 
 <a id="helpers"></a>
 
@@ -161,7 +164,7 @@ Some tests pause for you, for example to put an item in the gripper. The card th
 
 | Helper | What it does |
 |---|---|
-| **ROM disable** ([`diag.rom-disable`](/cli/diag-rom-disable)) | Opens grippers left closed by the ROM test, and turns the arms off. |
+| **Release arm cycle grip** ([`diag.arm-cycle-release`](/cli/diag-arm-cycle-release)) | Opens grippers left closed by the arm cycle, and turns the arms off. |
 | **Home the lift** ([`lift.home`](/cli/lift-home)) | Calibrates Jelly's lift. Both legs home together by default. Turn on **Independent** only for loose legs off the robot, to level them. |
 | **Raise lift to install height** ([`lift.goto`](/cli/lift-goto)) | Moves the lift to the robot's install height. |
 | **Update lift firmware** ([`lift.update`](/cli/lift-update)) | Pick the lift's `firmware.bin`, then press **Run** to install it over CAN. Run it without a file to see the lift's current firmware. |

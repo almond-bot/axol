@@ -36,6 +36,7 @@ from ..constants import (
     ARM_JOINTS,
     GRIPPER_MAX_TORQUE,
     GRIPPER_TYPES,
+    AxolModel,
     Joint,
     is_parcel_gripper,
     normalize_gripper,
@@ -1595,6 +1596,15 @@ class AxolConfig:
                          and feedforward were tuned at 240.
         wrist_thermal:   Temperature limit for the Damiao wrists — see
                          :class:`WristThermalConfig`. On by default.
+        robot_model:     Which Axol version this is (an
+                         :class:`~almond_axol.constants.AxolModel` value).
+                         It sets the joint limits commands are clipped to,
+                         so they match the URDF the IK uses: on every
+                         version but ``"classic"`` the elbow bends 24° past
+                         straight. Teleop and data collection set it from
+                         the version their IK runs. ``None`` (the default)
+                         infers it like the IK does
+                         (:func:`almond_axol.settings.resolve_robot_model`).
     """
 
     left: ArmConfig = field(
@@ -1611,6 +1621,7 @@ class AxolConfig:
     controller: str = "impedance"
     impedance_hz: float = IMPEDANCE_LOOP_HZ
     wrist_thermal: WristThermalConfig = field(default_factory=WristThermalConfig)
+    robot_model: str | None = None
 
     @property
     def loop_hz(self) -> float:
@@ -1634,6 +1645,8 @@ class AxolConfig:
 
     def __post_init__(self) -> None:
         self.gripper = normalize_gripper(self.gripper)  # type: ignore[assignment]
+        if self.robot_model is not None:
+            self.robot_model = AxolModel(str(self.robot_model).strip().lower()).value
         if is_parcel_gripper(self.gripper) and self.has_gripper:
             # wrist_3's mass lumps in the gripper. The coded default is the
             # stock (parallel) gripper's; a wrist_3 still on it runs the

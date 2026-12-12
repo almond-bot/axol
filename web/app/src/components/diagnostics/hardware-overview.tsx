@@ -1,13 +1,17 @@
-import { ArrowUpFromLine, CircleDot, Loader2, Plug, Unplug } from "lucide-react"
+import { ArrowUpFromLine, BatteryMedium, CircleDot, Loader2, Plug, Unplug } from "lucide-react"
 import { DEVICE_ICONS } from "@/lib/device-icons"
 import type { ReactNode } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { BatteryPacksButton } from "@/components/battery-packs"
 import { BatteryIndicator, WheelGrid } from "@/components/jelly-status"
 import {
   jellyBattery,
   jellyDeviceView,
   liftSummaryText,
+  packsBattery,
+  packsDot,
+  packsRowText,
   STATUS_DOT_CLASS,
   type StatusDot,
 } from "@/lib/jelly-view"
@@ -16,6 +20,7 @@ import {
   JELLY_DEVICES,
   liftFaultLabel,
   motorFaultLabel,
+  type BatteryPacksStatus,
   type CanDeviceInventory,
   type CanProfileInventory,
   type HardwareProfile,
@@ -111,6 +116,9 @@ export interface HardwareOverviewProps {
   canDevices: CanDeviceInventory | null
   onJellyConnect: (device: JellyDevice) => void
   onJellyDisconnect: (device: JellyDevice) => void
+  /** Jelly's battery packs over Bluetooth; null until fetched or on an older host. */
+  batteryPacks?: BatteryPacksStatus | null
+  onBatteryPacks?: (status: BatteryPacksStatus) => void
 }
 
 /**
@@ -136,7 +144,12 @@ export function HardwareOverview({
   canDevices,
   onJellyConnect,
   onJellyDisconnect,
+  batteryPacks = null,
+  onBatteryPacks,
 }: HardwareOverviewProps) {
+  // The packs' own reading, shown on their row; the lift row keeps the
+  // voltage estimate only until packs are paired and read.
+  const bmsBattery = packsBattery(batteryPacks)
   const activeProfile = robot?.profile ?? "axol"
   const robotLive = robot?.state === "connected" || robot?.state === "busy"
   const busyTitle = "Wait for the active run or setup session to finish."
@@ -239,7 +252,7 @@ export function HardwareOverview({
     const busy = jellyBusy[device] ?? false
     const live = view.state === "connected" || view.state === "busy"
     const channel = jelly?.[device]?.channel ?? canDevices?.[device]?.channel ?? "–"
-    const battery = device === "lift" && jellySupported ? jellyBattery(jelly) : null
+    const battery = device === "lift" && jellySupported && !bmsBattery ? jellyBattery(jelly) : null
     const summary =
       jelly && view.state === "connected" && !view.fault ? (
         device === "wheels" ? (
@@ -316,10 +329,45 @@ export function HardwareOverview({
     )
   }
 
+  const packsRow = (status: BatteryPacksStatus) => {
+    const state: RobotState = !status.paired
+      ? "disconnected"
+      : status.allLive
+        ? "connected"
+        : status.packs.some((p) => p.connecting)
+          ? "connecting"
+          : "error"
+    const text = packsRowText(status)
+    return (
+      <HardwareRow
+        icon={<BatteryMedium className="size-3.5" />}
+        title="Battery packs"
+        state={state}
+        dot={packsDot(status)}
+        status={
+          <>
+            <Text title={text}>{text}</Text>
+            {bmsBattery && <BatteryIndicator battery={bmsBattery} />}
+          </>
+        }
+        channels="Bluetooth"
+        action={
+          <BatteryPacksButton
+            status={status}
+            opRunning={hardwareBusy}
+            onStatus={(next) => onBatteryPacks?.(next)}
+            variant="outline"
+          />
+        }
+      />
+    )
+  }
+
   return (
     <div className="divide-y divide-white/10 rounded-xl border border-white/10 bg-white/[0.02]">
       {PROFILES.map(profileRow)}
       {JELLY_DEVICES.map(jellyRow)}
+      {online && jellySupported && batteryPacks && packsRow(batteryPacks)}
     </div>
   )
 }

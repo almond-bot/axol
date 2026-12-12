@@ -130,10 +130,14 @@ _SNAP_STABLE_RATIO = 0.5  # offset growth/size below this = shift, else motion
 # authorise a large jump.
 _STICK_DEADZONE = 0.15
 _STICK_MAX_DT_S = 0.1
-# Box mode keeps each elbow bent at least this far forward of straight
+# Teleop keeps each elbow bent at least this far forward of straight
 # (rad, see IKWorker._keep_elbows_bent); ARM_JOINTS index of the elbow.
 _ELBOW_BENT_RAD = 0.05
 _ELBOW_INDEX = 3
+# Outside box mode, an elbow found bent backwards is walked back toward
+# _ELBOW_BENT_RAD by this much per solve (rad, ~0.5 rad/s at 120 Hz); the
+# next solves move the other joints to keep the hand on target.
+_ELBOW_RECOVER_RAD = 0.004
 
 # Box-mode stow (see IKWorker._start_stow). The stowed pose is planned
 # once, offline, for the left arm and mirrored onto the right (the arms are
@@ -1198,6 +1202,9 @@ class IKWorker:
             q_new[self._solver.left_indices] = q_current[self._solver.left_indices]
         if not self._active["right"]:
             q_new[self._solver.right_indices] = q_current[self._solver.right_indices]
+        self._keep_elbows_bent(
+            q_new, q_current, recover=_ELBOW_RECOVER_RAD, active=self._active
+        )
         # Detect and resolve seed-return stalls per arm. Re-snapshot only a
         # stalled arm whose target actually moved: a still controller can
         # legitimately sit at a collision or joint boundary, and the healthy
@@ -1426,11 +1433,16 @@ class IKWorker:
             right_target,
             out_of_reach=self._out_of_reach(left_target, right_target),
         )
-        return self._solver.ik(
-            q_current,
-            left_pose=left_target,
-            right_pose=right_target,
-        )
+        q_new = np.asarray(
+            self._solver.ik(
+                q_current,
+                left_pose=left_target,
+                right_pose=right_target,
+            ),
+            dtype=np.float32,
+        ).copy()
+        self._keep_elbows_bent(q_new, q_current, recover=_ELBOW_RECOVER_RAD)
+        return q_new
 
     def _out_of_reach(
         self,
@@ -2525,26 +2537,47 @@ class IKWorker:
             )
         return q_new
 
-    def _keep_elbows_bent(self, q_new: np.ndarray, q_current: np.ndarray) -> None:
-        """Keep box mode's elbows from bending backwards (in place).
+    def _keep_elbows_bent(
+        self,
+        q_new: np.ndarray,
+        q_current: np.ndarray,
+        recover: float = 0.0,
+        active: dict[str, bool] | None = None,
+    ) -> None:
+        """Keep teleop's elbows from bending backwards (in place).
 
-        Each elbow can hyperextend a little past straight (the URDF allows
-        about 24°). Led out of reach, the box-mode solve stretches an arm
-        through straight into that backwards branch, and once there no box
-        motion toward the body brings it back: with the gripper held, the
-        arm would have to pass through straight again, at full reach. The
-        stow then can't fold that arm into its plan. So in box mode an
-        elbow may not move further past ``_ELBOW_BENT_RAD`` from straight
-        toward the backwards side; one already past it may only come back.
+        On every Axol version but classic the elbow can hyperextend a
+        little past straight (the URDF allows about 24°), so most hand
+        poses have a second, mirrored IK solution: elbow bent backwards,
+        shoulder and wrist twisted to compensate. Seeded near straight, the
+        solve can cross into that branch, and since each solve starts from
+        the last one it stays there, pinned at the +24° limit (a
+        collect-data episode on the mobile Axol held the right elbow there
+        for the whole recording). In box mode it is worse: with the gripper
+        held, the arm would have to pass through straight again at full
+        reach, so no box motion brings it back and the stow can't fold it.
+        So an elbow may not move further than ``_ELBOW_BENT_RAD`` short of
+        straight toward the backwards side; one already past it may only
+        come back. Normal (relative), Mantis (absolute) and box steps all
+        apply it. The Mink model stops the elbow at straight already.
+
+        An arm can start teleop already past that line (its elbow resting
+        straight or backwards). The IK keeps such an elbow where it is, so
+        ``recover`` (rad per solve) walks it back toward the line, and the
+        next solves move the other joints to follow the hand. Box mode
+        passes 0: with the gripper held it waits for the operator. Arms
+        that are not ``active`` (frozen) are left alone.
         """
         left = getattr(self._solver, "left_indices", None)
         right = getattr(self._solver, "right_indices", None)
         if getattr(self, "_mink_backend", False) or left is None or right is None:
             return
-        for indices, sign in ((left, 1.0), (right, -1.0)):
+        for side, indices, sign in (("left", left, 1.0), ("right", right, -1.0)):
+            if active is not None and not active.get(side, True):
+                continue
             i = indices[_ELBOW_INDEX]
             # Bent forward is +sign; "sign * q" < _ELBOW_BENT_RAD is backwards.
-            floor = min(float(sign * q_current[i]), _ELBOW_BENT_RAD)
+            floor = min(float(sign * q_current[i]) + recover, _ELBOW_BENT_RAD)
             if sign * q_new[i] < floor:
                 q_new[i] = sign * floor
 

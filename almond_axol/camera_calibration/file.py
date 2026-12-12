@@ -37,7 +37,7 @@ episodes record the result.
 ``joint_offsets_rad`` (optional) is a zero offset per arm joint, by its
 ``/joint_states`` name: corrected position = reported position + offset. The
 wrist camera mounts were fitted with them, so the recorder applies them to
-every joint position it writes. Other keys (the board, the per-camera report)
+every joint position it writes, commanded as well as measured. Other keys (the board, the per-camera report)
 are informational.
 """
 
