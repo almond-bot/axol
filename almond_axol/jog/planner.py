@@ -610,6 +610,7 @@ class JogPlanner:
                         obstacles.points - shift,
                         radius=obstacles.radius,
                         margin=obstacles.margin,
+                        target_m=obstacles.target_m,
                     )
                 else:
                     scene = None

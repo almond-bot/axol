@@ -1313,6 +1313,16 @@ class VRTeleopCore:
         """
         return self._ik_paused
 
+    def push_torques(self) -> dict[str, np.ndarray]:
+        """Each arm's push now: its low-passed torque residual (measured
+        minus model gravity, Nm) less the weight its gripper holds, per arm
+        joint. What the haptics play; empty without torque feedback (sim).
+
+        The control loop refreshes it (:meth:`maybe_broadcast_haptics`);
+        reading it costs that loop nothing. Safe from any thread.
+        """
+        return {side: np.array(push) for side, push in self._push.items()}
+
     # ------------------------------------------------------------------
     # Engage block (owner can't follow tracking right now)
     # ------------------------------------------------------------------

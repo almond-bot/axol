@@ -229,6 +229,19 @@ class JogSession:
             _logger.debug("reading the grippers failed", exc_info=True)
             return None, None
 
+    def contact_torques(self) -> tuple[np.ndarray | None, np.ndarray | None] | None:
+        """Each arm's push (Nm per arm joint: measured torque less gravity),
+        or None where the robot doesn't report it. The sim's comes from its
+        made-up touch (``SimBackend.touch``)."""
+        read = getattr(self._backend, "contact_torques", None)
+        if read is None:
+            return None
+        try:
+            return read()
+        except Exception:  # noqa: BLE001 - treated as not reported
+            _logger.debug("reading the arms' push failed", exc_info=True)
+            return None
+
     def current_q(self) -> np.ndarray:
         return self.controller.current_q()
 
@@ -264,8 +277,8 @@ class JogSession:
     ) -> dict[str, Any]:
         return self.controller.preview(arm, position, quaternion, obstacles=obstacles)
 
-    def execute(self, plan_id: int) -> dict[str, Any]:
-        return self.controller.execute(plan_id)
+    def execute(self, plan_id: int, *, speed: float = 1.0) -> dict[str, Any]:
+        return self.controller.execute(plan_id, speed=speed)
 
     def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
         return self.controller.go_to_rest(obstacles=obstacles)

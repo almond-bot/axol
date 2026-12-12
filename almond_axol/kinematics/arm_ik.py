@@ -283,6 +283,37 @@ def _points_near_capsules(
     return np.unique(idx[near])
 
 
+def points_near_capsules(
+    obstacles: Obstacles,
+    a: np.ndarray,
+    b: np.ndarray,
+    radius: np.ndarray,
+    within: float,
+) -> np.ndarray:
+    """Indices of ``obstacles``' points within ``within`` of the capsules
+    ``[a, b]`` of ``radius`` (inside them included)."""
+    return _points_near_capsules(obstacles.tree, obstacles.points, a, b, radius, within)
+
+
+def capsule_gaps(
+    points: np.ndarray, a: np.ndarray, b: np.ndarray, radius: np.ndarray
+) -> np.ndarray:
+    """Each of ``points``' gap to the nearest of the capsules ``[a, b]`` of
+    ``radius`` (negative inside one). Meant for a few points."""
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if not len(points) or not len(a):
+        return np.full(len(points), math.inf)
+    n, c = len(points), len(a)
+    axis = b - a
+    gap, _ = _capsule_point_gap(
+        np.repeat(a[None], n, 0).reshape(-1, 3),
+        np.repeat(axis[None], n, 0).reshape(-1, 3),
+        np.repeat(points, c, 0),
+    )
+    d = np.sqrt((gap * gap).sum(1)).reshape(n, c) - radius[None, :]
+    return d.min(1)
+
+
 def _capsule_point_gap(
     a: np.ndarray, axis: np.ndarray, p: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -507,9 +538,14 @@ class Obstacles:
     ``hand``, when set, are the points the hands' capsules (the gripper and
     its fingers) keep clear of instead (fewer: see
     :meth:`ArmKinematics.scene_obstacles`).
+
+    ``target_m``, when set, replaces the target zone a move ignores
+    (:data:`OBSTACLE_TARGET_M`, :data:`OBSTACLE_HAND_TARGET_M`): a move
+    that touches nothing (the robot agent's moves between surfaces) passes
+    a small one, so the hand keeps clear of what is near its target too.
     """
 
-    __slots__ = ("points", "radius", "margin", "tree", "hand")
+    __slots__ = ("points", "radius", "margin", "tree", "hand", "target_m")
 
     def __init__(
         self,
@@ -518,6 +554,7 @@ class Obstacles:
         radius: float = 0.01,
         margin: float = OBSTACLE_MARGIN_M,
         hand: Obstacles | None = None,
+        target_m: tuple[float, float] | None = None,
     ) -> None:
         from scipy.spatial import cKDTree
 
@@ -527,15 +564,35 @@ class Obstacles:
         self.margin = float(margin)
         self.tree = cKDTree(self.points)
         self.hand = hand
+        self.target_m = target_m
 
     def __len__(self) -> int:
         return len(self.points)
+
+    def with_margin(
+        self, margin: float, target_m: tuple[float, float] | None = None
+    ) -> Obstacles:
+        """The same points (and k-d tree) with another ``margin`` and target
+        zone (``target_m``, see the class docs)."""
+        out = object.__new__(Obstacles)
+        out.points = self.points
+        out.radius = self.radius
+        out.margin = float(margin)
+        out.tree = self.tree
+        out.hand = None
+        out.target_m = target_m
+        return out
 
     def subset(self, keep: np.ndarray) -> Obstacles:
         """The points where ``keep`` is True (``self`` when that is all)."""
         if bool(np.all(keep)):
             return self
-        return Obstacles(self.points[keep], radius=self.radius, margin=self.margin)
+        return Obstacles(
+            self.points[keep],
+            radius=self.radius,
+            margin=self.margin,
+            target_m=self.target_m,
+        )
 
     def without_near(self, centres: np.ndarray, radius: float) -> Obstacles:
         """Without the points within ``radius`` of any of ``centres``."""
@@ -1207,11 +1264,14 @@ class ArmKinematics:
           gripper and fingers) also ignore those within ``hand_radius``:
           they are fatter than the hand and reach past the tip.
 
+        ``obstacles.target_m``, when set, gives the two radii instead.
         Place the lift and the fingers first (:meth:`set_lift`,
         :meth:`set_gripper`). None when nothing is left.
         """
         if obstacles is None or not len(obstacles) or not self._n_arm:
             return None
+        if obstacles.target_m is not None:
+            target_radius, hand_radius = obstacles.target_m
         q = np.asarray(q, dtype=np.float64)
         points = obstacles.points
         keep = np.zeros(len(points), dtype=bool)
@@ -1251,7 +1311,22 @@ class ArmKinematics:
         hand = trimmed.without_near(targets, hand_radius)
         if len(hand) == len(out):
             return out
-        return Obstacles(out.points, radius=out.radius, margin=out.margin, hand=hand)
+        return Obstacles(
+            out.points,
+            radius=out.radius,
+            margin=out.margin,
+            hand=hand,
+            target_m=out.target_m,
+        )
+
+    def capsules(
+        self, q_arm: np.ndarray, side: Side
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """``side``'s collision capsules at its seven joints ``q_arm``: the
+        axis ends ``a`` and ``b`` (torso frame), the radii, and which ride on
+        the hand (the last joint: the gripper and its fingers)."""
+        own = self.frames(q_arm, side)
+        return own.cap_a, own.cap_b, self._cap_radius[side], self._hand[side]
 
     def body_hits(
         self,

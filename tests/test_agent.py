@@ -231,6 +231,7 @@ class _FakeSession:
     def __init__(self, short: bool = False) -> None:
         self.short = short
         self.moves: list[tuple[str, list[float]]] = []
+        self.speeds: list[float] = []
         self.grips: list[tuple[str, float]] = []
         self.cancelled = 0
         self._id = 0
@@ -272,7 +273,8 @@ class _FakeSession:
             "arms": {arm: {"reachable": not self.short, "positionError": error}},
         }
 
-    def execute(self, plan_id: int) -> dict[str, Any]:
+    def execute(self, plan_id: int, *, speed: float = 1.0) -> dict[str, Any]:
+        self.speeds.append(speed)
         self.moves.append(self._pending)
         self.tip = {"position": self._pending[1], "quaternion": [0.0, 0.0, 0.0, 1.0]}
         self._last = {"id": plan_id, "arm": self._pending[0], "status": "done"}
@@ -1665,3 +1667,400 @@ def test_a_refused_move_keeps_what_the_planner_saw(
     assert snap["lift"] == 0.99 and snap["q"].shape == (14,)
     assert snap["plan"]["arms"]["left"]["reachable"] is False
     assert np.allclose(snap["T_torso_scene"], np.eye(4))
+
+
+# -- guarded moves on the sim robot (agent/guard.py, agent/track.py) -----------------
+
+
+class _SimRobot:
+    """A Teleop session on the sim backend, its planner and the torso's pose
+    in the scene (as the scene hub gives it), running until :meth:`close`."""
+
+    def __init__(self, rate: float = 200.0) -> None:
+        from almond_axol.jog.backends import SimBackend
+        from almond_axol.jog.planner import JogPlanner
+        from almond_axol.jog.session import JogSession
+        from tests.test_jog import _kinematics, _start, _wait
+        from tests.test_jog_reach import _Hub
+
+        self.planner = JogPlanner(_kinematics())
+        self.backend = SimBackend("mobile")
+        self.session = JogSession(self.backend, lambda: self.planner, rate=rate)
+        self.session.controller._sim_navigation = True  # noqa: SLF001
+        self._thread, self._stop = _start(self.session)
+        self._holding = threading.Event()
+
+        def hold() -> None:
+            # The page, connected and holding nothing.
+            while not self._holding.is_set():
+                self.session.hold(0.0, 0.0, 0.0, 0)
+                time.sleep(0.05)
+
+        self._holder = threading.Thread(target=hold, daemon=True)
+        self._holder.start()
+        assert _wait(lambda: self.session.state()["ready"], 20.0)
+        self.torso = _Hub(self.session)
+
+    def tip(self, arm: str = "left") -> np.ndarray:
+        (left, _), (right, _) = self.planner.tips(self.session.current_q())
+        return np.asarray(left if arm == "left" else right, np.float64)
+
+    def close(self) -> None:
+        self._holding.set()
+        self._holder.join(2)
+        self._stop.set()
+        self._thread.join(5)
+
+
+def _cube(centre: np.ndarray, half: float, step: float = 0.01) -> np.ndarray:
+    r = np.arange(-half, half + 1e-9, step)
+    grid = np.stack(np.meshgrid(r, r, r), -1).reshape(-1, 3)
+    return np.asarray(centre, np.float64) + grid
+
+
+class _BoxWorld:
+    """The scene hub's part for a box on a table, seen by an overhead camera
+    1 m straight above it: its depth, picks on it, and the table top and
+    the box as the scene's obstacles. The scene frame is the sim robot's
+    world. Setting ``box`` (x, y) slides the box: the depth and the
+    obstacles follow."""
+
+    def __init__(self, robot: _SimRobot, top_torso: np.ndarray) -> None:
+        self.robot = robot
+        self.epoch = 1
+        self._seq = 0
+        T0 = robot.torso.torso_from_scene()
+        top = (np.linalg.inv(T0) @ [*top_torso, 1.0])[:3]
+        self.half = 0.025
+        self.height = 0.05
+        self.table_z = float(top[2]) - self.height
+        self.box = np.array(top[:2], np.float64)
+        self.camera = _looking_down(top, 1.0)
+        self._cache: tuple[Any, Any] | None = None
+
+    def torso_from_scene(self) -> np.ndarray:
+        return self.robot.torso.torso_from_scene()
+
+    def cloud_slots(self) -> list[str]:
+        return ["overhead"]
+
+    def latest_cloud(self, slot: str) -> bytes | None:
+        import cv2
+
+        if slot != "overhead":
+            return None
+        self._seq += 1
+        img = np.full((_H * 2, _W * 2, 3), 120, np.uint8)
+        ok, jpeg = cv2.imencode(".jpg", img)
+        assert ok
+        return live_clouds.encode_cloud(
+            self.epoch, self._seq, 0.0, "overhead", _K, self.camera,
+            self.depth(), jpeg.tobytes(), (_W * 2, _H * 2),
+        )  # fmt: skip
+
+    def pick(self, origin: np.ndarray, direction: np.ndarray) -> dict[str, Any]:
+        d = direction / np.linalg.norm(direction)
+        top = self.table_z + self.height
+        p = origin + d * (top - origin[2]) / d[2]
+        if np.any(np.abs(p[:2] - self.box) > self.half):
+            p = origin + d * (self.table_z - origin[2]) / d[2]
+        T = self.torso_from_scene()
+        return {
+            "type": "pick",
+            "hit": {"point": p.tolist(), "normal": [0.0, 0.0, 1.0]},
+            "T_torso_scene": T[:3, :4].reshape(-1).tolist(),
+        }
+
+    def obstacles(self) -> Any:
+        from almond_axol.kinematics.arm_ik import Obstacles
+
+        T = self.torso_from_scene()
+        key = (tuple(self.box), tuple(np.round(T[:3, 3], 4)))
+        if self._cache is not None and self._cache[0] == key:
+            return self._cache[1]
+        # The table's edge is 15 cm in front of the box.
+        gx, gy = np.meshgrid(np.arange(-0.15, 0.3, 0.01), np.arange(-0.3, 0.3, 0.01))
+        table = np.c_[
+            gx.ravel() + self.box[0],
+            gy.ravel() + self.box[1],
+            np.full(gx.size, self.table_z),
+        ]
+        b = np.arange(-self.half, self.half + 1e-9, 0.01)
+        bz = np.arange(0.0, self.height + 1e-9, 0.01)
+        box = np.stack(np.meshgrid(b, b, bz), -1).reshape(-1, 3)
+        box += [self.box[0], self.box[1], self.table_z]
+        points = np.concatenate([table, box])
+        value = Obstacles(points @ T[:3, :3].T + T[:3, 3], radius=0.005)
+        self._cache = (key, value)
+        return value
+
+    def depth(self) -> np.ndarray:
+        gx = (np.arange(_W) - _K[2]) / _K[0]
+        gy = (np.arange(_H) - _K[3]) / _K[1]
+        dx, dy = np.meshgrid(gx, gy)
+        cam = self.camera[:3, 3]
+        z_top = cam[2] - (self.table_z + self.height)
+        # Looking down: camera x is scene x, camera y is scene -y.
+        x, y = cam[0] + dx * z_top, cam[1] - dy * z_top
+        on_box = (np.abs(x - self.box[0]) <= self.half) & (
+            np.abs(y - self.box[1]) <= self.half
+        )
+        return np.where(on_box, z_top, cam[2] - self.table_z).astype(np.float32)
+
+    def pixels(self) -> tuple[float, float, float, float]:
+        """Two finger points either side of the box along the scene's x, on
+        the shown (640 x 400) image: 3.5 cm from its centre, at its top."""
+        cam = self.camera[:3, 3]
+        z_top = cam[2] - (self.table_z + self.height)
+        out: list[float] = []
+        for side in (-1.0, 1.0):
+            gx = _K[0] * (self.box[0] + side * 0.035 - cam[0]) / z_top + _K[2]
+            gy = _K[1] * -(self.box[1] - cam[1]) / z_top + _K[3]
+            out += [(gx + 0.5) * 2 - 0.5, (gy + 0.5) * 2 - 0.5]
+        return out[0], out[1], out[2], out[3]
+
+
+def _guards(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every MoveGuard the agent makes, kept for the test to read."""
+    from almond_axol.agent import robot as agent_robot
+
+    made: list[Any] = []
+    real = agent_robot.MoveGuard
+
+    def keep(*args: Any, **kw: Any) -> Any:
+        guard = real(*args, **kw)
+        made.append(guard)
+        return guard
+
+    monkeypatch.setattr(agent_robot, "MoveGuard", keep)
+    return made
+
+
+def _cost(guards: list[Any]) -> dict[str, float]:
+    """What the guards' checks took on their thread (ms)."""
+    samples = [s for g in guards for s in g.cost.samples]
+    reads = sum(g.cost.scene_reads for g in guards)
+    tracks = sum(g.cost.track_reads for g in guards)
+    return {
+        "ticks": len(samples),
+        "mean_ms": round(1e3 * float(np.mean(samples)), 3) if samples else 0.0,
+        "p99_ms": round(1e3 * float(np.percentile(samples, 99)), 3) if samples else 0.0,
+        "worst_ms": round(1e3 * max(samples, default=0.0), 3),
+        "scene_read_ms": round(
+            1e3 * sum(g.cost.scene_s for g in guards) / max(1, reads), 3
+        ),
+        "track_read_ms": round(
+            1e3 * sum(g.cost.track_s for g in guards) / max(1, tracks), 3
+        ),
+    }
+
+
+def test_a_move_stops_when_something_appears_in_its_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scene was clear when the move was planned. Part way, a box shows
+    up on the path ahead: the guard stops the arm before it gets there and
+    the agent reads why."""
+    from almond_axol.kinematics.arm_ik import Obstacles
+
+    guards = _guards(monkeypatch)
+    robot = _SimRobot()
+    try:
+        appeared: list[np.ndarray] = []
+
+        class _Hub:
+            def torso_from_scene(self) -> np.ndarray:
+                return robot.torso.torso_from_scene()
+
+            def obstacles(self) -> Any:
+                move = robot.session.controller.running_move()
+                if move is not None and not appeared and move[3] > 40:
+                    _id, _arm, trajectory, sent = move
+                    ahead = trajectory[min(len(trajectory) - 1, sent + 100)]
+                    (tip, _), _ = robot.planner.tips(ahead)
+                    appeared.append(np.asarray(tip, np.float64))
+                if not appeared:
+                    return None
+                return Obstacles(_cube(appeared[0], 0.02), radius=0.005)
+
+        tools = RobotTools(lambda: robot.session, _Hub(), grip_s=0.2)
+        _, down = tools._tip(robot.session, "left")  # noqa: SLF001
+        target = [0.3, 0.25, 0.25]
+        with pytest.raises(AgentError, match="3D scene shows something") as err:
+            tools.move_to("left", target, down, reach=False)
+        assert "Look again" in str(err.value)
+        assert appeared
+        assert robot.session.state()["lastExecution"]["status"] == "stopped"
+        # It stopped short of the box and of the target.
+        tip = robot.tip()
+        assert np.linalg.norm(tip - target) > 0.05
+        assert np.linalg.norm(tip - appeared[0]) > 0.03
+        assert guards[-1].verdict.kind == "obstacle" and guards[-1].watched > 5
+        print("guard cost (obstacle stop):", _cost(guards))
+    finally:
+        robot.close()
+
+
+def test_a_pick_still_reaches_an_object_on_a_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the table and the box in the scene, every step of a pick runs
+    to the end under its guard: lining up keeps clear of them, and going in
+    comes down round the box to just above the table."""
+    guards = _guards(monkeypatch)
+    robot = _SimRobot()
+    try:
+        hub = _BoxWorld(robot, np.array([0.3, 0.25, 0.2]))
+        tools = RobotTools(lambda: robot.session, hub, grip_s=0.3)
+        tools.look("overhead")
+        out = tools.pick("overhead", *hub.pixels(), arm="left")
+        assert out["steps"][-1].startswith("lifted"), out
+        assert "touched" not in out and "object_moved_cm" not in out
+        assert [g.verdict for g in guards] == [None] * len(guards)
+        assert len(guards) == 3 and all(g.watched > 0 for g in guards)
+        # Lining up kept clear of the box and the table; going in didn't.
+        assert guards[0].watch.target_m == (0.03, 0.06)
+        assert guards[1].watch.touch and guards[1].watch.target_m == (0.08, 0.14)
+        # The fingers went down to 6 mm above the table, round the box.
+        went = out["steps"][1]
+        assert went.startswith("went in, fingers"), out
+        assert float(went.split()[3]) == pytest.approx(4.4, abs=0.3), went
+        # The guard followed the box in the overhead depth while lining up.
+        assert guards[0].cost.track_reads > 0
+        print("guard cost (pick):", _cost(guards))
+    finally:
+        robot.close()
+
+
+def test_going_down_ends_at_contact_and_a_contact_on_the_way_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sim's made-up touch (jog/touch.py) is a table top. Going down
+    onto it ends at the contact, as done. A move that runs into it on the
+    way (no scene to plan round it) stops with the reason."""
+    from almond_axol.jog.touch import SimTouch, Solid
+
+    guards = _guards(monkeypatch)
+    robot = _SimRobot()
+    try:
+        table_z = 0.15
+        slab = Solid(
+            np.array([0.3, 0.25, table_z - 0.05]), np.eye(3), np.array([0.2, 0.3, 0.05])
+        )
+        solids: list[Solid] = []
+        robot.backend.touch = SimTouch(robot.planner.tips, lambda: list(solids))
+
+        class _NoScene:
+            def obstacles(self) -> None:
+                return None
+
+            def torso_from_scene(self) -> None:
+                return None
+
+        tools = RobotTools(lambda: robot.session, _NoScene(), grip_s=0.2)
+        _, down = tools._tip(robot.session, "left")  # noqa: SLF001
+        tools.move_to("left", [0.3, 0.25, table_z + 0.08], down, reach=False)
+        solids.append(slab)
+        out = tools.move_by("left", 0.0, 0.0, -0.15)
+        assert out["touched"] is True
+        tip = robot.tip()
+        # Stopped at the table top (the fingers end 5 mm past the tip), far
+        # above where the move was going.
+        assert table_z - 0.02 < tip[2] < table_z + 0.01, tip
+        print("contact: tip stopped", round((tip[2] - table_z) * 1000, 1), "mm above")
+        assert robot.session.state()["lastExecution"]["status"] == "stopped"
+        assert guards[-1].verdict.kind == "contact"
+
+        # Without a scene, a move through the table runs into it and stops.
+        solids.clear()
+        tools.move_to("left", [0.3, 0.25, table_z + 0.08], down, reach=False)
+        solids.append(slab)
+        with pytest.raises(AgentError, match="pushed against something"):
+            tools.move_to("left", [0.3, 0.15, table_z - 0.05], down, reach=False)
+        assert robot.tip()[2] > table_z - 0.03
+        assert robot.session.state()["lastExecution"]["status"] == "stopped"
+        print("guard cost (contact):", _cost(guards))
+    finally:
+        robot.close()
+
+
+def test_lining_up_follows_an_object_that_moved_a_little_and_stops_for_more(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the gripper comes to line up, the box slides 2 cm: the move is
+    planned again and ends over the box's new place. When it slides 4.5 cm
+    instead, the move stops and the agent is told."""
+    guards = _guards(monkeypatch)
+    robot = _SimRobot()
+    try:
+        hub = _BoxWorld(robot, np.array([0.3, 0.25, 0.2]))
+        tools = RobotTools(lambda: robot.session, hub, grip_s=0.2)
+        start = hub.box.copy()
+
+        def slide(by: tuple[float, float]) -> None:
+            def push() -> None:
+                end = time.monotonic() + 10
+                while time.monotonic() < end:
+                    move = robot.session.controller.running_move()
+                    if move is not None and move[3] > 20:
+                        hub.box = start + by
+                        return
+                    time.sleep(0.005)
+
+            threading.Thread(target=push, daemon=True).start()
+
+        tools.look("overhead")
+        pixels = hub.pixels()
+        _side, grasp, _w, _ = tools.finger_grasp("overhead", *pixels, arm="left")
+        slide((0.02, 0.0))
+        _jpeg, out = tools.line_up("overhead", *pixels, arm="left")
+        moved = np.asarray(out["object_moved_cm"]) / 100.0
+        assert np.linalg.norm(moved - [0.02, 0.0, 0.0]) < 0.006, moved
+        assert any(g.verdict and g.verdict.kind == "follow" for g in guards)
+        # Lined up over the box's new place (it slid along the torso's x).
+        want = np.asarray(grasp.approach[0]) + [0.02, 0.0, 0.0]
+        assert np.linalg.norm(robot.tip() - want) < 0.01, (robot.tip(), want)
+
+        # Back to rest with the box where it was, a new look, a bigger slide.
+        tools.rest()
+        hub.box = start.copy()
+        tools.look("overhead")
+        slide((0.045, 0.0))
+        with pytest.raises(AgentError, match="object moved 4"):
+            tools.line_up("overhead", *pixels, arm="left")
+        assert robot.session.state()["lastExecution"]["status"] == "stopped"
+        assert guards[-1].verdict.kind == "moved"
+        print("guard cost (tracking):", _cost(guards))
+    finally:
+        robot.close()
+
+
+def test_a_window_of_the_depth_matches_the_whole_decode() -> None:
+    """The guard's follow reads a few rows of the overhead depth; they are
+    the same numbers the full decode gives."""
+    rng = np.random.default_rng(3)
+    depth = rng.uniform(0.3, 4.0, (_H, _W)).astype(np.float32)
+    depth[rng.random((_H, _W)) < 0.1] = 0.0
+    msg = live_clouds.encode_cloud(
+        3, 9, 1.5, "overhead", _K, _looking_down(np.zeros(3), 1.0), depth,
+        b"\xff\xd8", (_W * 2, _H * 2),
+    )  # fmt: skip
+    whole = live_clouds.decode_cloud(msg)
+    info = live_clouds.cloud_info(msg)
+    assert (info.epoch, info.seq, info.slot, info.grid) == (3, 9, "overhead", (_W, _H))
+    window = live_clouds.cloud_depth_window(msg, (40, 90), (100, 180))
+    assert window.shape == (50, 80)
+    assert np.allclose(window, whole.depth[40:90, 100:180], atol=1e-6)
+    assert live_clouds.cloud_depth_window(msg, (10, 10), (0, 5)).size == 0
+
+
+def test_a_slowed_move_takes_longer_on_the_same_path() -> None:
+    from almond_axol.jog.controller import _slowed
+
+    path = [np.full(14, i / 10.0, np.float32) for i in range(11)]
+    slow = _slowed(path, 0.25)
+    assert len(slow) == 41
+    assert np.allclose(slow[0], path[0]) and np.allclose(slow[-1], path[-1])
+    steps = np.diff(np.asarray(slow)[:, 0])
+    assert np.allclose(steps, 0.025, atol=1e-6)
+    assert len(_slowed(path[:1], 0.25)) == 1

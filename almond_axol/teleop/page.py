@@ -309,6 +309,8 @@ class TeleopArbiter:
         self._last_frame: float | None = None
         self._view = "full"
         self._feed_epoch = 0
+        # A made-up touch for sim (jog/touch.py), so contact works there too.
+        self._sim_touch: Any = None
 
     # -- wiring ---------------------------------------------------------------
 
@@ -614,6 +616,58 @@ class TeleopArbiter:
     def clear_autopilot(self, autopilot: BaseAutopilot) -> None:
         self.controller.clear_autopilot(autopilot)
 
+    def measured_grip(self) -> tuple[float | None, float | None]:
+        """Each gripper's opening (0 closed, 1 open) as the robot measures
+        it, from the joints the control loop publishes to the scene; None
+        where there is no fresh reading. In sim, the command (nothing to
+        close on)."""
+        if self._link.mode != "hardware":
+            command = self.controller.arm_command()
+            if command is None:
+                return None, None
+            return float(command[0][7]), float(command[1][7])
+        from ..scene import feed
+
+        sample = feed.latest_joints()
+        if sample is None or feed.now() - sample.t > 0.5:
+            return None, None
+        return float(sample.q_left[7]), float(sample.q_right[7])
+
+    def set_sim_touch(self, touch: Any) -> None:
+        """Give the sim arms a made-up touch (a
+        :class:`~almond_axol.jog.touch.SimTouch`), or None to drop it."""
+        self._sim_touch = touch
+
+    def contact_torques(self) -> tuple[np.ndarray | None, np.ndarray | None] | None:
+        """Each arm's push (Nm per arm joint: measured torque less gravity
+        and the held load), or None where the robot doesn't report it.
+
+        On the robot it is what the headset's haptics read, refreshed by
+        the control loop (:meth:`VRTeleopCore.push_torques`): reading it
+        adds nothing to that loop. In sim it comes from the made-up touch
+        (:meth:`set_sim_touch`).
+        """
+        touch = self._sim_touch
+        if touch is not None and self._link.mode != "hardware":
+            command = self.controller.arm_command()
+            return None if command is None else touch(*command)
+        core = self._core
+        if core is None or self._link.mode != "hardware":
+            return None
+        push = core.push_torques()
+        if not push:
+            return None
+        return push.get("left"), push.get("right")
+
+    def contact_threshold(self) -> float | None:
+        """The push (Nm) that counts as contact: the guarded return to
+        rest's (``reset_torque_threshold``), None when the session doesn't
+        say. 0 turns contact sensing off."""
+        core = self._core
+        config = getattr(core, "config", None)
+        value = getattr(config, "reset_torque_threshold", None)
+        return None if value is None else float(value)
+
     def current_q(self) -> np.ndarray:
         return self.controller.current_q()
 
@@ -652,9 +706,9 @@ class TeleopArbiter:
     ) -> dict[str, Any]:
         return self.controller.preview(arm, position, quaternion, obstacles=obstacles)
 
-    def execute(self, plan_id: int) -> dict[str, Any]:
+    def execute(self, plan_id: int, *, speed: float = 1.0) -> dict[str, Any]:
         self._require_arms()
-        return self.controller.execute(plan_id)
+        return self.controller.execute(plan_id, speed=speed)
 
     def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
         """Move both arms to rest around ``obstacles`` (see

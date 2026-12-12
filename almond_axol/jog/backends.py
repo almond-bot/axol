@@ -62,6 +62,8 @@ class SimBackend:
         self.lift = LiftSim(jog_speed=config.lift_speed)
         self.base = BaseSim(config)
         self._left, self._right = _rest_pose()
+        # A made-up touch (jog/touch.py), so contact can be tried in sim.
+        self.touch: Any = None
 
     async def start(self) -> None:
         return None
@@ -76,6 +78,14 @@ class SimBackend:
         """Each gripper's opening (0 closed, 1 open). The simulator has no
         objects to close on: a gripper is where it was last sent."""
         return float(self._left[-1]), float(self._right[-1])
+
+    def contact_torques(self) -> tuple[np.ndarray | None, np.ndarray | None] | None:
+        """Each arm's push (Nm per joint) from :attr:`touch`, or None
+        without one: the simulator has no forces of its own."""
+        touch = self.touch
+        if touch is None:
+            return None
+        return touch(self._left, self._right)
 
     async def send_arms(self, left: np.ndarray, right: np.ndarray) -> None:
         self._left = np.asarray(left, dtype=np.float32).copy()

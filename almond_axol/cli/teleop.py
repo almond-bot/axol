@@ -743,12 +743,64 @@ def _start_sim_scene(
             for slot in ("left_arm", "right_arm")
         ]
     feed.set_depth_sources(owner, _with_urdf(specs, _session_urdf(cfg)))
+    arbiter.set_sim_touch(_sim_touch(cfg, arbiter))
 
 
-def _stop_sim_scene(owner: object) -> None:
+def _sim_touch(cfg: TeleopCmdConfig, arbiter: "TeleopArbiter") -> Any:
+    """The sim arms' made-up touch (:class:`~almond_axol.jog.touch.SimTouch`)
+    on the table and the items in :func:`~almond_axol.nav.sim.teleop_world`,
+    so a guarded agent move feels them as on the robot."""
+    import math
+
+    import numpy as np
+
+    from ..jog.touch import SimTouch, Solid
+    from ..nav.geometry import planar_matrix
+    from ..nav.sim import TELEOP_START, teleop_world
+    from ..scene.posing import RobotPoser
+
+    near = [
+        b
+        for b in teleop_world().boxes
+        if math.hypot(b.cx - TELEOP_START[0], b.cy - TELEOP_START[1]) < 2.5
+    ]
+    poser = RobotPoser.from_urdf(_session_urdf(cfg))
+    origin = planar_matrix(*TELEOP_START)
+
+    def solids() -> list[Solid]:
+        pose = arbiter.base_pose() or (0.0, 0.0, 0.0)
+        raised = arbiter.lift_raised()
+        T_world_torso = (
+            origin
+            @ planar_matrix(*pose)
+            @ poser.base_from("root", lift_raised=1.0 if raised is None else raised)
+        )
+        T = np.linalg.inv(T_world_torso)
+        out = []
+        for box in near:
+            lo, hi = box.bounds()
+            out.append(
+                Solid(
+                    T[:3, :3] @ ((lo + hi) / 2.0) + T[:3, 3],
+                    T[:3, :3],
+                    (hi - lo) / 2.0,
+                )
+            )
+        return out
+
+    def tips(q: np.ndarray) -> Any:
+        planner = arbiter.controller.planner
+        return None if planner is None else planner.tips(q)
+
+    return SimTouch(tips, solids)
+
+
+def _stop_sim_scene(owner: object, arbiter: "TeleopArbiter | None" = None) -> None:
     from ..serve.lidar_link import clear_sim_lidar
 
     clear_sim_lidar(owner)
+    if arbiter is not None:
+        arbiter.set_sim_touch(None)
 
 
 async def _run(cfg: TeleopCmdConfig) -> None:
@@ -925,7 +977,7 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         await _run_teleop(cfg, teleop, jelly, arbiter, owner)
     finally:
         if cfg.sim:
-            _stop_sim_scene(owner)
+            _stop_sim_scene(owner, arbiter)
         feed.clear(owner)
         feed.clear_history()
 

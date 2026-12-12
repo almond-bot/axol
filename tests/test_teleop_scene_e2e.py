@@ -78,9 +78,13 @@ class _SimArbiter:
     def __init__(self) -> None:
         self.pose = (0.0, 0.0, 0.0)
         self.sim_jelly = object()
+        self.touch: Any = None
 
     def base_pose(self) -> tuple[float, float, float]:
         return self.pose
+
+    def set_sim_touch(self, touch: Any) -> None:
+        self.touch = touch
 
 
 def _to_world(points: np.ndarray) -> np.ndarray:

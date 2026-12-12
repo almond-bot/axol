@@ -215,6 +215,20 @@ class _Execution:
     cancelled: bool = False
 
 
+def _slowed(trajectory: list[np.ndarray], speed: float) -> list[np.ndarray]:
+    """``trajectory`` resampled to play at ``speed`` (below 1: slower) at
+    the same rate, straight between its samples."""
+    q = np.asarray(trajectory, dtype=np.float64)
+    if len(q) < 2:
+        return list(trajectory)
+    count = max(2, round((len(q) - 1) / speed) + 1)
+    at = np.linspace(0.0, len(q) - 1, count)
+    low = np.minimum(np.floor(at).astype(int), len(q) - 2)
+    frac = (at - low)[:, None]
+    out = q[low] + (q[low + 1] - q[low]) * frac
+    return [row.astype(np.float32) for row in out]
+
+
 def _quaternion(rotation: np.ndarray) -> list[float]:
     """``[x, y, z, w]`` for a rotation matrix."""
     return [float(v) for v in Rotation.from_matrix(rotation).as_quat()]
@@ -860,8 +874,14 @@ class JogController:
             "avoided": bool(plan.avoided),
         }
 
-    def execute(self, plan_id: int) -> dict[str, Any]:
-        """Start streaming a plan to the arms."""
+    def execute(self, plan_id: int, *, speed: float = 1.0) -> dict[str, Any]:
+        """Start streaming a plan to the arms.
+
+        ``speed`` below 1 plays the plan slower (0.5: twice as long), for a
+        move that may touch something (the robot agent's last few
+        centimetres to an object).
+        """
+        speed = min(1.0, max(0.05, float(speed))) if _finite(speed) else 1.0
         with self._lock:
             plan = self._plans.get(plan_id)
             if plan is None:
@@ -877,12 +897,26 @@ class JogController:
                     "The arm moved after this plan was made. Plan the move again."
                 )
             del self._plans[plan_id]
+            trajectory = plan.trajectory
+            if speed < 1.0:
+                trajectory = _slowed(trajectory, speed)
             self._execution = _Execution(
-                plan.id, plan.arm, plan.trajectory, float(plan.rate)
+                plan.id, plan.arm, trajectory, float(plan.rate)
             )
             self._grip_goal.update(self._plan_grips.pop(plan_id, {}))
             self._last_result = None
-        return {"id": plan.id, "duration": plan.duration}
+        return {"id": plan.id, "duration": len(trajectory) / float(plan.rate)}
+
+    def running_move(self) -> tuple[int, str, list[np.ndarray], int] | None:
+        """The move streaming now: its id, arm (``"left"``, ``"right"`` or
+        ``"both"``), trajectory and how many samples have been sent. None
+        when none runs or it was just stopped. For watching a move from
+        another thread (the trajectory is never changed in place)."""
+        with self._lock:
+            execution = self._execution
+            if execution is None or execution.cancelled:
+                return None
+            return execution.id, execution.arm, execution.trajectory, execution.step
 
     def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
         """Move both arms to the rest pose, clear of the body, each other and

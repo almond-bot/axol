@@ -62,8 +62,19 @@ def _cfg(design: str, camera: str = "zed_x_one_s") -> TeleopCmdConfig:
 class _Arbiter:
     sim_jelly = object()
 
+    def __init__(self) -> None:
+        self.touch: Any = None
+        self.controller: Any = None
+        self.raised = 1.0
+
     def base_pose(self) -> tuple[float, float, float]:
         return (0.0, 0.0, 0.0)
+
+    def lift_raised(self) -> float:
+        return self.raised
+
+    def set_sim_touch(self, touch: Any) -> None:
+        self.touch = touch
 
 
 @pytest.mark.parametrize(
@@ -79,8 +90,10 @@ def test_sim_scene_has_depth_everywhere_and_a_lidar_on_jelly_v2(
     design: str, camera: str, lidar: bool, nano: bool
 ) -> None:
     owner = object()
+    arbiter = _Arbiter()
     try:
-        teleop_cli._start_sim_scene(_cfg(design, camera), _Arbiter(), owner)  # noqa: SLF001
+        teleop_cli._start_sim_scene(_cfg(design, camera), arbiter, owner)  # noqa: SLF001
+        assert arbiter.touch is not None
         sources = {spec.slot: spec for spec in feed.current_sources()}
         # ZED X Nano wrist cameras see depth too.
         wrists = {"left_arm", "right_arm"} if nano else set()
@@ -91,9 +104,48 @@ def test_sim_scene_has_depth_everywhere_and_a_lidar_on_jelly_v2(
         assert design in meta["urdf"] or (design == "v1" and meta["urdf"])
         assert (lidar_link.sim_lidar() is not None) == lidar
     finally:
-        teleop_cli._stop_sim_scene(owner)  # noqa: SLF001
+        teleop_cli._stop_sim_scene(owner, arbiter)  # noqa: SLF001
         feed.clear(owner)
     assert lidar_link.sim_lidar() is None and feed.current_sources() == []
+    assert arbiter.touch is None
+
+
+def test_the_sim_arms_feel_the_table() -> None:
+    """In sim, fingers pushed into the teleop room's table read as a push,
+    the way an agent move's guard reads contact on the robot."""
+    import numpy as np
+
+    from almond_axol.nav.geometry import planar_matrix
+    from almond_axol.nav.sim import TABLE_HEIGHT, TELEOP_START
+    from almond_axol.scene.posing import RobotPoser
+
+    cfg = _cfg("v2")
+    arbiter = _Arbiter()
+    tips: list[Any] = [None]
+
+    class _Planner:
+        def tips(self, q: Any) -> Any:
+            return tips[0]
+
+    arbiter.controller = type("C", (), {"planner": _Planner()})()
+    touch = teleop_cli._sim_touch(cfg, arbiter)  # noqa: SLF001
+    q = np.zeros(8)
+    assert touch(q, q) == (None, None)
+    poser = RobotPoser.from_urdf(teleop_cli._session_urdf(cfg))  # noqa: SLF001
+    T_world_torso = planar_matrix(*TELEOP_START) @ poser.base_from(
+        "root", lift_raised=1.0
+    )
+    T = np.linalg.inv(T_world_torso)
+    # The table's top, 70 cm ahead of the start, in the torso frame.
+    top = T[:3, :3] @ [TELEOP_START[0] + 0.7, TELEOP_START[1], TABLE_HEIGHT] + T[:3, 3]
+    down = np.eye(3)  # the tip's +Z up: pointing down
+    away = (top + [0.0, 0.0, 0.3], down)
+    for depth, pushed in ((-0.02, False), (0.01, True)):
+        # The fingers end 5 mm past the tip.
+        tips[0] = ((top + [0.0, 0.0, 0.005 - depth], down), away)
+        left, right = touch(q, q)
+        assert (float(left.max()) > 6.0) is pushed, (depth, left)
+        assert float(right.max()) == 0.0
 
 
 def test_vr_server_serves_the_scene_and_lidar() -> None:

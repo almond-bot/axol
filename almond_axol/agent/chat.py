@@ -150,6 +150,16 @@ there.
 - If a tool says something is in the way or out of reach, try another \
 point, approach or arm, or tell the operator what blocks you. Don't guess \
 coordinates you haven't seen.
+- The robot watches every arm move while it runs. A message that starts \
+with "Stopped:" means it stopped the arm on its own: something showed up \
+in the 3D scene on the arm's path, the arm pushed against something, or \
+the object moved. The arm holds where it stopped. Look again before the \
+next move, and don't repeat the same move blindly.
+- pick and line_up follow the object while the gripper comes: if it moved \
+a little, the gripper goes to its new place (object_moved_cm). Going in, \
+putting down and move_gripper stop at the first touch and report \
+touched true. That is expected when the fingers or the held object reach \
+a surface.
 - Keep replies short: a sentence or two per step, plain words, no \
 markdown headings.
 """
@@ -1174,6 +1184,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "between them, opens a little wider than the object, lines up 10 cm "
         "away, goes in, closes and lifts 10 cm. The lift moves first if the "
         "arm can't reach from here, and the base too on a robot with a lidar. "
+        "It runs as one checked sequence: it stops and says why if something "
+        "is in the way, the arm pushes on something or the object moves. "
         "It reports where the jaws stopped: holding false means they missed.",
         schema(
             {
@@ -1327,7 +1339,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
     @tool(
         "move_gripper",
         "Move a gripper by a few centimetres in the torso frame (x forward, y "
-        "left, z up), keeping its orientation.",
+        "left, z up), keeping its orientation. It stops at the first touch "
+        "and reports touched true, so it can go down until contact.",
         schema(
             {
                 "arm": {"type": "string", "enum": ["left", "right"]},

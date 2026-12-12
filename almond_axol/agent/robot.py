@@ -28,6 +28,18 @@ page shows it and its Stop move stops it.
 clear, the lift and base moving first when the arm can't reach from where
 the robot stands: ``jog/reach.py``), refused when it ends short of the
 target, and run to the end. :meth:`RobotTools.interrupt` stops what runs.
+Moves between surfaces (lining up, lifting, backing off) keep
+:data:`TRANSIT_MARGIN_M` from the scene, near the target too; only the
+last few centimetres of a pick or place may touch (``touch``), slowly
+(:data:`APPROACH_SPEED`).
+
+**Guarded.** While a move runs, a :class:`~.guard.MoveGuard` watches it on
+the robot: the live scene along the path ahead, the arm's push, and (for a
+pick or line-up) the object in the overhead camera's depth
+(:class:`~.track.ObjectTrack`). It stops the move and says why; the tool
+reports that to the agent. A move meant to touch ends at the first contact
+as done. An object that moved a little is followed: the move is planned
+again to its new place, at most :data:`MAX_FOLLOWS` times.
 """
 
 from __future__ import annotations
@@ -45,6 +57,7 @@ import numpy as np
 
 from ..constants import GRIPPER_TIP_OFFSET
 from .grasp import Approach, Grasp, axes_quat, closest_arm, grasp_from_hit, quat_axes
+from .guard import MoveGuard, Verdict, Watch
 
 _logger = logging.getLogger(__name__)
 
@@ -103,6 +116,18 @@ OPEN_MARGIN_M = 0.02
 MIN_WIDTH_M = 0.005
 # Longest a lift move may take (s).
 LIFT_TIMEOUT_S = 60.0
+# Moves that touch nothing (lining up, lifting, backing off, reaching a
+# point) keep this far from the scene (m; the page's plans keep 2 cm) and
+# ignore only the points this close to their target (m: every part, the
+# hand), so the hand doesn't skim a table on its way.
+TRANSIT_MARGIN_M = 0.04
+TRANSIT_TARGET_M = (0.03, 0.06)
+# The last few centimetres to an object (going in, putting down) run at
+# this share of the planned speed, so a contact is felt before the arm
+# pushes far.
+APPROACH_SPEED = 0.3
+# Most times one move is planned again to follow an object that moved.
+MAX_FOLLOWS = 3
 
 NOT_RUNNING = "Teleop isn't running. Ask the operator to start Teleop."
 STOPPED = "Stopped by the operator."
@@ -176,6 +201,14 @@ def _holding(measured: float | None, shape: GripperShape, width: float) -> dict:
 
 class AgentError(Exception):
     """A problem to tell the agent, in a sentence it can act on."""
+
+
+class _Guarded(Exception):
+    """The guard stopped the move (its verdict says why)."""
+
+    def __init__(self, verdict: Verdict) -> None:
+        super().__init__(verdict.message)
+        self.verdict = verdict
 
 
 @dataclass(frozen=True)
@@ -254,6 +287,19 @@ def _cm(v: float) -> float:
     return round(float(v) * 100.0, 1)
 
 
+@dataclass(frozen=True)
+class _Chosen:
+    """A pick the agent chose: the arm, the grasp, the object's width (m),
+    the fingers' closing direction (torso frame), and what follows the
+    object (:class:`~.track.ObjectTrack`, or None)."""
+
+    side: str
+    grasp: Grasp
+    width: float
+    closing: np.ndarray
+    track: Any
+
+
 class RobotTools:
     """The agent's robot actions (see the module docs).
 
@@ -286,6 +332,8 @@ class RobotTools:
         self._looks: dict[str, Look] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        # The last move's guard, for its verdict and what its checks cost.
+        self._guard: MoveGuard | None = None
 
     # -- stopping --------------------------------------------------------------
 
@@ -625,9 +673,86 @@ class RobotTools:
         *,
         grip: float | None = None,
         reach: bool = True,
+        touch: bool = False,
+        track: Any = None,
     ) -> dict[str, Any]:
         """Plan ``arm``'s gripper to a torso-frame pose and run the move to
-        the end. ``reach`` lets the lift and base move first."""
+        the end, guarded (see the module docs). ``reach`` lets the lift and
+        base move first. ``touch``: the move may touch (the last few
+        centimetres to an object); contact ends it as done (``touched``).
+        ``track`` follows the object the move goes to
+        (:class:`~.track.ObjectTrack`)."""
+        session = self._session()
+        T0 = self._torso_now()
+        to_scene = None if T0 is None else np.linalg.inv(T0)
+        out: dict[str, Any] = {"arm": arm, "done": True}
+        goal = np.asarray(position, np.float64)
+        for _follow in range(MAX_FOLLOWS + 1):
+            try:
+                moved, plan = self._move_once(
+                    session, arm, [float(v) for v in goal], quaternion,
+                    grip=grip, reach=reach, touch=touch, track=track,
+                    T_scene_torso=to_scene,
+                )  # fmt: skip
+            except _Guarded as stop:
+                verdict = stop.verdict
+                if verdict.kind == "contact" and touch:
+                    out["touched"] = True
+                    break
+                if verdict.kind == "follow" and track is not None:
+                    track.applied = np.asarray(verdict.shift, np.float64)
+                    goal = self._followed(position, to_scene, track.applied)
+                    out["object_moved_cm"] = [_cm(v) for v in track.applied]
+                    continue
+                raise AgentError(verdict.message) from None
+            info = plan.get("reach")
+            if info:
+                out["lift_moved_to"] = round(float(info.get("lift", 0.0)), 2)
+                base = info.get("base") or [0.0, 0.0]
+                out["base_moved_cm"] = [_cm(base[0]), _cm(base[1])]
+            out.update(moved)
+            break
+        else:
+            raise AgentError(
+                "The object kept moving. Look again, and ask the operator to "
+                "keep it still."
+            )
+        return out
+
+    def _torso_now(self) -> np.ndarray | None:
+        to_torso = getattr(self._scene, "torso_from_scene", None)
+        try:
+            T = None if to_torso is None else to_torso()
+        except Exception:  # noqa: BLE001 - moves stay in the torso frame
+            T = None
+        return None if T is None else np.asarray(T, np.float64)
+
+    def _followed(
+        self, position: list[float], to_scene: np.ndarray | None, shift: np.ndarray
+    ) -> np.ndarray:
+        """``position`` (torso frame when the move started) moved by
+        ``shift`` (torso frame now), in the torso frame now."""
+        p = np.asarray(position, np.float64)
+        T = self._torso_now()
+        if to_scene is not None and T is not None:
+            p = T[:3, :3] @ (to_scene[:3, :3] @ p + to_scene[:3, 3]) + T[:3, 3]
+        return p + shift
+
+    def _move_once(
+        self,
+        session: Any,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        *,
+        grip: float | None,
+        reach: bool,
+        touch: bool,
+        track: Any,
+        T_scene_torso: np.ndarray | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Plan and run one move under its guard. Raises :class:`_Guarded`
+        when the guard stops it."""
         from ..jog.session import JogError  # noqa: PLC0415
         from ..serve.reach_link import (  # noqa: PLC0415
             falls_short,
@@ -636,8 +761,7 @@ class RobotTools:
         )
 
         self._check()
-        session = self._session()
-        obstacles = self._obstacles()
+        obstacles = self._obstacles(touch=touch)
         grips = None if grip is None else {arm: float(grip)}
         try:
             plan = session.plan_arms(
@@ -669,20 +793,34 @@ class RobotTools:
                 )  # fmt: skip
                 raise AgentError(_short_message(result))
             self._check()
-            started = start_reach(session, self._scene, int(reached["id"]))
-            if started is None:
-                session.execute(int(reached["id"]))
+            watch = Watch(
+                arm=arm,
+                target=np.asarray(position, np.float64),
+                target_m=_zone(obstacles),
+                touch=touch,
+                track=track,
+                T_scene_torso=T_scene_torso,
+            )
+            guard = MoveGuard(session, self._scene, watch)
+            self._guard = guard
+            with guard:
+                started = start_reach(
+                    session,
+                    self._scene,
+                    int(reached["id"]),
+                    obstacles=lambda: self._obstacles(touch=touch),
+                )
+                if started is None:
+                    if touch:
+                        session.execute(int(reached["id"]), speed=APPROACH_SPEED)
+                    else:
+                        session.execute(int(reached["id"]))
+                moved = self._wait(
+                    session, int(reached["id"]), reach=started is not None, guard=guard
+                )
         except JogError as exc:
             raise AgentError(str(exc)) from exc
-        moved = self._wait(session, int(reached["id"]), reach=started is not None)
-        out: dict[str, Any] = {"arm": arm, "done": True}
-        info = reached.get("reach")
-        if info:
-            out["lift_moved_to"] = round(float(info.get("lift", 0.0)), 2)
-            base = info.get("base") or [0.0, 0.0]
-            out["base_moved_cm"] = [_cm(base[0]), _cm(base[1])]
-        out.update(moved)
-        return out
+        return moved, reached
 
     def _save_failed_move(
         self,
@@ -750,15 +888,35 @@ class RobotTools:
         moves = math.hypot(float(base[0]), float(base[1])) >= 0.005
         return moves and not self._has_lidar()
 
-    def _obstacles(self) -> Any:
+    def _obstacles(self, *, touch: bool = True) -> Any:
+        """The scene for a plan: as the page plans (``touch``: the move may
+        reach a surface at its target), or kept further from, target
+        included, for a move that touches nothing."""
         try:
-            return self._scene.obstacles()
+            obstacles = self._scene.obstacles()
         except Exception:  # noqa: BLE001 - plan without the scene
             _logger.exception("agent: reading the scene for planning failed")
             return None
+        if obstacles is None or touch or not hasattr(obstacles, "with_margin"):
+            return obstacles
+        return obstacles.with_margin(TRANSIT_MARGIN_M, TRANSIT_TARGET_M)
 
-    def _wait(self, session: Any, plan_id: int, *, reach: bool) -> dict[str, Any]:
+    def _wait(
+        self,
+        session: Any,
+        plan_id: int,
+        *,
+        reach: bool,
+        guard: MoveGuard | None = None,
+    ) -> dict[str, Any]:
         end = self._clock() + self._move_timeout
+
+        def stopped(message: str) -> Exception:
+            verdict = None if guard is None else guard.verdict
+            if verdict is not None:
+                return _Guarded(verdict)
+            return AgentError(message)
+
         while True:
             if self._stop.is_set():
                 session.cancel()
@@ -770,12 +928,12 @@ class RobotTools:
                 if state == "done":
                     return {}
                 if state in ("stopped", "failed"):
-                    raise AgentError(job.get("message") or "The move stopped.")
+                    raise stopped(job.get("message") or "The move stopped.")
             else:
                 last = st.get("lastExecution")
                 if last is not None and last.get("id") == plan_id:
                     if last.get("status") != "done":
-                        raise AgentError("The move stopped before the end.")
+                        raise stopped("The move stopped before the end.")
                     return {}
             if self._clock() > end:
                 session.cancel()
@@ -847,7 +1005,13 @@ class RobotTools:
             raise AgentError(str(exc)) from exc
         if move.get("id") is None:
             return {"done": True, "note": "The arms were already at rest."}
-        self._wait(session, int(move["id"]), reach=False)
+        guard = MoveGuard(session, self._scene, Watch(arm="both"))
+        self._guard = guard
+        try:
+            with guard:
+                self._wait(session, int(move["id"]), reach=False, guard=guard)
+        except _Guarded as stop:
+            raise AgentError(stop.verdict.message) from None
         out: dict[str, Any] = {"done": True}
         if move.get("reached") is False:
             out["note"] = (
@@ -857,11 +1021,12 @@ class RobotTools:
 
     def move_by(self, arm: str, dx: float, dy: float, dz: float) -> dict[str, Any]:
         """Move ``arm``'s gripper by (dx, dy, dz) m in the torso frame
-        (+x forward, +y left, +z up), keeping its orientation."""
+        (+x forward, +y left, +z up), keeping its orientation. It may touch
+        what is there: a contact ends it (``touched``)."""
         session = self._session()
         position, quaternion = self._tip(session, arm)
         target = [position[0] + dx, position[1] + dy, position[2] + dz]
-        return self.move_to(arm, target, quaternion, reach=False)
+        return self.move_to(arm, target, quaternion, reach=False, touch=True)
 
     # -- picking and placing -------------------------------------------------------
 
@@ -932,7 +1097,24 @@ class RobotTools:
     ) -> tuple[str, Grasp, float, np.ndarray]:
         """The grasp for a pick whose fingers touch the object at pixels
         ``(x1, y1)`` and ``(x2, y2)``: the arm, the poses, the width between
-        the two points (m) and the closing direction (torso frame).
+        the two points (m) and the closing direction (torso frame). See
+        :meth:`_finger_grasp`."""
+        chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
+        return chosen.side, chosen.grasp, chosen.width, chosen.closing
+
+    def _finger_grasp(
+        self,
+        camera: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        arm: str | None = None,
+        approach: Approach = "above",
+    ) -> _Chosen:
+        """The grasp for a pick whose fingers touch the object at pixels
+        ``(x1, y1)`` and ``(x2, y2)``, and what follows the object.
 
         The centre is the scene point at the midpoint pixel. The two pixels'
         rays meet the plane through the centre, across the approach axis
@@ -989,7 +1171,8 @@ class RobotTools:
         )
         # Down the approach axis: the tip frame goes as deep as puts the
         # fingers' lowest part just above the surface under the object.
-        fingers_in = self.fingers_in(p, axis, width)
+        surface = self._surface(p, axis, width)
+        fingers_in = float(min(surface - PICK_CLEAR_M, PICK_MAX_IN_M))
         tip_in = fingers_in + (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
         # Across: the object goes against a fixed jaw, or in the middle.
         centre = 0.0
@@ -998,17 +1181,39 @@ class RobotTools:
             centre = jaw - math.copysign(width / 2.0 + JAW_GAP_M, jaw)
         grasp = p - axis * tip_in - x_axis * centre
         back = grasp + axis * (tip_in + STANDOFF_M)
-        return (
-            side,
-            Grasp(
+        return _Chosen(
+            side=side,
+            grasp=Grasp(
                 grasp=([float(v) for v in grasp], q),
                 approach=([float(v) for v in back], q),
                 point=p,
                 axis=axis,
             ),
-            width,
-            x_axis,
+            width=width,
+            closing=x_axis,
+            track=self._track(look, p, axis, width, surface, T),
         )
+
+    def _track(
+        self,
+        look: Look,
+        top: np.ndarray,
+        axis: np.ndarray,
+        width: float,
+        surface: float,
+        T_torso_scene: np.ndarray,
+    ) -> Any:
+        """What follows the object at ``top`` in the overhead depth, or None
+        (another camera's image, or the object not found in it)."""
+        from .track import ObjectTrack  # noqa: PLC0415
+
+        try:
+            return ObjectTrack.from_look(
+                self._scene, look, top, axis, width, surface, T_torso_scene
+            )
+        except Exception:  # noqa: BLE001 - the pick goes on without it
+            _logger.warning("agent: finding the object to follow failed", exc_info=True)
+            return None
 
     def fingers_in(self, top: np.ndarray, axis: np.ndarray, width: float) -> float:
         """How far below the object's top ``top`` (torso frame, along the
@@ -1020,6 +1225,11 @@ class RobotTools:
         Raises :class:`AgentError` when no surface shows around the object,
         rather than guess a depth that could drive the fingers into it.
         """
+        surface = self._surface(top, axis, width)
+        return float(min(surface - PICK_CLEAR_M, PICK_MAX_IN_M))
+
+    def _surface(self, top: np.ndarray, axis: np.ndarray, width: float) -> float:
+        """:meth:`support_below`, or :class:`AgentError` when none shows."""
         surface = self.support_below(top, axis, width)
         if surface is None:
             raise AgentError(
@@ -1027,7 +1237,7 @@ class RobotTools:
                 "far down to go. Look through the overhead camera and pick with "
                 "points on its image."
             )
-        return float(min(surface - PICK_CLEAR_M, PICK_MAX_IN_M))
+        return float(surface)
 
     def support_below(
         self, top: np.ndarray, axis: np.ndarray, width: float
@@ -1108,34 +1318,65 @@ class RobotTools:
         """Pick the object whose sides are at pixels ``(x1, y1)`` and
         ``(x2, y2)`` (where the fingers should touch it): turn the gripper so
         the fingers close along that line, open a little wider than the
-        object, line up, go in, close and lift it :data:`LIFT_M`."""
-        side, grasp, width, closing = self.finger_grasp(
-            camera, x1, y1, x2, y2, arm=arm, approach=approach
+        object, line up, go in, close and lift it :data:`LIFT_M`.
+
+        It runs as one checked sequence, with no round trip to the agent
+        between steps: each move is guarded (the module docs), the object
+        is followed in the overhead depth while the gripper comes, going in
+        ends at the first contact, and the jaws' measured opening says
+        whether it holds something. A check that fails stops the pick and
+        says where the gripper is."""
+        chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
+        side, grasp, width, track = (
+            chosen.side,
+            chosen.grasp,
+            chosen.width,
+            chosen.track,
         )
         session = self._session()
+        T0 = self._torso_now()
+        to_scene = None if T0 is None else np.linalg.inv(T0)
         stroke = self.max_width(session, side)
         opening = 1.0 if stroke is None else min(1.0, (width + OPEN_MARGIN_M) / stroke)
         steps: list[str] = []
-        first = self.move_to(side, *grasp.approach, grip=opening)
+        first = self.move_to(side, *grasp.approach, grip=opening, track=track)
         steps.append(
             f"lined up {round(STANDOFF_M * 100)} cm away, fingers turned to the "
             f"two points, gripper open {round(opening * 100)}%"
         )
-        self.move_to(side, *grasp.grasp, reach=False)
+        shift = np.zeros(3) if track is None else np.asarray(track.applied)
+        if "object_moved_cm" in first:
+            steps.append(
+                f"followed the object, which moved {_cm(np.linalg.norm(shift))} cm"
+            )
+        going_in = self._followed(grasp.grasp[0], to_scene, shift)
+        try:
+            went = self.move_to(
+                side, list(going_in), grasp.grasp[1], reach=False, touch=True,
+                track=track,
+            )  # fmt: skip
+        except AgentError as exc:
+            raise AgentError(
+                f"{exc} The gripper stopped on its way in, open, and holds nothing."
+            ) from None
         shape = gripper_shape(
             getattr(getattr(session, "controller", None), "gripper_joints", None)
         )
-        tip_in = float((grasp.point - np.asarray(grasp.grasp[0])) @ grasp.axis)
+        tip, _ = self._tip(session, side)
+        point = self._followed(list(grasp.point), to_scene, shift)
+        tip_in = float((point - np.asarray(tip)) @ grasp.axis)
         fingers_in = tip_in - (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
-        steps.append(f"went in, fingers {_cm(fingers_in)} cm below the top")
+        if went.get("touched"):
+            steps.append(
+                f"went in until the fingers touched something, {_cm(fingers_in)} "
+                "cm below the top"
+            )
+        else:
+            steps.append(f"went in, fingers {_cm(fingers_in)} cm below the top")
         closed = self.grip(side, 0.0)
         measured = closed.get("measured_opening")
         steps.append("closed the gripper")
-        lift = [
-            grasp.grasp[0][0],
-            grasp.grasp[0][1],
-            grasp.grasp[0][2] + LIFT_M,
-        ]
+        lift = (np.asarray(tip) + grasp.axis * LIFT_M).tolist()
         try:
             self.move_to(side, lift, grasp.grasp[1], reach=False)
             steps.append(f"lifted it {round(LIFT_M * 100)} cm")
@@ -1145,12 +1386,14 @@ class RobotTools:
             "arm": side,
             "steps": steps,
             "width_cm": _cm(width),
-            "closing_direction": [round(float(v), 2) for v in closing],
+            "closing_direction": [round(float(v), 2) for v in chosen.closing],
             "gripper_opening": closed["opening"],
-            "point_cm": [_cm(v) for v in grasp.point],
+            "point_cm": [_cm(v) for v in point],
         }
+        if went.get("touched"):
+            out["touched"] = True
         out.update(_holding(measured, shape, width))
-        for key in ("lift_moved_to", "base_moved_cm"):
+        for key in ("lift_moved_to", "base_moved_cm", "object_moved_cm"):
             if key in first:
                 out[key] = first[key]
         return out
@@ -1170,19 +1413,18 @@ class RobotTools:
         pixels ``(x1, y1)`` and ``(x2, y2)``, turned and open as a pick
         would, and return that arm's wrist camera image taken there (None
         when it has none), so the points can be set again close up."""
-        side, grasp, width, _closing = self.finger_grasp(
-            camera, x1, y1, x2, y2, arm=arm, approach=approach
-        )
+        chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
+        side, grasp, width = chosen.side, chosen.grasp, chosen.width
         session = self._session()
         stroke = self.max_width(session, side)
         opening = 1.0 if stroke is None else min(1.0, (width + OPEN_MARGIN_M) / stroke)
-        moved = self.move_to(side, *grasp.approach, grip=opening)
+        moved = self.move_to(side, *grasp.approach, grip=opening, track=chosen.track)
         out: dict[str, Any] = {
             "arm": side,
             "step": f"lined up {round(STANDOFF_M * 100)} cm away, turned and open",
             "width_cm": _cm(width),
         }
-        for key in ("lift_moved_to", "base_moved_cm"):
+        for key in ("lift_moved_to", "base_moved_cm", "object_moved_cm"):
             if key in moved:
                 out[key] = moved[key]
         wrist = f"{side}_arm"
@@ -1279,13 +1521,28 @@ class RobotTools:
             axis=grasp.axis,
         )
         steps: list[str] = []
+        T0 = self._torso_now()
+        to_scene = None if T0 is None else np.linalg.inv(T0)
         first = self.move_to(arm, *grasp.approach)
         steps.append("lined up above the spot")
-        self.move_to(arm, *grasp.grasp, reach=False)
-        steps.append("went down")
+        down = self._followed(grasp.grasp[0], to_scene, np.zeros(3))
+        try:
+            went = self.move_to(
+                arm, list(down), grasp.grasp[1], reach=False, touch=True
+            )
+        except AgentError as exc:
+            raise AgentError(
+                f"{exc} The gripper stopped on its way down and still holds the object."
+            ) from None
+        steps.append(
+            "went down until what it holds touched something"
+            if went.get("touched")
+            else "went down"
+        )
         self.grip(arm, 1.0)
         steps.append("opened the gripper")
-        up = [grasp.grasp[0][0], grasp.grasp[0][1], grasp.grasp[0][2] + LIFT_M]
+        tip, _ = self._tip(session, arm)
+        up = [tip[0], tip[1], tip[2] + LIFT_M]
         try:
             self.move_to(arm, up, grasp.grasp[1], reach=False)
             steps.append(f"backed off {round(LIFT_M * 100)} cm")
@@ -1296,6 +1553,17 @@ class RobotTools:
             if key in first:
                 out[key] = first[key]
         return out
+
+
+def _zone(obstacles: Any) -> tuple[float, float]:
+    """The zone around the target the plan ignored (m)."""
+    from ..kinematics.arm_ik import (  # noqa: PLC0415
+        OBSTACLE_HAND_TARGET_M,
+        OBSTACLE_TARGET_M,
+    )
+
+    zone = getattr(obstacles, "target_m", None)
+    return zone if zone is not None else (OBSTACLE_TARGET_M, OBSTACLE_HAND_TARGET_M)
 
 
 def _short_message(result: dict[str, Any]) -> str:

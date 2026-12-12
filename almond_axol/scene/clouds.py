@@ -50,6 +50,7 @@ from __future__ import annotations
 import struct
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -148,6 +149,57 @@ def decode_cloud(buf: bytes | bytearray | memoryview) -> CloudFrame:
         epoch, seq, flags, t, slot, K, T,  # type: ignore[arg-type]
         mm.astype(np.float32) / 1000.0, buf[HEADER + dn :], (iw, ih),
     )  # fmt: skip
+
+
+@dataclass(frozen=True, eq=False)
+class CloudInfo:
+    """An ``LPC1``'s header: everything but the depth and the image."""
+
+    epoch: int
+    seq: int
+    t: float
+    slot: str
+    K: tuple[float, float, float, float]
+    T_scene_cam: np.ndarray
+    grid: tuple[int, int]
+    """The depth grid's ``(w, h)``."""
+
+
+def cloud_info(buf: bytes) -> CloudInfo:
+    """The header of an ``LPC1``, without decoding its depth."""
+    if len(buf) < HEADER or bytes(buf[:4]) != MAGIC:
+        raise ValueError("not a live point cloud")
+    f = _CLOUD.unpack_from(buf)
+    epoch, seq, _flags, t, w, h = f[1:7]
+    T = np.eye(4)
+    T[:3, :4] = np.asarray(f[13:25], np.float64).reshape(3, 4)
+    return CloudInfo(
+        epoch, seq, t, f[25].rstrip(b"\0").decode("utf-8"),
+        tuple(float(v) for v in f[9:13]), T, (w, h),  # type: ignore[arg-type]
+    )  # fmt: skip
+
+
+def cloud_depth_window(
+    buf: bytes, rows: tuple[int, int], cols: tuple[int, int]
+) -> np.ndarray:
+    """Part of an ``LPC1``'s depth (metres, 0: none): grid rows
+    ``rows[0]:rows[1]`` and columns ``cols[0]:cols[1]``. Cheaper than
+    :func:`decode_cloud` for a small part near the top left of a big grid:
+    the running sums stop at the window."""
+    f = _CLOUD.unpack_from(buf)
+    w, h = f[5], f[6]
+    dn = f[26]
+    v0, v1 = max(0, int(rows[0])), min(h, int(rows[1]))
+    u0, u1 = max(0, int(cols[0])), min(w, int(cols[1]))
+    if v1 <= v0 or u1 <= u0:
+        return np.zeros((0, 0), np.float32)
+    raw = zlib.decompress(bytes(buf[HEADER : HEADER + dn]))
+    if len(raw) != h * w * 2:
+        raise ValueError("live point cloud has the wrong size")
+    coded = np.frombuffer(raw, "<u2").reshape(h, w)[:v1, :u1]
+    # The 2-D running sum of gradient_decode, modulo 2^16, up to the window.
+    mm = np.cumsum(np.cumsum(coded, axis=1, dtype=np.uint16), axis=0, dtype=np.uint16)
+    return mm[v0:v1, u0:u1].astype(np.float32) / 1000.0
 
 
 def is_cloud(buf: bytes | bytearray | memoryview) -> bool:

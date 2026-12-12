@@ -72,10 +72,12 @@ class BasePose:
 class PageReachHost:
     """A :class:`~almond_axol.jog.reach.ReachHost` over a page and the hub."""
 
-    def __init__(self, page: Any, hub: Any) -> None:
+    def __init__(self, page: Any, hub: Any, obstacles: Any = None) -> None:
         self._page = page
         self._hub = hub
         self._controller = page.controller
+        # The scene the arm's plan keeps clear of (default: the hub's).
+        self._obstacles = obstacles or hub.obstacles
         self.base_pose = BasePose(self._controller.base_pose)
 
     def lift_raised(self) -> float | None:
@@ -100,7 +102,7 @@ class PageReachHost:
         position = [float(v) for v in T[:3, 3]]
         quaternion = [float(v) for v in Rotation.from_matrix(T[:3, :3]).as_quat()]
         return self._page.plan_arms(
-            {arm: (position, quaternion)}, grips, obstacles=self._hub.obstacles()
+            {arm: (position, quaternion)}, grips, obstacles=self._obstacles()
         )
 
     def execute(self, plan_id: int) -> dict[str, Any]:
@@ -156,14 +158,18 @@ def plan_reach(
     )
 
 
-def start_reach(page: Any, hub: Any, plan_id: int) -> dict[str, Any] | None:
-    """Run reach plan ``plan_id``; None when it is an ordinary plan."""
+def start_reach(
+    page: Any, hub: Any, plan_id: int, *, obstacles: Any = None
+) -> dict[str, Any] | None:
+    """Run reach plan ``plan_id``; None when it is an ordinary plan.
+    ``obstacles`` gives the scene the arm's last plan keeps clear of
+    (default: ``hub.obstacles``)."""
     controller = getattr(page, "controller", None)
     take = getattr(controller, "take_reach", None)
     goal: ReachGoal | None = None if take is None else take(plan_id)
     if goal is None:
         return None
-    job = ReachJob(PageReachHost(page, hub), goal)
+    job = ReachJob(PageReachHost(page, hub, obstacles), goal)
     controller.attach_reach(job)
     job.start()
     return {"id": plan_id, "reach": True}
