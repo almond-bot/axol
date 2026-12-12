@@ -36,6 +36,7 @@ import {
   LineBasicMaterial,
   LineSegments,
   LoadingManager,
+  MathUtils,
   Matrix4,
   Mesh,
   MeshBasicMaterial,
@@ -523,17 +524,21 @@ function LidarLayer({
   hide?: LiveHide
 }) {
   const group = useRef<Group>(null)
+  // Where the lidar sees from (its mount, in the scan's frame).
+  const origin = useRef<Group>(null)
   const base = robot.links.jelly ?? robot.links.cart
   const floor = robot.links.floor
   const lift = useMemo(() => new Matrix4(), [])
-  // The live scan hides the map where it has points (the last 1.5 s of it),
-  // while it is shown; the cover centres on the robot's floor.
+  // The live scan hides the map where it has points (the last 1.5 s of it)
+  // and where it sees past the map, while it is shown; the cover centres on
+  // the robot's floor.
   const scanShown = lidar.showScan !== false
   useEffect(() => {
     if (!hide) return
     const source = {
       points: () => lidar.cloud.recent(LIVE_COVER_MS),
       frame: () => group.current,
+      origin: () => origin.current,
     }
     hide.setCentre(group.current)
     if (scanShown) hide.addSource("lidar", source)
@@ -569,6 +574,18 @@ function LidarLayer({
       <group ref={group} matrixAutoUpdate={false} visible={lidar.showScan !== false}>
         <LidarPoints cloud={lidar.cloud} settings={lidar.settings} />
         {lidar.mount && <LidarMarker mount={lidar.mount} />}
+        {lidar.mount && (
+          <group
+            ref={origin}
+            position={[lidar.mount.x, lidar.mount.y, lidar.mount.z]}
+            rotation={[
+              MathUtils.degToRad(lidar.mount.roll),
+              MathUtils.degToRad(lidar.mount.pitch),
+              MathUtils.degToRad(lidar.mount.yaw),
+              "ZYX",
+            ]}
+          />
+        )}
       </group>
     </>
   )

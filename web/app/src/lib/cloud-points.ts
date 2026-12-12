@@ -46,6 +46,8 @@ import {
   NearestFilter,
   Points,
   RedFormat,
+  RepeatWrapping,
+  ClampToEdgeWrapping,
   ShaderMaterial,
   Sphere,
   Texture,
@@ -58,6 +60,16 @@ import {
   type WebGLProgramParametersWithUniforms,
 } from "three"
 import { CoverGrid } from "@/lib/live-cover"
+import {
+  RANGE_AZ,
+  RANGE_EL,
+  RANGE_EL_MAX,
+  RANGE_EL_MIN,
+  RANGE_MARGIN,
+  RANGE_NEAR,
+  RANGE_SLACK,
+  RangeImage,
+} from "@/lib/live-range"
 import { SHADE_PASS } from "@/lib/depth-shading"
 import { AGE_GLSL } from "@/lib/scene-cloud"
 import type { CloudFrame, CloudImage, LiveClouds } from "@/lib/scene-clouds"
@@ -105,10 +117,12 @@ export function cloudHideUniforms(): CloudHideUniforms {
 }
 
 /** Points a layer adds to the live cover: xyz, how many, and the layer's
- * frame (its world matrix places them). */
+ * frame (its world matrix places them). A lidar also gives where it sees
+ * from (`origin`), and its points fill the range image (lib/live-range.ts). */
 export interface CoverSource {
   points: () => { positions: Float32Array; count: number }[]
   frame: () => Object3D | null
+  origin?: () => Object3D | null
 }
 
 /** How often the live cover is built again (ms). */
@@ -125,6 +139,28 @@ bool coverHides(vec3 world) {
   vec3 uvw = (world - uCoverOrigin) / uCoverSize;
   if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) return false;
   return texture(uCover, uvw).r > 0.01;
+}
+`
+
+const glslFloat = (v: number) => (Number.isInteger(v) ? `${v}.0` : `${v}`)
+
+/** Hides a map point the live lidar now sees past (world frame; see lib/live-range.ts). */
+export const RANGE_GLSL = /* glsl */ `
+uniform highp sampler2D uRange;
+uniform mat4 uLidarFromWorld;
+uniform float uRangeOn;
+bool rangeHides(vec3 world) {
+  if (uRangeOn < 0.5) return false;
+  vec3 p = (uLidarFromWorld * vec4(world, 1.0)).xyz;
+  float r = length(p);
+  if (r < ${glslFloat(RANGE_NEAR)}) return false;
+  float el = atan(p.z, length(p.xy));
+  float v = (el - (${glslFloat(RANGE_EL_MIN)})) / ${glslFloat(RANGE_EL_MAX - RANGE_EL_MIN)};
+  if (v < 0.0 || v >= 1.0) return false;
+  float u = (atan(p.y, p.x) + 3.14159265) / 6.28318531;
+  ivec2 texel = ivec2(min(floor(u * ${glslFloat(RANGE_AZ)}), ${glslFloat(RANGE_AZ - 1)}), floor(v * ${glslFloat(RANGE_EL)}));
+  float s = texelFetch(uRange, texel, 0).r;
+  return s > 0.0 && r < s - (${glslFloat(RANGE_MARGIN)} + ${glslFloat(RANGE_SLACK)} * s);
 }
 `
 
@@ -145,7 +181,15 @@ export class LiveHide {
     uCoverSize: { value: Vector3 }
     uCoverOn: { value: number }
   }
+  readonly range = new RangeImage()
+  readonly rangeTexture: DataTexture
+  readonly rangeUniforms: {
+    uRange: { value: DataTexture }
+    uLidarFromWorld: { value: Matrix4 }
+    uRangeOn: { value: number }
+  }
   private sources = new Map<string, CoverSource>()
+  private readonly lidarFrom = new Matrix4()
   /** An object on the robot's floor: the live cover centres on it. */
   private centre: Object3D | null = null
   private builtAt = -Infinity
@@ -166,6 +210,18 @@ export class LiveHide {
       uCoverOrigin: { value: new Vector3() },
       uCoverSize: { value: new Vector3(...this.grid.size) },
       uCoverOn: { value: 0 },
+    }
+    const range = new DataTexture(this.range.data, RANGE_AZ, RANGE_EL, RedFormat, FloatType)
+    range.minFilter = NearestFilter
+    range.magFilter = NearestFilter
+    range.wrapS = RepeatWrapping
+    range.wrapT = ClampToEdgeWrapping
+    range.needsUpdate = true
+    this.rangeTexture = range
+    this.rangeUniforms = {
+      uRange: { value: range },
+      uLidarFromWorld: { value: new Matrix4() },
+      uRangeOn: { value: 0 },
     }
   }
 
@@ -192,19 +248,35 @@ export class LiveHide {
     this.builtAt = now
     const grid = this.grid
     if (!centre || this.sources.size === 0) {
-      if (this.cover.uCoverOn.value === 0) return false
+      if (this.cover.uCoverOn.value === 0 && this.rangeUniforms.uRangeOn.value === 0) return false
       this.cover.uCoverOn.value = 0
+      this.rangeUniforms.uRangeOn.value = 0
       return true
     }
     centre.getWorldPosition(this.world)
     grid.reset([this.world.x, this.world.y, this.world.z])
+    const range = this.range
+    range.reset()
+    let ranged = false
     for (const source of this.sources.values()) {
       const frame = source.frame()
       if (!frame) continue
       frame.updateWorldMatrix(true, false)
-      for (const { positions, count } of source.points())
+      const origin = ranged ? null : (source.origin?.() ?? null)
+      if (origin) {
+        origin.updateWorldMatrix(true, false)
+        this.rangeUniforms.uLidarFromWorld.value.copy(origin.matrixWorld).invert()
+        this.lidarFrom.copy(this.rangeUniforms.uLidarFromWorld.value).multiply(frame.matrixWorld)
+        ranged = true
+      }
+      for (const { positions, count } of source.points()) {
         grid.add(positions, count, frame.matrixWorld.elements)
+        if (origin) range.add(positions, count, this.lidarFrom.elements)
+      }
     }
+    range.finish()
+    this.rangeUniforms.uRangeOn.value = ranged && range.filled > 0 ? 1 : 0
+    this.rangeTexture.needsUpdate = true
     this.cover.uCoverOrigin.value.set(...grid.origin)
     this.cover.uCoverOn.value = grid.filled > 0 ? 1 : 0
     this.coverTexture.needsUpdate = true
@@ -234,20 +306,21 @@ export class LiveHide {
 }
 
 /** The map points' shader change: skip a point a live camera cloud or the
- * live cover hides. */
+ * live cover hides, or one the live lidar sees past. */
 export function mapHideShader(hide: LiveHide) {
   return (shader: WebGLProgramParametersWithUniforms) => {
-    Object.assign(shader.uniforms, hide.uniforms, hide.toScene, hide.cover)
+    Object.assign(shader.uniforms, hide.uniforms, hide.toScene, hide.cover, hide.rangeUniforms)
     shader.vertexShader = shader.vertexShader
       .replace(
         "void main() {",
-        `uniform mat4 uToScene;\nuniform float uHideOn;\n${CLOUD_HIDE_GLSL}\n${COVER_GLSL}\nvoid main() {`
+        `uniform mat4 uToScene;\nuniform float uHideOn;\n${CLOUD_HIDE_GLSL}\n${COVER_GLSL}\n${RANGE_GLSL}\nvoid main() {`
       )
       .replace(
         "#include <fog_vertex>",
         `#include <fog_vertex>
         if ((uHideOn > 0.5 && cloudHides((uToScene * vec4(transformed, 1.0)).xyz)) ||
-            coverHides((modelMatrix * vec4(transformed, 1.0)).xyz)) {
+            coverHides((modelMatrix * vec4(transformed, 1.0)).xyz) ||
+            rangeHides((modelMatrix * vec4(transformed, 1.0)).xyz)) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           gl_PointSize = 0.0;
         }`

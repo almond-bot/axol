@@ -59,7 +59,7 @@ export function MapPoints({ map, clip, hide }: { map: LidarMap; clip: Plane[]; h
         size={MAP_POINT_SIZE}
         clippingPlanes={clip}
         onBeforeCompile={compile}
-        customProgramCacheKey={hide ? () => "map-points-live-cover" : undefined}
+        customProgramCacheKey={hide ? () => "map-points-live-range" : undefined}
       />
     </points>
   )
