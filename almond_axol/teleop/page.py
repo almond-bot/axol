@@ -61,6 +61,11 @@ HEADSET_DRIVING = (
 ARMS_RESETTING = "The arms are moving to rest. Wait for them to stop."
 ARMS_LIMP = "The arms are limp after a contact. Press Go to rest to continue."
 
+# A planned move meant to touch something (the slow last centimetres of a
+# pick or a place) ends at the touch on its own; the arms go limp only past
+# this multiple of the contact stop, as a backstop.
+TOUCH_LIMP_FACTOR = 2.5
+
 # Base, lift and tips loop rate (Hz), and how often the base pose goes to the
 # scene feed.
 _BASE_RATE_HZ = 100.0
@@ -311,6 +316,8 @@ class TeleopArbiter:
         self._feed_epoch = 0
         # A made-up touch for sim (jog/touch.py), so contact works there too.
         self._sim_touch: Any = None
+        # Why the arms should go limp, until the control loop takes it.
+        self._limp: str | None = None
 
     # -- wiring ---------------------------------------------------------------
 
@@ -667,6 +674,33 @@ class TeleopArbiter:
         config = getattr(core, "config", None)
         value = getattr(config, "reset_torque_threshold", None)
         return None if value is None else float(value)
+
+    def move_contact_limit(self) -> float | None:
+        """The torque (Nm) past which the page's running move counts as a
+        collision and the arms go limp, as in a return to rest: the
+        session's contact stop, :data:`TOUCH_LIMP_FACTOR` times it for a
+        move meant to touch. None when no page move runs or the stop is
+        off."""
+        if not self._page_owned:
+            return None
+        touch = self.controller.move_may_touch()
+        limit = self.contact_threshold()
+        if touch is None or limit is None or limit <= 0:
+            return None
+        return limit * TOUCH_LIMP_FACTOR if touch else limit
+
+    def request_limp(self, reason: str) -> None:
+        """Stop the page's move and let the arms go limp, as after a
+        contact in a return to rest (the control loop takes it on its next
+        tick). Go to rest ends it."""
+        with self._lock:
+            self._limp = reason
+
+    def take_limp(self) -> str | None:
+        """A limp request waiting for the control loop, once."""
+        with self._lock:
+            reason, self._limp = self._limp, None
+        return reason
 
     def current_q(self) -> np.ndarray:
         return self.controller.current_q()

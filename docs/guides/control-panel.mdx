@@ -233,7 +233,7 @@ Settings that apply to every run live on the **Settings** page. Switch between *
 | **Rest pose** | A 3D editor with a slider per joint. The arms start from and return to this pose in teleop and data collection. |
 | **Kinematics** | The **IK solver** (`jax` by default, or `mink`, see [Mink IK](/operations/mink)) and its main weights. |
 
-**Contact stops.** The **Return-to-rest contact stop** is always on: it stops a return to rest that runs into something and leaves the arms limp. The **Teleop contact stop** and **Policy contact stop** are off by default. Turn one on to stop the arms and leave them limp when they push on something during teleop or a policy run. Raise a threshold if normal motion trips it.
+**Contact stops.** The **Return-to-rest contact stop** is always on: it stops a return to rest that runs into something and leaves the arms limp. It also guards each move you or the agent start from the Teleop page, with a higher limit for the slow last centimeters of a pick or a place. After it stops a move, free the arms by hand, then press **Go to rest**. The **Teleop contact stop** and **Policy contact stop** are off by default. Turn one on to stop the arms and leave them limp when they push on something during teleop or a policy run. Raise a threshold if normal motion trips it.
 
 **Axol arms.** Turn it off to drive only Jelly, from the headset or the **Teleop** page. Axol doesn't need to be connected then.
 

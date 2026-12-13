@@ -18,6 +18,7 @@ from almond_axol.teleop.page import (
     ARMS_LIMP,
     ARMS_RESETTING,
     HEADSET_DRIVING,
+    TOUCH_LIMP_FACTOR,
     PagePlanConfig,
     TeleopArbiter,
 )
@@ -245,6 +246,32 @@ def test_a_contact_stop_takes_the_arms_from_the_page() -> None:
     assert arbiter.owner() == "none"
     left, _ = _tick(arbiter)
     np.testing.assert_allclose(left, _vr_pose()[0])
+
+
+def test_a_page_move_is_watched_for_collisions_and_can_go_limp() -> None:
+    """While a page or agent move runs, the control loop watches it with
+    the return to rest's contact stop (a higher limit for a move meant to
+    touch), and a limp request waits for the loop once."""
+    arbiter, core = _arbiter()
+    core.config = SimpleNamespace(reset_torque_threshold=6.0)  # type: ignore[attr-defined]
+    assert arbiter.move_contact_limit() is None
+    _start_move(arbiter)
+    _tick(arbiter)
+    assert arbiter.move_contact_limit() == 6.0
+    arbiter.cancel()
+    _tick(arbiter)
+    assert arbiter.move_contact_limit() is None
+    plan = arbiter.plan("left", [0.3, 0.25, 0.3], QUAT)
+    arbiter.execute(plan["id"], speed=0.3)
+    _tick(arbiter)
+    assert arbiter.move_contact_limit() == pytest.approx(6.0 * TOUCH_LIMP_FACTOR)
+    # The contact stop turned off: no watch.
+    core.config.reset_torque_threshold = 0.0  # type: ignore[attr-defined]
+    assert arbiter.move_contact_limit() is None
+    assert arbiter.take_limp() is None
+    arbiter.request_limp("pushed")
+    assert arbiter.take_limp() == "pushed"
+    assert arbiter.take_limp() is None
 
 
 def test_page_speeds_reach_the_planner() -> None:

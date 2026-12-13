@@ -277,7 +277,13 @@ class MoveGuard:
         except Exception:  # noqa: BLE001 - the agent still sees the verdict
             _logger.exception("agent guard: stopping the move failed")
         if verdict.kind == "contact":
-            self._relieve()
+            limp = getattr(self._session, "request_limp", None)
+            if not self.watch.touch and limp is not None and self._on_robot():
+                # A collision on the way: the arms go limp, as after a
+                # contact in a return to rest, until Go to rest.
+                limp(verdict.message)
+            else:
+                self._relieve()
 
     # -- one check ---------------------------------------------------------------
 
@@ -333,11 +339,22 @@ class MoveGuard:
         if self.watch.touch:
             return Verdict("contact", f"{who} touched something and stopped there.")
         _logger.info("agent guard: contact (%s)", detail)
+        if self._on_robot() and hasattr(self._session, "request_limp"):
+            return Verdict(
+                "contact",
+                f"Stopped: {who.lower()} pushed against something on the way, "
+                "and the arms went limp. Ask the operator to free them and "
+                "press Go to rest, then look again.",
+            )
         return Verdict(
             "contact",
             f"Stopped: {who.lower()} pushed against something on the way. "
             "Look again, then plan around it.",
         )
+
+    def _on_robot(self) -> bool:
+        robot = getattr(self._controller, "_robot", None)
+        return getattr(robot, "mode", None) == "hardware"
 
     def _measured(self) -> np.ndarray | None:
         """The arms' measured joints ``(14,)``, on the robot, when fresh."""

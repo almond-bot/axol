@@ -1040,6 +1040,10 @@ class VRTeleop:
             if guard and self._config.teleop_torque_threshold > 0
             else None
         )
+        # Planned moves from the page or the robot agent: the same trip as
+        # a return to rest (hardware only). A collision stops the move and
+        # the arms go limp until Go to rest. See TeleopArbiter.request_limp.
+        move_watchdog: ContactWatchdog | None = None
 
         # enable() has already received PyRoKi's first solution before run()
         # can be entered. Publish this exact boundary for the independently
@@ -1141,6 +1145,37 @@ class VRTeleop:
                         track_watchdog = ContactWatchdog(
                             self._config.teleop_torque_threshold
                         )
+                        deadline = time.perf_counter()
+                        prev_iter = 0.0
+                if guard and self._arbiter is not None and left is not None:
+                    reason = self._arbiter.take_limp()
+                    limit = self._arbiter.move_contact_limit()
+                    if limit is None:
+                        move_watchdog = None
+                    else:
+                        if move_watchdog is None or move_watchdog.threshold != limit:
+                            move_watchdog = ContactWatchdog(limit)
+                        tripped = move_watchdog.update(
+                            self._robot.torque_residuals()  # type: ignore[attr-defined]
+                        )
+                        if tripped is not None and reason is None:
+                            joint, residual = tripped
+                            reason = (
+                                f"{joint} torque residual {residual:.1f} exceeds "
+                                f"{limit:.1f}"
+                            )
+                    if reason is not None:
+                        _logger.warning("page move contact: %s — going limp", reason)
+                        self._arbiter.cancel()
+                        move_watchdog = None
+                        await self._core.contact_hold(
+                            gravity_step=self._guard_gravity_step,
+                            reset_command_state=self._robot.reset_command_state,  # type: ignore[attr-defined]
+                            get_positions=self._guard_positions,
+                            stopped=lambda: False,  # unwound by task cancellation
+                            announce=_logger.info,
+                        )
+                        self._arbiter.release_page_arms()
                         deadline = time.perf_counter()
                         prev_iter = 0.0
                         continue

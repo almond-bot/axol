@@ -213,6 +213,8 @@ class _Execution:
     """Samples sent so far."""
     elapsed: float = 0.0
     cancelled: bool = False
+    touch: bool = False
+    """Played slower because it may touch something (see execute)."""
 
 
 def _slowed(trajectory: list[np.ndarray], speed: float) -> list[np.ndarray]:
@@ -908,7 +910,7 @@ class JogController:
             if speed < 1.0:
                 trajectory = _slowed(trajectory, speed)
             self._execution = _Execution(
-                plan.id, plan.arm, trajectory, float(plan.rate)
+                plan.id, plan.arm, trajectory, float(plan.rate), touch=speed < 1.0
             )
             self._grip_goal.update(self._plan_grips.pop(plan_id, {}))
             self._last_result = None
@@ -924,6 +926,15 @@ class JogController:
             if execution is None or execution.cancelled:
                 return None
             return execution.id, execution.arm, execution.trajectory, execution.step
+
+    def move_may_touch(self) -> bool | None:
+        """Whether the move streaming now may touch something (played
+        slower, see :meth:`execute`); None when no move runs."""
+        with self._lock:
+            execution = self._execution
+            if execution is None or execution.cancelled:
+                return None
+            return execution.touch
 
     def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
         """Move both arms to the rest pose, clear of the body, each other and

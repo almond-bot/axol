@@ -93,7 +93,7 @@ The robot watches every arm move the agent makes while it runs. It stops the arm
 - The arm pushes against something.
 - The object moves more than 3 cm, or disappears, while the gripper comes to pick it. The robot finds the object in the overhead camera's depth.
 
-The arm stops smoothly and holds where it stopped. The chat shows the step with a warning sign and a reason that starts with **Stopped:**. Claude then looks again and tries another way, or asks you for help.
+The arm stops smoothly and holds where it stopped. If the arm pushed against something, the arms go limp instead, as after a contact in a return to rest. Free them by hand, then press **Go to rest**. The chat shows the step with a warning sign and a reason that starts with **Stopped:**. Claude then looks again and tries another way, or asks you for help.
 
 Some stops are part of the task:
 
@@ -152,7 +152,7 @@ Press **New chat** to clear the chat and start again. Claude doesn't remember th
 | **Something in the scene is in the way of that move.** | Clear the way, or ask the agent to come from another side. |
 | **Stopped: the 3D scene shows something 0.5 cm from the left arm's path.** | Check what is near the arm, and clear it if you can. The agent looks again and plans another way. |
 | **Stopped: the left arm came 1.2 cm from something in the 3D scene.** | Raise the lift, or move the robot back from the desk, then give the task again. |
-| **Stopped: the left arm pushed against something on the way.** | Check that nothing holds or blocks the arm. Then give the task again. |
+| **Stopped: the left arm pushed against something on the way, and the arms went limp.** | Free the arms by hand, then press **Go to rest**. Check that nothing holds or blocks the arm, then give the task again. |
 | **Stopped: the object moved 4.5 cm from where you chose it.** | Keep the object still. The agent looks again and picks it where it is now. |
 | **Stopped: the object is no longer where you chose it.** | Check that the object is still on the table and the overhead camera sees it. |
 | **The object kept moving.** | Keep the object still, then ask again. |
