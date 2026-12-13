@@ -30,7 +30,6 @@ from almond_axol.cli.config import parse
 from almond_axol.serve import commands
 from almond_axol.serve.introspect import Schema, restrict_schema
 
-
 _LIMIT_FIELDS = (
     "pass_limits",
     "checks.max_cad_mm",
