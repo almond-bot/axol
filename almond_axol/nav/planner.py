@@ -29,6 +29,11 @@ always keep the roomy radius or more: only mapped walls allow tight passages.
 
 Unknown cells are not driven through: a robot should only go where the map
 has seen floor.
+
+Mapped cells the live lidar shows are empty now (:meth:`Planner.set_cleared`,
+from :class:`~.stale.StaleCells`) are planned through as floor, until a scan
+shows something there again. :attr:`Planner.occupied` and
+:attr:`Planner.map_distance` stay the saved map's.
 """
 
 from __future__ import annotations
@@ -139,7 +144,16 @@ class Planner:
         self.res = grid.resolution * k
         self.origin = (grid.origin_x, grid.origin_y)
         self.shape = (H, W)
-        self.map_distance = _wall_distance(grid, k, (H, W))
+        self._k = k
+        self.map_distance = _wall_distance(
+            grid.data == OCCUPIED, k, (H, W), grid.resolution
+        )
+        # Mapped cells the live scans show are empty (set_cleared), and the
+        # map as planned with them taken out.
+        self.cleared = np.zeros_like(self.occupied)
+        self.walls = self.occupied
+        self.wall_distance = self.map_distance
+        self.floor = self.known_free
         # The remembered obstacles' grid: same origin, cells layer_k times
         # the planning cell.
         self.layer_k = max(1, int(round(self.config.layer_resolution / self.res)))
@@ -170,11 +184,11 @@ class Planner:
         else:
             centres = np.full(self.shape, np.inf)
         # Clearance from anything: drives the cost and the roomy test.
-        self.distance = np.minimum(self.map_distance, near_dynamic)
+        self.distance = np.minimum(self.wall_distance, near_dynamic)
         self.traversable = (
-            self.known_free
+            self.floor
             & ~blocked
-            & (self.map_distance >= cfg.tight_radius - _EPS)
+            & (self.wall_distance >= cfg.tight_radius - _EPS)
             & (centres > cfg.robot_radius)
             & (self.layer_distance > self._layer_radius)
         )
@@ -187,7 +201,32 @@ class Planner:
         return self.config.layer_tight_radius
 
     def _blocked(self) -> np.ndarray:
-        return self.occupied | self._extra | self._layer
+        return self.walls | self._extra | self._layer
+
+    def set_cleared(self, mask: np.ndarray | None) -> None:
+        """Plan through these mapped cells (on this planner's grid): the live
+        scans show them empty (see :class:`~.stale.StaleCells`).
+
+        Only planning changes. :attr:`occupied` and :attr:`map_distance`
+        stay the saved map's.
+        """
+        if mask is None or not (mask := np.asarray(mask, bool) & self.occupied).any():
+            self.cleared = np.zeros_like(self.occupied)
+            self.walls = self.occupied
+            self.wall_distance = self.map_distance
+            self.floor = self.known_free
+        else:
+            k = self._k
+            h, w = self.source.shape
+            fine = np.kron(mask, np.ones((k, k), bool))[:h, :w]
+            walls = (self.source.data == OCCUPIED) & ~fine
+            self.cleared = mask
+            self.walls = self.occupied & ~mask
+            self.wall_distance = _wall_distance(
+                walls, k, self.shape, self.source.resolution
+            )
+            self.floor = self.known_free | mask
+        self._update()
 
     def set_layer(self, mask: np.ndarray | None) -> None:
         """Replace the remembered obstacles (an :class:`~.obstacles.ObstacleLayer`
@@ -338,7 +377,8 @@ class Planner:
     def drivable_from(self, start: tuple[float, float]) -> np.ndarray:
         """The cells a path from ``start`` may use: the traversable cells,
         plus the free cells within :attr:`PlannerConfig.start_escape` of the
-        start, so the robot can leave a tight spot it is already in."""
+        start and the start's own cell, so the robot can leave a tight spot
+        it is already in."""
         ok = self.traversable.copy()
         sr, sc = (int(v) for v in self.cell(*start))
         if not self._in(sr, sc):
@@ -352,6 +392,8 @@ class Planner:
         ok[r0:r1, c0:c1] |= (
             near & ~blocked[r0:r1, c0:c1] & (self.distance[r0:r1, c0:c1] > self.res)
         )
+        # The robot is there, however close it stands to something.
+        ok[sr, sc] = True
         return ok
 
     def plan(
@@ -501,9 +543,11 @@ class Planner:
         return out
 
 
-def _wall_distance(grid: OccupancyGrid, k: int, shape: tuple[int, int]) -> np.ndarray:
+def _wall_distance(
+    walls: np.ndarray, k: int, shape: tuple[int, int], resolution: float
+) -> np.ndarray:
     """Distance (m) from each planning cell's centre to the nearest occupied
-    map cell's edge.
+    map cell's edge (``walls``, on the map's grid).
 
     The distance transform measures between map cell centres. For a point
     on a corner between four map cells, the distance to the nearest
@@ -512,7 +556,6 @@ def _wall_distance(grid: OccupancyGrid, k: int, shape: tuple[int, int]) -> np.nd
     such a corner.
     """
     H, W = shape
-    walls = grid.data == OCCUPIED
     if not walls.any():
         return np.full(shape, np.inf)
     d = ndimage.distance_transform_edt(~walls)
@@ -526,7 +569,7 @@ def _wall_distance(grid: OccupancyGrid, k: int, shape: tuple[int, int]) -> np.nd
     else:
         # The centre is a map cell's centre: half a cell to its edge.
         centre = np.maximum(blocks[:, m, :, m] - 0.5, 0.0)
-    return centre * grid.resolution
+    return centre * resolution
 
 
 def path_length(path: list[tuple[float, float]]) -> float:

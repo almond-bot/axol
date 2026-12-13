@@ -47,6 +47,7 @@ from almond_axol.nav.obstacles import ObstacleLayer
 from almond_axol.nav.odometry import LidarOdometry, crop_box
 from almond_axol.nav.planner import NoPath, Planner, PlannerConfig, path_length
 from almond_axol.nav.safety import ObstacleMonitor, SafetyConfig, WallField
+from almond_axol.nav.stale import StaleCells
 from almond_axol.nav.session import (
     ARRIVED,
     BLOCKED,
@@ -1163,6 +1164,199 @@ class ObstacleLayerFromTheLidarTest(unittest.TestCase):
             (2.0, 4.65), *_layer_scan(None, base=(2.0, 4.65)), self.BAND, t, **kw
         )
         self.assertEqual(len(layer), 0)
+
+
+def _box_room() -> Planner:
+    """A 6 x 4 m room with a mapped box at x 3.0..3.3, y 1.85..2.15."""
+    data = np.full((80, 120), FREE, np.uint8)
+    data[[0, -1], :] = OCCUPIED
+    data[:, [0, -1]] = OCCUPIED
+    data[37:43, 60:66] = OCCUPIED
+    return Planner(OccupancyGrid(data, 0.05, 0.0, 0.0))
+
+
+BOX = (slice(37, 43), slice(60, 66))
+
+
+def _stale_scan(box: bool, top: float = 1.0) -> np.ndarray:
+    """A scan from a lidar at (1.5, 2.0), 0.5 m up: the far wall at
+    x = 5.95 up to ``top``, and the box's front face if ``box``."""
+    yy, zz = np.meshgrid(np.arange(1.0, 3.0, 0.01), np.arange(0.2, top + 1e-9, 0.1))
+    wall = np.stack([np.full(yy.size, 5.95), yy.ravel(), zz.ravel()], 1)
+    if not box:
+        return wall
+    fy, fz = np.meshgrid(np.arange(1.86, 2.15, 0.02), np.arange(0.2, 0.81, 0.1))
+    face = np.stack([np.full(fy.size, 3.01), fy.ravel(), fz.ravel()], 1)
+    return np.concatenate([wall, face])
+
+
+class StaleCellsTest(unittest.TestCase):
+    """Mapped cells the live scans show are gone, for planning only."""
+
+    BAND = (0.03, 1.9)
+    KW = {"base": (1.3, 2.0, 0.0), "footprint": (0.25, 0.265)}
+    SENSOR = (1.5, 2.0, 0.5)
+
+    def _stale(self, planner: Planner) -> StaleCells:
+        top = np.where(planner.occupied, 2.0, -math.inf)
+        top[BOX] = 0.8
+        return StaleCells(planner.occupied, top, planner.origin, planner.res, 0.1)
+
+    def _feed(self, stale, t, scans, **scan):  # noqa: ANN001, ANN003
+        for _ in range(scans):
+            stale.update(_stale_scan(**scan), self.BAND, self.SENSOR, t, **self.KW)
+            t += 0.2
+        return t
+
+    def test_clears_a_box_once_seen_through_and_blocks_it_once_back(self) -> None:
+        planner = _box_room()
+        stale = self._stale(planner)
+        t = self._feed(stale, 0.0, 2, box=False)
+        self.assertFalse(stale.cleared.any())
+        t = self._feed(stale, t, 1, box=False)
+        self.assertTrue(stale.cleared[BOX].all())
+        # Only the box: the walls the rays reach stay.
+        self.assertEqual(int(stale.cleared.sum()), 36)
+        # It is back: its front face is hit, and the far side the lidar
+        # can't see is blocked with it.
+        self._feed(stale, t, 1, box=True)
+        self.assertFalse(stale.cleared.any())
+
+    def test_rays_beneath_a_desk_top_dont_clear_it(self) -> None:
+        planner = _box_room()
+        stale = self._stale(planner)
+        # The rays pass under the box's top, as under a desk.
+        self._feed(stale, 0.0, 10, box=False, top=0.4)
+        self.assertFalse(stale.cleared.any())
+
+    def test_cells_under_the_base_are_clear_and_cleared_cells_expire(self) -> None:
+        planner = _box_room()
+        stale = self._stale(planner)
+        kw = {"base": (3.15, 2.0, 0.0), "footprint": (0.25, 0.265)}
+        stale.update(np.zeros((0, 3)), self.BAND, (3.35, 2.0, 0.5), 0.0, **kw)
+        self.assertTrue(stale.cleared[BOX].all())
+        stale.update(np.zeros((0, 3)), self.BAND, (1.5, 2.0, 0.5), 60.0, **self.KW)
+        self.assertTrue(stale.cleared[BOX].all())
+        stale.update(np.zeros((0, 3)), self.BAND, (1.5, 2.0, 0.5), 121.0, **self.KW)
+        self.assertFalse(stale.cleared.any())
+
+    def test_the_planner_plans_through_cleared_cells_and_keeps_the_saved_map(
+        self,
+    ) -> None:
+        planner = _box_room()
+        # A wall across the room at x = 3.15 with the box as its only gap
+        # (0.30 m each side of the box): the box blocks every way.
+        planner.source.data[:37, 63] = OCCUPIED
+        planner.source.data[43:, 63] = OCCUPIED
+        planner = Planner(planner.source)
+        with self.assertRaises(NoPath):
+            planner.plan((1.0, 2.0), (5.0, 2.0))
+        occupied = planner.occupied.copy()
+        mask = np.zeros(planner.shape, bool)
+        mask[BOX] = True
+        mask[30:50, 63] = True
+        planner.set_cleared(mask)
+        path = planner.plan((1.0, 2.0), (5.0, 2.0))
+        self.assertGreater(len(path), 1)
+        # Only planning changes: the saved map's cells and walls stay.
+        np.testing.assert_array_equal(planner.occupied, occupied)
+        r, c = planner.cell(3.15, 2.0)
+        self.assertEqual(planner.map_distance[r, c], 0.0)
+        # Live and remembered obstacles still block there.
+        planner.set_obstacles(np.array([[3.15, 2.0]]))
+        with self.assertRaises(NoPath):
+            planner.plan((1.0, 2.0), (5.0, 2.0))
+        planner.set_obstacles(None)
+        layer = np.zeros(planner.layer_shape, bool)
+        layer[20, 31] = True
+        planner.set_layer(layer)
+        with self.assertRaises(NoPath):
+            planner.plan((1.0, 2.0), (5.0, 2.0))
+        planner.set_layer(None)
+        planner.set_cleared(None)
+        with self.assertRaises(NoPath):
+            planner.plan((1.0, 2.0), (5.0, 2.0))
+
+    def test_a_robot_within_a_cell_of_something_can_leave(self) -> None:
+        planner = Planner(_wall_grid([(1.6, 2.4)]))
+        # 2.5 cm from the wall's cell: the start's own cell has no room,
+        # but the robot is there.
+        here = (2.97, 3.0)
+        self.assertLess(planner.clearance_at(*here), planner.res)
+        path = planner.plan(here, (1.0, 3.0))
+        self.assertEqual(path[-1], (1.0, 3.0))
+        self.assertTrue(planner.plan(here, (2.8, 3.2)))
+        with self.assertRaises(NoPath):
+            planner.plan(here, (2.97, 0.5))
+
+
+def _stale_box_map() -> Map:
+    """The office map with a box in the doorway the world no longer has."""
+    m = truth_map()
+    data = m.grid.data.copy()
+    grid = OccupancyGrid(data, m.grid.resolution, m.grid.origin_x, m.grid.origin_y)
+    r0, c0 = grid.to_cell(np.array([4.8]), np.array([3.2]))
+    r1, c1 = grid.to_cell(np.array([5.2]), np.array([3.8]))
+    data[int(r0[0]) : int(r1[0]) + 1, int(c0[0]) : int(c1[0]) + 1] = OCCUPIED
+    xx, yy, zz = np.meshgrid(
+        np.arange(4.8, 5.21, 0.1), np.arange(3.2, 3.81, 0.1), np.arange(0.1, 0.95, 0.1)
+    )
+    box = np.stack([xx.ravel(), yy.ravel(), zz.ravel()], 1).astype(np.float32)
+    return Map(
+        "", np.concatenate([m.cloud, box]), grid, m.trajectory, m.config, m.created
+    )
+
+
+class StaleMapSessionTest(_TempHome):
+    """A box the map has in the doorway that is gone: the session plans
+    through once the lidar sees through it."""
+
+    GOAL = Pose2D(7.0, 3.5, 0.0)
+
+    def test_plans_through_a_mapped_box_that_is_gone(self) -> None:
+        session, _ = _truth_session(nav_map=_stale_box_map())
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=15000, seed=41)
+        base = SimBase(START)
+        before = session.preview(self.GOAL, start=START)
+        self.assertFalse(before.ok)
+        self.assertIn("Something blocks every way there", before.message)
+        t = 0.0
+        for _ in range(30):
+            session.follow(_truth_fix(lidar, base.pose, t), now=t)
+            t += 0.1
+        after = session.preview(self.GOAL)
+        self.assertTrue(after.ok, after.message)
+        # Straight through the doorway: the inner wall has no other way.
+        self.assertLess(path_length(after.path), 6.0)
+        # The saved map keeps the box: only planning goes through it.
+        r, c = session.planner.cell(5.0, 3.5)
+        self.assertTrue(session.planner.occupied[r, c])
+        self.assertFalse(session.spot_is_clear(5.0, 3.5))
+        session.goto([self.GOAL])
+        final = _truth_run(session, base, lidar, 400)
+        self.assertEqual(final.state, ARRIVED, final.message)
+
+    def test_a_box_still_there_keeps_blocking(self) -> None:
+        session, _ = _truth_session(nav_map=_stale_box_map())
+        world = office_world()
+        world.add_box(5.0, 3.5, 0.4, 0.6, 0.9)
+        lidar = SimLidar(world, MOUNT, points_per_frame=15000, seed=42)
+        t = 0.0
+        for _ in range(30):
+            session.follow(_truth_fix(lidar, START, t), now=t)
+            t += 0.1
+        self.assertFalse(session.preview(self.GOAL).ok)
+
+    def test_off_it_keeps_the_saved_map(self) -> None:
+        session, _ = _truth_session(
+            NavConfig(clear_stale=False), nav_map=_stale_box_map()
+        )
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=15000, seed=43)
+        t = 0.0
+        for _ in range(30):
+            session.follow(_truth_fix(lidar, START, t), now=t)
+            t += 0.1
+        self.assertFalse(session.preview(self.GOAL).ok)
 
 
 class WaypointsTest(_TempHome):

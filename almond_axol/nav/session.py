@@ -65,6 +65,7 @@ from .safety import (
     floor_heights,
     floor_plane,
 )
+from .stale import StaleCells, StaleConfig
 from .waypoints import NavWaypoints
 
 # Map upkeep (building, saving and preparing a map) runs on one long-lived
@@ -115,6 +116,10 @@ class NavConfig:
     remember_obstacles: bool = True
     # Seconds between handing changed obstacles to the planner.
     obstacle_update_period: float = 0.5
+    # Plan through mapped obstacles the live scans show are gone (see
+    # .stale). The saved map doesn't change.
+    clear_stale: bool = True
+    stale: StaleConfig = field(default_factory=StaleConfig)
     # Drop the goal when the robot gets lost, instead of driving on to it
     # once it is found again.
     stop_when_lost: bool = False
@@ -270,6 +275,10 @@ class NavSession:
         )
         self._layer_pushed = -1
         self._layer_pushed_at = -math.inf
+        self.stale = StaleCells.for_planner(self.planner, nav_map, self.config.stale)
+        self._stale_pushed = 0
+        self._stale_pushed_at = -math.inf
+        self._stale_at = -math.inf
         self.waypoints = (
             NavWaypoints.load(nav_map.name) if nav_map.name else NavWaypoints("")
         )
@@ -704,6 +713,8 @@ class NavSession:
                 self.state = DRIVING if self._goal else IDLE
                 self.message = "Localized." if not self._goal else self.message
             known = self.walls.near_wall(points_map, self.config.safety.known_tolerance)
+            if fix.state == OK and self.config.clear_stale:
+                self._clear_stale(pose, fix.pose, level, now, lidar_height)
             if fix.state == OK and self.config.remember_obstacles:
                 self._remember(pose, fix.pose, level, known, now, lidar_height)
             if self._goal is None:
@@ -829,6 +840,40 @@ class NavSession:
                 self.message = f"Found a way around. Going to {self._goal.name}."
             else:
                 self._set_command(0.0, 0.0, 0.0, now)
+
+    def _clear_stale(
+        self,
+        pose: Pose2D,
+        t_map_base: np.ndarray,
+        points_map: np.ndarray,
+        now: float,
+        lidar_height: float,
+    ) -> None:
+        """Hand the planner the mapped cells this scan shows are empty.
+
+        ``points_map`` is the scan in the map frame with each point's height
+        above the floor, and ``lidar_height`` the lidar's (see :meth:`follow`).
+        """
+        cfg = self.config
+        if now - self._stale_at < cfg.stale.every:
+            return
+        self._stale_at = now
+        sensor = (np.asarray(t_map_base, np.float64) @ self.t_base_lidar)[:3, 3]
+        self.stale.update(
+            points_map,
+            (cfg.safety.band_low, cfg.safety.band_high),
+            (float(sensor[0]), float(sensor[1]), float(lidar_height)),
+            now,
+            base=(pose.x, pose.y, pose.yaw),
+            footprint=(cfg.safety.half_length, cfg.safety.half_width),
+        )
+        if self.stale.version == self._stale_pushed:
+            return
+        if now - self._stale_pushed_at < cfg.obstacle_update_period:
+            return
+        self._stale_pushed = self.stale.version
+        self._stale_pushed_at = now
+        self.planner.set_cleared(self.stale.cleared)
 
     def _unseen_obstacles(self, pose: Pose2D, points_map: np.ndarray) -> np.ndarray:
         """Remembered obstacles near the base that this scan doesn't show,
@@ -1013,6 +1058,8 @@ class NavSession:
                 self._layer_pushed = -1
             self.planner = planner
             self.walls = walls
+            self.stale = StaleCells.for_planner(planner, nav_map, self.config.stale)
+            self._stale_pushed = 0
             self.map_version += 1
         _logger.info("navigating on the updated map %s", nav_map.name)
 

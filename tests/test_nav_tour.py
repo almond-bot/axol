@@ -167,6 +167,39 @@ class TourReachTest(_TempHome):
         self.assertGreaterEqual(len(plan.viewpoints), 1)
         self.assertTrue(all(y > 1.0 for _, y in plan.viewpoints))
 
+    def test_a_robot_within_a_cell_of_the_desk_reaches_every_viewpoint(
+        self,
+    ) -> None:
+        planner = _desk_room()
+        # 2.5 cm from the desk's mapped edge, as Axol stands at a desk: the
+        # tour picks viewpoints, and a path leads to each of them.
+        start = (3.0, 1.02)
+        self.assertLess(planner.clearance_at(*start), planner.res)
+        plan = plan_tour(planner, start)
+        self.assertGreaterEqual(len(plan.viewpoints), 2)
+        for goal in plan.viewpoints:
+            self.assertGreater(len(planner.plan(start, goal)), 1)
+
+    def test_the_tour_plans_through_a_mapped_object_that_is_gone(self) -> None:
+        planner = _desk_room()
+        # Something mapped boxes the robot in against the desk.
+        source = planner.source
+        source.data[20:34, 52] = OCCUPIED
+        source.data[20:34, 68] = OCCUPIED
+        source.data[33, 52:69] = OCCUPIED
+        planner = Planner(source)
+        start = (3.0, 1.25)
+        with self.assertRaises(TightSpot):
+            plan_tour(planner, start)
+        # The lidar sees it is gone: the tour reaches the room.
+        mask = np.zeros(planner.shape, bool)
+        mask[20:34, 52:69] = True
+        planner.set_cleared(mask)
+        plan = plan_tour(planner, start)
+        self.assertGreaterEqual(len(plan.viewpoints), 2)
+        for goal in plan.viewpoints:
+            self.assertGreater(len(planner.plan(start, goal)), 1)
+
     def test_a_robot_wedged_in_a_pocket_says_so(self) -> None:
         planner = _desk_room()
         # Behind the desk, more than the escape distance from open floor.
