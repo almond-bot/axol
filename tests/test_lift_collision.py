@@ -231,6 +231,62 @@ class LiftClearanceTest(unittest.TestCase):
                 break
         self.assertGreater(self._deck_clearance(q), 0.0)
 
+    def test_an_idle_arm_goes_back_once_the_deck_drops_away(self) -> None:
+        worker = self._worker()
+        s = self.solver
+        s.set_lift(0.48)
+        q = self.rest.copy()
+        for _ in range(300):
+            q = worker.clear_lift(q)
+            if self._deck_clearance(q) > 0.0:
+                break
+        cleared = q.copy()
+        self.assertGreater(float(np.max(np.abs(cleared - self.rest))), 0.05)
+        # Still low: the arms hold clear of the deck.
+        for _ in range(20):
+            q = worker.clear_lift(q)
+        self.assertGreater(self._deck_clearance(q), 0.0)
+        # Raised again: back to rest, paced.
+        s.set_lift(1.0)
+        q_next = worker.clear_lift(q)
+        self.assertLessEqual(float(np.max(np.abs(q_next - q))), 0.3 * 4 / 30 + 1e-6)
+        q = q_next
+        for _ in range(400):
+            q = worker.clear_lift(q)
+        np.testing.assert_allclose(q, self.rest, atol=1e-6)
+        self.assertEqual(worker._lift_home, {})
+
+    def test_an_arm_moved_by_something_else_does_not_go_back(self) -> None:
+        worker = self._worker()
+        s = self.solver
+        s.set_lift(0.48)
+        q = worker.clear_lift(self.rest.copy())
+        self.assertEqual(set(worker._lift_home), {"left", "right"})
+        s.set_lift(1.0)
+        q = q.copy()
+        q[0] += 0.1  # the left arm tracked the headset since
+        moved = q.copy()
+        for _ in range(50):
+            q = worker.clear_lift(q)
+        self.assertNotIn("left", worker._lift_home)
+        np.testing.assert_array_equal(q[:7], moved[:7])
+        np.testing.assert_allclose(q[7:], self.rest[7:], atol=1e-6)
+
+    def test_a_raised_rest_goes_on_to_rest_when_the_lift_rises(self) -> None:
+        worker = self._worker()
+        s = self.solver
+        s.set_lift(0.3)
+        goal = worker.rest_goal()
+        worker.note_rest(goal)
+        # Still low: it stays at the raised rest (give or take the clearance
+        # margin).
+        q = worker.clear_lift(goal)
+        np.testing.assert_allclose(q, goal, atol=0.005)
+        s.set_lift(1.0)
+        for _ in range(400):
+            q = worker.clear_lift(q)
+        np.testing.assert_allclose(q, self.rest, atol=1e-6)
+
     def test_a_clear_step_is_paced_and_moves_only_the_sides_asked(self) -> None:
         s = self.solver
         s.set_lift(0.48)

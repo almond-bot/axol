@@ -333,6 +333,9 @@ _RAMP_ANG_SPEED = 0.6  # rad/s
 # (m/s) an arm that isn't tracking is moved out of the way of Jelly's deck as
 # the lift lowers. The deck rises at twice the lift's speed.
 _LIFT_CLEAR_SPEED = 0.2
+# Fastest joint speed (rad/s) of an idle arm going back to where it was,
+# once the deck the lift raised it over has dropped away (see clear_lift).
+_LIFT_RETURN_SPEED = 0.3
 # An engaged arm held up by Jelly's deck keeps its height (see
 # IKWorker._hold_lift_plane): the smallest height (m) its target is raised
 # by (below it the gap is the solve's own lag), and how far up (the
@@ -711,6 +714,11 @@ class IKWorker:
         # Lift clearance (see clear_lift): time of the previous step, and the
         # lift-safe rest goal with the lift height it was computed for.
         self._lift_clear_t: float | None = None
+        # Per idle arm moved clear of the deck: the joints to go back to once
+        # the deck drops away, and the joints it was last given (see
+        # clear_lift).
+        self._lift_home: dict[str, np.ndarray] = {}
+        self._lift_last: dict[str, np.ndarray] = {}
         # Per engaged arm held on Jelly's deck's top: the height it is held
         # at (see _hold_lift_plane).
         self._deck_plane: dict[str, _DeckPlane] = {}
@@ -1628,10 +1636,85 @@ class IKWorker:
         dt = nominal if self._lift_clear_t is None else now - self._lift_clear_t
         self._lift_clear_t = now
         dt = min(max(dt, nominal), 4.0 * nominal)
+        q = np.asarray(q, dtype=np.float32)
+        home, last = self._lift_homes()
+        for side in list(home):
+            # Moved by something else since (tracking, a reset, a resync):
+            # it no longer goes back.
+            idx = self._side_indices(side)
+            if side not in last or not np.allclose(q[idx], last[side], atol=1e-5):
+                home.pop(side, None)
+                last.pop(side, None)
         q_new = self._solver.lift_clear_step(
             q, max_step=_LIFT_CLEAR_SPEED * dt, sides=sides
         )
-        return q if q_new is None else np.asarray(q_new, dtype=np.float32)
+        if q_new is not None:
+            out = np.asarray(q_new, dtype=np.float32)
+            for side in sides:
+                idx = self._side_indices(side)
+                if side not in home and not np.array_equal(out[idx], q[idx]):
+                    home[side] = q[idx].copy()
+        else:
+            out = self._lift_return(q, sides, _LIFT_RETURN_SPEED * dt)
+        for side in home:
+            last[side] = out[self._side_indices(side)].copy()
+        return out
+
+    def note_rest(self, q: np.ndarray) -> None:
+        """The arms ended a move to the rest goal at ``q``. Where that goal
+        was raised over Jelly's deck (:meth:`rest_goal`), the arms go on to
+        the rest pose itself once the deck drops away (see
+        :meth:`clear_lift`)."""
+        if not self._has_lift_contact():
+            return
+        q = np.asarray(q, dtype=np.float32)
+        rest = self.get_rest_q()
+        home, last = self._lift_homes()
+        for side in ("left", "right"):
+            idx = self._side_indices(side)
+            home.pop(side, None)
+            last.pop(side, None)
+            if not np.array_equal(q[idx], rest[idx]):
+                home[side] = rest[idx].copy()
+                last[side] = q[idx].copy()
+
+    def _lift_homes(self) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        if not hasattr(self, "_lift_home"):
+            self._lift_home, self._lift_last = {}, {}
+        return self._lift_home, self._lift_last
+
+    def _side_indices(self, side: str) -> np.ndarray:
+        return np.asarray(
+            self._solver.left_indices if side == "left" else self._solver.right_indices
+        )
+
+    def _lift_return(
+        self, q: np.ndarray, sides: tuple[str, ...], max_step: float
+    ) -> np.ndarray:
+        """``q`` with each of ``sides`` that :meth:`clear_lift` moved
+        stepped back toward where it was (at most ``max_step`` rad per
+        joint), where the step stays out of the deck."""
+        home, last = self._lift_homes()
+        out = q
+        for side in sides:
+            goal = home.get(side)
+            if goal is None:
+                continue
+            idx = self._side_indices(side)
+            diff = goal - out[idx]
+            if float(np.max(np.abs(diff))) <= max_step:
+                step = goal
+            else:
+                step = out[idx] + np.clip(diff, -max_step, max_step)
+            moved = out.copy()
+            moved[idx] = step
+            if side in self._solver.lift_contact(moved):
+                continue  # the deck is still in the way: hold
+            out = moved
+            if np.array_equal(step, goal):
+                home.pop(side, None)
+                last.pop(side, None)
+        return out
 
     def _lift_contact_per_arm(
         self, q_new: np.ndarray, targets: dict[str, Pose]
@@ -4207,6 +4290,7 @@ def run_ik_worker(
         conn.send(("startup_error", str(exc)))
         return
     q = startup_traj[-1].copy() if startup_traj else q_rest.copy()
+    worker.note_rest(q)
 
     conn.send(
         ("ready", q.copy(), worker.left_indices, worker.right_indices, startup_traj)
@@ -4266,6 +4350,8 @@ def run_ik_worker(
                     continue
                 worker.reset()
                 q = traj[-1].copy() if traj else q_target.copy()
+                if len(msg) == 2:
+                    worker.note_rest(q)
                 conn.send(("reset_traj", q_target.copy(), traj))
             elif isinstance(msg, tuple) and msg[0] == "reset_path":
                 q_current = np.asarray(msg[1], dtype=np.float32)
@@ -4290,6 +4376,8 @@ def run_ik_worker(
                 worker.reset()
                 q_target = worker.path_goal(goals[-1])
                 q = traj[-1].copy() if traj else q_target.copy()
+                if goals[-1] == "rest":
+                    worker.note_rest(q)
                 conn.send(("reset_traj", q_target.copy(), traj))
             elif isinstance(msg, tuple) and msg[0] == "sync":
                 pos_l = np.asarray(msg[1], dtype=np.float32)
