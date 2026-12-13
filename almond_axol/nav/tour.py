@@ -4,8 +4,12 @@ Updating a saved map (the control panel's **Update map**) needs the lidar to
 see every wall and every stretch of floor the map shows. :func:`plan_tour`
 picks *viewpoints* on the map's reachable floor that together see it, and
 orders them to keep the drive short. :class:`MapTour` drives a
-:class:`~.session.NavSession` through them, with the session's planner,
-obstacle checks and speed limits, and skips a viewpoint it can't reach.
+:class:`~.session.NavSession` to them one at a time, with the session's
+planner, obstacle checks and speed limits. The viewpoints are rough aims,
+not places to stand on: one counts as visited once the robot comes within
+:attr:`TourConfig.arrive_radius` of it, or once the lidar has seen most of
+what it was picked to see on the way (:class:`Coverage`). One it can't reach
+or stays blocked on for :attr:`TourConfig.blocked_skip` s is skipped.
 
 How the viewpoints are picked (all on the planner's grid, see
 :class:`~.planner.Planner`):
@@ -80,6 +84,14 @@ class TourConfig:
                       wider.
         blocked_skip: Seconds blocked on the way to a viewpoint before the
                       tour skips it.
+        arrive_radius: A viewpoint counts as visited once the robot is this
+                      close to it (m). The lidar sees metres around, so the
+                      robot needn't stand on the spot.
+        seen_share:   A viewpoint counts as visited once the lidar has seen
+                      this share of what it was picked to see, on the way to
+                      it or to another one.
+        observe_step: Distance (m) the robot moves between updates of what
+                      the lidar has seen.
     """
 
     sight_range: float = 5.0
@@ -90,7 +102,10 @@ class TourConfig:
     min_gain: float = 0.005
     max_viewpoints: int = 40
     max_candidates: int = 1500
-    blocked_skip: float = 20.0
+    blocked_skip: float = 8.0
+    arrive_radius: float = 0.75
+    seen_share: float = 0.75
+    observe_step: float = 0.3
 
 
 # Drivable floor (m²) below which a robot that could reach more of the map
@@ -114,6 +129,41 @@ class TourPlan:
     coverage: float
     targets: int
     length: float
+    sight: Coverage | None = None
+    """What the lidar sees along the way, to tick viewpoints off early."""
+
+
+class Coverage:
+    """What the tour has seen, and what each viewpoint was picked to see.
+
+    :meth:`observe` marks what the lidar sees from where the robot is (the
+    same 2D rays the plan used). A viewpoint whose share of new cells is
+    mostly seen already, on the way to another one, needs no visit.
+    """
+
+    def __init__(
+        self,
+        sight: _Sight,
+        to_coarse: Callable[[float, float], tuple[float, float]],
+        covered: np.ndarray,
+        gains: list[np.ndarray],
+    ) -> None:
+        self._sight = sight
+        self._to_coarse = to_coarse
+        self.covered = covered.copy()
+        self.gains = gains
+
+    def observe(self, x: float, y: float) -> None:
+        self.covered[self._sight.seen(*self._to_coarse(x, y))] = True
+
+    def seen_share(self, i: int) -> float:
+        """Share of viewpoint ``i``'s own cells seen so far."""
+        gain = self.gains[i]
+        return float(self.covered[gain].mean()) if len(gain) else 1.0
+
+    @property
+    def share(self) -> float:
+        return float(self.covered.mean()) if len(self.covered) else 1.0
 
 
 def _reachable(planner: Any, start: tuple[float, float]) -> np.ndarray:
@@ -317,8 +367,10 @@ def plan_tour(
     sr, sc = (float(v) for v in planner.cell(start[0], start[1]))
     covered = np.zeros(sight.count, bool)
     covered[sight.seen(*coarse_rc(sr, sc))] = True
+    at_start = covered.copy()
     seen = [sight.seen(*coarse_rc(r, c)) for r, c in cand]
     chosen: list[int] = []
+    gained: list[np.ndarray] = []
     min_gain = max(1, int(math.ceil(cfg.min_gain * sight.count)))
     while covered.mean() < cfg.coverage and len(chosen) < cfg.max_viewpoints:
         gains = np.array([int((~covered[s]).sum()) for s in seen])
@@ -326,6 +378,7 @@ def plan_tour(
         if gains[best] < min_gain:
             break
         chosen.append(best)
+        gained.append(seen[best][~covered[seen[best]]])
         covered[seen[best]] = True
 
     floor = _coarse(reach, k)
@@ -340,7 +393,13 @@ def plan_tour(
     for i in order:
         x, y = planner.world(picks[i][0], picks[i][1])
         viewpoints.append((round(float(x), 3), round(float(y), 3)))
-    return TourPlan(viewpoints, float(covered.mean()), sight.count, length)
+
+    def to_coarse(x: float, y: float) -> tuple[float, float]:
+        r, c = (float(v) for v in planner.cell(x, y))
+        return coarse_rc(r, c)
+
+    model = Coverage(sight, to_coarse, at_start, [gained[i] for i in order])
+    return TourPlan(viewpoints, float(covered.mean()), sight.count, length, model)
 
 
 def _in_thread(work: Callable[[], None]) -> None:
@@ -352,8 +411,8 @@ class MapTour:
 
     :meth:`start` plans on a thread. :meth:`step`, called after each fix the
     session follows (on the same thread), starts the drive once the plan is
-    ready, follows it stop by stop and skips a viewpoint the session can't
-    reach or is blocked on for :attr:`TourConfig.blocked_skip` s. Anything
+    ready, then drives to one viewpoint after another (see the module docs).
+    Anything
     else that ends the drive (Stop, the operator taking the controls, the
     robot getting lost) ends the tour, which :meth:`stop` does too.
 
@@ -385,10 +444,11 @@ class MapTour:
         self.notes: list[str] = []
         self._planned: TourPlan | None = None
         self._plan_error: str | None = None
-        # The viewpoint driven to, and the one the session's route starts at.
+        # The viewpoint driven to.
         self._next = 0
-        self._offset = 0
         self._driving = False
+        self._sight: Coverage | None = None
+        self._observed_at: tuple[float, float] | None = None
 
     # -- control (any thread) ---------------------------------------------
 
@@ -456,38 +516,42 @@ class MapTour:
         self.viewpoints = list(plan.viewpoints)
         self.marks = [TODO] * len(self.viewpoints)
         self.coverage = plan.coverage
+        self._sight = plan.sight
         if not self.viewpoints:
             self.state = DONE
             self.message = "The robot sees the whole map from here."
             return True
         self.state = DRIVING
-        self._go_from(0)
+        self._drive_next()
         return True
 
     def _name(self, i: int) -> str:
         return f"viewpoint {i + 1}"
 
-    def _go_from(self, i: int) -> None:
-        """Drive the rest of the tour, from viewpoint ``i``."""
-        while i < len(self.viewpoints) and self.marks[i] != TODO:
-            i += 1
-        if i >= len(self.viewpoints):
+    def _seen_enough(self, i: int) -> bool:
+        sight = self._sight
+        return sight is not None and sight.seen_share(i) >= self.config.seen_share
+
+    def _drive_next(self) -> None:
+        """Drive to the next viewpoint the lidar still needs, or finish."""
+        for j, mark in enumerate(self.marks):
+            if mark == TODO and self._seen_enough(j):
+                self.marks[j] = VISITED
+        i = next((j for j, m in enumerate(self.marks) if m == TODO), None)
+        if i is None:
             self._finish()
             return
         pose = self.nav.status().pose
-        prev = (pose.x, pose.y) if pose is not None else self.viewpoints[i]
-        route = []
-        for x, y in self.viewpoints[i:]:
+        x, y = self.viewpoints[i]
+        if pose is not None:
             # Face the way it travels, so it doesn't turn on arrival.
-            yaw = math.atan2(y - prev[1], x - prev[0])
-            route.append(Pose2D(x, y, yaw))
-            prev = (x, y)
-        names = [self._name(j) for j in range(i, len(self.viewpoints))]
-        self._offset = i
+            yaw = math.atan2(y - pose.y, x - pose.x)
+        else:
+            yaw = 0.0
         self._next = i
         self._driving = True
         self.message = f"Going to {self._name(i)}."
-        self.nav.goto(route, names=names)
+        self.nav.goto([Pose2D(x, y, yaw)], names=[self._name(i)])
 
     def _skip(self, i: int, why: str) -> None:
         self.marks[i] = SKIPPED
@@ -499,38 +563,56 @@ class MapTour:
         total = len(self.viewpoints)
         visited = self.marks.count(VISITED)
         self.message = f"Done. Visited {visited} of {total} viewpoints."
+        if self.nav.navigating:
+            self.nav.cancel(self.message)
+
+    def _observe(self, pose: Any) -> None:
+        """Mark what the lidar sees from here, every few tens of centimetres."""
+        if self._sight is None or pose is None:
+            return
+        last = self._observed_at
+        if (
+            last is not None
+            and math.hypot(pose.x - last[0], pose.y - last[1])
+            < self.config.observe_step
+        ):
+            return
+        self._observed_at = (pose.x, pose.y)
+        self._sight.observe(pose.x, pose.y)
 
     def _follow(self) -> bool:
         from .session import ARRIVED, BLOCKED, FAILED
 
         st = self.nav.status()
+        self._observe(st.pose)
+        i = self._next
         if st.goal is not None:
-            here = self._offset + int(st.stop)
-            changed = False
-            for j in range(self._next, min(here, len(self.marks))):
-                if self.marks[j] == TODO:
-                    self.marks[j] = VISITED
-                    changed = True
-            if here != self._next:
-                self._next = here
-                self.message = f"Going to {self._name(here)}."
-                changed = True
+            pose = st.pose
+            near = pose is not None and (
+                math.hypot(
+                    pose.x - self.viewpoints[i][0], pose.y - self.viewpoints[i][1]
+                )
+                <= self.config.arrive_radius
+            )
+            if near or self._seen_enough(i):
+                # Close enough, or already seen on the way: on to the next.
+                self.marks[i] = VISITED
+                self._drive_next()
+                return True
             waited = st.waited or 0.0
             if st.state == BLOCKED and waited > self.config.blocked_skip:
-                self._skip(here, "something stayed in the way")
-                self._go_from(here + 1)
+                self._skip(i, "something stayed in the way")
+                self._drive_next()
                 return True
-            return changed
-        # The session's route ended.
+            return False
+        # The session's drive to this viewpoint ended.
         if st.state == ARRIVED:
-            for j in range(self._next, len(self.marks)):
-                if self.marks[j] == TODO:
-                    self.marks[j] = VISITED
-            self._finish()
+            self.marks[i] = VISITED
+            self._drive_next()
             return True
         if st.state == FAILED:
-            self._skip(self._next, "the robot can't reach it")
-            self._go_from(self._next + 1)
+            self._skip(i, "the robot can't reach it")
+            self._drive_next()
             return True
         # Stopped by something else: Stop, the operator, or lost.
         self._driving = False

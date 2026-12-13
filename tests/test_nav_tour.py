@@ -10,7 +10,6 @@ from scipy import ndimage
 from almond_axol.nav.geometry import Pose2D
 from almond_axol.nav.mapping import FREE, OCCUPIED, OccupancyGrid
 from almond_axol.nav.planner import Planner
-from almond_axol.nav.session import ARRIVED
 from almond_axol.nav.sim import SimBase, SimLidar, office_world
 from almond_axol.nav.tour import (
     DONE,
@@ -215,11 +214,41 @@ class TourDriveTest(_TempHome):
         self.assertEqual(st["skipped"], 0)
         self.assertIsNone(st["next"])
         self.assertEqual(tour.message, f"Done. Visited {total} of {total} viewpoints.")
-        self.assertEqual(session.status().state, ARRIVED)
         self.assertFalse(session.navigating)
-        for x, y in tour.viewpoints:
+        # Each viewpoint was driven near, or seen on the way to another one.
+        cfg = tour.config
+        for i, (x, y) in enumerate(tour.viewpoints):
             gap = np.min(np.hypot(trail[:, 0] - x, trail[:, 1] - y))
-            self.assertLess(gap, 0.15, (x, y))
+            seen = tour._sight.seen_share(i)  # noqa: SLF001
+            self.assertTrue(
+                gap <= cfg.arrive_radius + 0.15 or seen >= cfg.seen_share, (x, y)
+            )
+        # The tour looked: what the plan meant to see, the lidar saw.
+        self.assertGreater(tour._sight.share, 0.9)  # noqa: SLF001
+
+    def test_a_viewpoint_counts_once_the_robot_is_near_it(self) -> None:
+        session, _ = _truth_session()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=37)
+        base = SimBase(START)
+        session.follow(_truth_fix(lidar, base.pose, 0.0), now=0.0)
+        far = (START.x + 2.0, START.y)
+
+        def plan(planner, start, config):  # noqa: ANN001, ANN202
+            return TourPlan([far], 1.0, 100, 2.0)
+
+        tour = MapTour(
+            session, TourConfig(arrive_radius=0.75), plan=plan, run=_in_place
+        )
+        tour.start()
+        trail = _run_tour(session, tour, lidar, base, 600)
+        self.assertEqual(tour.state, DONE, tour.message)
+        self.assertEqual(tour.marks, [VISITED])
+        # It stopped once within reach of it, without driving onto it.
+        end = math.hypot(base.pose.x - far[0], base.pose.y - far[1])
+        self.assertLess(end, 0.9)
+        self.assertGreater(end, 0.4)
+        self.assertGreater(len(trail), 5)
+        self.assertFalse(session.navigating)
 
     def test_skips_viewpoints_it_cant_reach_or_stays_blocked_on(self) -> None:
         world = office_world()
@@ -236,7 +265,12 @@ class TourDriveTest(_TempHome):
         def plan(planner, start, config):  # noqa: ANN001, ANN202
             return TourPlan(points, 1.0, 100, 10.0)
 
-        tour = MapTour(session, TourConfig(blocked_skip=4.0), plan=plan, run=_in_place)
+        tour = MapTour(
+            session,
+            TourConfig(blocked_skip=4.0, arrive_radius=0.15),
+            plan=plan,
+            run=_in_place,
+        )
         tour.start()
         _run_tour(session, tour, lidar, base, 2000)
         self.assertEqual(tour.state, DONE, tour.message)

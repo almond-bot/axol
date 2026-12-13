@@ -3,7 +3,10 @@
 Every scan is checked, in the base frame, for points around the base: a
 *stop zone* (the footprint grown by :attr:`SafetyConfig.stop_margin`,
 stretched forward along the direction of travel by the distance the base
-needs to stop) and a wider *slow zone*. Points must sit between
+needs to stop) and a wider *slow zone*. Only what the motion can hit stops
+it: a point behind the base doesn't stop it driving away, and turning in
+place stops only for points near the circle its corners sweep, so the base
+can always leave a tight spot it was parked in. Points must sit between
 :attr:`SafetyConfig.band_low` and :attr:`SafetyConfig.band_high` above the
 floor to count, so the floor and the ceiling don't trigger it. Points on the
 robot itself were removed earlier, by the odometry's ``self_box``.
@@ -73,6 +76,8 @@ class SafetyConfig:
         floor_slope:  Largest floor tilt the fit accepts (rad).
         unfit_margin: Without a fitted floor, heights are z less this (m),
                       for the error in z = 0 as the floor.
+        turn_margin:  Standing or turning in place, clear distance kept from
+                      the circle the footprint's corners sweep (m).
     """
 
     half_length: float = 0.25
@@ -91,6 +96,7 @@ class SafetyConfig:
     floor_points: int = 200
     floor_slope: float = 0.09
     unfit_margin: float = 0.05
+    turn_margin: float = 0.05
 
 
 def floor_plane(
@@ -230,11 +236,24 @@ class ObstacleMonitor:
             np.where(held, edge <= cfg.remembered_margin, edge <= cfg.stop_margin),
         )
         speed = math.hypot(vx, vy)
-        if speed > 1e-3:
-            # Sweep the stop zone ahead along the direction of travel.
+        if speed <= 1e-3:
+            # Standing or turning in place: the footprint sweeps the circle
+            # through its corners, so a point off a side, outside that
+            # circle, can't be hit. Without this a chair 15 cm from the side
+            # keeps a parked base from turning away from it.
+            corner = math.hypot(cfg.half_length, cfg.half_width)
+            centre = np.hypot(pts[:, 0], pts[:, 1])
+            stop &= mapped | (centre <= corner + cfg.turn_margin)
+        else:
             ux, uy = vx / speed, vy / speed
-            ahead = speed * cfg.stop_time
             along = pts[:, 0] * ux + pts[:, 1] * uy
+            # Driving away from something close is how the base gets out of a
+            # tight spot: only what is not behind the direction of travel
+            # stops it (a point beside the base still does).
+            rear = abs(cfg.half_length * ux) + abs(cfg.half_width * uy)
+            stop &= along > -rear
+            # Sweep the stop zone ahead along the direction of travel.
+            ahead = speed * cfg.stop_time
             across = -pts[:, 0] * uy + pts[:, 1] * ux
             reach = abs(cfg.half_length * ux) + abs(cfg.half_width * uy)
             width = abs(cfg.half_length * uy) + abs(cfg.half_width * ux)

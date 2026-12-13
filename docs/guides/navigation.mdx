@@ -88,7 +88,9 @@ The tour drives like the **Navigate** tab: the same speed limit, and it stops or
 
 - It picks its stops on the floor it can reach, so that together they see the walls and the floor of the whole map. It counts on seeing about 5 m from each stop.
 - It visits the stops in the order that keeps the drive short.
-- If it can't reach a stop, or something stays in its way for 20 seconds, it skips that stop and the panel says so.
+- A stop counts as visited once the robot is within about 0.75 m of it. A stop is also visited once the lidar has seen most of what that stop was meant to show, on the way to another one. Then the robot goes on without driving to it.
+- If it can't reach a stop, or something stays in its way for 8 seconds, it skips that stop and the panel says so.
+- If the robot is parked too close to something to drive out, the tour doesn't start. Drive the robot out to open floor, then press **Start tour**.
 - It stops when you touch a drive control, a key or the game controller, when you press **Stop** on the **Navigate** tab, and when you pick a place to go.
 
 | Control | What it does |
@@ -265,6 +267,7 @@ axol nav.goto office bench dock --loop
 - It keeps clear of a low object it saw on the way in, even once the object is too close or too low for the lidar to see.
 - It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map, press **Find robot** or press **Clear remembered obstacles**. The saved map changes only when you update it, or when **Keep maps up to date** is on. See [Keep the map up to date](#keep-the-map-up-to-date).
 - It stops for anything that appears in its way, such as a person. After 1.5 seconds it drives around it with the same room, if there is space. If there isn't, it waits. After 60 seconds it gives up.
+- Something close behind or beside the robot doesn't keep it from driving away from it, so it can leave a spot it was parked in, such as a desk.
 - It slows to half speed when something is within 0.7 m of the base.
 - It stops if it can no longer match its scan to the map.
 

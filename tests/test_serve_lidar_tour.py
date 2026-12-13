@@ -290,8 +290,9 @@ def test_tour_drives_the_sim_robot_and_the_saved_map_gains_coverage(
     assert tour.state == "done", tour.message
     st = tour.status()
     assert st["total"] >= 2 and st["done"] >= st["total"] - 1
-    # It drove into the second room.
-    assert max(x for x, _ in trail) > 6.0
+    # It drove through the doorway into the second room (the inner wall is
+    # at x = 5). It needn't go further: the lidar sees that room from there.
+    assert max(x for x, _ in trail) > 5.3
     assert live.state == "updating"
     live.save("hall")
     after = Map.load("hall")

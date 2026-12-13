@@ -919,6 +919,32 @@ class SafetyTest(unittest.TestCase):
         self.assertFalse(mon.check(ahead, vx=-0.3).stop)
         self.assertFalse(mon.check(np.array([[hl + 0.15, 0, 0.5]] * 3)).stop)  # noise
 
+    def test_the_base_can_back_away_from_something_close(self) -> None:
+        mon = ObstacleMonitor()
+        hl, hw = mon.config.half_length, mon.config.half_width
+        # A chair 10 cm in front of a base parked at a desk.
+        chair = np.array([[hl + 0.10, 0.0, 0.5]] * 10)
+        self.assertTrue(mon.check(chair, vx=0.2).stop)
+        self.assertFalse(mon.check(chair, vx=-0.2).stop)
+        # Sliding sideways past it still stops: it is beside the base.
+        beside = np.array([[hl - 0.05, hw + 0.10, 0.5]] * 10)
+        self.assertTrue(mon.check(beside, vx=0.2).stop)
+        self.assertTrue(mon.check(beside, vy=0.2).stop)
+        self.assertFalse(mon.check(beside, vy=-0.2).stop)
+
+    def test_turning_in_place_stops_only_for_what_the_corners_sweep(self) -> None:
+        mon = ObstacleMonitor()
+        hl, hw = mon.config.half_length, mon.config.half_width
+        corner = math.hypot(hl, hw)
+        # 18 cm off the middle of the front: inside the stop margin, but
+        # outside the circle the corners sweep.
+        front = np.array([[hl + 0.18, 0.0, 0.5]] * 10)
+        self.assertGreater(hl + 0.18, corner + mon.config.turn_margin)
+        self.assertFalse(mon.check(front).stop)
+        # Off a corner, it would be hit.
+        near_corner = np.array([[hl + 0.02, hw + 0.02, 0.5]] * 10)
+        self.assertTrue(mon.check(near_corner).stop)
+
     def test_mapped_walls_only_stop_at_contact(self) -> None:
         mon = ObstacleMonitor()
         hl, hw = mon.config.half_length, mon.config.half_width
