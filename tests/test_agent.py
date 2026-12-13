@@ -1452,6 +1452,40 @@ def test_a_pick_says_whether_the_jaws_stopped_on_something() -> None:
     assert _holding(0.02, PARCEL, 0.006)["jaws_stopped_cm"] == pytest.approx(
         0.6, abs=0.05
     )
+    # Glasses on the Thor: the fingers caught the lens's rim (0.3 cm for
+    # points 7.7 cm apart), and it slipped out as the arm lifted.
+    rim = 0.003 / PARALLEL.gap_m
+    thin = _holding(rim, PARALLEL, 0.077, rim)
+    assert thin["holding"] is True and "thin edge" in thin["check"]
+    slipped = _holding(rim, PARALLEL, 0.077, 0.0)
+    assert slipped["holding"] is False and "slipped out" in slipped["check"]
+    assert slipped["jaws_after_lift_cm"] == 0.0
+    # A firm grip says to check the wrist camera, not the head camera.
+    firm = _holding(0.2, PARALLEL, 0.03, 0.2)
+    assert firm["holding"] is True and "wrist camera" in firm["check"]
+
+
+def test_a_pick_shows_the_wrist_camera_after_the_lift(tmp_path: Path) -> None:
+    """The arm hides its gripper from the head camera, so a pick's result
+    comes with that arm's wrist camera image, to check the grasp in."""
+    tools = RobotTools(lambda: None, None)
+    shown: list[str] = []
+
+    def wrist_view(arm: str) -> tuple[bytes, dict[str, Any]]:
+        shown.append(arm)
+        return b"jpeg", {"camera": f"{arm}_arm", "width": 4, "height": 3}
+
+    tools.wrist_view = wrist_view  # type: ignore[method-assign]
+    chat = _chat(tmp_path, tools)
+    out = asyncio.run(chat.pick(lambda: {"arm": "right", "holding": True}))
+    image, text = out["content"]
+    assert image["type"] == "image" and shown == ["right"]
+    result = json.loads(text["text"])
+    assert "right_arm camera after the lift" in result["wrist_camera"]
+    # Without a wrist camera, the result alone.
+    tools.wrist_view = lambda arm: None  # type: ignore[method-assign]
+    out = asyncio.run(chat.pick(lambda: {"arm": "left", "holding": False}))
+    assert [c["type"] for c in out["content"]] == ["text"]
 
 
 def test_a_grip_waits_until_the_jaws_stop_moving() -> None:

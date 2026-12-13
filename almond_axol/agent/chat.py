@@ -116,7 +116,11 @@ sure how the arms stand, for example before a move near the robot's body.
 fingers should touch the object, on opposite sides of it, across its \
 narrowest part. For a long object, such as glasses, a pen or a phone, put \
 the points on its two long edges, so the fingers close across its width, \
-never on its two ends. The gripper turns so the fingers close along the \
+never on its two ends, and through the middle of its length, never near a \
+corner. Put the fingers where the object is solid and stands up off the \
+table: not on a clear lens, a thin rim or an edge that curves away, which \
+slip out of the fingers. For folded glasses, close across the folded arms \
+in the middle, not across the outside of the lenses. The gripper turns so the fingers close along the \
 line between the two points, opens a little wider than the object and goes \
 down until the fingers are just above the surface it stands on. Put the \
 points on the object's edges, not on the background. For a small object, \
@@ -138,10 +142,14 @@ gripper is open near the object: look again and pick again.
 around it, or a few words naming it) and follows it while it moves. Use \
 it to hover over something, or with until "contact" to come down until \
 the gripper touches it. Relay its result in plain words.
-- pick reports where the jaws stopped: holding false means they closed \
-all the way and missed. holding true means they stopped on something; look \
-again to check it is the object. If a pick missed, try again with better \
-points, at most twice, then tell the operator.
+- pick reports where the jaws stopped, as they closed and again after the \
+lift, and shows the picking arm's wrist camera after the lift. holding \
+false means they missed or the object slipped out. holding true means they \
+stopped on something: check the wrist camera image shows the object between \
+the fingers before you say it is picked up. Don't check with the head \
+camera: the arm hides the gripper from it. If the jaws stopped much \
+narrower than the object, they may hold only a thin edge. If a pick missed, \
+try again with better points, at most twice, then tell the operator.
 - To put something down, look, then call place with the pixel of a clear \
 spot on a surface.
 - If a table is too high or too low to reach, set_lift moves the lift \
@@ -816,6 +824,46 @@ class AgentChat:
         content.append({"type": "text", "text": json.dumps(info)})
         return {"content": content}
 
+    async def pick(self, work: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Run a pick, then show the picking arm's wrist camera: the arm
+        hides its gripper from the head camera, so the grasp is checked
+        there."""
+        try:
+            result = await asyncio.to_thread(work)
+        except AgentError as exc:
+            return _error(str(exc))
+        except Exception as exc:  # noqa: BLE001 - the agent reads it
+            _logger.exception("agent: pick failed")
+            return _error(f"pick failed: {exc}")
+        content: list[dict[str, Any]] = []
+        view = None
+        arm = result.get("arm") if isinstance(result, dict) else None
+        if arm in ("left", "right"):
+            try:
+                view = await asyncio.to_thread(self.tools.wrist_view, arm)
+            except AgentError:
+                view = None
+            except Exception:  # noqa: BLE001 - the pick's result still counts
+                _logger.exception("agent: the wrist view after a pick failed")
+                view = None
+        if view is not None:
+            jpeg, info = view
+            self._attach("pick", jpeg)
+            content.append(
+                {
+                    "type": "image",
+                    "data": base64.b64encode(jpeg).decode("ascii"),
+                    "mimeType": "image/jpeg",
+                }
+            )
+            result["wrist_camera"] = (
+                f"The image is the {info.get('camera', arm + '_arm')} camera after "
+                "the lift. Check the object is between the fingers there: the "
+                "arm hides the gripper from the head camera."
+            )
+        content.append({"type": "text", "text": json.dumps(result)})
+        return {"content": content}
+
     async def at_point(
         self, name: str, camera: str, x: float, y: float, work: Callable[[], Any]
     ) -> dict[str, Any]:
@@ -1278,8 +1326,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         except AgentError as exc:
             return _error(str(exc))
         chat._attach("pick", jpeg)  # noqa: SLF001
-        return await chat.run_tool(
-            "pick",
+        return await chat.pick(
             lambda: tools.pick(
                 camera,
                 x1,
@@ -1288,7 +1335,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 y2,
                 arm=arm_of(args),
                 approach="surface" if args.get("approach") == "surface" else "above",
-            ),
+            )
         )
 
     @tool(

@@ -99,6 +99,9 @@ PICK_WRIST_SLOTS = ("left_arm", "right_arm")
 JAW_GAP_M = 0.005
 # Jaws that close to less than this apart (m) held nothing.
 MISSED_GAP_M = 0.002
+# Jaws that stop narrower than this share of the width between the pick's
+# points may hold only a thin edge of the object (m / m).
+THIN_GRIP_SHARE = 0.25
 # After a grip command, the jaws count as stopped once their measured
 # opening moves less than this ...
 GRIP_STILL = 0.005
@@ -178,9 +181,15 @@ def gripper_shape(joints: Any) -> GripperShape:
     return PARALLEL
 
 
-def _holding(measured: float | None, shape: GripperShape, width: float) -> dict:
+def _holding(
+    measured: float | None,
+    shape: GripperShape,
+    width: float,
+    lifted: float | None = None,
+) -> dict:
     """What a pick tells the agent about its grasp, from where the jaws
-    stopped (``measured`` opening, None when the robot doesn't report it)."""
+    stopped as they closed (``measured`` opening) and after the lift
+    (``lifted``); None when the robot doesn't report it."""
     if measured is None:
         return {
             "holding": "unknown",
@@ -196,14 +205,33 @@ def _holding(measured: float | None, shape: GripperShape, width: float) -> dict:
                 "try with better points."
             ),
         }
-    return {
-        "holding": True,
-        "jaws_stopped_cm": _cm(gap),
-        "check": (
+    after = None if lifted is None else max(0.0, lifted) * shape.gap_m
+    if after is not None and after < MISSED_GAP_M:
+        return {
+            "holding": False,
+            "jaws_stopped_cm": _cm(gap),
+            "jaws_after_lift_cm": _cm(after),
+            "check": (
+                f"The jaws stopped {_cm(gap)} cm apart on something, then closed "
+                "all the way as the arm lifted: it slipped out. Look again, and "
+                "pick across a thicker, solid part of the object."
+            ),
+        }
+    out = {"holding": True, "jaws_stopped_cm": _cm(gap)}
+    if after is not None:
+        out["jaws_after_lift_cm"] = _cm(after)
+    if gap < THIN_GRIP_SHARE * width:
+        out["check"] = (
+            f"The jaws stopped {_cm(gap)} cm apart, much narrower than the "
+            f"{_cm(width)} cm between the points: they may hold only a thin "
+            "edge, such as a rim or a lens. Check the wrist camera image."
+        )
+    else:
+        out["check"] = (
             f"The jaws stopped {_cm(gap)} cm apart on something (the points "
-            f"were {_cm(width)} cm apart). Look again to check it is the object."
-        ),
-    }
+            f"were {_cm(width)} cm apart). Check the wrist camera image."
+        )
+    return out
 
 
 class AgentError(Exception):
@@ -1405,9 +1433,12 @@ class RobotTools:
         measured = closed.get("measured_opening")
         steps.append("closed the gripper")
         lift = (np.asarray(tip) + grasp.axis * LIFT_M).tolist()
+        lifted = None
         try:
             self.move_to(side, lift, grasp.grasp[1], reach=False)
             steps.append(f"lifted it {round(LIFT_M * 100)} cm")
+            # An object held by a thin edge can slip out as it comes up.
+            lifted = self._measured(self._session(), side)
         except AgentError as exc:
             steps.append(f"couldn't lift it: {exc}")
         out = {
@@ -1420,7 +1451,7 @@ class RobotTools:
         }
         if went.get("touched"):
             out["touched"] = True
-        out.update(_holding(measured, shape, width))
+        out.update(_holding(measured, shape, width, lifted))
         if servoed is not None:
             out["servo"] = servoed
         for key in ("lift_moved_to", "base_moved_cm", "object_moved_cm"):
@@ -1615,6 +1646,16 @@ class RobotTools:
             ),
         )
         return jpeg, out
+
+    def wrist_view(self, arm: str) -> tuple[bytes, dict[str, Any]] | None:
+        """``arm``'s wrist camera image taken now, or None without one: the
+        view to check a grasp in, since the arm hides its gripper from the
+        head camera."""
+        wrist = f"{arm}_arm"
+        if wrist not in self.cameras():
+            return None
+        self._wait_fresh(wrist)
+        return self.look(wrist)
 
     def _wait_fresh(self, camera: str) -> None:
         """Wait for ``camera``'s image to be one taken after now: two new
