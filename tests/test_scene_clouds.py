@@ -445,6 +445,67 @@ def test_clouds_keep_to_their_share_of_the_byte_rate(depth_source: Any) -> None:
     asyncio.run(main())
 
 
+def test_owed_chunks_get_half_the_bytes_however_fast_the_clouds_come(
+    depth_source: Any,  # noqa: ARG001
+) -> None:
+    """Over a slow link a cloud is always due and the ack window always has
+    room once the viewer acks. While the viewer is owed chunks, clouds and
+    chunks take turns by bytes, so a fresh scene still reaches it; with no
+    chunks owed, the clouds take every turn."""
+    worker = _CloudWorker()
+
+    async def main() -> None:
+        hub = _hub(worker)
+        sub = hub.subscribe("panel", clouds=True)
+        hub._step()
+        assert handle_scene_message(hub, sub, json.dumps({"type": "ack", "bytes": 0}))
+        idx = np.arange(2000, dtype=np.uint16)
+        hub._apply(
+            [
+                scn.encode_chunk(
+                    0, (x, 0, 0), 0, 1, idx, np.zeros((2000, 3), np.uint8), idx
+                )
+                for x in range(60)
+            ]
+        )
+        hub._step()
+        assert sub.order
+        sent = {"cloud": 0, "chunk": 0}
+        seq = 0
+        while sub.cursor < len(sub.order) or sub.pending:
+            seq += 1
+            assert seq < 5000
+            worker.clouds = [_cloud("overhead", seq)]
+            hub._step()
+            msg = hub.next_message(sub)
+            assert msg is not None
+            if isinstance(msg, bytes) and clouds.is_cloud(msg):
+                sent["cloud"] += len(msg)
+                hub.charge(sub, len(msg))
+                # The viewer takes it at once: the window never fills.
+                hub.ack_cloud(sub, len(msg))
+            elif isinstance(msg, bytes):
+                sent["chunk"] += len(msg)
+                hub.charge(sub, len(msg))
+        # The clouds sent no more bytes than the chunks (and one cloud).
+        assert sent["cloud"] <= sent["chunk"] + len(_cloud("overhead", 0)), sent
+        assert sent["cloud"] > 0.5 * sent["chunk"], sent
+        # Nothing owed: clouds go back to back.
+        got = []
+        for _ in range(3):
+            seq += 1
+            worker.clouds = [_cloud("overhead", seq)]
+            hub._step()
+            msg = hub.next_message(sub)
+            got.append(isinstance(msg, bytes) and clouds.is_cloud(msg))
+            if isinstance(msg, bytes):
+                hub.charge(sub, len(msg))
+                hub.ack_cloud(sub, len(msg))
+        assert all(got)
+
+    asyncio.run(main())
+
+
 def test_a_viewer_that_acks_gets_clouds_as_fast_as_it_takes_them(
     depth_source: Any,  # noqa: ARG001
 ) -> None:

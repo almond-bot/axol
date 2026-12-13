@@ -266,6 +266,15 @@ CLOUD_SHARE = 0.6
 # cloud is 100 to 200 KB), so the next frame goes out while the viewer
 # decodes the last, and a slow link never holds seconds of old frames.
 CLOUD_WINDOW = 1_000_000
+# While a viewer is owed chunks, clouds and chunks take turns by bytes: a
+# cloud goes first only while the clouds have sent no more than the rest.
+# Clouds come out faster than a remote link carries them (3 cameras, about
+# 1 MB/s); taking every turn they could, they left the chunks almost none
+# (87 chunks in 10 s over Tailscale, against 1,100 without clouds), so a
+# fresh scene took minutes to reach the page and clicks found no points.
+# The lead the chunks may build up is capped, so a burst of chunks can't
+# hold the clouds back for long after.
+CLOUD_CHUNK_LEAD = 500_000
 # Captured views: the share of a viewer's byte rate new views may use.
 VIEW_SHARE = 0.3
 
@@ -563,6 +572,9 @@ class SceneSubscriber:
     cloud_acked: bool = False
     cloud_inflight: int = 0
     cloud_free: int = 0
+    # Cloud bytes sent less other bytes sent while chunks are owed: above
+    # zero, the chunks go first (see CLOUD_CHUNK_LEAD).
+    cloud_lead: float = 0.0
     # Captured views: whether it takes them, the tile revision it holds by
     # view id (0: the view as captured), its own allowance for new views.
     views: bool = False
@@ -932,16 +944,21 @@ class SceneHub:
         with self._lock:
             if sub.control:
                 return sub.control.popleft()
+            owed = bool(sub.pending or sub.deletes or sub.cursor < len(sub.order))
+            if not owed:
+                sub.cloud_lead = 0.0
+            clouds_wait = owed and sub.cloud_lead > 0
             if not chunks:
-                # Acknowledged clouds don't wait for the chunks' allowance.
-                if sub.clouds and sub.cloud_acked and self._clouds:
+                # Acknowledged clouds don't wait for the chunks' allowance,
+                # but they don't run ahead of chunks that are owed either.
+                if sub.clouds and sub.cloud_acked and self._clouds and not clouds_wait:
                     return self._cloud_next(sub)
                 return None
             if sub.live and self._live_frames:
                 msg = self._live_next(sub)
                 if msg is not None:
                     return msg
-            if sub.clouds and self._clouds:
+            if sub.clouds and self._clouds and not clouds_wait:
                 msg = self._cloud_next(sub)
                 if msg is not None:
                     return msg
@@ -968,6 +985,9 @@ class SceneHub:
                 if messages:
                     sub.pending.extend(messages[1:])
                     return messages[0]
+            if clouds_wait and sub.clouds and self._clouds:
+                # Nothing was owed after all: the clouds' turn.
+                return self._cloud_next(sub)
             return None
 
     def _live_next(self, sub: SceneSubscriber) -> bytes | None:
@@ -1264,7 +1284,9 @@ class SceneHub:
                 # An acknowledged cloud: paced by its acks, not this.
                 sub.cloud_free = 0
                 sub.bytes_sent += nbytes
+                sub.cloud_lead += nbytes
                 return 0.0
+            sub.cloud_lead = max(-CLOUD_CHUNK_LEAD, sub.cloud_lead - nbytes)
             sub.tokens = min(
                 sub.byte_rate * BURST_S,
                 sub.tokens + (now - sub.tokens_at) * sub.byte_rate,
