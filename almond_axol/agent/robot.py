@@ -119,6 +119,13 @@ FRESH_FRAME_S = 4.0
 # robot, and how many of them it keeps.
 FAILED_MOVES_DIR = Path.home() / ".almond" / "agent" / "failed-moves"
 FAILED_MOVES_KEPT = 20
+# Where every move the agent runs is kept the same way, with its planned
+# trajectory and how it ended, and how many of them.
+MOVES_DIR = Path.home() / ".almond" / "agent" / "moves"
+MOVES_KEPT = 50
+# The surface under an object, as the planning scene shows it, must be
+# within this of where the overhead camera's newest depth puts it (m).
+SUPPORT_AGREE_M = 0.03
 # Seconds a gripper takes to open or close.
 GRIP_S = 1.2
 # Longest one move may take (s), lift and base included.
@@ -146,6 +153,11 @@ MAX_FOLLOWS = 3
 
 NOT_RUNNING = "Teleop isn't running. Ask the operator to start Teleop."
 STOPPED = "Stopped by the operator."
+NO_SUPPORT_IN_SCENE = (
+    "The 3D scene doesn't show the surface under that object yet, so the arm "
+    "can't keep clear of it. Wait a few seconds with the overhead camera on, "
+    "then look again."
+)
 
 
 @dataclass(frozen=True)
@@ -810,6 +822,7 @@ class RobotTools:
         )
 
         self._check()
+        self._check_scene()
         obstacles = self._obstacles(touch=touch)
         grips = None if grip is None else {arm: float(grip)}
         try:
@@ -817,7 +830,8 @@ class RobotTools:
                 {arm: (position, quaternion)}, grips, obstacles=obstacles
             )
             reached = plan
-            if reach and falls_short(plan):
+            searched = reach and falls_short(plan)
+            if searched:
                 further = plan_reach(
                     session, self._scene, arm, position, quaternion, grips, obstacles
                 )
@@ -840,7 +854,13 @@ class RobotTools:
                     plan=plan, further=reached if reached is not plan else None,
                     reach=reach,
                 )  # fmt: skip
-                raise AgentError(_short_message(result))
+                raise AgentError(
+                    _short_message(
+                        result,
+                        reached.get("problem"),
+                        searched=searched and reached is plan,
+                    )
+                )
             self._check()
             watch = Watch(
                 arm=arm,
@@ -852,24 +872,92 @@ class RobotTools:
             )
             guard = MoveGuard(session, self._scene, watch)
             self._guard = guard
-            with guard:
-                started = start_reach(
-                    session,
-                    self._scene,
-                    int(reached["id"]),
-                    obstacles=lambda: self._obstacles(touch=touch),
-                )
-                if started is None:
-                    if touch:
-                        session.execute(int(reached["id"]), speed=APPROACH_SPEED)
-                    else:
-                        session.execute(int(reached["id"]))
-                moved = self._wait(
-                    session, int(reached["id"]), reach=started is not None, guard=guard
-                )
+            kept = self._keep_move(
+                session, arm, position, quaternion, grips, obstacles,
+                plan=plan, further=reached if reached is not plan else None,
+                reach=reach, touch=touch,
+            )  # fmt: skip
+            outcome = "failed"
+            try:
+                with guard:
+                    started = start_reach(
+                        session,
+                        self._scene,
+                        int(reached["id"]),
+                        obstacles=lambda: self._obstacles(touch=touch),
+                    )
+                    if started is None:
+                        if touch:
+                            session.execute(int(reached["id"]), speed=APPROACH_SPEED)
+                        else:
+                            session.execute(int(reached["id"]))
+                    moved = self._wait(
+                        session,
+                        int(reached["id"]),
+                        reach=started is not None,
+                        guard=guard,
+                    )
+                outcome = "done"
+            except _Guarded as stop:
+                outcome = f"{stop.verdict.kind}: {stop.verdict.message}"
+                raise
+            except (AgentError, JogError) as exc:
+                outcome = str(exc)
+                raise
+            finally:
+                self._end_move(kept, outcome)
         except JogError as exc:
             raise AgentError(str(exc)) from exc
         return moved, reached
+
+    def _check_scene(self) -> None:
+        """Refuse an arm move the scene can't keep clear: the scene hub says
+        why (the head camera stopped, the scene isn't live, the pose is
+        lost)."""
+        problem = getattr(self._scene, "planning_problem", None)
+        if problem is None:
+            return
+        try:
+            why = problem()
+        except Exception:  # noqa: BLE001 - no answer is no scene
+            _logger.exception("agent: checking the scene failed")
+            why = "The 3D scene couldn't be read. Ask the operator to restart Teleop."
+        if why:
+            raise AgentError(why)
+
+    def _check_support(self, chosen: _Chosen) -> None:
+        """Refuse a pick or line-up whose surface the planning scene doesn't
+        show where the overhead camera's newest depth does: the arm would
+        plan as if nothing were there (a scene that started over and hasn't
+        filled in again)."""
+        if chosen.grasp.axis is None:
+            return
+        head = self._head_points()
+        if head is None or not len(head):
+            return
+        top = np.asarray(chosen.grasp.point, np.float64)
+        axis = np.asarray(chosen.grasp.axis, np.float64)
+        seen = self._support_in(head, top, axis, chosen.width)
+        if seen is None:
+            return
+        points = self._scene_points()
+        if points is None and not callable(
+            getattr(self._scene, "planning_problem", None)
+        ):
+            return  # a scene that keeps no points (tests, tools)
+        planned = (
+            None
+            if points is None
+            else self._support_in(np.asarray(points), top, axis, chosen.width)
+        )
+        if planned is None or abs(planned - seen) > SUPPORT_AGREE_M:
+            _logger.info(
+                "agent: the scene has no surface under the object "
+                "(overhead depth %.3f m below its top, scene %s)",
+                seen,
+                "none" if planned is None else f"{planned:.3f} m",
+            )
+            raise AgentError(NO_SUPPORT_IN_SCENE)
 
     def _save_failed_move(
         self,
@@ -887,8 +975,79 @@ class RobotTools:
         """Keep what the planner saw for a move it refused (a pickle in
         :data:`FAILED_MOVES_DIR`), so it can be replayed off the robot.
         Never raises."""
-        import pickle  # noqa: PLC0415
+        snapshot = self._snapshot(
+            session, arm, position, quaternion, grips, obstacles,
+            plan=plan, further=further, reach=reach,
+        )  # fmt: skip
+        if snapshot is None:
+            return None
+        path = _keep(FAILED_MOVES_DIR, FAILED_MOVES_KEPT, arm, snapshot)
+        if path is not None:
+            _logger.info("agent: kept the refused %s move in %s", arm, path)
+        return path
 
+    def _keep_move(
+        self,
+        session: Any,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        grips: dict[str, float] | None,
+        obstacles: Any,
+        *,
+        plan: dict[str, Any],
+        further: dict[str, Any] | None,
+        reach: bool,
+        touch: bool,
+    ) -> tuple[Path, dict[str, Any]] | None:
+        """Keep a move about to run (:data:`MOVES_DIR`): what a refused move
+        keeps, the planned joint trajectory and its rate. Never raises."""
+        snapshot = self._snapshot(
+            session, arm, position, quaternion, grips, obstacles,
+            plan=plan, further=further, reach=reach,
+        )  # fmt: skip
+        if snapshot is None:
+            return None
+        ran = further if further is not None else plan
+        controller = getattr(session, "controller", None)
+        planned = getattr(controller, "planned_trajectory", None)
+        try:
+            trajectory = None if planned is None else planned(int(ran["id"]))
+        except Exception:  # noqa: BLE001 - kept without it
+            trajectory = None
+        snapshot.update(
+            touch=touch,
+            trajectory=trajectory,
+            rate=getattr(controller, "rate", None),
+            outcome="running",
+        )
+        path = _keep(MOVES_DIR, MOVES_KEPT, arm, snapshot)
+        return None if path is None else (path, snapshot)
+
+    @staticmethod
+    def _end_move(kept: tuple[Path, dict[str, Any]] | None, outcome: str) -> None:
+        """Write how a kept move ended (``done``, or why it stopped)."""
+        if kept is None:
+            return
+        path, snapshot = kept
+        snapshot["outcome"] = outcome
+        snapshot["ended"] = time.time()
+        _write_pickle(path, snapshot)
+
+    def _snapshot(
+        self,
+        session: Any,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        grips: dict[str, float] | None,
+        obstacles: Any,
+        *,
+        plan: dict[str, Any],
+        further: dict[str, Any] | None,
+        reach: bool,
+    ) -> dict[str, Any] | None:
+        """What the planner saw for a move, to replay it off the robot."""
         try:
             controller = getattr(session, "controller", None)
             snapshot: dict[str, Any] = {
@@ -915,20 +1074,14 @@ class RobotTools:
                 )
             except Exception:  # noqa: BLE001 - kept without it
                 snapshot["T_torso_scene"] = None
-            FAILED_MOVES_DIR.mkdir(parents=True, exist_ok=True)
-            for old in sorted(FAILED_MOVES_DIR.glob("*.pkl"))[: -FAILED_MOVES_KEPT + 1]:
-                old.unlink(missing_ok=True)
-            stamp = (
-                time.strftime("%Y%m%d-%H%M%S")
-                + f"-{int(time.time() * 1000) % 1000:03d}"
-            )
-            path = FAILED_MOVES_DIR / f"{stamp}-{arm}.pkl"
-            with path.open("wb") as f:
-                pickle.dump(snapshot, f)
-            _logger.info("agent: kept the refused %s move in %s", arm, path)
-            return path
+            problem = getattr(self._scene, "planning_problem", None)
+            try:
+                snapshot["scene_problem"] = None if problem is None else problem()
+            except Exception:  # noqa: BLE001 - kept without it
+                snapshot["scene_problem"] = None
+            return snapshot
         except Exception:  # noqa: BLE001 - a snapshot never stops the agent
-            _logger.warning("agent: keeping a refused move failed", exc_info=True)
+            _logger.warning("agent: keeping a move failed", exc_info=True)
             return None
 
     def _moves_base(self, plan: dict[str, Any]) -> bool:
@@ -1047,6 +1200,7 @@ class RobotTools:
         from ..jog.session import JogError  # noqa: PLC0415
 
         self._check()
+        self._check_scene()
         session = self._session()
         try:
             move = session.go_to_rest(obstacles=self._obstacles())
@@ -1427,23 +1581,32 @@ class RobotTools:
         lowest height that many of them share (the table, not the object's
         own top or a cable on it); the floor and walls are outside the band.
         """
-        inner = max(width / 2.0 + 0.02, 0.03)
         for points in (self._head_points(), self._scene_points()):
             if points is None or not len(points):
                 continue
-            rel = np.asarray(points, np.float64) - top
-            h = rel @ axis
-            r = np.linalg.norm(rel - np.outer(h, axis), axis=1)
-            near = (r >= inner) & (r <= inner + 0.12) & (h > -0.25) & (h < 0.03)
-            if int(near.sum()) < SUPPORT_MIN_POINTS:
-                continue
-            hn = h[near]
-            bins = np.floor(hn / 0.005).astype(int)
-            values, counts = np.unique(bins, return_counts=True)
-            common = values[counts >= max(SUPPORT_MIN_POINTS, 0.2 * counts.max())]
-            lowest = common.min()
-            return -float(np.median(hn[bins == lowest]))
+            found = self._support_in(np.asarray(points), top, axis, width)
+            if found is not None:
+                return found
         return None
+
+    @staticmethod
+    def _support_in(
+        points: np.ndarray, top: np.ndarray, axis: np.ndarray, width: float
+    ) -> float | None:
+        """:meth:`support_below` in one set of torso-frame points."""
+        inner = max(width / 2.0 + 0.02, 0.03)
+        rel = np.asarray(points, np.float64) - top
+        h = rel @ axis
+        r = np.linalg.norm(rel - np.outer(h, axis), axis=1)
+        near = (r >= inner) & (r <= inner + 0.12) & (h > -0.25) & (h < 0.03)
+        if int(near.sum()) < SUPPORT_MIN_POINTS:
+            return None
+        hn = h[near]
+        bins = np.floor(hn / 0.005).astype(int)
+        values, counts = np.unique(bins, return_counts=True)
+        common = values[counts >= max(SUPPORT_MIN_POINTS, 0.2 * counts.max())]
+        lowest = common.min()
+        return -float(np.median(hn[bins == lowest]))
 
     def _head_points(self) -> np.ndarray | None:
         """The overhead camera's newest depth as torso-frame points, or None."""
@@ -1503,6 +1666,7 @@ class RobotTools:
         whether it holds something. A check that fails stops the pick and
         says where the gripper is."""
         chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
+        self._check_support(chosen)
         side, grasp, width, track = (
             chosen.side,
             chosen.grasp,
@@ -1741,6 +1905,7 @@ class RobotTools:
         would, and return that arm's wrist camera image taken there (None
         when it has none), so the points can be set again close up."""
         chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
+        self._check_support(chosen)
         side, grasp, width = chosen.side, chosen.grasp, chosen.width
         session = self._session()
         stroke = self.max_width(session, side)
@@ -1903,9 +2068,52 @@ def _zone(obstacles: Any) -> tuple[float, float]:
     return zone if zone is not None else (OBSTACLE_TARGET_M, OBSTACLE_HAND_TARGET_M)
 
 
-def _short_message(result: dict[str, Any]) -> str:
+def _short_message(
+    result: dict[str, Any], problem: str | None = None, *, searched: bool = False
+) -> str:
+    """Why a planned move was refused. ``problem``: what the planner said
+    about the path; ``searched``: a lift and base move was looked for and
+    none gave a short, clear way round what blocks the arm."""
+    if problem:
+        return problem
     error = result.get("positionError")
     far = "" if error is None else f" It gets within {_cm(error)} cm."
+    if searched and result.get("blocked"):
+        return (
+            "That is out of reach from here: no short way there keeps clear "
+            "of the scene, even moving the lift and base." + far
+        )
     if result.get("blocked"):
         return "Something in the scene is in the way of that move." + far
     return "The arm can't reach that, even moving the lift and base." + far
+
+
+def _write_pickle(path: Path, snapshot: dict[str, Any]) -> bool:
+    """Write ``snapshot`` to ``path`` (a pickle). Never raises."""
+    import pickle  # noqa: PLC0415
+
+    try:
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("wb") as f:
+            pickle.dump(snapshot, f)
+        tmp.replace(path)
+        return True
+    except Exception:  # noqa: BLE001 - a snapshot never stops the agent
+        _logger.warning("agent: keeping a move failed", exc_info=True)
+        return False
+
+
+def _keep(folder: Path, kept: int, arm: str, snapshot: dict[str, Any]) -> Path | None:
+    """Write ``snapshot`` into ``folder`` (a pickle named by the time and
+    ``arm``), keeping the newest ``kept`` there. Never raises."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in sorted(folder.glob("*.pkl"))[: -kept + 1]:
+            old.unlink(missing_ok=True)
+        now = time.time()
+        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(now * 1000) % 1000:03d}"
+        path = folder / f"{stamp}-{arm}.pkl"
+    except Exception:  # noqa: BLE001 - a snapshot never stops the agent
+        _logger.warning("agent: keeping a move failed", exc_info=True)
+        return None
+    return path if _write_pickle(path, snapshot) else None

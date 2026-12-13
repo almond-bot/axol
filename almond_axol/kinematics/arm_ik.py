@@ -1405,6 +1405,16 @@ class ArmKinematics:
         ]
         return min(gaps)
 
+    def capsule_clearances(
+        self, q: np.ndarray, side: Side, obstacles: Obstacles
+    ) -> np.ndarray:
+        """Each of ``side``'s capsules' smallest gap to an obstacle point's
+        sphere at ``q`` (a full joint vector; inf where none is near). The
+        hand's capsules use ``obstacles.hand`` when it is set."""
+        q = np.asarray(q, dtype=np.float64)
+        own = self.frames(q[self.indices(side)], side)
+        return self._obstacle_min(side, own, obstacles)
+
     def keeps_clear(
         self,
         q_from: np.ndarray,

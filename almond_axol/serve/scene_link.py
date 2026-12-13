@@ -205,6 +205,7 @@ from ..scene import feed as scene_feed
 from ..scene import live as live_view
 from ..scene import protocol as scn
 from ..scene import views as captured
+from ..scene.types import HEAD_SLOT
 from ..scene.urdf_chain import LIFT_JOINT
 
 if TYPE_CHECKING:
@@ -290,6 +291,20 @@ OFF_MESSAGE = (
 )
 NO_ENGINE_MESSAGE = "The scene engine isn't installed. Update Axol."
 PAUSED_MESSAGE = "Scene paused."
+# Why an arm move can't be planned on the scene now (SceneHub.planning_problem).
+SCENE_NOT_LIVE = (
+    "The 3D scene isn't up to date, so a move can't keep clear of what is "
+    "around the robot. Ask the operator to start Teleop with the cameras on "
+    "and show the 3D scene, then look again."
+)
+HEAD_CAMERA_DOWN = (
+    "The overhead camera stopped sending depth, so the 3D scene is out of "
+    "date. Ask the operator to check the cameras, then look again."
+)
+POSE_LOST = (
+    "The robot lost its place on the map, so the 3D scene is out of date. "
+    "Ask the operator to check the map, then look again."
+)
 RETRY_HINT = "Restart Teleop to try again."
 
 
@@ -1460,6 +1475,28 @@ class SceneHub:
         if not len(points):
             return None
         return Obstacles(points, radius=voxel / 2.0)
+
+    def planning_problem(self) -> str | None:
+        """Why an arm move can't trust the scene now, or None when it can.
+
+        The scene must be live and the head camera fusing depth into it,
+        with the base pose good: a scene that stopped filling in (the
+        camera dropped out, or the scene started over and the camera died
+        before it saw the table again) misses what is around the robot.
+        """
+        status = self.status()
+        if status["state"] != "live":
+            return SCENE_NOT_LIVE
+        cameras = [c for c in status.get("cameras") or [] if isinstance(c, dict)]
+        head = next((c for c in cameras if c.get("slot") == HEAD_SLOT), None)
+        if head is not None and head.get("state") != "live":
+            return HEAD_CAMERA_DOWN
+        if head is None and not any(c.get("state") == "live" for c in cameras):
+            return HEAD_CAMERA_DOWN
+        pose = status.get("pose")
+        if isinstance(pose, dict) and pose.get("quality") == "lost":
+            return POSE_LOST
+        return None
 
     def coverage(
         self, T_torso_box: np.ndarray, shape: tuple[int, int, int], cell: float

@@ -25,6 +25,17 @@ def _isolated_joint_zero_record(tmp_path, monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_agent_moves(tmp_path, monkeypatch) -> None:
+    """Keep the robot agent's moves out of ~/.almond/agent."""
+    from almond_axol.agent import robot as agent_robot
+
+    monkeypatch.setattr(agent_robot, "MOVES_DIR", tmp_path / "agent-moves")
+    monkeypatch.setattr(
+        agent_robot, "FAILED_MOVES_DIR", tmp_path / "agent-failed-moves"
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_live_safety_link(monkeypatch) -> None:
     """Keep apps built by tests off the real lift bus.
 

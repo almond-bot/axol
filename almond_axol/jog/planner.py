@@ -28,7 +28,9 @@ from typing import Any, Literal
 import numpy as np
 
 from ..kinematics.arm_ik import (
+    OBSTACLE_HAND_TARGET_M,
     OBSTACLE_SELF_M,
+    OBSTACLE_TARGET_M,
     ArmKinematics,
     Obstacles,
     rotation_angle,
@@ -62,6 +64,45 @@ _DETOUR_CROSS_STEPS = 4
 # A path that avoids obstacles is built at 1/_BUILD_EVERY of the rate (it
 # checks every waypoint), then filled in.
 _BUILD_EVERY = 4
+
+# Before a plan with obstacles is handed out, its whole trajectory is
+# checked against the scene as it is (JogPlanner.path_problem): each arm
+# capsule keeps the obstacles' margin (or its gap at the start, when that is
+# closer) at every step, this far apart (radians of the joint that moves
+# most), with this much slack for the planner's sampled checks (m). The
+# points around a target are left out only for the arm parts within the
+# hand's target zone plus _END_ZONE_M of where the tip ends: parts in
+# transit keep clear of them too.
+_PATH_CHECK_RAD = 0.03
+_PATH_SLACK_M = 0.004
+_END_ZONE_M = 0.02
+# An arm part is under a surface when scene points lie over its axis,
+# within _UNDER_XY_M of it seen from above (so a wall beside the part
+# doesn't count) and up to its radius plus _UNDER_Z_M higher. The cameras see a table's top, not its edge or the
+# frame below it, so a move may not take a part under a surface it didn't
+# start under, except near its target.
+_UNDER_XY_M = 0.03
+_UNDER_Z_M = 0.15
+# A route wanders when its joints travel more than _WANDER_RATIO times the
+# straight line (radians of the joint that moves most at each step, summed;
+# at least _WANDER_MIN_RAD of straight line). Such a plan is refused: the
+# target is out of reach from here.
+_WANDER_RATIO = 4.5
+_WANDER_MIN_RAD = 0.3
+
+# What a refused plan says (the page and the robot agent show it).
+PATH_TOO_CLOSE = (
+    "The way there passes too close to something the cameras see. Move the "
+    "target, or clear the way."
+)
+PATH_UNDER = (
+    "The way there passes under the edge of a table or shelf. Move the "
+    "target, or clear the way."
+)
+PATH_WANDERS = (
+    "The only way there is a long detour, so the target is out of reach from "
+    "here. Move the target closer."
+)
 
 # Reaching further (JogPlanner.reach): the lift heights tried (fractions of
 # travel), the base moves tried (m, torso frame: +x forward, +y left), the
@@ -197,6 +238,9 @@ class JogPlan:
     id: int = field(default_factory=lambda: next(_plan_ids))
     avoided: bool = False
     """Whether the plan kept clear of obstacles (some were within reach)."""
+    problem: str | None = None
+    """Why the trajectory must not run (:meth:`JogPlanner.path_problem`,
+    or a route that wanders), or None. Its arms are marked blocked."""
 
     @property
     def arm(self) -> str:
@@ -509,12 +553,20 @@ class JogPlanner:
             .astype(int)
         )
         tips = [self.tips(trajectory[i]) for i in picks]
+        problem = None
+        if scene is not None:
+            problem = self.wanders(trajectory, list(targets)) or self.path_problem(
+                trajectory, list(targets), obstacles, lift_raised=lift_raised, grip=grip
+            )
+            if problem is not None:
+                _logger.info("plan refused: %s", problem)
         moves = {
             arm: ArmMove(
                 target=poses[arm],
                 solution=solutions[arm],
                 path=[t[0 if arm == "left" else 1][0] for t in tips],
-                blocked=scene is not None and self.blocked(solutions[arm], free[arm]),
+                blocked=problem is not None
+                or (scene is not None and self.blocked(solutions[arm], free[arm])),
             )
             for arm in targets
         }
@@ -524,7 +576,119 @@ class JogPlanner:
             trajectory=trajectory,
             rate=rate,
             avoided=scene is not None,
+            problem=problem,
         )
+
+    # -- checking a whole trajectory ---------------------------------------
+
+    def wanders(self, trajectory: list[np.ndarray], arms: list[Arm]) -> str | None:
+        """:data:`PATH_WANDERS` when the route's joints travel far more than
+        the straight line between its ends, else None."""
+        if len(trajectory) < 2:
+            return None
+        own = [i for arm in arms for i in self.indices(arm)]
+        q = np.asarray(trajectory, dtype=np.float64)[:, own]
+        straight = float(np.max(np.abs(q[-1] - q[0])))
+        travelled = float(np.abs(np.diff(q, axis=0)).max(axis=1).sum())
+        if travelled > _WANDER_RATIO * max(straight, _WANDER_MIN_RAD):
+            return PATH_WANDERS
+        return None
+
+    def path_problem(
+        self,
+        trajectory: list[np.ndarray],
+        arms: list[Arm],
+        obstacles: Obstacles | None,
+        *,
+        lift_raised: float | None = None,
+        grip: tuple[float, float] | None = None,
+    ) -> str | None:
+        """Why ``trajectory`` must not run against ``obstacles`` (the scene
+        as given to a plan), or None when it keeps clear.
+
+        Checks every step of the moving ``arms``, not only where the
+        planner looked: each capsule keeps ``obstacles.margin`` from the
+        scene (or its gap at the start, when that is closer), and no part
+        goes under a surface it didn't start under. The robot's own ghost
+        is left out, and the points around the end of the move only for
+        the arm parts near it (``obstacles.target_m``, or the planner's
+        target zone).
+        """
+        if obstacles is None or not len(obstacles) or len(trajectory) < 2:
+            return None
+        kin = self._kin
+        kin.set_lift(lift_raised)
+        if grip is not None:
+            kin.set_gripper(*grip)
+        traj = np.asarray(trajectory, dtype=np.float64)
+        scene = kin.scene_obstacles(obstacles, traj[0])
+        if scene is None:
+            return None
+        target_r, hand_r = obstacles.target_m or (
+            OBSTACLE_TARGET_M,
+            OBSTACLE_HAND_TARGET_M,
+        )
+        from scipy.spatial import cKDTree
+
+        flat = cKDTree(scene.points[:, :2])
+        # The steps to check: about _PATH_CHECK_RAD apart, and the last.
+        moved = np.r_[0.0, np.cumsum(np.abs(np.diff(traj, axis=0)).max(axis=1))]
+        marks = np.floor(moved / _PATH_CHECK_RAD)
+        picks = np.r_[np.flatnonzero(np.diff(marks) > 0) + 1, len(traj) - 1]
+        picks = np.unique(picks)
+        for arm in arms:
+            end_tip = kin.tip(traj[-1], arm)[0]
+            near = scene.without_near(end_tip, target_r)
+            near_hand = scene.without_near(end_tip, hand_r)
+            end_scene = Obstacles(
+                near.points,
+                radius=scene.radius,
+                margin=scene.margin,
+                hand=near_hand if len(near_hand) else None,
+            )
+            zone = hand_r + _END_ZONE_M
+            floors = np.minimum(
+                scene.margin, kin.capsule_clearances(traj[0], arm, scene)
+            )
+            under0 = self._under(flat, scene.points, traj[0], arm)
+            for i in picks:
+                q = traj[i]
+                a, b, _r, _hand = kin.capsules(q[self.indices(arm)], arm)
+                # The parts near where the move ends may ignore the points
+                # around it; every other part keeps clear of them too.
+                in_zone = _segment_distance(end_tip, a, b) <= zone
+                gaps = kin.capsule_clearances(q, arm, scene)
+                if in_zone.any():
+                    near_gaps = (
+                        kin.capsule_clearances(q, arm, end_scene)
+                        if len(end_scene)
+                        else np.full(len(gaps), math.inf)
+                    )
+                    gaps = np.where(in_zone, near_gaps, gaps)
+                if np.any(gaps < floors - _PATH_SLACK_M):
+                    return PATH_TOO_CLOSE
+                if np.any(self._under(flat, scene.points, q, arm) & ~under0 & ~in_zone):
+                    return PATH_UNDER
+        return None
+
+    def _under(
+        self, flat: Any, points: np.ndarray, q: np.ndarray, arm: Arm
+    ) -> np.ndarray:
+        """Which of ``arm``'s capsules have scene points over them at ``q``
+        (see :data:`_UNDER_XY_M`)."""
+        a, b, radius, _hand = self._kin.capsules(
+            np.asarray(q, dtype=np.float64)[self.indices(arm)], arm
+        )
+        out = np.zeros(len(radius), dtype=bool)
+        for t in (0.0, 0.5, 1.0):
+            p = a + (b - a) * t
+            for k, near in enumerate(flat.query_ball_point(p[:, :2], _UNDER_XY_M)):
+                if out[k] or not near:
+                    continue
+                above = points[near]
+                dz = above[:, 2] - p[k, 2]
+                out[k] = bool(np.any((dz > 0.0) & (dz <= radius[k] + _UNDER_Z_M)))
+        return out
 
     # -- reaching further: the lift and the base ----------------------------
 
@@ -906,6 +1070,13 @@ class JogPlanner:
                     for share in _DETOUR_SHARES
                 ),
             ]
+
+
+def _segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Distance from point ``p`` to each segment ``a[i]``-``b[i]``."""
+    ab = b - a
+    t = np.clip(((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0, 1)
+    return np.linalg.norm(a + t[:, None] * ab - p, axis=1)
 
 
 def _fill(start: np.ndarray, coarse: list[np.ndarray], every: int) -> list[np.ndarray]:

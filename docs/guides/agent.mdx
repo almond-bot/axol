@@ -86,6 +86,14 @@ After a pick, the agent checks how far apart the jaws stopped, as they closed an
 
 ## How the robot guards each move
 
+Before an arm move starts, the robot checks the 3D scene it plans around. It refuses the move when:
+
+- The overhead camera stopped sending depth, or the scene isn't running. The scene then no longer shows what is around the robot.
+- The robot lost its place on the map.
+- The scene doesn't show the table under the object yet, but the overhead camera's image does. This happens for a few seconds after the scene starts over, for example when the robot is found on the map.
+- The planned path passes too close to something in the scene anywhere on the way, or passes under the edge of a table.
+- The only way there is a long detour. The agent then says the object is out of reach from where the robot stands.
+
 The robot watches every arm move the agent makes while it runs. It stops the arm on its own, without waiting for Claude, when:
 
 - Something shows up in the 3D scene on the arm's path, within 1 cm of the arm, up to a second ahead.
@@ -100,6 +108,8 @@ Some stops are part of the task:
 - If the object moves 1 to 3 cm, the gripper goes to its new place and the pick goes on.
 - Going down to pick or to put an object down runs at a third of the usual speed. It ends at the first touch, and the step finishes there.
 - Moves between surfaces, such as lining up and lifting, keep 4 cm from the table and the object.
+
+The robot keeps the agent's last 50 arm moves, with the scene each one planned around, in `~/.almond/agent/moves`. Send that folder to Almond when you report a move that went wrong.
 
 ## Follow an object
 
@@ -149,6 +159,13 @@ Press **New chat** to clear the chat and start again. Claude doesn't remember th
 | **Still waiting for Claude…** | Claude is slow to answer. Wait, or press **Stop** and send the message again. |
 | **No camera image yet.** | Turn on the 3D scene, and wait for the cameras to connect. |
 | **The arm can't reach that, even moving the lift and base.** | Drive closer, or ask the agent to use the other arm. |
+| **That is out of reach from here: no short way there keeps clear of the scene, even moving the lift and base.** | Drive the robot closer to the object, or move the object closer to the robot. |
+| **The overhead camera stopped sending depth, so the 3D scene is out of date.** | Check that the overhead camera shows a live image in Teleop. If it doesn't, stop and start **Teleop**. Then give the task again. |
+| **The 3D scene isn't up to date.** | Start **Teleop** with the cameras on, and turn on the 3D scene. |
+| **The robot lost its place on the map, so the 3D scene is out of date.** | On the **Navigate** tab, press **Find robot**. Then give the task again. |
+| **The 3D scene doesn't show the surface under that object yet.** | Wait a few seconds with the overhead camera on, then give the task again. |
+| **The way there passes too close to something the cameras see.** | Clear the way, or ask the agent to come from another side. |
+| **The way there passes under the edge of a table or shelf.** | Move the robot back from the table, or raise the lift, then give the task again. |
 | **Something in the scene is in the way of that move.** | Clear the way, or ask the agent to come from another side. |
 | **Stopped: the 3D scene shows something 0.5 cm from the left arm's path.** | Check what is near the arm, and clear it if you can. The agent looks again and plans another way. |
 | **Stopped: the left arm came 1.2 cm from something in the 3D scene.** | Raise the lift, or move the robot back from the desk, then give the task again. |

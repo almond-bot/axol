@@ -337,6 +337,8 @@ class JogController:
         # tick moves the gripper there at GRIP_RATE.
         self._grip_goal: dict[Arm, float] = {}
         self._plans: dict[int, JogPlan] = {}
+        # The last plan made (kept for the robot agent's move log).
+        self._last_plan: JogPlan | None = None
         # The arm-camera scan running or last run (see jog/scan.py).
         self._scan: Any = None
         # Reach plans waiting to run, by plan id, and the reach job running
@@ -783,6 +785,7 @@ class JogController:
             self._plans = {plan.id: plan}
             self._plan_grips = {plan.id: openings} if openings else {}
             self._reach_goals = {}
+            self._last_plan = plan
         return self._plan_dict(plan, planner)
 
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
@@ -881,6 +884,7 @@ class JogController:
             "arms": arms,
             "duration": float(plan.duration),
             "avoided": bool(plan.avoided),
+            "problem": plan.problem,
         }
 
     def execute(self, plan_id: int, *, speed: float = 1.0) -> dict[str, Any]:
@@ -899,6 +903,9 @@ class JogController:
                 raise JogError("A move is already running. Stop it first.")
             if self._command is None:
                 raise JogError("The arms are still starting.")
+            if plan.problem is not None:
+                del self._plans[plan_id]
+                raise JogError(plan.problem)
             drift = float(np.max(np.abs(self._command - plan.q_from)))
             if drift > PLAN_START_TOLERANCE_RAD:
                 del self._plans[plan_id]
@@ -915,6 +922,15 @@ class JogController:
             self._grip_goal.update(self._plan_grips.pop(plan_id, {}))
             self._last_result = None
         return {"id": plan.id, "duration": len(trajectory) / float(plan.rate)}
+
+    def planned_trajectory(self, plan_id: int) -> np.ndarray | None:
+        """Plan ``plan_id``'s joint trajectory (an array, one row per step
+        at the plan's rate) while it is the last plan made, else None."""
+        with self._lock:
+            plan = self._last_plan
+        if plan is None or plan.id != plan_id:
+            return None
+        return np.asarray(plan.trajectory, dtype=np.float32)
 
     def running_move(self) -> tuple[int, str, list[np.ndarray], int] | None:
         """The move streaming now: its id, arm (``"left"``, ``"right"`` or
@@ -1161,6 +1177,7 @@ class JogController:
             self._plans = {}
             self._plan_grips = {}
             self._reach_goals = {reach.plan.id: goal}
+            self._last_plan = reach.plan
         out = self._plan_dict(reach.plan, planner)
         out["reach"] = {
             "lift": reach.lift_raised,

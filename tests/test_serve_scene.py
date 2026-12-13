@@ -1120,3 +1120,37 @@ def test_obstacles_are_the_cells_near_the_torso_in_its_frame(depth_source) -> No
         hub.unsubscribe(sub)
 
     _run(main())
+
+
+def test_arm_moves_trust_the_scene_only_while_the_head_camera_fills_it(
+    depth_source,  # noqa: ANN001
+) -> None:
+    from almond_axol.video.camera_watch import RECONNECTING_MESSAGE
+
+    worker = FakeWorker()
+    worker.extra_status["cameras"] = [_cam("overhead"), _cam("left_arm")]
+
+    async def main() -> None:
+        hub = _hub(worker)
+        # Not running yet: nothing to plan around.
+        assert hub.planning_problem() == scene_link.SCENE_NOT_LIVE
+        hub._step()
+        assert hub.planning_problem() is None
+        # The head camera drops out (the camera relay crashed): the scene
+        # keeps its cells, but they stop following the room.
+        down = {"state": "reconnecting", "message": RECONNECTING_MESSAGE}
+        feed.set_camera_health(depth_source, {"overhead": down})
+        assert hub.planning_problem() == scene_link.HEAD_CAMERA_DOWN
+        feed.set_camera_health(depth_source, {})
+        assert hub.planning_problem() is None
+        # A scene that started over and has fused nothing yet.
+        worker.extra_status["state"] = "starting"
+        hub._worker_status = worker.status()
+        assert hub.planning_problem() == scene_link.SCENE_NOT_LIVE
+        # The base lost its place on the map.
+        worker.extra_status["state"] = "live"
+        worker.extra_status["pose"] = {"source": "lidar", "quality": "lost"}
+        hub._worker_status = worker.status()
+        assert hub.planning_problem() == scene_link.POSE_LOST
+
+    _run(main())

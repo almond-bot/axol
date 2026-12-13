@@ -499,6 +499,7 @@ The page remembers these settings.
 While the scene runs, every plan and preview keeps the arms about 2 cm clear of what the cameras see, such as the table and the objects on it. A move that would pass through them goes up and over instead, so it can take longer than a straight move. The gripper can still reach a point on a surface, such as the top of an object you picked.
 
 - If the scene blocks the way, the plan stops at the closest pose that stays clear and says how far it is from the target. Move the target, or turn off **Avoid scene**.
+- Before a plan is shown, its whole path is checked against the scene. A plan that passes too close to something, passes under the edge of a table or shelf, or takes a long detour can't be executed. The page says why. Move the target, or clear the way.
 - **Avoid scene** is on the **Arm** tab while the scene shows. Turn it off to plan as if the scene weren't there, for example when the scene still shows an object you moved away. The page remembers your choice.
 - The scene runs while the **Scene** layer is on, or while a headset shows it. With the scene off, plans avoid only the arms and the body.
 - The scene holds only what the cameras have seen. Check the 3D view before you execute a move near something the cameras haven't seen.
