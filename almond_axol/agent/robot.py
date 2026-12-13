@@ -81,6 +81,11 @@ PICK_DEPTH_M = 0.01
 # A pick goes down until the lowest part of the gripper is this far above
 # the surface the object stands on (m) ...
 PICK_CLEAR_M = 0.006
+# A pick from above leans back toward the arm's shoulder by the first of
+# these (degrees) that puts both its poses in reach: straight down first.
+# It leans about the fingers' line, so they stay level and still close
+# across the same two points.
+PICK_TILTS_DEG = (0.0, 15.0, 30.0, 45.0)
 # ... but takes the fingers at most this far below the object's top (m), so
 # the gripper's body stays clear of a tall object.
 PICK_MAX_IN_M = 0.05
@@ -1172,12 +1177,100 @@ class RobotTools:
         point, normal, T = self.locate(camera, mx, my)
         R, t = T[:3, :3], T[:3, 3]
         p = R @ point + t
-        if approach == "above":
-            axis = np.array([0.0, 0.0, 1.0])
-        else:
+        if approach != "above":
             n = R @ np.asarray(normal, np.float64)
             norm = float(np.linalg.norm(n))
             axis = n / norm if norm > 1e-9 else np.array([0.0, 0.0, 1.0])
+            return self._grasp_along(
+                session, look, point, p, axis, T, arm, x1, y1, x2, y2
+            )
+        up = np.array([0.0, 0.0, 1.0])
+        side = arm if arm in ("left", "right") else closest_arm(point, T)
+        first = self._grasp_along(session, look, point, p, up, T, side, x1, y1, x2, y2)
+        if self._in_reach(session, first):
+            return first
+        # Lean about the fingers' line, so they stay level: toward the
+        # shoulder as far as that allows.
+        lean = self._toward_shoulder(session, side, p)
+        if lean is None:
+            return first
+        lean = lean - first.closing * float(lean @ first.closing)
+        lean[2] = 0.0
+        norm = float(np.linalg.norm(lean))
+        if norm < 0.2:
+            return first
+        lean = lean / norm
+        for degrees in PICK_TILTS_DEG[1:]:
+            a = math.radians(degrees)
+            axis = up * math.cos(a) + lean * math.sin(a)
+            chosen = self._grasp_along(
+                session, look, point, p, axis, T, side, x1, y1, x2, y2
+            )
+            if self._in_reach(session, chosen):
+                _logger.info("agent: a pick from above leans %.0f deg", degrees)
+                return chosen
+        return first
+
+    def _toward_shoulder(
+        self, session: Any, side: str, p: np.ndarray
+    ) -> np.ndarray | None:
+        """The level unit vector from ``p`` (torso frame) toward ``side``'s
+        shoulder, or None (no model, or the point under the shoulder)."""
+        controller = getattr(session, "controller", None)
+        kin = getattr(getattr(controller, "planner", None), "kinematics", None)
+        if kin is None:
+            return None
+        try:
+            q = np.asarray(controller.current_q(), np.float64)
+            shoulder = kin.frames(q[kin.indices(side)], side).origins[0]
+        except Exception:  # noqa: BLE001 - straight down only
+            _logger.warning("agent: placing the shoulder failed", exc_info=True)
+            return None
+        d = np.asarray(shoulder, np.float64) - p
+        d[2] = 0.0
+        n = float(np.linalg.norm(d))
+        return None if n < 0.05 else d / n
+
+    def _in_reach(self, session: Any, chosen: _Chosen) -> bool:
+        """Whether the arm alone (no scene, the lift and base where they
+        are) reaches both the pick's lined-up pose and its grasp."""
+        controller = getattr(session, "controller", None)
+        planner = getattr(controller, "planner", None)
+        if planner is None or not hasattr(planner, "solve"):
+            return True
+        q = np.asarray(controller.current_q(), np.float32)
+        lift = controller.lift_raised()
+        for position, quaternion in (chosen.grasp.approach, chosen.grasp.grasp):
+            xa, ya, za = quat_axes(quaternion)
+            pose = (
+                np.asarray(position, np.float32),
+                np.stack([xa, ya, za], 1).astype(np.float32),
+            )
+            try:
+                if not planner.solve(q, chosen.side, pose, lift).reached:
+                    return False
+            except Exception:  # noqa: BLE001 - leave it to the planned move
+                _logger.warning("agent: checking a pick's reach failed", exc_info=True)
+                return True
+        return True
+
+    def _grasp_along(
+        self,
+        session: Any,
+        look: Look,
+        point: np.ndarray,
+        p: np.ndarray,
+        axis: np.ndarray,
+        T: np.ndarray,
+        arm: str | None,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+    ) -> _Chosen:
+        """The pick at ``point`` (scene frame; ``p`` in the torso frame)
+        coming in along ``axis``."""
+        R, t = T[:3, :3], T[:3, 3]
         ends = []
         for x, y in ((x1, y1), (x2, y2)):
             origin, direction = self.ray(look, x, y)

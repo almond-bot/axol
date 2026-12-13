@@ -618,6 +618,21 @@ class TightPlannerTest(unittest.TestCase):
         with self.assertRaises(NoPath):
             Planner(_wall_grid([(1.6, 2.4)]), roomy_only).plan((1.0, 2.0), (5.0, 2.0))
 
+    def test_a_robot_parked_against_something_turns_and_backs_off_but_no_closer(
+        self,
+    ) -> None:
+        # Parked 0.2 m from a wall (Axol at a desk): inside the padding.
+        planner = Planner(_wall_grid([(1.6, 2.4)]))
+        here = (2.8, 3.0)
+        self.assertFalse(planner.traversable[planner.cell(*here)])
+        # A turn in place, and drives along the wall or away from it.
+        self.assertTrue(planner.plan(here, here))
+        self.assertTrue(planner.plan(here, (2.8, 3.2)))
+        self.assertTrue(planner.plan(here, (2.6, 3.0)))
+        # Toward the wall it refuses.
+        with self.assertRaises(NoPath):
+            planner.plan(here, (2.9, 3.0))
+
     def test_plans_through_a_gap_off_the_coarse_cells(self) -> None:
         # 0.70 m, edges on odd 5 cm cells: no 10 cm cell centre is 0.315 m
         # from both edges, but the 5 cm cells on the middle are.

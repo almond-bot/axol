@@ -1434,6 +1434,57 @@ class _Clock:
         self.t += s
 
 
+def test_a_pick_from_above_leans_back_when_straight_down_is_out_of_reach() -> None:
+    """On the Thor the glasses lay 24 cm onto a desk the base stood against:
+    straight down, the pose 10 cm above them was 5 cm out of the arm's
+    reach, and leaning back toward the shoulder reaches it."""
+    from almond_axol.agent.robot import PICK_TILTS_DEG
+    from almond_axol.jog.backends import SimBackend
+    from almond_axol.jog.planner import JogPlanner
+    from almond_axol.jog.session import JogSession
+    from tests.test_jog import _kinematics, _start, _wait
+    from tests.test_jog_reach import _Hub
+
+    planner = JogPlanner(_kinematics())
+    session = JogSession(SimBackend("mobile"), lambda: planner, rate=200.0)
+    thread, stop = _start(session)
+    try:
+        assert _wait(lambda: session.state()["ready"], 20.0)
+        torso = _Hub(session)
+        T0 = torso.torso_from_scene()
+        for x in (0.45, 0.5, 0.55, 0.6):
+            spot = (np.linalg.inv(T0) @ np.array([x, -0.12, 0.35, 1.0]))[:3]
+            hub = _TableHub(
+                _camera_cloud(_looking_down(spot, 1.0), 1.0, epoch=1),
+                z=float(spot[2]),
+                torso=torso.torso_from_scene,
+                epoch=1,
+            )
+            tools = RobotTools(lambda: session, hub, grip_s=0.3)
+            tools.look("overhead")
+            # The points run across the robot (image y), so it can lean
+            # back about the fingers' line.
+            chosen = tools._finger_grasp(  # noqa: SLF001
+                "overhead", 319.5, 179.5, 319.5, 219.5, arm="right"
+            )
+            if chosen.grasp.axis[2] < 0.999:
+                break
+        else:
+            raise AssertionError("every spot was in reach straight down")
+        # It leans by one of the steps, back toward the right shoulder
+        # (behind the spot and to its side), and reaches both poses.
+        tilt = math.degrees(math.acos(float(chosen.grasp.axis[2])))
+        assert any(abs(tilt - t) < 0.5 for t in PICK_TILTS_DEG[1:]), tilt
+        assert chosen.grasp.axis[0] < 0.0, chosen.grasp.axis
+        assert tools._in_reach(session, chosen)  # noqa: SLF001
+        # The fingers still close across the two points, level.
+        assert abs(float(chosen.closing[2])) < 0.02, chosen.closing
+        assert abs(float(chosen.closing @ chosen.grasp.axis)) < 1e-6
+    finally:
+        stop.set()
+        thread.join(5)
+
+
 def test_a_pick_says_whether_the_jaws_stopped_on_something() -> None:
     from almond_axol.agent.robot import MISSED_GAP_M, _holding
 

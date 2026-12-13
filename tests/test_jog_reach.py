@@ -100,6 +100,38 @@ def test_the_base_keeps_clear_of_what_is_low_in_front_of_it(
     assert got is not None and got.base == free.base
 
 
+def test_something_already_beside_the_base_blocks_only_moves_toward_it(
+    planner: JogPlanner,
+) -> None:
+    """On the Thor something stood 3 cm off the base's right side, and the
+    cameras saw Jelly's own sides: no base move at all was allowed, even
+    straight ahead, away from both."""
+    target = (0.9, 0.2, 0.5)
+    box = base_box(planner.kinematics, 0.5)
+    assert box is not None
+    free = _reach(planner, target, base_box=box)
+    assert free is not None and free.base[0] >= 0.2 and free.base[1] >= -1e-9
+    cx, cy = box.centre
+    hx, hy = box.half
+    xs = np.arange(cx - hx, cx + hx, 0.02)
+    zs = np.arange(box.floor + 0.06, box.floor + 0.3, 0.02)
+    # A cabinet 3 cm off the right side, and points of Jelly's own side.
+    cabinet = [[x, y, z] for x in xs for y in np.arange(cy - hy - 0.03, cy - hy - 0.3, -0.02) for z in zs]  # fmt: skip
+    own = [[x, cy + hy - 0.01, z] for x in xs for z in zs]
+    got = _reach(planner, target, obstacles=Obstacles(np.array(cabinet + own)), base_box=box)  # fmt: skip
+    assert got is not None and got.base[1] >= -1e-9, got and got.base
+    # A move toward the cabinet is refused, one along it allowed.
+    scene = Obstacles(np.array(cabinet + own))
+
+    def clear(shift: tuple[float, float]) -> bool:
+        return planner._body_clear(  # noqa: SLF001
+            scene, set(), 0.5, np.array([*shift, 0.0]), box.floor, box
+        )
+
+    assert clear((0.2, 0.0)) and clear((0.0, 0.1))
+    assert not clear((0.0, -0.05))
+
+
 def test_a_reachable_target_needs_no_move_and_hopeless_ones_get_none(
     planner: JogPlanner,
 ) -> None:

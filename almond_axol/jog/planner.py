@@ -665,14 +665,27 @@ class JogPlanner:
             cx, cy = base_box.centre
             hx, hy = base_box.half
 
-            def in_base(dx: float, dy: float, margin: float) -> np.ndarray:
-                return (
-                    low
-                    & (np.abs(points[:, 0] - cx - dx) <= hx + margin)
-                    & (np.abs(points[:, 1] - cy - dy) <= hy + margin)
-                )
+            def gap(dx: float, dy: float) -> np.ndarray:
+                """Each point's level distance to the base moved by
+                ``(dx, dy)`` (0 inside it; inf for points above or below)."""
+                ox = np.maximum(np.abs(points[:, 0] - cx - dx) - hx, 0.0)
+                oy = np.maximum(np.abs(points[:, 1] - cy - dy) - hy, 0.0)
+                return np.where(low, np.hypot(ox, oy), np.inf)
 
-            base_ghost = in_base(0.0, 0.0, 0.0)
+            start = gap(0.0, 0.0)
+            base_ghost = start <= 0.0
+            # A point already nearer than the margin blocks only a move that
+            # brings the base nearer still.
+            floor_gap = np.minimum(start, _REACH_BASE_MARGIN_M) - 1e-3
+
+            def in_base(dx: float, dy: float, margin: float) -> np.ndarray:
+                del margin
+                return gap(dx, dy) < floor_gap
+
+            # Points in or at the base are Jelly itself (or what it already
+            # stands against): the base's check above, not the body's.
+            ghost = ghost | set(np.flatnonzero(start < _REACH_BASE_MARGIN_M).tolist())
+
         steps = max(1, math.ceil(math.hypot(shift[0], shift[1]) / 0.05))
         for k in range(1, steps + 1):
             # The parts the lift carries move with the torso: the rise puts

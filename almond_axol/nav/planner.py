@@ -366,11 +366,18 @@ class Planner:
         gr, gc = (int(v) for v in self.cell(*goal))
         if not self._in(sr, sc):
             raise NoPath("The robot is outside the map.")
-        if not self._in(gr, gc) or not self.traversable[gr, gc]:
+        ok = self.drivable_from(start)
+        # A robot parked close to something may turn in place or drive along
+        # it or away from it in that tight spot, but not closer to it.
+        if not self._in(gr, gc) or not (
+            self.traversable[gr, gc]
+            or (
+                ok[gr, gc] and self.distance[gr, gc] >= self.distance[sr, sc] - self.res
+            )
+        ):
             raise NoPath(
                 "The goal is too close to an obstacle or outside the mapped area."
             )
-        ok = self.drivable_from(start)
 
         H, W = self.shape
         idx = np.arange(H * W).reshape(H, W)
