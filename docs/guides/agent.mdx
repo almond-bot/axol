@@ -89,6 +89,7 @@ After a pick, the agent checks how far apart the jaws stopped. If they closed al
 The robot watches every arm move the agent makes while it runs. It stops the arm on its own, without waiting for Claude, when:
 
 - Something shows up in the 3D scene on the arm's path, within 1 cm of the arm, up to a second ahead.
+- The arm itself comes within 1.5 cm of something in the 3D scene. This catches an arm that lags or sags below its planned path, for example while it reaches over a desk.
 - The arm pushes against something.
 - The object moves more than 3 cm, or disappears, while the gripper comes to pick it. The robot finds the object in the overhead camera's depth.
 
@@ -150,6 +151,7 @@ Press **New chat** to clear the chat and start again. Claude doesn't remember th
 | **The arm can't reach that, even moving the lift and base.** | Drive closer, or ask the agent to use the other arm. |
 | **Something in the scene is in the way of that move.** | Clear the way, or ask the agent to come from another side. |
 | **Stopped: the 3D scene shows something 0.5 cm from the left arm's path.** | Check what is near the arm, and clear it if you can. The agent looks again and plans another way. |
+| **Stopped: the left arm came 1.2 cm from something in the 3D scene.** | Raise the lift, or move the robot back from the desk, then give the task again. |
 | **Stopped: the left arm pushed against something on the way.** | Check that nothing holds or blocks the arm. Then give the task again. |
 | **Stopped: the object moved 4.5 cm from where you chose it.** | Keep the object still. The agent looks again and picks it where it is now. |
 | **Stopped: the object is no longer where you chose it.** | Check that the object is still on the table and the overhead camera sees it. |

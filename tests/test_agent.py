@@ -1985,6 +1985,71 @@ def test_going_down_ends_at_contact_and_a_contact_on_the_way_stops(
         robot.close()
 
 
+def test_the_guard_stops_an_arm_that_sags_toward_the_scene(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A move between surfaces passes a few centimetres over a desk, and its
+    plan is clear. On the robot the arm can lag or sag below the plan: the
+    guard checks the measured arm against the scene as it was when the move
+    started, and stops it before it touches. What lay on the arm where the
+    move started is the scene's ghost of the arm, not in the way."""
+    from almond_axol.agent.guard import ARM_GAP_M, MoveGuard, Watch
+    from almond_axol.kinematics.arm_ik import Obstacles
+
+    robot = _SimRobot()
+    try:
+        q0 = np.asarray(robot.session.current_q(), np.float64)
+        rest_tip = robot.tip("left")
+        planner = robot.planner
+        # Where the arm will be part way: its tip over the desk.
+        over = np.asarray(
+            planner.solve(q0, "left", (np.array([0.3, 0.25, 0.2]), np.eye(3))).q,
+            np.float64,
+        )
+        (tip, _), _ = planner.tips(over)
+        tip = np.asarray(tip, np.float64)
+        desk = _cube(tip - [0.0, 0.0, 0.08], 0.03)
+        ghost = _cube(rest_tip, 0.01)
+
+        class _Scene:
+            def obstacles(self) -> Any:
+                return Obstacles(np.concatenate([desk, ghost]), radius=0.005)
+
+            def torso_from_scene(self) -> None:
+                return None
+
+        guard = MoveGuard(robot.session, _Scene(), Watch(arm="left"))
+        measured = {"q": q0}
+        monkeypatch.setattr(guard, "_measured", lambda: measured["q"])
+        trajectory = [q0.astype(np.float32), over.astype(np.float32)]
+        monkeypatch.setattr(
+            robot.session.controller,
+            "running_move",
+            lambda: (1, "left", trajectory, 1),
+        )
+        # At the start, next to the ghost: nothing to stop for.
+        assert guard.tick() is None
+        # On its plan over the desk, 5 cm clear: still nothing.
+        measured["q"] = over
+        assert guard._arm_check(("left",)) is None  # noqa: SLF001
+        # Sagged: the desk's edge is right under the forearm.
+        kin = planner.kinematics
+        a, b, r, _hand = kin.capsules(over[kin.indices("left")], "left")
+        k = int(np.argmax(r))
+        sag = ((a[k] + b[k]) / 2 - [0.0, 0.0, r[k] + ARM_GAP_M / 2])[None]
+        guard._at_start = Obstacles(np.concatenate([desk, sag]), radius=0.005)  # noqa: SLF001
+        verdict = guard._arm_check(("left",))  # noqa: SLF001
+        assert verdict is not None and verdict.kind == "obstacle"
+        assert "left arm came" in verdict.message
+        # A move meant to touch is left to the contact check.
+        touching = MoveGuard(robot.session, _Scene(), Watch(arm="left", touch=True))
+        monkeypatch.setattr(touching, "_measured", lambda: measured["q"])
+        touching._at_start = guard._at_start  # noqa: SLF001
+        assert touching.tick() is None
+    finally:
+        robot.close()
+
+
 def test_lining_up_follows_an_object_that_moved_a_little_and_stops_for_more(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

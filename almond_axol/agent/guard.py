@@ -15,6 +15,14 @@ own at :data:`GUARD_HZ`, and stops it the way **Stop move** does
   only as the plan left them out (:attr:`Watch.target_m`): the last few
   centimetres of a pick ignore the object and the table around it, so the
   fingers can reach them, and every other move keeps clear of them.
+- **The arm itself comes close to something.** On the robot, the arm's
+  measured pose (not its plan) gets within :data:`ARM_GAP_M` of the scene as
+  it was when the move started. A plan between surfaces keeps only a few
+  centimetres (over a desk near shoulder height, that is all there is), and
+  an arm that lags or sags below its plan closes that gap with nothing on
+  the planned path to see. Points near the arm where it started, and the
+  target's zone, are left out as for the path. Not for a move meant to
+  touch.
 - **It touched something.** An arm's push (its measured torque less gravity
   and what the gripper holds) stays over the contact threshold for
   :data:`~almond_axol.robot.control.CONTACT_DEBOUNCE_S`, as in the guarded
@@ -64,6 +72,9 @@ GUARD_HZ = 50.0
 # from the arm's collision shapes to the point's cell). Plans keep at least
 # OBSTACLE_MARGIN_M (2 cm), the agent's moves between surfaces more.
 STOP_GAP_M = 0.01
+# The arm's measured pose closer than this to the scene as it was at the
+# start of the move stops it (m, as STOP_GAP_M).
+ARM_GAP_M = 0.015
 # How far ahead along the path the scene is checked (s of the move), and the
 # most joint motion (rad) between two poses checked there.
 LOOKAHEAD_S = 1.0
@@ -205,6 +216,9 @@ class MoveGuard:
         self._behind_since: float | None = None
         self._scene_at = -math.inf
         self._prepared: Any = None
+        # The move's start pose, and the scene as it was then (prepared).
+        self._start_q: np.ndarray | None = None
+        self._at_start: Any = None
         self._track_at = -math.inf
         self._track_votes: list[tuple[str, np.ndarray | None]] = []
         self.watched = 0
@@ -278,9 +292,13 @@ class MoveGuard:
         now = self._clock()
         index = min(max(sent - 1, 0), len(trajectory) - 1)
         q_now = np.asarray(trajectory[index], np.float64)
+        if self._start_q is None:
+            self._start_q = np.asarray(trajectory[0], np.float64)
         verdict = self._contact(sides, now)
         if verdict is None:
             verdict = self._scene_check(trajectory, index, q_now, sides, now)
+        if verdict is None and not self.watch.touch:
+            verdict = self._arm_check(sides)
         if verdict is None and self.watch.track is not None:
             verdict = self._follow(q_now, now)
         return verdict
@@ -396,6 +414,16 @@ class MoveGuard:
                 target_radius=near,
                 hand_radius=hand,
             )
+            if self._at_start is None and self._start_q is not None:
+                # Ghosts are what lies on the arm where the move started;
+                # anything the arm comes close to later is real.
+                self._at_start = self._kin.scene_obstacles(
+                    raw,
+                    self._start_q,
+                    [] if target is None else [target],
+                    target_radius=near,
+                    hand_radius=hand,
+                )
         self.cost.scene_reads += 1
         self.cost.scene_s += time.perf_counter() - started
 
@@ -448,6 +476,43 @@ class MoveGuard:
                         - points.radius
                     )
                     return self._blocked(side, max(0.0, gap))
+        return None
+
+    def _arm_check(self, sides: tuple[str, ...]) -> Verdict | None:
+        """The measured arm against the scene as it was at the start."""
+        kin = self._kin
+        start = self._at_start
+        if kin is None or start is None or not len(start):
+            return None
+        measured = self._measured()
+        if measured is None:
+            return None
+        within = ARM_GAP_M + start.radius
+        for side in sides:
+            a, b, radius, hand = kin.capsules(measured[slice(*_span(side))], side)
+            hand_points = start if start.hand is None else start.hand
+            for which, points in ((~hand, start), (hand, hand_points)):
+                if not which.any() or not len(points):
+                    continue
+                idx = points_near_capsules(
+                    points, a[which], b[which], radius[which], within
+                )
+                if not len(idx):
+                    continue
+                gap = float(
+                    capsule_gaps(
+                        points.points[idx], a[which], b[which], radius[which]
+                    ).min()
+                    - points.radius
+                )
+                who = f"The {side} arm"
+                return Verdict(
+                    "obstacle",
+                    f"Stopped: {who.lower()} came {_cm(max(0.0, gap))} cm from "
+                    "something in the 3D scene. Look again, then plan around "
+                    "it with more room.",
+                    gap_m=max(0.0, gap),
+                )
         return None
 
     def _blocked(self, side: str, gap: float) -> Verdict:
