@@ -473,6 +473,14 @@ The **Scene** line under **Layers** says what the scene is doing, such as how ma
 
 A click on the robot doesn't pick. Drag in the view to turn it without picking.
 
+When a click picks nothing, the page says why:
+
+| Message | What to do |
+|---|---|
+| **No scene point there. Click on something the cameras see.** | Click where the scene has points, such as the table or an object on it. |
+| **The 3D scene has no points yet. Wait for the cameras, then click again.** | Wait until the scene shows the table, then click again. |
+| **The robot is in front of that point. Turn the view, then click again.** | Drag to turn the view so the robot doesn't hide the point. |
+
 | Control | What it sets |
 |---|---|
 | **Pick with** | The arm a click moves. **Closest arm** uses the arm on the side of the point. **Left arm** or **Right arm** always uses that arm. |

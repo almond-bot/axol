@@ -338,6 +338,12 @@ function PickMarker({ pick }: { pick: Pick<ScenePick, "point" | "normal"> }) {
 }
 
 /**
+ * Why a click on the view picked nothing: no scene point under it
+ * (`nothing`), no scene points yet (`empty`), or the robot in front of it.
+ */
+export type SceneMiss = "nothing" | "empty" | "robot"
+
+/**
  * Turns a click on the canvas into a pick on the scene: an instant hit on
  * the points here, then the server's full-resolution hit and normal. The
  * click is read from the canvas element, so the points never take part in
@@ -350,6 +356,7 @@ function ScenePicker({
   frame,
   onPending,
   onPick,
+  onMiss,
 }: {
   cloud: SceneCloud
   stream: SceneStream
@@ -357,11 +364,12 @@ function ScenePicker({
   frame: React.RefObject<Group | null>
   onPending: (pick: Pick<ScenePick, "point" | "normal"> | null) => void
   onPick: (pick: ScenePick) => void
+  onMiss?: (reason: SceneMiss) => void
 }) {
   const { gl, camera } = useThree()
-  const callbacks = useRef({ onPending, onPick })
+  const callbacks = useRef({ onPending, onPick, onMiss })
   useEffect(() => {
-    callbacks.current = { onPending, onPick }
+    callbacks.current = { onPending, onPick, onMiss }
   })
   useEffect(() => {
     const el = gl.domElement
@@ -388,12 +396,16 @@ function ScenePicker({
       const hit = cloud.pick(origin.toArray(), dir.toArray())
       if (!hit) {
         callbacks.current.onPending(null)
+        callbacks.current.onMiss?.(cloud.used ? "nothing" : "empty")
         return
       }
       // A click on the robot in front of the point is not a pick.
       const seen = new Vector3(...hit.point).applyMatrix4(group.matrixWorld)
       const body = raycaster.intersectObject(robot, true)[0]
-      if (body && body.distance < raycaster.ray.origin.distanceTo(seen)) return
+      if (body && body.distance < raycaster.ray.origin.distanceTo(seen)) {
+        callbacks.current.onMiss?.("robot")
+        return
+      }
       const back: Vec3 = [-dir.x, -dir.y, -dir.z]
       const guess = estimateNormal(cloud.neighbours(hit.point, cloud.cellSize * 2.5), back)
       callbacks.current.onPending({ point: hit.point, normal: guess })
@@ -475,6 +487,7 @@ export function SceneLayer({
   picking,
   marker,
   onPick,
+  onMiss,
   shared,
 }: {
   cloud: SceneCloud
@@ -492,6 +505,8 @@ export function SceneLayer({
   /** The pick to show, once the page has it. */
   marker: ScenePick | null
   onPick: (pick: ScenePick) => void
+  /** A click that picked nothing, and why. */
+  onMiss?: (reason: SceneMiss) => void
   /** The live clouds' hiding, for layers outside the scene (the lidar map). */
   shared?: LiveHide
 }) {
@@ -553,6 +568,7 @@ export function SceneLayer({
           frame={frame}
           onPending={setPending}
           onPick={onPick}
+          onMiss={onMiss}
         />
       )}
     </group>

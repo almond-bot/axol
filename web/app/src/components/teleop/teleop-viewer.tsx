@@ -83,7 +83,7 @@ import type { SceneAge, SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
 import type { SceneFrame } from "@/lib/scene-protocol"
 import { liveHide, type LiveHide } from "@/lib/cloud-points"
-import { SceneLayer, type ScenePick } from "@/components/teleop/scene-layer"
+import { SceneLayer, type SceneMiss, type ScenePick } from "@/components/teleop/scene-layer"
 import { opticalToThreeCamera, viewFov } from "@/lib/camera-view"
 
 const PLAN_COLOR = "#ff9a3c"
@@ -398,6 +398,8 @@ export interface TeleopScene {
   picking: boolean
   marker: ScenePick | null
   onPick: (pick: ScenePick) => void
+  /** A click that picked nothing, and why. */
+  onMiss?: (reason: SceneMiss) => void
 }
 
 // How the map eases to each new pose (s), and how far off (m, or 1 - |q·q|
@@ -1293,6 +1295,7 @@ function SceneOverlay({
       picking={scene.picking}
       marker={scene.marker}
       onPick={scene.onPick}
+      onMiss={scene.onMiss}
       shared={shared}
     />
   )

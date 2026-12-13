@@ -94,7 +94,7 @@ import {
   shownViewFrom,
   type ViewFrom,
 } from "@/lib/camera-view"
-import type { ScenePick } from "@/components/teleop/scene-layer"
+import type { SceneMiss, ScenePick } from "@/components/teleop/scene-layer"
 import { cameraPanelNotices, sceneStatusLine, useSceneStream } from "@/lib/scene-stream"
 import type { SceneAge } from "@/lib/scene-cloud"
 import { closestArm, graspFromHit, type GraspApproach } from "@/lib/grasp"
@@ -216,6 +216,12 @@ const LIVE_KEY = "axolTeleopShowLive"
 const EARLIER_KEY = "axolTeleopShowEarlierViews"
 const HANDLES_KEY = "axolTeleopGizmoHandles"
 const PICK_KEY = "axolTeleopPick"
+// What a click on the scene that picked nothing says.
+const SCENE_MISS: Record<SceneMiss, string> = {
+  nothing: "No scene point there. Click on something the cameras see.",
+  empty: "The 3D scene has no points yet. Wait for the cameras, then click again.",
+  robot: "The robot is in front of that point. Turn the view, then click again.",
+}
 
 /** How a click on the scene aims the gripper (see lib/grasp). */
 interface PickSettings {
@@ -1240,6 +1246,7 @@ export default function TeleopWorkspace({
     setPicked({ epoch, arm: side, hit })
     aimAtPick(hit, pick, false, side)
   }
+  const onSceneMiss = (reason: SceneMiss) => toast.warning(SCENE_MISS[reason])
   // Stop everything that moves on its own: an arm move and a drive to a goal.
   // Held controls stop when they are let go.
   const stopMotion = () => {
@@ -1395,6 +1402,7 @@ export default function TeleopWorkspace({
         picking: scenePicking,
         marker: shownPick,
         onPick: onScenePick,
+        onMiss: onSceneMiss,
       }
     : null
   const [panels, setPanels] = useState<PanelLayout>(loadPanelLayout)
