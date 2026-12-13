@@ -1467,19 +1467,34 @@ def test_a_pick_from_above_leans_back_when_straight_down_is_out_of_reach() -> No
             chosen = tools._finger_grasp(  # noqa: SLF001
                 "overhead", 319.5, 179.5, 319.5, 219.5, arm="right"
             )
-            if chosen.grasp.axis[2] < 0.999:
+            z = g.quat_axes(chosen.grasp.grasp[1])[2]
+            if z[2] < 0.999:
                 break
         else:
             raise AssertionError("every spot was in reach straight down")
-        # It leans by one of the steps, back toward the right shoulder
-        # (behind the spot and to its side), and reaches both poses.
-        tilt = math.degrees(math.acos(float(chosen.grasp.axis[2])))
+        # The gripper leans by one of the steps, back toward the right
+        # shoulder (behind the spot), and reaches both poses.
+        tilt = math.degrees(math.acos(float(z[2])))
         assert any(abs(tilt - t) < 0.5 for t in PICK_TILTS_DEG[1:]), tilt
-        assert chosen.grasp.axis[0] < 0.0, chosen.grasp.axis
+        assert z[0] < 0.0, z
         assert tools._in_reach(session, chosen)  # noqa: SLF001
-        # The fingers still close across the two points, level.
-        assert abs(float(chosen.closing[2])) < 0.02, chosen.closing
-        assert abs(float(chosen.closing @ chosen.grasp.axis)) < 1e-6
+        # Only the gripper turns: the grasp point, the axis the tracker and
+        # the lift use, and the fingers' level closing line stay those of
+        # the straight-down pick.
+        up = np.array([0.0, 0.0, 1.0])
+        tools._in_reach = lambda *_a: True  # type: ignore[method-assign]
+        straight = tools._finger_grasp(  # noqa: SLF001
+            "overhead", 319.5, 179.5, 319.5, 219.5, arm="right"
+        )
+        assert np.allclose(chosen.grasp.grasp[0], straight.grasp.grasp[0])
+        assert np.allclose(chosen.grasp.point, straight.grasp.point)
+        assert np.allclose(chosen.grasp.axis, up)
+        x = g.quat_axes(chosen.grasp.grasp[1])[0]
+        assert np.allclose(x, chosen.closing, atol=1e-6)
+        assert abs(float(chosen.closing[2])) < 1e-6
+        # The line-up pose is back along the leaned gripper from the grasp.
+        back = np.asarray(chosen.grasp.approach[0]) - np.asarray(chosen.grasp.grasp[0])
+        assert np.allclose(back / np.linalg.norm(back), z, atol=1e-6)
     finally:
         stop.set()
         thread.join(5)

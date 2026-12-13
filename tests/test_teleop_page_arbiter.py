@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -86,6 +87,9 @@ class _FakeCore:
 
     def request_reset(self) -> None:
         self.reset_requests += 1
+
+    def release_hold(self) -> None:
+        self.releases = getattr(self, "releases", 0) + 1
 
 
 def _vr_pose() -> tuple[np.ndarray, np.ndarray]:
@@ -272,6 +276,33 @@ def test_a_page_move_is_watched_for_collisions_and_can_go_limp() -> None:
     arbiter.request_limp("pushed")
     assert arbiter.take_limp() == "pushed"
     assert arbiter.take_limp() is None
+
+
+def test_go_to_rest_after_a_page_contact_plans_around_the_scene() -> None:
+    """After a page or agent move's contact, Go to rest ends the limp hold
+    where the arms are and plans the page's way to rest (around the 3D
+    scene); after a headset contact it plays the headset's return."""
+    arbiter, core = _arbiter()
+    planned: list[Any] = []
+    arbiter.controller.go_to_rest = lambda *, obstacles=None: (  # type: ignore[method-assign]
+        planned.append(obstacles) or {"id": 7, "duration": 1.0}
+    )
+    # A headset contact: the headset's return.
+    core.ik_paused = True
+    assert arbiter.go_to_rest(obstacles="scene") == {"id": None, "duration": 0.0}
+    assert core.reset_requests == 1 and planned == []
+    # A page or agent move's contact: the hold ends, then the page plans.
+    arbiter.note_limp(True)
+
+    def resume() -> None:
+        time.sleep(0.05)
+        core.ik_paused = False
+        arbiter.note_limp(False)
+
+    threading.Thread(target=resume, daemon=True).start()
+    assert arbiter.go_to_rest(obstacles="scene")["id"] == 7
+    assert getattr(core, "releases", 0) == 1
+    assert core.reset_requests == 1 and planned == ["scene"]
 
 
 def test_page_speeds_reach_the_planner() -> None:

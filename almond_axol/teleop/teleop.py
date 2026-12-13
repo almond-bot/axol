@@ -1168,14 +1168,18 @@ class VRTeleop:
                         _logger.warning("page move contact: %s — going limp", reason)
                         self._arbiter.cancel()
                         move_watchdog = None
-                        await self._core.contact_hold(
-                            gravity_step=self._guard_gravity_step,
-                            reset_command_state=self._robot.reset_command_state,  # type: ignore[attr-defined]
-                            get_positions=self._guard_positions,
-                            stopped=lambda: False,  # unwound by task cancellation
-                            announce=_logger.info,
-                        )
-                        self._arbiter.release_page_arms()
+                        self._arbiter.note_limp(True)
+                        try:
+                            await self._core.contact_hold(
+                                gravity_step=self._guard_gravity_step,
+                                reset_command_state=self._robot.reset_command_state,  # type: ignore[attr-defined]
+                                get_positions=self._guard_positions,
+                                stopped=lambda: False,  # unwound by task cancellation
+                                announce=_logger.info,
+                            )
+                        finally:
+                            self._arbiter.release_page_arms()
+                            self._arbiter.note_limp(False)
                         deadline = time.perf_counter()
                         prev_iter = 0.0
                         continue

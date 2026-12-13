@@ -63,7 +63,7 @@ Each step shows as a line in the chat:
 The agent can:
 
 - Look through any camera in the 3D scene.
-- Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
+- Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. The fingers still close on the same two points. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
 - Follow an object with a gripper, watching it through a camera. See [Follow an object](#follow-an-object).
 - Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera to check the object. On Axol on Jelly with wrist cameras, the agent still picks the points on the overhead camera's image.
 - Put an object down at a point in a camera image.
@@ -93,7 +93,7 @@ The robot watches every arm move the agent makes while it runs. It stops the arm
 - The arm pushes against something.
 - The object moves more than 3 cm, or disappears, while the gripper comes to pick it. The robot finds the object in the overhead camera's depth.
 
-The arm stops smoothly and holds where it stopped. If the arm pushed against something, the arms go limp instead, as after a contact in a return to rest. Free them by hand, then press **Go to rest**. The chat shows the step with a warning sign and a reason that starts with **Stopped:**. Claude then looks again and tries another way, or asks you for help.
+The arm stops smoothly and holds where it stopped. If the arm pushed against something, the arms go limp instead, as after a contact in a return to rest. Free them by hand, then press **Go to rest**. The arms hold where you left them, then go to rest around what the 3D scene shows. The chat shows the step with a warning sign and a reason that starts with **Stopped:**. Claude then looks again and tries another way, or asks you for help.
 
 Some stops are part of the task:
 

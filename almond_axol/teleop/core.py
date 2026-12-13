@@ -705,6 +705,8 @@ class VRTeleopCore:
         # positions (see :meth:`resync_to_positions`) before resuming, so the
         # reset trajectory plans from where the arms actually are.
         self._ik_paused: bool = False
+        # Set to end a limp contact hold without a return to rest.
+        self._hold_release: bool = False
         # Replies the IK worker still owes for requests whose wait timed out,
         # and when the oldest was sent (see _settle_ik_replies).
         self._ik_owed: int = 0
@@ -980,6 +982,12 @@ class VRTeleopCore:
         self._reset_goal = "rest"
         self._reset_latched = True
         self._invalidate_raw_tcp()
+
+    def release_hold(self) -> None:
+        """End a limp contact hold with the arms held where they are, with
+        no return to rest: the caller moves them on (the Teleop page's Go to
+        rest, which plans around the 3D scene). Safe from any thread."""
+        self._hold_release = True
 
     def note_tracking_quality(self, frame: object) -> None:
         """Retain raw-frame diagnostics even while the IK worker is busy."""
@@ -2617,7 +2625,7 @@ class VRTeleopCore:
         hold_tick: Callable[[], None] | None,
         reason: str = "contact",
     ) -> str:
-        """Shared limp-hold engine: ``reset`` | ``stopped``.
+        """Shared limp-hold engine: ``reset`` | ``released`` | ``stopped``.
 
         ``reason`` is ``"contact"`` or ``"blocked"`` (the planner refused the
         return path); it only changes the operator prompt. ``on_contact``
@@ -2646,7 +2654,8 @@ class VRTeleopCore:
             else "The arms hit something and are now limp. Press reset to continue."
         )
         deadline = time.perf_counter()
-        while not stopped() and not self.reset_pending:
+        self._hold_release = False
+        while not stopped() and not self.reset_pending and not self._hold_release:
             deadline += interval
             await gravity_step()
             if hold_tick is not None:
@@ -2654,6 +2663,8 @@ class VRTeleopCore:
             await asyncio.sleep(max(0.0, deadline - time.perf_counter()))
         if stopped():
             return "stopped"
+        released = self._hold_release and not self.reset_pending
+        self._hold_release = False
         # Hand position control back from wherever the operator left
         # the arms: clear the stale command history (max-step safety
         # check) and re-seed the pipeline from the measured
@@ -2663,7 +2674,7 @@ class VRTeleopCore:
         pos_l, pos_r = get_positions()
         self.resync_to_positions(pos_l, pos_r)
         self.resume_ik()
-        return "reset"
+        return "released" if released else "reset"
 
     # ------------------------------------------------------------------
     # IK dispatch loop (IK thread)

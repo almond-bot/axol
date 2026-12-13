@@ -318,6 +318,8 @@ class TeleopArbiter:
         self._sim_touch: Any = None
         # Why the arms should go limp, until the control loop takes it.
         self._limp: str | None = None
+        # The arms are limp after a page or agent move.
+        self._limp_from_page = False
 
     # -- wiring ---------------------------------------------------------------
 
@@ -696,6 +698,12 @@ class TeleopArbiter:
         with self._lock:
             self._limp = reason
 
+    def note_limp(self, limp: bool) -> None:
+        """The control loop let the arms go limp after a page or agent
+        move (True), or they are back under control (False): Go to rest
+        then plans around the scene (see :meth:`go_to_rest`)."""
+        self._limp_from_page = limp
+
     def take_limp(self) -> str | None:
         """A limp request waiting for the control loop, once."""
         with self._lock:
@@ -748,13 +756,28 @@ class TeleopArbiter:
         """Move both arms to rest around ``obstacles`` (see
         :meth:`JogController.go_to_rest`).
 
-        After a contact stop the arms are limp: this plays the headset's
-        guarded return to rest instead, as the headset's reset button does.
+        After a contact stop the arms are limp. When a page or agent move
+        stopped there, the hold ends with the arms held where the operator
+        left them, and this plans from there around ``obstacles``: the arm
+        may be over a table. After a contact in the headset's own moves it
+        plays the headset's guarded return to rest, as its reset button
+        does.
         """
         core = self._core
         if core is not None and core.ik_paused:
-            core.request_reset()
-            return {"id": None, "duration": 0.0}
+            if not self._limp_from_page:
+                core.request_reset()
+                return {"id": None, "duration": 0.0}
+            core.release_hold()
+            deadline = time.monotonic() + 2.0
+            while self._limp_from_page and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if self._limp_from_page or core.ik_paused:
+                from ..jog.controller import JogError
+
+                raise JogError("The arms are still limp. Press Go to rest again.")
+            # A few ticks for the page to take up the held pose.
+            time.sleep(4.0 / self._rate)
         self._require_arms()
         return self.controller.go_to_rest(obstacles=obstacles)
 

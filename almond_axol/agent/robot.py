@@ -83,8 +83,8 @@ PICK_DEPTH_M = 0.01
 PICK_CLEAR_M = 0.006
 # A pick from above leans back toward the arm's shoulder by the first of
 # these (degrees) that puts both its poses in reach: straight down first.
-# It leans about the fingers' line, so they stay level and still close
-# across the same two points.
+# Only the gripper turns, about the fingers' line: the grasp point, its
+# depth and the fingers' closing line stay those of the straight-down pick.
 PICK_TILTS_DEG = (0.0, 15.0, 30.0, 45.0)
 # ... but takes the fingers at most this far below the object's top (m), so
 # the gripper's body stays clear of a tall object.
@@ -1200,11 +1200,27 @@ class RobotTools:
         if norm < 0.2:
             return first
         lean = lean / norm
+        # Only the gripper turns: the grasp point, the depth and what the
+        # tracker watches stay those of the straight-down pick.
+        position = np.asarray(first.grasp.grasp[0], np.float64)
+        tip_in = float((first.grasp.point - position) @ up)
+        x_axis = np.asarray(first.closing, np.float64)
         for degrees in PICK_TILTS_DEG[1:]:
             a = math.radians(degrees)
-            axis = up * math.cos(a) + lean * math.sin(a)
-            chosen = self._grasp_along(
-                session, look, point, p, axis, T, side, x1, y1, x2, y2
+            z = up * math.cos(a) + lean * math.sin(a)
+            q = axes_quat(x_axis, np.cross(z, x_axis), z)
+            back = position + z * (tip_in + STANDOFF_M)
+            chosen = _Chosen(
+                side=first.side,
+                grasp=Grasp(
+                    grasp=(first.grasp.grasp[0], q),
+                    approach=([float(v) for v in back], q),
+                    point=first.grasp.point,
+                    axis=first.grasp.axis,
+                ),
+                width=first.width,
+                closing=first.closing,
+                track=first.track,
             )
             if self._in_reach(session, chosen):
                 _logger.info("agent: a pick from above leans %.0f deg", degrees)
@@ -1232,27 +1248,50 @@ class RobotTools:
         return None if n < 0.05 else d / n
 
     def _in_reach(self, session: Any, chosen: _Chosen) -> bool:
-        """Whether the arm alone (no scene, the lift and base where they
-        are) reaches both the pick's lined-up pose and its grasp."""
+        """Whether the arm, with the lift and base where they are, gets to
+        the pick's lined-up pose by a path clear of the 3D scene (planned as
+        the line-up move plans it), and reaches its grasp."""
         controller = getattr(session, "controller", None)
         planner = getattr(controller, "planner", None)
         if planner is None or not hasattr(planner, "solve"):
             return True
-        q = np.asarray(controller.current_q(), np.float32)
-        lift = controller.lift_raised()
-        for position, quaternion in (chosen.grasp.approach, chosen.grasp.grasp):
-            xa, ya, za = quat_axes(quaternion)
-            pose = (
-                np.asarray(position, np.float32),
+
+        def pose(target: Any) -> Any:
+            xa, ya, za = quat_axes(target[1])
+            return (
+                np.asarray(target[0], np.float32),
                 np.stack([xa, ya, za], 1).astype(np.float32),
             )
-            try:
-                if not planner.solve(q, chosen.side, pose, lift).reached:
+
+        try:
+            q = np.asarray(controller.current_q(), np.float32)
+            lift = controller.lift_raised()
+            transit = self._obstacles(touch=False)
+            if transit is not None and hasattr(planner, "plan"):
+                plan = planner.plan(
+                    q,
+                    chosen.side,
+                    pose(chosen.grasp.approach),
+                    speed=0.5,
+                    rate=30.0,
+                    min_duration=1.0,
+                    lift_raised=lift,
+                    grip=(1.0, 1.0),
+                    obstacles=transit,
+                )
+                move = plan.moves[chosen.side]
+                if move.blocked or not move.solution.reached:
                     return False
-            except Exception:  # noqa: BLE001 - leave it to the planned move
-                _logger.warning("agent: checking a pick's reach failed", exc_info=True)
-                return True
-        return True
+            elif not planner.solve(
+                q, chosen.side, pose(chosen.grasp.approach), lift
+            ).reached:
+                return False
+            return bool(
+                planner.solve(q, chosen.side, pose(chosen.grasp.grasp), lift).reached
+            )
+        except Exception:  # noqa: BLE001 - leave it to the planned move
+            _logger.warning("agent: checking a pick's reach failed", exc_info=True)
+            return True
 
     def _grasp_along(
         self,
