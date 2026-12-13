@@ -59,7 +59,6 @@ import { Switch } from "@/components/ui/switch"
 import { LidarControls } from "@/components/lidar/lidar-controls"
 import { MapToolbar } from "@/components/lidar/map-toolbar"
 import { NavControls } from "@/components/lidar/nav-controls"
-import { MapGuide } from "@/components/nav/map-guide"
 import { useNavController } from "@/components/nav/use-nav-controller"
 import { IDLE_NAV, navSetupHint } from "@/lib/nav-ui"
 import { useLidarStream } from "@/lib/lidar-stream"
@@ -1495,12 +1494,6 @@ export default function TeleopWorkspace({
               onChange={toggleScan}
               title="What the lidar sees now"
             />
-            <LayerChip
-              label="Map"
-              on={mapOn}
-              onChange={toggleMap}
-              title="Build a map as you drive, or find the robot on a saved map"
-            />
           </>
         )}
         {headsetSupported && sceneAvailable && (
@@ -1629,28 +1622,6 @@ export default function TeleopWorkspace({
               {lidarLine.text}
             </span>
           </div>
-        </section>
-      )}
-      {lidarAvailable && mapOn && (
-        <section className="flex flex-col gap-2 border-t border-white/10 pt-3">
-          <div className="flex items-center gap-3 text-white/55">
-            <span>Map</span>
-            <span
-              className={cn(
-                "ml-auto flex items-center gap-1 text-right",
-                mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
-              )}
-            >
-              {mapLine.tone === "wait" && <Loader2 className="size-3.5 animate-spin" />}
-              {mapLine.text}
-            </span>
-          </div>
-          {/* The Navigate tab shows the map choice itself until a saved map
-              is open. */}
-          {!(shownTab === "navigate" && !nav) && (
-            <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
-          )}
-          {canDrive && !nav && shownTab !== "navigate" && <MapGuide mapStatus={mapStatus} />}
         </section>
       )}
       {lidarAvailable && (scanOn || mapOn) && (
@@ -2611,9 +2582,40 @@ export default function TeleopWorkspace({
 
                 {shownTab === "navigate" && (
                   <div role="tabpanel" aria-label="Navigate" className="flex flex-col gap-4">
-                    {nav ? (
+                    <section aria-label="Map" className="flex flex-col gap-2 text-xs text-white/55">
+                      <div className="flex items-center gap-3">
+                        <LayerChip
+                          label="Map"
+                          on={mapOn}
+                          onChange={toggleMap}
+                          title="Build a map as you drive, or find the robot on a saved map"
+                        />
+                        {mapOn && (
+                          <span
+                            data-testid="map-status"
+                            className={cn(
+                              "ml-auto flex items-center gap-1 text-right",
+                              mapLine.tone === "bad" ? "text-amber-300" : "text-white/45"
+                            )}
+                          >
+                            {mapLine.tone === "wait" && (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            )}
+                            {mapLine.text}
+                          </span>
+                        )}
+                      </div>
+                      {mapOn && nav && (
+                        <MapToolbar enabled label={false} mapStatus={mapStatus} send={sendMap} />
+                      )}
+                    </section>
+                    {!mapOn ? (
+                      <p className="text-sm text-white/55">
+                        Turn on the map to drive to waypoints.
+                      </p>
+                    ) : nav ? (
                       <NavControls ctl={navCtl} />
-                    ) : !mapOn || !mapStatus ? (
+                    ) : !mapStatus ? (
                       <p className="flex items-center gap-2 text-sm text-white/55">
                         <Loader2 className="size-4 animate-spin" />
                         Loading the map…

@@ -537,6 +537,19 @@ describe("TeleopWorkspace", () => {
     expect(text("nav-setup")).toContain("Press Reset map")
     // Opening Navigate shows the map.
     expect(localStorage.getItem("axolTeleopShowMap")).toBe("1")
+    // The map's switch lives on Navigate, not under Layers.
+    const mapSwitch = () =>
+      container.querySelector<HTMLButtonElement>('section[aria-label="Map"] button[aria-pressed]')
+    expect(mapSwitch()?.textContent).toContain("Map")
+    await act(async () => mapSwitch()!.click())
+    expect(localStorage.getItem("axolTeleopShowMap")).toBe("0")
+    expect(container.querySelector('[role="tabpanel"]')?.textContent).toContain(
+      "Turn on the map to drive to waypoints."
+    )
+    await openLayers()
+    const layers = container.querySelector('[role="group"][aria-label="Layers"]')
+    expect(layers?.textContent).toContain("Scan")
+    expect(layers?.textContent).not.toContain("Map")
   })
 
   it("keeps the map's Go here to the Navigate tab, and the arm targets off it", async () => {
