@@ -262,9 +262,10 @@ LIVE_INTERVAL_S = {"panel": 0.0, "vr": 0.1}
 CLOUD_STALE_S = 1.0
 CLOUD_SHARE = 0.6
 # A viewer that acknowledges clouds may have this many bytes of them on the
-# way: about two and a half full-size frames (a 1920 x 1200 cloud is about
-# 3 MB), so the next frame goes out while the viewer decodes the last.
-CLOUD_WINDOW = 8_000_000
+# way: about two and a half frames from each of three cameras (a 640 x 400
+# cloud is 100 to 200 KB), so the next frame goes out while the viewer
+# decodes the last, and a slow link never holds seconds of old frames.
+CLOUD_WINDOW = 1_000_000
 # Captured views: the share of a viewer's byte rate new views may use.
 VIEW_SHARE = 0.3
 

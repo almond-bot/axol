@@ -33,8 +33,8 @@ field of view: image pixel ``(u, v)`` sits at grid position
 
 The browser draws a point per depth cell, sized to cover the cell's patch of
 surface as seen from the view and showing the image over that patch
-(``web/app/src/lib/cloud-points.ts``). The cloud shows the image at its full
-resolution while the depth costs a quarter of the bytes.
+(``web/app/src/lib/cloud-points.ts``). The cloud shows the image at twice
+the depth's resolution while the depth costs a quarter of the bytes.
 
 Sizes on a real head-camera frame of a cluttered table (960 x 600 depth
 map): a 480 x 300 depth is about 75 KB, the 960 x 600 JPEG about 55 KB.
@@ -66,17 +66,21 @@ from .live import (
 from .views import encode_jpeg
 
 MAGIC = b"LPC1"
-GRID_WIDTH = 1920
-"""Most depth grid columns a cloud has: the whole 1920 x 1200 depth map a
-Thor computes at HD1200 (a smaller one is sent at its own size)."""
-IMAGE_WIDTH = 1920
-"""Most image columns a cloud has: one point per image pixel."""
+GRID_WIDTH = 640
+"""Most depth grid columns a cloud has: 640 x 400 from the 1920 x 1200 depth
+map a Thor computes at HD1200, a ninth of its points. The whole map was
+280 to 780 KB a frame and 2.3 million points for the browser to draw, which
+lagged the view over a remote link."""
+IMAGE_WIDTH = 1280
+"""Most image columns a cloud has: the agent looks at images this wide
+(``agent/robot.py``'s ``LOOK_WIDTH``), and the browser shows the image over
+each depth cell's patch, so the cloud reads finer than its depth."""
 JPEG_QUALITY = 80
 MAX_HZ = 10.0
 """Most frames a second one camera's cloud is made at."""
 TOTAL_HZ = 15.0
 """Most clouds a second made across all cameras: what one thread compresses
-at full size on a Thor. A viewer gets them as fast as its link takes them
+at :data:`GRID_WIDTH` on a Thor. A viewer gets them as fast as its link takes them
 (``serve/scene_link.py``)."""
 
 _CLOUD = struct.Struct("<4sIIIdHHHH4f12f16sII")
