@@ -943,6 +943,8 @@ def test_classic_sim_has_no_lift_or_base() -> None:
 class _FakeArm:
     def __init__(self, positions: np.ndarray) -> None:
         self.positions = positions
+        self.accept_unknown_position = False
+        self.unknown_positions: dict = {}
 
 
 class _FakeAxol:
