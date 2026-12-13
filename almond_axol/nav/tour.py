@@ -93,6 +93,15 @@ class TourConfig:
     blocked_skip: float = 20.0
 
 
+# Drivable floor (m²) below which a robot that could reach more of the map
+# is taken as wedged in a tight spot rather than in a small map.
+TIGHT_SPOT_M2 = 2.0
+
+
+class TightSpot(RuntimeError):
+    """The robot stands where no path leads out to the rest of the floor."""
+
+
 @dataclass
 class TourPlan:
     """The viewpoints to visit, in order, and how much of the map they see.
@@ -108,22 +117,41 @@ class TourPlan:
 
 
 def _reachable(planner: Any, start: tuple[float, float]) -> np.ndarray:
-    """The planner's traversable cells joined to ``start`` (fine grid)."""
-    traversable = np.asarray(planner.traversable, bool)
-    if not traversable.any():
-        return np.zeros_like(traversable)
-    labels, _ = ndimage.label(traversable, structure=np.ones((3, 3), bool))
+    """The cells a path from ``start`` reaches (fine grid).
+
+    A robot parked closer to something than a path may come (at a desk, say)
+    drives out the way the planner lets it, through the free cells around
+    it, so the floor it joins is the one a path takes, not merely the
+    nearest traversable cell, which can be a sliver behind the desk."""
+    if hasattr(planner, "drivable_from"):
+        drivable = np.asarray(planner.drivable_from(start), bool)
+    else:
+        drivable = np.asarray(planner.traversable, bool)
+    if not drivable.any():
+        return np.zeros_like(drivable)
+    labels, _ = ndimage.label(drivable, structure=np.ones((3, 3), bool))
     r, c = (int(v) for v in planner.cell(start[0], start[1]))
-    h, w = traversable.shape
+    h, w = drivable.shape
     if 0 <= r < h and 0 <= c < w and labels[r, c]:
         label = labels[r, c]
     else:
-        # The robot stands closer to something than a path may come: take
-        # the nearest traversable cell.
-        rr, cc = np.nonzero(traversable)
+        # Not even the start's surroundings are free (a fix inside a wall):
+        # take the nearest drivable cell.
+        rr, cc = np.nonzero(drivable)
         k = int(np.argmin((rr - r) ** 2 + (cc - c) ** 2))
         label = labels[rr[k], cc[k]]
-    return labels == label
+    reach = labels == label
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0
+    area = float(reach.sum()) * float(planner.res) ** 2
+    if area < TIGHT_SPOT_M2 and sizes.max() > reach.sum():
+        # Wedged in a pocket the planner can't leave: touring the pocket
+        # would "finish" at once and leave the map as it was.
+        raise TightSpot(
+            "The robot is too close to something to drive the tour. Drive "
+            "it out to open floor, then press Start tour."
+        )
+    return reach
 
 
 def _coarse(mask: np.ndarray, k: int) -> np.ndarray:
@@ -380,6 +408,10 @@ class MapTour:
         def work() -> None:
             try:
                 plan = self._plan(planner, start, self.config)
+            except TightSpot as exc:
+                with self._lock:
+                    self._plan_error = str(exc)
+                return
             except Exception as exc:  # noqa: BLE001 - reported to the operator
                 _logger.exception("planning the map tour failed")
                 with self._lock:

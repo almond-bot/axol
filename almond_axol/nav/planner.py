@@ -335,6 +335,25 @@ class Planner:
 
     # -- planning ---------------------------------------------------------
 
+    def drivable_from(self, start: tuple[float, float]) -> np.ndarray:
+        """The cells a path from ``start`` may use: the traversable cells,
+        plus the free cells within :attr:`PlannerConfig.start_escape` of the
+        start, so the robot can leave a tight spot it is already in."""
+        ok = self.traversable.copy()
+        sr, sc = (int(v) for v in self.cell(*start))
+        if not self._in(sr, sc):
+            return ok
+        esc = int(math.ceil(self.config.start_escape / self.res))
+        r0, r1 = max(0, sr - esc), min(self.shape[0], sr + esc + 1)
+        c0, c1 = max(0, sc - esc), min(self.shape[1], sc + esc + 1)
+        blocked = self._blocked()
+        yy, xx = np.mgrid[r0:r1, c0:c1]
+        near = (yy - sr) ** 2 + (xx - sc) ** 2 <= esc**2
+        ok[r0:r1, c0:c1] |= (
+            near & ~blocked[r0:r1, c0:c1] & (self.distance[r0:r1, c0:c1] > self.res)
+        )
+        return ok
+
     def plan(
         self, start: tuple[float, float], goal: tuple[float, float]
     ) -> list[tuple[float, float]]:
@@ -351,17 +370,7 @@ class Planner:
             raise NoPath(
                 "The goal is too close to an obstacle or outside the mapped area."
             )
-        ok = self.traversable.copy()
-        # Let the robot leave a tight spot it is already in.
-        esc = int(math.ceil(cfg.start_escape / self.res))
-        r0, r1 = max(0, sr - esc), min(self.shape[0], sr + esc + 1)
-        c0, c1 = max(0, sc - esc), min(self.shape[1], sc + esc + 1)
-        blocked = self._blocked()
-        yy, xx = np.mgrid[r0:r1, c0:c1]
-        near = (yy - sr) ** 2 + (xx - sc) ** 2 <= esc**2
-        ok[r0:r1, c0:c1] |= (
-            near & ~blocked[r0:r1, c0:c1] & (self.distance[r0:r1, c0:c1] > self.res)
-        )
+        ok = self.drivable_from(start)
 
         H, W = self.shape
         idx = np.arange(H * W).reshape(H, W)

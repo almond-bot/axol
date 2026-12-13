@@ -8,6 +8,7 @@ import numpy as np
 from scipy import ndimage
 
 from almond_axol.nav.geometry import Pose2D
+from almond_axol.nav.mapping import FREE, OCCUPIED, OccupancyGrid
 from almond_axol.nav.planner import Planner
 from almond_axol.nav.session import ARRIVED
 from almond_axol.nav.sim import SimBase, SimLidar, office_world
@@ -19,8 +20,10 @@ from almond_axol.nav.tour import (
     STOPPED,
     VISITED,
     MapTour,
+    TightSpot,
     TourConfig,
     TourPlan,
+    _reachable,
     plan_tour,
 )
 from almond_axol.serve.nav_api import _MapAutopilot
@@ -133,6 +136,59 @@ class TourPlanTest(_TempHome):
         # nearest floor.
         plan = plan_tour(planner, (0.2, 3.5))
         self.assertGreaterEqual(len(plan.viewpoints), 2)
+
+
+def _desk_room() -> Planner:
+    """A 6 x 4 m room with a desk along the bottom wall, 0.6 m out from it.
+    The gap behind the desk is too narrow for a path."""
+    res = 0.05
+    data = np.full((80, 120), FREE, np.uint8)
+    data[[0, -1], :] = OCCUPIED
+    data[:, [0, -1]] = OCCUPIED
+    # The desk's front edge, 0.6 m to 1.0 m up, from x = 1 m to x = 5 m.
+    data[12:20, 20:100] = OCCUPIED
+    return Planner(OccupancyGrid(data, res, 0.0, 0.0))
+
+
+class TourReachTest(_TempHome):
+    def test_a_robot_parked_at_a_desk_tours_the_room(self) -> None:
+        planner = _desk_room()
+        # Parked in front of the desk, closer to it than a path may come.
+        start = (3.0, 1.25)
+        self.assertFalse(planner.is_clear(*start))
+        # A few traversable cells right beside it that no path joins to the
+        # room: on a real map, a sliver where the grid has a gap. They are
+        # nearer than the room's floor, so the nearest one isn't the way out.
+        r, c = (int(v) for v in planner.cell(*start))
+        planner.traversable[r - 1 : r + 1, c - 1 : c + 2] = True
+        reach = _reachable(planner, start)
+        area = reach.sum() * planner.res**2
+        self.assertGreater(area, 8.0)
+        plan = plan_tour(planner, start)
+        self.assertGreaterEqual(len(plan.viewpoints), 1)
+        self.assertTrue(all(y > 1.0 for _, y in plan.viewpoints))
+
+    def test_a_robot_wedged_in_a_pocket_says_so(self) -> None:
+        planner = _desk_room()
+        # Behind the desk, more than the escape distance from open floor.
+        start = (3.0, 0.3)
+        with self.assertRaises(TightSpot):
+            plan_tour(planner, start)
+
+    def test_a_tight_spot_stops_the_tour_with_what_to_do(self) -> None:
+        session, _ = _truth_session()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=36)
+        session.follow(_truth_fix(lidar, START, 0.0), now=0.0)
+
+        def wedged(planner, start, config):  # noqa: ANN001, ANN202
+            raise TightSpot("Drive it out to open floor.")
+
+        tour = MapTour(session, plan=wedged, run=_in_place)
+        tour.start()
+        self.assertTrue(tour.step())
+        self.assertEqual(tour.state, STOPPED)
+        self.assertEqual(tour.message, "Drive it out to open floor.")
+        self.assertFalse(session.navigating)
 
 
 class TourDriveTest(_TempHome):
