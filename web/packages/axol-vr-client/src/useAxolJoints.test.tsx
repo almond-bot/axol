@@ -47,6 +47,7 @@ describe("useAxolJoints", () => {
     expect(s.l_grip).toBe(0.5)
     expect(s.r_grip).toBe(1)
     expect(s.engaged).toBe(true)
+    expect(s.arms).toBeNull()
     expect(s.urdf).toBeNull()
     expect(s.lift).toBeNull()
     expect(s.pair).toEqual({
@@ -57,6 +58,15 @@ describe("useAxolJoints", () => {
       squeeze: 6,
       trim: null,
     })
+  })
+
+  it("reads per-arm engage and drops a malformed one", async () => {
+    const ws = new FakeSocket()
+    await act(async () => root.render(<Probe ws={ws} />))
+    ws.push({ type: "joints", value: { q: {}, arms: { left: true, right: false } } })
+    expect(ref!.current!.arms).toEqual({ left: true, right: false })
+    ws.push({ type: "joints", value: { q: {}, arms: { left: 1, right: false } } })
+    expect(ref!.current!.arms).toBeNull()
   })
 
   it("reads the robot model and lift height", async () => {

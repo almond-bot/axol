@@ -243,7 +243,7 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
         type="boolean",
         help=(
             "Vibrates a controller while its arm is engaged and pushes on "
-            "something. Off: no vibration at all."
+            "something, or leaves the headset's view. Off: no vibration at all."
         ),
     ),
     LiveSettingDef(

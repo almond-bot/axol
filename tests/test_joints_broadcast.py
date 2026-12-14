@@ -50,6 +50,16 @@ class JointsBroadcastTest(unittest.TestCase):
         self.assertEqual(set(msg["value"]["q"].values()), {0.5, -0.5})
         self.assertEqual(msg["value"]["l_grip"], 0.5)
 
+    def test_carries_per_arm_engage(self) -> None:
+        sent: list = []
+        core = _core(sent)
+        core.left_enabled = False
+        core.right_enabled = True
+        core.maybe_broadcast_joints(np.zeros(16), object())
+        value = sent[0]["value"]
+        self.assertTrue(value["engaged"])
+        self.assertEqual(value["arms"], {"left": False, "right": True})
+
     def test_names_the_urdf_and_carries_the_lift(self) -> None:
         sent: list = []
         core = _core(sent)

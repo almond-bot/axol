@@ -733,7 +733,8 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 type="boolean",
                 help=(
                     "Vibrates a Quest controller while its arm is engaged and pushes "
-                    "on something. Turn off for silent controllers."
+                    "on something, or leaves the headset's view. Turn off for silent "
+                    "controllers."
                 ),
             ),
             SettingDef(
