@@ -795,8 +795,9 @@ class ArmConfig:
     )
     # Folder with this arm's Joint Tracker models. Unset turns Joint Tracker off.
     joint_tracker_model_dir: str | None = None
-    # Time step [s] that Joint Tracker assumes between commands. It does not set how
-    # often commands are sent. Keep the default unless Reforge advises.
+    # Time step [s] that Joint Tracker assumes between commands. Controls how fast
+    # Joint Tracker sends out samples though samples can come in at any rate.
+    # Lower will result in faster computation time for Joint Tracker
     joint_tracker_sample_time_s: float = 1 / 30
     # Commands Joint Tracker solves and sends together. `1` solves one command at a
     # time. A larger batch solves less often, but waits for each batch to fill. Set
@@ -818,8 +819,7 @@ class ArmConfig:
         ):
             raise ValueError(
                 "joint_tracker_sample_time_s must be a finite number above zero, got "
-                f"{self.joint_tracker_sample_time_s:g}. Use the default unless Reforge "
-                "says otherwise."
+                f"{self.joint_tracker_sample_time_s:g}. This sets the control rate in Hz."
             )
         if (
             isinstance(self.joint_tracker_batch_size, bool)
