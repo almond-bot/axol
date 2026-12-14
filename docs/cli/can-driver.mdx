@@ -15,11 +15,11 @@ axol can.driver
 
 ## What it does
 
-- If the kernel's own driver supports every adapter that is plugged in, it keeps that driver. Linux 6.13 and newer, and many maintained 6.2+ distribution kernels, fall in this group.
+- If the kernel's own driver supports every adapter that is plugged in, it keeps that driver. Linux 6.13 and newer, and many maintained 6.2+ distribution kernels, fall in this group. With an Almond CAN Hub rev 2 plugged in, the kernel's driver needs Linux 6.18 or newer, because older drivers refuse a hub with four channels.
 - Otherwise it builds Almond's driver from source and installs it under `/lib/modules/$(uname -r)/updates/`. The driver then loads on every boot.
 - If the install or load fails, it restores the previous driver.
 
-Almond's driver is the Linux 5.15 `gs_usb` driver with the fixes the Axol Hub needs: it tells the left and right arm channels apart, finds the hub's USB endpoints, and fixes receive-path crashes. See `almond_axol/cli/can/gs_usb/README.md` for the full list.
+Almond's driver is the Linux 5.15 `gs_usb` driver with the fixes the Axol Hub needs: it tells the left and right arm channels apart, finds the hub's USB endpoints, takes all four channels of an Almond CAN Hub rev 2, and fixes receive-path crashes. See `almond_axol/cli/can/gs_usb/README.md` for the full list.
 
 Building needs the kernel headers and `build-essential`. Both ship with JetPack.
 

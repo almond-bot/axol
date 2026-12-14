@@ -45,6 +45,9 @@ Working today:
 - `axol-rt jelly` — owns Jelly's four wheel motors: enable/disable, 50 Hz
   vector slew and x-drive mix, command watchdog, gyro heading hold, and the
   velocity/impedance park state machine.
+- `axol-rt hub-bridge` — makes the Ethernet buses of an Almond CAN Hub rev 2
+  local vcan interfaces (`can_alm_axol_l`, ...), so every consumer above
+  runs unchanged on a rev 2 hub. See [Hub bridge](#hub-bridge-almond-can-hub-rev-2).
 
 Measured on the robot (2026-08-27):
 
@@ -279,6 +282,69 @@ measured position/velocity/torque, filter states, and separate gravity,
 friction, inertia, host-damping, and stiction torque contributions. The bus threads
 enqueue fixed-size rows into bounded channels; background threads format and
 write them, and the regular five-second status line reports any trace drops.
+
+## Hub bridge (Almond CAN Hub rev 2)
+
+The rev 2 hub carries four CAN buses over Ethernet: a control protocol on
+UDP 20100 and one cannelloni data port per bus (20000 + bus). Its firmware
+(`circuits-py/designs/almond_can_hub/firmware_rev2`, `README.md`,
+`src/ctrl.h`, `tools/hubproto.py`) is the reference; `src/hub_proto.rs` is
+golden-tested against `hubproto.py`. `axol-rt hub-bridge` maps each bus onto
+a local vcan, one process per hub, as a root service:
+
+```sh
+sudo axol-rt hub-bridge --hub 192.168.77.2 \
+    --bus 0=can_alm_axol_l --bus 1=can_alm_axol_r --bus 3=can_alm_axol_b \
+    [--fd] [--bitrate 1000000] [--data-bitrate 5000000] [--lease-ms 1000] \
+    [--status-dir /run/almond-axol]
+```
+
+- **Interfaces.** Each `--bus N=IFACE` gets a vcan named `IFACE`: created
+  if missing, MTU 72 with `--fd` and 16 without (taken down only when the
+  MTU must change; a fresh vcan on kernel 6.x comes up at 2060), then set
+  up. A name that exists but is not a vcan (a real adapter, e.g. a rev 1
+  hub's gs_usb channel) is refused. Interfaces are never deleted: consumers
+  keep their sockets across bridge restarts.
+- **Start-up.** INFO until the hub answers (logged once while waiting),
+  then serial and firmware are logged. A device that is not a rev 2 hub,
+  speaks another control protocol version, or lacks a requested bus is
+  refused with a non-zero exit.
+- **Buses.** Every bus is OPENed with its own local UDP port as the
+  destination of its frames. An open bus is bridged and terminated by the
+  hub. Frames local sockets write go to the hub at once (frames already
+  waiting share a datagram; nothing waits to be batched); every frame the
+  hub sends, error frames included (`CAN_ERR_ACK` after 50 ms without an
+  ACK, `CAN_ERR_CRTL`, `CAN_ERR_BUSOFF`, counters in bytes 6/7), is written
+  to the vcan. Error frames written locally are never sent to the hub.
+  Frames sent while a bus is not open are dropped (counted, reported when it
+  opens again).
+- **Leases.** KEEPALIVE every 250 ms. A bus missing from the reply's mask,
+  or a hub silent for a lease, is re-opened with backoff (200 ms doubling to
+  2 s). A bus another host or the USB link holds is `busy` and retried the
+  same way. A bit rate the hub cannot do is fatal (exit 1). The hub releases
+  a bus by itself one lease after the bridge goes quiet, so `kill -9` or a
+  dead host leaves no bus terminated.
+- **Stop.** SIGTERM / SIGINT: CLOSE every bus (listen-only, termination
+  off), exit 0.
+- **Status file.** `<status-dir>/hub-bridge-<serial>.json`, replaced
+  atomically on every state change:
+  `{"hub": "192.168.77.2", "serial": "4FAC7C7BF77CF6AB", "firmware": "3.01",
+  "pid": 1234, "buses": {"3": {"iface": "can_alm_axol_b", "state": "open"}},
+  "updated": 1796677447.685}`. States: `opening` (first OPEN pending),
+  `open`, `busy`, `down`. A clean stop writes every bus `down`; after a
+  crash the file keeps its last states, so check `pid` is alive.
+- **Logging.** One stderr line (journald) per state change, never per
+  frame.
+
+Tests: `cargo test hub_` runs the codec and bridge unit tests. The
+end-to-end test against a fake hub on loopback needs a classic vcan:
+`sudo ip link add vcanhb type vcan && sudo ip link set vcanhb mtu 16 up`,
+then `cargo test bridges_a_vcan -- --ignored`.
+
+Measured on a Raspberry Pi 5 against a rev 2 hub (firmware 3.01, bus 3, a
+Damiao motor at 1 Mbit/s): 100 of 100 status requests answered through
+`can_alm_axol_b`, request-to-reply 0.58 ms median, 0.64 ms max; the hub
+released the bus 0.98-1.01 s after `kill -9` of the bridge.
 
 ## Safety
 

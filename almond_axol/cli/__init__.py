@@ -31,6 +31,7 @@ from . import serve as serve_cmd
 from . import web_install as web_install_cmd
 from .can import driver as can_driver
 from .can import enable as can_enable
+from .can import ethernet as can_ethernet
 from .can import setup as can_setup
 from .gst import build_zed as gst_build_zed
 from .gst import install as gst_install
@@ -172,6 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
     can_setup.add_parser(subparsers)
     can_enable.add_parser(subparsers)
     can_driver.add_parser(subparsers)
+    can_ethernet.add_parser(subparsers)
     hub_cmd.add_parser(subparsers)
     mantis_session.add_parser(subparsers)
     mantis_latency.add_parser(subparsers)

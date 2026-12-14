@@ -18,7 +18,7 @@ axol battery.status               # read the paired packs once
 | Command | What it does |
 |---|---|
 | `battery.scan` | Lists every LiTime pack in Bluetooth range, with its name, MAC address and signal strength. |
-| `battery.find` | Switches the computer's load on and off for about 40 seconds and reports which packs follow it. Nothing moves. Add `--pair` to pair the robot with the packs it finds. |
+| `battery.find` | Switches the computer's load on and off for about 40 seconds and reports which packs follow it. Nothing moves. Add `--pair` to pair the robot with the packs it finds. If no pack follows, it marks the packs closest to Axol as `probably this robot` and prints the `battery.pair` command for them. |
 | `battery.pair` | Pairs the robot with packs by MAC address, lists the paired packs, or forgets them with `--clear`. After `--clear`, the control panel doesn't pair packs by itself until you run `battery.find --pair`. |
 | `battery.status` | Reads each paired pack once: charge, amp-hours, voltage, current, temperature, cycles and health. |
 

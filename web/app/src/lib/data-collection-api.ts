@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react"
-import type { DataCollectionPrice, DataCollectionRequest, PriceKey } from "@/lib/data-collection"
+import type { DataCollectionPrice, DataCollectionRequest } from "@/lib/data-collection"
 
 /**
- * Calls to Almond's Teleop Data Collection functions (web/api), which hold the
+ * Calls to Almond's teleoperator request functions (web/api), which hold the
  * Stripe key. They always run on axol.almond.bot, even when this panel is
  * served by `axol serve` from the robot. A Vercel deployment (production or
  * preview) calls its own functions so a preview can be tested end to end.
@@ -28,8 +28,8 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return body
 }
 
-export function fetchDataCollectionPrice(key: PriceKey): Promise<DataCollectionPrice> {
-  return call<DataCollectionPrice>(`/api/data-collection/price?price=${key}`)
+export function fetchDataCollectionPrice(): Promise<DataCollectionPrice> {
+  return call<DataCollectionPrice>("/api/data-collection/price?price=teleoperator")
 }
 
 /** Creates the Stripe Checkout session and returns its page URL. */
@@ -42,26 +42,22 @@ export async function startDataCollectionCheckout(request: DataCollectionRequest
   return url
 }
 
-/** An hourly price from Stripe, or null until it arrives (or when
- *  almond.bot can't be reached: the price is then left out rather than
+/** The teleoperator's hourly price from Stripe, or null until it arrives (or
+ *  when almond.bot can't be reached: the price is then left out rather than
  *  guessed). */
-export function useDataCollectionPrice(key: PriceKey, enabled = true): DataCollectionPrice | null {
-  // Kept with the key it is for, so another price never shows.
-  const [price, setPrice] = useState<{
-    key: PriceKey
-    value: DataCollectionPrice
-  } | null>(null)
+export function useDataCollectionPrice(enabled = true): DataCollectionPrice | null {
+  const [price, setPrice] = useState<DataCollectionPrice | null>(null)
   useEffect(() => {
     if (!enabled) return
     let active = true
-    fetchDataCollectionPrice(key)
+    fetchDataCollectionPrice()
       .then((value) => {
-        if (active) setPrice({ key, value })
+        if (active) setPrice(value)
       })
       .catch(() => {})
     return () => {
       active = false
     }
-  }, [key, enabled])
-  return price?.key === key ? price.value : null
+  }, [enabled])
+  return price
 }

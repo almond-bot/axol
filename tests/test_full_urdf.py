@@ -16,6 +16,7 @@ from xml.etree import ElementTree
 
 import mujoco
 import numpy as np
+import trimesh
 import yourdfpy
 
 from almond_axol.constants import (
@@ -118,12 +119,12 @@ class JellyFullUrdfTest(unittest.TestCase):
                     )
 
     def test_the_lift_lowers_the_torso(self) -> None:
-        # Two equal stages: 610 mm of travel, so 305 mm each. The velocity
+        # Two equal stages: 672 mm of travel, so 336 mm each. The velocity
         # limit is the desk legs' 20 mm/s rating per stage (the firmware runs
         # them at ~16.7 mm/s).
         for name in ("lift", "lift_2"):
             limit = self.sim.joint_map[name].limit
-            self.assertEqual((limit.lower, limit.upper), (0.0, 0.305))
+            self.assertEqual((limit.lower, limit.upper), (0.0, 0.336))
             self.assertAlmostEqual(limit.velocity, 0.02)
         # The torso lowers twice the lift value.
         self.sim.update_cfg(self.zero)
@@ -131,6 +132,25 @@ class JellyFullUrdfTest(unittest.TestCase):
         self.sim.update_cfg({**self.zero, "lift": 0.2})
         lowered = self.sim.get_transform("root", "jelly")[:3, 3]
         np.testing.assert_allclose(lowered - raised, [0, 0, -0.4], atol=1e-9)
+        # Floor to the top of the Axol mount plate (the top lift section,
+        # link base), measured on a Jelly: 1262 mm fully raised, 590 mm fully
+        # lowered.
+        plate = np.vstack(
+            [
+                trimesh.transform_points(
+                    trimesh.load(
+                        self.path.parent / v.geometry.mesh.filename, force="mesh"
+                    ).vertices,
+                    np.eye(4) if v.origin is None else v.origin,
+                )
+                for v in self.sim.link_map["base"].visuals
+            ]
+        )
+        for lift, height in ((0.0, 1.262), (0.336, 0.590)):
+            self.sim.update_cfg({**self.zero, "lift": lift})
+            to_floor = self.sim.get_transform("base", "floor")
+            top = trimesh.transform_points(plate, to_floor)[:, 2].max()
+            self.assertAlmostEqual(top, height, delta=0.002, msg=f"lift {lift}")
 
     def test_fingers_open_together(self) -> None:
         # Driving the first finger's joint moves both fingers their full

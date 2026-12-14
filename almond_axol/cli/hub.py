@@ -1,12 +1,13 @@
 """
 axol hub.info / axol hub.flash
 
-Inspect and update the Axol hubs: the RP2350 USB-to-CAN bridge for both arms,
-and the Mantis hub, which is the same board on the same firmware. Arm
-bring-up already keeps the arm hub on the firmware this package ships
+Inspect and update the CAN hubs: the Axol hub (the RP2350 USB-to-CAN bridge
+for both arms, also used by the Mantis rig) and the Almond CAN Hub rev 2
+(four buses over USB and Ethernet). Each model gets its own bundled image.
+Arm bring-up already keeps the arm hub on the firmware this package ships
 (``almond_axol.hub.ensure_hub_firmware``); these are for checking a hub by
-hand, for the one manual flash a hub too old to reboot itself needs, and for
-recovering a hub left in its bootloader.
+hand, for the one manual flash an old Axol hub needs, and for recovering a
+hub left in its bootloader.
 
 Both commands find hubs on USB rather than through CAN interfaces, so they
 also see a hub whose interfaces never came up.
@@ -19,6 +20,7 @@ prompt), the same root step the automatic bring-up flash uses.
     axol hub.flash                 # every outdated hub, and any hub in its bootloader
     axol hub.flash --port 1-3      # one hub by USB port
     axol hub.flash --force         # reflash even if already current
+    axol hub.flash --port 1-3 --model rev2   # a rev 2 hub sitting in its bootloader
 """
 
 from __future__ import annotations
@@ -29,17 +31,18 @@ import sys
 import time
 
 from ..hub import firmware as hub_fw
+from ..hub.models import MODELS, HubModel, model_by_key
 
 
 def add_parser(subparsers) -> None:  # type: ignore[type-arg]
     """Register the ``hub.info`` and ``hub.flash`` subcommands."""
     info = subparsers.add_parser(
-        "hub.info", help="Show the Axol hub's firmware version and last reset."
+        "hub.info", help="Show each CAN hub's firmware version and last reset."
     )
     info.set_defaults(func=run_info)
 
     flash = subparsers.add_parser(
-        "hub.flash", help="Flash the bundled firmware onto the Axol hub (sudo)."
+        "hub.flash", help="Flash the bundled firmware onto the CAN hubs (sudo)."
     )
     flash.add_argument(
         "--port",
@@ -47,6 +50,14 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
         help="USB port path of the hub (e.g. 1-3, from hub.info); also flashes "
         "a hub sitting in its RP2350 bootloader without asking. Default: every "
         "outdated hub on USB, plus any RP2350 bootloader you confirm.",
+    )
+    flash.add_argument(
+        "--model",
+        choices=[model.key for model in MODELS],
+        default=None,
+        help="Which board's image to flash: axol (Axol hub) or rev2 (Almond CAN "
+        "Hub rev 2). A running hub says which it is; a bootloader does not, so "
+        "this picks the image for one (default axol).",
     )
     flash.add_argument(
         "--force",
@@ -57,7 +68,7 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
 
 
 _NO_HUB = (
-    "No Axol hub found on USB. If the hub's LED is on but it does not show up, "
+    "No CAN hub found on USB. If the hub's LED is on but it does not show up, "
     "flip the BOOTSEL switch next to its USB port, replug the hub, then run "
     "`axol hub.flash`."
 )
@@ -77,7 +88,8 @@ def _confirm_bootloader(port: str) -> bool:
         return False
     answer = input(
         f"An RP2350 is in its bootloader at USB {port}. Flash the Axol hub "
-        "firmware onto it? Only if it is the hub [y/N] "
+        "firmware onto it? Only if it is an Axol hub (for a rev 2 hub, answer "
+        f"no and run `axol hub.flash --port {port} --model rev2`) [y/N] "
     )
     return answer.strip().lower() in ("y", "yes")
 
@@ -106,10 +118,10 @@ def run_info(args: argparse.Namespace | None = None) -> None:
     if not hubs:
         print(_NO_HUB)
         raise SystemExit(1)
-    bundled = hub_fw.format_version(hub_fw.FIRMWARE_VERSION)
     for hub in hubs:
         state = "outdated" if hub.outdated else "current"
-        print(f"hub {hub.serial} (USB {hub.port})")
+        bundled = hub_fw.format_version(hub.bundled_version)
+        print(f"{hub.model.label} {hub.serial} (USB {hub.port})")
         print(
             f"  firmware   {hub_fw.format_version(hub.version)} "
             f"({state}; bundled {bundled})"
@@ -131,6 +143,10 @@ def run_info(args: argparse.Namespace | None = None) -> None:
 
 def run_flash(args: argparse.Namespace) -> None:
     """Flash the bundled image onto one hub (``--port``) or every hub that needs it."""
+    model = model_by_key(args.model) if getattr(args, "model", None) else None
+    # USB port -> model of the running hubs picked below; a bootloader (and a
+    # hub named by --port, which is not looked up) is flashed as ``model``.
+    running: dict[str, HubModel] = {}
     if args.port:
         ports = [args.port]
     else:
@@ -139,27 +155,32 @@ def run_flash(args: argparse.Namespace) -> None:
         if not hubs and not bootloaders:
             print(_NO_HUB)
             raise SystemExit(1)
-        ports = [hub.port for hub in hubs if hub.outdated or args.force]
+        running = {hub.port: hub.model for hub in hubs if hub.outdated or args.force}
+        ports = list(running)
         ports += [port for port in bootloaders if _confirm_bootloader(port)]
         if not ports and bootloaders:
             return
         if not ports:
             print(
-                "Axol hub already runs firmware "
-                f"{hub_fw.format_version(hub_fw.FIRMWARE_VERSION)}; nothing to do "
+                "Every hub already runs its bundled firmware; nothing to do "
                 "(--force to reflash)."
             )
             return
     for port in ports:
-        print(
-            f"Flashing Axol hub firmware {hub_fw.format_version(hub_fw.FIRMWARE_VERSION)} "
-            f"at USB {port}..."
-        )
+        target = running.get(port) or model
+        if target is None:
+            print(f"Flashing hub firmware at USB {port}...")
+        else:
+            version = hub_fw.format_version(hub_fw.bundled_version(target))
+            print(f"Flashing {target.label} firmware {version} at USB {port}...")
+        # A running hub picks its own image; --model picks it for a
+        # bootloader, and is checked against a running hub named by --port.
+        kwargs = {} if port in running or model is None else {"model": model}
         try:
             if os.geteuid() == 0:
-                version = hub_fw.flash(port)
+                version = hub_fw.flash(port, **kwargs)
             else:
-                version = hub_fw.flash_via_sudo(port)
+                version = hub_fw.flash_via_sudo(port, **kwargs)
         except hub_fw.HubFirmwareError as exc:
             # stderr: ensure_hub_firmware reports this line when it runs the
             # flash through sudo.

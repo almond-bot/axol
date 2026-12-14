@@ -1474,7 +1474,7 @@ class CanDriverIdentityTest(unittest.TestCase):
                 expected = driver._attached_driver_devices()
                 self.assertEqual(
                     expected,
-                    (("1-2", "1d50", "606f", ((0,), (0, 1))),),
+                    (("1-2", "1d50", "606f", ((0,), (0, 1), (0, 1, 2), (0, 1, 2, 3))),),
                 )
                 driver._verify_attached_driver_devices(expected, timeout=0)
 

@@ -1,13 +1,18 @@
-"""Keep the Axol arm hub on the firmware this package ships.
+"""Keep the arm hubs on the firmware this package ships.
 
-The hub is an RP2350 that bridges
-the two arm CAN buses to USB as a gs_usb device. Its firmware decides what
+Two boards are supported (:mod:`almond_axol.hub.models`): the Axol hub, an
+RP2350 that bridges the two arm CAN buses to USB as a gs_usb device, and the
+Almond CAN Hub rev 2, which bridges four buses to USB and Ethernet. Each has
+its own bundled image and version; a hub is only ever flashed with the image
+for its own model. Its firmware decides what
 happens to motor commands when the bus dies — whether a setpoint parked behind
 an e-stop can still reach the motors when they are powered back on — so a
 robot must not keep running an old build. :func:`ensure_hub_firmware` runs on
 every bring-up (``Axol.connect()`` and the realtime ``enable()``): it reads
 the hub's version from sysfs (its USB ``bcdDevice``, readable unprivileged)
-and reflashes it over USB when it is older than :data:`FIRMWARE_VERSION`.
+and reflashes it over USB when it is older than the bundled version for its
+model (:func:`bundled_version`). A rev 2 hub reached only over Ethernet is
+not flashed (the bootloader needs USB).
 
 Flashing needs root (usbfs control transfer, mounting the bootloader's disk).
 The hosted ``axol serve`` is root; an interactive session (bring-up, or
@@ -15,11 +20,12 @@ The hosted ``axol serve`` is root; an interactive session (bring-up, or
 does, and a bring-up that cannot escalate keeps running on the old firmware
 with a warning naming ``axol hub.flash``.
 
-Reflashing reboots the hub, so both arm buses go silent for a few seconds.
+Reflashing reboots the hub, so its buses go silent for a few seconds (all
+four on a rev 2 hub, including the wheel bus on its Jelly port).
 Motors keep executing their last command meanwhile (the arms set no CAN
 timeout), and the reboot itself discards anything the old firmware had
-queued. A hub whose firmware predates the reflash request (before 2026-08-17)
-cannot be rebooted into its bootloader from the host; it needs one manual
+queued. An Axol hub whose firmware predates the reflash request (before
+2026-08-17) cannot be rebooted into its bootloader from the host; it needs one manual
 flash (flip the BOOTSEL switch next to its USB port and replug it, then
 ``axol hub.flash``, then flip the switch back and replug it again).
 """
@@ -40,24 +46,53 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .models import (
+    AXOL_HUB,
+    CAN_HUB_REV2,
+    HUB_MANUFACTURER,  # noqa: F401  (re-exported)
+    HUB_PID,  # noqa: F401  (re-exported)
+    HUB_VID,  # noqa: F401  (re-exported)
+    HubModel,
+    model_of_usb_device,
+)
+
 _logger = logging.getLogger(__name__)
 
-#: BCD firmware version of the bundled image (0x0200 = 2.00): the
+#: BCD firmware version of the bundled Axol hub image (0x0200 = 2.00): the
 #: ``AXOL_HUB_FW_VERSION`` it was built with. The test suite checks the image
 #: itself reports it.
 FIRMWARE_VERSION = 0x0201
 
-#: The bundled image. The source lives in the circuits-py repository
+#: The bundled Axol hub image. The source lives in the circuits-py repository
 #: (``designs/axol_hub/firmware``); this is its built ``firmware.uf2``, copied
 #: here when the firmware changes, together with a :data:`FIRMWARE_VERSION`
 #: bump to the new ``AXOL_HUB_FW_VERSION``.
 FIRMWARE_PATH = Path(__file__).resolve().parent / "axol_hub.uf2"
 
-HUB_VID, HUB_PID = 0x1D50, 0x606F  # gs_usb IDs the hub enumerates with
+#: The same pair for the Almond CAN Hub rev 2: circuits-py
+#: ``designs/almond_can_hub/firmware_rev2``, its ``FW_VERSION`` file and the
+#: UF2 ``make`` builds there.
+REV2_FIRMWARE_VERSION = 0x0301
+REV2_FIRMWARE_PATH = Path(__file__).resolve().parent / "almond_can_hub_rev2.uf2"
+
 BOOT_VID, BOOT_PID = 0x2E8A, 0x000F  # RP2350 bootrom
-# 1d50:606f is the generic candleLight identity; only these strings are ours.
-HUB_MANUFACTURER = "Almond"
-HUB_PRODUCT = "Axol CAN Bus"
+HUB_PRODUCT = AXOL_HUB.product
+
+_BUNDLED = {
+    AXOL_HUB.key: (FIRMWARE_VERSION, FIRMWARE_PATH),
+    CAN_HUB_REV2.key: (REV2_FIRMWARE_VERSION, REV2_FIRMWARE_PATH),
+}
+
+
+def bundled_version(model: HubModel) -> int:
+    """The firmware version this package ships for ``model``."""
+    return _BUNDLED[model.key][0]
+
+
+def bundled_image(model: HubModel) -> Path:
+    """The firmware image this package ships for ``model``."""
+    return _BUNDLED[model.key][1]
+
 
 # Vendor control requests (firmware.c). Device recipient, so they work while
 # gs_usb has the interface claimed.
@@ -79,15 +114,20 @@ class HubFirmwareError(RuntimeError):
 
 @dataclass(frozen=True)
 class Hub:
-    """An attached Axol hub, located through sysfs."""
+    """An attached hub, located through sysfs."""
 
     port: str  # USB port path, e.g. "1-3" — stable across re-enumeration
     serial: str
     version: int  # bcdDevice
+    model: HubModel = AXOL_HUB
+
+    @property
+    def bundled_version(self) -> int:
+        return bundled_version(self.model)
 
     @property
     def outdated(self) -> bool:
-        return self.version < FIRMWARE_VERSION
+        return self.version < self.bundled_version
 
 
 def format_version(version: int) -> str:
@@ -113,23 +153,24 @@ def _usb_ids(device: Path) -> tuple[int, int] | None:
 
 
 def _hub_at(device: Path) -> Hub | None:
-    """The Axol hub at USB device directory ``device``, or None if it is not one."""
-    if _usb_ids(device) != (HUB_VID, HUB_PID):
-        return None
-    if (
-        _read(device / "manufacturer") != HUB_MANUFACTURER
-        or _read(device / "product") != HUB_PRODUCT
-    ):
+    """The hub at USB device directory ``device``, or None if it is not one."""
+    model = model_of_usb_device(device)
+    if model is None:
         return None
     try:
         version = int(_read(device / "bcdDevice") or "", 16)
     except ValueError:
         return None
-    return Hub(port=device.name, serial=_read(device / "serial") or "", version=version)
+    return Hub(
+        port=device.name,
+        serial=_read(device / "serial") or "",
+        version=version,
+        model=model,
+    )
 
 
 def hubs_for_channels(channels: list[str], *, sysfs: Path = _SYSFS) -> list[Hub]:
-    """The Axol hubs behind the given CAN interfaces (deduplicated).
+    """The hubs behind the given CAN interfaces (deduplicated).
 
     Interfaces that are missing, or that sit on some other adapter (a bench
     candleLight, the Jetson's mttcan), are skipped.
@@ -155,7 +196,7 @@ def _usb_devices(sysfs: Path) -> list[Path]:
 
 
 def attached_hubs(*, sysfs: Path = _SYSFS) -> list[Hub]:
-    """Every Axol hub on USB, whether or not its CAN interfaces exist.
+    """Every hub on USB, whether or not its CAN interfaces exist.
 
     The arm hub and the Mantis hub are the same board on the same firmware,
     so both are found, as is a hub whose interfaces never came up (no
@@ -327,28 +368,50 @@ def _copy_uf2(disk: str, image: Path) -> None:
                 pass
 
 
-def flash(port: str, *, image: Path = FIRMWARE_PATH, sysfs: Path = _SYSFS) -> int:
-    """Reflash the hub at USB port ``port`` with ``image`` (root). Returns its new version.
+def flash(
+    port: str,
+    *,
+    image: Path | None = None,
+    model: HubModel | None = None,
+    sysfs: Path = _SYSFS,
+) -> int:
+    """Reflash the hub at USB port ``port`` (root). Returns its new version.
 
     Works from a running hub (it is asked to reboot into its bootloader) or
     from one already sitting in the bootloader — e.g. after an interrupted
     flash, or the manual BOOTSEL flash an old hub needs.
+
+    A running hub says which model it is, and gets that model's bundled image;
+    ``model`` must then match it. The bootrom does not say which board it
+    belongs to, so for a hub already in its bootloader ``model`` picks the
+    image (default: the Axol hub, the board that needs manual flashes).
+    ``image`` overrides the bundled image.
     """
     if os.geteuid() != 0:
-        raise HubFirmwareError("flashing the Axol hub needs root")
+        raise HubFirmwareError("flashing a hub needs root")
+    device = _usb_device(port, sysfs)
+    running = None if _in_bootloader(port, sysfs) else _hub_at(device)
+    if running is not None:
+        if model is not None and model != running.model:
+            raise HubFirmwareError(
+                f"the hub at USB port {port} is an {running.model.label}, "
+                f"not an {model.label}"
+            )
+        model = running.model
+    model = model or AXOL_HUB
+    image = image or bundled_image(model)
     if not image.is_file():
         raise HubFirmwareError(f"hub firmware image missing: {image}")
-    device = _usb_device(port, sysfs)
     if not _in_bootloader(port, sysfs):
-        if _hub_at(device) is None:
-            raise HubFirmwareError(f"no Axol hub at USB port {port}")
+        if running is None:
+            raise HubFirmwareError(f"no hub at USB port {port}")
         try:
             _control(_devnode(device), _VENDOR_OUT, AXOL_BREQ_BOOTLOADER)
         except OSError as exc:
             if exc.errno == errno.EPIPE:
                 # Stalled: the firmware does not know the request.
                 raise HubFirmwareError(
-                    f"the Axol hub at USB port {port} runs firmware too old to "
+                    f"the {model.label} at USB port {port} runs firmware too old to "
                     "update over USB. Flash it once by hand: flip the BOOTSEL "
                     "switch next to its USB port, replug the hub, then run "
                     "`axol hub.flash`"
@@ -378,6 +441,13 @@ def flash(port: str, *, image: Path = FIRMWARE_PATH, sysfs: Path = _SYSFS) -> in
                 "`axol hub.flash` again"
             ) from None
         raise
+    if hub.model != model:
+        # Only possible after a bootloader flash with the wrong --model.
+        raise HubFirmwareError(
+            f"the board at USB port {port} came back as an {hub.model.label} "
+            f"after flashing the {model.label} image. Flash it again with "
+            f"`axol hub.flash --port {port} --model {hub.model.key}`"
+        )
     return hub.version
 
 
@@ -398,7 +468,10 @@ def _wait_for_channels(channels: list[str], timeout_s: float = 15.0) -> None:
 
 
 def ensure_hub_firmware(channels: list[str], *, sysfs: Path = _SYSFS) -> list[Hub]:
-    """Reflash any Axol hub behind ``channels`` that runs older firmware.
+    """Reflash any hub behind ``channels`` that runs older firmware.
+
+    Interfaces without a USB hub behind them (a rev 2 hub's buses bridged
+    over Ethernet, another adapter) are skipped.
 
     Must run while nobody owns the interfaces (the same window as the stale
     queue purge): the hub reboots and its netdevs are recreated. Returns the
@@ -425,43 +498,46 @@ def ensure_hub_firmware(channels: list[str], *, sysfs: Path = _SYSFS) -> list[Hu
     attempted = False
     for hub in outdated:
         _logger.warning(
-            "Axol hub %s (USB %s) runs firmware %s; updating to %s — the arm "
-            "buses go quiet for a few seconds",
+            "%s %s (USB %s) runs firmware %s; updating to %s — its buses go "
+            "quiet for a few seconds",
+            hub.model.label,
             hub.serial,
             hub.port,
             format_version(hub.version),
-            format_version(FIRMWARE_VERSION),
+            format_version(hub.bundled_version),
         )
         # From here the hub may have rebooted (and its netdevs been
         # recreated) whatever the outcome.
         attempted = True
         try:
             if os.geteuid() == 0:
-                new_version = flash(hub.port, sysfs=sysfs)
+                new_version = flash(hub.port, model=hub.model, sysfs=sysfs)
             else:
-                new_version = flash_via_sudo(hub.port, sysfs=sysfs)
+                new_version = flash_via_sudo(hub.port, model=hub.model, sysfs=sysfs)
         except HubFirmwareError as exc:
             if not _in_bootloader(hub.port, sysfs) and _hub_at(
                 _usb_device(hub.port, sysfs)
             ):
                 # Never left the old firmware: the buses still work.
                 _warned.add(hub.port)
-                _logger.error("Axol hub firmware update skipped: %s", exc)
+                _logger.error("%s firmware update skipped: %s", hub.model.label, exc)
                 continue
             raise
-        if new_version < FIRMWARE_VERSION:
+        if new_version < hub.bundled_version:
             # Back up and working, just not on the new image (a wrong image,
             # an interrupted copy): carry on rather than refuse the robot.
             _warned.add(hub.port)
             _logger.error(
-                "Axol hub at USB %s came back on firmware %s after flashing %s",
+                "%s at USB %s came back on firmware %s after flashing %s",
+                hub.model.label,
                 hub.port,
                 format_version(new_version),
-                format_version(FIRMWARE_VERSION),
+                format_version(hub.bundled_version),
             )
             continue
         _logger.warning(
-            "Axol hub %s updated to firmware %s",
+            "%s %s updated to firmware %s",
+            hub.model.label,
             hub.serial,
             format_version(new_version),
         )
@@ -471,11 +547,16 @@ def ensure_hub_firmware(channels: list[str], *, sysfs: Path = _SYSFS) -> list[Hu
     return flashed
 
 
-def flash_via_sudo(port: str, *, sysfs: Path = _SYSFS) -> int:
+def flash_via_sudo(
+    port: str, *, model: HubModel | None = None, sysfs: Path = _SYSFS
+) -> int:
     """:func:`flash` run as root through ``sudo`` (prompts on a terminal)."""
     from ..utils.sudo import run_root
 
-    proc = run_root([sys.executable, "-m", "almond_axol.hub", "flash", "--port", port])
+    command = [sys.executable, "-m", "almond_axol.hub", "flash", "--port", port]
+    if model is not None:
+        command += ["--model", model.key]
+    proc = run_root(command)
     if proc.returncode != 0:
         # The flash reports its failure on stderr (``ERROR: ...``), as does
         # sudo when it cannot escalate; either way the last line says why.

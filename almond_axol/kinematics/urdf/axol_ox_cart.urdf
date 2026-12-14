@@ -970,7 +970,7 @@
             <inertia ixx="2.50723e-05" ixy="3.32488e-06" ixz="3.62191e-06" iyy="2.03001e-05" iyz="-3.40814e-06" izz="2.67453e-05" />
         </inertial>
         <visual>
-            <origin xyz="0.0215446 0.00305 0.0115" rpy="0 0 0" />
+            <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
                 <mesh filename="meshes/jelly/left_finger_1_0.stl" scale="1 1 1" />
             </geometry>
@@ -998,7 +998,7 @@
             <inertia ixx="2.50723e-05" ixy="3.32488e-06" ixz="3.62191e-06" iyy="2.03001e-05" iyz="-3.40814e-06" izz="2.67453e-05" />
         </inertial>
         <visual>
-            <origin xyz="0.0215446 0.00305 0.01" rpy="0 0 0" />
+            <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
                 <mesh filename="meshes/jelly/left_finger_2_0.stl" scale="1 1 1" />
             </geometry>
@@ -1026,7 +1026,7 @@
             <inertia ixx="2.50723e-05" ixy="3.32488e-06" ixz="3.62191e-06" iyy="2.03001e-05" iyz="-3.40814e-06" izz="2.67453e-05" />
         </inertial>
         <visual>
-            <origin xyz="0.0215446 0.00305 0.0115" rpy="0 0 0" />
+            <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
                 <mesh filename="meshes/jelly/right_finger_1_0.stl" scale="1 1 1" />
             </geometry>
@@ -1054,7 +1054,7 @@
             <inertia ixx="2.50723e-05" ixy="3.32488e-06" ixz="3.62191e-06" iyy="2.03001e-05" iyz="-3.40814e-06" izz="2.67453e-05" />
         </inertial>
         <visual>
-            <origin xyz="0.0215446 0.00305 0.01" rpy="0 0 0" />
+            <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
                 <mesh filename="meshes/jelly/right_finger_2_0.stl" scale="1 1 1" />
             </geometry>

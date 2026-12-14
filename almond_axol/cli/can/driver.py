@@ -36,7 +36,10 @@ _LOCKDOWN_STATE = Path("/sys/kernel/security/lockdown")
 _USB_DEVICES = Path("/sys/bus/usb/devices")
 _NET_CLASS = Path("/sys/class/net")
 _MIN_NATIVE_HUB_KERNEL = (6, 13)
-_VENDORED_MODULE_VERSION = "almond-5.15.148-hub3"
+# Mainline gs_usb refuses a device with more than GS_MAX_INTF (3) channels
+# until 6.18 removed the limit; the Almond CAN Hub rev 2 has four.
+_MIN_NATIVE_FOUR_CHANNEL_KERNEL = (6, 18)
+_VENDORED_MODULE_VERSION = "almond-5.15.148-hub4"
 _ENUMERATION_TIMEOUT_S = 2.0
 _ENUMERATION_POLL_S = 0.05
 
@@ -68,7 +71,9 @@ _EXPECTED_USB_TOPOLOGIES = {
     # intentionally share this candleLight VID/PID. Driver verification proves
     # only that the complete hardware topology enumerated; can.setup performs
     # the stricter channel-count + live-device role classification afterward.
-    ("1d50", "606f"): ((0,), (0, 1)),
+    # The Almond CAN Hub rev 2 shares it too, with four channels (fewer when
+    # its USB channel count was lowered).
+    ("1d50", "606f"): ((0,), (0, 1), (0, 1, 2), (0, 1, 2, 3)),
     ("1209", "2323"): ((0,),),
     ("16d0", "117e"): ((0,),),
 }
@@ -513,6 +518,16 @@ def _module_references_symbol(symbol: str, module: str | None = None) -> bool:
     )
 
 
+def _four_channel_hub_attached() -> bool:
+    """Whether an Almond CAN Hub rev 2 is on USB (visible before any driver binds)."""
+    from ...hub.models import CAN_HUB_REV2, model_of_usb_device
+
+    return any(
+        model_of_usb_device(vendor_file.parent) is CAN_HUB_REV2
+        for vendor_file in _USB_DEVICES.glob("*/idVendor")
+    )
+
+
 def _selected_driver_has_hub_fixes() -> bool:
     """Whether the selected driver has the two backports the Axol Hub needs.
 
@@ -523,9 +538,18 @@ def _selected_driver_has_hub_fixes() -> bool:
     Almond's explicit version marker, except for the narrowly fingerprinted
     signed legacy migration above. An unverifiable older distro backport is
     rebuilt rather than being trusted merely because it lives under
-    ``updates/``.
+    ``updates/``. While an Almond CAN Hub rev 2 is attached, a native module
+    also needs 6.18, the first release without the three-channel limit.
     """
     filename = _selected_driver_path()
+    native = filename == "(builtin)" or _selected_driver_is_native(filename)
+    if (
+        native
+        and _four_channel_hub_attached()
+        and not _kernel_release_at_least(_MIN_NATIVE_FOUR_CHANNEL_KERNEL)
+    ):
+        # The native module would refuse the whole rev 2 hub (GS_MAX_INTF).
+        return False
     if filename == "(builtin)":
         return _kernel_release_at_least(_MIN_NATIVE_HUB_KERNEL)
     if _selected_driver_is_native(filename):

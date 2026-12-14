@@ -4,17 +4,25 @@ import asyncio
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
+from almond_axol.robot import battery_packs
 from almond_axol.robot.battery_packs import (
     LOAD_PATTERN_S,
+    ZERO_BAND_DRAW_A,
     LoadPulser,
+    LoadResponse,
     PackPairing,
     PairedPack,
+    RuntimeEstimator,
     combine,
     load_windows,
+    pack_draw,
     run_load_test,
     score_load_response,
+    suggest_by_signal,
 )
 from almond_axol.robot.litime import (
     MANUFACTURER_ID,
@@ -287,9 +295,60 @@ class RunLoadTestTest(unittest.TestCase):
         self.assertFalse(pulser.on)
 
 
+def _flat(address: str, mean: float = 0.0, matched: bool = False) -> LoadResponse:
+    return LoadResponse(address, 0.0, 0.0, 0.0, 40, matched, mean)
+
+
+class SuggestBySignalTest(unittest.TestCase):
+    def test_two_close_packs_stand_clear(self) -> None:
+        responses = [_flat("A"), _flat("B"), _flat("C")]
+        rssi = {"A": -31, "B": -29, "C": -89}
+        self.assertEqual(suggest_by_signal(responses, rssi), ["B", "A"])
+
+    def test_one_close_pack(self) -> None:
+        responses = [_flat("A"), _flat("B"), _flat("C")]
+        rssi = {"A": -30, "B": -72, "C": -89}
+        self.assertEqual(suggest_by_signal(responses, rssi), ["A"])
+
+    def test_nothing_when_a_pack_followed_the_load(self) -> None:
+        responses = [_flat("A", -1.0, matched=True), _flat("B")]
+        self.assertEqual(suggest_by_signal(responses, {"A": -30, "B": -30}), [])
+
+    def test_nothing_without_a_clear_gap(self) -> None:
+        # A neighbouring robot's pack close by: ambiguous.
+        responses = [_flat("A"), _flat("B"), _flat("C")]
+        rssi = {"A": -30, "B": -32, "C": -45}
+        self.assertEqual(suggest_by_signal(responses, rssi), [])
+
+    def test_unreachable_packs_count_against(self) -> None:
+        # D could not be read, but its strong signal still makes it ambiguous.
+        responses = [_flat("A"), _flat("B")]
+        rssi = {"A": -30, "B": -31, "D": -35}
+        self.assertEqual(suggest_by_signal(responses, rssi), [])
+
+    def test_nothing_when_the_strongest_is_far(self) -> None:
+        responses = [_flat("A"), _flat("B")]
+        self.assertEqual(suggest_by_signal(responses, {"A": -65, "B": -90}), [])
+
+    def test_nothing_when_the_closest_pack_shows_current(self) -> None:
+        responses = [_flat("A", -1.4), _flat("B")]
+        self.assertEqual(suggest_by_signal(responses, {"A": -30, "B": -90}), [])
+
+    def test_nothing_with_a_paired_pack_of_unknown_signal(self) -> None:
+        responses = [_flat("A"), _flat("B")]
+        self.assertEqual(suggest_by_signal(responses, {"A": -30, "B": None}), [])
+
+    def test_nothing_when_a_paired_pack_drops_out_of_the_test(self) -> None:
+        # P is paired (no advert, so no signal) and could not be read: it is
+        # in rssi but not in the responses. A must not be suggested over it.
+        responses = [_flat("A")]
+        rssi = {"A": -30, "P": None}
+        self.assertEqual(suggest_by_signal(responses, rssi), [])
+
+
 class LoadPulserTest(unittest.TestCase):
     def test_workers_pause_resume_and_die(self) -> None:
-        pulser = LoadPulser(processes=2)
+        pulser = LoadPulser(processes=2, gpu=False)
         try:
             pulser.open()
             self.assertEqual(len(pulser._procs), 2)
@@ -303,6 +362,37 @@ class LoadPulserTest(unittest.TestCase):
         for proc in procs:
             self.assertIsNotNone(proc.poll())
 
+    def test_gpu_worker_joins_the_load(self) -> None:
+        # A stand-in for the CUDA worker: reports ready, then spins.
+        source = "import sys\nsys.stdout.write('ready\\n')\nsys.stdout.flush()\nwhile True:\n pass\n"
+        with mock.patch.object(battery_packs, "_GPU_SPIN_SOURCE", source):
+            pulser = LoadPulser(processes=1)
+            try:
+                pulser.open()
+                self.assertTrue(pulser.gpu_active)
+                self.assertEqual(len(pulser._procs), 2)
+                pulser.start()
+                pulser.stop()
+            finally:
+                procs = list(pulser._procs)
+                pulser.close()
+        self.assertFalse(pulser.gpu_active)
+        for proc in procs:
+            self.assertIsNotNone(proc.poll())
+
+    def test_no_gpu_falls_back_to_cpu(self) -> None:
+        # What the CUDA worker does on a host without libcuda or a GPU.
+        with mock.patch.object(
+            battery_packs, "_GPU_SPIN_SOURCE", "import sys\nsys.exit(0)\n"
+        ):
+            pulser = LoadPulser(processes=1)
+            try:
+                pulser.open()
+                self.assertFalse(pulser.gpu_active)
+                self.assertEqual(len(pulser._procs), 1)
+            finally:
+                pulser.close()
+
 
 class CombineTest(unittest.TestCase):
     def test_parallel_packs_sum(self) -> None:
@@ -315,8 +405,42 @@ class CombineTest(unittest.TestCase):
             c["soc"], 100 * (40.64 + 27.53) / (52.5 + 51.5), places=1
         )
         self.assertAlmostEqual(c["current"], -2.333)
-        self.assertIsNotNone(c["hoursLeft"])
         self.assertIsNone(combine([]))
+
+
+class RuntimeEstimatorTest(unittest.TestCase):
+    def test_needs_a_span_then_averages_the_draw(self) -> None:
+        drawing = decode_status(FRAME_DISCHARGING)  # -2.333 A
+        est = RuntimeEstimator(window_s=600, min_span_s=30)
+        est.add([drawing], 0.0)
+        est.add([drawing], 10.0)
+        self.assertIsNone(est.hours_left(50.0))
+        est.add([drawing], 40.0)
+        self.assertAlmostEqual(est.average_draw or 0, 2.333, places=3)
+        self.assertAlmostEqual(est.hours_left(46.66) or 0, 20.0, places=1)
+
+    def test_zero_band_counts_as_some_draw(self) -> None:
+        idle = replace(decode_status(FRAME_DISCHARGING), current=0.0, state="idle")
+        self.assertEqual(pack_draw(idle), ZERO_BAND_DRAW_A)
+        est = RuntimeEstimator(window_s=600, min_span_s=30)
+        for t in range(0, 61, 2):
+            est.add([idle, idle], float(t))
+        self.assertAlmostEqual(est.average_draw or 0, 2 * ZERO_BAND_DRAW_A)
+        self.assertAlmostEqual(est.hours_left(100.0) or 0, 100.0)
+
+    def test_old_samples_drop_and_charging_clears(self) -> None:
+        drawing = decode_status(FRAME_DISCHARGING)
+        busy = replace(drawing, current=-10.0)
+        est = RuntimeEstimator(window_s=60, min_span_s=30)
+        for t in range(0, 60, 2):
+            est.add([busy], float(t))
+        for t in range(60, 181, 2):
+            est.add([drawing], float(t))
+        # Only the last minute of light draw is left in the window.
+        self.assertAlmostEqual(est.average_draw or 0, 2.333, places=3)
+        est.add([replace(drawing, current=5.0, state="charging")], 182.0)
+        self.assertIsNone(est.average_draw)
+        self.assertEqual(est.span_s, 0.0)
 
 
 class PairingTest(unittest.TestCase):

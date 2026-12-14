@@ -136,8 +136,8 @@ import {
 } from "@/lib/operation-catalog"
 import { LogConsole } from "@/components/log-console"
 import { DatasetPreview } from "@/components/dataset-preview"
-import { DataCollectionOffer } from "@/components/data-collection-offer"
-import { RequestPage } from "@/components/request-data"
+import { RequestPage } from "@/components/request-teleoperator"
+import { TeleoperatorOffer } from "@/components/teleoperator-offer"
 import { requestSource } from "@/lib/data-collection"
 import {
   deviceErrorText,
@@ -177,7 +177,6 @@ type ControlView =
   | "overview"
   | "operations"
   | "datasets"
-  | "request-data"
   | "request-teleoperator"
   | "devices"
   | "settings"
@@ -187,7 +186,6 @@ const CONTROL_VIEWS: Record<string, ControlView> = {
   "": "overview",
   operations: "operations",
   datasets: "datasets",
-  "request-data": "request-data",
   "request-teleoperator": "request-teleoperator",
   devices: "devices",
   settings: "settings",
@@ -231,7 +229,7 @@ export default function ControlPanel() {
   const { view, rest: pathRest } = parseControlPath(location.pathname)
   const [commands, setCommands] = useState<CommandSpec[]>([])
 
-  // Back from Stripe's checkout page for a Teleop Data Collection request: confirm
+  // Back from Stripe's checkout page for a teleoperator request: confirm
   // the outcome once, then drop the marker from the address.
   const handledCheckoutRef = useRef<string | null>(null)
   useEffect(() => {
@@ -2247,8 +2245,8 @@ export default function ControlPanel() {
 
   // Alerts that apply wherever the operator is: an update, a version skew, a
   // robot held after a failed shutdown, and hardware still to identify. Not on
-  // Request data or Request teleoperator, which work without the robot. The connection itself shows
-  // in the header pill, and on the pages that need it.
+  // the Pilot page, which works without the robot. The connection itself
+  // shows in the header pill, and on the pages that need it.
   const notices = (
     <>
       {update && (update.updateAvailable || switchTo || fromFileVersion) && (
@@ -2306,12 +2304,8 @@ export default function ControlPanel() {
       title: "Datasets",
       description: "Watch recorded episodes, check their robot data and fix their task text.",
     },
-    "request-data": {
-      title: "Request data",
-      description: "Get a LeRobot dataset of your task, recorded by Almond and ready for training.",
-    },
     "request-teleoperator": {
-      title: "Request teleoperator",
+      title: "Pilot",
       description: "Have an Almond operator control your Axol remotely to finish a task for you.",
     },
     devices: {
@@ -2572,7 +2566,7 @@ export default function ControlPanel() {
         wide={routeOp === "jog"}
         description={page[view].description}
         actions={runningChip}
-        notices={view === "request-data" || view === "request-teleoperator" ? undefined : notices}
+        notices={view === "request-teleoperator" ? undefined : notices}
         badges={badges}
         navTargets={
           // While an operation runs, Operations opens it instead of the list.
@@ -2615,7 +2609,7 @@ export default function ControlPanel() {
 
             <QuickStart entries={quickEntries} onOpen={openOperation} />
 
-            {!isLive && <DataCollectionOffer operation="overview" />}
+            {!isLive && <TeleoperatorOffer operation="overview" />}
 
             {connected && recentDatasets && <RecentDatasets datasets={recentDatasets} />}
           </>
@@ -2779,9 +2773,7 @@ export default function ControlPanel() {
               />
             )}
 
-            {(meta.id === "teleop" || meta.id === "collect-data") && !isLive && (
-              <DataCollectionOffer operation={meta.id} />
-            )}
+            {meta.id === "teleop" && !isLive && <TeleoperatorOffer operation="teleop" />}
 
             {showsDatasetPreview(meta.id) && connected && (
               <Link
@@ -2814,15 +2806,8 @@ export default function ControlPanel() {
             </EmptyState>
           ))}
 
-        {(view === "request-data" || view === "request-teleoperator") && (
-          <RequestPage
-            key={view}
-            service={view === "request-teleoperator" ? "task" : "dataset"}
-            source={requestSource(
-              new URLSearchParams(location.search).get("from"),
-              view === "request-teleoperator" ? "task" : "dataset"
-            )}
-          />
+        {view === "request-teleoperator" && (
+          <RequestPage source={requestSource(new URLSearchParams(location.search).get("from"))} />
         )}
 
         {view === "settings" && !connected && (
@@ -2831,38 +2816,42 @@ export default function ControlPanel() {
           </EmptyState>
         )}
 
-        {view === "settings" && connected && (
-          <div
-            role="tablist"
-            aria-label="Settings for"
-            className="flex w-full gap-1 overflow-x-auto rounded-xl border border-white/10 bg-white/[0.02] p-1 sm:w-fit"
-          >
-            {SETTINGS_SCOPES.map((s) => (
-              <button
-                key={s.key}
-                type="button"
-                role="tab"
-                aria-selected={s.key === settingsScope}
-                onClick={() => {
-                  if (s.key !== settingsScope) openSettings(defaultSettingsTab(s.key))
-                }}
-                className={cn(
-                  "flex-1 rounded-lg px-4 py-1.5 text-sm whitespace-nowrap transition-colors sm:flex-none",
-                  s.key === settingsScope
-                    ? "bg-[#eff483]/10 text-[#eff483]"
-                    : "text-white/55 hover:bg-white/[0.05] hover:text-white/85"
-                )}
-              >
-                {s.label}
-              </button>
-            ))}
-          </div>
-        )}
-
         {/* Mounted on every page so staged edits survive a trip elsewhere;
             only its body is dropped while another page shows. */}
         {connected && (
           <div hidden={view !== "settings"}>
+            {/* The scope tabs sit on the settings card: the selected one is
+                open onto it, and the line under the others is the card's top
+                edge. The card's own row of tabs then belongs to that scope. */}
+            <div
+              role="tablist"
+              aria-label="Settings for"
+              className="flex items-end overflow-x-auto"
+            >
+              {SETTINGS_SCOPES.map((s) => (
+                <button
+                  key={s.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={s.key === settingsScope}
+                  onClick={() => {
+                    if (s.key !== settingsScope) openSettings(defaultSettingsTab(s.key))
+                  }}
+                  // Sides are drawn by border width, not color: index.css
+                  // gives every border one color. The padding makes up for
+                  // the sides a tab leaves out, so both states are one size.
+                  className={cn(
+                    "flex-1 rounded-t-lg text-sm font-medium whitespace-nowrap transition-colors sm:flex-none",
+                    s.key === settingsScope
+                      ? "border-x border-t bg-white/[0.03] px-5 pt-2.5 pb-[calc(0.625rem+1px)] text-[#eff483]"
+                      : "border-b px-[calc(1.25rem+1px)] pt-[calc(0.625rem+1px)] pb-2.5 text-white/55 hover:bg-white/[0.04] hover:text-white/85"
+                  )}
+                >
+                  {s.label}
+                </button>
+              ))}
+              <div aria-hidden className="hidden flex-1 border-b sm:block" />
+            </div>
             <SettingsSection
               open={view === "settings"}
               embedded

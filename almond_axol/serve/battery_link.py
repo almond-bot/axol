@@ -6,10 +6,15 @@ The packs this robot is paired with (:class:`~almond_axol.robot.battery_packs.Pa
 pack's BMS reading and the packs combined. With nothing paired the link
 sends nothing over the air.
 
+Run time left (``combined.hoursLeft``) is the packs' remaining charge over
+their average draw in the last few minutes
+(:class:`~almond_axol.robot.battery_packs.RuntimeEstimator`), taken from the
+poll cycles in which every paired pack answered.
+
 Finding the packs (:meth:`BatteryLink.start_find`) scans for every LiTime
 pack in range, connects to each one, and runs the load test from
 :func:`~almond_axol.robot.battery_packs.run_load_test`: about 40 s in which
-the robot's CPU load switches on and off and the packs whose current follows
+the robot's CPU and GPU load switches on and off and the packs whose current follows
 are reported as this robot's. The test never moves anything, and it stops
 early when an operation starts. Pairing the packs it found is a separate
 call (:meth:`BatteryLink.pair`), so the operator confirms the result.
@@ -23,6 +28,11 @@ out of reach of the others). A run that could not reach every pack and
 found fewer than two is retried later and adds what it finds. It gives up
 after :data:`_AUTO_MAX_RUNS` measured runs per server start, and never runs
 after the operator forgot the packs (``auto_find`` in the pairing file).
+
+When no pack follows the load, the result marks the packs that are clearly
+closest to the robot as ``suggested``
+(:func:`~almond_axol.robot.battery_packs.suggest_by_signal`). Automatic
+pairing never pairs them: the operator confirms them in the panel.
 
 Like the Jelly link, the BLE work runs on its own asyncio loop in a daemon
 thread so bleak's D-Bus traffic never touches uvicorn's loop. BLE is not a
@@ -49,10 +59,12 @@ from ..robot.battery_packs import (
     PackClient,
     PackPairing,
     PairedPack,
+    RuntimeEstimator,
     combine,
     pack_status_dict,
     run_load_test,
     scan_devices,
+    suggest_by_signal,
 )
 from ..robot.litime import PackStatus, normalize_address, unit_code
 
@@ -93,6 +105,11 @@ class _PackState:
     next_attempt: float = 0.0
     backoff: float = _RECONNECT_MIN_S
     connecting: bool = False
+    # Set when the pack is forgotten. The poll loop works through a snapshot
+    # of the packs, so it can still reach a forgotten pack: it must not
+    # reconnect it, or the pack is held with nothing to read or release it
+    # and stops advertising (a new find no longer sees it).
+    removed: bool = False
 
 
 class BatteryLink:
@@ -121,6 +138,7 @@ class BatteryLink:
         self._unavailable: str | None = None
         self._find: dict[str, Any] = {"state": FIND_IDLE}
         self._find_task: asyncio.Task[Any] | None = None
+        self._runtime = RuntimeEstimator()
         # Polling pauses while the find test owns the radio.
         self._paused = False
         # The loop thread starts with start(): at construction by default, or
@@ -172,6 +190,20 @@ class BatteryLink:
             find = dict(self._find)
             unavailable = self._unavailable
             auto_find = self._pairing.auto_find
+            all_live = bool(packs) and len(live) == len(packs)
+            combined = combine(live)
+            if combined is not None:
+                draw = self._runtime.average_draw if all_live else None
+                hours = (
+                    self._runtime.hours_left(combined["remainingAh"])
+                    if all_live and not combined["charging"]
+                    else None
+                )
+                combined["averageDraw"] = None if draw is None else round(draw, 2)
+                combined["averageSeconds"] = (
+                    None if draw is None else round(self._runtime.span_s)
+                )
+                combined["hoursLeft"] = None if hours is None else round(hours, 1)
         return {
             "available": unavailable is None,
             "unavailableReason": unavailable,
@@ -179,8 +211,8 @@ class BatteryLink:
             "packs": packs,
             # Only packs read in the last few seconds; the panel shows the
             # combined battery only when every paired pack is live.
-            "combined": combine(live),
-            "allLive": bool(packs) and len(live) == len(packs),
+            "combined": combined,
+            "allLive": all_live,
             "find": find,
             "autoFind": auto_find,
         }
@@ -315,13 +347,35 @@ class BatteryLink:
         while True:
             start = loop.time()
             if not self._paused:
-                for state in list(self._packs.values()):
+                cycle_start = time.monotonic()
+                states = list(self._packs.values())
+                for state in states:
                     if self._paused:
                         break
                     await self._poll_one(state)
+                self._sample_runtime(states, cycle_start)
             await asyncio.sleep(max(0.2, _POLL_INTERVAL_S - (loop.time() - start)))
 
+    def _sample_runtime(self, states: list[_PackState], cycle_start: float) -> None:
+        """Feed the run-time estimate when every paired pack answered this cycle."""
+        if self._paused or not states:
+            return
+        with self._lock:
+            if [id(s) for s in states] != [id(s) for s in self._packs.values()]:
+                return  # the pairing changed mid-cycle
+            statuses = [
+                s.status
+                for s in states
+                if s.status is not None
+                and s.read_at is not None
+                and s.read_at >= cycle_start
+            ]
+            if len(statuses) == len(states):
+                self._runtime.add(statuses, time.monotonic())
+
     async def _poll_one(self, state: _PackState) -> None:
+        if state.removed:
+            return
         now = time.monotonic()
         client = state.client
         if client is None or not client.connected:
@@ -367,6 +421,12 @@ class BatteryLink:
                 state.next_attempt = time.monotonic() + state.backoff
                 state.backoff = min(_RECONNECT_MAX_S, state.backoff * 2)
             return False
+        if state.removed:
+            # Forgotten while connecting: let the pack go.
+            await client.disconnect()
+            with self._lock:
+                state.connecting = False
+            return False
         with self._lock:
             self._unavailable = None
             state.client = client
@@ -395,6 +455,7 @@ class BatteryLink:
         wanted = {p.address: p for p in entries}
         for address, state in list(self._packs.items()):
             if address not in wanted:
+                state.removed = True
                 await self._drop(state)
                 with self._lock:
                     del self._packs[address]
@@ -404,6 +465,7 @@ class BatteryLink:
                     self._packs[address].pack = pack
                 else:
                     self._packs[address] = _PackState(pack)
+            self._runtime.reset()
             self._pairing = PackPairing(
                 packs=list(wanted.values()),
                 auto_find=self._pairing.auto_find if auto_find is None else auto_find,
@@ -531,7 +593,15 @@ class BatteryLink:
                 len(matched),
             )
         else:
-            _logger.info("Jelly battery packs: no pack followed the load")
+            suggested = [r for r in find.get("results", []) if r.get("suggested")]
+            if suggested:
+                _logger.info(
+                    "Jelly battery packs: no pack followed the load. Closest to "
+                    "Axol: %s. Pair from Find packs in the control panel.",
+                    " and ".join(r.get("unit") or r["address"] for r in suggested),
+                )
+            else:
+                _logger.info("Jelly battery packs: no pack followed the load")
         self._auto_incomplete = bool(find.get("skipped")) and len(union) < MAX_PACKS
 
     def _set_find(self, **fields: Any) -> None:
@@ -597,6 +667,7 @@ class BatteryLink:
             result = measure.result()
             for address, reason in result.unreachable.items():
                 skipped[address] = reason
+            suggested = set(suggest_by_signal(result.responses, rssi))
             results = [
                 {
                     "address": r.address,
@@ -604,6 +675,7 @@ class BatteryLink:
                     "unit": unit_code(names.get(r.address)),
                     "rssi": rssi.get(r.address),
                     "matched": r.matched,
+                    "suggested": r.address in suggested,
                     "step": round(r.step, 3),
                     "score": round(r.score, 1),
                     "correlation": round(r.correlation, 2),

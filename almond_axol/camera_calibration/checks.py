@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 import numpy as np
@@ -104,6 +104,20 @@ class ProcedureLimits:
     arm_translation_rmse_mm: float | None = 10.0
     arm_rotation_rmse_deg: float | None = 5.0
     arm_samples: int = 10
+
+
+def changed_limits(limits: ProcedureLimits) -> dict[str, dict[str, Any]]:
+    """``{name: {"value", "standard"}}`` for every limit that differs from
+    the standard :class:`ProcedureLimits`, in declaration order."""
+    standard = ProcedureLimits()
+    return {
+        f.name: {
+            "value": getattr(limits, f.name),
+            "standard": getattr(standard, f.name),
+        }
+        for f in fields(ProcedureLimits)
+        if getattr(limits, f.name) != getattr(standard, f.name)
+    }
 
 
 @dataclass

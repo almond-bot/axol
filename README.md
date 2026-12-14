@@ -162,8 +162,9 @@ Each operation can be driven from the web control panel or the CLI:
 - [`can.setup`](https://docs.almond.bot/cli/can-setup)
 - [`can.enable`](https://docs.almond.bot/cli/can-enable)
 - [`can.driver`](https://docs.almond.bot/cli/can-driver)
+- [`can.ethernet`](https://docs.almond.bot/cli/can-ethernet) — run an Almond CAN Hub rev 2 over Ethernet
 - [`hub.info`](https://docs.almond.bot/cli/hub-info)
-- [`hub.flash`](https://docs.almond.bot/cli/hub-flash) — arm and Mantis hub firmware (the arm hub updates automatically on bring-up)
+- [`hub.flash`](https://docs.almond.bot/cli/hub-flash) — Axol Hub, Mantis Hub and Almond CAN Hub rev 2 firmware (the arm hub updates automatically on bring-up)
 - [`lift.home`](https://docs.almond.bot/cli/lift-home)
 - [`lift.goto`](https://docs.almond.bot/cli/lift-goto)
 - [`lift.update`](https://docs.almond.bot/cli/lift-update)

@@ -15,6 +15,11 @@
 //!   axol-rt proxy --socket PATH --iface IFACE     maintenance transport,
 //!                                                 tuning, timing aggregation
 //!   axol-rt jelly --socket PATH --iface IFACE     Jelly wheel controller
+//!
+//! Transport:
+//!
+//!   axol-rt hub-bridge --hub IP --bus N=IFACE ... an Almond CAN Hub rev 2's
+//!                                                 Ethernet buses as vcans
 
 mod bench;
 mod bringup;
@@ -22,6 +27,8 @@ mod can;
 mod experiment;
 mod filter;
 mod hold;
+mod hub_bridge;
+mod hub_proto;
 mod jelly;
 mod proto;
 mod proxy;
@@ -40,7 +47,7 @@ fn main() {
     let (cmd, rest) = match args.split_first() {
         Some((cmd, rest)) => (cmd.as_str(), rest),
         None => {
-            eprintln!("usage: axol-rt <scan|bench|hold|serve|proxy|jelly> [options]");
+            eprintln!("usage: axol-rt <scan|bench|hold|serve|proxy|jelly|hub-bridge> [options]");
             std::process::exit(2);
         }
     };
@@ -161,6 +168,14 @@ fn main() {
             };
             jelly::run(&socket, &iface)
         }
+        "hub-bridge" => match hub_bridge::parse_args(rest) {
+            Ok(cfg) => hub_bridge::run(&cfg),
+            Err(msg) => {
+                eprintln!("hub-bridge: {msg}");
+                eprintln!("{}", hub_bridge::USAGE);
+                std::process::exit(2);
+            }
+        },
         other => {
             eprintln!("unknown command: {other}");
             std::process::exit(2);

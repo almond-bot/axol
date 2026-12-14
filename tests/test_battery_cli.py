@@ -87,12 +87,19 @@ class BatteryCliTest(unittest.TestCase):
         self.assertEqual(pairing.packs, [])
         self.assertFalse(pairing.auto_find)
 
-    def _find(self, responses: list[LoadResponse], *flags: str) -> str:
+    def _find(
+        self,
+        responses: list[LoadResponse],
+        *flags: str,
+        rssi: dict[str, int | None] | None = None,
+    ) -> str:
         result = LoadTestResult(responses=responses, names={}, unreachable={})
         names = {r.address: f"LT-{r.address[-5:]}" for r in responses}
+        if rssi is None:
+            rssi = {r.address: -70 for r in responses}
 
         async def fake_find():
-            return result, names, {}
+            return result, names, {}, rssi
 
         with patch.object(cli, "_find", fake_find):
             return self._run("battery.find", *flags)
@@ -126,6 +133,22 @@ class BatteryCliTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self._find([_response(A, False)], "--pair")
         self.assertFalse(self.path.exists())
+
+    def test_find_suggests_closest_packs_but_never_pairs(self) -> None:
+        responses = [_response(A, False), _response(B, False), _response(C, False)]
+        rssi = {A: -29, B: -31, C: -89}
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                self._find(responses, "--pair", rssi=rssi)
+        self.assertIn(f"axol battery.pair {A} {B}", err.getvalue())
+        self.assertFalse(self.path.exists())
+
+    def test_find_no_suggestion_without_a_clear_gap(self) -> None:
+        responses = [_response(A, False), _response(B, False), _response(C, False)]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                self._find(responses, rssi={A: -40, B: -45, C: -50})
+        self.assertIn("unplug the charger", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -786,7 +786,7 @@ export interface JellyBattery {
   source?: "bms" | "voltage"
   /** BMS only: amps, positive charging. */
   current?: number
-  /** BMS only: hours left at the present draw. */
+  /** BMS only: hours left at the average draw of the last few minutes. */
   hoursLeft?: number | null
   /** BMS only: active protections reported by a pack. */
   protections?: string[]
@@ -887,8 +887,15 @@ export interface BatteryCombined {
   minTemperature: number
   protections: string[]
   dischargeOff: boolean
-  /** Hours left at the present draw; null unless discharging. */
+  /**
+   * Hours left at the average draw of the last few minutes; null while
+   * charging, until the draw has been measured, or when a pack is silent.
+   */
   hoursLeft: number | null
+  /** Average amps behind hoursLeft (null until measured; older hosts omit it). */
+  averageDraw?: number | null
+  /** Seconds the average covers. */
+  averageSeconds?: number | null
 }
 
 export interface BatteryFindResult {
@@ -898,6 +905,8 @@ export interface BatteryFindResult {
   rssi: number | null
   /** Its current followed this robot's load: one of this robot's packs. */
   matched: boolean
+  /** No pack followed the load, and this one is clearly closest to the robot. */
+  suggested?: boolean
   /** Extra amps the pack supplied while the load was on. */
   step: number
   score: number
@@ -2209,6 +2218,30 @@ export function isModified(field: SchemaField, value: FormValue | undefined): bo
   if (value === undefined) return false
   if (field.type === "boolean") return Boolean(value) !== Boolean(field.default)
   return String(value) !== defaultString(field)
+}
+
+/** Whether a form field gated by `showWhen` is shown: the controlling
+ * field's staged value (else its default) is a wanted one. */
+export function fieldShown(
+  field: SchemaField,
+  fields: SchemaField[],
+  overrides: Record<string, FormValue>
+): boolean {
+  const when = field.showWhen
+  if (!when) return true
+  const staged = overrides[when.key]
+  const value = staged != null ? staged : fields.find((f) => f.key === when.key)?.default
+  if (when.oneOf) return when.oneOf.some((wanted) => wanted === value)
+  return value === when.equals
+}
+
+/** The fields a form shows now. A value staged in a field that is hidden
+ * again (Custom limits switched back to Standard) must not be sent. */
+export function shownFields(
+  fields: SchemaField[],
+  overrides: Record<string, FormValue>
+): SchemaField[] {
+  return fields.filter((f) => fieldShown(f, fields, overrides))
 }
 
 /** Required fields with no value supplied yet (blocks Start). */

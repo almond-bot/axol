@@ -6,7 +6,6 @@ import {
   ChevronLeft,
   Cpu,
   Database,
-  DatabaseZap,
   Headset,
   Glasses,
   LayoutDashboard,
@@ -44,8 +43,7 @@ const MAIN_NAV: NavItem[] = [
   { to: "/control/devices", label: "Devices", icon: Cpu },
   { to: "/control/operations", label: "Operations", icon: Play },
   { to: "/control/datasets", label: "Datasets", icon: Database },
-  { to: "/control/request-data", label: "Request data", icon: DatabaseZap },
-  { to: "/control/request-teleoperator", label: "Request teleoperator", icon: Headset },
+  { to: "/control/request-teleoperator", label: "Pilot", icon: Headset },
   { to: "/control/settings", label: "Settings", icon: Settings2 },
 ]
 

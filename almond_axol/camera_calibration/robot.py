@@ -80,6 +80,10 @@ _SIDES = ("left", "right")
 # its settings. A board of another size puts the board, and the table under
 # it, at the wrong distance, so the arms would aim at the wrong place.
 _SIZE_TOLERANCE = 0.03
+# Up to this far off, the operator can keep the board's settings after
+# checking the board with a ruler (a head camera that measures a few percent
+# off). Further off, the run stops: the wrong board is picked.
+_SIZE_KEEP_LIMIT = 0.10
 # Corners both eyes must see for one size measurement, and the measurements
 # the check takes (their median is used).
 _SIZE_MIN_CORNERS = 12
@@ -704,6 +708,10 @@ class RobotSession:
         # eye, it measures the board's size on the table.
         self.head_stereo = head_stereo
         self._size_unchecked_said = False
+        # The board size check's result, saved with each recording: the
+        # square size measured, the one set, and whether the operator kept the
+        # setting although it didn't match.
+        self.board_size: dict[str, Any] | None = None
         # A Stop's countdown ran (the arms floated before turning off).
         self._stop_floated = False
         # The panel's Stop arrived (SIGINT): whatever fails after it, the run
@@ -1064,11 +1072,15 @@ class RobotSession:
 
         Returns ``False`` when the two eyes don't both see enough of the
         board, and ``True`` when its size matches (or can't be measured: the
-        head camera records one eye).
+        head camera records one eye). A size a little off asks the operator
+        to check the board, who can keep its settings; that holds for the
+        rest of the run.
 
         Raises:
             BoardSizeError: The board is another size.
         """
+        if self.board_size is not None and self.board_size["kept"]:
+            return True
         if self.head_right is None or self.head_stereo is None:
             if not self._size_unchecked_said:
                 self._size_unchecked_said = True
@@ -1099,9 +1111,37 @@ class RobotSession:
             return False
         scale = float(np.median(scales))
         _logger.info("board size check: %.4f of its settings", scale)
+        c = self.board.config
+        measured = scale * c.square_mm
+        self.board_size = {
+            "measured_square_mm": round(measured, 2),
+            "square_mm": c.square_mm,
+            "kept": False,
+        }
         if abs(scale - 1.0) <= _SIZE_TOLERANCE:
             return True
-        c = self.board.config
+        if abs(scale - 1.0) <= _SIZE_KEEP_LIMIT:
+            span = c.squares_x * c.square_mm
+            button = f"Keep {c.square_mm:g} mm"
+            if self.web_prompts:
+                keep = f"press {button}"
+                other = "press Stop and pick the board's size in Board"
+            else:
+                keep = "press Enter"
+                other = "press Ctrl+C and give the board's size"
+            await self.ask(
+                f"The head camera measures the board's squares at about "
+                f"{measured:.1f} mm, but the board picked has {c.square_mm:g} mm "
+                f"squares. Measure across all {c.squares_x} squares with a ruler. "
+                f"If they span {span:g} mm, {keep}. If not, {other}.",
+                button=button,
+            )
+            self.board_size["kept"] = True
+            self.say(
+                f"Kept {c.square_mm:g} mm squares. The result notes that the head "
+                f"camera measured {measured:.1f} mm."
+            )
+            return True
         raise BoardSizeError(
             "Stopped: the board doesn't match its settings. Nothing was saved. "
             "Pick the board you're using in Board (on the command line, give its "
@@ -1347,7 +1387,10 @@ class RobotSession:
         self.relay.set_raw_enabled(False)
         if error:
             raise RecordingFailed(label, error)
-        self.recorder.save_episode({"calibration_phases": phases_json(phases)})
+        info = {"calibration_phases": phases_json(phases)}
+        if self.board_size is not None:
+            info["board_size_check"] = json.dumps(self.board_size)
+        self.recorder.save_episode(info)
         self.say(f"Recording {label} saved ({frames} frames per camera).")
 
 

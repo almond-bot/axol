@@ -167,9 +167,9 @@ struct gs_host_frame {
 /* Only launch a max of GS_MAX_RX_URBS usb requests at a time. */
 #define GS_MAX_RX_URBS 30
 /* Maximum number of interfaces the driver supports per device.
- * Current hardware only supports 2 interfaces. The future may vary.
+ * The Axol Hub has 2 channels, the Almond CAN Hub rev 2 has 4.
  */
-#define GS_MAX_INTF 2
+#define GS_MAX_INTF 4
 
 struct gs_tx_context {
 	struct gs_can *dev;
@@ -1204,5 +1204,5 @@ MODULE_DESCRIPTION(
 "Socket CAN device driver for Geschwister Schneider Technologie-, "
 "Entwicklungs- und Vertriebs UG. USB2.0 to CAN interfaces\n"
 "and bytewerk.org candleLight USB CAN interfaces.");
-MODULE_VERSION("almond-5.15.148-hub3");
+MODULE_VERSION("almond-5.15.148-hub4");
 MODULE_LICENSE("GPL v2");

@@ -1,21 +1,30 @@
 ---
 title: "hub.flash"
-description: "Install the bundled firmware on the Axol Hub and Mantis Hub."
+description: "Install the bundled firmware on the Axol Hub, the Mantis Hub and the Almond CAN Hub rev 2."
 ---
 
-Installs the firmware that ships with `axol` (`almond_axol/hub/axol_hub.uf2`) on the Axol Hub or the Mantis Hub. Both hubs are the same board and run the same firmware. The hub restarts into its bootloader, takes the new image and comes back as a CAN adapter. Both of its buses go quiet for a few seconds while it restarts.
+Installs the firmware that ships with `axol` on a CAN hub. Each board gets its own image:
+
+| Hub | Image |
+|---|---|
+| Axol Hub or Mantis Hub (the same board) | `almond_axol/hub/axol_hub.uf2` |
+| Almond CAN Hub rev 2 | `almond_axol/hub/almond_can_hub_rev2.uf2` |
+
+The hub restarts into its bootloader, takes the new image and comes back as a CAN adapter. All of its buses go quiet for a few seconds while it restarts. On an Almond CAN Hub rev 2 that includes the bus on its **Jelly** port. Flashing needs the hub on USB. A rev 2 hub connected only over Ethernet can't be flashed.
 
 Flashing needs root. Run the command as your normal user: it finds the hubs and asks its questions first, then asks for your `sudo` password.
 
 | Flag | Description |
 |---|---|
 | `--port PORT` | USB port of the hub to flash, such as `1-3`, as printed by [`hub.info`](/cli/hub-info). Also flashes a hub in its bootloader without asking. Default: every outdated hub, plus any bootloader you confirm at the prompt |
+| `--model MODEL` | Which image to flash on a hub that is in its bootloader: `axol` (Axol Hub or Mantis Hub, the default) or `rev2` (Almond CAN Hub rev 2). A running hub reports which board it is, so you don't need this flag for it |
 | `--force` | Flash even when the hub already runs the bundled version |
 
 ```bash
 axol hub.flash
 axol hub.flash --port 1-3
 axol hub.flash --force
+axol hub.flash --port 1-3 --model rev2
 ```
 
 <Note>
@@ -38,6 +47,6 @@ axol hub.flash --force
   The same steps recover a hub whose LED is on but that never shows a CAN interface in `ip link show`. If a flash was interrupted and the hub is stuck in its bootloader, arm bring-up fails. Run `hub.flash` again to recover it.
 </Warning>
 
-A bootloader doesn't identify itself, so it could belong to any RP2350 board. `hub.flash` asks before it flashes one. Without a terminal it prints the `--port` command instead. Pass `--port` to flash it without asking.
+A bootloader doesn't identify itself, so it could belong to any RP2350 board. `hub.flash` asks before it flashes one. Without a terminal it prints the `--port` command instead. Pass `--port` to flash it without asking. For an Almond CAN Hub rev 2 in its bootloader, also pass `--model rev2`. If the board comes back as the other model, `hub.flash` reports it and prints the command that fixes it.
 
 The hub firmware drops queued motor commands when a bus stops responding. A command sent right before an emergency stop can't reach the motors when power returns. The firmware also reports when nothing on a bus acknowledges frames, which is how Axol detects that motor power was cut. See [`can.setup`](/cli/can-setup#recovery-after-an-emergency-stop).

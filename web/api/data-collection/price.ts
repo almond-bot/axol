@@ -1,27 +1,24 @@
 import {
-  PRICE_KEYS,
+  DATA_REQUESTS_CLOSED,
   type DataCollectionPrice,
-  type PriceKey,
 } from "../../app/src/lib/data-collection.js"
 import {
   PAYMENT_UNAVAILABLE,
   errorMessage,
   json,
   preflight,
-  priceIdFor,
   stripeClient,
+  teleoperatorPriceId,
 } from "../_lib/stripe.js"
 
-/** GET /api/data-collection/price?price=teleoperator|almond_axol|your_axol:
- *  an hourly price the panel shows. Without `price` (panels that predate
- *  Request teleoperator) it is the Almond's Axol data price. */
+/** GET /api/data-collection/price?price=teleoperator: the teleoperator's
+ *  hourly price, which the panel shows. Any other `price`, or none, comes
+ *  from a panel that still has the Request data page and gets no price. */
 export async function GET(request?: Request): Promise<Response> {
   const asked = request ? new URL(request.url).searchParams.get("price") : null
-  const key: PriceKey = (PRICE_KEYS as readonly (string | null)[]).includes(asked)
-    ? (asked as PriceKey)
-    : "almond_axol"
+  if (asked !== "teleoperator") return json({ error: DATA_REQUESTS_CLOSED }, 410)
   try {
-    const price = await stripeClient().prices.retrieve(priceIdFor(key))
+    const price = await stripeClient().prices.retrieve(teleoperatorPriceId())
     if (!price.active || price.unit_amount == null) {
       throw new Error(`price ${price.id} is inactive or has no unit amount`)
     }

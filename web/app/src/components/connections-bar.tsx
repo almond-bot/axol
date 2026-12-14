@@ -13,6 +13,7 @@ import {
   jellyDeviceView,
   liftSummaryText,
   packsBattery,
+  runtimeView,
   STATUS_DOT_CLASS,
   type StatusDot,
 } from "@/lib/jelly-view"
@@ -468,7 +469,7 @@ export function ConnectionsBar({
             view.state === "connecting" && "animate-pulse"
           )}
         />
-        <span className="w-12 shrink-0 font-medium text-white/80">{short}</span>
+        <span className="w-16 shrink-0 font-medium text-white/80">{short}</span>
         {detail}
       </div>
     )
@@ -498,6 +499,7 @@ export function ConnectionsBar({
           : "Disconnected"
   // The packs' own BMS when paired and read; else the lift board's estimate.
   const battery = packsBattery(batteryPacks) ?? (jellySupported ? jellyBattery(jelly) : null)
+  const runtime = runtimeView(batteryPacks)
   const jellyParts = JELLY_DEVICES.map((device, i) => ({ device, view: jellyViews[i] }))
   const jellyLiveParts = jellyParts.filter(
     (p) => p.view.state === "connected" || p.view.state === "busy"
@@ -677,6 +679,18 @@ export function ConnectionsBar({
                 opRunning={opRunning}
                 onStatus={(status) => onBatteryPacks?.(status)}
               />
+            )}
+            {runtime && online && (
+              <div className="flex min-h-7 min-w-0 items-center gap-3 text-sm">
+                <span className={cn("size-2 shrink-0 rounded-full", DOT_CLASS[runtime.dot])} />
+                <span className="w-16 shrink-0 font-medium text-white/80">Run time</span>
+                <span
+                  className="min-w-0 flex-1 truncate text-white/75"
+                  title={runtime.title ?? runtime.text}
+                >
+                  {runtime.text}
+                </span>
+              </div>
             )}
           </div>
         ) : undefined}

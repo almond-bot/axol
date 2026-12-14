@@ -9,7 +9,7 @@ import MountAxol from "/snippets/hardware/mount-axol.mdx";
   <img src="/assets/axol_mount_jelly.png" alt="Almond Axol on the Jelly Mobile base" width="400" style={{ margin: "0 auto" }} />
 </Frame>
 
-Jelly Mobile is a **powered mobile base** for Axol. It has omni-wheels that drive in any direction, a 610 mm telescoping lift and a 2.4 kWh battery. Once Axol is on Jelly, you drive the base and the lift with the headset thumbsticks during teleoperation (see [Jelly in the VR interface guide](/guides/vr-interface#jelly)).
+Jelly Mobile is a **powered mobile base** for Axol. It has omni-wheels that drive in any direction, a 672 mm telescoping lift and a 2.4 kWh battery. Once Axol is on Jelly, you drive the base and the lift with the headset thumbsticks during teleoperation (see [Jelly in the VR interface guide](/guides/vr-interface#jelly)).
 
 For specs, see the [Jelly Mobile product page](https://almond.bot/jelly-mobile). For base and lift dimensions, see the [outline drawing](https://downloads.almond.bot/resources/jelly_outline.pdf) (PDF).
 
@@ -150,7 +150,7 @@ Jelly's **2.4 kWh** battery lasts **4 to 10 hours**, depending on how much you d
 
 ### Battery packs
 
-Jelly runs on one LiTime battery pack or two. Each pack reports its charge, current, temperature and health over Bluetooth. Once Axol is paired with its packs, the control panel shows their charge on the **Jelly** card.
+Jelly runs on one LiTime battery pack or two. Each pack reports its charge, current, temperature and health over Bluetooth. Once Axol is paired with its packs, the control panel shows their charge and the run time left on the **Jelly** card.
 
 A room can hold many packs: spare packs and packs in other robots. To pair the right ones, Axol switches its computer's load on and off for about 40 seconds and watches which packs follow. Nothing moves.
 
@@ -164,7 +164,7 @@ Axol pairs its packs by itself. A few minutes after it starts on Jelly with no p
     On the **Jelly** card, press **Find packs** in the **Packs** row, then **Find packs** again. The test takes about a minute.
   </Step>
   <Step title="Pair them">
-    The packs that followed the load show **This robot**. Press **Pair 1 pack** or **Pair 2 packs**.
+    The packs that followed the load show **This robot**. If no pack followed the load, the packs closest to Axol show **Probably this robot**. Press **Pair 1 pack** or **Pair 2 packs**.
   </Step>
 </Steps>
 
