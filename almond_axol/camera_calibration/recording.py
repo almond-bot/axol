@@ -14,6 +14,13 @@ decodes those frames, finds the board, and returns one :class:`Frame` per
 usable moment with the joint readings at its exposure time. Frames are
 never dropped for their error; only the usable-frame rule (markers and
 corners) and stillness decide.
+
+The joint readings are the arms' own. A recorder with a camera calibration
+file in use adds that file's joint offsets to every position it writes (see
+:func:`almond_axol.recording.mcap.mounts.joint_offsets`) and names them in
+the recording's ``calibration`` metadata; :func:`added_offsets` reads them
+and :func:`read` takes them back out, so a robot calibrated again gets its
+whole offsets, not what is left after the earlier file's.
 """
 
 from __future__ import annotations
@@ -21,7 +28,7 @@ from __future__ import annotations
 import json
 import math
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -86,6 +93,9 @@ class Recording:
     frames: dict[str, list[Frame]] = field(default_factory=dict)
     corners: list[dict[str, Any]] = field(default_factory=list)
     stereo: np.ndarray | None = None  # right eye in the left (factory)
+    # Joint offsets (rad) the recorder had added to the joint positions, taken
+    # back out of every frame's ``joints`` (see added_offsets).
+    removed_offsets: dict[str, float] = field(default_factory=dict)
 
 
 def _sha256(path: Path) -> str:
@@ -118,6 +128,31 @@ def _lens(info: Any) -> tuple[Lens, dict[str, Any]]:
         fisheye=data["model"] == "equidistant",
     )
     return lens, data
+
+
+def added_offsets(metadata: Mapping[str, Mapping[str, str]]) -> dict[str, float]:
+    """The joint offsets (rad, by ``/joint_states`` name) the recorder added
+    to a recording's joint positions: those of the camera calibration file in
+    use when it was made, from its ``calibration`` metadata. Empty when no
+    file was in use or it had none."""
+    text = metadata.get("calibration", {}).get("joint_offsets_rad")
+    if not text:
+        return {}
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, float] = {}
+    for name, offset in value.items():
+        try:
+            number = float(offset)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number) and number != 0.0:
+            out[str(name)] = number
+    return out
 
 
 def phases_json(phases: Iterable[Phase]) -> str:
@@ -253,6 +288,16 @@ def read(
     times = np.asarray(joint_t, dtype=np.int64)
     q = np.asarray(joint_q, dtype=np.float64)
     column = {n: i for i, n in enumerate(names)}
+    # The arms' own readings: take back out what the recorder added.
+    for name, offset in added_offsets(metadata).items():
+        if name in column and q.ndim == 2:
+            q[:, column[name]] -= offset
+            out.removed_offsets[name] = offset
+    if out.removed_offsets and progress is not None:
+        progress(
+            f"{path.name}: took the saved calibration's joint offsets out of "
+            "the joint readings"
+        )
     stamps = {
         key: np.asarray(values, dtype=np.int64) for key, values in frame_times.items()
     }

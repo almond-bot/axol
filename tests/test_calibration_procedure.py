@@ -1432,3 +1432,120 @@ class WristViewStillnessTest(unittest.TestCase):
         )
         self.assertEqual(found, [])
         self.assertEqual(kin.solved, 6)
+
+
+class RecordedJointOffsetsTest(unittest.TestCase):
+    """A recording made while a camera calibration file was in use carries
+    that file's joint offsets in its joint positions. The reader takes them
+    back out, so a second calibration fits the arms' own readings."""
+
+    NAMES = ("left_s1_0", "left_s2_0", "left_w2_0", "right_s1_0")
+    RAW = (0.10, 0.20, 0.30, 0.40)
+
+    def _recording(self, folder: Path, added: dict[str, float] | None):
+        """A recording of the board in the left wrist camera while the left
+        arm holds still, written as the recorder writes one."""
+        import json
+        from fractions import Fraction
+
+        import av
+
+        from almond_axol.camera_calibration.recording import Phase, phases_json, read
+        from almond_axol.recording.mcap import messages
+        from almond_axol.recording.mcap.writer import EpisodeFile
+
+        board = Board()
+        image = board.image(60)
+        height, width = (n - n % 2 for n in image.shape)
+        image = np.ascontiguousarray(image[:height, :width])
+        ctx = av.CodecContext.create("libx264", "w")
+        ctx.width, ctx.height, ctx.pix_fmt = width, height, "yuv420p"
+        ctx.time_base = Fraction(1, 10)
+        ctx.options = {"preset": "ultrafast", "x264-params": "keyint=1:annexb=1"}
+        frame = av.VideoFrame.from_ndarray(image, format="gray")
+        frame = frame.reformat(format="yuv420p")
+        frame.pts = 0
+        video = b"".join(bytes(p) for p in ctx.encode(frame) + ctx.encode(None))
+
+        start = 1_000_000_000
+        written = [
+            raw + (added or {}).get(name, 0.0)
+            for name, raw in zip(self.NAMES, self.RAW, strict=True)
+        ]
+        file = EpisodeFile(folder / "A.mcap", clock_offset_ns=0)
+        file.write(
+            "/wrist/left/camera_info",
+            "sensor_msgs/CameraInfo",
+            messages.camera_info(
+                start,
+                "left_wrist_camera_optical",
+                width=width,
+                height=height,
+                distortion_model="plumb_bob",
+                d=[0.0] * 5,
+                k=[800.0, 0.0, width / 2, 0.0, 800.0, height / 2, 0.0, 0.0, 1.0],
+                r=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                p=[800.0, 0.0, width / 2, 0.0, 0.0, 800.0, height / 2, 0.0]
+                + [0.0, 0.0, 1.0, 0.0],
+            ),
+            start,
+        )
+        for i in range(500):
+            stamp = start + i * 4_000_000
+            file.write(
+                "/joint_states",
+                "sensor_msgs/JointState",
+                messages.joint_state(stamp, self.NAMES, written),
+                stamp,
+            )
+        for i in range(20):
+            stamp = start + i * 100_000_000
+            file.write(
+                "/wrist/left/video",
+                "foxglove_msgs/CompressedVideo",
+                messages.compressed_video(
+                    stamp, "left_wrist_camera_optical", video, "h264"
+                ),
+                stamp,
+            )
+        phase = Phase("table", start, start + 2_000_000_000, 1, "left")
+        file.metadata(
+            "episode", {"uuid": "u", "calibration_phases": phases_json([phase])}
+        )
+        file.metadata("calibration", {"joint_offsets_rad": json.dumps(added or {})})
+        said: list[str] = []
+        recording = read(
+            file.finish(),
+            board,
+            arm_joints={"left": list(self.NAMES[:3]), "right": list(self.NAMES[3:])},
+            progress=said.append,
+        )
+        return recording, said
+
+    def test_the_views_carry_the_arms_own_readings(self) -> None:
+        added = {"left_s2_0": 0.02, "right_s1_0": -0.03}
+        for offsets in (added, None):
+            with tempfile.TemporaryDirectory() as tmp:
+                recording, said = self._recording(Path(tmp), offsets)
+            frames = recording.frames["left_wrist"]
+            self.assertEqual(len(frames), 1)
+            for name, raw in zip(self.NAMES, self.RAW, strict=True):
+                self.assertAlmostEqual(frames[0].joints[name], raw, places=9)
+            self.assertEqual(recording.removed_offsets, offsets or {})
+            self.assertEqual(
+                any("joint offsets" in line for line in said), offsets is not None
+            )
+
+    def test_added_offsets_reads_the_recorders_metadata(self) -> None:
+        from almond_axol.camera_calibration.recording import added_offsets
+
+        def meta(text: str) -> dict[str, dict[str, str]]:
+            return {"calibration": {"joint_offsets_rad": text}}
+
+        self.assertEqual(
+            added_offsets(meta('{"left_s2_0": 0.02, "right_e1_0": 0}')),
+            {"left_s2_0": 0.02},
+        )
+        for text in ("{}", "", "not json", "[1]", '{"left_s2_0": "x"}'):
+            self.assertEqual(added_offsets(meta(text)), {}, text)
+        self.assertEqual(added_offsets({}), {})
