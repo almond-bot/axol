@@ -6,7 +6,10 @@ vectorized. Ray directions have optical ``z = 1``, so the hit parameter is the
 depth itself. Surfaces get a fine 2 cm noise texture and face shading.
 
 :class:`SimDepthSource` turns that into :class:`~almond_axol.scene.types.DepthFrame`
-objects for one camera slot, with optional depth noise.
+objects for one camera slot, with optional depth noise. With the ``robot``
+option it also draws the robot's own arms and body into the depth (as the
+spheres of :meth:`~almond_axol.scene.posing.RobotPoser.spheres`), so an arm
+between the camera and the table hides the table, as on the robot.
 
 The scene worker owns the sources: for a ``kind="sim"`` depth source it builds
 a :class:`SimDepthSource` from the spec's ``shm_meta`` options
@@ -158,6 +161,49 @@ class WorldRenderer:
         return table[face]
 
 
+ROBOT_COLOR = (205, 205, 210)
+
+
+def draw_spheres(
+    depth: np.ndarray,
+    rgb: np.ndarray,
+    K: tuple[float, float, float, float],
+    T_world_cam: np.ndarray,
+    centres: np.ndarray,
+    radii: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``depth`` and ``rgb`` with spheres (``centres`` in the world frame)
+    drawn where they are nearer than what is there."""
+    h, w = depth.shape
+    fx, fy, cx, cy = K
+    T = np.linalg.inv(np.asarray(T_world_cam, float))
+    c = np.asarray(centres, float) @ T[:3, :3].T + T[:3, 3]
+    out = depth.astype(np.float32).copy()
+    color = rgb.copy()
+    for (x, y, z), r in zip(c, np.asarray(radii, float), strict=True):
+        if z - r <= 0.02:
+            continue
+        u0 = max(0, int(np.floor(cx + fx * (x - r) / (z - r))) - 1)
+        u1 = min(w, int(np.ceil(cx + fx * (x + r) / (z - r))) + 2)
+        v0 = max(0, int(np.floor(cy + fy * (y - r) / (z - r))) - 1)
+        v1 = min(h, int(np.ceil(cy + fy * (y + r) / (z - r))) + 2)
+        if u0 >= u1 or v0 >= v1:
+            continue
+        dx = (np.arange(u0, u1) - cx) / fx
+        dy = (np.arange(v0, v1) - cy) / fy
+        # A ray (dx, dy, 1) * s meets the sphere at the smaller root.
+        a = dx[None, :] ** 2 + dy[:, None] ** 2 + 1.0
+        b = dx[None, :] * x + dy[:, None] * y + z
+        disc = b * b - a * (x * x + y * y + z * z - r * r)
+        with np.errstate(invalid="ignore"):
+            s = (b - np.sqrt(disc)) / a
+        patch = out[v0:v1, u0:u1]
+        hit = (disc >= 0) & (s > 0.02) & ((patch <= 0) | (s < patch))
+        patch[hit] = s[hit].astype(np.float32)
+        color[v0:v1, u0:u1][hit] = ROBOT_COLOR
+    return out, color
+
+
 def pinhole(
     width: int, height: int, hfov_deg: float = SIM_HFOV_DEG
 ) -> tuple[float, float, float, float]:
@@ -177,6 +223,8 @@ class SimOptions:
     origin: tuple[float, float, float] = (0.0, 0.0, 0.0)
     """Where the scene frame's origin is in the world, ``(x, y, yaw)``: the
     sim robot's start pose (the scene frame is its odometry or map frame)."""
+    robot: bool = False
+    """Draw the robot's own arms and body into the depth."""
 
 
 def sim_options(spec: DepthSourceSpec) -> SimOptions:
@@ -185,7 +233,8 @@ def sim_options(spec: DepthSourceSpec) -> SimOptions:
     Keys: ``world`` (``"tabletop"`` or ``"office"``), ``dims`` ``[w, h]``,
     ``hfov_deg``, ``fps``, ``link`` (the URDF camera frame, for a sim wrist
     camera), ``noise`` (depth noise std, m), ``origin`` (``[x, y, yaw]`` of the
-    scene frame in the world).
+    scene frame in the world), ``robot`` (draw the robot's arms and body
+    into the depth).
     """
     meta: dict[str, Any] = dict(spec.shm_meta or {})
     dims = tuple(int(v) for v in meta.get("dims", SIM_DIMS))
@@ -197,6 +246,7 @@ def sim_options(spec: DepthSourceSpec) -> SimOptions:
         link=meta.get("link"),
         noise=float(meta.get("noise", 0.0)),
         origin=tuple(float(v) for v in meta.get("origin", (0.0, 0.0, 0.0)))[:3],  # type: ignore[arg-type]
+        robot=bool(meta.get("robot", False)),
     )
 
 
@@ -246,11 +296,21 @@ class SimDepthSource:
 
     backend_name = "sim"
 
-    def frame(self, t: float, T_world_cam: np.ndarray) -> DepthFrame:
-        """Render the camera at ``T_world_cam`` (scene frame)."""
+    def frame(
+        self,
+        t: float,
+        T_world_cam: np.ndarray,
+        robot: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> DepthFrame:
+        """Render the camera at ``T_world_cam`` (scene frame). ``robot``:
+        spheres ``(centres (n, 3) in the scene frame, radii)`` drawn in
+        front of the world where they are nearer."""
         w, h = self.options.dims
-        T_world_cam = self._world_from_scene @ np.asarray(T_world_cam, float)
+        T_scene_cam = np.asarray(T_world_cam, float)
+        T_world_cam = self._world_from_scene @ T_scene_cam
         depth, rgb = self.renderer.render(T_world_cam, self.K, w, h)
+        if robot is not None and len(robot[0]):
+            depth, rgb = draw_spheres(depth, rgb, self.K, T_scene_cam, *robot)
         if self.options.noise > 0:
             noisy = depth + self._rng.normal(
                 0.0, self.options.noise, depth.shape

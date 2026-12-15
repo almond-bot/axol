@@ -210,7 +210,10 @@ With a lidar, the menu also has **History**, **Point size**, **Hide above** and 
 
 With a depth camera streaming, the **Scene** layer shows a 3D model of what is around Axol, in color. The ZED X Mini head camera and ZED X Nano wrist cameras add to it. A ZED X One S wrist camera shows video only. Axol leaves its arms and body out of the scene.
 
-The scene grows as the cameras look around. Where something moves, the scene replaces it with what the cameras see now.
+The scene grows as the cameras look around. Where something moves, the scene replaces it with what the head camera sees now.
+
+- What an arm covers stays in the scene. It goes when a camera sees that place empty with nothing in the way.
+- A ZED X Nano wrist camera only adds to the scene, in places where the scene shows nothing yet. It never removes anything.
 
 | Control | What it does |
 |---|---|

@@ -253,8 +253,10 @@ class FineLevel:
         *,
         min_range: float,
         max_range: float,
+        blocked: np.ndarray | None = None,
     ) -> None:
-        """Fuse one frame into the active chunks (carving everything in view)."""
+        """Fuse one frame into the active chunks (carving everything in view,
+        except through ``blocked`` pixels: those on the robot itself)."""
         if not self.active and not self.scene.chunk_count:
             return
         h, w = depth.shape
@@ -272,6 +274,7 @@ class FineLevel:
             min_range=min_range,
             max_range=min(max_range, far + self.voxel),
             insert_filter=self.in_zone,
+            blocked=None if blocked is None else blocked[v0:v1, u0:u1],
         )
 
     def review(self, coarse: ChunkedScene) -> None:

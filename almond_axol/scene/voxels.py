@@ -8,8 +8,9 @@ its occupied cells, as parallel arrays sorted by cell index:
 ``idx``  u16  cell index ``x + 32y + 1024z``
 ``rgb``  u8x3 running-average color (weight capped at ``RGB_WEIGHT_CAP``)
 ``hits`` u8   confidence: ``HIT_STEP`` per observation, capped at
-             ``HITS_MAX`` (low 7 bits); the top bit (``SHOWN``) marks a
-             confirmed cell
+             ``HITS_MAX`` (low 6 bits); the top bit (``SHOWN``) marks a
+             confirmed cell, and ``PROVEN`` one seen with the robot away
+             from it
 ``seen`` u16  whole seconds since the session started, last observed
 
 :meth:`ChunkedScene.integrate` fuses one depth frame:
@@ -22,7 +23,11 @@ its occupied cells, as parallel arrays sorted by cell index:
    the distance, and a narrower margin lets far surfaces carve themselves.
    The comparison uses the nearest depth in each block of a ~160 x 100 grid,
    so only space the camera saw through is cleared. Pixels without depth
-   clear nothing.
+   clear nothing. Neither does a block with a pixel on the robot itself
+   (``blocked``): the camera can't see what the arm covers. A proven cell
+   in the band around the robot (``keep``) is never carved: the depth there
+   is cut out, so no camera can tell whether the cell is still full. A
+   camera that may not carve at all (``carve=False``) only adds cells.
    This is how new data replaces old: a moved object's old cells fade within
    a few frames of looking at where it was, while a cell needs many frames of
    marginal misses (noise) to go.
@@ -40,6 +45,12 @@ and stays shown until carving removes it, so noise never flickers in and out
 of the view. A cell not yet shown that no sample hits for ``UNCONFIRMED_S``
 is dropped: carving can't reach behind a surface, where stray samples would
 otherwise pile up hits until they show.
+
+**Proven cells.** A cell hit by a sample taken with the robot well away from
+it (``away``) is marked ``PROVEN`` for as long as it lives: it is a thing in
+the room, not the smear neural depth leaves around the arm's outline.
+:meth:`ChunkedScene.unproven` lists the shown cells without the mark, so arm
+planning can tell the two apart near the arm (``SceneHub.obstacles``).
 
 Each changed chunk takes a new version (a scene-wide counter) and goes into
 the dirty set that :meth:`ChunkedScene.take_dirty` drains.
@@ -85,7 +96,10 @@ HITS_MAX = 16
 HIT_STEP = 2
 SHOW_HITS = 6
 SHOWN = 0x80
-_LOW = 0x7F
+# The cell was seen with the robot away from it (see the module docstring).
+PROVEN = 0x40
+_FLAGS = SHOWN | PROVEN
+_LOW = 0x3F
 UNCONFIRMED_S = 2
 # A chunk is sent again when a shown cell's color moved this much (mean, max,
 # 0-255) or this long after it was last sent (s): the panel's "Live" scene age
@@ -387,12 +401,24 @@ class ChunkedScene:
         max_range: float = 4.0,
         insert_filter: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]
         | None = None,
+        carve: bool = True,
+        blocked: np.ndarray | None = None,
+        keep: Callable[[np.ndarray], np.ndarray] | None = None,
+        away: np.ndarray | bool = False,
     ) -> IntegrateStats:
         """Fuse one depth frame (metres, optical frame) taken at ``T_world_cam``.
 
         ``seen_s`` is the frame's time in seconds since the session started.
         ``insert_filter(vx, vy, vz)`` (int64 cell coordinates) returns which
         samples to insert; carving still uses the whole frame.
+
+        ``carve`` False: the frame only adds cells. ``blocked`` (bool, shaped
+        like ``depth``): pixels the robot itself covers, which nothing is
+        carved through. ``keep(points)`` (scene-frame cell centres ``(n, 3)``)
+        returns the cells that must not be carved when proven (those in the
+        band around the robot). ``away`` (bool, shaped like ``depth``, or one bool for
+        every pixel): the pixels taken with the robot well away from what
+        they show, whose cells become ``PROVEN``.
         """
         h, w = depth.shape
         fx, fy, cx, cy = (float(v) for v in K)
@@ -401,9 +427,11 @@ class ChunkedScene:
         d = np.ascontiguousarray(depth, np.float32)
         seen = int(min(max(seen_s, 0.0), SEEN_MAX))
 
-        carved, removed, touched = self._carve(
-            d, (fx, fy, cx, cy), R, t, seen_s, min_range, max_range
-        )
+        carved, removed, touched = 0, 0, set()
+        if carve:
+            carved, removed, touched = self._carve(
+                d, (fx, fy, cx, cy), R, t, seen_s, min_range, max_range, blocked, keep
+            )
         if seen != self._expired_at:
             self._expired_at = seen
             removed += self._expire_unconfirmed(seen)
@@ -438,12 +466,20 @@ class ChunkedScene:
             c += np.float32(t[i] * inv)
             cells.append(np.floor(c, out=c).astype(np.int64))
         colors = np.asarray(rgb).reshape(h * w, -1)[idx, :3]
+        # Per sample, whether it proves its cell (None: none, True: all).
+        proof: np.ndarray | bool | None = None
+        if isinstance(away, np.ndarray):
+            proof = np.asarray(away, bool).ravel()[idx]
+        elif away:
+            proof = True
         if insert_filter is not None:
             ok = np.asarray(insert_filter(*cells), bool)
             if not ok.any():
                 return done(0)
             cells = [c[ok] for c in cells]
             colors = colors[ok]
+            if isinstance(proof, np.ndarray):
+                proof = proof[ok]
         raw = _cell_key3(*cells)
         n = len(raw)
         # Neighbouring pixels of a row often share a cell: sum those runs
@@ -454,6 +490,8 @@ class ChunkedScene:
             weight = np.diff(np.r_[starts, n]).astype(np.float64)
             colsum = np.add.reduceat(colors, starts, axis=0, dtype=np.float64)
             raw = raw[starts]
+            if isinstance(proof, np.ndarray):
+                proof = np.logical_or.reduceat(proof, starts)
         else:
             weight = None
             colsum = colors.astype(np.float64)
@@ -468,12 +506,16 @@ class ChunkedScene:
         else:
             counts = np.add.reduceat(weight[order], starts)
         mean = sums / counts[:, None]
+        if isinstance(proof, np.ndarray):
+            proven = np.logical_or.reduceat(proof[order], starts)
+        else:
+            proven = np.full(len(keys), bool(proof))
         cpack = keys >> 15
         lidx = (keys & (_S3 - 1)).astype(np.uint16)
         first = np.r_[True, cpack[1:] != cpack[:-1]]
         rank = np.cumsum(first) - 1
         ckeys = [tuple(int(v) for v in k) for k in _chunk_unkey(cpack[first])]
-        self._merge(ckeys, rank, lidx, mean, seen, seen_s)
+        self._merge(ckeys, rank, lidx, mean, seen, seen_s, proven)
         touched.update(ckeys)
         return done(n)
 
@@ -485,13 +527,20 @@ class ChunkedScene:
         color: np.ndarray,
         seen: int,
         now_s: float,
+        proven: np.ndarray | None = None,
     ) -> None:
         """Add one frame's cells to their chunks, all chunks at once.
 
         ``rank[i]`` is the position in ``keys`` of cell ``i``'s chunk; cells
         are sorted by ``(rank, lidx)`` and unique. The touched chunks' arrays
         are concatenated, merged with one ``searchsorted``, and split back.
+        ``proven[i]``: cell ``i`` was seen with the robot away from it.
         """
+        mark = (
+            np.zeros(len(lidx), np.uint8)
+            if proven is None
+            else np.where(proven, np.uint8(PROVEN), np.uint8(0))
+        )
         chunks = []
         for key in keys:
             chunk = self._chunks.get(key)
@@ -521,8 +570,8 @@ class ChunkedScene:
                 np.rint((e_rgb[p] * wgt + color[found]) / (wgt + 1.0)), 0, 255
             ).astype(np.uint8)
             low = np.minimum(low + self.hit_step, self.hits_max)
-            shown = (e_hits[p] & SHOWN) | np.where(low >= self.show_hits, SHOWN, 0)
-            e_hits[p] = (low | shown).astype(np.uint8)
+            shown = (e_hits[p] & _FLAGS) | np.where(low >= self.show_hits, SHOWN, 0)
+            e_hits[p] = (low | shown | mark[found]).astype(np.uint8)
             e_seen[p] = seen
         new = ~found
         added = np.bincount(rank[new], minlength=len(chunks))
@@ -533,7 +582,7 @@ class ChunkedScene:
                 e_rgb, p, np.clip(np.rint(color[new]), 0, 255).astype(np.uint8), axis=0
             )
             first = self.hit_step | (SHOWN if self.show_hits <= self.hit_step else 0)
-            e_hits = np.insert(e_hits, p, np.uint8(first))
+            e_hits = np.insert(e_hits, p, np.uint8(first) | mark[new])
             e_seen = np.insert(e_seen, p, np.uint16(seen))
             self._voxels += int(new.sum())
         offs = np.r_[0, np.cumsum(old_n + added)]
@@ -555,6 +604,8 @@ class ChunkedScene:
         now_s: float,
         min_range: float,
         max_range: float,
+        blocked: np.ndarray | None = None,
+        keep: Callable[[np.ndarray], np.ndarray] | None = None,
     ) -> tuple[int, int, set[tuple[int, int, int]]]:
         touched: set[tuple[int, int, int]] = set()
         if not self._chunks:
@@ -568,6 +619,19 @@ class ChunkedScene:
         blk = d[: gh * bh, : gw * bw].reshape(gh, bh, gw, bw)
         blk = np.where(blk > 0, np.minimum(blk, max_range), np.inf)
         near = blk.min(axis=(1, 3))
+        if blocked is not None:
+            # A block with a pixel on the robot, and the blocks around it
+            # (the mask's edge), see nothing behind: depth 0 carves nothing.
+            cut = np.asarray(blocked, bool)[: gh * bh, : gw * bw]
+            cut = cut.reshape(gh, bh, gw, bw).any(axis=(1, 3))
+            if cut.any():
+                grown = cut.copy()
+                grown[1:] |= cut[:-1]
+                grown[:-1] |= cut[1:]
+                rows = grown.copy()
+                grown[:, 1:] |= rows[:, :-1]
+                grown[:, :-1] |= rows[:, 1:]
+                near = np.where(grown, 0.0, near)
         if not np.isfinite(near).any():
             return 0, 0, touched
         # Candidate chunks: centre inside the view cone, padded by the chunk's
@@ -595,7 +659,8 @@ class ChunkedScene:
             return 0, 0, touched
         local = _local_xyz(np.concatenate([c.idx for c in chunks]))
         base = np.repeat(keys[sel] * _S, counts, axis=0)
-        p = _to_cam((base + local + 0.5) * self.voxel, R, t)
+        world = (base + local + 0.5) * self.voxel
+        p = _to_cam(world, R, t)
         z = p[:, 2]
         front = z > 0.05
         zf = np.where(front, z, 1.0)
@@ -613,6 +678,14 @@ class ChunkedScene:
             self.carve_noise * meas * meas,
         )
         carve = inside & finite & (z < meas - margin)
+        if keep is not None and carve.any():
+            # A proven cell in the robot's band keeps its state. One never
+            # proven there is the arm's own smear, and may go.
+            at = np.flatnonzero(carve)
+            flags = np.concatenate([c.hits for c in chunks])[at]
+            at = at[(flags & PROVEN) != 0]
+            if at.size:
+                carve[at[np.asarray(keep(world[at]), bool)]] = False
         strong = carve & (z < meas - 2.0 * margin)
         n_carved = int(carve.sum())
         if not n_carved:
@@ -625,7 +698,7 @@ class ChunkedScene:
         offs = np.r_[0, np.cumsum(counts)]
         mask = np.concatenate([carve[offs[j] : offs[j + 1]] for j in hit_chunks])
         hits = np.concatenate([c.hits for c in sub]).astype(np.int16)
-        shown = hits & SHOWN
+        shown = hits & _FLAGS
         hits &= _LOW
         hits[mask] -= self.carve_step
         smask = np.concatenate([strong[offs[j] : offs[j + 1]] for j in hit_chunks])
@@ -744,6 +817,73 @@ class ChunkedScene:
         out = [self.encode(keys[0], lod, FLAG_REPLACE_ALL)]
         out.extend(self.encode(k, lod) for k in keys[1:])
         return out
+
+    # -- what the robot may have left ---------------------------------------------
+
+    def unproven(self, centre: np.ndarray, radius: float) -> np.ndarray:
+        """The shown cells within ``radius`` of ``centre`` (scene frame, m)
+        that were never seen with the robot away from them, as ``(n, 3)``
+        integer cell coordinates: the cells that may be the robot's own
+        outline rather than a thing in the room."""
+        c = np.asarray(centre, np.float64).reshape(3)
+        size = _S * self.voxel
+        reach = float(radius) + size * math.sqrt(3.0) / 2.0
+        out = []
+        for key, chunk in self._chunks.items():
+            origin = np.asarray(key, np.float64) * size
+            if float(np.linalg.norm(origin + size / 2.0 - c)) > reach:
+                continue
+            maybe = (chunk.hits & _FLAGS) == SHOWN
+            if not maybe.any():
+                continue
+            cells = _local_xyz(chunk.idx[maybe]) + np.asarray(key, np.int64) * _S
+            near = (((cells + 0.5) * self.voxel - c) ** 2).sum(1) <= radius * radius
+            if near.any():
+                out.append(cells[near])
+        return np.concatenate(out) if out else np.zeros((0, 3), np.int64)
+
+    def gap_filter(
+        self, reach: int = 3
+    ) -> Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
+        """An ``insert_filter`` for a camera that may only fill gaps: a
+        sample goes in where its cell already exists, or where no shown cell
+        lies within ``reach`` cells of it along any axis. A surface the scene
+        already holds is not given a second copy a few centimetres off."""
+        steps = [
+            np.array(o, np.int64) * k
+            for k in range(1, int(reach) + 1)
+            for o in (
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            )
+        ]
+
+        def allow(vx: np.ndarray, vy: np.ndarray, vz: np.ndarray) -> np.ndarray:
+            cells = np.stack([vx, vy, vz], axis=1)
+            keys = _cell_key(cells)
+            uniq, first, inverse = np.unique(
+                keys, return_index=True, return_inverse=True
+            )
+            cells = cells[first]
+            state, _seen = self.lookup(cells)
+            ok = state >= 0
+            free = np.flatnonzero(~ok)
+            if free.size:
+                crowded = np.zeros(free.size, bool)
+                for step in steps:
+                    todo = np.flatnonzero(~crowded)
+                    if not todo.size:
+                        break
+                    near, _s = self.lookup(cells[free[todo]] + step)
+                    crowded[todo[near == 1]] = True
+                ok[free[~crowded]] = True
+            return ok[inverse]
+
+        return allow
 
     # -- picking -----------------------------------------------------------------
 

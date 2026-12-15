@@ -62,6 +62,16 @@ def test_the_anchor_smooths_and_restarts_when_the_lift_moves() -> None:
     assert anchor.active
     fixed = _apply(anchor.matrix(CAM_XY), _floor(-0.09))
     assert abs(float(np.median(fixed[:, 2]))) < 0.03
-    # The lift moved: start again.
+    # The lift moved, with no floor in view: the correction stays as it
+    # was (dropping it would move the camera 9 cm for those frames) ...
+    before = anchor.offset
     anchor.update(np.zeros((0, 3)), CAM_XY, lift=0.5)
+    assert anchor.active and anchor.offset == before
+    fixed = _apply(anchor.matrix(CAM_XY), _floor(-0.09))
+    assert abs(float(np.median(fixed[:, 2]))) < 0.03
+    # ... and the first fit at the new height replaces it.
+    assert anchor.update(_floor(-0.05, seed=50), CAM_XY, lift=0.5)
+    assert anchor.offset == pytest.approx(0.05, abs=0.005)
+    anchor.reset()
     assert not anchor.active
+    np.testing.assert_allclose(anchor.matrix(CAM_XY), np.eye(4))

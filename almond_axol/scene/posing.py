@@ -40,6 +40,7 @@ The simulator, which renders from those frames, passes them explicitly.
 from __future__ import annotations
 
 import logging
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,6 +99,11 @@ def _grip(q: np.ndarray | None) -> float | None:
 # (m): covers the fingers, cables and the stereo edge noise around the arm,
 # which neural depth smears several centimetres out from its outline.
 MASK_MARGIN_M = 0.06
+# A depth sample this far from the robot's shapes (m) shows a thing in the
+# room, not the robot: past the mask's band and the smear the depth leaves
+# around the arm's outline. Cells such samples fill count as proven
+# (:data:`~almond_axol.scene.voxels.PROVEN`).
+ROBOT_AWAY_M = 0.12
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +179,9 @@ class RobotPoser:
         """Where the torso really is over the base: a 4x4 in the base frame
         applied to the pose of every link on the torso (None: as the URDF
         and the lift put it). Set by the scene's floor fit."""
+        # The shapes' poses at the last few joint states (shape_poses).
+        self._shape_poses: dict[tuple, list[np.ndarray]] = {}
+        self._shape_lock = threading.Lock()
 
     @classmethod
     def from_urdf(cls, path: Path | str) -> RobotPoser:
@@ -289,6 +298,46 @@ class RobotPoser:
                 out.add(link)
         return frozenset(out)
 
+    def shape_poses(
+        self,
+        q_left: np.ndarray | None,
+        q_right: np.ndarray | None,
+        lift_raised: float | None,
+        fix: Any = CURRENT_FIX,
+    ) -> list[np.ndarray]:
+        """``T_base_shape`` of every collision shape at these joints (with
+        :attr:`body_fix`, or the copy of it ``fix``). The last few answers
+        are kept: one frame's mask, its wider mask and its carve guard all
+        ask for the same joints."""
+        if fix is CURRENT_FIX:
+            fix = self.body_fix
+        key = (
+            None if q_left is None else np.asarray(q_left, np.float64).tobytes(),
+            None if q_right is None else np.asarray(q_right, np.float64).tobytes(),
+            None if lift_raised is None else float(lift_raised),
+            None if fix is None else np.asarray(fix, np.float64).tobytes(),
+        )
+        held = self._shape_poses.get(key)
+        if held is not None:
+            return held
+        q = self.q(q_left, q_right, lift_raised)
+        links: dict[str, np.ndarray] = {}
+        out = []
+        for shape in self.shapes:
+            T_base_link = links.get(shape.link)
+            if T_base_link is None:
+                T_base_link = self.fixed(
+                    shape.link, self.chain.relative(shape.link, self.base, q), fix
+                )
+                links[shape.link] = T_base_link
+            out.append(T_base_link @ shape.T_link_shape)
+        # Camera threads and the fusion thread share this.
+        with self._shape_lock:
+            if len(self._shape_poses) >= 8:
+                self._shape_poses.pop(next(iter(self._shape_poses)), None)
+            self._shape_poses[key] = out
+        return out
+
     def robot_mask(
         self,
         depth: np.ndarray,
@@ -301,7 +350,8 @@ class RobotPoser:
         margin: float = MASK_MARGIN_M,
         step: int = 1,
         fix: Any = CURRENT_FIX,
-    ) -> np.ndarray:
+        wide: float | None = None,
+    ) -> Any:
         """Pixels of ``depth`` that land on the robot itself (arms, body).
         ``T_base_cam`` is the camera's pose as :meth:`base_from` gives it
         (with :attr:`body_fix`, like the links it is tested against);
@@ -310,7 +360,9 @@ class RobotPoser:
 
         Each valid pixel is lifted to 3D in the camera frame and tested
         against the collision shapes posed at these joints, grown by
-        ``margin``. Returns a bool array shaped like ``depth``.
+        ``margin``. Returns a bool array shaped like ``depth``. With
+        ``wide`` (a larger margin), returns ``(mask, wide_mask)`` from the
+        one pass: the second marks the pixels within ``wide`` of the robot.
 
         Only the pixels inside each shape's bounding sphere, projected into
         the image and limited to the sphere's depth band, are lifted. With
@@ -321,9 +373,9 @@ class RobotPoser:
         ``margin``.
         """
         h, w = depth.shape
-        mask = np.zeros((h, w), dtype=bool)
         if not self.shapes:
-            return mask
+            mask = np.zeros((h, w), dtype=bool)
+            return mask if wide is None else (mask, mask.copy())
         step = max(1, int(step))
         d = np.asarray(depth, np.float32)[::step, ::step]
         sh, sw = d.shape
@@ -332,25 +384,18 @@ class RobotPoser:
         fx, fy, cx, cy = fx / step, fy / step, cx / step, cy / step
         rx = ((np.arange(sw) - cx) / fx).astype(np.float32)
         ry = ((np.arange(sh) - cy) / fy).astype(np.float32)
-        q = self.q(q_left, q_right, lift_raised)
         T_cam_base = np.linalg.inv(np.asarray(T_base_cam, float))
-        if fix is CURRENT_FIX:
-            fix = self.body_fix
-        link_poses: dict[str, np.ndarray] = {}
+        poses = self.shape_poses(q_left, q_right, lift_raised, fix)
+        reach = margin if wide is None else max(margin, wide)
         small = np.zeros((sh, sw), dtype=bool)
-        for shape in self.shapes:
-            T_base_link = link_poses.get(shape.link)
-            if T_base_link is None:
-                T_base_link = self.fixed(
-                    shape.link, self.chain.relative(shape.link, self.base, q), fix
-                )
-                link_poses[shape.link] = T_base_link
-            T_cam_shape = T_cam_base @ T_base_link @ shape.T_link_shape
+        near = np.zeros((sh, sw), dtype=bool) if wide is not None else None
+        for shape, T_base_shape in zip(self.shapes, poses, strict=True):
+            T_cam_shape = T_cam_base @ T_base_shape
             # A sphere around the shape bounds the points that can hit it.
             if shape.kind == "box":
-                radius = float(np.linalg.norm(shape.half)) + margin
+                radius = float(np.linalg.norm(shape.half)) + reach
             else:
-                radius = float(shape.half[0] + shape.half[1]) + margin
+                radius = float(shape.half[0] + shape.half[1]) + reach
             c = T_cam_shape[:3, 3]
             box = _sphere_box(c, radius, fx, fy, cx, cy, sw, sh)
             if box is None:
@@ -371,17 +416,14 @@ class RobotPoser:
             pz = T[2, 0] * x + T[2, 1] * y + T[2, 2] * zz + T[2, 3]
             inside = _inside(shape, px, py, pz, margin)
             small[vv[inside] + v0, uu[inside] + u0] = True
-        if step == 1:
-            return small & (d > 0)
-        grown = small.copy()
-        grown[1:] |= small[:-1]
-        grown[:-1] |= small[1:]
-        rows = grown.copy()
-        grown[:, 1:] |= rows[:, :-1]
-        grown[:, :-1] |= rows[:, 1:]
-        big = np.repeat(np.repeat(grown, step, axis=0), step, axis=1)[:h, :w]
-        mask[: big.shape[0], : big.shape[1]] = big
-        return mask & (np.asarray(depth) > 0)
+            if near is not None:
+                inside = _inside(shape, px, py, pz, wide)
+                near[vv[inside] + v0, uu[inside] + u0] = True
+        valid = np.asarray(depth) > 0
+        mask = _full_size(small, step, h, w) & valid
+        if near is None:
+            return mask
+        return mask, _full_size(near, step, h, w) & valid
 
     def points_on_robot(
         self,
@@ -399,16 +441,8 @@ class RobotPoser:
         out = np.zeros(len(pts), dtype=bool)
         if not len(pts) or not self.shapes:
             return out
-        q = self.q(q_left, q_right, lift_raised)
-        link_poses: dict[str, np.ndarray] = {}
-        for shape in self.shapes:
-            T_base_link = link_poses.get(shape.link)
-            if T_base_link is None:
-                T_base_link = self.fixed(
-                    shape.link, self.chain.relative(shape.link, self.base, q)
-                )
-                link_poses[shape.link] = T_base_link
-            T = T_base_link @ shape.T_link_shape
+        poses = self.shape_poses(q_left, q_right, lift_raised)
+        for shape, T in zip(self.shapes, poses, strict=True):
             if shape.kind == "box":
                 radius = float(np.linalg.norm(shape.half)) + margin
             else:
@@ -422,6 +456,47 @@ class RobotPoser:
             inside = _inside(shape, local[:, 0], local[:, 1], local[:, 2], margin)
             out[idx[inside]] = True
         return out
+
+    def spheres(
+        self,
+        q_left: np.ndarray | None,
+        q_right: np.ndarray | None,
+        lift_raised: float | None,
+        *,
+        raw: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The collision shapes at these joints as spheres: ``(centres (n, 3)
+        in the base frame, radii (n,))``, for the simulator to draw the robot
+        in a camera's depth. A capsule is a row of spheres along its axis, a
+        box a grid of spheres as thick as its thinnest side. ``raw``: as the
+        URDF and the lift put the links (without :attr:`body_fix`)."""
+        q = self.q(q_left, q_right, lift_raised)
+        centres: list[np.ndarray] = []
+        radii: list[np.ndarray] = []
+        for shape in self.shapes:
+            T = self.chain.relative(shape.link, self.base, q)
+            if not raw:
+                T = self.fixed(shape.link, T)
+            T = T @ shape.T_link_shape
+            if shape.kind == "box":
+                r = float(max(np.min(shape.half), 0.01))
+                axes = [
+                    np.linspace(-(h - r), h - r, max(1, int(np.ceil(h / r))))
+                    if h > r
+                    else np.zeros(1)
+                    for h in (float(v) for v in shape.half)
+                ]
+                local = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
+            else:
+                r, half = float(shape.half[0]), float(shape.half[1])
+                n = max(2, int(np.ceil(2 * half / max(r / 2, 0.005))) + 1)
+                local = np.zeros((n, 3))
+                local[:, 2] = np.linspace(-half, half, n)
+            centres.append(local @ T[:3, :3].T + T[:3, 3])
+            radii.append(np.full(len(local), r))
+        if not centres:
+            return np.zeros((0, 3)), np.zeros(0)
+        return np.concatenate(centres), np.concatenate(radii)
 
     def is_static(self, link: str) -> bool:
         """Whether ``link`` never moves relative to the base (no moving joint
@@ -526,6 +601,23 @@ def pose_frame(
     if speed[0] > MAX_SPEED_MPS or speed[1] > MAX_SPEED_RADPS:
         return FramePose("moving", base_source=source, speed=speed)
     return FramePose("ok", poses[1], source, speed)
+
+
+def _full_size(small: np.ndarray, step: int, h: int, w: int) -> np.ndarray:
+    """A mask made on every ``step``-th pixel as a full ``(h, w)`` one: each
+    tested pixel covers its block, grown by one block all round."""
+    if step == 1:
+        return small
+    grown = small.copy()
+    grown[1:] |= small[:-1]
+    grown[:-1] |= small[1:]
+    rows = grown.copy()
+    grown[:, 1:] |= rows[:, :-1]
+    grown[:, :-1] |= rows[:, 1:]
+    big = np.repeat(np.repeat(grown, step, axis=0), step, axis=1)[:h, :w]
+    out = np.zeros((h, w), dtype=bool)
+    out[: big.shape[0], : big.shape[1]] = big
+    return out
 
 
 def _inside(

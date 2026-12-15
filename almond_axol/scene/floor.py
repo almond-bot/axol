@@ -34,7 +34,10 @@ followed it would tilt the whole view a little every frame. It is kept while
 the floor is out of view. It is only trusted inside ``MAX_OFFSET_M`` and
 ``MAX_TILT_DEG``: past that the plane is something else (a low table, a
 ramp), and the frame is fused uncorrected. A lift move larger than
-``LIFT_RESET`` restarts the fit.
+``LIFT_RESET`` restarts the fit: the next fit replaces the correction instead
+of nudging it. Until that fit comes the correction stays as it was. Dropping
+it would move the camera by the whole correction for those frames, and they
+would fuse the table a few centimetres off and carve what was there.
 """
 
 from __future__ import annotations
@@ -176,19 +179,27 @@ class FloorAnchor:
         """Running tilt correction: the plane normal's ``x, y`` (rad, small)."""
         self.fits = 0
         self.lift: float | None = None
+        self._held = False
 
     @property
     def active(self) -> bool:
-        return self.fits > 0
+        return self.fits > 0 or self._held
 
     def reset(self) -> None:
         self.offset = 0.0
         self.tilt = np.zeros(2)
         self.fits = 0
+        self._held = False
+
+    def restart(self) -> None:
+        """Start the fit again, keeping the correction until the next fit
+        replaces it (the lift moved)."""
+        self._held = self.active
+        self.fits = 0
 
     def matrix(self, cam_xy: np.ndarray) -> np.ndarray:
         """The current correction as a 4x4 (identity before the first fit)."""
-        if not self.fits:
+        if not self.active:
             return np.eye(4)
         nx, ny = self.tilt
         n = np.array([nx, ny, 1.0])
@@ -208,7 +219,7 @@ class FloorAnchor:
         """
         if lift is not None:
             if self.lift is not None and abs(lift - self.lift) > LIFT_RESET:
-                self.reset()
+                self.restart()
             self.lift = lift
         fit = fit_floor(points_base, cam_xy)
         if fit is None:

@@ -65,6 +65,10 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
     Which cells of a box the cameras have seen: free, a surface, or unknown
     (:mod:`almond_axol.scene.coverage`), for the arm-camera scan. Blocks for
     a worker round trip.
+``unproven(centre, radius, timeout=1.0) -> ndarray | None``
+    The shown cells near a point that were never seen with the robot away
+    from them: what may be the robot's own outline rather than a thing in
+    the room. Blocks for a worker round trip.
 ``reset() -> None``
     Clear the scene and bump its epoch (a clear message follows). Once it
     returns, ``take_updates`` returns nothing fused before the reset.
@@ -100,6 +104,13 @@ It implements the ``SceneWorker`` protocol of :mod:`almond_axol.serve.scene_link
 The scene frame is the lidar map's frame when the base pose comes from the
 lidar (``frame: "map"``), else the base's odometry or fixed frame
 (``frame: "base"``). A new map epoch from the base samples clears the scene.
+
+What the robot hides stays. The robot's own arms and body are cut out of
+every depth map, with a band around them (:data:`~almond_axol.scene.posing.MASK_MARGIN_M`).
+Nothing is carved through those pixels, and a proven cell inside the band
+keeps its state, so a box the arm reaches over is still in the scene when
+the arm leaves. It goes when a camera sees that space empty with nothing in
+the way. A real wrist camera never carves (:data:`REAL_WRISTS_CARVE`).
 
 Rules the engine applies per frame (plan section 2.4): only ``depth-shm``
 (the ZED SDK's neural depth, :mod:`almond_axol.scene.sdk_depth`) and ``sim``
@@ -171,6 +182,8 @@ from .live import frame_setup as live_frame_setup
 from .live import message_kind as live_kind
 from .posing import (
     HEAD_SLOT,
+    MASK_MARGIN_M,
+    ROBOT_AWAY_M,
     SIM_WRIST_LINKS,
     STALE_S,
     STEADY_MPS,
@@ -188,11 +201,21 @@ from .views import MAX_VIEWS, ViewKeeper
 from .voxels import ChunkedScene
 
 # Whether a real wrist camera's depth goes into the fused scene (else only
-# to the live view and the point clouds). Each fused frame carves the cells
-# in front of it, so a wrist camera placed wrongly erases real surfaces (a
-# table) the arm plans around: turn this off if a wrist camera's frame is in
-# doubt. Simulated wrists (exact poses) always fuse.
+# to the live view and the point clouds). Simulated wrists (exact poses)
+# always fuse.
 FUSE_REAL_WRISTS = True
+# Whether a real wrist camera's depth also carves: frees the cells in front
+# of what it sees. A wrist camera is placed through seven arm joints, and its
+# depth lands 2 to 3 cm and 5 to 7 degrees off the robot's own body, more
+# than the 3 cm carve margin at arm's length. Carving with it frees a table
+# top or a thin box wall that is really there. Off, a real wrist camera only
+# fills gaps: it adds cells where the scene holds none nearby (the inside of
+# a box, what the arm hides from the head camera), and never frees one.
+REAL_WRISTS_CARVE = False
+# How far a camera that only fills gaps reaches (m): 7 degrees off is 6 cm
+# at this range, as far as the gap rule looks for a surface the scene
+# already holds (:meth:`~almond_axol.scene.voxels.ChunkedScene.gap_filter`).
+WRIST_FILL_RANGE_M = 0.5
 
 
 def fuses_into_scene(spec: DepthSourceSpec) -> bool:
@@ -200,6 +223,12 @@ def fuses_into_scene(spec: DepthSourceSpec) -> bool:
     :data:`FUSE_REAL_WRISTS`); every camera still feeds the live view and
     the point clouds."""
     return spec.kind == "sim" or spec.slot == HEAD_SLOT or FUSE_REAL_WRISTS
+
+
+def carves_scene(spec: DepthSourceSpec) -> bool:
+    """Whether ``spec``'s depth frees cells it sees past, or only fills gaps
+    (see :data:`REAL_WRISTS_CARVE`)."""
+    return spec.kind == "sim" or spec.slot == HEAD_SLOT or REAL_WRISTS_CARVE
 
 
 _logger = logging.getLogger(__name__)
@@ -369,6 +398,9 @@ class _Pending:
     masked: np.ndarray | None = None
     """``frame.depth`` with the robot cut out, when already worked out with
     the joints at the frame's time (the live view did it)."""
+    away: Any = None
+    """With ``masked``: the pixels that show something well away from the
+    robot (:meth:`SceneEngine._mask_robot_base`)."""
 
 
 def _is_nano(spec: DepthSourceSpec) -> bool:
@@ -480,6 +512,9 @@ class SceneEngine:
         self._last_live_ms = 0.0
         # Depth pixels cut out because they landed on the robot.
         self.masked_px = 0
+        # Per frame (slot, t): its pixels well away from the robot, from
+        # _mask_robot_base until the frame's caller takes them.
+        self._aways: dict[tuple[str, float], np.ndarray] = {}
         # Depth pixels cut out because they landed below the fitted floor.
         self.floor_dropped_px = 0
         if self.options.autosave:
@@ -686,7 +721,9 @@ class SceneEngine:
             return 0
         item, T_world_cam = ready
         start = time.perf_counter()
-        fused = self._fuse(cam, item.frame, T_world_cam, now, masked=item.masked)
+        fused = self._fuse(
+            cam, item.frame, T_world_cam, now, masked=item.masked, away=item.away
+        )
         self._last_step_ms = (time.perf_counter() - start) * 1e3
         return fused
 
@@ -708,12 +745,13 @@ class SceneEngine:
         start = time.perf_counter()
         frame = self._sdk_for(cam).frame(cam.slot, t, depth, rgb, cam.sdk_K)
         masked = self._publish_live(cam, frame, now)
+        away = self._aways.pop((frame.slot, frame.t), None)
         self._last_live_ms = cam.read_ms + (time.perf_counter() - start) * 1e3
         if fuse:
             # Count the slot from where it was due, so a 15 Hz camera fuses
             # two frames in three (10 Hz), not every other one.
             cam.queued_t = max(cam.queued_t + gap, t - gap)
-            cam.queue.append(_Pending(frame, masked))
+            cam.queue.append(_Pending(frame, masked, away))
 
     def _wants_live(self, cam: _Cam, t: float) -> bool:
         """Whether a map captured at ``t`` goes to the live view or the
@@ -880,8 +918,30 @@ class SceneEngine:
         # A simulated camera is where the URDF puts it (the verdict's pose):
         # the floor fit's correction is the engine's estimate, not the
         # simulator's truth.
-        frame = cam.sim.frame(t, verdict[1])
+        if cam.sim.options.robot:
+            frame = cam.sim.frame(t, verdict[1], robot=self._robot_spheres(t))
+        else:
+            frame = cam.sim.frame(t, verdict[1])
         return self._fuse(cam, frame, verdict[1], now)
+
+    def _robot_spheres(self, t: float) -> tuple[np.ndarray, np.ndarray] | None:
+        """The robot's shapes at ``t`` as spheres in the scene frame, for a
+        simulated camera to draw (as the URDF and the lift put them)."""
+        if not self.poser.shapes:
+            return None
+        _js, joints = self.history.joints_at(t)
+        if joints is None:
+            joints = self.history.latest_joints()
+        _bs, base = self.history.base_at(t)
+        centres, radii = self.poser.spheres(
+            joints.q_left if joints is not None else None,
+            joints.q_right if joints is not None else None,
+            joints.lift_raised if joints is not None else None,
+        )
+        if base is not None:
+            T = base.T_world_base
+            centres = centres @ T[:3, :3].T + T[:3, 3]
+        return centres, radii
 
     def _read_depth(self, cam: _Cam) -> tuple[np.ndarray, np.ndarray, float] | None:
         """``(depth, rgb, t)``: the camera's newest ZED SDK depth map."""
@@ -975,15 +1035,19 @@ class SceneEngine:
         T_world_cam: np.ndarray,
         now: float,
         masked: np.ndarray | None = None,
+        away: Any = None,
     ) -> int:
         start = time.perf_counter()
         T_world_cam, T_base_cam, fix, guard = self._place(cam, frame, T_world_cam)
+        _status, joints = self.history.joints_at(frame.t)
+        if joints is None:
+            joints = self.history.latest_joints()
         depth = masked
-        if depth is None:
-            _status, joints = self.history.joints_at(frame.t)
-            if joints is None:
-                joints = self.history.latest_joints()
+        if depth is None or away is None:
             depth = self._mask_robot_base(frame, T_base_cam, joints, fix)
+            away = self._aways.pop((frame.slot, frame.t), True)
+        # The pixels the robot itself covers: nothing is carved through them.
+        on_robot = None if depth is frame.depth else (frame.depth > 0) & (depth <= 0)
         if guard is not None:
             dropped = int(np.count_nonzero(guard))
             if dropped:
@@ -1021,6 +1085,8 @@ class SceneEngine:
             cam.K = frame.K
             cam.dims = (frame.w, frame.h)
             return 1
+        carves = carves_scene(cam.spec)
+        keep = self._keeper(T_world_cam, T_base_cam, joints) if carves else None
         self.scene.integrate(
             depth,
             frame.rgb,
@@ -1028,22 +1094,34 @@ class SceneEngine:
             T_world_cam,
             frame.t - self.t0,
             min_range=cam.min_range,
-            max_range=cam.fuse_range,
+            max_range=cam.fuse_range
+            if carves
+            else min(cam.fuse_range, WRIST_FILL_RANGE_M),
+            carve=carves,
+            blocked=on_robot,
+            keep=keep,
+            # A camera that only fills gaps proves nothing: its cells are
+            # centimetres off.
+            away=away if carves else False,
+            insert_filter=None if carves else self.scene.gap_filter(),
         )
         if self.fine is not None:
             fine_start = time.perf_counter()
             self.fine.update_zone(
                 self._grippers_at(frame.t), self._zone_camera(cam, frame.t, T_world_cam)
             )
-            self.fine.integrate(
-                depth,
-                frame.rgb,
-                frame.K,
-                T_world_cam,
-                frame.t - self.t0,
-                min_range=cam.min_range,
-                max_range=cam.fuse_range,
-            )
+            if carves:
+                # 1 cm cells from a camera placed 2 cm off say nothing.
+                self.fine.integrate(
+                    depth,
+                    frame.rgb,
+                    frame.K,
+                    T_world_cam,
+                    frame.t - self.t0,
+                    min_range=cam.min_range,
+                    max_range=cam.fuse_range,
+                    blocked=on_robot,
+                )
             self.fine.review(self.scene)
             self._last_fine_ms = (time.perf_counter() - fine_start) * 1e3
         if self.coverage is not None and frame.t - cam.coverage_t >= OBSERVE_EVERY_S:
@@ -1070,6 +1148,32 @@ class SceneEngine:
         self._frames += 1
         self._collect()
         return 1
+
+    def _keeper(
+        self,
+        T_world_cam: np.ndarray,
+        T_base_cam: np.ndarray,
+        joints: JointState | None,
+    ) -> Callable[[np.ndarray], np.ndarray] | None:
+        """Which scene points lie in the band around the robot that its mask
+        cuts out of the depth (:data:`MASK_MARGIN_M`): a proven cell there
+        keeps its state, since no camera can tell whether it is still full."""
+        if not self.poser.shapes:
+            return None
+        T_base_world = np.asarray(T_base_cam, float) @ np.linalg.inv(
+            np.asarray(T_world_cam, float)
+        )
+        q_left = joints.q_left if joints is not None else None
+        q_right = joints.q_right if joints is not None else None
+        lift = joints.lift_raised if joints is not None else None
+
+        def keep(points: np.ndarray) -> np.ndarray:
+            in_base = points @ T_base_world[:3, :3].T + T_base_world[:3, 3]
+            return self.poser.points_on_robot(
+                in_base, q_left, q_right, lift, margin=MASK_MARGIN_M
+            )
+
+        return keep
 
     def _grippers_at(self, t: float) -> list[np.ndarray]:
         """The grippers' positions in the scene frame at ``t``."""
@@ -1108,7 +1212,7 @@ class SceneEngine:
         """
         if not self.poser.shapes:
             return frame.depth
-        mask = self.poser.robot_mask(
+        mask, near = self.poser.robot_mask(
             frame.depth,
             frame.K,
             T_base_cam,
@@ -1117,7 +1221,13 @@ class SceneEngine:
             joints.lift_raised if joints is not None else None,
             step=max(1, frame.w // MASK_GRID_W),
             fix=fix,
+            wide=ROBOT_AWAY_M,
         )
+        # The pixels that show something well away from the robot, for the
+        # caller to take (the cells they fill are things in the room).
+        if len(self._aways) > 64:
+            self._aways.clear()
+        self._aways[(frame.slot, frame.t)] = ~near
         n = int(np.count_nonzero(mask))
         if not n:
             return frame.depth
@@ -1204,6 +1314,12 @@ class SceneEngine:
             if behind > self.scene.voxel:
                 return hit
         return fine
+
+    @_scene_locked
+    def unproven(self, centre: Any, radius: float) -> np.ndarray:
+        """The shown cells near ``centre`` (scene frame) never seen with the
+        robot away from them (:meth:`ChunkedScene.unproven`)."""
+        return self.scene.unproven(np.asarray(centre, float), float(radius))
 
     def _stalled(self, cam: _Cam, now: float) -> bool:
         """A depth camera that gave no fresh map for ``CAMERA_STALL_S``.
@@ -1703,6 +1819,9 @@ def _apply(
     elif kind == "view-coverage":
         seq, points = msg[1:]
         reply(("reply", seq, engine.view_coverage(points)))
+    elif kind == "unproven":
+        seq, centre, radius = msg[1:]
+        reply(("reply", seq, engine.unproven(centre, radius)))
     elif kind == "save":
         seq, path = msg[1:]
         try:
@@ -2029,6 +2148,17 @@ class SceneWorkerHandle:
         timeout. Blocks for a worker round trip."""
         T = np.asarray(T_scene_box, float).reshape(4, 4)
         return self._request("coverage", T, tuple(shape), float(cell), timeout=timeout)
+
+    def unproven(
+        self, centre: Any, radius: float, timeout: float = 1.0
+    ) -> np.ndarray | None:
+        """The shown cells within ``radius`` of ``centre`` (scene frame)
+        that were never seen with the robot away from them, as ``(n, 3)``
+        cell coordinates (see :meth:`ChunkedScene.unproven`): what may be
+        the robot's own outline. None on a timeout. Blocks for a round trip."""
+        c = np.asarray(centre, float).reshape(3)
+        out = self._request("unproven", c, float(radius), timeout=timeout)
+        return None if out is None else np.asarray(out, np.int64).reshape(-1, 3)
 
     def reset(self) -> None:
         """Clear the scene. Once this returns, :meth:`take_updates` gives
