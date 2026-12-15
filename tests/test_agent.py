@@ -654,6 +654,8 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
         "reach_point",
         "move_gripper", "set_gripper", "set_lift", "go_to_rest", "navigate",
         "move_base", "face_point", "see_map",
+        "remember", "recall", "forget", "past_attempts", "save_skill",
+        "list_skills", "use_skill",
     ]  # fmt: skip
     assert tool_label("set_lift", {"percent": 40}) == "Moving the lift to 40%"
     assert (

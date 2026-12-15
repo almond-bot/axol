@@ -18,6 +18,36 @@ const fake = vi.hoisted(() => ({
     effort: "high",
     ...change,
   })),
+  memory: {
+    notes: [
+      {
+        id: 1,
+        topic: "black box",
+        text: "Line up first.",
+        author: "agent",
+        created: "2026-12-15T02:00:00Z",
+      },
+    ],
+    skills: [
+      {
+        slug: "box-pick",
+        name: "Box pick",
+        description: "Picking the black box.",
+        status: "draft",
+        approved: null,
+        draft: "1. Line up on one wall.",
+        draftDescription: "Picking the black box.",
+        created: null,
+        updated: null,
+        author: "agent",
+      },
+    ],
+  } as import("@/lib/agent").AgentMemory,
+  loadMemory: vi.fn(),
+  addNote: vi.fn(async (topic: string, text: string) => ({ id: 2, topic, text })),
+  deleteNote: vi.fn(async (id: number) => ({ deleted: id })),
+  approveSkill: vi.fn(async (slug: string) => ({ slug })),
+  deleteSkill: vi.fn(async (slug: string) => ({ deleted: slug })),
 }))
 
 vi.mock("@/lib/agent", async (importOriginal) => {
@@ -38,6 +68,11 @@ vi.mock("@/lib/agent", async (importOriginal) => {
     saveAgentKey: fake.saveKey,
     forgetAgentKey: fake.forgetKey,
     saveAgentSettings: fake.saveSettings,
+    loadAgentMemory: fake.loadMemory,
+    addAgentNote: fake.addNote,
+    deleteAgentNote: fake.deleteNote,
+    approveAgentSkill: fake.approveSkill,
+    deleteAgentSkill: fake.deleteSkill,
   }
 })
 
@@ -177,6 +212,54 @@ describe("AgentPanel", () => {
     })
     expect(fake.saveSettings).toHaveBeenLastCalledWith({ effort: "xhigh" })
     expect(container.textContent).toContain("Applies from your next message.")
+  })
+
+  it("shows the agent's notes and skills, and the operator changes them", async () => {
+    fake.loadMemory.mockReset()
+    fake.loadMemory.mockImplementation(async () => fake.memory)
+    await render({})
+    await act(async () => button("Memory")?.click())
+    expect(fake.loadMemory).toHaveBeenCalledTimes(1)
+    expect(container.querySelector("textarea[aria-label='Message']")).toBeNull()
+    const skill = container.querySelector('[data-testid="agent-skill"]') as HTMLElement
+    expect(skill.textContent).toContain("Box pick")
+    expect(skill.textContent).toContain("Draft")
+    expect(skill.textContent).toContain("1. Line up on one wall.")
+    const note = container.querySelector('[data-testid="agent-note"]') as HTMLElement
+    expect(note.textContent).toContain("black box")
+    expect(note.textContent).toContain("Line up first.")
+
+    await act(async () => button("Approve skill")?.click())
+    expect(fake.approveSkill).toHaveBeenCalledWith("box-pick")
+    expect(fake.loadMemory).toHaveBeenCalledTimes(2)
+    // Deleting a skill asks once more.
+    await act(async () => button("Delete skill")?.click())
+    expect(fake.deleteSkill).not.toHaveBeenCalled()
+    await act(async () => button("Confirm delete")?.click())
+    expect(fake.deleteSkill).toHaveBeenCalledWith("box-pick")
+
+    await act(async () => button("Delete note")?.click())
+    expect(fake.deleteNote).toHaveBeenCalledWith(1)
+
+    const topic = container.querySelector("input[aria-label='Note topic']") as HTMLInputElement
+    const text = container.querySelector("textarea[aria-label='Note text']") as HTMLTextAreaElement
+    expect(button("Add note")?.disabled).toBe(true)
+    await act(async () => type(topic, "glasses"))
+    await act(async () => type(text, "Close across the folded arms."))
+    await act(async () => button("Add note")?.click())
+    expect(fake.addNote).toHaveBeenCalledWith("glasses", "Close across the folded arms.")
+    expect(topic.value).toBe("")
+
+    await act(async () => button("Back to chat")?.click())
+    expect(container.querySelector("textarea[aria-label='Message']")).toBeTruthy()
+  })
+
+  it("says when the memory can't be read", async () => {
+    fake.loadMemory.mockReset()
+    fake.loadMemory.mockRejectedValue(new Error("Request failed (500)"))
+    await render({})
+    await act(async () => button("Memory")?.click())
+    expect(container.textContent).toContain("Request failed (500)")
   })
 
   it("hides the settings until the robot sends them", async () => {

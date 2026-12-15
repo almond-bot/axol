@@ -148,12 +148,29 @@ Visual servoing uses Meta's SAM 3 camera model. Without it, a pick goes in along
    - On other compute, add the `sam3` extra to the robot's install. See [Optional extras](/advanced/development-install#optional-extras). SAM 3 then runs on the CPU, which is too slow to follow an object well.
 3. On the robot, run `sudo /opt/axol/uv/tools/almond-axol/bin/hf auth login` and paste a Hugging Face access token.
 
+## Memory and skills
+
+The agent keeps what it learns between tasks. Press the **Memory** button at the top of the chat window to see it.
+
+- **Notes** are short lessons under a topic, such as an object or a place. The agent writes a note when it finds something out the hard way, for example how to grasp an object. Every new chat starts with the notes.
+- **Skills** are the steps of a task that worked. The agent saves a skill as a draft. It uses a skill only after you press **Approve skill**.
+
+On the **Memory** view you can:
+
+- Read the steps of each skill, then approve or delete it.
+- Delete a note that is wrong.
+- Add a note of your own, such as "The glasses case is on the left of the desk." The agent can't delete your notes.
+
+When the agent changes an approved skill, the change waits as a **New draft**. The agent follows the approved steps until you approve the new draft.
+
+Before a task, the agent also looks at its earlier tries at the same task and how they ended.
+
 ## Stop the agent
 
 - Press **Stop** in the chat window. The agent stops, and the arms, lift and base stop.
 - Press `Esc` or **Stop motion** to stop the robot. The agent sees that the move stopped.
 
-Press **New chat** to clear the chat and start again. Claude doesn't remember the earlier chat.
+Press **New chat** to clear the chat and start again. Claude doesn't remember the earlier chat, but it keeps its notes and skills.
 
 ## Troubleshooting
 

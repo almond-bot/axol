@@ -9,6 +9,10 @@
  * and the model and effort with the choices for them); the page sends
  * `send`, `stop` and `reset`. A new model or effort is saved with
  * `PUT /api/agent/settings` and applies from the next message.
+ *
+ * The agent's memory (its notes and skills) is read with
+ * `GET /api/agent/memory`; the operator adds and deletes notes and approves
+ * or deletes skills (`/api/agent/notes`, `/api/agent/skills/{slug}`).
  */
 import { apiUrl, wsBaseUrl } from "@/lib/supervisor"
 
@@ -130,6 +134,58 @@ export const saveAgentSettings = (change: Partial<AgentSettings>) =>
   })
 
 export const forgetAgentKey = () => request<AgentKeyStatus>("/api/agent/key", { method: "DELETE" })
+
+/** A lesson the agent keeps between tasks, under a topic (an object, a place or a task). */
+export interface AgentNote {
+  id: number
+  topic: string
+  text: string
+  author: "agent" | "operator"
+  created: string
+}
+
+/**
+ * A procedure the agent wrote down after a task that worked. `draft` waits
+ * for the operator: a new skill, or a new version of an approved one
+ * (`revised`).
+ */
+export interface AgentSkill {
+  slug: string
+  name: string
+  description: string
+  status: "draft" | "approved" | "revised"
+  approved: string | null
+  draft: string | null
+  draftDescription: string | null
+  created: string | null
+  updated: string | null
+  author: string | null
+}
+
+export interface AgentMemory {
+  notes: AgentNote[]
+  skills: AgentSkill[]
+}
+
+export const loadAgentMemory = () => request<AgentMemory>("/api/agent/memory")
+
+export const addAgentNote = (topic: string, text: string) =>
+  request<AgentNote>("/api/agent/notes", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic, text }),
+  })
+
+export const deleteAgentNote = (id: number) =>
+  request<{ deleted: number }>(`/api/agent/notes/${id}`, { method: "DELETE" })
+
+export const approveAgentSkill = (slug: string) =>
+  request<AgentSkill>(`/api/agent/skills/${encodeURIComponent(slug)}/approve`, { method: "POST" })
+
+export const deleteAgentSkill = (slug: string) =>
+  request<{ deleted: string }>(`/api/agent/skills/${encodeURIComponent(slug)}`, {
+    method: "DELETE",
+  })
 
 /** How long to wait before connecting again after the socket drops (ms). */
 export const AGENT_RETRY_MS = 1500

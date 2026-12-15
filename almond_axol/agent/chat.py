@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
+from .memory import AgentMemory, MemoryProblem
 from .robot import AgentError, RobotTools
 
 _logger = logging.getLogger(__name__)
@@ -76,6 +77,19 @@ MAX_BASE_TURN_DEG = 180.0
 # about what navigation's heading tolerance allows), in at most this many turns.
 FACE_TOLERANCE_DEG = 6.0
 FACE_TURNS = 3
+# The tools that read and write the agent's memory: the attempt log leaves
+# them out.
+MEMORY_TOOLS = frozenset(
+    {
+        "remember",
+        "recall",
+        "forget",
+        "past_attempts",
+        "save_skill",
+        "list_skills",
+        "use_skill",
+    }
+)
 
 NO_LIDAR = (
     "This robot has no lidar, so the agent can't move the base. Ask the "
@@ -177,6 +191,14 @@ a little, the gripper goes to its new place (object_moved_cm). Going in, \
 putting down and move_gripper stop at the first touch and report \
 touched true. That is expected when the fingers or the held object reach \
 a surface.
+- Learn as you work. Before a task, recall notes for the object and the \
+place, and call use_skill when a skill matches the task. Use \
+past_attempts to see what you tried before and how it went. When you \
+found something out the hard way (a grasp that worked on an object, a \
+correction, where something is), call remember with a short note under \
+the object or place. After a task of several steps that worked and is \
+likely to come again, call save_skill with the steps that worked and what \
+to check. The operator approves a skill before it counts.
 - Keep replies short: a sentence or two per step, plain words, no \
 markdown headings.
 """
@@ -297,9 +319,7 @@ class AgentSettings:
         if model is not None:
             if model not in dict(MODELS):
                 names = [label for _, label in MODELS]
-                raise ValueError(
-                    f"Choose {', '.join(names[:-1])} or {names[-1]}."
-                )
+                raise ValueError(f"Choose {', '.join(names[:-1])} or {names[-1]}.")
             now["model"] = model
         if effort is not None:
             if effort not in EFFORTS:
@@ -324,6 +344,12 @@ class _Run:
     """One reply to the operator: its task, and the tool items open in it."""
 
     task: asyncio.Task[None] | None = None
+    turn: str = ""
+    """Names this reply in the attempt log."""
+    request: str = ""
+    """The operator's message this reply answers."""
+    said: str = ""
+    """The agent's last words in this reply."""
     tools: dict[str, list[int]] = field(default_factory=dict)
     """Running tool items by tool name, oldest first."""
     images: dict[str, list[str]] = field(default_factory=dict)
@@ -405,7 +431,27 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
         return "Looking at the map"
     if name == "robot_state":
         return "Checking the robot"
+    memory = _memory_label(name, args)
+    if memory is not None:
+        return memory
     return name.replace("_", " ").capitalize()
+
+
+def _memory_label(name: str, args: dict[str, Any]) -> str | None:
+    topic = args.get("topic")
+    about = f" about {topic}" if isinstance(topic, str) and topic.strip() else ""
+    skill = args.get("name")
+    called = f" {skill}" if isinstance(skill, str) and skill.strip() else ""
+    labels = {
+        "remember": f"Keeping a note{about}",
+        "recall": f"Reading notes{about}",
+        "forget": "Deleting a note",
+        "past_attempts": "Checking earlier attempts",
+        "save_skill": f"Saving the skill{called}" if called else "Saving a skill",
+        "list_skills": "Listing skills",
+        "use_skill": f"Reading the skill{called}" if called else "Reading a skill",
+    }
+    return labels.get(name)
 
 
 def _base_label(args: dict[str, Any]) -> str:
@@ -443,6 +489,8 @@ class AgentChat:
         reachable: Whether the API answers now (blocking; tests pass a fake).
         client_factory: Makes a connected Agent SDK client from options
             (tests pass a fake).
+        memory: Its notes, attempts and skills (:mod:`.memory`); in
+            ``workdir`` when not given.
     """
 
     def __init__(
@@ -459,6 +507,7 @@ class AgentChat:
         client_factory: Callable[[Any], Awaitable[Any]] | None = None,
         workdir: Path | None = None,
         reachable: Callable[[], bool] = can_reach_api,
+        memory: AgentMemory | None = None,
     ) -> None:
         self.tools = tools
         self._nav_request = nav_request
@@ -475,6 +524,8 @@ class AgentChat:
         self._session_id: str | None = None
         self._client_factory = client_factory or _connect
         self._workdir = workdir or almond_path("agent")
+        # Notes, attempts and skills kept between tasks (agent/memory.py).
+        self.memory = memory or AgentMemory(self._workdir)
         self._client: Any = None
         self._items: list[dict[str, Any]] = []
         self._subs: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -551,7 +602,7 @@ class AgentChat:
         self._add("user", text=text)
         self._set_busy(True)
         self.tools.resume()
-        self._run = _Run()
+        self._run = _Run(turn=f"{time.time():.3f}", request=text)
         self._run.task = asyncio.create_task(self._reply(text))
 
     async def stop(self) -> None:
@@ -639,6 +690,12 @@ class AgentChat:
                     if item is not None and item.get("status") == "running":
                         self._update(item, status="stopped")
             self._run.tools = {}
+            self.memory.log_end(
+                turn=self._run.turn,
+                task=self._run.request,
+                reply=self._run.said,
+                stopped=self._stopping,
+            )
             if self._stopping:
                 self._add("note", text="Stopped.")
             self._stopping = False
@@ -670,6 +727,7 @@ class AgentChat:
             for block in message.content:
                 if isinstance(block, TextBlock) and block.text.strip():
                     self._add("assistant", text=block.text.strip())
+                    self._run.said = block.text.strip()
                 elif isinstance(block, ToolUseBlock):
                     name = block.name.rsplit("__", 1)[-1]
                     item = self._add(
@@ -717,6 +775,15 @@ class AgentChat:
                 ids = self._run.tools.get(item["name"], [])
                 if item["id"] in ids:
                     ids.remove(item["id"])
+                if item["name"] not in MEMORY_TOOLS:
+                    self.memory.log_attempt(
+                        turn=self._run.turn,
+                        task=self._run.request,
+                        tool=item["name"],
+                        args=item.get("input"),
+                        result=text,
+                        failed=bool(block.is_error),
+                    )
                 return
 
     def _attach(self, name: str, jpeg: bytes) -> None:
@@ -744,7 +811,7 @@ class AgentChat:
             model=settings["model"],
             effort=settings["effort"],
             resume=self._session_id,
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=SYSTEM_PROMPT + self.memory.prompt_section(),
             tools=[],
             mcp_servers={"axol": server},
             allowed_tools=names,
@@ -1633,6 +1700,196 @@ def server_tools(chat: AgentChat) -> list[Any]:
             float(around) if isinstance(around, (int, float)) else None
         )
 
+    # -- memory: notes, earlier attempts and skills (agent/memory.py) -------------
+
+    memory = chat.memory
+
+    async def kept(work: Callable[[], Any]) -> dict[str, Any]:
+        try:
+            result = await asyncio.to_thread(work)
+        except MemoryProblem as exc:
+            return _error(str(exc))
+        except OSError as exc:
+            return _error(f"The robot couldn't save that: {exc}")
+        if isinstance(result, str):
+            return {"content": [{"type": "text", "text": result}]}
+        return _text(result)
+
+    @tool(
+        "remember",
+        "Keep a short note for later tasks, under a topic: the object, place "
+        "or task it is about. For what you found out the hard way, such as a "
+        "grasp that worked on an object or where something is. Returns the "
+        "note's id.",
+        schema(
+            {
+                "topic": {
+                    "type": "string",
+                    "description": 'What the note is about, in a few words ("black box", "HQ desk").',
+                },
+                "note": {
+                    "type": "string",
+                    "description": "The lesson, in one or two sentences.",
+                },
+            },
+            ["topic", "note"],
+        ),
+    )
+    async def remember(args: dict[str, Any]) -> dict[str, Any]:
+        def work() -> dict[str, Any]:
+            note = memory.remember(
+                str(args.get("topic", "")), str(args.get("note", ""))
+            )
+            return {"saved": note["id"], "topic": note["topic"]}
+
+        return await kept(work)
+
+    @tool(
+        "recall",
+        "Read the notes kept from earlier tasks: those about a topic's words, "
+        "or all of them. Each has its id, topic and who wrote it.",
+        schema(
+            {
+                "topic": {
+                    "type": "string",
+                    "description": "Words of the object, place or task. Leave out for every note.",
+                }
+            },
+            [],
+        ),
+    )
+    async def recall(args: dict[str, Any]) -> dict[str, Any]:
+        topic = args.get("topic")
+
+        def work() -> str:
+            notes = memory.recall(topic if isinstance(topic, str) else None)
+            if not notes:
+                return "No notes about that." if topic else "No notes yet."
+            return "\n".join(
+                f"note {n['id']} [{n['topic']}] {n['text']}"
+                + (" (from the operator)" if n.get("author") == "operator" else "")
+                for n in notes
+            )
+
+        return await kept(work)
+
+    @tool(
+        "forget",
+        "Delete a note you kept that turned out wrong, by its id. Notes the "
+        "operator wrote stay.",
+        schema({"note_id": {"type": "integer"}}, ["note_id"]),
+    )
+    async def forget(args: dict[str, Any]) -> dict[str, Any]:
+        def work() -> dict[str, Any]:
+            gone = memory.forget(int(args["note_id"]), author="agent")
+            return (
+                {"deleted": gone}
+                if gone
+                else {"deleted": False, "why": "No such note."}
+            )
+
+        return await kept(work)
+
+    @tool(
+        "past_attempts",
+        "Your earlier tries at tasks like this one: each task the operator "
+        "gave, the tools you called with their arguments, what each returned "
+        "(FAILED when it failed) and how the task ended, newest task first.",
+        schema(
+            {
+                "query": {
+                    "type": "string",
+                    "description": 'Words of the task or object ("black box", "pick glasses"). Leave out for the latest.',
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Most tool calls to show (default 20).",
+                },
+            },
+            [],
+        ),
+    )
+    async def past_attempts(args: dict[str, Any]) -> dict[str, Any]:
+        query = args.get("query")
+        limit = args.get("limit")
+        return await kept(
+            lambda: memory.past_attempts(
+                query if isinstance(query, str) else "",
+                int(limit) if isinstance(limit, (int, float)) else 20,
+                skip_turn=chat._run.turn,  # noqa: SLF001
+            )
+        )
+
+    @tool(
+        "save_skill",
+        "Write down how to do a task that worked, so the next time goes "
+        "right: a draft skill the operator approves before it counts. Saving "
+        "the same name again replaces your draft. Write the steps as a short "
+        "markdown list: the tools and the choices that worked, and what to "
+        "check after each step.",
+        schema(
+            {
+                "name": {
+                    "type": "string",
+                    "description": 'A few words ("put glasses in the case").',
+                },
+                "description": {
+                    "type": "string",
+                    "description": "One sentence: when to use it.",
+                },
+                "steps": {
+                    "type": "string",
+                    "description": "The procedure, in markdown.",
+                },
+            },
+            ["name", "description", "steps"],
+        ),
+    )
+    async def save_skill(args: dict[str, Any]) -> dict[str, Any]:
+        def work() -> dict[str, Any]:
+            skill = memory.save_skill(
+                str(args.get("name", "")),
+                str(args.get("description", "")),
+                str(args.get("steps", "")),
+            )
+            return {
+                "saved": skill.name,
+                "status": skill.status,
+                "next": "The operator approves it on the Memory view. Tell them.",
+            }
+
+        return await kept(work)
+
+    @tool(
+        "list_skills",
+        "The skills written down so far: name, when to use it, and whether "
+        "the operator approved it.",
+        schema({}, []),
+    )
+    async def list_skills(args: dict[str, Any]) -> dict[str, Any]:
+        def work() -> str:
+            skills = memory.skills()
+            if not skills:
+                return "No skills yet."
+            return "\n".join(
+                f"- {s.name} ({s.status}): {s.description}" for s in skills
+            )
+
+        return await kept(work)
+
+    @tool(
+        "use_skill",
+        "Read a skill's steps before a task it matches, then follow them.",
+        schema(
+            {"name": {"type": "string", "description": "The skill's name."}},
+            ["name"],
+        ),
+    )
+    async def use_skill(args: dict[str, Any]) -> dict[str, Any]:
+        return await kept(lambda: memory.use_skill(str(args.get("name", ""))))
+
     return [
         robot_state,
         look,
@@ -1650,6 +1907,13 @@ def server_tools(chat: AgentChat) -> list[Any]:
         move_base,
         face_point,
         see_map,
+        remember,
+        recall,
+        forget,
+        past_attempts,
+        save_skill,
+        list_skills,
+        use_skill,
     ]
 
 
