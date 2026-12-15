@@ -24,7 +24,8 @@ of the patched plugin, set ``GST_PLUGIN_PATH`` to its folder and
 * ``enc_fps``, ``enc_lat_ms_*``, ``enc_interval_ms_*``: the headset stream's
   frame rate, exposure-to-encoder latency and frame spacing;
 * ``depth_fps_got``, ``depth_lat_ms_*``, ``compute_ms_*``: depth maps the
-  reader got, their age when read, and zedsrc's time per depth map;
+  reader got, their age when read, and zedsrc's time to retrieve and write
+  each one (the depth itself is computed inside the frame's ``grab()``);
 * ``proc_cpu_pct`` and ``gr3d_pct_*`` (GPU load: nvidia-smi where it reports
   the integrated GPU, as on Thor, else tegrastats' GR3D_FREQ).
 
