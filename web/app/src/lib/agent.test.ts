@@ -5,7 +5,18 @@ vi.mock("@/lib/supervisor", () => ({
   wsBaseUrl: () => "ws://robot",
 }))
 
-import { AGENT_RETRY_MS, AgentSocket, IDLE_AGENT, applyAgentMessage, type AgentItem } from "./agent"
+import {
+  AGENT_RETRY_MS,
+  AgentSocket,
+  IDLE_AGENT,
+  addAgentNote,
+  applyAgentMessage,
+  approveAgentSkill,
+  deleteAgentNote,
+  deleteAgentSkill,
+  loadAgentMemory,
+  type AgentItem,
+} from "./agent"
 
 const user = (id: number, text: string): AgentItem => ({ id, at: 0, kind: "user", text })
 const tool = (id: number, status: "running" | "done"): AgentItem => ({
@@ -110,5 +121,44 @@ describe("AgentSocket", () => {
     vi.advanceTimersByTime(AGENT_RETRY_MS * 2)
     expect(sockets).toHaveLength(2)
     vi.unstubAllGlobals()
+  })
+})
+
+describe("the agent's memory", () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("reads, adds, approves and deletes through the robot's API", async () => {
+    const calls: [string, RequestInit | undefined][] = []
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push([url, init])
+        return new Response(JSON.stringify({ notes: [], skills: [] }), { status: 200 })
+      })
+    )
+    expect(await loadAgentMemory()).toEqual({ notes: [], skills: [] })
+    await addAgentNote("glasses", "Fold them.")
+    await deleteAgentNote(3)
+    await approveAgentSkill("box pick")
+    await deleteAgentSkill("box-pick")
+    expect(calls.map(([url, init]) => [init?.method ?? "GET", url])).toEqual([
+      ["GET", "/api/agent/memory"],
+      ["PUT", "/api/agent/notes"],
+      ["DELETE", "/api/agent/notes/3"],
+      ["POST", "/api/agent/skills/box%20pick/approve"],
+      ["DELETE", "/api/agent/skills/box-pick"],
+    ])
+    expect(JSON.parse(String(calls[1][1]?.body))).toEqual({ topic: "glasses", text: "Fold them." })
+  })
+
+  it("passes on the robot's reason when a change is refused", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: "Give the note a topic." }), { status: 422 })
+      )
+    )
+    await expect(addAgentNote("", "x")).rejects.toThrow("Give the note a topic.")
   })
 })

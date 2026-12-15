@@ -21,6 +21,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react"
 import {
+  BookOpen,
   Bot,
   Check,
   CircleAlert,
@@ -33,6 +34,7 @@ import {
   Square,
   X,
 } from "lucide-react"
+import { MemoryView } from "@/components/teleop/agent-memory"
 import { AgentText } from "@/components/teleop/agent-text"
 import { keepInside, type ChatPlace } from "@/lib/chat-place"
 import { Button } from "@/components/ui/button"
@@ -400,6 +402,8 @@ function ChatWindow({
 }) {
   const [state, socket] = agent
   const [text, setText] = useState("")
+  // The agent's notes and skills, in place of the messages.
+  const [memory, setMemory] = useState(false)
   const list = useRef<HTMLDivElement>(null)
   const count = state.items.length
   const last = state.items[count - 1]
@@ -448,6 +452,19 @@ function ChatWindow({
           </p>
         </div>
         <SettingsMenu state={state} />
+        {!needsKey && (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label="Memory"
+            aria-pressed={memory}
+            title="Notes and skills the agent keeps"
+            onClick={() => setMemory((on) => !on)}
+            className={cn("px-1.5 text-white/50", memory && "text-[#eff483]")}
+          >
+            <BookOpen />
+          </Button>
+        )}
         {state.key?.source === "saved" && (
           <Button
             variant="ghost"
@@ -484,6 +501,8 @@ function ChatWindow({
 
       {needsKey ? (
         <KeyForm onSaved={() => undefined} />
+      ) : memory ? (
+        <MemoryView onBack={() => setMemory(false)} />
       ) : (
         <>
           <div
