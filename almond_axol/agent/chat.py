@@ -695,6 +695,21 @@ class AgentChat:
         self._busy = busy
         self._send(self.status())
 
+    def take_key(self, key: str) -> dict[str, Any]:
+        """Save ``key`` (:meth:`AgentKeys.save`) and return the key status of
+        the provider that runs the chosen model.
+
+        A key from the other provider, while the chosen model has no key,
+        switches to that provider's first model: an operator who pastes an
+        OpenAI key into a chat set to a Claude model means to use OpenAI.
+        """
+        provider = self.keys.save(key)
+        chosen = self.provider()
+        if provider != chosen and not self.keys.status(chosen)["configured"]:
+            model = next(m for m, _label in MODELS if provider_of(m) == provider)
+            self.settings.save(model=model)
+        return self.keys.status(self.provider())
+
     def announce_key(self) -> None:
         """Tell the page the key or the settings changed (a new model or
         effort applies from the next message)."""

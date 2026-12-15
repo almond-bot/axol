@@ -130,6 +130,7 @@ describe("AgentPanel", () => {
     const input = container.querySelector("input[type=password]") as HTMLInputElement
     expect(input).toBeTruthy()
     expect(container.textContent).toContain("Add an Anthropic API key to start.")
+    expect(container.textContent).toContain("To use OpenAI models, paste an OpenAI key here.")
     await act(async () => type(input, "sk-ant-api03-abcd"))
     await act(async () => button("Save key")?.click())
     expect(fake.saveKey).toHaveBeenCalledWith("sk-ant-api03-abcd")
@@ -143,6 +144,7 @@ describe("AgentPanel", () => {
     expect(container.textContent).toContain("Add an OpenAI API key to start.")
     expect(container.textContent).toContain("platform.openai.com")
     expect(container.textContent).toContain("Powered by OpenAI")
+    expect(container.textContent).toContain("To use Claude models, paste an Anthropic key here.")
   })
 
   it("sends a task with Enter, shows each step and offers Stop while working", async () => {

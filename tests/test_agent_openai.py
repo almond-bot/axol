@@ -149,6 +149,34 @@ def test_each_provider_keeps_its_own_key(tmp_path: Path) -> None:
     assert env.status("anthropic")["configured"] is False
 
 
+def test_a_key_from_the_other_provider_switches_to_its_models(tmp_path: Path) -> None:
+    """Pasting an OpenAI key into a chat set to a Claude model with no key
+    means: use OpenAI."""
+    keys = AgentKeys(tmp_path / "agent.json", env={})
+    settings = AgentSettings(tmp_path / "agent-settings.json")
+    chat = AgentChat(object(), keys=keys, settings=settings, workdir=tmp_path / "work")
+    assert chat.provider() == "anthropic"
+    status = chat.take_key(OPENAI_KEY)
+    assert status["provider"] == "openai" and status["configured"] is True
+    assert settings.get()["model"] == "gpt-6.3-astra"
+    assert chat.status()["key"]["provider"] == "openai"
+    # And back: the Claude key while the OpenAI key is still there keeps the
+    # chosen model, since that model has a key.
+    status = chat.take_key(CLAUDE_KEY)
+    assert status["provider"] == "openai"
+    assert settings.get()["model"] == "gpt-6.3-astra"
+    # With the OpenAI key gone, a Claude key switches back to Claude.
+    keys.forget("openai")
+    keys.forget("anthropic")
+    status = chat.take_key(CLAUDE_KEY)
+    assert status["provider"] == "anthropic" and status["configured"] is True
+    assert settings.get()["model"] == "claude-fable-5-2"
+    # A key that isn't one changes nothing.
+    with pytest.raises(ValueError):
+        chat.take_key("hello")
+    assert settings.get()["model"] == "claude-fable-5-2"
+
+
 def test_the_openai_models_are_offered_with_their_provider(tmp_path: Path) -> None:
     models = AgentSettings.choices()["models"]
     openai_models = [m["id"] for m in models if m["provider"] == "openai"]

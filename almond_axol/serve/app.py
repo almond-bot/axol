@@ -3582,7 +3582,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
     @app.put("/api/agent/key", response_model=None)
     async def agent_save_key(req: AgentKeyRequest) -> dict[str, Any] | JSONResponse:
         try:
-            provider = await asyncio.to_thread(agent_chat.keys.save, req.key)
+            status = await asyncio.to_thread(agent_chat.take_key, req.key)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         except OSError as exc:
@@ -3590,7 +3590,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 {"error": f"The key couldn't be saved: {exc}"}, status_code=500
             )
         agent_chat.announce_key()
-        return agent_chat.keys.status(provider)
+        return status
 
     @app.delete("/api/agent/key")
     async def agent_forget_key() -> dict[str, Any]:

@@ -76,6 +76,7 @@ function useAgent(): AgentConnection {
 
 function KeyForm({ provider, onSaved }: { provider: AgentProvider; onSaved: () => void }) {
   const info = PROVIDERS[provider]
+  const other = PROVIDERS[provider === "openai" ? "anthropic" : "openai"]
   const [key, setKey] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -107,6 +108,9 @@ function KeyForm({ provider, onSaved }: { provider: AgentProvider; onSaved: () =
         value={key}
         onChange={(event) => setKey(event.target.value)}
       />
+      <p>
+        To use {other.name} models, paste an {other.company} key here.
+      </p>
       {error && <p className="text-amber-300">{error}</p>}
       <Button type="submit" size="sm" disabled={!key.trim() || saving}>
         {saving ? <Loader2 className="animate-spin" /> : <KeyRound />} Save key
