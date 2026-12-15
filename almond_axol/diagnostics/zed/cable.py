@@ -104,6 +104,7 @@ def _open_camera(sl, kind: str):  # type: ignore[no-untyped-def]
     if kind == "stereo":
         zed = sl.Camera()
         init_params = sl.InitParameters()
+        init_params.camera_image_flip = sl.FLIP_MODE.OFF
         # We only need the rectified images; skip depth to save GPU.
         init_params.depth_mode = sl.DEPTH_MODE.NONE
     else:

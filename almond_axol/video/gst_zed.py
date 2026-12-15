@@ -2151,6 +2151,8 @@ class ZedGstCamera(_GstPipelineBase, _GstStreamConsumer):
             f"zedxonesrc name={_SOURCE_ELEMENT_NAME} camera-sn={self.serial} "
             f"camera-resolution={_RESOLUTION_ENUM[self.resolution]} "
             f"camera-fps={self.fps} stream-type=1 do-timestamp=false "
+            # The image as the sensor sees it (see ZedGstStereoCamera).
+            "camera-flip=false "
             f"ctrl-auto-exposure-range-max={_MAX_AUTO_EXPOSURE_US} "
             "! video/x-raw(memory:NVMM),format=NV12"
         )
@@ -2761,6 +2763,11 @@ class ZedGstStereoCamera(_GstPipelineBase):
             f"zedsrc name={_SOURCE_ELEMENT_NAME} camera-sn={self.serial} "
             f"camera-resolution={_STEREO_RESOLUTION_ENUM[self.resolution]} "
             f"camera-fps={self.fps} stream-type=7 "
+            # Never let the SDK turn the image by gravity (its default, Auto):
+            # it decides when the camera opens, so a wrist camera's image and
+            # depth would come out half a turn off depending on the arm's pose.
+            # The robot models assume the image as the sensor sees it.
+            "camera-image-flip=0 "
             + self._sdk_depth_props()
             + "do-timestamp=false "
             + (f"imu-socket={self._imu_socket} " if self._imu_socket else "")

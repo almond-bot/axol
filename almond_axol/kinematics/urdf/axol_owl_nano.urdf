@@ -987,13 +987,13 @@
     <link name="head_camera_right_optical" />
     <link name="left_wrist_nano_left_optical" />
     <joint name="left_wrist_camera_optical_0" type="fixed">
-        <origin xyz="-0.00900337 -0.0745231 -0.077049" rpy="-2.53073 3.10673e-07 -2.63975e-06" />
+        <origin xyz="0.00899663 -0.0745231 -0.077049" rpy="2.53073 -3.10673e-07 3.14159" />
         <parent link="left_wrist_camera" />
         <child link="left_wrist_camera_optical" />
     </joint>
     <link name="right_wrist_nano_left_optical" />
     <joint name="right_wrist_camera_optical_0" type="fixed">
-        <origin xyz="-0.00900366 -0.0745251 -0.0770484" rpy="-2.53074 8.80891e-06 -1.12955e-05" />
+        <origin xyz="0.00899634 -0.0745253 -0.0770486" rpy="2.53074 -8.80891e-06 3.14158" />
         <parent link="right_wrist_camera" />
         <child link="right_wrist_camera_optical" />
     </joint>
@@ -1038,12 +1038,12 @@
         <mimic joint="right_finger_1_joint" multiplier="1" offset="0" />
     </joint>
     <joint name="left_wrist_nano_left_optical_0" type="fixed">
-        <origin xyz="-0.00900337 -0.0745231 -0.077049" rpy="-2.53073 3.10673e-07 -2.63975e-06" />
+        <origin xyz="0.00899663 -0.0745231 -0.077049" rpy="2.53073 -3.10673e-07 3.14159" />
         <parent link="left_wrist_camera" />
         <child link="left_wrist_nano_left_optical" />
     </joint>
     <joint name="right_wrist_nano_left_optical_0" type="fixed">
-        <origin xyz="-0.00900366 -0.0745251 -0.0770484" rpy="-2.53074 8.80891e-06 -1.12955e-05" />
+        <origin xyz="0.00899634 -0.0745253 -0.0770486" rpy="2.53074 -8.80891e-06 3.14158" />
         <parent link="right_wrist_camera" />
         <child link="right_wrist_nano_left_optical" />
     </joint>

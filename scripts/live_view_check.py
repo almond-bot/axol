@@ -70,6 +70,7 @@ def align(args: argparse.Namespace) -> int:
 
     live = _live(args.live_py)
     init = sl.InitParameters()
+    init.camera_image_flip = sl.FLIP_MODE.OFF
     init.set_from_serial_number(int(args.serial))
     init.camera_resolution = getattr(sl.RESOLUTION, args.resolution)
     init.camera_fps = 30

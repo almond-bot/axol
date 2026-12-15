@@ -399,14 +399,14 @@ class CameraFramesTest(unittest.TestCase):
 
     def test_the_nano_lens_sits_on_its_mount(self) -> None:
         # On a 25 degree shelf the Nano's left lens would look the way the
-        # One S does, 7.89 mm further along the view, rolled half a turn
-        # about it (its image is upside down against the One S's), with the
-        # left lens 9 mm to its own image-left. The 35 degree mount's shelf
+        # One S does, 7.89 mm further along the view, upright (the image's
+        # flip forced off), with the left lens 9 mm to its own image-left.
+        # The 35 degree mount's shelf
         # (the same shelf, measured on its CAD) carries it from there: 10
         # degrees further toward the fingers.
         one_s = self.models[("mobile", "parallel")]
-        offset = np.diag([-1.0, -1.0, 1.0, 1.0])
-        offset[:3, 3] = (0.009, 0.0, 0.00789)
+        offset = np.eye(4)
+        offset[:3, 3] = (-0.009, 0.0, 0.00789)
 
         def shelf(tilt: float, top: float, front: float) -> np.ndarray:
             t = np.radians(tilt)
@@ -448,8 +448,9 @@ class CameraFramesTest(unittest.TestCase):
     def test_the_nano_looks_along_the_shelf_of_its_mount_mesh(self) -> None:
         # The mount's mesh and the lens frame come from the same CAD: the
         # Nano bolts to the mount's shelf (a flat 44 x 30 mm face), its
-        # image's down is the shelf's normal, its view runs along the shelf,
-        # and its left lens is 15.25 mm above the shelf, 9 mm left of centre.
+        # image's up is the shelf's normal (the image's flip forced off), its
+        # view runs along the shelf, and its left lens is 15.25 mm above the
+        # shelf, 9 mm from the shelf's centre on the gripper's +x side.
         path = urdf_path(AxolModel.MOBILE, jelly="v2", wrist_camera="zed_x_nano")
         nano = _load(path)
         nano.update_cfg({n: 0.0 for n in nano.actuated_joint_names})
@@ -459,7 +460,7 @@ class CameraFramesTest(unittest.TestCase):
                 lens = nano.get_transform(
                     f"{side}_wrist_camera_optical", f"{side}_gripper"
                 )
-                normal = lens[:3, 1]
+                normal = -lens[:3, 1]
                 facing = mount.face_normals @ normal > 0.9995
                 heights = mount.triangles_center[facing] @ normal
                 areas = mount.area_faces[facing]
@@ -473,7 +474,7 @@ class CameraFramesTest(unittest.TestCase):
                 self.assertGreater(areas[on_top].sum(), 1.2e-3)  # m2
                 self.assertAlmostEqual(lens[:3, 3] @ normal - top, 0.01525, places=4)
                 centre = (mount.bounds[0][0] + mount.bounds[1][0]) / 2
-                self.assertAlmostEqual(lens[0, 3] - centre, -0.009, places=4)
+                self.assertAlmostEqual(lens[0, 3] - centre, 0.009, places=4)
                 # Pitched 35 degrees toward the fingers, which run along -z.
                 pitch = np.degrees(np.arctan2(lens[1, 2], -lens[2, 2]))
                 self.assertAlmostEqual(pitch, 35.0, places=2)

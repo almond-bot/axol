@@ -111,6 +111,7 @@ def record(
     if stereo:
         zed = sl.Camera()
         init = sl.InitParameters()
+        init.camera_image_flip = sl.FLIP_MODE.OFF
         init.depth_mode = sl.DEPTH_MODE.NONE
     else:
         zed = sl.CameraOne()

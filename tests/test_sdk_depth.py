@@ -360,11 +360,12 @@ def _stereo(**kw: Any) -> ZedGstStereoCamera:
 
 def test_the_camera_opens_with_the_sdk_depth(writer: DepthMapWriter) -> None:
     plain = _stereo()._pipeline_str()
-    assert "stream-type=7 depth-mode=0 do-timestamp=false" in plain
+    assert "stream-type=7 camera-image-flip=0 depth-mode=0 do-timestamp=false" in plain
     camera = _stereo(sdk_depth=writer, sdk_depth_fps=10)
     pipeline = camera._pipeline_str()
     assert (
-        "stream-type=7 depth-mode=NEURAL_LIGHT depth-stabilization=0 "
+        "stream-type=7 camera-image-flip=0 depth-mode=NEURAL_LIGHT "
+        "depth-stabilization=0 "
         f"depth-shm={writer.name} depth-fps=10 do-timestamp=false"
     ) in pipeline
     # No stereo-pair branch: the camera writes the depth itself, and the
