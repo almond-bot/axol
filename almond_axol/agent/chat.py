@@ -138,17 +138,30 @@ slip out of the fingers. For folded glasses, close across the folded arms \
 in the middle, not across the outside of the lenses. The gripper turns so the fingers close along the \
 line between the two points, opens a little wider than the object and goes \
 down until the fingers are just above the surface it stands on. Put the \
-points on the object's edges, not on the background. For a small object, \
-or when you aren't sure of the points, call line_up first with the same \
-points: the gripper stops 10 cm away, turned and open, and you get its \
-wrist camera's view from there, to check the object and how it lies. Then \
-pick with points on the image line_up names: on the real robot that is \
-always the overhead camera's (wrist camera positions aren't measured well \
-enough to move to). Keep the two points on the object's edges: if the \
-middle between them is a clear lens or a gap, the pick takes the table's \
-height there. The gripper comes straight down by default \
-(approach "above"); use "surface" to come in along the surface instead, \
-for example for a handle on a vertical face.
+points on the object's edges, not on the background: if the middle \
+between them is a clear lens or a gap, the pick takes the table's height \
+there. The gripper comes straight \
+down by default (approach "above"); use "surface" to come in along the \
+surface instead, for example for a handle on a vertical face.
+- The head camera's pixels can be a few cm off. For a small object, or \
+when you aren't sure of the points, pick in three steps instead:
+  1. line_up with the same points: the gripper stops 10 cm away, turned and \
+open, and you get its wrist camera's view with two yellow marks where the \
+fingers will close.
+  2. If the marks sit on the object's two edges, go to step 3. If not, call \
+align with the two finger points on that wrist image. The gripper moves \
+across to them and you get a new wrist image with new marks. Check again.
+  3. grasp goes in from there, closes and lifts, as pick does.
+Pixels on a wrist image only work with align and measure. When aligned \
+picks keep needing the same correction, line_up starts from it.
+- To size an object or a gap, or to see how far something is from the \
+fingers, use measure with pixels on the last image from a camera. Nothing \
+moves.
+- To check a move before you make it, use preview: it plans a pick, a \
+reach_point or a move_gripper and says whether each stage is clear, in \
+reach, and whether the lift or base would move. Nothing moves. Use it when \
+a move is near the robot's body, near something in the way, or at the \
+edge of the arm's reach.
 - When the robot has a visual servo, pick goes the last 10 cm watching \
 the object through the camera, so it lands even when the object moved a \
 little. If it says it lost the object or stopped on its way in, the \
@@ -161,10 +174,13 @@ the gripper touches it. Relay its result in plain words.
 lift, and shows the picking arm's wrist camera after the lift. holding \
 false means they missed or the object slipped out. holding true means they \
 stopped on something: check the wrist camera image shows the object between \
-the fingers before you say it is picked up. Don't check with the head \
+the fingers before you say it is picked up. holding "unsure" means the \
+jaws closed almost all the way: look at the wrist camera image to tell \
+whether anything is between the fingers. Don't check with the head \
 camera: the arm hides the gripper from it. If the jaws stopped much \
 narrower than the object, they may hold only a thin edge. If a pick missed, \
-try again with better points, at most twice, then tell the operator.
+try again with line_up, align and grasp, at most twice, then tell the \
+operator.
 - To put something down, look, then call place with the pixel of a clear \
 spot on a surface.
 - If a table is too high or too low to reach, set_lift moves the lift \
@@ -186,7 +202,7 @@ with "Stopped:" means it stopped the arm on its own: something showed up \
 in the 3D scene on the arm's path, the arm pushed against something, or \
 the object moved. The arm holds where it stopped. Look again before the \
 next move, and don't repeat the same move blindly.
-- pick and line_up follow the object while the gripper comes: if it moved \
+- pick, line_up and grasp follow the object while the gripper comes: if it moved \
 a little, the gripper goes to its new place (object_moved_cm). Going in, \
 putting down and move_gripper stop at the first touch and report \
 touched true. That is expected when the fingers or the held object reach \
@@ -431,6 +447,15 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
         return "Looking at the map"
     if name == "robot_state":
         return "Checking the robot"
+    if name == "align":
+        return f"Lining up the {side}gripper on the wrist camera"
+    if name == "grasp":
+        return f"Picking with the {side}gripper from where it lined up"
+    if name == "measure":
+        return f"Measuring in the {camera} camera"
+    if name == "preview":
+        what = str(args.get("action") or "move").replace("_", " ")
+        return f"Planning a {what} without moving"
     memory = _memory_label(name, args)
     if memory is not None:
         return memory
@@ -885,6 +910,31 @@ class AgentChat:
         content: list[dict[str, Any]] = []
         if jpeg is not None:
             self._attach("line_up", jpeg)
+            content.append(
+                {
+                    "type": "image",
+                    "data": base64.b64encode(jpeg).decode("ascii"),
+                    "mimeType": "image/jpeg",
+                }
+            )
+        content.append({"type": "text", "text": json.dumps(info)})
+        return {"content": content}
+
+    async def image_tool(
+        self, name: str, work: Callable[[], tuple[bytes | None, dict[str, Any]]]
+    ) -> dict[str, Any]:
+        """Run a robot action that returns an image and its numbers; the
+        image goes on the page and to the agent."""
+        try:
+            jpeg, info = await asyncio.to_thread(work)
+        except AgentError as exc:
+            return _error(str(exc))
+        except Exception as exc:  # noqa: BLE001 - the agent reads it
+            _logger.exception("agent: %s failed", name)
+            return _error(f"{name} failed: {exc}")
+        content: list[dict[str, Any]] = []
+        if jpeg is not None:
+            self._attach(name, jpeg)
             content.append(
                 {
                     "type": "image",
@@ -1413,8 +1463,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "line_up",
         "Before a pick, for a closer look: the gripper lines up 10 cm away "
         "from the object between two pixels, turned and open as pick would, "
-        "and you get that arm's wrist camera image from there, to check the "
-        "object. Then pick with points on the image its result names.",
+        "and you get that arm's wrist camera image from there with yellow "
+        "marks where the fingers will close. If the marks sit on the "
+        "object's edges, call grasp; if not, align on that image first.",
         schema(
             {
                 "camera": _POINT["camera"],
@@ -1890,11 +1941,152 @@ def server_tools(chat: AgentChat) -> list[Any]:
     async def use_skill(args: dict[str, Any]) -> dict[str, Any]:
         return await kept(lambda: memory.use_skill(str(args.get("name", ""))))
 
+    finger_points = {
+        "x1": {"type": "number", "description": "First finger point: pixel column."},
+        "y1": {"type": "number", "description": "First finger point: pixel row."},
+        "x2": {
+            "type": "number",
+            "description": "Second finger point, on the other side: pixel column.",
+        },
+        "y2": {"type": "number", "description": "Second finger point: pixel row."},
+    }
+
+    @tool(
+        "align",
+        "After line_up: correct where the gripper lined up, from its wrist "
+        "camera. Give the two finger points on the wrist image line_up (or the "
+        "last align) returned: where the fingers should touch the object, on "
+        "opposite sides. The wrist camera's own depth places them relative to "
+        "the gripper, and the gripper moves across (at most 8 cm) to line up "
+        "on them. It returns the new wrist image with the fingers marked. "
+        "Then grasp.",
+        schema(
+            {"arm": {"type": "string", "enum": ["left", "right"]}, **finger_points},
+            ["arm", "x1", "y1", "x2", "y2"],
+        ),
+    )
+    async def align(args: dict[str, Any]) -> dict[str, Any]:
+        arm = str(args["arm"])
+        x1, y1 = float(args["x1"]), float(args["y1"])
+        x2, y2 = float(args["x2"]), float(args["y2"])
+        return await chat.image_tool("align", lambda: tools.align(arm, x1, y1, x2, y2))
+
+    @tool(
+        "grasp",
+        "Finish a pick from where line_up or align left the gripper: go in, "
+        "close, lift 10 cm and check the grip, as pick does. It refuses when "
+        "the gripper moved since it lined up.",
+        schema({"arm": {"type": "string", "enum": ["left", "right"]}}, ["arm"]),
+    )
+    async def grasp(args: dict[str, Any]) -> dict[str, Any]:
+        arm = str(args["arm"])
+        return await chat.pick(lambda: tools.grasp(arm))
+
+    @tool(
+        "measure",
+        "Measure in the last image from a camera, without moving: each pixel's "
+        "point (cm, torso frame: x forward, y left, z up) and the distance from "
+        "each pixel to the next, to size an object or a gap. In a wrist camera's "
+        "image it also says where each point is from the point between that "
+        "gripper's fingertips, and how far to move the gripper to center it.",
+        schema(
+            {
+                "camera": _POINT["camera"],
+                "points": {
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                    },
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "Pixels as [x, y] pairs.",
+                },
+            },
+            ["camera", "points"],
+        ),
+    )
+    async def measure(args: dict[str, Any]) -> dict[str, Any]:
+        camera = str(args["camera"])
+        points = [(float(p[0]), float(p[1])) for p in args.get("points") or []]
+        return await chat.image_tool("measure", lambda: tools.measure(camera, points))
+
+    @tool(
+        "preview",
+        "Plan a move without moving, to check it first: action pick (or "
+        "line_up) with two finger points, reach_point with one point (x, y), "
+        "or move_gripper with dx_cm, dy_cm, dz_cm. It says whether each stage "
+        "is clear and in reach, whether the lift or base would move, and why "
+        "not, with a drawing of the robot where the first stage ends.",
+        schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["pick", "line_up", "reach_point", "move_gripper"],
+                },
+                "camera": _POINT["camera"],
+                **finger_points,
+                "x": {"type": "number", "description": "reach_point: pixel column."},
+                "y": {"type": "number", "description": "reach_point: pixel row."},
+                "arm": _ARM,
+                "approach": {"type": "string", "enum": ["above", "surface"]},
+                "dx_cm": {"type": "number"},
+                "dy_cm": {"type": "number"},
+                "dz_cm": {"type": "number"},
+            },
+            ["action"],
+        ),
+    )
+    async def preview(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action"))
+        approach = "surface" if args.get("approach") == "surface" else "above"
+
+        def work() -> tuple[bytes | None, dict[str, Any]]:
+            try:
+                if action in ("pick", "line_up"):
+                    return tools.preview_pick(
+                        str(args["camera"]),
+                        float(args["x1"]),
+                        float(args["y1"]),
+                        float(args["x2"]),
+                        float(args["y2"]),
+                        arm=arm_of(args),
+                        approach=approach,
+                    )
+                if action == "reach_point":
+                    return tools.preview_point(
+                        str(args["camera"]),
+                        float(args["x"]),
+                        float(args["y"]),
+                        arm=arm_of(args),
+                        approach=approach,
+                    )
+                if action == "move_gripper":
+                    d = [
+                        float(args.get(k, 0.0)) / 100.0
+                        for k in ("dx_cm", "dy_cm", "dz_cm")
+                    ]
+                    side = arm_of(args)
+                    if side is None:
+                        raise AgentError("Say which arm's move to plan.")
+                    return tools.preview_move(side, *d)
+            except KeyError as exc:
+                raise AgentError(f"{action} needs {exc.args[0]}.") from None
+            raise AgentError("Choose pick, line_up, reach_point or move_gripper.")
+
+        return await chat.image_tool("preview", work)
+
     return [
         robot_state,
         look,
         see_robot,
+        measure,
+        preview,
         line_up,
+        align,
+        grasp,
         pick,
         servo_to,
         place,

@@ -291,3 +291,41 @@ def test_servo_gpu_builds_the_environment_at_the_tool_environments_versions(
     monkeypatch.setattr(servo_gpu, "current", lambda env, torch: False)
     with pytest.raises(RuntimeError, match="can't use the GPU"):
         servo_gpu.run()
+
+
+# -- the chat's tools ---------------------------------------------------------------
+
+
+def test_the_chat_runs_align_measure_and_preview_and_shows_their_images(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import json
+
+    from almond_axol.agent.chat import server_tools
+    from tests.test_agent import _chat
+
+    tools, session = _setup()
+    chat = _chat(tmp_path, tools)
+    by_name = {t.name: t for t in server_tools(chat)}
+
+    def call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return asyncio.run(by_name[name].handler(args))
+
+    out = call("align", {"arm": "left", "x1": 1, "y1": 1, "x2": 2, "y2": 2})
+    assert out.get("is_error") and "isn't lined up" in out["content"][0]["text"]
+    call("line_up", {"camera": "overhead", "x1": 319.5, "y1": 179.5,
+                     "x2": 319.5, "y2": 219.5})  # fmt: skip
+    out = call("align", {"arm": "left", "x1": 359.5, "y1": 179.5,
+                         "x2": 359.5, "y2": 219.5})  # fmt: skip
+    kinds = [c["type"] for c in out["content"]]
+    assert kinds == ["image", "text"]
+    assert json.loads(out["content"][1]["text"])["aligned_by_cm"][0] > 6
+    out = call("measure", {"camera": "overhead", "points": [[300, 200], [340, 200]]})
+    assert json.loads(out["content"][-1]["text"])["distances_cm"][0] > 6
+    moves = len(session.moves)
+    out = call("preview", {"action": "move_gripper", "arm": "left", "dz_cm": -5})
+    info = json.loads(out["content"][-1]["text"])
+    assert info["moves"] == "nothing moved" and len(session.moves) == moves
+    out = call("preview", {"action": "pick", "camera": "overhead"})
+    assert out.get("is_error") and "pick needs x1" in out["content"][0]["text"]

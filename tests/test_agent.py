@@ -650,8 +650,8 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     chat = _chat(tmp_path, RobotTools(lambda: None, None))
     names = [t.name for t in server_tools(chat)]
     assert names == [
-        "robot_state", "look", "see_robot", "line_up", "pick", "servo_to", "place",
-        "reach_point",
+        "robot_state", "look", "see_robot", "measure", "preview", "line_up",
+        "align", "grasp", "pick", "servo_to", "place", "reach_point",
         "move_gripper", "set_gripper", "set_lift", "go_to_rest", "navigate",
         "move_base", "face_point", "see_map",
         "remember", "recall", "forget", "past_attempts", "save_skill",
@@ -682,6 +682,16 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
         == "Closing the right gripper"
     )
     assert tool_label("navigate", {"waypoint": "Kitchen"}) == "Driving to Kitchen"
+    assert (
+        tool_label("align", {"arm": "left"})
+        == "Lining up the left gripper on the wrist camera"
+    )
+    assert tool_label("measure", {"camera": "overhead"}) == (
+        "Measuring in the overhead camera"
+    )
+    assert tool_label("preview", {"action": "reach_point"}) == (
+        "Planning a reach point without moving"
+    )
     options = chat._options()  # noqa: SLF001
     assert options.model == "claude-opus-5-5"
     assert set(options.allowed_tools) == {f"mcp__axol__{n}" for n in names}
