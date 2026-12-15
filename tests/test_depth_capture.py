@@ -7,6 +7,7 @@ The ZED SDK's depth block and the zedsrc pipeline are in ``test_sdk_depth``.
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -159,13 +160,21 @@ class _Conn:
 
 def _relay_ready(**patches: Any) -> list[dict]:
     conn = _Conn()
-    with (
-        patch("almond_axol.utils.affinity.pin_relay", return_value=True),
-        patch("almond_axol.utils.affinity.isolate_relay_cpu"),
-        patch("almond_axol.utils.affinity.prioritize_capture_threads"),
-    ):
-        with patch.multiple(video_proc, **patches):
-            video_proc._relay_main(conn, {"overhead": dict(SPEC)}, 30)
+    # The relay turns the garbage collector off for good, since it is a
+    # process of its own. Here it runs in the test worker, which the tests
+    # after this one share, so the collector goes back on.
+    collecting = gc.isenabled()
+    try:
+        with (
+            patch("almond_axol.utils.affinity.pin_relay", return_value=True),
+            patch("almond_axol.utils.affinity.isolate_relay_cpu"),
+            patch("almond_axol.utils.affinity.prioritize_capture_threads"),
+        ):
+            with patch.multiple(video_proc, **patches):
+                video_proc._relay_main(conn, {"overhead": dict(SPEC)}, 30)
+    finally:
+        if collecting:
+            gc.enable()
     ready = conn.sent[0]
     assert ready[0] == "ready" and len(ready) == 6
     return ready[5]
