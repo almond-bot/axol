@@ -78,7 +78,9 @@ def _target(shoulder_1: float = 0.0) -> np.ndarray:
     return q
 
 
-def _arm(*, is_left: bool = True, model_dir: str | None = None) -> AxolArm:
+def _arm(
+    *, is_left: bool = True, model_dir: str | None = None, hz: float | None = None
+) -> AxolArm:
     global _gravity
     if _gravity is None:
         _gravity = GravityCompensator()
@@ -86,6 +88,8 @@ def _arm(*, is_left: bool = True, model_dir: str | None = None) -> AxolArm:
     if model_dir is not None:
         side = "left" if is_left else "right"
         arm_config = replace(getattr(config, side), joint_tracker_model_dir=model_dir)
+        if hz is not None:
+            arm_config = replace(arm_config, joint_tracker_hz=hz)
         config = replace(config, **{side: arm_config})
     arm = AxolArm(MagicMock(), config, _gravity, is_left=is_left)
     # Fake motors and offsets keep the send path off the bus; the offset
@@ -134,7 +138,7 @@ class JointTrackerWiringTest(unittest.IsolatedAsyncioTestCase):
         arm = _arm(model_dir=_MODEL_DIR)
         (shaper,) = _FakeShaper.instances
         self.assertEqual((shaper.model_dir, shaper.label), (_MODEL_DIR, "left"))
-        self.assertEqual(shaper.sample_time_s, 1 / 30)
+        self.assertEqual(shaper.sample_time_s, 1 / 30)  # the config's 30 Hz, in s
         self.assertEqual(shaper.send, arm._send_motion_target)
 
         await arm.motion_control(_target(0.2))
@@ -145,6 +149,13 @@ class JointTrackerWiringTest(unittest.IsolatedAsyncioTestCase):
         # goes through the same clip and send as an inline command.
         await shaper.send(_target(0.25))
         self.assertAlmostEqual(_sent_shoulder_1(arm), 0.25)
+
+    async def test_the_shaper_gets_the_configured_rate_as_a_time_step_in_seconds(
+        self,
+    ) -> None:
+        _arm(model_dir=_MODEL_DIR, hz=50.0)
+        (shaper,) = _FakeShaper.instances
+        self.assertEqual(shaper.sample_time_s, 0.02)
 
     async def test_max_step_compares_the_callers_targets_not_the_sent_ones(
         self,
@@ -313,11 +324,11 @@ class JointTrackerRealShaperTest(unittest.IsolatedAsyncioTestCase):
 
 
 class JointTrackerConfigTest(unittest.TestCase):
-    def test_joint_tracker_is_off_with_a_30_hz_period(self) -> None:
+    def test_joint_tracker_is_off_at_30_hz(self) -> None:
         arm = ArmConfig()
 
         self.assertIsNone(arm.joint_tracker_model_dir)
-        self.assertEqual(arm.joint_tracker_sample_time_s, 1 / 30)
+        self.assertEqual(arm.joint_tracker_hz, 30.0)
 
     def test_a_blank_model_dir_is_rejected(self) -> None:
         for blank in ("", "   "):
@@ -327,13 +338,13 @@ class JointTrackerConfigTest(unittest.TestCase):
             ):
                 ArmConfig(joint_tracker_model_dir=blank)
 
-    def test_the_sample_period_must_be_finite_and_positive(self) -> None:
-        for bad in (0.0, -1 / 30, float("nan"), float("inf")):
+    def test_the_rate_must_be_finite_and_positive(self) -> None:
+        for bad in (0.0, -30.0, float("nan"), float("inf")):
             with (
-                self.subTest(sample_time_s=bad),
-                self.assertRaisesRegex(ValueError, "joint_tracker_sample_time_s"),
+                self.subTest(hz=bad),
+                self.assertRaisesRegex(ValueError, "joint_tracker_hz"),
             ):
-                ArmConfig(joint_tracker_sample_time_s=bad)
+                ArmConfig(joint_tracker_hz=bad)
 
     def test_the_mirrored_arm_gets_no_model_dir(self) -> None:
         mirrored = ArmConfig(joint_tracker_model_dir=_MODEL_DIR).mirror_to_right()

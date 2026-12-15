@@ -40,7 +40,7 @@ The batch size sets how many commands Joint Tracker solves and sends together. T
 axol teleop --axol.left.joint_tracker_batch_size 2 --axol.right.joint_tracker_batch_size 2
 ```
 
-With a batch size of 2 or more, Joint Tracker waits until it has that many commands. It solves them together, then sends the points one time step apart (1/30 second by default). Joint Tracker solves less often, which helps a slower Host Computer keep up.
+With a batch size of 2 or more, Joint Tracker waits until it has that many commands. It solves them together, then sends the points at a steady rate (30 Hz by default). Joint Tracker solves less often, which helps a slower Host Computer keep up.
 
 A larger batch size has two costs:
 

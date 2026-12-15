@@ -795,10 +795,11 @@ class ArmConfig:
     )
     # Folder with this arm's Joint Tracker models. Unset turns Joint Tracker off.
     joint_tracker_model_dir: str | None = None
-    # Time step [s] that Joint Tracker assumes between commands. Controls how fast
-    # Joint Tracker sends out samples though samples can come in at any rate.
-    # Lower will result in faster computation time for Joint Tracker
-    joint_tracker_sample_time_s: float = 1 / 30
+    # Rate [Hz] that Joint Tracker assumes between commands, so its time step is
+    # 1 / joint_tracker_hz seconds. Controls how fast Joint Tracker sends out
+    # samples though samples can come in at any rate. Higher (a smaller time step)
+    # will result in faster computation time for Joint Tracker.
+    joint_tracker_hz: float = 30.0
     # Commands Joint Tracker solves and sends together. `1` solves one command at a
     # time. A larger batch solves less often, but waits for each batch to fill. Set
     # it at startup. It cannot be larger than the model allows.
@@ -813,13 +814,10 @@ class ArmConfig:
                 "joint_tracker_model_dir is empty. Give the model folder, or leave it "
                 "unset to turn Joint Tracker off."
             )
-        if not (
-            math.isfinite(self.joint_tracker_sample_time_s)
-            and self.joint_tracker_sample_time_s > 0.0
-        ):
+        if not (math.isfinite(self.joint_tracker_hz) and self.joint_tracker_hz > 0.0):
             raise ValueError(
-                "joint_tracker_sample_time_s must be a finite number above zero, got "
-                f"{self.joint_tracker_sample_time_s:g}. This sets the control rate in Hz."
+                "joint_tracker_hz must be a finite number above zero, got "
+                f"{self.joint_tracker_hz:g}. This sets the control rate in Hz."
             )
         if (
             isinstance(self.joint_tracker_batch_size, bool)
