@@ -69,7 +69,20 @@ from .commands import (
 from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .lidar_link import DEFAULT_POINTS, LidarHub, MapInUseError, lidar_configured
 from .manager import Session, SessionManager
-from .robot_link import STATE_ERROR, RobotLink, scoped_motor_faults
+from .ready import (
+    MSG_UNEXPECTED,
+    ReadyHooks,
+    ReadyKeeper,
+    TeleopPhase,
+    streaming_camera_spec,
+)
+from .robot_link import (
+    STATE_CONNECTED,
+    STATE_DISCONNECTED,
+    STATE_ERROR,
+    RobotLink,
+    scoped_motor_faults,
+)
 from .runner import OperationRunner, prove_motors_torque_free
 from .safety_link import SafetyLink
 from .scene_link import SceneHub
@@ -92,6 +105,14 @@ _HOST_POWER_DELAY_S = 0.5
 # Least time (s) between automatic re-checks of a hardware-cleanup lockout,
 # run while the control panel polls /api/op/status.
 _LOCKOUT_RECHECK_S = 3.0
+# How long the keep-ready supervisor waits for a just-connected link's first
+# complete motor survey (the start gate refuses an older one).
+_KEEP_READY_SURVEY_WAIT_S = 5.0
+# What the keep-ready supervisor starts: Teleop on the hardware. ``sim`` is a
+# per-run field, so it is named here rather than left to a saved value.
+_KEEP_READY_TELEOP_ARGS: dict[str, Any] = {"sim": False}
+_KEEP_READY_SILENT = "Axol isn't answering. Turn on its power."
+_KEEP_READY_NO_LINK = "Axol could not connect. Check its power and its USB cable."
 
 
 class RunRequest(BaseModel):
@@ -134,12 +155,20 @@ class OpStartRequest(BaseModel):
     config (serials, capture/record resolution, per-camera stream/record enable,
     per-eye selection). Whether a slot is stereo is auto-detected from its
     serial, not passed in. The legacy ``"resolution"`` key is still accepted as
-    the streaming resolution.
+    the streaming resolution. Teleop started without ``cameras`` streams
+    every camera that has a serial, whatever the saved spec switches off.
+
+    ``prepare`` asks the server to get the hardware ready first: identify the
+    CAN hardware, connect Axol and wait for its motor survey, and connect
+    Jelly. A step that fails answers 409 with the reason and starts nothing.
+    It is ignored for a sim or Mantis run. For Teleop, when Teleop is already
+    starting or running on Axol, the answer is that session.
     """
 
     op: str
     args: dict[str, Any] = {}
     cameras: dict[str, Any] | None = None
+    prepare: bool = False
 
 
 class JogPoseRequest(BaseModel):
@@ -1006,7 +1035,14 @@ def _usb_status_dict(status: adb.AdbStatus) -> dict[str, Any]:
     }
 
 
-def create_app(static_dir: Path | None = None) -> FastAPI:
+def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> FastAPI:
+    """Build the ``axol serve`` application.
+
+    ``keep_ready`` turns on the supervisor that keeps Teleop running on the
+    hardware with no browser open (see :mod:`.ready`). It is off unless the
+    caller asks for it, so an embedded or hand-run server never takes the
+    robot by itself; ``axol serve`` turns it on for the installed service.
+    """
     # ``create_app`` is the public embedding surface as well as the factory
     # used by ``axol serve``. Mark a root embedding before constructing any
     # API-owned state so it cannot silently bypass the hosted path gates.
@@ -3955,6 +3991,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             "session": session.to_dict() if session else None,
             "policy": runner.policy_state(),
             "lockout": runner.hardware_cleanup_lockout(),
+            "keepReady": keeper.status(),
         }
 
     @app.post("/api/op/clear-lockout")
@@ -3981,6 +4018,59 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/op/start")
     async def op_start(req: OpStartRequest) -> JSONResponse:
+        # An operator's Start ends the pause their Stop began (see .ready).
+        keeper.resume()
+        if not _start_wants_prepare(req):
+            return await _start_operation(req)
+        # One bring-up at a time: a Start pressed while the keep-ready
+        # supervisor is mid-attempt waits for it instead of connecting the
+        # hardware a second time or losing the race to start.
+        async with keeper.lock:
+            running = runner.is_running()
+            if (
+                running
+                and req.op == "teleop"
+                and _keep_ready_teleop_phase() in ("starting", "ready")
+            ):
+                # Teleop is already up on Axol: that is what was asked for.
+                session = runner.current()
+                assert session is not None
+                return JSONResponse(session.to_dict())
+            # With something else holding the hardware the start below gives
+            # its usual refusal; there is nothing to connect behind it.
+            if not running and not _diagnostic_session_active():
+                reason = await keeper.prepare()
+                if reason is not None:
+                    return JSONResponse({"error": reason}, status_code=409)
+            return await _start_operation(req)
+
+    def _start_wants_prepare(req: OpStartRequest) -> bool:
+        """Whether a Start asked for a bring-up that applies to its run.
+
+        The bring-up connects Axol, so it is for a run on Axol's hardware: not
+        a sim run, and not one on the Mantis rigs.
+        """
+        cmd = COMMANDS.get(req.op)
+        if not req.prepare or cmd is None or req.op not in operation_ids():
+            return False
+        try:
+            args = normalize_boolean_args(
+                req.op, settings.merged_args(req.op, req.args)
+            )
+            sim = cmd.sim_flag is not None and flag_enabled(args.get(cmd.sim_flag))
+            mantis = cmd.supports_mantis and flag_enabled(args.get("mantis"))
+        except ValueError:
+            # A bad value: the start itself reports it.
+            return False
+        return cmd.uses_can_bus and not sim and not mantis
+
+    async def _start_operation(req: OpStartRequest) -> JSONResponse:
+        """Start an in-process operation behind every launch gate.
+
+        Shared by the operator's ``POST /api/op/start`` and the keep-ready
+        supervisor, so both pass the same reservations, link survey and
+        motor-fault checks.
+        """
         if req.op not in operation_ids():
             return JSONResponse(
                 {"error": f"unknown operation: {req.op}"}, status_code=400
@@ -4094,11 +4184,16 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
                 fault_response = await _motor_fault_response()
                 if fault_response is not None:
                     return fault_response
+            cameras = req.cameras
+            if req.op == "teleop" and cameras is None:
+                # Teleop always shows the cameras: stream every assigned one,
+                # also where the saved spec has streaming switched off.
+                cameras = streaming_camera_spec(settings.cameras())
             try:
                 session = runner.start(
                     req.op,
                     launch_args,
-                    cameras=req.cameras,
+                    cameras=cameras,
                     loop=asyncio.get_running_loop(),
                 )
             except RuntimeError as exc:
@@ -4131,6 +4226,9 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             if runner.arms_need_stop_choice():
                 return JSONResponse({"needsChoice": True})
             arms = None
+        # An operator's Stop stays stopped: the keep-ready supervisor leaves
+        # the robot alone until the next Start, also when nothing was running.
+        keeper.pause()
         session = await asyncio.to_thread(runner.stop, arms)
         if session is None:
             return JSONResponse({"error": "no operation running"}, status_code=404)
@@ -4142,6 +4240,209 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         if not ok:
             return JSONResponse({"error": "no episode control active"}, status_code=409)
         return JSONResponse({"ok": True})
+
+    # -- keep ready (serve/ready.py) ----------------------------------------
+    #
+    # The supervisor that keeps Teleop running on the hardware with no page
+    # open. Its steps call the endpoint coroutines above, the ones a page's
+    # own requests run, so every reservation, discovery rule, manual-disconnect
+    # pause and motor-fault gate they hold applies to it unchanged. A Start
+    # with ``prepare`` runs the same steps (see op_start).
+
+    def _response_body(response: JSONResponse) -> dict[str, Any]:
+        """The JSON object one of this app's own responses carries."""
+        try:
+            body = json.loads(bytes(response.body))
+        except ValueError:
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    def _keep_ready_teleop_phase() -> TeleopPhase | None:
+        session = runner.current()
+        if session is None or session.command_id != "teleop":
+            return None
+        # A sim run or the Mantis rigs are not Axol standing ready.
+        if flag_enabled(session.args.get("sim")) or flag_enabled(
+            session.args.get("mantis")
+        ):
+            return None
+        if session.status == "starting":
+            return "starting"
+        if session.status == "running":
+            progress = session.progress
+            return "ready" if progress is None or progress.is_ready else "starting"
+        return "stopping"
+
+    def _keep_ready_profile() -> str:
+        value = settings.snapshot()["values"].get("system.hardware_profile")
+        return "mantis" if str(value or "").strip().lower() == "mantis" else "axol"
+
+    def _keep_ready_uses_arms() -> bool:
+        """Whether the Teleop the supervisor starts drives Axol's arms.
+
+        Classified with the helpers the start gate uses. Teleop with the arms
+        switched off drives Jelly alone and needs no Axol link.
+        """
+        cmd = COMMANDS["teleop"]
+        try:
+            args = normalize_boolean_args(
+                "teleop", settings.merged_args("teleop", dict(_KEEP_READY_TELEOP_ARGS))
+            )
+            flags = {
+                flag: flag_value(args.get(flag), flag_default(cmd, flag))
+                for flag in safety_flags(cmd)
+            }
+        except ValueError:
+            # A bad saved value: the start itself reports it.
+            return True
+        return not is_robot_free(cmd, flags)
+
+    async def _keep_ready_discover() -> str | None:
+        """Identify the attached CAN hardware, as an open page's check does."""
+        inventory = await can_interfaces()
+        assert isinstance(inventory, dict)
+        link = robot.status()
+        # A pass takes the idle link down, so it only runs while the link is
+        # closed, failed, or open on hardware that is no longer there. A link
+        # that is up on present hardware has nothing left to identify.
+        link_free = link["state"] in (STATE_DISCONNECTED, STATE_ERROR) or (
+            link["state"] == STATE_CONNECTED
+            and not inventory["profiles"][link.get("profile") or "axol"]["present"]
+        )
+        if not link_free:
+            return None
+        status = inventory["discovery"]["status"]
+        root = os.geteuid() == 0
+        if root:
+            result: dict[str, Any] | JSONResponse | None = None
+            if status in {"needed", "running"}:
+                result = await can_discover()
+            elif status in {"unidentified", "partial", "error"}:
+                # Switching hardware on changes nothing the host can see, so
+                # a pass that found it silent is repeated.
+                result = await can_discover(force=True)
+            if result is not None:
+                status = can_discovery.status
+        if status not in _CAN_DISCOVERY_BLOCKING:
+            return None
+        if status == "unidentified":
+            return "Hardware is plugged in but not answering. Turn on its power."
+        if status == "error":
+            return (
+                "The Host Computer could not check its hardware. "
+                "If this keeps happening, restart it."
+            )
+        if status == "needed" and not root:
+            return "New CAN hardware needs setup. Run `axol can.setup`."
+        return "The Host Computer is checking its hardware."
+
+    async def _keep_ready_link_axol() -> str | None:
+        link = robot.status()
+        channels = link.get("channels") or {}
+        on_target = (
+            link["state"] == STATE_CONNECTED
+            and link.get("profile") == "axol"
+            and (channels.get("left"), channels.get("right")) == settings.can_channels()
+        )
+        if not on_target:
+            inventory = await can_interfaces()
+            assert isinstance(inventory, dict)
+            if not inventory["profiles"]["axol"]["present"]:
+                return "Axol isn't plugged in. Check its USB cable."
+            result = await robot_connect(RobotConnectRequest(automatic=True))
+            if isinstance(result, JSONResponse):
+                body = _response_body(result)
+                if body.get("automaticConnectSuppressed"):
+                    return "Axol was disconnected by hand. Connect it again."
+                _logger.info("keep-ready: Axol connect refused: %s", body.get("error"))
+                return _KEEP_READY_NO_LINK
+            if result.get("state") != STATE_CONNECTED:
+                _logger.info("keep-ready: Axol connect failed: %s", result.get("error"))
+                return _KEEP_READY_NO_LINK
+        # A link that just opened has no motor survey yet, and the start gate
+        # refuses to judge the motors on anything older.
+        deadline = time.monotonic() + _KEEP_READY_SURVEY_WAIT_S
+        while not _survey_timestamp_is_fresh(robot.status().get("lastPing")):
+            if time.monotonic() >= deadline:
+                return _KEEP_READY_SILENT
+            await asyncio.sleep(0.2)
+        return None
+
+    async def _keep_ready_connect_robot() -> str | None:
+        """Connect the idle Axol link and wait for its first motor survey."""
+        reason = await _keep_ready_link_axol()
+        if reason is not None and not _keep_ready_uses_arms():
+            return None
+        return reason
+
+    async def _keep_ready_connect_jelly() -> None:
+        """Connect Jelly's wheels and lift where they are present and idle."""
+        inventory = await can_interfaces()
+        assert isinstance(inventory, dict)
+        states = jelly.status()
+        for device in JELLY_DEVICES:
+            presence = inventory["devices"][device]
+            if (
+                not presence["present"]
+                or presence["automaticConnectSuppressed"]
+                or presence["discoveryBlocked"]
+            ):
+                continue
+            if states[device]["state"] not in (STATE_DISCONNECTED, STATE_ERROR):
+                continue
+            result = await jelly_connect(device, JellyConnectRequest(automatic=True))
+            if isinstance(result, JSONResponse):
+                _logger.info(
+                    "keep-ready: Jelly %s connect refused: %s",
+                    device,
+                    _response_body(result).get("error"),
+                )
+
+    async def _keep_ready_start_teleop() -> str | None:
+        # No camera spec of its own: the start streams every assigned camera.
+        response = await _start_operation(
+            OpStartRequest(op="teleop", args=dict(_KEEP_READY_TELEOP_ARGS))
+        )
+        body = _response_body(response)
+        if response.status_code == 200 and body.get("status") != "error":
+            return None
+        _logger.info("keep-ready: Teleop did not start: %s", body.get("error"))
+        if response.status_code == 200:
+            # The run failed while it was set up. Its session keeps the detail.
+            return MSG_UNEXPECTED
+        # Motors that do not answer are nearly always switched off. Say that
+        # rather than list them; any other refusal is passed on as it is.
+        link = robot.status()
+        faults = link.get("faults") or []
+        if link.get("connected") and faults:
+            if not link.get("reachableCount"):
+                return _KEEP_READY_SILENT
+            if all(fault.get("problem") == "unreachable" for fault in faults):
+                return "Some of Axol's motors aren't answering. Check their power."
+        return str(body.get("error") or MSG_UNEXPECTED)
+
+    async def _keep_ready_stop() -> None:
+        await asyncio.to_thread(runner.stop, None)
+
+    keeper = ReadyKeeper(
+        ReadyHooks(
+            operation_running=lambda: runner.is_running(),
+            teleop_phase=_keep_ready_teleop_phase,
+            session_active=_diagnostic_session_active,
+            # A provision rewrites the host as an update does.
+            updating=lambda: bool(updater.updating or updater.installing),
+            lockout=lambda: runner.hardware_cleanup_lockout(),
+            hardware_profile=_keep_ready_profile,
+            discover=_keep_ready_discover,
+            connect_robot=_keep_ready_connect_robot,
+            connect_jelly=_keep_ready_connect_jelly,
+            start_teleop=_keep_ready_start_teleop,
+            stop=_keep_ready_stop,
+        ),
+        enabled=keep_ready,
+    )
+    # For a process that embeds the app (and the tests) to reach.
+    app.state.keep_ready = keeper
 
     @app.get("/api/commands")
     async def get_commands() -> list[dict[str, Any]]:
@@ -4274,12 +4575,16 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             owner.unsubscribe(session, queue)
 
     @app.on_event("startup")
-    async def _start_battery_link() -> None:
+    async def _startup() -> None:
         # Poll the paired packs and, on a Jelly, pair them by itself.
         battery.start()
+        # Bring Teleop up on the hardware (a no-op unless keep_ready is on).
+        keeper.start()
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        # First, so nothing connects or starts behind the teardown below.
+        await keeper.close()
         if can_discovery_task is not None and not can_discovery_task.done():
             try:
                 await asyncio.wait_for(

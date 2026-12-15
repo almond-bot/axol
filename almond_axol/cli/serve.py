@@ -9,15 +9,22 @@ streams their output, and stops them. The four core operations (teleop,
 gravity-comp, collect-data, run-policy) run in-process so they share one robot
 connection; the setup/calibration commands run as ``axol`` subprocesses.
 
+Run as the installed service it also keeps the robot ready: it connects Axol
+and starts Teleop on the hardware with no browser open (``--keep-ready``, see
+``almond_axol/serve/ready.py``). A hand-run server leaves the hardware alone
+until it is asked.
+
     axol serve                  # serve on https://localhost:8001
     axol serve --port 9000
     axol serve --open           # also open a browser window on startup
     axol serve --host 127.0.0.1 # localhost only
+    axol serve --keep-ready     # connect Axol and keep Teleop running
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import threading
 import time
@@ -35,7 +42,7 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
     """Register the ``serve`` subcommand."""
     parser = subparsers.add_parser(
         "serve",
-        help="Run the web control panel + API server.",
+        help="Serve the Teleop page and its API.",
     )
     parser.add_argument(
         "--host",
@@ -62,7 +69,35 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
             "machine without mixed-content blocking."
         ),
     )
+    parser.add_argument(
+        "--keep-ready",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Connect Axol and keep Teleop running on the hardware, with no "
+            "browser open. On by default when run as the installed service, "
+            "off when run by hand."
+        ),
+    )
     parser.set_defaults(func=run)
+
+
+def _runs_as_service() -> bool:
+    """Whether systemd started this process as a unit's main process.
+
+    Decides the ``--keep-ready`` default. A robot installed before the flag
+    existed keeps its old unit file through a self-update, so the service has
+    to be recognized without the flag. systemd sets ``INVOCATION_ID`` for
+    everything it starts. That variable also reaches processes a service
+    spawns (a shell in a terminal that runs as a user service, say), so where
+    systemd names the process it started (``SYSTEMD_EXEC_PID``, systemd 248
+    and later) that must be this one. A developer's hand-run server must never
+    take the hardware by itself.
+    """
+    if not os.environ.get("INVOCATION_ID"):
+        return False
+    exec_pid = os.environ.get("SYSTEMD_EXEC_PID")
+    return exec_pid is None or exec_pid == str(os.getpid())
 
 
 def _static_dir_candidates() -> tuple[Path, ...]:
@@ -131,10 +166,13 @@ def run(args: argparse.Namespace) -> None:
     lan_ip = _local_ip() if args.host in {"0.0.0.0", "::"} else args.host
 
     static_dir = _find_static_dir()
-    app = create_app(static_dir)
+    keep_ready = getattr(args, "keep_ready", None)
+    if keep_ready is None:
+        keep_ready = _runs_as_service()
+    app = create_app(static_dir, keep_ready=keep_ready)
 
     local = f"{scheme}://localhost:{args.port}"
-    print("Axol control panel:")
+    print("Axol Teleop page:")
     print(f"  Local : {local}")
     if args.host == "0.0.0.0":
         print(f"  LAN   : {scheme}://{lan_ip}:{args.port}")
@@ -150,6 +188,8 @@ def run(args: argparse.Namespace) -> None:
             "here, run `axol web.install`, or `npm ci && npm run build` in "
             "web/ in a checkout)"
         )
+    if keep_ready:
+        print("  Keeping Axol ready: Teleop starts on the hardware by itself.")
 
     if args.open:
         _open_browser_when_ready(local)

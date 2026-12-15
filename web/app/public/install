@@ -246,10 +246,20 @@ fi
 # Update button -- the way to take the fix -- is unreachable. It is started
 # after provisioning, whatever the outcome.
 
+# The service keeps Axol ready: it connects the robot and starts Teleop with
+# no browser open (`axol serve --keep-ready`). Pass the flag on ExecStart when
+# the installed release knows it. This script can be newer than the release it
+# installs, and `axol serve` exits on a flag it does not know, which would
+# leave the service restarting forever.
+SERVE_ARGS=""
+case "$("${BIN_DIR}/axol" serve --help 2>/dev/null || true)" in
+    *--keep-ready*) SERVE_ARGS=" --keep-ready" ;;
+esac
+
 say "Writing ${SERVICE_FILE}..."
 cat > "${SERVICE_FILE}" <<EOF
 [Unit]
-Description=Axol control panel (axol serve)
+Description=Axol (axol serve)
 # nvpmodel.service applies the power mode \`axol provision\` recorded for the
 # next boot; the tuning below reads that mode, so it must run first. Ordering
 # after a unit that does not exist (off a Jetson) is a no-op.
@@ -261,7 +271,7 @@ Wants=network-online.target
 # CAN interrupt, camera daemon scheduling) at every boot: it resets on reboot.
 # A no-op off a Jetson; the leading '-' keeps a failure from blocking serve.
 ExecStartPre=-${BIN_DIR}/axol provision --boot
-ExecStart=${BIN_DIR}/axol serve
+ExecStart=${BIN_DIR}/axol serve${SERVE_ARGS}
 Restart=always
 RestartSec=3
 # Permit the Rust CAN children to request their bounded SCHED_FIFO priority.
@@ -334,7 +344,7 @@ systemctl restart "${SERVICE_NAME}"
 if [ "${PROVISION_RC}" -eq 3 ]; then
     printf "\033[1;33m[axol]\033[0m %s\n" "Some optional features could not be installed (see the steps named above). Axol works without them; fix the step and re-run the installer to add them."
 elif [ "${PROVISION_RC}" -ne 0 ]; then
-    die "Provisioning failed (see the step named above). axol serve is running, so the control panel can apply a fixed release via Update; or fix the step and re-run the installer."
+    die "Provisioning failed (see the step named above). axol serve is running, so the Teleop page can apply a fixed release with Update; or fix the step and re-run the installer."
 fi
 [ -x "${BIN_DIR}/axol-rt" ] \
     || die "axol-rt did not end up on the shared PATH (expected ${BIN_DIR}/axol-rt)."
@@ -347,7 +357,7 @@ say ""
 say "Done! axol serve is running and will start automatically at boot."
 say ""
 if [ -z "${BUNDLE}" ]; then
-    say "  Control panel : https://axol.almond.bot"
+    say "  Teleop page   : https://axol.almond.bot"
 fi
 if [ -n "${LAN_IP}" ]; then
     say "  This machine  : https://${LAN_IP}:8001 (open once to accept the certificate)"

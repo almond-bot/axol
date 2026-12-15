@@ -69,6 +69,9 @@ class _Settings:
         )
         return {"values": values, "cameras": None, "advanced": {}}
 
+    def cameras(self) -> dict[str, Any] | None:
+        return None
+
     def merged_args(self, _command: str, args: dict[str, Any]) -> dict[str, Any]:
         merged = dict(self.merged_values)
         merged.update(args)
