@@ -33,6 +33,8 @@ def _isolated_agent_moves(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(
         agent_robot, "FAILED_MOVES_DIR", tmp_path / "agent-failed-moves"
     )
+    monkeypatch.setattr(agent_robot, "GRIP_CLOSED_PATH", tmp_path / "grip-closed.json")
+    monkeypatch.setattr(agent_robot, "OFFSETS_PATH", tmp_path / "line-up-offsets.jsonl")
 
 
 @pytest.fixture(autouse=True)

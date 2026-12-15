@@ -143,8 +143,10 @@ The first time the agent follows an object, the camera model loads. Plan for up 
 Visual servoing uses Meta's SAM 3 camera model. Without it, a pick goes in along the path it planned.
 
 1. On Hugging Face, open the [facebook/sam3](https://huggingface.co/facebook/sam3) page and accept the SAM License. You need a free Hugging Face account.
-2. Add the `sam3` extra to the robot's install. See [Optional extras](/advanced/development-install#optional-extras).
-3. On the robot, run `hf auth login` and paste a Hugging Face access token.
+2. Install SAM 3 on the robot:
+   - On [Thor](https://almond.bot/compute) compute, update the robot from the control panel. The update installs SAM 3 to run on the GPU.
+   - On other compute, add the `sam3` extra to the robot's install. See [Optional extras](/advanced/development-install#optional-extras). SAM 3 then runs on the CPU, which is too slow to follow an object well.
+3. On the robot, run `sudo /opt/axol/uv/tools/almond-axol/bin/hf auth login` and paste a Hugging Face access token.
 
 ## Stop the agent
 

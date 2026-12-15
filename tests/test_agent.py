@@ -1518,14 +1518,22 @@ def test_a_pick_says_whether_the_jaws_stopped_on_something() -> None:
     assert _holding(0.02, PARCEL, 0.006)["jaws_stopped_cm"] == pytest.approx(
         0.6, abs=0.05
     )
-    # Glasses on the Thor: the fingers caught the lens's rim (0.3 cm for
-    # points 7.7 cm apart), and it slipped out as the arm lifted.
-    rim = 0.003 / PARALLEL.gap_m
-    thin = _holding(rim, PARALLEL, 0.077, rim)
+    # On the Thor the parallel jaws stop 0.3 cm apart on nothing. Before an
+    # arm has learned that, a close that narrow may be empty: unsure.
+    empty = 0.003
+    closed = empty / PARALLEL.gap_m
+    near = _holding(closed, PARALLEL, 0.077, closed)
+    assert near["holding"] == "unsure" and "wrist camera" in near["check"]
+    # Once learned, the same close is a miss ...
+    missed = _holding(closed, PARALLEL, 0.077, None, empty)
+    assert missed["holding"] is False and "missed" in missed["check"]
+    # ... and a rim 7 mm thick held, then slipped out as the arm lifted.
+    rim = 0.007 / PARALLEL.gap_m
+    thin = _holding(rim, PARALLEL, 0.077, rim, empty)
     assert thin["holding"] is True and "thin edge" in thin["check"]
-    slipped = _holding(rim, PARALLEL, 0.077, 0.0)
+    slipped = _holding(rim, PARALLEL, 0.077, closed, empty)
     assert slipped["holding"] is False and "slipped out" in slipped["check"]
-    assert slipped["jaws_after_lift_cm"] == 0.0
+    assert slipped["jaws_after_lift_cm"] == 0.3
     # A firm grip says to check the wrist camera, not the head camera.
     firm = _holding(0.2, PARALLEL, 0.03, 0.2)
     assert firm["holding"] is True and "wrist camera" in firm["check"]
@@ -1615,7 +1623,10 @@ def test_lining_up_stops_short_and_shows_the_wrist_camera() -> None:
     jpeg, out = tools.line_up("overhead", 319.5, 179.5, 319.5, 219.5)
     assert jpeg is not None and jpeg[:2] == b"\xff\xd8"
     assert out["camera"] == "left_arm" and out["arm"] == "left"
-    assert 'camera "left_arm"' in out["next"]
+    # The fingers' closing points are marked on the wrist image, and the
+    # next step is grasp, or align on that image.
+    assert out["marks"] is not None and "grasp" in out["next"]
+    assert "align" in out["next"]
     # One move: the pick's approach pose, turned and open, and no grip.
     _side, grasp, width, _ = tools.finger_grasp("overhead", 319.5, 179.5, 319.5, 219.5)
     assert len(session.moves) == 1

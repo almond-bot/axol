@@ -104,6 +104,18 @@ PICK_WRIST_SLOTS = ("left_arm", "right_arm")
 JAW_GAP_M = 0.005
 # Jaws that close to less than this apart (m) held nothing.
 MISSED_GAP_M = 0.002
+# An empty gripper doesn't read fully closed: the jaws stop a few millimetres
+# short of the calibrated stop (0.3 cm on the Thor's parallel fingers). Each
+# arm's empty reading is learned from its own closes, kept here: the lowest
+# of the last GRIP_CLOSED_KEPT closes that stopped under EMPTY_MAX_M.
+GRIP_CLOSED_PATH = Path.home() / ".almond" / "agent" / "grip-closed.json"
+GRIP_CLOSED_KEPT = 10
+EMPTY_MAX_M = 0.008
+# A close that stops within this of the arm's empty reading held nothing (m).
+EMPTY_MARGIN_M = 0.0015
+# Before an arm has an empty reading, jaws that stop narrower than this (m)
+# may have closed on nothing: the pick says it can't tell.
+UNSURE_GAP_M = 0.006
 # Jaws that stop narrower than this share of the width between the pick's
 # points may hold only a thin edge of the object (m / m).
 THIN_GRIP_SHARE = 0.25
@@ -123,6 +135,21 @@ FAILED_MOVES_KEPT = 20
 # trajectory and how it ended, and how many of them.
 MOVES_DIR = Path.home() / ".almond" / "agent" / "moves"
 MOVES_KEPT = 50
+# Where each correction align made to a line-up is kept (one JSON line
+# each), and how many: a steady one says the overhead camera's placement
+# is off. The latest OFFSETS_USED of them, when they agree within
+# OFFSET_SPREAD_M and number at least OFFSETS_MIN, shift the next line-ups.
+OFFSETS_PATH = Path.home() / ".almond" / "agent" / "line-up-offsets.jsonl"
+OFFSETS_KEPT = 200
+OFFSETS_USED = 5
+OFFSETS_MIN = 3
+OFFSET_SPREAD_M = 0.015
+# The furthest one align moves a lined-up gripper across (m): further, the
+# wrist camera sees something else than the line-up was for.
+ALIGN_MAX_M = 0.08
+# A gripper this far (m) from where line_up or align left it is no longer
+# lined up: grasp asks for a new line-up.
+LINED_UP_M = 0.02
 # The surface under an object, as the planning scene shows it, must be
 # within this of where the overhead camera's newest depth puts it (m).
 SUPPORT_AGREE_M = 0.03
@@ -203,27 +230,44 @@ def _holding(
     shape: GripperShape,
     width: float,
     lifted: float | None = None,
+    empty: float | None = None,
 ) -> dict:
     """What a pick tells the agent about its grasp, from where the jaws
     stopped as they closed (``measured`` opening) and after the lift
-    (``lifted``); None when the robot doesn't report it."""
+    (``lifted``); None when the robot doesn't report it. ``empty`` is how
+    far apart (m) this arm's jaws stop when they close on nothing, when
+    known (:data:`GRIP_CLOSED_PATH`)."""
     if measured is None:
         return {
             "holding": "unknown",
             "check": "Look again to see whether the gripper holds the object.",
         }
     gap = max(0.0, measured) * shape.gap_m
-    if gap < MISSED_GAP_M:
+    missed = MISSED_GAP_M if empty is None else empty + EMPTY_MARGIN_M
+    if gap < missed:
         return {
             "holding": False,
             "jaws_stopped_cm": _cm(gap),
             "check": (
-                "The gripper closed all the way: it missed. Look again and "
-                "try with better points."
+                "The gripper closed as far as it closes on nothing: it missed. "
+                "Look again and try with better points."
             ),
         }
     after = None if lifted is None else max(0.0, lifted) * shape.gap_m
-    if after is not None and after < MISSED_GAP_M:
+    if empty is None and gap < UNSURE_GAP_M:
+        out = {
+            "holding": "unsure",
+            "jaws_stopped_cm": _cm(gap),
+            "check": (
+                f"The jaws closed to {_cm(gap)} cm. This arm doesn't know yet "
+                "how far it closes on nothing, so it may have missed. Check the "
+                "wrist camera image: the object must be between the fingers."
+            ),
+        }
+        if after is not None:
+            out["jaws_after_lift_cm"] = _cm(after)
+        return out
+    if after is not None and after < missed:
         return {
             "holding": False,
             "jaws_stopped_cm": _cm(gap),
@@ -352,6 +396,22 @@ class _Chosen:
     track: Any
 
 
+@dataclass
+class _LinedUp:
+    """A gripper that :meth:`RobotTools.line_up` (and :meth:`RobotTools.align`)
+    left lined up over an object, ready for :meth:`RobotTools.grasp`."""
+
+    chosen: _Chosen
+    camera: str
+    """The camera whose pixels the line-up took."""
+    pixels: tuple[float, float, float, float]
+    approach: Approach
+    learned: np.ndarray
+    """The kept correction line_up applied (torso frame, m)."""
+    aligned: np.ndarray
+    """What align moved it by since (torso frame, m)."""
+
+
 class RobotTools:
     """The agent's robot actions (see the module docs).
 
@@ -395,6 +455,8 @@ class RobotTools:
         self._stop = threading.Event()
         # The last move's guard, for its verdict and what its checks cost.
         self._guard: MoveGuard | None = None
+        # Each arm lined up by line_up or align, for grasp.
+        self._lined: dict[str, _LinedUp] = {}
 
     # -- stopping --------------------------------------------------------------
 
@@ -545,22 +607,59 @@ class RobotTools:
         R = look.T_scene_cam[:3, :3]
         return look.T_scene_cam[:3, 3].copy(), R @ d_cam
 
+    def project(self, look: Look, point: np.ndarray) -> tuple[float, float] | None:
+        """Where the torso-frame ``point`` shows in the image of ``look`` (its
+        shown pixels), or None when it is behind the camera or outside."""
+        T = self._torso_now()
+        if T is None:
+            return None
+        p = np.linalg.inv(T) @ np.r_[np.asarray(point, np.float64), 1.0]
+        cam = np.linalg.inv(look.T_scene_cam) @ p
+        if cam[2] <= 1e-3:
+            return None
+        fx, fy, cx, cy = look.K
+        gx = fx * cam[0] / cam[2] + cx
+        gy = fy * cam[1] / cam[2] + cy
+        (gw, gh), (iw, ih), (sw, sh) = look.grid, look.image, look.shown
+        u = (gx + 0.5) * iw / gw - 0.5
+        v = (gy + 0.5) * ih / gh - 0.5
+        x = (u + 0.5) * sw / iw - 0.5
+        y = (v + 0.5) * sh / ih - 0.5
+        if not (0 <= x < sw and 0 <= y < sh):
+            return None
+        return float(x), float(y)
+
     def locate(
-        self, camera: str, x: float, y: float
+        self, camera: str, x: float, y: float, *, own_depth: bool = False
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The scene point and surface normal at pixel ``(x, y)`` of the last
-        image from ``camera``, and ``T_torso_scene`` now."""
-        if camera in PICK_WRIST_SLOTS and self._on_hardware():
+        image from ``camera``, and ``T_torso_scene`` now.
+
+        ``own_depth``: the point is where the image's own depth puts it (for
+        a wrist camera close to the object: placed relative to the gripper,
+        not where the overhead camera's scene has it), and a wrist camera's
+        pixels are allowed on the robot."""
+        if camera in PICK_WRIST_SLOTS and self._on_hardware() and not own_depth:
             raise AgentError(
                 "The wrist cameras' positions aren't measured well enough to "
                 "move to a point in their images. Use points on the overhead "
-                "camera's image."
+                "camera's image, or align after line_up."
             )
         look = self.last_look(camera)
         epoch = getattr(self._scene, "epoch", look.epoch)
         if epoch != look.epoch:
             raise AgentError("The 3D scene started over. Look again.")
         origin, direction = self.ray(look, x, y)
+        if own_depth:
+            point = self._depth_point(look, origin, direction, x, y)
+            if point is not None:
+                T = self._torso_now()
+                if T is None:
+                    raise AgentError(
+                        "The 3D scene isn't running. Ask the operator to show "
+                        "it in Teleop."
+                    )
+                return point, -direction / np.linalg.norm(direction), T
         reply = self._scene.pick(origin, direction)
         T = np.eye(4)
         T[:3, :4] = np.asarray(reply["T_torso_scene"], np.float64).reshape(3, 4)
@@ -643,10 +742,20 @@ class RobotTools:
 
     # -- the robot's own pose ----------------------------------------------------------
 
-    def robot_picture(self) -> tuple[bytes, dict[str, Any]]:
+    def robot_picture(
+        self,
+        *,
+        joints: dict[str, list[float]] | None = None,
+        lift: float | None = None,
+        marks: list[tuple[np.ndarray, str]] | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
         """The robot in its pose now, from the front, the right side and above
         (JPEG), and its numbers: each gripper's position (torso frame, cm) and
-        opening, and the lift height."""
+        opening, and the lift height.
+
+        ``joints`` (an arm's seven joint values) and ``lift`` (0 to 1) draw
+        it in a planned pose instead, and ``marks`` adds labelled
+        torso-frame points (a plan's target)."""
         from ..constants import urdf_arm_joint_names  # noqa: PLC0415
         from .render import Marker, robot_model, robot_views  # noqa: PLC0415
 
@@ -669,8 +778,12 @@ class RobotTools:
             q.update(
                 {n: float(v) for n, v in zip(names, session.current_q(), strict=False)}
             )
+        planned = joints or {}
+        for side, values in planned.items():
+            names = urdf_arm_joint_names(is_left=side == "left")
+            q.update({n: float(v) for n, v in zip(names, values, strict=False)})
         q.update({k: float(v) for k, v in (st.get("gripJoints") or {}).items()})
-        raised = session.lift_raised()
+        raised = session.lift_raised() if lift is None else lift
         q.update(model.lift_q(raised))
         T_floor_torso = model.torso(q)
         info: dict[str, Any] = {}
@@ -680,7 +793,7 @@ class RobotTools:
         arms: dict[str, Any] = {}
         for i, side in enumerate(("left", "right")):
             tip = tips.get(side)
-            if not tip or not st.get("hasArms"):
+            if not tip or not st.get("hasArms") or side in planned:
                 continue
             p = np.asarray(tip["position"], np.float64)
             on_floor = T_floor_torso[:3, :3] @ p + T_floor_torso[:3, 3]
@@ -695,6 +808,10 @@ class RobotTools:
                 if grip[i] is None
                 else round(float(grip[i]), 2),
             }
+        for point, label in marks or []:
+            p = np.asarray(point, np.float64)
+            on_floor = T_floor_torso[:3, :3] @ p + T_floor_torso[:3, 3]
+            markers.append(Marker(on_floor, label, (255, 160, 0)))
         info["arms"] = arms if arms else "not connected"
         if raised is not None:
             info["lift_percent"] = round(float(raised) * 100.0, 1)
@@ -1165,7 +1282,20 @@ class RobotTools:
         measured = self._settled_grip(session, arm)
         if measured is not None:
             out["measured_opening"] = round(measured, 3)
+            if opening <= 0.0:
+                shape = gripper_shape(
+                    getattr(
+                        getattr(session, "controller", None), "gripper_joints", None
+                    )
+                )
+                _record_closed(arm, max(0.0, measured) * shape.gap_m)
         return out
+
+    @staticmethod
+    def empty_gap(arm: str) -> float | None:
+        """How far apart (m) ``arm``'s jaws stop when they close on nothing,
+        as learned from its closes, or None before it has one."""
+        return _empty_gap(arm)
 
     def _measured(self, session: Any, arm: str) -> float | None:
         read = getattr(session, "measured_grip", None)
@@ -1315,9 +1445,11 @@ class RobotTools:
         *,
         arm: str | None = None,
         approach: Approach = "above",
+        own_depth: bool = False,
     ) -> _Chosen:
         """The grasp for a pick whose fingers touch the object at pixels
         ``(x1, y1)`` and ``(x2, y2)``, and what follows the object.
+        ``own_depth``: as :meth:`locate`.
 
         The centre is the scene point at the midpoint pixel. The two pixels'
         rays meet the plane through the centre, across the approach axis
@@ -1328,7 +1460,7 @@ class RobotTools:
         session = self._session()
         look = self.last_look(camera)
         mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        point, normal, T = self.locate(camera, mx, my)
+        point, normal, T = self.locate(camera, mx, my, own_depth=own_depth)
         R, t = T[:3, :3], T[:3, 3]
         p = R @ point + t
         if approach != "above":
@@ -1689,9 +1821,38 @@ class RobotTools:
             steps.append(
                 f"followed the object, which moved {_cm(np.linalg.norm(shift))} cm"
             )
+        return self._go_in(
+            chosen,
+            first,
+            steps,
+            to_scene,
+            servo=(camera, (x1 + x2) / 2, (y1 + y2) / 2),
+        )
+
+    def _go_in(
+        self,
+        chosen: _Chosen,
+        first: dict[str, Any],
+        steps: list[str],
+        to_scene: np.ndarray | None,
+        *,
+        servo: tuple[str, float, float] | None,
+    ) -> dict[str, Any]:
+        """A pick's second half, from where the gripper lined up: go in (a
+        servo watching the object at ``servo``'s pixel when one can run,
+        else the planned move, ending at the first touch), close, lift, and
+        say whether it holds the object."""
+        side, grasp, width, track = (
+            chosen.side,
+            chosen.grasp,
+            chosen.width,
+            chosen.track,
+        )
+        session = self._session()
+        shift = np.zeros(3) if track is None else np.asarray(track.applied)
         # The last stage: a servo watching the object when one can run,
         # else the planned move in, guarded, ending at the first touch.
-        servoed = self._servo_in(side, camera, (x1 + x2) / 2, (y1 + y2) / 2, grasp)
+        servoed = None if servo is None else self._servo_in(side, *servo, grasp)
         went: dict[str, Any] = {}
         if servoed is None:
             going_in = self._followed(grasp.grasp[0], to_scene, shift)
@@ -1714,7 +1875,7 @@ class RobotTools:
         if servoed is not None:
             moved = servoed.get("target_moved_cm")
             steps.append(
-                f"went in watching the {camera} camera, fingers "
+                f"went in watching the {servo[0] if servo else 'overhead'} camera, fingers "
                 f"{_cm(fingers_in)} cm below the top"
                 + (f", following the object {moved} cm" if moved else "")
             )
@@ -1725,6 +1886,8 @@ class RobotTools:
             )
         else:
             steps.append(f"went in, fingers {_cm(fingers_in)} cm below the top")
+        # What an empty close reads, before this close joins the kept ones.
+        empty = _empty_gap(side)
         closed = self.grip(side, 0.0)
         measured = closed.get("measured_opening")
         steps.append("closed the gripper")
@@ -1747,7 +1910,7 @@ class RobotTools:
         }
         if went.get("touched"):
             out["touched"] = True
-        out.update(_holding(measured, shape, width, lifted))
+        out.update(_holding(measured, shape, width, lifted, empty))
         if servoed is not None:
             out["servo"] = servoed
         for key in ("lift_moved_to", "base_moved_cm", "object_moved_cm"):
@@ -1903,19 +2066,61 @@ class RobotTools:
         """Hold the gripper :data:`STANDOFF_M` back from the object between
         pixels ``(x1, y1)`` and ``(x2, y2)``, turned and open as a pick
         would, and return that arm's wrist camera image taken there (None
-        when it has none), so the points can be set again close up."""
+        when it has none), with where the fingers will close marked on it.
+
+        A steady correction that earlier aligned picks needed
+        (:meth:`learned_offset`) shifts the line-up first. :meth:`align`
+        then corrects it on the wrist image, and :meth:`grasp` finishes the
+        pick from there."""
         chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
         self._check_support(chosen)
+        learned = self.learned_offset()
+        if learned is not None:
+            chosen = _shifted(chosen, learned)
+        return self._line_up_to(
+            chosen,
+            camera,
+            (x1, y1, x2, y2),
+            approach,
+            learned=np.zeros(3) if learned is None else learned,
+            aligned=np.zeros(3),
+        )
+
+    def _line_up_to(
+        self,
+        chosen: _Chosen,
+        camera: str,
+        pixels: tuple[float, float, float, float],
+        approach: Approach,
+        *,
+        learned: np.ndarray,
+        aligned: np.ndarray,
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Move to ``chosen``'s lined-up pose, keep it for :meth:`grasp`, and
+        return the wrist camera's view from there with the fingers marked."""
         side, grasp, width = chosen.side, chosen.grasp, chosen.width
         session = self._session()
         stroke = self.max_width(session, side)
         opening = 1.0 if stroke is None else min(1.0, (width + OPEN_MARGIN_M) / stroke)
+        self._lined.pop(side, None)
         moved = self.move_to(side, *grasp.approach, grip=opening, track=chosen.track)
+        self._lined[side] = _LinedUp(
+            chosen=chosen,
+            camera=camera,
+            pixels=pixels,
+            approach=approach,
+            learned=learned,
+            aligned=aligned,
+        )
         out: dict[str, Any] = {
             "arm": side,
             "step": f"lined up {round(STANDOFF_M * 100)} cm away, turned and open",
             "width_cm": _cm(width),
         }
+        if np.linalg.norm(learned) > 0:
+            out["kept_correction_cm"] = [_cm(v) for v in learned]
+        if np.linalg.norm(aligned) > 0:
+            out["aligned_by_cm"] = [_cm(v) for v in aligned]
         for key in ("lift_moved_to", "base_moved_cm", "object_moved_cm"):
             if key in moved:
                 out[key] = moved[key]
@@ -1923,26 +2128,327 @@ class RobotTools:
         if wrist not in self.cameras():
             out["wrist_camera"] = None
             out["next"] = (
-                "This arm's wrist camera isn't in the scene. Pick with the "
-                "points you have."
+                "This arm's wrist camera isn't in the scene. Call grasp to "
+                "finish the pick from here."
             )
             return None, out
         self._wait_fresh(wrist)
-        jpeg, info = self.look(wrist)
-        out.update(
-            camera=wrist,
-            width=info["width"],
-            height=info["height"],
-            next=(
-                f"This is the {wrist} camera from there, to check the object "
-                "and how it lies. Then call pick with the two finger points on "
-                f"the {camera} camera's image."
-                if self._on_hardware()
-                else f"This is the {wrist} camera from there. Call pick with "
-                f'camera "{wrist}" and the two finger points on this image.'
-            ),
+        _, info = self.look(wrist)
+        look = self.last_look(wrist)
+        marked = self._finger_marks(look, chosen)
+        out.update(camera=wrist, width=info["width"], height=info["height"])
+        if marked is None:
+            out["marks"] = None
+            out["next"] = (
+                f"This is the {wrist} camera from there. Where the fingers "
+                "close is outside this view. Check the object is under the "
+                "gripper, then call grasp, or align with the two finger points "
+                "on this image."
+            )
+            return encode_jpeg(look.rgb), out
+        jpeg, (a, b) = marked
+        out["marks"] = [[round(v) for v in a], [round(v) for v in b]]
+        out["next"] = (
+            f"This is the {wrist} camera from there. The yellow marks are where "
+            "the two fingers will close if you call grasp now. If they sit on "
+            "the object's two edges, call grasp. If they don't, call align with "
+            "the two finger points on this image, then check again. Pixels on "
+            "this image only work with align and measure."
         )
         return jpeg, out
+
+    def _finger_marks(
+        self, look: Look, chosen: _Chosen
+    ) -> tuple[bytes, tuple[tuple[float, float], tuple[float, float]]] | None:
+        """``look``'s image with where ``chosen``'s fingers close marked, and
+        those two pixels; None when they are out of view."""
+        half = chosen.closing * (chosen.width / 2.0)
+        top = np.asarray(chosen.grasp.point, np.float64)
+        a = self.project(look, top - half)
+        b = self.project(look, top + half)
+        if a is None or b is None:
+            return None
+        return encode_jpeg(mark_pair(look.rgb, *a, *b)), (a, b)
+
+    def align(
+        self, arm: str, x1: float, y1: float, x2: float, y2: float
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Correct a lined-up gripper from its wrist camera's image: the two
+        finger points on the last image from ``arm``'s wrist camera become
+        the pick, placed by that camera's own depth (relative to the
+        gripper), and the gripper moves across to line up on them."""
+        lined = self._lined.get(arm)
+        if lined is None:
+            raise AgentError(
+                f"The {arm} gripper isn't lined up. Call line_up first, then "
+                "align with points on the wrist image it returns."
+            )
+        self._still_lined(arm, lined)
+        wrist = f"{arm}_arm"
+        chosen = self._finger_grasp(
+            wrist, x1, y1, x2, y2, arm=arm, approach=lined.approach, own_depth=True
+        )
+        self._check_support(chosen)
+        axis = np.asarray(lined.chosen.grasp.axis, np.float64)
+        move = np.asarray(chosen.grasp.point) - np.asarray(lined.chosen.grasp.point)
+        across = move - axis * float(move @ axis)
+        if float(np.linalg.norm(across)) > ALIGN_MAX_M:
+            raise AgentError(
+                f"Those points are {_cm(np.linalg.norm(across))} cm across from "
+                "where the gripper lined up, more than align moves. Check they "
+                "are on the object, or line up again with overhead points."
+            )
+        jpeg, out = self._line_up_to(
+            chosen,
+            lined.camera,
+            lined.pixels,
+            lined.approach,
+            learned=lined.learned,
+            aligned=lined.aligned + across,
+        )
+        out["step"] = f"moved {_cm(np.linalg.norm(across))} cm across to line up"
+        return jpeg, out
+
+    def _still_lined(self, arm: str, lined: _LinedUp) -> None:
+        """Refuse when ``arm``'s gripper left where it lined up."""
+        position, _ = self._tip(self._session(), arm)
+        off = np.asarray(position) - np.asarray(lined.chosen.grasp.approach[0])
+        if float(np.linalg.norm(off)) > LINED_UP_M:
+            self._lined.pop(arm, None)
+            raise AgentError(
+                f"The {arm} gripper moved since it lined up. Call line_up again."
+            )
+
+    def grasp(self, arm: str) -> dict[str, Any]:
+        """Finish a pick from where :meth:`line_up` or :meth:`align` left
+        ``arm``'s gripper: go in, close, lift and check, as :meth:`pick`
+        does. An aligned pick keeps its correction for later line-ups when
+        it holds the object (:meth:`learned_offset`)."""
+        lined = self._lined.get(arm)
+        if lined is None:
+            raise AgentError(f"The {arm} gripper isn't lined up. Call line_up first.")
+        self._still_lined(arm, lined)
+        self._lined.pop(arm, None)
+        T0 = self._torso_now()
+        to_scene = None if T0 is None else np.linalg.inv(T0)
+        corrected = lined.learned + lined.aligned
+        steps = ["went on from where it lined up"]
+        servo = None
+        if float(np.linalg.norm(corrected)) == 0.0:
+            # A servo watches the overhead pixel, which a correction moved off.
+            x1, y1, x2, y2 = lined.pixels
+            servo = (lined.camera, (x1 + x2) / 2, (y1 + y2) / 2)
+        out = self._go_in(lined.chosen, {}, steps, to_scene, servo=servo)
+        if float(np.linalg.norm(lined.aligned)) > 0.0:
+            out["aligned_by_cm"] = [_cm(v) for v in lined.aligned]
+        if float(np.linalg.norm(corrected)) > 0.0 and out.get("holding") is True:
+            _record_offset(arm, lined.camera, corrected)
+        return out
+
+    def learned_offset(self) -> np.ndarray | None:
+        """The correction (torso frame, m) the latest aligned picks that held
+        their object agree on, or None: fewer than :data:`OFFSETS_MIN` of
+        them, or spread wider than :data:`OFFSET_SPREAD_M`."""
+        return _learned_offset()
+
+    def measure(
+        self, camera: str, points: list[tuple[float, float]]
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Where pixels of the last image from ``camera`` are: each one's
+        torso-frame point, the distance between each pixel and the next,
+        and for a wrist camera, where each is from the point between that
+        gripper's fingertips. The image comes back with the pixels marked."""
+        if not points:
+            raise AgentError("Give at least one pixel to measure.")
+        look = self.last_look(camera)
+        wrist = camera in PICK_WRIST_SLOTS
+        session = self._session_fn()
+        out: dict[str, Any] = {"camera": camera, "points": []}
+        placed: list[np.ndarray] = []
+        rgb = look.rgb
+        for x, y in points:
+            point, _, T = self.locate(camera, x, y, own_depth=wrist)
+            p = T[:3, :3] @ np.asarray(point, np.float64) + T[:3, 3]
+            placed.append(p)
+            item: dict[str, Any] = {"pixel": [x, y], "point_cm": [_cm(v) for v in p]}
+            if wrist and session is not None:
+                item.update(self._from_fingers(session, camera.split("_")[0], p))
+            out["points"].append(item)
+            rgb = mark(rgb, x, y)
+        if len(placed) > 1:
+            out["distances_cm"] = [
+                _cm(np.linalg.norm(b - a)) for a, b in zip(placed, placed[1:])
+            ]
+        if wrist:
+            out["note"] = (
+                "Wrist camera points are placed by its own depth, relative to "
+                "the gripper. To line up on them, use align."
+            )
+        return encode_jpeg(rgb), out
+
+    # -- planning without moving -----------------------------------------------------
+
+    def preview_pick(
+        self,
+        camera: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        arm: str | None = None,
+        approach: Approach = "above",
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Plan a pick (or line-up) at two finger pixels without moving: can
+        the arm line up and go in, would the lift or base move, and a
+        drawing of the robot lined up."""
+        chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
+        self._check_support(chosen)
+        learned = self.learned_offset()
+        if learned is not None:
+            chosen = _shifted(chosen, learned)
+        stages = [
+            ("line up", chosen.grasp.approach, False),
+            ("go in", chosen.grasp.grasp, True),
+        ]
+        info = {"width_cm": _cm(chosen.width)}
+        if learned is not None:
+            info["kept_correction_cm"] = [_cm(v) for v in learned]
+        return self._preview(chosen.side, stages, chosen.grasp.point, info)
+
+    def preview_point(
+        self,
+        camera: str,
+        x: float,
+        y: float,
+        *,
+        arm: str | None = None,
+        approach: Approach = "above",
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Plan reach_point at a pixel without moving."""
+        side, grasp = self._grasp(camera, x, y, arm, approach, None, 0.0)
+        return self._preview(side, [("reach", grasp.approach, False)], grasp.point, {})
+
+    def preview_move(
+        self, arm: str, dx: float, dy: float, dz: float
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Plan move_gripper without moving."""
+        position, quaternion = self._tip(self._session(), arm)
+        target = [position[0] + dx, position[1] + dy, position[2] + dz]
+        return self._preview(
+            arm, [("move", (target, quaternion), True)], np.asarray(target), {}
+        )
+
+    def _preview(
+        self,
+        side: str,
+        stages: list[tuple[str, Any, bool]],
+        target: np.ndarray,
+        info: dict[str, Any],
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Plan each of ``stages`` (a label, a pose, whether it may touch)
+        from where the arm is now, and draw the robot at the first stage's
+        planned pose. Nothing moves."""
+        from ..serve.reach_link import falls_short, plan_reach  # noqa: PLC0415
+
+        self._check()
+        self._check_scene()
+        session = self._session()
+        out: dict[str, Any] = {"arm": side, "moves": "nothing moved", **info}
+        results = []
+        drawn: tuple[list[float], float | None] | None = None
+        for label, (position, quaternion), touch in stages:
+            obstacles = self._obstacles(touch=touch)
+            try:
+                plan = session.plan_arms(
+                    {side: (list(position), list(quaternion))},
+                    None,
+                    obstacles=obstacles,
+                )
+                reached = plan
+                searched = falls_short(plan)
+                if searched:
+                    further = plan_reach(
+                        session, self._scene, side, list(position),
+                        list(quaternion), None, obstacles,
+                    )  # fmt: skip
+                    if further is not None:
+                        reached = further
+            except Exception as exc:  # noqa: BLE001 - the agent reads it
+                results.append({"stage": label, "ok": False, "why": str(exc)})
+                break
+            result = (reached.get("arms") or {}).get(side, reached)
+            ok = not (
+                result.get("blocked")
+                or not result.get("reachable", True)
+                or float(result.get("positionError", 0.0)) > REACH_M
+            )
+            stage: dict[str, Any] = {"stage": label, "ok": ok}
+            if not ok:
+                stage["why"] = _short_message(
+                    result,
+                    reached.get("problem"),
+                    searched=searched and reached is plan,
+                )
+            reach = reached.get("reach") or {}
+            if reach:
+                base = reach.get("base") or [0.0, 0.0]
+                stage["lift_moves_to"] = round(float(reach.get("lift", 0.0)), 2)
+                stage["base_moves_cm"] = [_cm(base[0]), _cm(base[1])]
+                if self._moves_base(reached):
+                    stage["ok"] = False
+                    stage["why"] = (
+                        "It needs the base to move, and the base moves only on "
+                        "a robot with a lidar."
+                    )
+            results.append(stage)
+            if drawn is None and result.get("joints"):
+                drawn = (list(result["joints"]), reach.get("lift") if reach else None)
+            # Each later stage is planned from where the arm is now, so a
+            # stage after one that fails says little.
+            if not stage["ok"]:
+                break
+        out["stages"] = results
+        out["ok"] = all(r["ok"] for r in results) and len(results) == len(stages)
+        try:
+            if drawn is None:
+                jpeg, picture = self.robot_picture(marks=[(target, "target")])
+                out["drawing"] = "The robot as it stands now, with the target marked."
+            else:
+                joints, lift = drawn
+                jpeg, picture = self.robot_picture(
+                    joints={side: joints}, lift=lift, marks=[(target, "target")]
+                )
+                out["drawing"] = (
+                    f"The robot with the {side} arm where the first stage ends. "
+                    + picture.get("views", "")
+                )
+        except AgentError:
+            jpeg = None
+        return jpeg, out
+
+    def _from_fingers(self, session: Any, arm: str, p: np.ndarray) -> dict[str, Any]:
+        """Where torso-frame ``p`` is from the point between ``arm``'s
+        fingertips: along the fingers' closing line, across it, and below
+        the fingertips."""
+        position, quaternion = self._tip(session, arm)
+        x_axis, y_axis, z_axis = (np.asarray(a) for a in quat_axes(quaternion))
+        shape = gripper_shape(
+            getattr(getattr(session, "controller", None), "gripper_joints", None)
+        )
+        tips = np.asarray(position) - z_axis * (
+            shape.reach_m - abs(GRIPPER_TIP_OFFSET[2])
+        )
+        r = p - tips
+        across = r - z_axis * float(r @ z_axis)
+        return {
+            "from_fingers_cm": {
+                "along_closing_line": _cm(r @ x_axis),
+                "across_the_fingers": _cm(r @ y_axis),
+                "below_fingertips": _cm(-(r @ z_axis)),
+            },
+            "move_to_center_it_cm": [_cm(v) for v in across],
+        }
 
     def wrist_view(self, arm: str) -> tuple[bytes, dict[str, Any]] | None:
         """``arm``'s wrist camera image taken now, or None without one: the
@@ -2086,6 +2592,120 @@ def _short_message(
     if result.get("blocked"):
         return "Something in the scene is in the way of that move." + far
     return "The arm can't reach that, even moving the lift and base." + far
+
+
+def _shifted(chosen: _Chosen, by: np.ndarray) -> _Chosen:
+    """``chosen`` with its poses and point moved by ``by`` (torso frame, m)."""
+    by = np.asarray(by, np.float64)
+    grasp = chosen.grasp
+
+    def moved(pose: Any) -> Any:
+        return ([float(v) for v in np.asarray(pose[0]) + by], pose[1])
+
+    return _Chosen(
+        side=chosen.side,
+        grasp=Grasp(
+            grasp=moved(grasp.grasp),
+            approach=moved(grasp.approach),
+            point=np.asarray(grasp.point, np.float64) + by,
+            axis=grasp.axis,
+        ),
+        width=chosen.width,
+        closing=chosen.closing,
+        track=chosen.track,
+    )
+
+
+def _record_offset(arm: str, camera: str, offset: np.ndarray) -> None:
+    """Keep the correction (torso frame, m) an aligned pick that held its
+    object needed (:data:`OFFSETS_PATH`). Never raises."""
+    import json  # noqa: PLC0415
+
+    line = json.dumps(
+        {
+            "time": time.time(),
+            "arm": arm,
+            "camera": camera,
+            "offset_m": [round(float(v), 4) for v in offset],
+        }
+    )
+    try:
+        OFFSETS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        lines = OFFSETS_PATH.read_text().splitlines() if OFFSETS_PATH.exists() else []
+        lines = (lines + [line])[-OFFSETS_KEPT:]
+        tmp = OFFSETS_PATH.with_suffix(".tmp")
+        tmp.write_text("\n".join(lines) + "\n")
+        tmp.replace(OFFSETS_PATH)
+    except OSError:
+        _logger.warning("agent: keeping a line-up correction failed", exc_info=True)
+
+
+def _learned_offset() -> np.ndarray | None:
+    """See :meth:`RobotTools.learned_offset`."""
+    import json  # noqa: PLC0415
+
+    try:
+        lines = OFFSETS_PATH.read_text().splitlines()
+    except OSError:
+        return None
+    kept: list[np.ndarray] = []
+    for line in lines[-OFFSETS_USED:]:
+        try:
+            v = np.asarray(json.loads(line)["offset_m"], np.float64)
+        except (ValueError, KeyError, TypeError):
+            continue
+        if v.shape == (3,) and np.all(np.isfinite(v)):
+            kept.append(v)
+    if len(kept) < OFFSETS_MIN:
+        return None
+    mean = np.mean(kept, axis=0)
+    if max(float(np.linalg.norm(v - mean)) for v in kept) > OFFSET_SPREAD_M:
+        return None
+    return mean
+
+
+def _read_json(path: Path) -> Any:
+    """``path``'s JSON, or None when it is missing or unreadable."""
+    import json  # noqa: PLC0415
+
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: Path, data: Any) -> None:
+    """Write ``data`` to ``path`` as JSON, atomically. Never raises."""
+    import json  # noqa: PLC0415
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
+    except OSError:
+        _logger.warning("agent: writing %s failed", path, exc_info=True)
+
+
+def _record_closed(arm: str, gap: float) -> None:
+    """Keep a close of ``arm``'s jaws that stopped ``gap`` (m) apart, when
+    it could have been on nothing (:data:`GRIP_CLOSED_PATH`)."""
+    if not (0.0 <= gap <= EMPTY_MAX_M):
+        return
+    data = _read_json(GRIP_CLOSED_PATH)
+    data = data if isinstance(data, dict) else {}
+    kept = [float(v) for v in data.get(arm) or [] if isinstance(v, (int, float))]
+    data[arm] = (kept + [round(float(gap), 5)])[-GRIP_CLOSED_KEPT:]
+    _write_json(GRIP_CLOSED_PATH, data)
+
+
+def _empty_gap(arm: str) -> float | None:
+    """The lowest kept close of ``arm``'s jaws (m): where they stop on
+    nothing. None before any."""
+    data = _read_json(GRIP_CLOSED_PATH)
+    kept = data.get(arm) if isinstance(data, dict) else None
+    values = [float(v) for v in kept or [] if isinstance(v, (int, float))]
+    return min(values) if values else None
 
 
 def _write_pickle(path: Path, snapshot: dict[str, Any]) -> bool:
