@@ -1,26 +1,41 @@
 """A tour of a saved map: places to stop so the lidar sees all of it again.
 
 Updating a saved map (the control panel's **Update map**) needs the lidar to
-see every wall and every stretch of floor the map shows. :func:`plan_tour`
-picks *viewpoints* on the map's reachable floor that together see it, and
-orders them to keep the drive short. :class:`MapTour` drives a
-:class:`~.session.NavSession` to them one at a time, with the session's
-planner, obstacle checks and speed limits. The viewpoints are rough aims,
-not places to stand on: one counts as visited once the robot comes within
-:attr:`TourConfig.arrive_radius` of it, or once the lidar has seen most of
-what it was picked to see on the way (:class:`Coverage`). One it can't reach
-or stays blocked on for :attr:`TourConfig.blocked_skip` s is skipped.
+see again what the map shows. :func:`plan_tour` picks *viewpoints* that
+together see it, and orders them to keep the drive short. :class:`MapTour`
+drives a :class:`~.session.NavSession` to them one at a time, with the
+session's planner, obstacle checks and speed limits, then drives back to
+where it started. The viewpoints are rough aims, not places to stand on: one
+counts as visited once the robot comes within :attr:`TourConfig.arrive_radius`
+of it, or once the lidar has seen most of what it was picked to see on the
+way (:class:`Coverage`). One it can't reach or stays blocked on for
+:attr:`TourConfig.blocked_skip` s is skipped.
+
+**The route.** A saved map keeps where it was driven by hand
+(:meth:`~.mapping.Map.route`: the mapping drive, and drives by hand while
+updating it). The tour keeps to that route: the planner may only use floor
+within :attr:`TourConfig.route_width` of it (:func:`route_corridor`,
+:meth:`~.planner.Planner.set_allowed`), the viewpoints are on it, and what
+the tour aims to see is what can be seen from it. Floor nobody drove stays
+undriven: the lidar doesn't see cables and other low clutter below
+:attr:`~.mapping.MapConfig.band_low`, so the map shows them as free floor,
+and the route the operator drove is what kept clear of them. A robot that
+starts off the route joins it in a straight line, at most
+:attr:`TourConfig.route_join` away. A map saved without a route (or with
+none driven by hand) is toured over all its reachable floor, as below.
 
 How the viewpoints are picked (all on the planner's grid, see
 :class:`~.planner.Planner`):
 
 1. *Reachable floor*: the planner's traversable cells joined to where the
-   robot is.
+   robot is (on a route, the route's corridor).
 2. *What to see*: mapped floor up to the base's radius past the reachable
    floor, and the mapped walls that border it, on cells
-   :attr:`TourConfig.cell` wide.
+   :attr:`TourConfig.cell` wide. On a route: what the lidar sees from
+   points along it.
 3. *Candidates*: reachable cells with room to turn, about
-   :attr:`TourConfig.spacing` apart. From each, 2D rays reach out to
+   :attr:`TourConfig.spacing` apart (on a route: points along it, that far
+   apart). From each, 2D rays reach out to
    :attr:`TourConfig.sight_range` and stop at the first mapped wall. What
    they cross is what the lidar sees from there.
 4. *Greedy cover*: start from what the robot sees where it is, then add the
@@ -56,6 +71,7 @@ _logger = logging.getLogger(__name__)
 # Tour states, as the control panel shows them.
 PLANNING = "planning"
 DRIVING = "driving"
+RETURNING = "returning"
 DONE = "done"
 STOPPED = "stopped"
 
@@ -92,6 +108,17 @@ class TourConfig:
                       it or to another one.
         observe_step: Distance (m) the robot moves between updates of what
                       the lidar has seen.
+        route_width:  How far from the route driven by hand the base's
+                      centre may go (m). The base reaches 0.36 m past its
+                      centre, so it stays over floor the base covered then,
+                      give or take a few centimetres.
+        route_gap:    Route points further apart than this (m) are separate
+                      drives, not joined by a line.
+        route_join:   Farthest the robot may start from the route (m). It
+                      joins it in a straight line.
+        home_radius:  Back at the start once this close to it (m).
+        home_tries:   Times the drive back to the start is planned again
+                      when it fails.
     """
 
     sight_range: float = 5.0
@@ -106,6 +133,11 @@ class TourConfig:
     arrive_radius: float = 0.75
     seen_share: float = 0.75
     observe_step: float = 0.3
+    route_width: float = 0.3
+    route_gap: float = 0.5
+    route_join: float = 1.5
+    home_radius: float = 0.3
+    home_tries: int = 2
 
 
 # Drivable floor (m²) below which a robot that could reach more of the map
@@ -115,6 +147,96 @@ TIGHT_SPOT_M2 = 2.0
 
 class TightSpot(RuntimeError):
     """The robot stands where no path leads out to the rest of the floor."""
+
+
+class OffRoute(RuntimeError):
+    """The robot is too far from the route the map was driven on."""
+
+
+def _route_samples(route: np.ndarray, step: float, gap: float) -> np.ndarray:
+    """Points along ``route`` (``(n, 2)``) at most ``step`` apart, with
+    stretches joined only where consecutive points are within ``gap``."""
+    route = np.asarray(route, np.float64).reshape(-1, 2)
+    if len(route) < 2:
+        return route
+    out = [route[:1]]
+    for a, b in zip(route[:-1], route[1:], strict=True):
+        d = float(np.hypot(*(b - a)))
+        if d <= gap and d > step:
+            n = int(math.ceil(d / step))
+            t = np.arange(1, n + 1)[:, None] / n
+            out.append(a + t * (b - a))
+        else:
+            out.append(b[None])
+    return np.concatenate(out)
+
+
+def _mark(planner: Any, xy: np.ndarray) -> np.ndarray:
+    """The planner's cells holding any of the points ``xy``."""
+    mask = np.zeros(planner.shape, bool)
+    if not len(xy):
+        return mask
+    r, c = planner.cell(xy[:, 0], xy[:, 1])
+    h, w = planner.shape
+    ok = (r >= 0) & (r < h) & (c >= 0) & (c < w)
+    mask[r[ok], c[ok]] = True
+    return mask
+
+
+def route_corridor(
+    planner: Any,
+    route: np.ndarray,
+    start: tuple[float, float],
+    config: TourConfig | None = None,
+) -> np.ndarray:
+    """The cells (the planner's grid) a tour keeps to: within
+    :attr:`TourConfig.route_width` of ``route`` (``(n, 2)`` map-frame points
+    driven by hand, in order), and of the straight way from ``start`` to it.
+
+    Raises :class:`OffRoute` when ``start`` is more than
+    :attr:`TourConfig.route_join` from the route.
+    """
+    cfg = config or TourConfig()
+    res = float(planner.res)
+    pts = _route_samples(route, 0.5 * res, cfg.route_gap)
+    here = np.asarray(start, np.float64)
+    d = np.hypot(pts[:, 0] - here[0], pts[:, 1] - here[1])
+    k = int(np.argmin(d))
+    if d[k] > cfg.route_join:
+        raise OffRoute(
+            f"The robot is {d[k]:.1f} m from the route the map was driven on. "
+            "Drive it back onto that route, then press Start tour."
+        )
+    join = _route_samples(np.stack([here, pts[k]]), 0.5 * res, math.inf)
+    marked = _mark(planner, np.concatenate([pts, join]))
+    near = ndimage.distance_transform_edt(~marked) * res
+    return near <= cfg.route_width + 0.5 * res
+
+
+def _route_candidates(
+    planner: Any, route: np.ndarray, pool: np.ndarray, config: TourConfig
+) -> list[tuple[int, int]]:
+    """Cells of ``pool`` on ``route``, about :attr:`TourConfig.spacing` apart
+    along it (wider on a long route, to keep under
+    :attr:`TourConfig.max_candidates`)."""
+    pts = _route_samples(route, 0.5 * float(planner.res), config.route_gap)
+    if not len(pts):
+        return []
+    steps = np.hypot(*np.diff(pts, axis=0).T) if len(pts) > 1 else np.zeros(0)
+    along = np.concatenate([[0.0], np.cumsum(np.minimum(steps, config.route_gap))])
+    spacing = config.spacing
+    while along[-1] / spacing > config.max_candidates:
+        spacing *= 1.4
+    picks = np.unique(np.floor(along / spacing).astype(int), return_index=True)[1]
+    r, c = planner.cell(pts[picks, 0], pts[picks, 1])
+    h, w = pool.shape
+    out: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for rr, cc in zip(np.asarray(r).tolist(), np.asarray(c).tolist(), strict=True):
+        if 0 <= rr < h and 0 <= cc < w and pool[rr, cc] and (rr, cc) not in seen:
+            seen.add((rr, cc))
+            out.append((rr, cc))
+    return out
 
 
 @dataclass
@@ -317,20 +439,31 @@ def _order(
 
 
 def plan_tour(
-    planner: Any, start: tuple[float, float], config: TourConfig | None = None
+    planner: Any,
+    start: tuple[float, float],
+    config: TourConfig | None = None,
+    route: np.ndarray | None = None,
 ) -> TourPlan:
     """Viewpoints that see the map's reachable floor and walls from ``start``
-    (map-frame metres), in driving order. See the module docs."""
+    (map-frame metres), in driving order. With ``route`` (the points driven
+    by hand, the planner kept to its corridor), the viewpoints are on it and
+    see what can be seen from it. See the module docs."""
     cfg = config or TourConfig()
     res = float(planner.res)
     reach = _reachable(planner, start)
     if not reach.any():
         return TourPlan([], 0.0, 0, 0.0)
-    # Floor within the base's radius of the reachable floor, and the walls
-    # bordering it.
+    on_route = route is not None and len(route) > 0
     to_reach = ndimage.distance_transform_edt(~reach) * res
-    radius = float(planner.config.robot_radius)
-    area = np.asarray(planner.known_free, bool) & (to_reach <= radius + 0.5 * res)
+    if on_route:
+        # Mapped floor in sight range: what the route sees of it is
+        # worked out below.
+        area = np.asarray(planner.known_free, bool) & (to_reach <= cfg.sight_range)
+    else:
+        # Floor within the base's radius of the reachable floor, and the
+        # walls bordering it.
+        radius = float(planner.config.robot_radius)
+        area = np.asarray(planner.known_free, bool) & (to_reach <= radius + 0.5 * res)
     to_area = ndimage.distance_transform_edt(~area) * res
     occupied = np.asarray(planner.occupied, bool)
     border = occupied & (to_area <= 1.5 * res + 1e-9)
@@ -347,15 +480,23 @@ def plan_tour(
     # Candidates: reachable cells with room to turn, about `spacing` apart.
     roomy = reach & np.asarray(planner.roomy, bool)
     pool = roomy if roomy.any() else reach
-    spacing = cfg.spacing
     rr, cc = np.nonzero(pool)
-    while True:
-        stride = max(1, int(round(spacing / res)))
-        pick = (rr % stride == stride // 2) & (cc % stride == stride // 2)
-        if pick.sum() <= cfg.max_candidates or stride * res > 10.0:
-            break
-        spacing *= 1.4
-    cand = list(zip(rr[pick].tolist(), cc[pick].tolist(), strict=True))
+    cand: list[tuple[int, int]] = []
+    if on_route:
+        assert route is not None
+        clear = reach & np.asarray(planner.traversable, bool)
+        cand = _route_candidates(planner, route, pool & clear, cfg) or (
+            _route_candidates(planner, route, clear, cfg)
+        )
+    if not cand:
+        spacing = cfg.spacing
+        while True:
+            stride = max(1, int(round(spacing / res)))
+            pick = (rr % stride == stride // 2) & (cc % stride == stride // 2)
+            if pick.sum() <= cfg.max_candidates or stride * res > 10.0:
+                break
+            spacing *= 1.4
+        cand = list(zip(rr[pick].tolist(), cc[pick].tolist(), strict=True))
     if not cand:
         # A small patch of floor: its middle.
         mid = len(rr) // 2
@@ -365,6 +506,20 @@ def plan_tour(
         return (r + 0.5) / k, (c + 0.5) / k
 
     sr, sc = (float(v) for v in planner.cell(start[0], start[1]))
+    if on_route:
+        # Aim to see only what the route sees: from the start and each
+        # point along it.
+        index = sight.target_index
+        tr, tc = np.nonzero(index >= 0)
+        spots = [(sr, sc), *cand]
+        hit = np.zeros(sight.count, bool)
+        for r, c in spots:
+            hit[sight.seen(*coarse_rc(r, c))] = True
+        keep = np.zeros(walls.shape, bool)
+        keep[tr, tc] = hit[index[tr, tc]]
+        sight = _Sight(walls, keep, cres, cfg)
+        if not sight.count:
+            return TourPlan([], 0.0, 0, 0.0)
     covered = np.zeros(sight.count, bool)
     covered[sight.seen(*coarse_rc(sr, sc))] = True
     at_start = covered.copy()
@@ -402,8 +557,23 @@ def plan_tour(
     return TourPlan(viewpoints, float(covered.mean()), sight.count, length, model)
 
 
+def _reason(message: str | None) -> str:
+    """A session's message as the end of a sentence."""
+    text = (message or "no path leads there").strip().rstrip(".")
+    return text[:1].lower() + text[1:] if text else "no path leads there"
+
+
 def _in_thread(work: Callable[[], None]) -> None:
     threading.Thread(target=work, name="nav-tour-plan", daemon=True).start()
+
+
+def map_route(nav: Any) -> np.ndarray:
+    """The route ``nav``'s map was driven on by hand, ``(n, 2)`` (empty
+    without one)."""
+    route = getattr(getattr(nav, "map", None), "route", None)
+    if route is None:
+        return np.zeros((0, 2))
+    return np.asarray(route(), np.float64).reshape(-1, 2)
 
 
 class MapTour:
@@ -411,16 +581,20 @@ class MapTour:
 
     :meth:`start` plans on a thread. :meth:`step`, called after each fix the
     session follows (on the same thread), starts the drive once the plan is
-    ready, then drives to one viewpoint after another (see the module docs).
-    Anything
-    else that ends the drive (Stop, the operator taking the controls, the
-    robot getting lost) ends the tour, which :meth:`stop` does too.
+    ready, then drives to one viewpoint after another and back to where it
+    started (see the module docs). Anything else that ends the drive (Stop,
+    the operator taking the controls, the robot getting lost) ends the tour,
+    which :meth:`stop` does too. :meth:`go_back` drives a stopped tour back
+    to its start.
 
     Args:
         nav: The session that drives.
         config: Tuning.
         plan: Plans the tour (tests swap it).
         run: Runs the planning off the caller's thread (tests run it in place).
+        route: Where the map was driven by hand (``(n, 2)``, see
+            :meth:`~.mapping.Map.route`); None takes it from ``nav``'s map,
+            and an empty one tours all the reachable floor.
     """
 
     def __init__(
@@ -430,6 +604,7 @@ class MapTour:
         *,
         plan: Callable[..., TourPlan] = plan_tour,
         run: Callable[[Callable[[], None]], None] = _in_thread,
+        route: np.ndarray | None = None,
     ) -> None:
         self.nav = nav
         self.config = config or TourConfig()
@@ -442,6 +617,13 @@ class MapTour:
         self.marks: list[str] = []
         self.coverage: float | None = None
         self.notes: list[str] = []
+        self.route = (
+            map_route(nav)
+            if route is None
+            else np.asarray(route, np.float64).reshape(-1, 2)
+        )
+        # Where the tour started, which it drives back to.
+        self.home: Pose2D | None = None
         self._planned: TourPlan | None = None
         self._plan_error: str | None = None
         # The viewpoint driven to.
@@ -449,25 +631,70 @@ class MapTour:
         self._driving = False
         self._sight: Coverage | None = None
         self._observed_at: tuple[float, float] | None = None
+        # The floor the drive keeps to (the route's corridor), and the
+        # planner it was given to.
+        self._corridor: np.ndarray | None = None
+        self._kept: Any = None
+        # Drives back to the start that failed, and how far from the start
+        # the spot it aims for is (m).
+        self._home_fails = 0
+        self._home_slack = 0.0
+        self._finished = ""
 
     # -- control (any thread) ---------------------------------------------
 
     @property
     def active(self) -> bool:
-        """Planning or driving."""
-        return self.state in (PLANNING, DRIVING)
+        """Planning or driving (to a viewpoint, or back to the start)."""
+        return self.state in (PLANNING, DRIVING, RETURNING)
+
+    @property
+    def on_route(self) -> bool:
+        """Whether the tour keeps to the route the map was driven on."""
+        return len(self.route) > 0
+
+    def add_route(self, points: np.ndarray) -> None:
+        """Count ``points`` (``(n, 2)``, driven by hand during this update)
+        as route too, once they cover :attr:`TourConfig.spacing` or more (a
+        robot parked while the update found it drove nowhere). Call before
+        :meth:`start`."""
+        pts = np.asarray(points, np.float64).reshape(-1, 2)
+        if len(pts) < 2:
+            return
+        steps = np.hypot(*np.diff(pts, axis=0).T)
+        if float(np.sum(steps[steps <= self.config.route_gap])) < self.config.spacing:
+            return
+        self.route = np.concatenate([self.route, pts])
 
     def start(self) -> None:
-        """Plan from where the robot is now. The drive starts in :meth:`step`."""
+        """Plan from where the robot is now. The drive starts in :meth:`step`.
+
+        Raises RuntimeError (:class:`OffRoute` among them) when it can't."""
         pose = self.nav.status().pose
         if pose is None:
             raise RuntimeError("The robot isn't on the map yet.")
         planner = self.nav.planner
         start = (float(pose.x), float(pose.y))
+        self.home = Pose2D(float(pose.x), float(pose.y), float(pose.yaw))
+        route = self.route if self.on_route else None
+        if route is not None:
+            self._corridor = route_corridor(planner, route, start, self.config)
+            self._keep(planner)
+            _logger.info(
+                "map tour: keeping to the route driven by hand (%d points)", len(route)
+            )
+        else:
+            _logger.warning(
+                "map tour: the map has no route driven by hand; "
+                "the tour may drive anywhere on the map"
+            )
 
         def work() -> None:
             try:
-                plan = self._plan(planner, start, self.config)
+                if route is None:
+                    plan = self._plan(planner, start, self.config)
+                else:
+                    plan = self._plan(planner, start, self.config, route=route)
             except TightSpot as exc:
                 with self._lock:
                     self._plan_error = str(exc)
@@ -492,7 +719,48 @@ class MapTour:
             driving, self._driving = self._driving, False
             if driving and self.nav.navigating:
                 self.nav.cancel(message)
+            self._release()
+        _logger.info("map tour: stopped: %s", message)
         return True
+
+    @property
+    def can_go_back(self) -> bool:
+        """Whether :meth:`go_back` can drive back to the start now."""
+        with self._lock:
+            return self.state in (STOPPED, DONE) and self._away()
+
+    def go_back(self) -> bool:
+        """Drive a tour that ended back to where it started, on the route.
+        Returns whether it set off."""
+        with self._lock:
+            if not self.can_go_back:
+                return False
+            self._home_fails = 0
+            self._finished = ""
+            self._keep(self.nav.planner)
+            self._drive_home()
+        return True
+
+    # -- the route's corridor ------------------------------------------------
+
+    def _keep(self, planner: Any) -> None:
+        """Keep ``planner``'s paths to the route's corridor."""
+        if self._corridor is None or not hasattr(planner, "set_allowed"):
+            return
+        planner.set_allowed(self._corridor)
+        self._kept = planner
+
+    def _release(self) -> None:
+        """Let the planner use all the floor again."""
+        kept, self._kept = self._kept, None
+        if kept is not None:
+            kept.set_allowed(None)
+
+    def _rekeep(self) -> None:
+        """Keep the corridor on a planner the session swapped in."""
+        if self._kept is not None and self.nav.planner is not self._kept:
+            self._kept.set_allowed(None)
+            self._keep(self.nav.planner)
 
     # -- the drive (the session's thread) ------------------------------------
 
@@ -501,14 +769,19 @@ class MapTour:
         with self._lock:
             if self.state == PLANNING:
                 return self._take_plan()
+            if self.state == RETURNING:
+                self._rekeep()
+                return self._follow_home()
             if self.state != DRIVING:
                 return False
+            self._rekeep()
             return self._follow()
 
     def _take_plan(self) -> bool:
         if self._plan_error is not None:
             self.state = STOPPED
             self.message = self._plan_error
+            self._release()
             return True
         plan = self._planned
         if plan is None:
@@ -517,9 +790,17 @@ class MapTour:
         self.marks = [TODO] * len(self.viewpoints)
         self.coverage = plan.coverage
         self._sight = plan.sight
+        _logger.info(
+            "map tour: %d viewpoints, %.0f m, %.0f%% seen: %s",
+            len(self.viewpoints),
+            plan.length,
+            100.0 * plan.coverage,
+            ", ".join(f"({x:.2f}, {y:.2f})" for x, y in self.viewpoints),
+        )
         if not self.viewpoints:
             self.state = DONE
             self.message = "The robot sees the whole map from here."
+            self._release()
             return True
         self.state = DRIVING
         self._drive_next()
@@ -556,15 +837,127 @@ class MapTour:
     def _skip(self, i: int, why: str) -> None:
         self.marks[i] = SKIPPED
         self.notes.append(f"Skipped {self._name(i)}: {why}.")
+        _logger.info("map tour: skipped %s: %s", self._name(i), why)
 
     def _finish(self) -> None:
-        self._driving = False
-        self.state = DONE
+        """All viewpoints dealt with: drive back to the start."""
         total = len(self.viewpoints)
         visited = self.marks.count(VISITED)
-        self.message = f"Done. Visited {visited} of {total} viewpoints."
+        self._finished = f"Visited {visited} of {total} viewpoints."
+        _logger.info("map tour: %s", self._finished)
+        if self._away():
+            self._home_fails = 0
+            self._drive_home()
+            return
+        self._done("Done. " + self._finished)
+
+    def _done(self, message: str) -> None:
+        self._driving = False
+        self.state = DONE
+        self.message = message
         if self.nav.navigating:
             self.nav.cancel(self.message)
+        self._release()
+
+    def _away(self) -> bool:
+        """Whether the robot is further from the start than
+        :attr:`TourConfig.home_radius` (or than the clear spot beside it the
+        drive back aims for)."""
+        home = self.home
+        pose = self.nav.status().pose
+        if home is None or pose is None:
+            return False
+        reach = max(self.config.home_radius, self._home_slack)
+        return math.hypot(pose.x - home.x, pose.y - home.y) > reach
+
+    def _home_goal(self) -> Pose2D:
+        """Where the drive back aims: the start, or, when the robot started
+        closer to something than a path may end (parked at a desk), the
+        nearest clear spot beside it."""
+        home = self.home
+        assert home is not None
+        self._home_slack = 0.0
+        planner = self.nav.planner
+        clear = getattr(planner, "traversable", None)
+        if clear is None or planner.is_clear(home.x, home.y):
+            return home
+        rr, cc = np.nonzero(np.asarray(clear, bool))
+        if not len(rr):
+            return home
+        x, y = planner.world(rr, cc)
+        d = np.hypot(np.asarray(x) - home.x, np.asarray(y) - home.y)
+        k = int(np.argmin(d))
+        if d[k] > 1.0:
+            return home
+        self._home_slack = float(d[k]) + 0.5 * float(planner.res)
+        return Pose2D(float(np.asarray(x)[k]), float(np.asarray(y)[k]), home.yaw)
+
+    def _drive_home(self) -> None:
+        goal = self._home_goal()
+        self.state = RETURNING
+        self._driving = True
+        self.message = "Returning to the start."
+        _logger.info("map tour: returning to (%.2f, %.2f)", goal.x, goal.y)
+        self.nav.goto([goal], names=["the start"])
+
+    def _follow_home(self) -> bool:
+        from .session import ARRIVED, BLOCKED, FAILED
+
+        st = self.nav.status()
+        if st.goal is not None:
+            if not self._away():
+                self._arrived_home()
+                return True
+            waited = st.waited or 0.0
+            if st.state == BLOCKED and waited > self.config.blocked_skip:
+                return self._home_failed("something stayed in the way")
+            return False
+        if st.state == ARRIVED or not self._away():
+            self._arrived_home()
+            return True
+        if st.state == FAILED:
+            return self._home_failed(_reason(st.message))
+        # Stopped by something else: Stop, the operator, or lost.
+        self._driving = False
+        self.state = STOPPED
+        self.message = st.message or "Tour stopped."
+        self._release()
+        return True
+
+    def _arrived_home(self) -> None:
+        if self._finished:
+            self._done(f"Done. {self._finished} Back at the start.")
+        else:
+            self._done("Back at the start.")
+        _logger.info("map tour: back at the start")
+
+    def _home_failed(self, why: str) -> bool:
+        self._home_fails += 1
+        if self._home_fails <= self.config.home_tries:
+            if self.nav.navigating:
+                self.nav.cancel("Trying again.")
+            self._drive_home()
+            return True
+        self._driving = False
+        self.state = STOPPED
+        pose = self.nav.status().pose
+        where = (
+            ""
+            if pose is None or self.home is None
+            else (
+                f" It stopped {math.hypot(pose.x - self.home.x, pose.y - self.home.y):.1f}"
+                " m from it."
+            )
+        )
+        self.message = (
+            f"Couldn't drive back to the start: {why}.{where}"
+            " Clear the way and press Return to start, or drive it back by hand."
+        )
+        if self.nav.navigating:
+            self.nav.cancel(self.message)
+        self._release()
+        _logger.info("map tour: %s", self.message)
+        return True
 
     def _observe(self, pose: Any) -> None:
         """Mark what the lidar sees from here, every few tens of centimetres."""
@@ -618,6 +1011,7 @@ class MapTour:
         self._driving = False
         self.state = STOPPED
         self.message = st.message or "Tour stopped."
+        self._release()
         return True
 
     # -- status --------------------------------------------------------------
@@ -629,6 +1023,8 @@ class MapTour:
             return {
                 "state": self.state,
                 "message": self.message,
+                "onRoute": self.on_route,
+                "canReturn": self.state in (STOPPED, DONE) and self._away(),
                 "total": len(self.viewpoints),
                 "done": self.marks.count(VISITED),
                 "skipped": self.marks.count(SKIPPED),

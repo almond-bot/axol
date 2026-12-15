@@ -38,7 +38,11 @@ way the robot travels to it):
 - ``{"type": "nav-tour-start"}`` and ``{"type": "nav-tour-stop"}``: while a
   saved map is being updated, drive a tour of it (see
   :mod:`almond_axol.nav.tour`), or stop the tour. Stopping leaves the update
-  open, so the operator can drive by hand and save. The lidar hub's
+  open, so the operator can drive by hand and save. A tour keeps to the
+  route the map was driven on by hand, this update's drives by hand
+  included, and drives back to where it started at the end.
+  ``{"type": "nav-tour-return"}`` drives a tour that stopped back to its
+  start (the status's ``canReturn``). The lidar hub's
   ``{"type": "update-map", "update": true, "tour": true}`` opens the update
   and starts the tour once the update finds the robot
   (:meth:`NavApi.request_tour`).
@@ -62,9 +66,11 @@ The map status's ``nav`` (see :meth:`NavApi.status`)::
                                           "restore", "added"?: int,
                                           "removed"?: int, "canUndo": bool},
                           "busy": bool, "error": str | None},
-     "tour": None | {"state": "waiting" | "planning" | "driving" | "done" |
-                              "stopped" | "unavailable",
-                     "message": str, "total": int, "done": int,
+     "tour": None | {"state": "waiting" | "planning" | "driving" |
+                              "returning" | "done" | "stopped" |
+                              "unavailable",
+                     "message": str, "onRoute"?: bool, "canReturn"?: bool,
+                     "total": int, "done": int,
                      "skipped": int, "next": int | None,
                      "viewpoints": [{"x", "y", "state": "todo" | "done" |
                                      "skipped"}],
@@ -73,7 +79,11 @@ The map status's ``nav`` (see :meth:`NavApi.status`)::
 ``tour`` is None unless the map is being updated with a tour. ``waiting``:
 the update is still finding the robot on the map. ``unavailable``: the tour
 couldn't start (``message`` says why), and the update stays open for
-driving by hand. ``next`` is the index of the viewpoint it is going to.
+driving by hand. ``returning``: driving back to where the tour started.
+``next`` is the index of the viewpoint it is going to. ``onRoute``: the tour
+keeps to the route the map was driven on (False: the map has none, so it
+may drive anywhere on the map). ``canReturn``: the tour ended away from its
+start, and ``nav-tour-return`` drives it back.
 
 ``mapUpkeep`` is None unless **Keep maps up to date** is on. ``pending``
 counts confirmed changes not yet applied, and ``last`` is the newest change.
@@ -111,6 +121,7 @@ TOUR_NOT_ON_MAP = "The robot isn't on the map yet."
 TOUR_NOT_FOUND = "The robot wasn't found on the map."
 TOUR_NOT_UPDATING = "Press Update map to tour the map."
 TOUR_NO_NAV = "This map can't be toured."
+TOUR_NO_RETURN = "There's no tour to drive back from."
 # Seconds an update has to find the robot before its tour gives up.
 TOUR_FIND_S = 20.0
 
@@ -350,12 +361,14 @@ class NavApi:
         if kind == "nav-preview":
             self._preview(getattr(live, "nav", None), message, reply)
             return False
-        if kind in ("nav-tour-start", "nav-tour-stop"):
+        if kind in ("nav-tour-start", "nav-tour-stop", "nav-tour-return"):
             error = None
             if kind == "nav-tour-start":
                 error = self._start_tour(live)
                 if error is not None:
                     self._tour_idle = ("unavailable", error)
+            elif kind == "nav-tour-return":
+                error = self._tour_return(live)
             else:
                 self.stop_tour(live, "Tour stopped.")
             self.error = error
@@ -651,6 +664,10 @@ class NavApi:
         if error is not None:
             return error
         tour = self._make_tour(nav)
+        # Where this update was driven by hand counts as route too.
+        driven = getattr(live, "driven_route", None)
+        if driven is not None and hasattr(tour, "add_route"):
+            tour.add_route(driven())
         try:
             tour.start()
         except RuntimeError as exc:
@@ -658,6 +675,26 @@ class NavApi:
         live.tour = tour
         if self.autopilot is not None:
             self.autopilot.tour = tour
+        self._tour_idle = None
+        return None
+
+    def _tour_return(self, live: Any) -> str | None:
+        """Drive a tour that stopped back to its start. Returns the problem."""
+        tour = getattr(live, "tour", None)
+        if tour is None or not getattr(live, "updating", False):
+            return TOUR_NO_RETURN
+        reason = self._tour_blocker(getattr(live, "nav", None))
+        if reason is not None:
+            return reason
+        if not tour.can_go_back:
+            return TOUR_NO_RETURN
+        error = self._arm(tour.nav)
+        if error is not None:
+            return error
+        if self.autopilot is not None:
+            self.autopilot.tour = tour
+        if not tour.go_back():
+            return TOUR_NO_RETURN
         self._tour_idle = None
         return None
 

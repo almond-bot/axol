@@ -338,13 +338,37 @@ class LiveMap:
             pose = self._offset @ pose
         self.state = "updating" if self.updating else "mapping"
         self.match = float(result.inlier_ratio)
-        self._builder.add(pose, np.asarray(result.points))
+        self._builder.add(pose, np.asarray(result.points), source=self._driver())
         if self._should_insert(pose):
             self._last_insert = pose.copy()
             pts = np.asarray(result.points, np.float64)
             self._add(pts @ pose[:3, :3].T + pose[:3, 3])
         self._mapped_pose = pose
         return result
+
+    def _driver(self) -> int:
+        """Who drives the robot now: navigation (a tour, or a goal) or a
+        person (see :data:`~almond_axol.nav.mapping.BY_HAND`)."""
+        from ..nav.mapping import BY_HAND, BY_ROBOT
+
+        nav = self.nav
+        if self.updating and nav is not None and getattr(nav, "navigating", False):
+            return BY_ROBOT
+        return BY_HAND
+
+    def driven_route(self) -> np.ndarray:
+        """Where this update was driven by hand so far, ``(n, 2)`` map-frame
+        x, y (empty for a live map or before the update found the robot)."""
+        from ..nav.mapping import BY_HAND
+
+        builder = self._builder
+        if not self.updating or builder is None:
+            return np.zeros((0, 2))
+        traj = np.asarray(builder.trajectory, np.float64).reshape(-1, 3)
+        src = np.asarray(getattr(builder, "trajectory_source", []), int)
+        if len(src) != len(traj):
+            return traj[:, :2]
+        return traj[src == BY_HAND, :2]
 
     @staticmethod
     def _update_fix(result: Any, pose: np.ndarray) -> Any:

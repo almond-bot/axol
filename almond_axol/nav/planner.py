@@ -34,6 +34,10 @@ Mapped cells the live lidar shows are empty now (:meth:`Planner.set_cleared`,
 from :class:`~.stale.StaleCells`) are planned through as floor, until a scan
 shows something there again. :attr:`Planner.occupied` and
 :attr:`Planner.map_distance` stay the saved map's.
+
+A drive can be kept to some of the floor (:meth:`Planner.set_allowed`): a
+tour of the map (:mod:`.tour`) keeps to the route the map was driven on, so
+it never crosses floor nobody drove, such as cables the lidar can't see.
 """
 
 from __future__ import annotations
@@ -162,6 +166,8 @@ class Planner:
         self._extra = np.zeros_like(self.occupied)
         self._layer = np.zeros_like(self.occupied)
         self.layer_distance = np.full(self.shape, np.inf)
+        # The only cells a path may use (set_allowed), or None for all.
+        self.allowed: np.ndarray | None = None
         self._update()
 
     # -- layers ---------------------------------------------------------
@@ -192,6 +198,8 @@ class Planner:
             & (centres > cfg.robot_radius)
             & (self.layer_distance > self._layer_radius)
         )
+        if self.allowed is not None:
+            self.traversable &= self.allowed
         # Room to turn on the spot.
         self.roomy = self.distance > cfg.robot_radius
 
@@ -226,6 +234,13 @@ class Planner:
                 walls, k, self.shape, self.source.resolution
             )
             self.floor = self.known_free | mask
+        self._update()
+
+    def set_allowed(self, mask: np.ndarray | None) -> None:
+        """Keep paths to these cells (on this planner's grid), or to all the
+        floor with None. The cells around the start a path may always cross
+        (:meth:`drivable_from`) still apply."""
+        self.allowed = None if mask is None else np.asarray(mask, bool).copy()
         self._update()
 
     def set_layer(self, mask: np.ndarray | None) -> None:

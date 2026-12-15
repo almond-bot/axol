@@ -173,6 +173,22 @@ def test_tour_starts_once_found_and_stop_leaves_the_update_open(
     assert hub._map_status()["canSave"]
     assert _tour(hub)["state"] == "stopped"
     assert _tour(hub)["message"] == "Tour stopped."
+    assert _tour(hub)["onRoute"] is True
+    # Still at the start: nothing to drive back to.
+    assert _tour(hub)["canReturn"] is False
+    hub.command({"type": "nav-tour-return"})
+    assert hub._nav.error == nav_api.TOUR_NO_RETURN
+    # Away from it: Return to start drives back, and the operator can stop it.
+    nav.follow(_truth_fix(lidar, Pose2D(3.0, 3.5, 0.0), 1.0), now=1.0)
+    assert _tour(hub)["canReturn"] is True
+    hub.command({"type": "nav-tour-return"})
+    assert hub._nav.error is None
+    assert tour.state == "returning" and nav.navigating
+    assert _tour(hub)["state"] == "returning"
+    assert session.autopilot.tour is tour
+    session.autopilot.take_over("Stopped: you took over the controls.")
+    assert tour.state == "stopped" and not nav.navigating
+    nav.follow(_truth_fix(lidar, START, 2.0), now=2.0)
 
     # Start tour again, then the operator drives: the tour yields.
     hub.command({"type": "nav-tour-start"})
@@ -237,25 +253,29 @@ def _known(m: Map) -> int:
     return int(np.isin(m.grid.data, (FREE, OCCUPIED)).sum())
 
 
-def test_tour_drives_the_sim_robot_and_the_saved_map_gains_coverage(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pytest.importorskip("small_gicp")
-    from almond_axol.nav import session as nav_session
-
-    # A map of the first room's middle, made by hand. The map frame is the
-    # office's.
+def _hall(world_seed: int = 3) -> Map:
+    """A map of the first room's middle, driven by hand from START 2 m
+    along +x. The map frame is the office's."""
     first = LiveMap(MOUNT, start=START.matrix())
-    lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=3)
+    lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=world_seed)
     for k in range(40):
         first.update(lidar.scan(Pose2D(START.x + 0.05 * k, START.y, 0.0), k * 0.1))
     first.save("hall")
-    before = Map.load("hall")
+    return Map.load("hall")
 
-    # A cart nobody mapped, in the other room.
-    world = office_world()
-    cart = (7.5, 3.5)
-    world.add_box(*cart, 0.5, 0.5, 1.0)
+
+def _run_update(
+    monkeypatch: pytest.MonkeyPatch,
+    world,  # noqa: ANN001
+    here: Pose2D = Pose2D(START.x + 0.5, START.y, 0.0),
+    steps: int = 4000,
+):  # noqa: ANN202
+    """Press Update map on "hall" with a tour from ``here``, and drive the
+    sim base with what the live map's navigation commands until the tour
+    ends. Returns the live map, the nav API, the base, the trail it drove
+    and the tour states the control panel saw."""
+    from almond_axol.nav import session as nav_session
+
     clock = _Clock()
     monkeypatch.setattr(nav_session, "time", SimpleNamespace(monotonic=clock))
     session = FakeSession()
@@ -268,18 +288,20 @@ def test_tour_drives_the_sim_robot_and_the_saved_map_gains_coverage(
     )
     # Update map, pressed while the robot drives on the saved map.
     api.request_tour(_Updating(FakeNav(), updating=False))
-    here = Pose2D(START.x + 0.5, START.y, 0.0)
     live = LiveMap(MOUNT, "hall", update=True, guess=here)
     assert live.nav is not None and live.nav.upkeep is None
     base = SimBase(here)
     lidar = SimLidar(world, MOUNT, points_per_frame=4000, seed=5)
     trail = []
-    for k in range(4000):
+    states = set()
+    for k in range(steps):
         clock.t = k * 0.1
         live.update(lidar.scan(base.pose, clock.t))
         api.step_tour(live)
-        if live.tour is not None and not live.tour.active:
-            break
+        if live.tour is not None:
+            states.add(api.status(live)["tour"]["state"])
+            if not live.tour.active:
+                break
         cmd = live.nav.drive_command(clock.t) or (0.0, 0.0, 0.0)
         base.set_command(*cmd)
         for _ in range(4):
@@ -287,7 +309,72 @@ def test_tour_drives_the_sim_robot_and_the_saved_map_gains_coverage(
         trail.append((base.pose.x, base.pose.y))
     tour = live.tour
     assert tour is not None, api.status(live)["tour"]
+    return live, api, base, np.array(trail), states
+
+
+def test_tour_keeps_to_the_route_the_map_was_driven_on_and_comes_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("small_gicp")
+    from almond_axol.nav.mapping import BY_HAND, BY_ROBOT
+
+    before = _hall()
+    route = before.route()
+    assert len(route) >= 30
+    assert (before.sources() == BY_HAND).all()
+    # The room beyond the doorway is off the route: a tour of the whole map
+    # goes there (see the next test), this one mustn't.
+    here = Pose2D(START.x, START.y, 0.0)
+    live, api, base, trail, states = _run_update(monkeypatch, office_world(), here)
+    tour = live.tour
     assert tour.state == "done", tour.message
+    assert tour.on_route
+    st = tour.status()
+    assert st["total"] >= 1 and st["done"] >= 1
+    assert "returning" in states
+    assert tour.message.endswith("Back at the start.")
+    # Back where it started.
+    assert np.hypot(base.pose.x - here.x, base.pose.y - here.y) < 0.4
+    # Every viewpoint and every place it drove is near the route.
+    for x, y in tour.viewpoints:
+        assert np.min(np.hypot(route[:, 0] - x, route[:, 1] - y)) < 0.35
+    gap = [np.min(np.hypot(route[:, 0] - x, route[:, 1] - y)) for x, y in trail]
+    assert max(gap) < tour.config.route_width + 0.15
+    # It never went through the doorway, as a tour of the whole map does.
+    assert max(trail[:, 0]) < 5.0
+    # The planner can use all the floor again.
+    assert live.nav.planner.allowed is None
+    # The saved map keeps the route: the tour's drive counts as the robot's.
+    assert live.state == "updating"
+    live.save("hall")
+    after = Map.load("hall")
+    assert len(after.trajectory) > len(before.trajectory)
+    src = after.sources()
+    assert (src[: len(before.trajectory)] == BY_HAND).all()
+    assert (src[len(before.trajectory) :] == BY_ROBOT).any()
+    assert len(after.route()) < len(after.trajectory)
+
+
+def test_a_map_without_a_route_tours_all_its_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("small_gicp")
+    before = _hall()
+    # As saved by a version that didn't keep where the map was driven.
+    before.trajectory = np.zeros((0, 3), np.float32)
+    before.trajectory_source = None
+    before.save()
+    before = Map.load("hall")
+    assert len(before.route()) == 0
+    # A cart nobody mapped, in the other room.
+    world = office_world()
+    cart = (7.5, 3.5)
+    world.add_box(*cart, 0.5, 0.5, 1.0)
+    live, api, base, trail, _ = _run_update(monkeypatch, world)
+    tour = live.tour
+    assert tour.state == "done", tour.message
+    assert not tour.on_route
+    assert api.status(live)["tour"]["onRoute"] is False
     st = tour.status()
     assert st["total"] >= 2 and st["done"] >= st["total"] - 1
     # It drove through the doorway into the second room (the inner wall is

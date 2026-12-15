@@ -206,21 +206,36 @@ export interface TourView {
   busy: boolean
   /** The button to offer: Stop tour, Start tour, or none. */
   action: "stop" | "start" | null
+  /** Offer Return to start too: the tour ended away from where it started. */
+  canReturn: boolean
+  /** A caution to show while the tour runs, or null. */
+  warning: string | null
   /** Share of the viewpoints dealt with (0 to 1), while driving or done. */
   progress: number | null
 }
 
 const BY_HAND = "Drive Jelly by hand past what changed, then press Save map."
 
+const NO_ROUTE =
+  "This map has no saved route, so the tour can drive anywhere on it. Watch for cables on the floor."
+
 /**
  * The tour of a map being updated, in plain words. `nav` is the drive's
  * status: its `tour`, and its message while something is in the way.
  */
 export function tourView(nav: NavStatus): TourView {
+  return { canReturn: false, warning: null, ...tourState(nav) }
+}
+
+/** A tour view that leaves out Return to start and the warning when they don't apply. */
+type TourBase = Omit<TourView, "canReturn" | "warning"> &
+  Partial<Pick<TourView, "canReturn" | "warning">>
+
+function tourState(nav: NavStatus): TourBase {
   const tour = nav.tour ?? null
   if (!tour)
     return {
-      title: "Press Start tour to let the robot drive around the map.",
+      title: "Press Start tour to let the robot drive the route the map was made on.",
       detail: "Or drive Jelly by hand past what changed, then press Save map.",
       tone: "ok",
       busy: false,
@@ -228,6 +243,8 @@ export function tourView(nav: NavStatus): TourView {
       progress: null,
     }
   const handled = tour.done + tour.skipped
+  const warning = tour.onRoute === false ? NO_ROUTE : null
+  const canReturn = tour.canReturn === true
   switch (tour.state) {
     case "waiting":
       return {
@@ -246,6 +263,7 @@ export function tourView(nav: NavStatus): TourView {
         busy: true,
         action: "stop",
         progress: null,
+        warning,
       }
     case "driving": {
       const at = Math.min(tour.next === null ? handled + 1 : tour.next + 1, tour.total)
@@ -259,9 +277,32 @@ export function tourView(nav: NavStatus): TourView {
         busy: false,
         action: "stop",
         progress: tour.total > 0 ? handled / tour.total : null,
+        warning,
       }
     }
-    case "done":
+    case "returning": {
+      const blocked = nav.state === "blocked"
+      return {
+        title: "Returning to start",
+        detail: blocked ? nav.message : null,
+        tone: blocked ? "wait" : "ok",
+        busy: !blocked,
+        action: "stop",
+        progress: null,
+        warning,
+      }
+    }
+    case "done": {
+      const finished = tour.total === 0 || handled >= tour.total
+      if (!finished)
+        return {
+          title: "Back at the start.",
+          detail: BY_HAND,
+          tone: "ok",
+          busy: false,
+          action: "start",
+          progress: null,
+        }
       return {
         title:
           tour.total > 0
@@ -271,8 +312,10 @@ export function tourView(nav: NavStatus): TourView {
         tone: "ok",
         busy: false,
         action: null,
+        canReturn,
         progress: tour.total > 0 ? 1 : null,
       }
+    }
     case "stopped":
       return {
         title: tour.message || "Tour stopped.",
@@ -280,6 +323,7 @@ export function tourView(nav: NavStatus): TourView {
         tone: "wait",
         busy: false,
         action: "start",
+        canReturn,
         progress: null,
       }
     case "unavailable":

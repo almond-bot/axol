@@ -8,25 +8,44 @@ import numpy as np
 from scipy import ndimage
 
 from almond_axol.nav.geometry import Pose2D
-from almond_axol.nav.mapping import FREE, OCCUPIED, OccupancyGrid
+from almond_axol.nav.mapping import (
+    BY_HAND,
+    BY_ROBOT,
+    FREE,
+    OCCUPIED,
+    Map,
+    MapBuilder,
+    MapConfig,
+    OccupancyGrid,
+)
 from almond_axol.nav.planner import Planner
 from almond_axol.nav.sim import SimBase, SimLidar, office_world
 from almond_axol.nav.tour import (
     DONE,
     DRIVING,
     PLANNING,
+    RETURNING,
     SKIPPED,
     STOPPED,
     VISITED,
     MapTour,
+    OffRoute,
     TightSpot,
     TourConfig,
     TourPlan,
     _reachable,
     plan_tour,
+    route_corridor,
 )
 from almond_axol.serve.nav_api import _MapAutopilot
-from tests.test_nav import MOUNT, _TempHome, _truth_fix, _truth_session, truth_map
+from tests.test_nav import (
+    MOUNT,
+    _base_scan,
+    _TempHome,
+    _truth_fix,
+    _truth_session,
+    truth_map,
+)
 
 # Where the robot starts in the office (world frame = map frame here).
 START = Pose2D(1.5, 3.5, 0.0)
@@ -212,7 +231,7 @@ class TourReachTest(_TempHome):
         lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=36)
         session.follow(_truth_fix(lidar, START, 0.0), now=0.0)
 
-        def wedged(planner, start, config):  # noqa: ANN001, ANN202
+        def wedged(planner, start, config, route=None):  # noqa: ANN001, ANN202
             raise TightSpot("Drive it out to open floor.")
 
         tour = MapTour(session, plan=wedged, run=_in_place)
@@ -246,8 +265,16 @@ class TourDriveTest(_TempHome):
         self.assertEqual(st["done"], total)
         self.assertEqual(st["skipped"], 0)
         self.assertIsNone(st["next"])
-        self.assertEqual(tour.message, f"Done. Visited {total} of {total} viewpoints.")
+        self.assertEqual(
+            tour.message,
+            f"Done. Visited {total} of {total} viewpoints. Back at the start.",
+        )
         self.assertFalse(session.navigating)
+        # It drove back to where it started.
+        home = math.hypot(base.pose.x - START.x, base.pose.y - START.y)
+        self.assertLess(home, tour.config.home_radius + 0.1)
+        self.assertFalse(st["canReturn"])
+        self.assertTrue(st["onRoute"])
         # Each viewpoint was driven near, or seen on the way to another one.
         cfg = tour.config
         for i, (x, y) in enumerate(tour.viewpoints):
@@ -266,18 +293,24 @@ class TourDriveTest(_TempHome):
         session.follow(_truth_fix(lidar, base.pose, 0.0), now=0.0)
         far = (START.x + 2.0, START.y)
 
-        def plan(planner, start, config):  # noqa: ANN001, ANN202
+        def plan(planner, start, config, route=None):  # noqa: ANN001, ANN202
             return TourPlan([far], 1.0, 100, 2.0)
 
         tour = MapTour(
             session, TourConfig(arrive_radius=0.75), plan=plan, run=_in_place
         )
         tour.start()
-        trail = _run_tour(session, tour, lidar, base, 600)
+        seen = []
+
+        def note(k):  # noqa: ANN001, ANN202
+            if tour.state == RETURNING and not seen:
+                seen.append((base.pose.x, base.pose.y))
+
+        trail = _run_tour(session, tour, lidar, base, 900, on_step=note)
         self.assertEqual(tour.state, DONE, tour.message)
         self.assertEqual(tour.marks, [VISITED])
-        # It stopped once within reach of it, without driving onto it.
-        end = math.hypot(base.pose.x - far[0], base.pose.y - far[1])
+        # It turned back once within reach of it, without driving onto it.
+        end = math.hypot(seen[0][0] - far[0], seen[0][1] - far[1])
         self.assertLess(end, 0.9)
         self.assertGreater(end, 0.4)
         self.assertGreater(len(trail), 5)
@@ -295,17 +328,19 @@ class TourDriveTest(_TempHome):
         wall = (5.0, 1.5)  # inside the inner wall
         points = [(2.5, 3.5), wall, boxed, (4.0, 4.5)]
 
-        def plan(planner, start, config):  # noqa: ANN001, ANN202
+        def plan(planner, start, config, route=None):  # noqa: ANN001, ANN202
             return TourPlan(points, 1.0, 100, 10.0)
 
+        # Without a route, so it may go anywhere on the map.
         tour = MapTour(
             session,
             TourConfig(blocked_skip=4.0, arrive_radius=0.15),
             plan=plan,
             run=_in_place,
+            route=np.zeros((0, 2)),
         )
         tour.start()
-        _run_tour(session, tour, lidar, base, 2000)
+        trail = _run_tour(session, tour, lidar, base, 3000)
         self.assertEqual(tour.state, DONE, tour.message)
         self.assertEqual(tour.marks, [VISITED, SKIPPED, SKIPPED, VISITED])
         st = tour.status()
@@ -314,8 +349,11 @@ class TourDriveTest(_TempHome):
             st["notes"][0], "Skipped viewpoint 2: the robot can't reach it."
         )
         self.assertTrue(st["notes"][1].startswith("Skipped viewpoint 3: "))
-        self.assertEqual(tour.message, "Done. Visited 2 of 4 viewpoints.")
-        self.assertLess(math.hypot(base.pose.x - 4.0, base.pose.y - 4.5), 0.15)
+        self.assertEqual(
+            tour.message, "Done. Visited 2 of 4 viewpoints. Back at the start."
+        )
+        self.assertLess(np.min(np.hypot(trail[:, 0] - 4.0, trail[:, 1] - 4.5)), 0.2)
+        self.assertFalse(tour.status()["onRoute"])
 
     def test_stop_halts_the_drive(self) -> None:
         session, _ = _truth_session()
@@ -391,7 +429,7 @@ class TourDriveTest(_TempHome):
         lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=36)
         session.follow(_truth_fix(lidar, START, 0.0), now=0.0)
 
-        def broken(planner, start, config):  # noqa: ANN001, ANN202
+        def broken(planner, start, config, route=None):  # noqa: ANN001, ANN202
             raise ValueError("no floor")
 
         tour = MapTour(session, plan=broken, run=_in_place)
@@ -403,10 +441,236 @@ class TourDriveTest(_TempHome):
         # Nothing left to see: done at once.
         tour = MapTour(
             session,
-            plan=lambda planner, start, config: TourPlan([], 1.0, 10, 0.0),
+            plan=lambda planner, start, config, route=None: TourPlan([], 1.0, 10, 0.0),
             run=_in_place,
         )
         tour.start()
         tour.step()
         self.assertEqual(tour.state, DONE)
         self.assertFalse(session.navigating)
+
+
+def _near_route(route: np.ndarray, x: float, y: float) -> float:
+    return float(np.min(np.hypot(route[:, 0] - x, route[:, 1] - y)))
+
+
+class MapRouteTest(_TempHome):
+    def test_the_route_is_saved_with_the_map_and_who_drove_it(self) -> None:
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=50)
+        builder = MapBuilder(MapConfig(loop_closure=False))
+        poses = [Pose2D(1.5 + 0.1 * k, 3.5, 0.0) for k in range(20)]
+        for k, p in enumerate(poses):
+            builder.add(p.matrix(), _base_scan(lidar, p, k * 0.1))
+        builder.build("hall").save()
+        saved = Map.load("hall")
+        self.assertEqual(len(saved.trajectory), 20)
+        self.assertTrue((saved.sources() == BY_HAND).all())
+        np.testing.assert_allclose(
+            saved.route(), [(p.x, p.y) for p in poses], atol=1e-5
+        )
+
+        # An update: driven by hand, then by the robot (a tour). Both are kept,
+        # and the route is the part driven by hand.
+        update = MapBuilder(MapConfig(loop_closure=False), base=saved)
+        more = [Pose2D(3.5, 3.5 - 0.1 * k, -math.pi / 2) for k in range(10)]
+        for k, p in enumerate(more):
+            source = BY_HAND if k < 5 else BY_ROBOT
+            update.add(p.matrix(), _base_scan(lidar, p, 3.0 + k * 0.1), source)
+        update.build("hall").save()
+        after = Map.load("hall")
+        self.assertEqual(len(after.trajectory), 30)
+        self.assertEqual(after.sources().tolist(), [BY_HAND] * 25 + [BY_ROBOT] * 5)
+        self.assertEqual(len(after.route()), 25)
+
+    def test_a_map_saved_without_who_drove_it_counts_it_all_as_route(
+        self,
+    ) -> None:
+        nav_map = truth_map()
+        nav_map.trajectory_source = None
+        old = Map(
+            "old",
+            nav_map.cloud,
+            nav_map.grid,
+            nav_map.trajectory,
+            nav_map.config,
+            nav_map.created,
+        )
+        old.save()
+        # As an older version wrote it: no trajectory_source in map.npz.
+        path = old.save() / "map.npz"
+        with np.load(path) as z:
+            arrays = {k: z[k] for k in z.files if k != "trajectory_source"}
+        np.savez_compressed(path, **arrays)
+        loaded = Map.load("old")
+        self.assertIsNone(loaded.trajectory_source)
+        self.assertEqual(len(loaded.route()), len(nav_map.trajectory))
+
+
+class TourRouteTest(_TempHome):
+    def test_viewpoints_are_on_the_route_and_paths_keep_to_it(self) -> None:
+        nav_map = truth_map()
+        route = nav_map.route()
+        planner = Planner(nav_map.grid)
+        start = (START.x, START.y)
+        cfg = TourConfig()
+        corridor = route_corridor(planner, route, start, cfg)
+        planner.set_allowed(corridor)
+        plan = plan_tour(planner, start, cfg, route=route)
+        self.assertGreaterEqual(len(plan.viewpoints), 2)
+        self.assertGreater(plan.coverage, cfg.coverage - 0.05)
+        for x, y in plan.viewpoints:
+            self.assertLess(_near_route(route, x, y), 0.1, (x, y))
+        # A path to each keeps to the corridor.
+        for goal in plan.viewpoints:
+            path = np.asarray(planner.plan(start, goal))
+            for x, y in path:
+                self.assertLess(_near_route(route, x, y), cfg.route_width + 0.08)
+        # The whole-map tour goes to the top of the rooms, off the route.
+        free = plan_tour(Planner(nav_map.grid), start, cfg)
+        self.assertTrue(any(_near_route(route, x, y) > 1.0 for x, y in free.viewpoints))
+
+    def test_a_route_through_part_of_the_map_keeps_the_tour_there(self) -> None:
+        nav_map = truth_map()
+        # Only the first room was driven by hand.
+        route = nav_map.route()
+        route = route[route[:, 0] < 4.0]
+        planner = Planner(nav_map.grid)
+        planner.set_allowed(route_corridor(planner, route, (START.x, START.y)))
+        plan = plan_tour(planner, (START.x, START.y), route=route)
+        self.assertGreaterEqual(len(plan.viewpoints), 1)
+        self.assertTrue(all(x < 4.4 for x, _ in plan.viewpoints))
+        # The second room can't be planned to.
+        from almond_axol.nav.planner import NoPath
+
+        with self.assertRaises(NoPath):
+            planner.plan((START.x, START.y), (7.0, 3.5))
+        planner.set_allowed(None)
+        self.assertGreater(len(planner.plan((START.x, START.y), (7.0, 3.5))), 1)
+
+    def test_a_robot_far_from_the_route_says_so(self) -> None:
+        nav_map = truth_map()
+        planner = Planner(nav_map.grid)
+        with self.assertRaises(OffRoute) as caught:
+            route_corridor(planner, nav_map.route(), (3.0, 6.0))
+        self.assertIn("Drive it back onto that route", str(caught.exception))
+
+    def test_a_tour_off_the_route_stops_before_it_drives(self) -> None:
+        session, _ = _truth_session()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=51)
+        far = Pose2D(3.0, 6.0, 0.0)
+        session.follow(_truth_fix(lidar, far, 0.0), now=0.0)
+        tour = MapTour(session, run=_in_place)
+        with self.assertRaises(OffRoute):
+            tour.start()
+        self.assertIsNone(session.planner.allowed)
+        self.assertFalse(session.navigating)
+
+    def test_the_drive_keeps_to_the_route_and_comes_back(self) -> None:
+        session, _ = _truth_session()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=52)
+        base = SimBase(START)
+        session.follow(_truth_fix(lidar, base.pose, 0.0), now=0.0)
+        tour = MapTour(session, run=_in_place)
+        route = tour.route
+        self.assertTrue(tour.on_route)
+        tour.start()
+        self.assertIsNotNone(session.planner.allowed)
+        states = []
+
+        def note(k):  # noqa: ANN001, ANN202
+            states.append(tour.state)
+
+        trail = _run_tour(session, tour, lidar, base, 4000, on_step=note)
+        self.assertEqual(tour.state, DONE, tour.message)
+        self.assertIn(RETURNING, states)
+        self.assertTrue(tour.message.endswith("Back at the start."))
+        gaps = [_near_route(route, x, y) for x, y in trail]
+        self.assertLess(max(gaps), tour.config.route_width + 0.15)
+        # Never near the top of either room.
+        self.assertLess(max(trail[:, 1]), 4.2)
+        self.assertIsNone(session.planner.allowed)
+
+    def test_a_drive_back_that_fails_says_where_the_robot_is(self) -> None:
+        session, _ = _truth_session()
+        world = office_world()
+        lidar = SimLidar(world, MOUNT, points_per_frame=3000, seed=53)
+        base = SimBase(START)
+        session.follow(_truth_fix(lidar, base.pose, 0.0), now=0.0)
+        there = (START.x + 2.5, START.y)
+
+        def plan(planner, start, config, route=None):  # noqa: ANN001, ANN202
+            return TourPlan([there], 1.0, 100, 2.5)
+
+        tour = MapTour(
+            session,
+            TourConfig(arrive_radius=0.2, home_tries=1, blocked_skip=2.0),
+            plan=plan,
+            run=_in_place,
+        )
+        tour.start()
+        walled = []
+
+        def wall_home(k):  # noqa: ANN001, ANN202
+            # Once on the way back, something nobody mapped walls the start off.
+            if tour.state == RETURNING and not walled:
+                world.add_box(START.x + 1.0, 3.5, 0.3, 7.0, 1.0)
+                walled.append(k)
+
+        _run_tour(session, tour, lidar, base, 3000, on_step=wall_home)
+        self.assertTrue(walled)
+        self.assertEqual(tour.state, STOPPED, tour.message)
+        self.assertTrue(
+            tour.message.startswith("Couldn't drive back to the start: "),
+            tour.message,
+        )
+        self.assertRegex(tour.message, r"It stopped \d+\.\d m from it\. ")
+        self.assertTrue(tour.message.endswith("or drive it back by hand."))
+        self.assertFalse(session.navigating)
+        self.assertTrue(tour.status()["canReturn"])
+        self.assertIsNone(session.planner.allowed)
+
+    def test_return_to_start_after_a_stop(self) -> None:
+        session, _ = _truth_session()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=54)
+        base = SimBase(START)
+        session.follow(_truth_fix(lidar, base.pose, 0.0), now=0.0)
+        tour = MapTour(session, run=_in_place)
+        self.assertFalse(tour.go_back())
+        tour.start()
+        _run_tour(session, tour, lidar, base, 60)
+        self.assertTrue(tour.stop("Tour stopped."))
+        self.assertTrue(tour.status()["canReturn"])
+        self.assertIsNone(session.planner.allowed)
+        self.assertTrue(tour.go_back())
+        self.assertEqual(tour.state, RETURNING)
+        self.assertIsNotNone(session.planner.allowed)
+        _run_tour(session, tour, lidar, base, 1500)
+        self.assertEqual(tour.state, DONE, tour.message)
+        self.assertEqual(tour.message, "Back at the start.")
+        self.assertLess(math.hypot(base.pose.x - START.x, base.pose.y - START.y), 0.4)
+        self.assertFalse(tour.status()["canReturn"])
+        self.assertFalse(tour.go_back())
+
+    def test_the_corridor_follows_a_planner_the_session_swaps_in(self) -> None:
+        session, _ = _truth_session()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=55)
+        base = SimBase(START)
+        session.follow(_truth_fix(lidar, base.pose, 0.0), now=0.0)
+        tour = MapTour(session, run=_in_place)
+        tour.start()
+        tour.step()
+        old = session.planner
+        session.planner = Planner(session.map.grid, session.config.planner)
+        tour.step()
+        self.assertIsNone(old.allowed)
+        self.assertIsNotNone(session.planner.allowed)
+        tour.stop()
+        self.assertIsNone(session.planner.allowed)
+
+    def test_a_short_drive_by_hand_before_the_tour_isnt_a_route(self) -> None:
+        session, _ = _truth_session()
+        tour = MapTour(session, run=_in_place, route=np.zeros((0, 2)))
+        tour.add_route(np.array([[1.5, 3.5], [1.52, 3.5], [1.53, 3.51]]))
+        self.assertFalse(tour.on_route)
+        tour.add_route(np.array([[1.5 + 0.1 * k, 3.5] for k in range(10)]))
+        self.assertTrue(tour.on_route)

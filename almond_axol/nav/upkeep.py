@@ -88,6 +88,7 @@ from ..utils.state_files import (
 from .geometry import inverse, pose2d, transform_points
 from .localization import OK, Fix
 from .mapping import (
+    BY_ROBOT,
     OCCUPIED,
     Map,
     MapBuilder,
@@ -835,7 +836,8 @@ class MapUpkeep:
         for scan in scans:
             pts = self._clean(scan, add_cells, rem_cells, band)
             if len(pts) >= 100:
-                builder.add(scan.pose, pts)
+                # Scans a few seconds apart, not a route anyone drove.
+                builder.add(scan.pose, pts, source=BY_ROBOT)
                 kept.append((scan.pose, pts))
         if not builder.keyframes:
             return None
