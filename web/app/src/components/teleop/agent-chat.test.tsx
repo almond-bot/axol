@@ -136,6 +136,15 @@ describe("AgentPanel", () => {
     expect(input.value).toBe("")
   })
 
+  it("asks for an OpenAI key when an OpenAI model is chosen", async () => {
+    await render({ key: { configured: false, source: null, hint: null, provider: "openai" } })
+    const input = container.querySelector("input[type=password]") as HTMLInputElement
+    expect(input.getAttribute("aria-label")).toBe("OpenAI API key")
+    expect(container.textContent).toContain("Add an OpenAI API key to start.")
+    expect(container.textContent).toContain("platform.openai.com")
+    expect(container.textContent).toContain("Powered by OpenAI")
+  })
+
   it("sends a task with Enter, shows each step and offers Stop while working", async () => {
     await render({})
     const box = container.querySelector("textarea") as HTMLTextAreaElement

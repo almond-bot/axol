@@ -1,16 +1,19 @@
 ---
 title: "Agent"
-description: "Tell Axol a task in plain words and let Claude do it with the robot."
+description: "Tell Axol a task in plain words and let Claude or an OpenAI model do it with the robot."
 ---
 
-The **Agent** is a chat window on the **Teleop** page. You type a task, such as "Go to the table and pick up the glasses", and Claude does it with the robot. It drives to a saved waypoint, looks through the cameras, picks points on the image and moves a gripper there.
+The **Agent** is a chat window on the **Teleop** page. You type a task, such as "Go to the table and pick up the glasses", and an AI model does it with the robot. It runs on Claude by default, or on an OpenAI model you choose. It drives to a saved waypoint, looks through the cameras, picks points on the image and moves a gripper there.
 
 The agent moves the robot without asking you first. On a robot with a lidar, it may also move the base. Stay near the robot and keep a hand on a stop.
 
 ## Before you start
 
-- The robot needs an internet connection to reach Claude.
-- You need an Anthropic API key. Create one at [console.anthropic.com](https://console.anthropic.com). Use of the agent is billed to that key's account.
+- The robot needs an internet connection to reach the model.
+- You need an API key for the model you use:
+  - For Claude, an Anthropic API key. Create one at [console.anthropic.com](https://console.anthropic.com).
+  - For an OpenAI model, an OpenAI API key. Create one at [platform.openai.com](https://platform.openai.com).
+- Use of the agent is billed to the key's account.
 - Start **Teleop** from the control panel and turn on the 3D scene. The agent sees what the scene's cameras see.
 - To move the base, Axol on Jelly needs a lidar and a saved map, and the robot must be found on that map. To drive to places by name, the map needs waypoints. See [Navigation](/guides/navigation).
 
@@ -20,9 +23,11 @@ The agent moves the robot without asking you first. On a robot with a lidar, it 
 2. Press the round **Agent** button at the bottom right.
 3. Paste the key and press **Save key**.
 
-The key is saved on the robot, and only the robot's owner account can read it. The page never shows the key again. To remove it, press the key button at the top of the chat window.
+The chat asks for the key of the model you chose. To use an OpenAI model, choose it first (see [Choose the model and effort](#choose-the-model-and-effort)), then save an OpenAI key. The robot keeps one key of each kind.
 
-If the robot's service has `ANTHROPIC_API_KEY` set, the agent uses it, and you don't need to save a key.
+The key is saved on the robot, and only the robot's owner account can read it. The page never shows the key again. To remove it, press the key button at the top of the chat window. This removes the key for the model you chose.
+
+If the robot's service has `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` set, the agent uses it, and you don't need to save that key.
 
 ## Choose the model and effort
 
@@ -30,17 +35,23 @@ Press the settings button at the top of the chat window to choose:
 
 | Setting | Choices | Default |
 |---|---|---|
-| **Model** | Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5 | Opus 5.5 |
+| **Model** | Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5, GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Luna | Opus 5.5 |
 | **Effort** | Low, Medium, High, Extra high, Max | High |
 
 - **Fable 5.2** is the most capable model. It takes longer over each step and uses the most of the key's credit.
 - **Opus 5.5** suits most tasks.
 - **Sonnet 5.5** is faster than Opus 5.5 and costs less.
 - **Haiku 5.5** is the fastest and costs the least.
+- **GPT-6.3 Astra** is OpenAI's most capable model.
+- **GPT-6.2 Sol** suits most tasks.
+- **GPT-6.1 Terra** is faster than GPT-6.2 Sol and costs less.
+- **GPT-6 Luna** is the fastest and costs the least.
+
+The GPT models need an OpenAI key. The others need an Anthropic key.
 
 Higher effort thinks longer before each step and uses more of the key's credit.
 
-A change applies from your next message. The agent keeps the chat. The robot saves the choice, so every chat window uses it.
+A change applies from your next message. The agent keeps the chat when you change effort or move between models of the same provider. When you change between a Claude model and an OpenAI model, the new model doesn't see the earlier messages. Press **New chat** to clear them from the window too. The robot saves the choice, so every chat window uses it.
 
 ## Open and close the chat
 
@@ -63,12 +74,12 @@ Each step shows as a line in the chat:
 | A spinner | The step is running. |
 | A check mark | The step finished. |
 | A warning sign | The step failed. The reason is under it. The agent tries another way or tells you. |
-| An image | What Claude looked at. On a camera image, the points Claude chose are marked in yellow. Click it to see it larger. |
+| An image | What the agent looked at. On a camera image, the points the agent chose are marked in yellow. Click it to see it larger. |
 
 The agent can:
 
 - Look through any camera in the 3D scene.
-- Pick up an object, then lift it 10 cm. Claude marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. The fingers still close on the same two points. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
+- Pick up an object, then lift it 10 cm. The agent marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. The fingers still close on the same two points. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
 - Follow an object with a gripper, watching it through a camera. See [Follow an object](#follow-an-object).
 - Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera. Yellow marks on the wrist image show where the fingers will close. If they miss the object's edges, the agent moves the gripper across to points it marks on the wrist image, up to 8 cm, then goes in from there.
 - Measure the size of an object or a gap, or how far something is from a gripper's fingers. Nothing moves.
@@ -105,14 +116,14 @@ Before an arm move starts, the robot checks the 3D scene it plans around. It ref
 - The planned path passes too close to something in the scene anywhere on the way, or passes under the edge of a table.
 - The only way there is a long detour. The agent then says the object is out of reach from where the robot stands.
 
-The robot watches every arm move the agent makes while it runs. It stops the arm on its own, without waiting for Claude, when:
+The robot watches every arm move the agent makes while it runs. It stops the arm on its own, without waiting for the agent, when:
 
 - Something shows up in the 3D scene on the arm's path, within 1 cm of the arm, up to a second ahead.
 - The arm itself comes within 1.5 cm of something in the 3D scene. This catches an arm that lags or sags below its planned path, for example while it reaches over a desk.
 - The arm pushes against something.
 - The object moves more than 3 cm, or disappears, while the gripper comes to pick it. The robot finds the object in the overhead camera's depth.
 
-The arm stops smoothly and holds where it stopped. If the arm pushed against something, the arms go limp instead, as after a contact in a return to rest. Free them by hand, then press **Go to rest**. The arms hold where you left them, then go to rest around what the 3D scene shows. The chat shows the step with a warning sign and a reason that starts with **Stopped:**. Claude then looks again and tries another way, or asks you for help.
+The arm stops smoothly and holds where it stopped. If the arm pushed against something, the arms go limp instead, as after a contact in a return to rest. Free them by hand, then press **Go to rest**. The arms hold where you left them, then go to rest around what the 3D scene shows. The chat shows the step with a warning sign and a reason that starts with **Stopped:**. The agent then looks again and tries another way, or asks you for help.
 
 Some stops are part of the task:
 
@@ -176,17 +187,18 @@ Before a task, the agent also looks at its earlier tries at the same task and ho
 - Press **Stop** in the chat window. The agent stops, and the arms, lift and base stop.
 - Press `Esc` or **Stop motion** to stop the robot. The agent sees that the move stopped.
 
-Press **New chat** to clear the chat and start again. Claude doesn't remember the earlier chat, but it keeps its notes and skills.
+Press **New chat** to clear the chat and start again. The agent doesn't remember the earlier chat, but it keeps its notes and skills.
 
 ## Troubleshooting
 
 | Message | What to do |
 |---|---|
-| **Add an Anthropic API key to start.** | Save a key. See [Add your API key](#add-your-api-key). |
-| **The API key was refused.** | Check the key in the Anthropic Console, then save it again. |
+| **Add an Anthropic API key to start.** or **Add an OpenAI API key to start.** | Save a key for the model you chose. See [Add your API key](#add-your-api-key). |
+| **The API key was refused.** | Check the key in the Anthropic Console or on the OpenAI platform, then save it again. |
+| **This API key can't use the model you chose. Choose another model.** | Choose another model, or check that the key's OpenAI project can use that model. |
 | **Teleop isn't running.** | Start **Teleop** from the control panel. |
-| **The robot can't reach Claude.** | Connect the robot to the internet, then send the message again. |
-| **Still waiting for Claude…** | Claude is slow to answer. Wait, or press **Stop** and send the message again. |
+| **The robot can't reach Claude.** or **The robot can't reach OpenAI.** | Connect the robot to the internet, then send the message again. |
+| **Still waiting for Claude…** or **Still waiting for OpenAI…** | The model is slow to answer. Wait, or press **Stop** and send the message again. |
 | **No camera image yet.** | Turn on the 3D scene, and wait for the cameras to connect. |
 | **The arm can't reach that, even moving the lift and base.** | Drive closer, or ask the agent to use the other arm. |
 | **That is out of reach from here: no short way there keeps clear of the scene, even moving the lift and base.** | Drive the robot closer to the object, or move the object closer to the robot. |

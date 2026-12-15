@@ -44,11 +44,13 @@ import { Select, SelectOption } from "@/components/ui/select"
 import {
   AgentSocket,
   EFFORT_LABELS,
+  PROVIDERS,
   IDLE_AGENT,
   forgetAgentKey,
   saveAgentKey,
   saveAgentSettings,
   type AgentEffort,
+  type AgentProvider,
   type AgentSettings,
   type AgentState,
   type AgentItem,
@@ -72,7 +74,8 @@ function useAgent(): AgentConnection {
   return [state, socket]
 }
 
-function KeyForm({ onSaved }: { onSaved: () => void }) {
+function KeyForm({ provider, onSaved }: { provider: AgentProvider; onSaved: () => void }) {
+  const info = PROVIDERS[provider]
   const [key, setKey] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -93,14 +96,14 @@ function KeyForm({ onSaved }: { onSaved: () => void }) {
   return (
     <form onSubmit={submit} className="flex flex-col gap-2 p-3 text-xs text-white/65">
       <p>
-        Tell Axol what to do in plain words, and Claude does it with the robot. Add an Anthropic API
-        key to start. You can create one at console.anthropic.com.
+        Tell Axol what to do in plain words, and {info.name} does it with the robot. Add an{" "}
+        {info.company} API key to start. You can create one at {info.console}.
       </p>
       <Input
         type="password"
         autoComplete="off"
-        aria-label="Anthropic API key"
-        placeholder="sk-ant-…"
+        aria-label={`${info.company} API key`}
+        placeholder={`${info.prefix}…`}
         value={key}
         onChange={(event) => setKey(event.target.value)}
       />
@@ -425,6 +428,8 @@ function ChatWindow({
     }
   }
   const needsKey = state.key !== null && !state.key.configured
+  const provider: AgentProvider = state.key?.provider ?? "anthropic"
+  const brand = PROVIDERS[provider].name
 
   return (
     <Card
@@ -448,7 +453,7 @@ function ChatWindow({
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium text-white/90">Agent</p>
           <p className="text-[11px] text-white/40">
-            {state.connected ? "Powered by Claude" : "Connecting to the robot…"}
+            {state.connected ? `Powered by ${brand}` : "Connecting to the robot…"}
           </p>
         </div>
         <SettingsMenu state={state} />
@@ -500,7 +505,7 @@ function ChatWindow({
       </div>
 
       {needsKey ? (
-        <KeyForm onSaved={() => undefined} />
+        <KeyForm key={provider} provider={provider} onSaved={() => undefined} />
       ) : memory ? (
         <MemoryView onBack={() => setMemory(false)} />
       ) : (
@@ -513,7 +518,7 @@ function ChatWindow({
             {count === 0 && (
               <p className="text-xs text-white/45">
                 Tell Axol what to do, for example &ldquo;Go to the table and pick up the
-                glasses.&rdquo; Claude moves the robot on its own. Press Stop at any time.
+                glasses.&rdquo; {brand} moves the robot on its own. Press Stop at any time.
               </p>
             )}
             {state.items.map((item) => (

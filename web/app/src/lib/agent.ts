@@ -16,8 +16,27 @@
  */
 import { apiUrl, wsBaseUrl } from "@/lib/supervisor"
 
+/** Who runs a model: Claude (Anthropic) or OpenAI. Each has its own key. */
+export type AgentProvider = "anthropic" | "openai"
+
+/** How each provider reads on the page, and where its keys come from. */
+export const PROVIDERS: Record<
+  AgentProvider,
+  { name: string; company: string; prefix: string; console: string }
+> = {
+  anthropic: {
+    name: "Claude",
+    company: "Anthropic",
+    prefix: "sk-ant-",
+    console: "console.anthropic.com",
+  },
+  openai: { name: "OpenAI", company: "OpenAI", prefix: "sk-", console: "platform.openai.com" },
+}
+
 export interface AgentKeyStatus {
   configured: boolean
+  /** Whose key: the provider of the chosen model. */
+  provider?: AgentProvider
   source: "saved" | "environment" | null
   /** The key's last four characters, for telling keys apart. */
   hint: string | null
@@ -31,7 +50,7 @@ export interface AgentSettings {
 }
 
 export interface AgentChoices {
-  models: { id: string; label: string }[]
+  models: { id: string; label: string; provider?: AgentProvider }[]
   efforts: AgentEffort[]
 }
 

@@ -426,12 +426,22 @@ def test_a_pick_at_a_pixel_runs_on_the_sim_robot_and_ends_over_the_spot() -> Non
 
 def test_the_key_is_saved_for_its_owner_only_and_never_shown(tmp_path: Path) -> None:
     keys = AgentKeys(tmp_path / "agent.json", env={})
-    assert keys.status() == {"configured": False, "source": None, "hint": None}
+    assert keys.status() == {
+        "configured": False,
+        "source": None,
+        "hint": None,
+        "provider": "anthropic",
+    }
     with pytest.raises(ValueError, match="sk-ant-"):
         keys.save("hello")
     keys.save("  sk-ant-api03-abcdefghijklmnop1234  ")
     assert keys.key() == "sk-ant-api03-abcdefghijklmnop1234"
-    assert keys.status() == {"configured": True, "source": "saved", "hint": "…1234"}
+    assert keys.status() == {
+        "configured": True,
+        "source": "saved",
+        "hint": "…1234",
+        "provider": "anthropic",
+    }
     mode = stat.S_IMODE(os.stat(tmp_path / "agent.json").st_mode)
     assert mode == 0o600
     keys.forget()
@@ -1176,7 +1186,10 @@ def test_the_model_and_effort_are_saved_and_checked(tmp_path: Path) -> None:
     (tmp_path / "agent-settings.json").write_text('{"model": "x", "effort": 3}')
     assert settings.get() == {"model": "claude-opus-5-5", "effort": "high"}
     labels = [m["label"] for m in AgentSettings.choices()["models"]]
-    assert labels == ["Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5"]
+    assert labels == [
+        "Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5",
+        "GPT-6.3 Astra", "GPT-6.2 Sol", "GPT-6.1 Terra", "GPT-6 Luna",
+    ]  # fmt: skip
 
 
 def test_a_new_model_applies_from_the_next_message_in_the_same_chat(

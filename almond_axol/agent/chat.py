@@ -14,10 +14,14 @@ The operator chooses the model and effort (:class:`AgentSettings`); a
 change applies from their next message, on a new client that resumes the
 same conversation.
 
-Claude signs in with an Anthropic API key the operator saves in the chat
-(:class:`AgentKeys`, ``~/.almond/agent.json``, readable only by its owner),
-or ``ANTHROPIC_API_KEY`` in the service's environment. The key never goes
-back to the page.
+The operator can also choose an OpenAI model: then the same tools run
+through OpenAI's Responses API (:mod:`.openai_client`, a client with the
+Agent SDK client's interface), and the reply loop below doesn't change.
+
+Each provider signs in with its own API key, which the operator saves in the
+chat (:class:`AgentKeys`, ``~/.almond/agent.json``, readable only by its
+owner), or ``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY`` in the service's
+environment. Keys never go back to the page.
 
 The page sees the conversation as items (``{"id", "kind", ...}``): ``user``
 and ``assistant`` text, ``tool`` calls with a short label, their status and
@@ -36,6 +40,7 @@ import logging
 import math
 import os
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,19 +48,52 @@ from typing import Any
 
 from ..utils.paths import almond_path
 from .memory import AgentMemory, MemoryProblem
+from .openai_client import OpenAIAgentClient, OpenAIOptions
 from .robot import AgentError, RobotTools
 
 _logger = logging.getLogger(__name__)
 
 MODEL = "claude-opus-5-5"
 EFFORT = "high"
-# The models the operator can choose, best first, and their names on the page.
+# The models the operator can choose, Claude's then OpenAI's, best first, and
+# their names on the page.
 MODELS: tuple[tuple[str, str], ...] = (
     ("claude-fable-5-2", "Fable 5.2"),
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-sonnet-5-5", "Sonnet 5.5"),
     ("claude-haiku-5-5", "Haiku 5.5"),
+    ("gpt-6.3-astra", "GPT-6.3 Astra"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("gpt-6-luna", "GPT-6 Luna"),
 )
+# Who runs each model: Claude through the Agent SDK, OpenAI's through
+# openai_client.py. Each has its own key.
+PROVIDERS: dict[str, dict[str, str]] = {
+    "anthropic": {
+        "name": "Claude",
+        "company": "Anthropic",
+        "env": "ANTHROPIC_API_KEY",
+        "field": "apiKey",
+        "console": "console.anthropic.com",
+        "prefix": "sk-ant-",
+    },
+    "openai": {
+        "name": "OpenAI",
+        "company": "OpenAI",
+        "env": "OPENAI_API_KEY",
+        "field": "openaiKey",
+        "console": "platform.openai.com",
+        "prefix": "sk-",
+    },
+}
+
+
+def provider_of(model: str) -> str:
+    """Which provider runs ``model``."""
+    return "openai" if model.startswith("gpt-") else "anthropic"
+
+
 EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 # Most tool calls in one reply to the operator.
 MAX_TURNS = 80
@@ -68,6 +106,13 @@ REACH_TIMEOUT_S = 5.0
 WAIT_NOTE_S = 30.0
 API_HOST = "api.anthropic.com"
 NO_INTERNET = "The robot can't reach Claude. Check the robot's internet connection."
+
+
+def no_internet(provider: str = "anthropic") -> str:
+    name = PROVIDERS[provider]["name"]
+    return f"The robot can't reach {name}. Check the robot's internet connection."
+
+
 # Images kept in the conversation for the page are at most this wide.
 THUMB_WIDTH = 480
 # The most one move_base call drives (m) and turns (degrees).
@@ -221,7 +266,9 @@ markdown headings.
 
 
 class AgentKeys:
-    """The Anthropic API key the agent signs in with (see the module docs)."""
+    """The API keys the agent signs in with, one per provider (see the
+    module docs): saved in one file, or each provider's environment
+    variable."""
 
     def __init__(
         self, path: Path = KEY_PATH, env: dict[str, str] | None = None
@@ -229,59 +276,100 @@ class AgentKeys:
         self._path = path
         self._env = os.environ if env is None else env
 
-    def _saved(self) -> str | None:
+    def _file(self) -> dict[str, Any]:
         try:
             data = json.loads(self._path.read_text())
         except (OSError, ValueError):
-            return None
-        key = data.get("apiKey") if isinstance(data, dict) else None
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _saved(self, provider: str = "anthropic") -> str | None:
+        key = self._file().get(PROVIDERS[provider]["field"])
         return key if isinstance(key, str) and key.strip() else None
 
-    def key(self) -> str | None:
-        return self._saved() or (self._env.get("ANTHROPIC_API_KEY") or None)
+    def key(self, provider: str = "anthropic") -> str | None:
+        return self._saved(provider) or (
+            self._env.get(PROVIDERS[provider]["env"]) or None
+        )
 
-    def status(self) -> dict[str, Any]:
-        saved = self._saved()
-        key = saved or self._env.get("ANTHROPIC_API_KEY") or None
+    def status(self, provider: str = "anthropic") -> dict[str, Any]:
+        saved = self._saved(provider)
+        key = saved or self._env.get(PROVIDERS[provider]["env"]) or None
         return {
             "configured": key is not None,
             "source": "saved" if saved else ("environment" if key else None),
             "hint": None if key is None else f"…{key[-4:]}",
+            "provider": provider,
         }
 
-    def save(self, key: str) -> None:
+    @staticmethod
+    def provider_of_key(key: str) -> str | None:
+        """Whose key this is, from how it starts."""
+        if key.startswith(PROVIDERS["anthropic"]["prefix"]):
+            return "anthropic"
+        if key.startswith(PROVIDERS["openai"]["prefix"]):
+            return "openai"
+        return None
+
+    def save(self, key: str, provider: str | None = None) -> str:
+        """Save ``key`` as its provider's; returns the provider. Raises
+        :class:`ValueError` for a key that isn't one (or isn't
+        ``provider``'s, when given)."""
         key = key.strip()
-        if not key.startswith("sk-ant-") or len(key) < 20:
+        found = self.provider_of_key(key) if len(key) >= 20 else None
+        if found is None or (provider is not None and found != provider):
+            want = provider or "anthropic"
+            info = PROVIDERS[want]
             raise ValueError(
-                "That isn't an Anthropic API key. It starts with sk-ant-. "
-                "Create one at console.anthropic.com."
+                f"That isn't an {info['company']} API key. It starts with "
+                f"{info['prefix']}. Create one at {info['console']}."
             )
+        data = self._file()
+        data[PROVIDERS[found]["field"]] = key
+        self._write(data)
+        return found
+
+    def forget(self, provider: str = "anthropic") -> None:
+        data = self._file()
+        if data.pop(PROVIDERS[provider]["field"], None) is None:
+            return
+        if data:
+            self._write(data)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                self._path.unlink()
+
+    def _write(self, data: dict[str, Any]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump({"apiKey": key}, f)
+            json.dump(data, f)
         os.replace(tmp, self._path)
 
-    def forget(self) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            self._path.unlink()
 
-
-def api_address(env: dict[str, str] | None = None) -> tuple[str, int]:
-    """The API's host and port: ``ANTHROPIC_BASE_URL``'s when set."""
+def api_address(
+    env: dict[str, str] | None = None, provider: str = "anthropic"
+) -> tuple[str, int]:
+    """The API's host and port: ``ANTHROPIC_BASE_URL``'s (or
+    ``OPENAI_BASE_URL``'s) when set."""
     from urllib.parse import urlsplit  # noqa: PLC0415
 
-    base = (os.environ if env is None else env).get("ANTHROPIC_BASE_URL")
+    from .openai_client import API_HOST as OPENAI_HOST  # noqa: PLC0415
+
+    variable = "OPENAI_BASE_URL" if provider == "openai" else "ANTHROPIC_BASE_URL"
+    base = (os.environ if env is None else env).get(variable)
     if base:
         url = urlsplit(base if "://" in base else f"https://{base}")
         if url.hostname:
             port = url.port or (80 if url.scheme == "http" else 443)
             return url.hostname, port
-    return API_HOST, 443
+    return (OPENAI_HOST if provider == "openai" else API_HOST), 443
 
 
-def can_reach_api(timeout: float = REACH_TIMEOUT_S) -> bool:
+def can_reach_api(
+    timeout: float = REACH_TIMEOUT_S, provider: str = "anthropic"
+) -> bool:
     """Whether the robot opens a TLS connection to the API within
     ``timeout`` s. Blocking: run it off the event loop.
 
@@ -293,7 +381,7 @@ def can_reach_api(timeout: float = REACH_TIMEOUT_S) -> bool:
     import socket  # noqa: PLC0415
     import ssl  # noqa: PLC0415
 
-    host, port = api_address()
+    host, port = api_address(provider=provider)
     try:
         with socket.create_connection((host, port), timeout=timeout) as raw:
             if port == 80:
@@ -350,7 +438,10 @@ class AgentSettings:
     @staticmethod
     def choices() -> dict[str, Any]:
         return {
-            "models": [{"id": m, "label": label} for m, label in MODELS],
+            "models": [
+                {"id": m, "label": label, "provider": provider_of(m)}
+                for m, label in MODELS
+            ],
             "efforts": list(EFFORTS),
         }
 
@@ -531,7 +622,7 @@ class AgentChat:
         settings: AgentSettings | None = None,
         client_factory: Callable[[Any], Awaitable[Any]] | None = None,
         workdir: Path | None = None,
-        reachable: Callable[[], bool] = can_reach_api,
+        reachable: Callable[[], bool] | None = None,
         memory: AgentMemory | None = None,
     ) -> None:
         self.tools = tools
@@ -542,11 +633,14 @@ class AgentChat:
         self._has_lidar = has_lidar or (lambda: nav_request is not None)
         self.keys = keys or AgentKeys()
         self.settings = settings or AgentSettings()
-        self._reachable = reachable
+        self._reachable = reachable or (lambda: can_reach_api(provider=self.provider()))
         # The model and effort the connected client runs with, and the
         # conversation's session, so a new client can pick it up.
         self._client_settings: dict[str, str] | None = None
         self._session_id: str | None = None
+        # The conversation as OpenAI input items, kept across OpenAI clients.
+        self._openai_history: list[dict[str, Any]] = []
+        self._openai_session = uuid.uuid4().hex
         self._client_factory = client_factory or _connect
         self._workdir = workdir or almond_path("agent")
         # Notes, attempts and skills kept between tasks (agent/memory.py).
@@ -560,11 +654,15 @@ class AgentChat:
 
     # -- the page ----------------------------------------------------------------
 
+    def provider(self) -> str:
+        """Who runs the model the operator chose."""
+        return provider_of(self.settings.get()["model"])
+
     def status(self) -> dict[str, Any]:
         return {
             "type": "status",
             "busy": self._busy,
-            "key": self.keys.status(),
+            "key": self.keys.status(self.provider()),
             "settings": self.settings.get(),
             "choices": AgentSettings.choices(),
         }
@@ -621,8 +719,10 @@ class AgentChat:
                 "error", text="Wait for the current task to finish, or press Stop."
             )
             return
-        if self.keys.key() is None:
-            self._add("error", text="Add an Anthropic API key to start.")
+        provider = self.provider()
+        if self.keys.key(provider) is None:
+            company = PROVIDERS[provider]["company"]
+            self._add("error", text=f"Add an {company} API key to start.")
             return
         self._add("user", text=text)
         self._set_busy(True)
@@ -661,6 +761,8 @@ class AgentChat:
         await self.stop()
         await self._drop_client()
         self._session_id = None
+        self._openai_history = []
+        self._openai_session = uuid.uuid4().hex
         self._items = []
         self._send({"type": "items", "items": []})
 
@@ -681,7 +783,7 @@ class AgentChat:
         watch: asyncio.Task[None] | None = None
         try:
             if not await asyncio.to_thread(self._reachable):
-                self._add("error", text=NO_INTERNET)
+                self._add("error", text=no_internet(self.provider()))
                 await self._drop_client()
                 return
             watch = asyncio.create_task(self._waiting_note())
@@ -704,7 +806,7 @@ class AgentChat:
             raise
         except Exception as exc:  # noqa: BLE001 - shown in the chat
             _logger.exception("agent: the reply failed")
-            self._add("error", text=_problem(exc))
+            self._add("error", text=_problem(exc, self.provider()))
             await self._drop_client()
         finally:
             if watch is not None:
@@ -732,7 +834,8 @@ class AgentChat:
         a message for :data:`WAIT_NOTE_S`."""
         await asyncio.sleep(WAIT_NOTE_S)
         if not self._stopping:
-            self._add("note", text="Still waiting for Claude…")
+            name = PROVIDERS[self.provider()]["name"]
+            self._add("note", text=f"Still waiting for {name}…")
 
     def _on_message(self, message: Any) -> None:
         from claude_agent_sdk import (  # noqa: PLC0415
@@ -747,7 +850,10 @@ class AgentChat:
         if isinstance(message, AssistantMessage):
             if message.error:
                 # The CLI also says it as text: show it once, in our words.
-                self._add("error", text=_assistant_error(str(message.error)))
+                self._add(
+                    "error",
+                    text=_assistant_error(str(message.error), self.provider()),
+                )
                 return
             for block in message.content:
                 if isinstance(block, TextBlock) and block.text.strip():
@@ -781,8 +887,9 @@ class AgentChat:
                         "error", text="That took too many steps. Ask again to go on."
                     )
                 elif not self._stopping:
+                    name = PROVIDERS[self.provider()]["name"]
                     self._add(
-                        "error", text=message.result or "Claude stopped with an error."
+                        "error", text=message.result or f"{name} stopped with an error."
                     )
 
     def _finish_tool(self, block: Any) -> None:
@@ -828,6 +935,17 @@ class AgentChat:
         from claude_agent_sdk import ClaudeAgentOptions  # noqa: PLC0415
 
         settings = settings or self.settings.get()
+        if provider_of(settings["model"]) == "openai":
+            return OpenAIOptions(
+                model=settings["model"],
+                effort=settings["effort"],
+                system_prompt=SYSTEM_PROMPT + self.memory.prompt_section(),
+                tools=server_tools(self),
+                api_key=self.keys.key("openai") or "",
+                max_turns=MAX_TURNS,
+                history=self._openai_history,
+                session=self._openai_session,
+            )
         server = build_tool_server(self)
         names = [f"mcp__axol__{t.name}" for t in server_tools(self)]
         self._workdir.mkdir(parents=True, exist_ok=True)
@@ -1313,22 +1431,27 @@ def _result_text(content: Any) -> str:
     return ""
 
 
-def _assistant_error(kind: str) -> str:
+def _assistant_error(kind: str, provider: str = "anthropic") -> str:
+    name = PROVIDERS[provider]["name"]
+    console = PROVIDERS[provider]["console"]
     return {
         "authentication_failed": "The API key was refused. Check it, or add a new one.",
-        "billing_error": "The API key's account is out of credit. Add credit at console.anthropic.com.",
-        "rate_limit": "Claude is rate limited. Wait a minute, then ask again.",
-        "server_error": "Claude is unavailable right now. Try again shortly.",
-    }.get(kind, f"Claude reported a problem ({kind}).")
+        "billing_error": f"The API key's account is out of credit. Add credit at {console}.",
+        "rate_limit": f"{name} is rate limited. Wait a minute, then ask again.",
+        "server_error": f"{name} is unavailable right now. Try again shortly.",
+        "model_not_found": (
+            "This API key can't use the model you chose. Choose another model."
+        ),
+    }.get(kind, f"{name} reported a problem ({kind}).")
 
 
-def _problem(exc: BaseException) -> str:
+def _problem(exc: BaseException, provider: str = "anthropic") -> str:
     if isinstance(exc, ImportError):
         return "The agent isn't installed on this robot. Update Axol."
     text = str(exc)
     lowered = text.lower()
     if "connect" in lowered or "network" in lowered or "resolve" in lowered:
-        return "The robot can't reach Claude. Check the robot's internet connection."
+        return no_internet(provider)
     if "not found" in lowered and "cli" in lowered:
         return "The agent isn't installed on this robot. Update Axol."
     return f"The agent stopped: {text}" if text else "The agent stopped."
@@ -1337,6 +1460,10 @@ def _problem(exc: BaseException) -> str:
 async def _connect(options: Any) -> Any:
     from claude_agent_sdk import ClaudeSDKClient  # noqa: PLC0415
 
+    if isinstance(options, OpenAIOptions):
+        openai_client = OpenAIAgentClient(options)
+        await openai_client.connect()
+        return openai_client
     client = ClaudeSDKClient(options)
     await client.connect()
     return client
