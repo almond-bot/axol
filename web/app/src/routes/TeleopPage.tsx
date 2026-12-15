@@ -60,6 +60,7 @@ import {
   type SettingsPatch,
   type SettingsSnapshot,
   type UpdateStatus,
+  type UpdateTarget,
 } from "@/lib/supervisor"
 
 const TeleopWorkspace = lazy(() => import("@/components/teleop/teleop-workspace"))
@@ -152,6 +153,8 @@ export default function TeleopPage() {
   const online = op !== null && misses < OFFLINE_AFTER
   // A page left open through a restart of the host talks to a new process.
   const epoch = useRef(0)
+  // The page's own address has answered, so the robot computer served it.
+  const [ownAnswered, setOwnAnswered] = useState(false)
 
   usePoll(() => {
     const asked = epoch.current
@@ -160,6 +163,7 @@ export default function TeleopPage() {
         if (asked !== epoch.current) return
         setOp(status)
         setMisses(0)
+        if (!host) setOwnAnswered(true)
       })
       .catch(() => {
         if (asked === epoch.current) setMisses((n) => n + 1)
@@ -317,10 +321,11 @@ export default function TeleopPage() {
     await stopOperation("rest")
     await waitUntilIdle(120_000)
   }
-  const runUpdate = () =>
+  // With a target, the update moves to that channel or branch.
+  const runUpdate = (target?: UpdateTarget) =>
     act(async () => {
       await park()
-      await startUpdate()
+      await startUpdate(target)
       setUpdate(await fetchUpdateStatus())
     })
   const power = (action: "restart" | "shutdown") =>
@@ -402,7 +407,9 @@ export default function TeleopPage() {
     setMisses(0)
   }
   // Only a page that isn't served by the robot computer asks for its address.
-  const askHost = !online && !servedByBackend() && (op === null ? misses >= 1 : true)
+  // The hosted page has no robot computer at its own address, so it asks.
+  const servedHere = host ? servedByBackend() : ownAnswered
+  const askHost = !online && !servedHere && (op === null ? misses >= 1 : true)
 
   return (
     <>
@@ -475,7 +482,8 @@ export default function TeleopPage() {
               }
               onSave={save}
               onRestart={restart}
-              onUpdate={runUpdate}
+              onUpdate={() => void runUpdate()}
+              onSwitchChannel={(target) => void runUpdate(target)}
               onPower={power}
             />
           )}

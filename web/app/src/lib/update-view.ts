@@ -52,6 +52,34 @@ function installedLabel(update: UpdateStatus): string {
   return branch ? `${branch} ${shortCommit(update.commit)}` : releaseTag(update.version)
 }
 
+/** The installed channel as the System tab shows it: "Release" or "main 1111111". */
+export function installedChannel(update: UpdateStatus): string {
+  const branch = targetBranch(installedTarget(update))
+  return branch ? `${branch} ${shortCommit(update.commit)}` : CHANNEL_LABEL.release
+}
+
+/** What the System tab says when the installed channel has an update. */
+export function availableText(update: UpdateStatus): string {
+  const branch = targetBranch(installedTarget(update))
+  if (branch) return `An update is available on ${branch}.`
+  return update.remoteVersion
+    ? `${releaseTag(update.remoteVersion)} is available.`
+    : "An update is available."
+}
+
+/**
+ * What the System tab says while the host installs: the step, after where a
+ * channel switch moves to.
+ */
+export function installingText(update: UpdateStatus): string {
+  const step = (update.phase && PHASE_LABEL[update.phase]) ?? "Updating…"
+  if (!update.target) return step
+  const to: UpdateTarget = { channel: update.target, branch: update.targetBranch ?? null }
+  if (sameTarget(to, installedTarget(update))) return step
+  const branch = targetBranch(to)
+  return `Switching to ${branch ?? "the latest release"}. ${step}`
+}
+
 /**
  * What moving the host to `to` installs: a "from → to" line and a link to
  * what changes. `to` is the installed channel for an update within it, or

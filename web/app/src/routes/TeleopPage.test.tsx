@@ -8,6 +8,8 @@ import type { OpStatus, SessionInfo, SettingsSnapshot } from "@/lib/supervisor"
 const api = vi.hoisted(() => ({
   op: null as OpStatus | null,
   opFails: false,
+  /** What servedByBackend() says: true until the page talks to another address. */
+  served: true,
   calls: [] as string[],
   startArgs: [] as unknown[][],
   settings: null as SettingsSnapshot | null,
@@ -27,7 +29,7 @@ const teleop = (patch: Partial<SessionInfo> = {}): SessionInfo => ({
 
 vi.mock("@/lib/supervisor", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/supervisor")>()),
-  servedByBackend: () => true,
+  servedByBackend: () => api.served,
   fetchOpStatus: async () => {
     if (api.opFails || !api.op) throw new Error("offline")
     return api.op
@@ -64,6 +66,7 @@ vi.mock("@/lib/supervisor", async (importOriginal) => ({
   fetchSettings: async () => api.settings,
   fetchUpdateStatus: async () => ({
     enabled: true,
+    channel: "release",
     version: "0.2.55",
     remoteVersion: "0.2.56",
     updateAvailable: true,
@@ -92,8 +95,8 @@ vi.mock("@/lib/supervisor", async (importOriginal) => ({
     api.calls.push(`save:${JSON.stringify(patch)}`)
     return { values: { "axol.gripper": "parallel" }, cameras: null, schema: [], advancedSchema: [] }
   },
-  startUpdate: async () => {
-    api.calls.push("update")
+  startUpdate: async (target?: unknown) => {
+    api.calls.push(target ? `update:${JSON.stringify(target)}` : "update")
     return { started: true }
   },
   shutdownHost: async () => {
@@ -139,6 +142,7 @@ beforeEach(() => {
   localStorage.clear()
   api.op = { running: true, session: teleop(), policy: null }
   api.opFails = false
+  api.served = true
   api.calls = []
   api.startArgs = []
   api.settings = {
@@ -327,6 +331,48 @@ describe("TeleopPage", () => {
     await click("Press again to shut down")
     await settle(600)
     expect(api.calls).toEqual(["stop:rest", "shutdown"])
+  })
+
+  it("parks the arms before it switches the channel", async () => {
+    await render()
+    const systemTab = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (b) => b.textContent === "System"
+    )!
+    await act(async () => systemTab.click())
+    await click("Change channel")
+    await click("Switch to main")
+    await settle(600)
+    expect(api.calls).toEqual(["stop:rest", 'update:{"channel":"main"}'])
+  })
+
+  it("asks for the robot computer's address when its own address has none", async () => {
+    // The hosted page: nothing at the page's own address answers.
+    api.opFails = true
+    await render()
+    await settle(1100)
+    expect(document.body.textContent).toContain("Connect to Axol")
+    // No address was tried yet, so there is nothing to report as unreachable.
+    expect(document.body.textContent).not.toContain("Can't reach")
+
+    const input = document.querySelector<HTMLInputElement>(
+      'input[aria-label="Robot computer address"]'
+    )!
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!
+    await act(async () => {
+      setter.call(input, "axol.local")
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    api.opFails = false
+    api.served = false
+    await click("Connect")
+    await settle(1100)
+    expect(localStorage.getItem("axolServerHost")).toBe("axol.local")
+    expect(document.body.textContent).not.toContain("Connect to Axol")
+
+    // It asks again when that robot computer stops answering.
+    api.opFails = true
+    await settle(3100)
+    expect(document.body.textContent).toContain("Can't reach axol.local.")
   })
 
   it("goes offline after missed polls and comes back", async () => {

@@ -396,7 +396,7 @@ While a calibration runs, the status on the toolbar reads **Calibrating**. Teleo
 
 ### System
 
-The **System** tab shows the software version, and the Host Computer's name and address. It also holds the update and power buttons.
+The **System** tab shows the software version, its channel, and the Host Computer's name and address. It also holds the update, channel and power buttons.
 
 ## Update the software
 
@@ -409,6 +409,30 @@ When a newer [release](https://github.com/almond-bot/axol/releases) is out, the 
 When the update finishes, Teleop starts again. If the update fails, the tab shows the error. Each step's full output is in `/var/log/almond-axol/` on the Host Computer.
 
 On a Host Computer without internet access, see [Offline updates](/offline-updates).
+
+### Change the channel
+
+The **Channel** line on the **System** tab shows where the software comes from:
+
+| Channel | What it installs | When the tab offers **Update** |
+|---|---|---|
+| **Release** | The latest release. This is the default. | A newer release is out. |
+| **Main** | The latest code on the `main` branch. It has changes that are not in a release and has had less testing. | `main` has changes to install. |
+| **Branch** | The latest code on a branch you pick. Use it to try a change before it reaches `main`. It may not be finished or tested. | That branch has changes to install. |
+
+On **Main** or **Branch**, the **Channel** line shows the branch and the installed commit.
+
+To change the channel:
+
+1. Open **Settings**, then **System**, and press **Change channel**.
+2. Pick **Release**, **Main** or **Branch**. For **Branch**, type the branch name or pick it from the list.
+3. Check the line that shows what the robot moves from and to. **View changes** or **Release notes** opens the list of changes.
+4. Press **Switch to release**, **Switch to main** or **Switch to branch**. The arms move to rest and Teleop stops.
+5. Wait. The tab shows each step, the same as for an update.
+
+Each switch to **Main** or **Branch**, and each update on them, also builds the Teleop page on the Host Computer. This adds a few minutes. See [`web.install`](/cli/web-install).
+
+If a branch is deleted, the Host Computer stays on the code it has. Switch to **Release** or **Main** to get updates again. Running the install command again also puts the Host Computer back on **Release**.
 
 ## Restart or shut down
 

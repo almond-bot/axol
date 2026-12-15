@@ -7,8 +7,8 @@
  *   wrist camera, arm stiffness, IK solver, Jelly). They apply when Teleop
  *   next starts, so a change offers **Restart Teleop**.
  * - **Cameras**: which camera sits where.
- * - **System**: the software version and its update, and the robot
- *   computer's power.
+ * - **System**: the software version, its channel and its update, and the
+ *   robot computer's power.
  */
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Download, Loader2, Power, RefreshCw, RotateCw } from "lucide-react"
@@ -17,9 +17,10 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectOption } from "@/components/ui/select"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
+import { SoftwareChannel } from "@/components/teleop/software-channel"
 import { ROSTER } from "@/lib/axol-roster"
 import { CAMERA_SLOT_KEYS } from "@/lib/camera-spec"
-import { PHASE_LABEL, releaseTag } from "@/lib/update-view"
+import { availableText, installedChannel, installingText, releaseTag } from "@/lib/update-view"
 import { versionMismatch } from "@/lib/version"
 import {
   cameraSerials,
@@ -34,6 +35,7 @@ import {
   type SettingsSnapshot,
   type SettingValue,
   type UpdateStatus,
+  type UpdateTarget,
 } from "@/lib/supervisor"
 import { cn } from "@/lib/utils"
 
@@ -361,6 +363,7 @@ export function TeleopSettings({
   onSave,
   onRestart,
   onUpdate,
+  onSwitchChannel,
   onPower,
 }: {
   /** The running Teleop's live settings, or null while none are offered. */
@@ -379,6 +382,8 @@ export function TeleopSettings({
   onSave: (patch: SettingsPatch) => void
   onRestart: () => void
   onUpdate: () => void
+  /** Move the software to another channel or branch. */
+  onSwitchChannel: (target: UpdateTarget) => void
   onPower: (action: "restart" | "shutdown") => void
 }) {
   const [tab, setTab] = useState<Tab>(loadTab)
@@ -400,6 +405,8 @@ export function TeleopSettings({
   }
   const fields = robotSettingFields(snapshot, snapshot?.robotModel ?? null)
   const updating = update?.state === "updating"
+  // Only a robot computer that can update itself follows a channel.
+  const channel = update?.enabled && update.channel ? update : null
   const mismatch = versionMismatch(info)
   return (
     <>
@@ -485,6 +492,18 @@ export function TeleopSettings({
             <span className="text-right font-mono text-white/75">
               {info?.version ? releaseTag(info.version) : "–"}
             </span>
+            {channel && (
+              <>
+                <span className="text-white/55">Channel</span>
+                <span
+                  data-testid="software-channel"
+                  title={installedChannel(channel)}
+                  className="truncate text-right font-mono text-white/75"
+                >
+                  {installedChannel(channel)}
+                </span>
+              </>
+            )}
             <span className="text-white/55">Robot computer</span>
             <span className="truncate text-right font-mono text-white/75">
               {info ? `${info.hostname} · ${info.lanIp}` : "–"}
@@ -494,10 +513,8 @@ export function TeleopSettings({
             <div className="flex items-center gap-2 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2 text-amber-200">
               <span className="min-w-0 flex-1">
                 {updating
-                  ? ((update.phase && PHASE_LABEL[update.phase]) ?? "Updating…")
-                  : update.remoteVersion
-                    ? `${releaseTag(update.remoteVersion)} is available. Updating stops Teleop and restarts the robot computer's software.`
-                    : "An update is available. Updating stops Teleop and restarts the robot computer's software."}
+                  ? installingText(update)
+                  : `${availableText(update)} Updating stops Teleop and restarts the robot computer's software.`}
               </span>
               {!updating && (
                 <Button variant="outline" size="sm" disabled={busy} onClick={onUpdate}>
@@ -521,6 +538,13 @@ export function TeleopSettings({
             <p role="alert" className="text-red-300">
               The update failed: {update.error}
             </p>
+          )}
+          {channel && (
+            <SoftwareChannel
+              update={channel}
+              disabled={busy || updating}
+              onSwitch={onSwitchChannel}
+            />
           )}
           <div className="flex gap-2 border-t border-white/10 pt-3">
             <ConfirmButton

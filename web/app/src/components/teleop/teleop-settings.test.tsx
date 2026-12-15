@@ -51,6 +51,12 @@ const snapshot = (patch: Partial<SettingsSnapshot> = {}): SettingsSnapshot => ({
           default: "parallel",
         }),
         field({
+          key: "axol.wrist_camera",
+          label: "Wrist camera",
+          type: "select",
+          options: ["zed_x_one_s", "zed_x_nano"],
+        }),
+        field({
           key: "axol.left_stiffness",
           label: "Left arm stiffness",
           type: "number",
@@ -65,7 +71,10 @@ const snapshot = (patch: Partial<SettingsSnapshot> = {}): SettingsSnapshot => ({
       key: "jelly",
       label: "Jelly",
       description: "",
-      settings: [field({ key: "jelly.wheels", label: "Jelly wheels", default: true })],
+      settings: [
+        field({ key: "jelly.design", label: "Jelly type", type: "select", options: ["v1", "v2"] }),
+        field({ key: "jelly.wheels", label: "Jelly wheels", default: true }),
+      ],
     },
   ],
   advancedSchema: [],
@@ -74,6 +83,7 @@ const snapshot = (patch: Partial<SettingsSnapshot> = {}): SettingsSnapshot => ({
 
 const update = (patch: Partial<UpdateStatus> = {}): UpdateStatus => ({
   enabled: true,
+  channel: "release",
   version: "0.2.55",
   remoteVersion: "0.2.56",
   updateAvailable: true,
@@ -106,6 +116,7 @@ const handlers = () => ({
   onSave: vi.fn(),
   onRestart: vi.fn(),
   onUpdate: vi.fn(),
+  onSwitchChannel: vi.fn(),
   onPower: vi.fn(),
 })
 
@@ -144,6 +155,13 @@ const button = (name: string) =>
   [...container.querySelectorAll("button")].find((b) => b.textContent?.trim().startsWith(name))
 const select = (label: string) =>
   container.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)
+const choices = (label: string) => [...select(label)!.options].map((o) => o.textContent)
+const choose = (label: string, value: string) =>
+  act(async () => {
+    const el = select(label)!
+    el.value = value
+    el.dispatchEvent(new Event("change", { bubbles: true }))
+  })
 
 describe("robotSettingFields", () => {
   it("offers the mount without Jelly, and Jelly's settings on Jelly", () => {
@@ -152,12 +170,15 @@ describe("robotSettingFields", () => {
     expect(keys("owl")).toEqual([
       "kinematics.mount",
       "axol.gripper",
+      "axol.wrist_camera",
       "axol.left_stiffness",
       "teleop.park_to_zero",
     ])
     expect(keys("mobile")).toEqual([
+      "jelly.design",
       "jelly.wheels",
       "axol.gripper",
+      "axol.wrist_camera",
       "axol.left_stiffness",
       "teleop.park_to_zero",
     ])
@@ -202,6 +223,40 @@ describe("TeleopSettings", () => {
     expect(calls.onSave).toHaveBeenLastCalledWith({ values: { "teleop.park_to_zero": false } })
     // Settings outside the short list stay out.
     expect(container.textContent).not.toContain("Gravity compensation")
+  })
+
+  it("chooses the Jelly, the gripper and the wrist camera on Axol on Jelly", async () => {
+    const calls = await render({
+      snapshot: snapshot({
+        robotModel: "mobile",
+        values: { "axol.gripper": "parallel", "jelly.design": "v1" },
+      }),
+    })
+    await open("Robot")
+    // Jelly is attached, so Axol on Jelly replaces the mount.
+    expect(select("Mount")).toBeNull()
+    expect(choices("Jelly type")).toEqual(["Jelly v1", "Jelly v2"])
+    expect(choices("Gripper")).toEqual(["Parallel", "Parcel v1", "Parcel v2"])
+    expect(choices("Wrist camera")).toEqual(["Choose…", "ZED X One S", "ZED X Nano"])
+    await choose("Jelly type", "v2")
+    expect(calls.onSave).toHaveBeenLastCalledWith({ values: { "jelly.design": "v2" } })
+    await choose("Gripper", "parcel_v2")
+    expect(calls.onSave).toHaveBeenLastCalledWith({ values: { "axol.gripper": "parcel_v2" } })
+    await choose("Wrist camera", "zed_x_nano")
+    expect(calls.onSave).toHaveBeenLastCalledWith({ values: { "axol.wrist_camera": "zed_x_nano" } })
+  })
+
+  it("chooses the mount when Jelly is not attached", async () => {
+    await render()
+    await open("Robot")
+    expect(choices("Mount")).toEqual([
+      "Choose…",
+      "Axol Legacy",
+      "Axol Standalone",
+      "Axol on Ox Cart",
+      "Axol on Owl Mount",
+    ])
+    expect(select("Jelly type")).toBeNull()
   })
 
   it("saves a slider once it settles", async () => {
@@ -278,6 +333,7 @@ describe("TeleopSettings", () => {
     expect(container.textContent).toContain("v0.2.55")
     expect(container.textContent).toContain("axol · 10.0.0.5")
     expect(container.textContent).toContain("v0.2.56 is available.")
+    expect(container.querySelector('[data-testid="software-channel"]')?.textContent).toBe("Release")
     await act(async () => button("Update")!.click())
     expect(calls.onUpdate).toHaveBeenCalledTimes(1)
 
@@ -296,5 +352,41 @@ describe("TeleopSettings", () => {
     expect(container.textContent).toContain("Installing packages…")
     expect(button("Update")).toBeUndefined()
     expect(button("Shut down")!.disabled).toBe(true)
+    expect(button("Change channel")!.disabled).toBe(true)
+  })
+
+  it("switches the channel from the System tab", async () => {
+    const calls = await render({ update: update({ updateAvailable: false }) })
+    await open("System")
+    await act(async () => button("Change channel")!.click())
+    await act(async () => button("Switch to main")!.click())
+    expect(calls.onSwitchChannel).toHaveBeenCalledWith({ channel: "main" })
+    expect(calls.onUpdate).not.toHaveBeenCalled()
+  })
+
+  it("shows the branch a robot follows, and its update", async () => {
+    await render({
+      update: update({ channel: "branch", branch: "feature/x", commit: "1111111aaaa" }),
+    })
+    await open("System")
+    expect(container.querySelector('[data-testid="software-channel"]')?.textContent).toBe(
+      "feature/x 1111111"
+    )
+    // The latest release is not what a branch's update installs.
+    expect(container.textContent).toContain("An update is available on feature/x.")
+    expect(container.textContent).not.toContain("v0.2.56 is available.")
+  })
+
+  it("names where a channel switch moves to while it installs", async () => {
+    await render({ update: update({ state: "updating", phase: "upgrading", target: "main" }) })
+    await open("System")
+    expect(container.textContent).toContain("Switching to main. Upgrading…")
+  })
+
+  it("offers no channel on a robot computer that can't update itself", async () => {
+    await render({ update: update({ enabled: false, updateAvailable: false }) })
+    await open("System")
+    expect(container.querySelector('[data-testid="software-channel"]')).toBeNull()
+    expect(button("Change channel")).toBeUndefined()
   })
 })
