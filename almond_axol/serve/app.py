@@ -177,6 +177,11 @@ class AgentSettingsRequest(BaseModel):
     effort: str | None = None
 
 
+class AgentNoteRequest(BaseModel):
+    topic: str
+    text: str
+
+
 class JogRestRequest(BaseModel):
     # Go around the 3D scene (the Avoid scene switch).
     avoidScene: bool = True
@@ -3609,6 +3614,73 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
             )
         agent_chat.announce_key()
         return saved
+
+    # The agent's memory (agent/memory.py): the operator reads its notes and
+    # skills, adds and deletes notes, and approves or deletes skills.
+
+    def _agent_memory() -> dict[str, Any]:
+        memory = agent_chat.memory
+        return {
+            "notes": memory.notes(),
+            "skills": [s.to_dict() for s in memory.skills()],
+        }
+
+    @app.get("/api/agent/memory")
+    async def agent_memory() -> dict[str, Any]:
+        return await asyncio.to_thread(_agent_memory)
+
+    @app.put("/api/agent/notes", response_model=None)
+    async def agent_add_note(req: AgentNoteRequest) -> dict[str, Any] | JSONResponse:
+        from ..agent.memory import MemoryProblem
+
+        try:
+            return await asyncio.to_thread(
+                agent_chat.memory.remember, req.topic, req.text, author="operator"
+            )
+        except MemoryProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The note couldn't be saved: {exc}"}, status_code=500
+            )
+
+    @app.delete("/api/agent/notes/{note_id}", response_model=None)
+    async def agent_delete_note(note_id: int) -> dict[str, Any] | JSONResponse:
+        try:
+            gone = await asyncio.to_thread(agent_chat.memory.forget, note_id)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The note couldn't be deleted: {exc}"}, status_code=500
+            )
+        if not gone:
+            return JSONResponse({"error": "That note is gone."}, status_code=404)
+        return {"deleted": note_id}
+
+    @app.post("/api/agent/skills/{name}/approve", response_model=None)
+    async def agent_approve_skill(name: str) -> dict[str, Any] | JSONResponse:
+        from ..agent.memory import MemoryProblem
+
+        try:
+            skill = await asyncio.to_thread(agent_chat.memory.approve_skill, name)
+        except MemoryProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The skill couldn't be approved: {exc}"}, status_code=500
+            )
+        return skill.to_dict()
+
+    @app.delete("/api/agent/skills/{name}", response_model=None)
+    async def agent_delete_skill(name: str) -> dict[str, Any] | JSONResponse:
+        try:
+            gone = await asyncio.to_thread(agent_chat.memory.delete_skill, name)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The skill couldn't be deleted: {exc}"}, status_code=500
+            )
+        if not gone:
+            return JSONResponse({"error": "That skill is gone."}, status_code=404)
+        return {"deleted": name}
 
     @app.websocket("/api/agent/ws")
     async def agent_ws(ws: WebSocket) -> None:
