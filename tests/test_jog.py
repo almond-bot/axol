@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import threading
 import time
 import unittest
@@ -1703,6 +1704,7 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 
     from almond_axol import robot as robot_module
+    from almond_axol.utils import affinity
 
     # Free ports for the headset server and the sim viewer: the fixed ones
     # (8000, 8002) are reclaimed from whatever holds them, which must never
@@ -1710,6 +1712,11 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
     sim = functools.partial(robot_module.Sim, port=_free_port())
     with (
         patch.object(robot_module, "Sim", sim),
+        # Teleop refuses to start on a host that offers real-time scheduling
+        # and denies it, which is every host without an rtprio grant (a CI
+        # runner). This run is a sim that checks the page's flow, not the
+        # scheduling, so it takes the operator's way to run without the grant.
+        patch.dict(os.environ, {affinity.ALLOW_CFS_CONTROL_ENV: "1"}),
         TestClient(_app(tmp_path)) as client,
     ):
         started = client.post(
@@ -1726,8 +1733,17 @@ def test_jog_operation_end_to_end_in_sim(tmp_path: Path) -> None:
         assert started.status_code == 200, started.text
         status = client.get("/api/op/status").json()
         assert status["session"]["command"] == "teleop"
+
+        def ready() -> bool:
+            # A session that ended before it was ready fails here with its
+            # error, rather than as a wait that ran out.
+            session = client.get("/api/op/status").json()["session"]
+            ended = session["status"] not in ("starting", "running")
+            assert not ended, f"{session['status']}: {session['error']}"
+            return bool(client.get("/api/jog/state").json().get("ready"))
+
         try:
-            assert _wait(lambda: client.get("/api/jog/state").json().get("ready"), 240)
+            assert _wait(ready, 240)
             assert _wait(lambda: client.get("/api/jog/state").json().get("tips"), 60)
             state = client.get("/api/jog/state").json()
             assert state["mode"] == "sim" and state["lift"]["raised"] == 1.0

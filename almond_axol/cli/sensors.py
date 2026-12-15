@@ -17,7 +17,7 @@ import logging
 import threading
 from dataclasses import dataclass, field
 
-from .config import LogLevel
+from .config import LogLevel, parse
 
 _logger = logging.getLogger(__name__)
 
@@ -56,8 +56,6 @@ def _run(cfg: SensorsCmdConfig, stop_event: threading.Event | None = None) -> No
 
 
 def main(argv: list[str]) -> None:
-    from .config import parse
-
     cfg = parse(SensorsCmdConfig, argv)
     logging.basicConfig(level=getattr(logging, cfg.log_level), force=True)
     try:
