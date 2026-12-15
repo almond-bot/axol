@@ -69,6 +69,8 @@ const HOST_KEY = "axolServerHost"
 const SIM_ARGS = ["sim", "kinematics.robot_model", "axol.gripper", "kinematics.jelly_design"]
 /** Missed status polls in a row before the page says it is offline. */
 const OFFLINE_AFTER = 3
+// How long to wait before asking the host who it is again after a failed try.
+const INFO_RETRY_MS = 3000
 
 const messageOf = (reason: unknown) =>
   (reason instanceof Error ? reason.message : String(reason)).replace(/^Error:\s*/, "")
@@ -164,18 +166,27 @@ export default function TeleopPage() {
   useEffect(() => {
     if (!online) return
     let cancelled = false
-    fetchInfo()
-      .then((next) => {
-        if (cancelled) return
-        setInfo(next)
-        const commit = next.commit ?? null
-        if (firstCommit.current === null) firstCommit.current = commit
-        else if (commit && commit !== firstCommit.current && servedByBackend())
-          window.location.reload()
-      })
-      .catch(() => {})
+    let retry: number | null = null
+    const load = () => {
+      retry = null
+      fetchInfo()
+        .then((next) => {
+          if (cancelled) return
+          setInfo(next)
+          const commit = next.commit ?? null
+          if (firstCommit.current === null) firstCommit.current = commit
+          else if (commit && commit !== firstCommit.current && servedByBackend())
+            window.location.reload()
+        })
+        .catch(() => {
+          // The page needs it for the 3D scene and the robot's setup: ask again.
+          if (!cancelled) retry = window.setTimeout(load, INFO_RETRY_MS)
+        })
+    }
+    load()
     return () => {
       cancelled = true
+      if (retry !== null) window.clearTimeout(retry)
     }
   }, [online])
 

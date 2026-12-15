@@ -13,6 +13,7 @@ const api = vi.hoisted(() => ({
   calls: [] as string[],
   startArgs: [] as unknown[][],
   settings: null as SettingsSnapshot | null,
+  infoFails: 0,
 }))
 
 const teleop = (patch: Partial<SessionInfo> = {}): SessionInfo => ({
@@ -34,15 +35,21 @@ vi.mock("@/lib/supervisor", async (importOriginal) => ({
     if (api.opFails || !api.op) throw new Error("offline")
     return api.op
   },
-  fetchInfo: async () => ({
-    hostname: "axol",
-    lanIp: "10.0.0.5",
-    viewerPort: 8002,
-    vrPort: 8000,
-    version: "0.2.55",
-    commit: "abc",
-    features: ["scene"],
-  }),
+  fetchInfo: async () => {
+    if (api.infoFails > 0) {
+      api.infoFails -= 1
+      throw new Error("HTTP 502")
+    }
+    return {
+      hostname: "axol",
+      lanIp: "10.0.0.5",
+      viewerPort: 8002,
+      vrPort: 8000,
+      version: "0.2.55",
+      commit: "abc",
+      features: ["scene"],
+    }
+  },
   fetchRobotStatus: async () => ({
     state: "busy",
     connected: true,
@@ -142,6 +149,7 @@ beforeEach(() => {
   localStorage.clear()
   api.op = { running: true, session: teleop(), policy: null }
   api.opFails = false
+  api.infoFails = 0
   api.served = true
   api.calls = []
   api.startArgs = []
@@ -370,6 +378,16 @@ describe("TeleopPage", () => {
     api.opFails = true
     await settle(3100)
     expect(document.body.textContent).toContain("Can't reach axol.local.")
+  })
+
+  it("asks the host who it is again when the first try fails", async () => {
+    api.infoFails = 1
+    await render()
+    // No answer yet: the page offers no scene.
+    expect(workspace.props!.sceneAvailable).toBe(false)
+    await settle(3100)
+    expect(workspace.props!.sceneAvailable).toBe(true)
+    expect(workspace.props!.video).toEqual({ host: "10.0.0.5", vrPort: 8000 })
   })
 
   it("goes offline after missed polls and comes back", async () => {
