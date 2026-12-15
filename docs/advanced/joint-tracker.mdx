@@ -38,7 +38,7 @@ Calibration needs a Reforge API key. Get one from your Reforge account.
 3. Clear the space around both arms. Click **Joint Tracker calibration** and press **Run**. Both arms move while Reforge measures them.
 4. When the run finishes, it saves each arm's model folder in the settings and turns Joint Tracker on for both arms. Restart any running operation, such as teleop, to use the models.
 
-Reforge's tools and the models are stored in `~/reforge-interface` of the account `user`. To use another account, add `Environment=AXOL_RUN_USER=<account>` to the service in the same way.
+Reforge's tools and the models are stored in `~/reforge-interface` of the account you installed Axol from. To use another account, add `Environment=AXOL_RUN_USER=<account>` to the service in the same way.
 
 To calibrate from a terminal, put `REFORGE_API_KEY=<your key>` in a `.env` file in the folder you run `axol` from. Then run:
 

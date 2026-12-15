@@ -42,8 +42,13 @@ from typing import Any
 SCRIPT = Path(__file__).with_name("reforge_setup.sh")
 API_KEY_ENV = "REFORGE_API_KEY"
 RUN_USER_ENV = "AXOL_RUN_USER"
-# The account the script drops to when started as root (its own default).
+# The account the script drops to when started as root, when nothing better
+# is known (the script's own default).
 DEFAULT_RUN_USER = "user"
+# The installer points the root service's dataset cache at the installing
+# user's home (HF_LEROBOT_HOME=/home/<user>/.cache/...), so its owner is the
+# operator account.
+LEROBOT_HOME_ENV = "HF_LEROBOT_HOME"
 INTERFACE_DIR_ENV = "REFORGE_INTERFACE_DIR"
 SIDES = ("left", "right")
 
@@ -85,15 +90,16 @@ def add_calibrate_parser(subparsers: argparse._SubParsersAction) -> None:  # typ
 def run_account() -> tuple[str, Path]:
     """The account the script runs under and its home directory.
 
-    Root (the installed service) hands the script to ``AXOL_RUN_USER``
-    (default ``user``), as the script itself does; anyone else runs it as
-    themselves. Reforge stores its host ID under that account, so the
-    license and the runtime must agree on it.
+    Root (the installed service) hands the script to ``AXOL_RUN_USER``, else
+    the account Axol was installed for (:func:`installing_user`), else
+    ``user`` as the script itself does. Anyone else runs it as themselves.
+    Reforge stores its host ID under that account, so the license and the
+    runtime must agree on it.
     """
     if os.geteuid() != 0:
         entry = pwd.getpwuid(os.geteuid())
         return entry.pw_name, Path(entry.pw_dir)
-    name = os.environ.get(RUN_USER_ENV) or DEFAULT_RUN_USER
+    name = os.environ.get(RUN_USER_ENV) or installing_user() or DEFAULT_RUN_USER
     try:
         entry = pwd.getpwnam(name)
     except KeyError:
@@ -102,6 +108,26 @@ def run_account() -> tuple[str, Path]:
             "account you run Axol under, then run this again."
         ) from None
     return name, Path(entry.pw_dir)
+
+
+def installing_user() -> str | None:
+    """The non-root owner of the service's dataset cache, when it has one."""
+    raw = os.environ.get(LEROBOT_HOME_ENV)
+    if not raw:
+        return None
+    path = Path(raw)
+    for candidate in (path, *path.parents):
+        try:
+            uid = candidate.stat().st_uid
+        except OSError:
+            continue
+        if uid == 0:
+            return None
+        try:
+            return pwd.getpwuid(uid).pw_name
+        except KeyError:
+            return None
+    return None
 
 
 def resolve_hub_serial(explicit: str | None) -> str:

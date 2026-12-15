@@ -67,6 +67,33 @@ class RunAccountTest(unittest.TestCase):
             self.assertEqual(reforge.run_account(), ("robot", Path("/home/robot")))
         getpwnam.assert_called_once_with("robot")
 
+    def test_root_defaults_to_the_installing_user(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            cache = Path(home) / ".cache" / "huggingface" / "lerobot"
+            cache.mkdir(parents=True)
+            env = {"HF_LEROBOT_HOME": str(cache)}
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_name="almond")),
+            ):
+                os.environ.pop("AXOL_RUN_USER", None)
+                self.assertEqual(reforge.installing_user(), "almond")
+                with (
+                    mock.patch("os.geteuid", return_value=0),
+                    mock.patch(
+                        "pwd.getpwnam", return_value=mock.Mock(pw_dir="/home/almond")
+                    ) as getpwnam,
+                ):
+                    self.assertEqual(
+                        reforge.run_account(), ("almond", Path("/home/almond"))
+                    )
+            getpwnam.assert_called_once_with("almond")
+
+    def test_installing_user_ignores_a_root_owned_cache(self) -> None:
+        with mock.patch.dict(os.environ, {"HF_LEROBOT_HOME": "/root/.cache/x"}):
+            with mock.patch.object(Path, "stat", return_value=mock.Mock(st_uid=0)):
+                self.assertIsNone(reforge.installing_user())
+
     def test_root_with_unknown_run_user_says_what_to_set(self) -> None:
         with (
             mock.patch("os.geteuid", return_value=0),
