@@ -81,6 +81,7 @@ import { NavLayer } from "@/components/nav/nav-layer"
 import { type NavLayerInput } from "@/components/nav/use-nav-controller"
 import type { SceneAge, SceneCloud } from "@/lib/scene-cloud"
 import type { SceneStream } from "@/lib/scene-stream"
+import { applyTorsoFix } from "@/lib/torso-fix"
 import type { SceneFrame } from "@/lib/scene-protocol"
 import { liveHide, type LiveHide } from "@/lib/cloud-points"
 import { SceneLayer, type SceneMiss, type ScenePick } from "@/components/teleop/scene-layer"
@@ -317,6 +318,38 @@ function BaseEase({
     })
     if (!settled || offsetChanged) three.invalidate()
   })
+  return null
+}
+
+/**
+ * Draws each robot's torso where the scene's floor fit puts it (see
+ * `lib/torso-fix.ts`), so the arms line up with the scene they reach into.
+ * Mounted after `BaseEase` and before the overlays, which read the torso's
+ * pose in the same frame.
+ */
+function TorsoFix({ robots, stream }: { robots: URDFRobot[]; stream: SceneStream }) {
+  const { status } = useSyncExternalStore(stream.subscribe, stream.getSnapshot)
+  const fix = status?.floor?.fix ?? null
+  const latest = useRef(fix)
+  useEffect(() => {
+    latest.current = fix
+    invalidate()
+  }, [fix])
+  // The lift moves the torso along a leaning column, so place it every frame.
+  useFrame(() => {
+    for (const robot of robots) {
+      if (applyTorsoFix(robot, latest.current)) robot.updateMatrixWorld(true)
+    }
+  })
+  useEffect(
+    () => () => {
+      for (const robot of robots) {
+        if (applyTorsoFix(robot, null)) robot.updateMatrixWorld(true)
+      }
+      invalidate()
+    },
+    [robots]
+  )
   return null
 }
 
@@ -1471,7 +1504,10 @@ function LiveScene({
     armControls,
     followArm,
     viewCamera,
+    scene,
   } = useSyncExternalStore(store.subscribe, store.get)
+  const robots = useMemo(() => [live.robot, planned.robot], [live, planned])
+  const sceneStream = scene?.stream ?? null
   const liftTravel = Number(live.robot.joints.lift?.limit?.upper ?? 0)
   const values = useMemo(() => jointValuesFor(state, liftTravel), [state, liftTravel])
   const baseTarget = useRef<BasePose | null>(null)
@@ -1507,7 +1543,8 @@ function LiveScene({
   }, [planned, shown, state, liftTravel, reach])
   return (
     <>
-      <BaseEase robots={[live.robot, planned.robot]} target={baseTarget} offset={ghostOffset} />
+      <BaseEase robots={robots} target={baseTarget} offset={ghostOffset} />
+      {sceneStream && <TorsoFix robots={robots} stream={sceneStream} />}
       {followArm && !viewCamera && (
         <FollowGripper robot={live.robot} tip={state?.tips?.[followArm] ?? null} />
       )}

@@ -175,6 +175,7 @@ from .posing import (
     STALE_S,
     STEADY_MPS,
     STEADY_RADPS,
+    CURRENT_FIX,
     TORSO_LINK,
     RobotPoser,
     camera_link,
@@ -259,8 +260,8 @@ class EngineOptions:
     voxel: float = 0.02
     max_voxels: int = 2_000_000
     floor_anchor: bool = True
-    """Fit the floor the head camera sees and correct its pose so the floor
-    sits at ``z = 0`` (:mod:`almond_axol.scene.floor`)."""
+    """Fit the floor the head camera sees and correct the torso's pose over
+    the base so the floor sits at ``z = 0`` (:mod:`almond_axol.scene.floor`)."""
     autosave: str | None = None
     """Scene file loaded at start and written at stop (None: no autosave)."""
     threads: int = 1
@@ -542,6 +543,8 @@ class SceneEngine:
         return cam
 
     def _close_cam(self, cam: _Cam) -> None:
+        if cam.anchor is not None:
+            self.poser.body_fix = None
         self._stop_intake_for(cam)
         if self.clouds is not None:
             self.clouds.forget(cam.slot)
@@ -750,17 +753,21 @@ class SceneEngine:
         base = self.history.base_predict(frame.t)
         if base is None:
             return None
-        T_base_cam = self._base_cam(cam, joints)
-        masked = self._mask_robot_base(frame, T_base_cam, joints)
+        # The pose with the floor fit as it stands: the fit moves the torso,
+        # so the camera and the arms it sees move together. One copy of the
+        # fit for the pose and the mask (the fusion thread updates it).
+        fix = self.poser.body_fix
+        T_base_cam = self.poser.fixed(
+            cam.link, self._base_cam(cam, joints, raw=True), fix
+        )
+        masked = self._mask_robot_base(frame, T_base_cam, joints, fix)
         depth = masked
-        T_base_fixed = T_base_cam
         anchor = cam.anchor
         if anchor is not None and anchor.active:
-            T_base_fixed = anchor.matrix(T_base_cam[:2, 3]) @ T_base_cam
-            guard = _below(frame.depth, frame.K, T_base_fixed, -FLOOR_GUARD_M)
+            guard = _below(frame.depth, frame.K, T_base_cam, -FLOOR_GUARD_M)
             if np.any(guard):
                 depth = np.where(guard, np.float32(0.0), depth)
-        T_world_cam = base.T_world_base @ T_base_fixed
+        T_world_cam = base.T_world_base @ T_base_cam
         cut = (frame.depth > 0) & (masked <= 0)
         if live_on and live.publish(  # type: ignore[union-attr]
             cam.spec, depth, frame.K, T_world_cam, frame.t, self.scene.epoch, cut
@@ -796,45 +803,56 @@ class SceneEngine:
             cam.cloud_t = frame.t
             self._last_cloud_ms = clouds.last_ms
 
-    def _base_cam(self, cam: _Cam, joints: JointState | None) -> np.ndarray:
-        """The camera's pose on the robot (``T_base_cam``) at ``joints``."""
+    def _base_cam(
+        self, cam: _Cam, joints: JointState | None, *, raw: bool = False
+    ) -> np.ndarray:
+        """The camera's pose on the robot (``T_base_cam``) at ``joints``,
+        with the floor fit's correction of the torso (``raw``: as the URDF
+        and the lift put it)."""
         assert cam.link is not None
         if self.poser.is_static(cam.link) or joints is None:
-            return self.poser.base_from(cam.link)
+            return self.poser.base_from(cam.link, raw=raw)
         return self.poser.base_from(
-            cam.link, joints.q_left, joints.q_right, joints.lift_raised
+            cam.link, joints.q_left, joints.q_right, joints.lift_raised, raw=raw
         )
 
-    def _anchor_floor(
-        self, cam: _Cam, frame: DepthFrame, T_world_cam: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        """``(T_world_cam, guard)``: the pose with the floor correction applied,
-        and the pixels to drop as below the floor (None: no guard yet).
+    def _place(
+        self, cam: _Cam, frame: DepthFrame, T_world_raw: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        """``(T_world_cam, T_base_cam, fix, guard)`` for a frame posed by the
+        URDF and the lift (``T_world_raw``): its pose with the floor fit's
+        correction of the torso, the correction used, and the pixels to drop
+        as below the floor (None: no guard).
 
-        See :mod:`almond_axol.scene.floor`. The guard only runs once the floor
-        has been fitted, so a camera that never sees the floor loses nothing.
+        See :mod:`almond_axol.scene.floor`. The head camera's frame is folded
+        into the fit first, on its raw pose, and the correction goes to the
+        poser (:attr:`RobotPoser.body_fix`): it moves the torso, so the head
+        camera, the arms and the wrist cameras all move together. The guard
+        only runs for the camera with the fit, once the floor has been
+        fitted, so a camera that never sees the floor loses nothing.
         """
-        anchor = cam.anchor
-        if anchor is None:
-            return T_world_cam, None
         _s, base = self.history.base_at(frame.t)
         T_world_base = base.T_world_base if base is not None else np.eye(4)
-        T_base_cam = np.linalg.inv(T_world_base) @ np.asarray(T_world_cam, float)
-        _js, joints = self.history.joints_at(frame.t)
-        lift = joints.lift_raised if joints is not None else None
-        cam_xy = T_base_cam[:2, 3]
-        # The fit wants a few thousand points: a grid about FLOOR_GRID_W wide.
-        step = max(1, round(frame.w / FLOOR_GRID_W))
-        sub = frame.depth[::step, ::step]
-        sub = np.where(sub <= cam.max_range, sub, np.float32(0.0))
-        pts, _idx = _depth_points(sub, _sub_K(frame.K, step), T_base_cam)
-        anchor.update(pts, cam_xy, lift)
-        if not anchor.active:
-            return T_world_cam, None
-        C = anchor.matrix(cam_xy)
-        T_base_fixed = C @ T_base_cam
-        guard = _below(frame.depth, frame.K, T_base_fixed, -FLOOR_GUARD_M)
-        return T_world_base @ T_base_fixed, guard
+        T_base_raw = np.linalg.inv(T_world_base) @ np.asarray(T_world_raw, float)
+        anchor = cam.anchor
+        if anchor is not None:
+            _js, joints = self.history.joints_at(frame.t)
+            lift = joints.lift_raised if joints is not None else None
+            cam_xy = T_base_raw[:2, 3]
+            # The fit wants a few thousand points: a grid about FLOOR_GRID_W wide.
+            step = max(1, round(frame.w / FLOOR_GRID_W))
+            sub = frame.depth[::step, ::step]
+            sub = np.where(sub <= cam.max_range, sub, np.float32(0.0))
+            pts, _idx = _depth_points(sub, _sub_K(frame.K, step), T_base_raw)
+            anchor.update(pts, cam_xy, lift)
+            self.poser.body_fix = anchor.matrix(cam_xy) if anchor.active else None
+        fix = self.poser.body_fix
+        assert cam.link is not None
+        T_base_cam = self.poser.fixed(cam.link, T_base_raw, fix)
+        guard = None
+        if anchor is not None and anchor.active:
+            guard = _below(frame.depth, frame.K, T_base_cam, -FLOOR_GUARD_M)
+        return T_world_base @ T_base_cam, T_base_cam, fix, guard
 
     def _step_sim(self, cam: _Cam, now: float) -> int:
         if now < cam.next_poll:
@@ -859,6 +877,9 @@ class SceneEngine:
         cam.last_t = t
         if verdict is None or verdict[0] != "ok":
             return 0
+        # A simulated camera is where the URDF puts it (the verdict's pose):
+        # the floor fit's correction is the engine's estimate, not the
+        # simulator's truth.
         frame = cam.sim.frame(t, verdict[1])
         return self._fuse(cam, frame, verdict[1], now)
 
@@ -905,8 +926,16 @@ class SceneEngine:
             self._mark(cam, "lost", now)
             return ("lost", None)
         assert cam.link is not None
+        # The pose the URDF and the lift give: :meth:`_place` adds the floor
+        # fit's correction when the frame is fused.
         fp = pose_frame(
-            self.poser, self.history, cam.link, t, now, stale_s=self.options.stale_s
+            self.poser,
+            self.history,
+            cam.link,
+            t,
+            now,
+            stale_s=self.options.stale_s,
+            raw=True,
         )
         if fp.verdict == "wait":
             return None
@@ -948,8 +977,13 @@ class SceneEngine:
         masked: np.ndarray | None = None,
     ) -> int:
         start = time.perf_counter()
-        T_world_cam, guard = self._anchor_floor(cam, frame, T_world_cam)
-        depth = masked if masked is not None else self._mask_robot(frame, T_world_cam)
+        T_world_cam, T_base_cam, fix, guard = self._place(cam, frame, T_world_cam)
+        depth = masked
+        if depth is None:
+            _status, joints = self.history.joints_at(frame.t)
+            if joints is None:
+                joints = self.history.latest_joints()
+            depth = self._mask_robot_base(frame, T_base_cam, joints, fix)
         if guard is not None:
             dropped = int(np.count_nonzero(guard))
             if dropped:
@@ -1059,26 +1093,19 @@ class SceneEngine:
                     return T[:3, 3]
         return np.asarray(T_world_cam, float)[:3, 3]
 
-    def _mask_robot(self, frame: DepthFrame, T_world_cam: np.ndarray) -> np.ndarray:
-        """``frame.depth`` with the robot's own arms and body cut out.
+    def _mask_robot_base(
+        self,
+        frame: DepthFrame,
+        T_base_cam: np.ndarray,
+        joints: JointState | None,
+        fix: Any = CURRENT_FIX,
+    ) -> np.ndarray:
+        """``frame.depth`` with the robot's own arms and body cut out, the
+        camera at ``T_base_cam`` (made with the torso correction ``fix``).
 
         The head camera sees the arms; fused, they would leave a ghost arm in
         the scene that picks could land on.
         """
-        if not self.poser.shapes:
-            return frame.depth
-        _status, joints = self.history.joints_at(frame.t)
-        if joints is None:
-            joints = self.history.latest_joints()
-        _s, base = self.history.base_at(frame.t)
-        T_world_base = base.T_world_base if base is not None else np.eye(4)
-        T_base_cam = np.linalg.inv(T_world_base) @ np.asarray(T_world_cam, float)
-        return self._mask_robot_base(frame, T_base_cam, joints)
-
-    def _mask_robot_base(
-        self, frame: DepthFrame, T_base_cam: np.ndarray, joints: JointState | None
-    ) -> np.ndarray:
-        """``frame.depth`` with the robot cut out, the camera at ``T_base_cam``."""
         if not self.poser.shapes:
             return frame.depth
         mask = self.poser.robot_mask(
@@ -1089,6 +1116,7 @@ class SceneEngine:
             joints.q_right if joints is not None else None,
             joints.lift_raised if joints is not None else None,
             step=max(1, frame.w // MASK_GRID_W),
+            fix=fix,
         )
         n = int(np.count_nonzero(mask))
         if not n:
@@ -1305,12 +1333,20 @@ class SceneEngine:
         }
 
     def _floor_status(self) -> dict[str, Any] | None:
-        """The head camera's floor correction: ``{"offsetM", "tiltDeg"}``."""
+        """The floor fit's correction: ``{"offsetM", "tiltDeg", "fix"}``
+        (``fix``: the torso's correction in the base frame, 12 numbers)."""
         for cam in self.cams.values():
             a = cam.anchor
             if a is not None and a.active:
                 tilt = math.degrees(math.atan(float(np.hypot(*a.tilt))))
-                return {"offsetM": round(a.offset, 3), "tiltDeg": round(tilt, 2)}
+                out: dict[str, Any] = {
+                    "offsetM": round(a.offset, 3),
+                    "tiltDeg": round(tilt, 2),
+                }
+                fix = self.poser.body_fix
+                if fix is not None:
+                    out["fix"] = _rows12(fix)
+                return out
         return None
 
     def _latest_t(self, now: float) -> float:

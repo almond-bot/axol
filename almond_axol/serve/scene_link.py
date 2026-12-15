@@ -616,6 +616,26 @@ class _TorsoPose:
         self._base: str | None = None
         self._travel = 0.0
         self._failed = False
+        self.body_fix: np.ndarray | None = None
+        """The scene worker's correction of the torso over the base (4x4,
+        base frame; None: as the URDF and the lift put it). See
+        :mod:`almond_axol.scene.floor`."""
+
+    def take_status(self, status: Any) -> None:
+        """Keep the torso correction the scene worker reports
+        (``status["floor"]["fix"]``, 12 numbers)."""
+        fix = None
+        floor = status.get("floor") if isinstance(status, dict) else None
+        rows = floor.get("fix") if isinstance(floor, dict) else None
+        if rows is not None:
+            try:
+                m = np.asarray(rows, np.float64).reshape(3, 4)
+            except (TypeError, ValueError):
+                m = None
+            if m is not None and np.all(np.isfinite(m)):
+                fix = np.eye(4)
+                fix[:3, :4] = m
+        self.body_fix = fix
 
     def _load(self) -> bool:
         if self._chain is not None:
@@ -677,6 +697,9 @@ class _TorsoPose:
                 T_base_torso = self._chain.world(self.TORSO_LINK, q)
             else:
                 T_base_torso = self._chain.relative(self.TORSO_LINK, self._base, q)
+            fix = self.body_fix
+            if fix is not None:
+                T_base_torso = fix @ T_base_torso
         return np.linalg.inv(T_scene_base @ T_base_torso)
 
 
@@ -1592,6 +1615,7 @@ class SceneHub:
             sample = scene_feed.latest_base()
             pose = {"source": sample.source if sample else "", "quality": "ok"}
         views = ws.get("views")
+        floor = ws.get("floor")
         cameras = ws.get("cameras")
         if not isinstance(cameras, list):
             cameras = [
@@ -1631,6 +1655,9 @@ class SceneHub:
             "sessionS": _number(ws.get("sessionS"), 0.0) if running else None,
             # The captured views the worker keeps ({count, bytes, ...}).
             "views": views if running and isinstance(views, dict) else None,
+            # The floor fit: how far the torso sits off the lift's reading
+            # ({offsetM, tiltDeg, fix}; None before the floor is seen).
+            "floor": floor if running and isinstance(floor, dict) else None,
         }
 
     def shutdown(self) -> None:
@@ -1928,9 +1955,17 @@ class SceneHub:
         self._new_epoch()
         self._apply(list(snapshot))
 
+    def _take_worker_status(self, status: Any) -> None:
+        """Keep the worker's status, and its correction of the torso's pose
+        for ``T_torso_scene`` (:meth:`_TorsoPose.take_status`)."""
+        self._worker_status = status if isinstance(status, dict) else {}
+        take = getattr(self._torso, "take_status", None)
+        if take is not None:
+            take(self._worker_status)
+
     def _stop_worker(self) -> None:
         worker, self._worker = self._worker, None
-        self._worker_status = {}
+        self._take_worker_status({})
         if worker is not None:
             try:
                 with self._worker_lock:
@@ -2037,8 +2072,7 @@ class SceneHub:
             if now - self._worker_polled >= WORKER_STATUS_PERIOD_S:
                 self._worker_polled = now
                 try:
-                    status = self._call("status")
-                    self._worker_status = status if isinstance(status, dict) else {}
+                    self._take_worker_status(self._call("status"))
                 except Exception:  # noqa: BLE001
                     _logger.exception("scene worker: status failed")
 

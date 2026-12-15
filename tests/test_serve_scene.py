@@ -1089,6 +1089,80 @@ def test_default_torso_transform_follows_the_base_and_lift(
         feed.clear_history()
 
 
+def test_the_torso_transform_takes_the_floor_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scene worker's floor fit moves the torso: what the head camera
+    measures is then in the right place for the arms."""
+    from almond_axol import settings
+    from almond_axol.constants import AxolModel
+
+    monkeypatch.setattr(settings, "resolve_robot_model", lambda *a: AxolModel.MOBILE)
+    monkeypatch.setattr(settings, "resolve_jelly_design", lambda *a: "v2")
+    torso = scene_link._TorsoPose()
+    try:
+        model = np.linalg.inv(torso("base"))
+        # The torso sits 5 cm higher than the lift says, leaning a little.
+        a = 0.02
+        fix = np.eye(4)
+        fix[:3, :3] = [[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]]
+        fix[:3, 3] = (0.01, 0.0, 0.05)
+        rows = [float(v) for v in fix[:3, :4].reshape(-1)]
+        torso.take_status({"floor": {"offsetM": 0.05, "tiltDeg": 1.1, "fix": rows}})
+        np.testing.assert_allclose(np.linalg.inv(torso("base")), fix @ model)
+        # A point on a table is 5 cm lower for the arms than the model said.
+        spot = np.array([0.6, 0.0, 0.75, 1.0])
+        assert (torso("base") @ spot)[2] < (np.linalg.inv(model) @ spot)[2] - 0.03
+        # No fit (the floor not seen yet, the worker stopped): the model.
+        for status in ({"floor": None}, {}, {"floor": {"fix": [1.0, 2.0]}}):
+            torso.take_status(status)
+            np.testing.assert_allclose(np.linalg.inv(torso("base")), model)
+    finally:
+        feed.clear_history()
+
+
+def test_the_scene_status_carries_the_floor_fit(depth_source) -> None:  # noqa: ANN001
+    worker = FakeWorker([])
+    floor = {
+        "offsetM": 0.05,
+        "tiltDeg": 0.0,
+        "fix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.05],
+    }
+
+    async def main() -> None:
+        hub = _hub(worker)
+        hub.subscribe("panel")
+        hub._step()
+        assert hub.status()["floor"] is None
+        worker.extra_status["floor"] = floor
+        hub._worker_polled = 0.0
+        hub._step()
+        assert hub.status()["floor"] == floor
+
+    asyncio.run(main())
+
+
+def test_the_hub_hands_the_workers_floor_fit_to_the_torso_transform() -> None:
+    seen: list[Any] = []
+
+    class Torso:
+        def __call__(self, frame: str) -> np.ndarray:
+            return np.eye(4)
+
+        def take_status(self, status: Any) -> None:
+            seen.append(status.get("floor"))
+
+    hub = SceneHub(lidar_present=lambda: False, torso_from_scene=Torso())
+    floor = {
+        "offsetM": 0.05,
+        "tiltDeg": 0.0,
+        "fix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.05],
+    }
+    hub._take_worker_status({"state": "live", "floor": floor})
+    hub._take_worker_status(None)
+    assert seen == [floor, None]
+
+
 def test_obstacles_are_the_cells_near_the_torso_in_its_frame(depth_source) -> None:  # noqa: ANN001
     near, far = chunk((0, 0, 0), 10), chunk((10, 0, 0), 5)
     worker = FakeWorker([near, far])

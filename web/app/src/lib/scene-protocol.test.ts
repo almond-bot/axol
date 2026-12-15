@@ -201,6 +201,13 @@ describe("scene JSON", () => {
     expect(s.fineVoxel).toBe(0.01)
     expect(parseSceneStatus({ type: "status" })!.fineVoxel).toBeNull()
     expect(parseSceneStatus({ type: "status" })!.sessionS).toBeNull()
+    // The floor fit comes through whole, or not at all.
+    expect(s.floor).toBeNull()
+    const fix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.05]
+    const fitted = parseSceneStatus({ type: "status", floor: { offsetM: 0.05, tiltDeg: 1.2, fix } })
+    expect(fitted!.floor).toEqual({ offsetM: 0.05, tiltDeg: 1.2, fix })
+    const short = parseSceneStatus({ type: "status", floor: { offsetM: 0.05, fix: [1, 0, 0] } })
+    expect(short!.floor).toBeNull()
     expect(s.message).toBeNull()
     expect(s.frame).toBe("map")
     expect(s.pose).toEqual({ source: "lidar", quality: "moving" })

@@ -2,26 +2,39 @@
 
 The head camera's pose comes from the URDF and the measured lift height. On a
 real robot that chain is off by a few centimetres and a degree or two (the
-lift's reading, the mount, the deck), and a camera 9 cm higher than the model
+lift's reading, the column, the deck), and a camera 9 cm higher than the model
 says puts the whole floor, and everything on it, 9 cm too low: half the floor
 then lands below ``z = 0`` and the lidar map's floor.
 
 The floor itself fixes this. The base frame's ``z = 0`` is the floor under the
 robot, so a large horizontal plane the camera sees near ``z = 0`` is the
 floor. :class:`FloorAnchor` fits that plane in the base frame each frame
-(RANSAC on a few thousand depth points), and keeps a small rigid correction
-``C`` (a height offset plus a tilt about the camera's position) that moves
-the plane onto ``z = 0``:
+(RANSAC on a few thousand depth points), on the pose the URDF and the lift
+give, and keeps a small rigid correction ``C`` (a height offset plus a tilt
+about the floor point under the camera) that moves the plane onto ``z = 0``.
 
-``T_base_cam_corrected = C @ T_base_cam``
+The correction belongs to the torso, not to the camera: the head camera and
+the arms hang off the same column, so what puts the camera 9 cm higher puts
+the arms 9 cm higher too. The scene applies ``C`` to every link on the torso
+(:attr:`almond_axol.scene.posing.RobotPoser.body_fix`):
+
+``T_base_link_corrected = C @ T_base_link``
+
+so the head camera, the arms and the wrist cameras keep the places the URDF
+gives them on one another. Moving the camera alone would put the floor right
+and shift everything the camera sees against the arms by the same ``C``: a
+table 5 cm too high for the gripper, and the arms outside their own mask.
+Where the camera really sits on the torso is a separate question, which the
+camera calibration answers (:mod:`almond_axol.camera_calibration`).
 
 The correction is the mean of the first ``SETTLE_FITS`` fits, then follows
-new fits slowly (``SMOOTHING``): the mount doesn't move while the lift holds,
+new fits slowly (``SMOOTHING``): the column doesn't move while the lift holds,
 so a fit that differs from the last is mostly noise, and a correction that
 followed it would tilt the whole view a little every frame. It is kept while
-the floor is out of view. It is only trusted inside ``MAX_OFFSET_M`` and ``MAX_TILT_DEG``: past
-that the plane is something else (a low table, a ramp), and the frame is
-fused uncorrected. A lift move larger than ``LIFT_RESET`` restarts the fit.
+the floor is out of view. It is only trusted inside ``MAX_OFFSET_M`` and
+``MAX_TILT_DEG``: past that the plane is something else (a low table, a
+ramp), and the frame is fused uncorrected. A lift move larger than
+``LIFT_RESET`` restarts the fit.
 """
 
 from __future__ import annotations
@@ -153,11 +166,12 @@ def correction(fit: FloorFit, cam_xy: np.ndarray) -> np.ndarray:
 
 
 class FloorAnchor:
-    """The running floor correction of one head camera (see the module docs)."""
+    """The running floor correction from one head camera (see the module
+    docs): the torso's pose over the base."""
 
     def __init__(self) -> None:
         self.offset = 0.0
-        """Running height correction (m): added to the camera's ``z``."""
+        """Running height correction (m): added to the torso's ``z``."""
         self.tilt = np.zeros(2)
         """Running tilt correction: the plane normal's ``x, y`` (rad, small)."""
         self.fits = 0

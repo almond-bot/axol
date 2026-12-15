@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -20,8 +21,10 @@ from almond_axol.scene.fine import (
     ZONE_HYSTERESIS_M,
     FineLevel,
 )
+from almond_axol.scene.floor import FloorFit, correction
+from almond_axol.scene.history import pose_distance
 from almond_axol.scene.live import message_kind
-from almond_axol.scene.posing import NO_WRIST_LINK, RobotPoser
+from almond_axol.scene.posing import NO_WRIST_LINK, RobotPoser, pose_at
 from almond_axol.scene.protocol import (
     FINE_LOD,
     FLAG_DELETE_CHUNK,
@@ -58,6 +61,7 @@ class Rig:
         )
         self.engine.set_sources(sources)
         self.lift = 1.0
+        self.q_left = np.zeros(8)
         self.base: Callable[[float], tuple[np.ndarray, str, int]] = lambda t: (
             np.eye(4),
             "fixed",
@@ -74,7 +78,7 @@ class Rig:
                 t = self.now + k * 0.01
                 self.seq += 1
                 joints.append(
-                    JointSample(self.seq, t, np.zeros(8), np.zeros(8), self.lift)
+                    JointSample(self.seq, t, self.q_left, np.zeros(8), self.lift)
                 )
                 T, src, epoch = self.base(t)
                 self.seq += 1
@@ -127,8 +131,10 @@ def test_sim_tabletop_to_chunks_to_a_pick_on_the_table() -> None:
     poses = rig.engine.camera_poses()
     assert poses[0]["slot"] == "overhead" and len(poses[0]["m"]) == 12
     assert poses[0]["fov"][0] == pytest.approx(100.0)
+    # The torso carries the floor fit, which is a hair off level on
+    # simulated depth.
     torso = np.array(rig.engine.torso_from_scene()).reshape(3, 4)
-    np.testing.assert_allclose(torso[:, :3], np.eye(3), atol=1e-6)
+    np.testing.assert_allclose(torso[:, :3], np.eye(3), atol=1e-3)
 
 
 def _fine(rig: Rig) -> list:
@@ -250,6 +256,89 @@ def test_a_head_camera_higher_than_the_model_still_puts_the_floor_on_zero(
     else:
         assert z < -0.06
         assert status["floor"] is None
+
+
+def _T(rows: list[float]) -> np.ndarray:
+    T = np.eye(4)
+    T[:3, :4] = np.asarray(rows, float).reshape(3, 4)
+    return T
+
+
+def test_a_body_higher_than_the_model_takes_the_arms_with_the_head_camera() -> None:
+    # The lift reads 9 cm low and the column leans 1.5 degrees: the torso
+    # and everything on it (the head camera, the arms, the wrist cameras)
+    # sit off the model by the same amount. The floor fit must move them
+    # together, not the head camera against the arms.
+    wrist = "left_wrist_camera_optical"
+    rig = Rig(
+        [sim_spec("overhead", world="tabletop"), sim_spec("left_arm", world="tabletop")]
+    )
+    # The left arm held out to the side: its wrist camera looks at floor
+    # the head camera doesn't see.
+    rig.q_left[1] = -0.7
+    poser = rig.poser
+    model = {
+        link: poser.base_from(link, rig.q_left, np.zeros(8), 1.0)
+        for link in (HEAD, "root", "left_gripper", wrist)
+    }
+    tilt = math.radians(1.5)
+    normal = np.array([math.sin(tilt), 0.0, math.cos(tilt)])
+    truth = correction(FloorFit(normal, -0.09, 0), model[HEAD][:2, 3])
+    for cam in rig.engine.cams.values():
+        cam.sim.frame = lambda t, T, render=cam.sim.frame: render(t, truth @ T)
+    assert rig.run(4.0) >= 12
+    status = rig.engine.status()
+    assert status["floor"]["offsetM"] == pytest.approx(0.09, abs=0.02)
+    assert status["floor"]["tiltDeg"] == pytest.approx(1.5, abs=0.3)
+    fix = _T(status["floor"]["fix"])
+    lin, ang = pose_distance(fix, truth)
+    assert lin < 0.02 and ang < math.radians(0.4)
+    # The floor is on zero, where only the wrist camera sees it too: no
+    # second floor 9 cm below.
+    pts = rig.points()
+    floor = pts[(pts[:, 2] < 0.2) & (np.abs(pts[:, 1]) > 0.7) & (pts[:, 0] > 0.2)]
+    assert len(floor) > 500 and abs(float(np.median(floor[:, 2]))) < 0.02
+    T_wrist = truth @ model[wrist]
+    seen = T_wrist[:3, 3] - T_wrist[:3, 2] * (T_wrist[2, 3] / T_wrist[2, 2])
+    assert seen[0] < 0.0, "behind the head camera's view"
+    by_wrist = pts[np.hypot(pts[:, 0] - seen[0], pts[:, 1] - seen[1]) < 0.15]
+    assert len(by_wrist) > 50 and abs(float(np.median(by_wrist[:, 2]))) < 0.02
+    assert (pts[:, 2] < -0.05).mean() < 0.002
+    # The torso is where it really is ...
+    T_scene_torso = np.linalg.inv(_T(rig.engine.torso_from_scene()))
+    lin, ang = pose_distance(T_scene_torso, truth @ model["root"])
+    assert lin < 0.02 and ang < math.radians(0.4)
+    # ... so a point on the table is where the arm has to go: 9 cm lower
+    # in the torso frame than the model's lift height alone would say.
+    spot = np.array([*BARE_TABLE, TABLE_HEIGHT, 1.0])
+    for_arm = (np.linalg.inv(T_scene_torso) @ spot)[:3]
+    real = (np.linalg.inv(truth @ model["root"]) @ spot)[:3]
+    uncorrected = (np.linalg.inv(model["root"]) @ spot)[:3]
+    np.testing.assert_allclose(for_arm, real, atol=0.02)
+    assert uncorrected[2] - for_arm[2] > 0.06
+    # The camera stays where the URDF mounts it on the torso.
+    shown = {c["slot"]: _T(c["m"]) for c in rig.engine.camera_poses()}
+    T_scene_head = shown["overhead"]
+    np.testing.assert_allclose(
+        np.linalg.inv(T_scene_torso) @ T_scene_head,
+        np.linalg.inv(model["root"]) @ model[HEAD],
+        atol=1e-4,
+    )
+    # The arms and a wrist camera come along.
+    engine = rig.engine
+    for link in ("left_gripper", wrist):
+        _s, T_scene_link, _src = pose_at(poser, engine.history, link, rig.now - 0.2)
+        assert T_scene_link is not None
+        if link == wrist:
+            np.testing.assert_allclose(shown["left_arm"], T_scene_link, atol=1e-4)
+        np.testing.assert_allclose(
+            np.linalg.inv(T_scene_torso) @ T_scene_link,
+            np.linalg.inv(model["root"]) @ model[link],
+            atol=1e-4,
+        )
+    # Closing the head camera drops the correction.
+    engine.set_sources([])
+    assert poser.body_fix is None
 
 
 def test_an_item_taken_off_the_table_fades_from_the_scene() -> None:

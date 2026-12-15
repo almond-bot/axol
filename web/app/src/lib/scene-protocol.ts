@@ -243,6 +243,19 @@ export interface SceneStatus {
   /** Seconds since the scene's session started (the clock chunk `seen` counts
    *  in), or null while the scene is off or from an older host. */
   sessionS: number | null
+  /** Where the floor the head camera sees puts the torso, or null before the
+   *  floor is fitted (and on a robot with no floor fit). */
+  floor?: SceneFloorFit | null
+}
+
+/** The scene's floor fit: how far the torso sits off the lift's reading. */
+export interface SceneFloorFit {
+  /** Height the torso sits above its modelled place (m). */
+  offsetM: number
+  /** Lean of the torso from its modelled pose (degrees). */
+  tiltDeg: number
+  /** The torso's correction in the base's floor frame (see `lib/torso-fix.ts`). */
+  fix: ScenePose12
 }
 
 /**
@@ -415,7 +428,16 @@ export function parseSceneStatus(msg: unknown): SceneStatus | null {
     },
     cameras: cameras.map(parseCameraStatus).filter((c): c is SceneCameraStatus => c !== null),
     sessionS: typeof m.sessionS === "number" && Number.isFinite(m.sessionS) ? m.sessionS : null,
+    floor: parseFloorFit(m.floor),
   }
+}
+
+function parseFloorFit(v: unknown): SceneFloorFit | null {
+  if (!v || typeof v !== "object") return null
+  const f = v as Record<string, unknown>
+  const fix = pose12(f.fix)
+  if (!fix) return null
+  return { offsetM: num(f.offsetM, 0), tiltDeg: num(f.tiltDeg, 0), fix }
 }
 
 /** A camera-poses message, or null. Items with a malformed pose are dropped. */

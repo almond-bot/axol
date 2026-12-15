@@ -401,6 +401,91 @@ def test_robot_mask_cuts_the_arms_out_of_head_depth() -> None:
     assert mask.sum() == len(hits)
 
 
+def _lean(height: float, tilt_deg: float, pivot_xy: np.ndarray) -> np.ndarray:
+    """A torso sitting ``height`` higher than the model and leaning forward
+    by ``tilt_deg`` about the floor point at ``pivot_xy``."""
+    a = math.radians(tilt_deg)
+    T = np.eye(4)
+    T[:3, :3] = [
+        [math.cos(a), 0, math.sin(a)],
+        [0, 1, 0],
+        [-math.sin(a), 0, math.cos(a)],
+    ]
+    pivot = np.array([pivot_xy[0], pivot_xy[1], 0.0])
+    T[:3, 3] = pivot - T[:3, :3] @ pivot + [0.0, 0.0, height]
+    return T
+
+
+def test_the_body_fix_moves_the_torso_and_everything_on_it() -> None:
+    """The floor fit's correction goes to the torso: the head camera, the
+    arms and the wrist cameras move together, the base stays."""
+    poser = RobotPoser.from_urdf(
+        urdf_path(AxolModel.MOBILE, jelly="v2", wrist_camera="zed_x_nano")
+    )
+    head, wrist = "head_camera_left_optical", "right_wrist_nano_left_optical"
+    on_torso = ("root", head, "right_gripper", "left_gripper", wrist)
+    on_base = ("jelly", "lidar")
+    assert all(poser.on_body(link) for link in on_torso)
+    assert not any(poser.on_body(link) for link in on_base)
+    model = {link: poser.base_from(link) for link in on_torso + on_base}
+    fix = _lean(0.05, 2.0, model[head][:2, 3])
+    poser.body_fix = fix
+    for link in on_torso:
+        np.testing.assert_allclose(poser.base_from(link), fix @ model[link], atol=1e-12)
+        np.testing.assert_allclose(poser.base_from(link, raw=True), model[link])
+    for link in on_base:
+        np.testing.assert_allclose(poser.base_from(link), model[link])
+    # What the camera sees of the arm is what the URDF says: the table a
+    # camera measures is at the same place for the gripper.
+    for link in ("right_gripper", wrist):
+        np.testing.assert_allclose(
+            np.linalg.inv(poser.base_from(head)) @ poser.base_from(link),
+            np.linalg.inv(model[head]) @ model[link],
+            atol=1e-12,
+        )
+    # ... and the base is seen from where the camera really is.
+    np.testing.assert_allclose(
+        np.linalg.inv(poser.base_from(head)) @ poser.base_from("jelly"),
+        np.linalg.inv(fix @ model[head]) @ model["jelly"],
+        atol=1e-12,
+    )
+
+
+def test_the_robot_mask_follows_the_body_fix() -> None:
+    """With the torso corrected, the arms are still cut out of what the head
+    camera sees: the mask moves with the camera."""
+    poser = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly="v2"))
+    head = "head_camera_left_optical"
+    w, h = 160, 120
+    K = (50.0, 50.0, (w - 1) / 2, (h - 1) / 2)
+
+    def gripper_pixels() -> tuple[np.ndarray, list[tuple[int, int]]]:
+        depth = np.full((h, w), 3.0, np.float32)
+        T_cam_base = np.linalg.inv(poser.base_from(head))
+        hits = []
+        for shape in poser.shapes:
+            if shape.link not in ("left_gripper", "right_gripper"):
+                continue
+            p = (T_cam_base @ poser.base_from(shape.link) @ shape.T_link_shape)[:3, 3]
+            u = int(round(K[0] * p[0] / p[2] + K[2]))
+            v = int(round(K[1] * p[1] / p[2] + K[3]))
+            if p[2] > 0.05 and 0 <= u < w and 0 <= v < h:
+                depth[v, u] = p[2]
+                hits.append((v, u))
+        return depth, hits
+
+    depth, hits = gripper_pixels()
+    assert hits
+    poser.body_fix = _lean(0.09, 2.0, poser.base_from(head, raw=True)[:2, 3])
+    # The same image: the camera moved with the arms.
+    again, hits_again = gripper_pixels()
+    assert hits_again == hits
+    np.testing.assert_allclose(again, depth, atol=1e-5)
+    mask = poser.robot_mask(depth, K, poser.base_from(head), None, None, 1.0)
+    assert all(mask[v, u] for v, u in hits)
+    assert mask.sum() == len(hits)
+
+
 def test_a_strided_robot_mask_covers_the_full_one() -> None:
     """Testing every 4th pixel still cuts every robot pixel, outline included."""
     path = urdf_path(AxolModel.MOBILE, jelly="v2")
@@ -448,6 +533,13 @@ def test_engine_drops_robot_pixels_before_fusing() -> None:
     depth = np.zeros((h, w), np.float32)
     depth[v, u] = p[2]
     frame = DepthFrame("overhead", 10.0, depth, np.zeros((h, w, 3), np.uint8), K, w, h)
-    out = engine._mask_robot(frame, T_base_cam)  # noqa: SLF001
+    out = engine._mask_robot_base(frame, T_base_cam, None)  # noqa: SLF001
     assert out[v, u] == 0.0
     assert engine.masked_px == 1
+    # The same pixel with the torso corrected: the camera and the arm it
+    # sees moved together.
+    poser.body_fix = _lean(0.09, 2.0, T_base_cam[:2, 3])
+    moved = poser.base_from("head_camera_left_optical")
+    out = engine._mask_robot_base(frame, moved, None, poser.body_fix)  # noqa: SLF001
+    assert out[v, u] == 0.0
+    assert engine.masked_px == 2

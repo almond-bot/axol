@@ -10,6 +10,12 @@ host's ``perf_counter`` clock:
   base centre), else ``jelly`` or ``cart``, else the tree's root link.
 * ``T_world_base`` is the interpolated base pose (lidar, odometry or fixed).
 
+The torso and everything on it (the head camera, the arms, the wrist cameras)
+can sit a little off where the URDF and the lift's reading put them over the
+base. :attr:`RobotPoser.body_fix` carries that correction (the head camera's
+floor fit, :mod:`almond_axol.scene.floor`): it moves every link on the torso
+together, so the cameras stay where the URDF mounts them on the arms' frame.
+
 :func:`pose_frame` also decides whether a frame is usable: the camera must
 not move faster than ``MAX_SPEED_MPS`` / ``MAX_SPEED_RADPS`` over +-``WINDOW_S``
 around ``t`` (that also catches a moving lift), the joint samples must not have
@@ -37,7 +43,7 @@ import logging
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -58,6 +64,9 @@ SIM_WRIST_LINKS: dict[str, str] = {
     "right_arm": "right_wrist_camera_optical",
 }
 TORSO_LINK = "root"
+# "The poser's body_fix as it stands", for calls that can also take a copy
+# of it read earlier (so a pose and the mask made for it use the same one).
+CURRENT_FIX: Any = object()
 
 WINDOW_S = 0.05
 # Faster than this, a frame is skipped. Jelly drives at up to 0.7 m/s.
@@ -159,6 +168,11 @@ class RobotPoser:
                 raise LookupError("the URDF has no root link")
             self.base = roots[0]
         self._static: dict[str, bool] = {}
+        self._body = self._links_on(TORSO_LINK)
+        self.body_fix: np.ndarray | None = None
+        """Where the torso really is over the base: a 4x4 in the base frame
+        applied to the pose of every link on the torso (None: as the URDF
+        and the lift put it). Set by the scene's floor fit."""
 
     @classmethod
     def from_urdf(cls, path: Path | str) -> RobotPoser:
@@ -235,11 +249,45 @@ class RobotPoser:
         q_left: np.ndarray | None = None,
         q_right: np.ndarray | None = None,
         lift_raised: float | None = None,
+        *,
+        raw: bool = False,
     ) -> np.ndarray:
-        """4x4 pose of ``link`` in the base frame."""
-        return self.chain.relative(
-            link, self.base, self.q(q_left, q_right, lift_raised)
-        )
+        """4x4 pose of ``link`` in the base frame, with :attr:`body_fix`
+        applied to a link on the torso (``raw``: without it)."""
+        T = self.chain.relative(link, self.base, self.q(q_left, q_right, lift_raised))
+        return T if raw else self.fixed(link, T)
+
+    def on_body(self, link: str) -> bool:
+        """Whether ``link`` is the torso or rides on it (so the lift and
+        :attr:`body_fix` move it)."""
+        return link in self._body
+
+    def fixed(
+        self, link: str, T_base_link: np.ndarray, fix: Any = CURRENT_FIX
+    ) -> np.ndarray:
+        """``T_base_link`` (from the URDF) with :attr:`body_fix` applied when
+        ``link`` is on the torso (``fix``: a copy of it read earlier)."""
+        if fix is CURRENT_FIX:
+            fix = self.body_fix
+        if fix is None or link not in self._body:
+            return T_base_link
+        return fix @ T_base_link
+
+    def _links_on(self, torso: str) -> frozenset[str]:
+        """``torso`` and every link below it in the tree. A URDF without
+        that link moves as one piece: every link."""
+        if torso not in self.chain.links:
+            return frozenset(self.chain.links)
+        by_child = self.chain._by_child  # noqa: SLF001
+        out = set()
+        for link in self.chain.links:
+            cur, seen = link, set()
+            while cur != torso and cur in by_child and cur not in seen:
+                seen.add(cur)
+                cur = by_child[cur].parent
+            if cur == torso:
+                out.add(link)
+        return frozenset(out)
 
     def robot_mask(
         self,
@@ -252,8 +300,13 @@ class RobotPoser:
         *,
         margin: float = MASK_MARGIN_M,
         step: int = 1,
+        fix: Any = CURRENT_FIX,
     ) -> np.ndarray:
         """Pixels of ``depth`` that land on the robot itself (arms, body).
+        ``T_base_cam`` is the camera's pose as :meth:`base_from` gives it
+        (with :attr:`body_fix`, like the links it is tested against);
+        ``fix`` is the ``body_fix`` that pose was made with, when it was
+        read earlier.
 
         Each valid pixel is lifted to 3D in the camera frame and tested
         against the collision shapes posed at these joints, grown by
@@ -281,12 +334,16 @@ class RobotPoser:
         ry = ((np.arange(sh) - cy) / fy).astype(np.float32)
         q = self.q(q_left, q_right, lift_raised)
         T_cam_base = np.linalg.inv(np.asarray(T_base_cam, float))
+        if fix is CURRENT_FIX:
+            fix = self.body_fix
         link_poses: dict[str, np.ndarray] = {}
         small = np.zeros((sh, sw), dtype=bool)
         for shape in self.shapes:
             T_base_link = link_poses.get(shape.link)
             if T_base_link is None:
-                T_base_link = self.chain.relative(shape.link, self.base, q)
+                T_base_link = self.fixed(
+                    shape.link, self.chain.relative(shape.link, self.base, q), fix
+                )
                 link_poses[shape.link] = T_base_link
             T_cam_shape = T_cam_base @ T_base_link @ shape.T_link_shape
             # A sphere around the shape bounds the points that can hit it.
@@ -347,7 +404,9 @@ class RobotPoser:
         for shape in self.shapes:
             T_base_link = link_poses.get(shape.link)
             if T_base_link is None:
-                T_base_link = self.chain.relative(shape.link, self.base, q)
+                T_base_link = self.fixed(
+                    shape.link, self.chain.relative(shape.link, self.base, q)
+                )
                 link_poses[shape.link] = T_base_link
             T = T_base_link @ shape.T_link_shape
             if shape.kind == "box":
@@ -411,18 +470,24 @@ class FramePose:
 
 
 def pose_at(
-    poser: RobotPoser, history: RobotHistory, link: str, t: float
+    poser: RobotPoser,
+    history: RobotHistory,
+    link: str,
+    t: float,
+    *,
+    raw: bool = False,
 ) -> tuple[str, np.ndarray | None, str]:
     """``(status, T_world_link, base_source)`` at ``t`` (status as
-    :meth:`RobotHistory.joints_at`)."""
+    :meth:`RobotHistory.joints_at`). ``raw``: without the poser's
+    ``body_fix``."""
     if poser.is_static(link):
-        T_base_link = poser.base_from(link)
+        T_base_link = poser.base_from(link, raw=raw)
     else:
         status, joints = history.joints_at(t)
         if joints is None:
             return status, None, history.base_source
         T_base_link = poser.base_from(
-            link, joints.q_left, joints.q_right, joints.lift_raised
+            link, joints.q_left, joints.q_right, joints.lift_raised, raw=raw
         )
     status, base = history.base_at(t)
     if base is None:
@@ -439,15 +504,16 @@ def pose_frame(
     *,
     window: float = WINDOW_S,
     stale_s: float = STALE_S,
+    raw: bool = False,
 ) -> FramePose:
     """Pose a frame captured at ``t`` and judge whether to fuse it (see the
-    module docstring)."""
+    module docstring). ``raw``: the pose without the poser's ``body_fix``."""
     if now - t > stale_s:
         return FramePose("stale", base_source=history.base_source)
     poses = []
     source = history.base_source
     for tt in (t - window, t, t + window):
-        status, T, source = pose_at(poser, history, link, tt)
+        status, T, source = pose_at(poser, history, link, tt, raw=raw)
         if T is None:
             if status in ("pending", "none"):
                 return FramePose("wait", base_source=source)
