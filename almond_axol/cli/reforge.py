@@ -19,7 +19,8 @@ settings store rather than the script so the write lands in the same
 ``settings.json`` the control panel reads, even when serve runs as root and
 the script drops to the operator account.
 
-The Reforge API key comes from ``REFORGE_API_KEY`` in the environment or a
+The Reforge API key is Almond's OEM key, shared with customers privately. It
+comes from ``REFORGE_API_KEY`` in the environment or a
 ``.env`` file (loaded by the ``axol`` entry point). The hub serial identifies
 the robot to Reforge; it defaults to the attached Axol hub.
 
@@ -186,10 +187,10 @@ def script_env(
 def run(args: argparse.Namespace) -> None:
     if not os.environ.get(API_KEY_ENV, "").strip():
         raise SystemExit(
-            f"No Reforge API key. Add {API_KEY_ENV} to the control panel's service "
-            "(sudo systemctl edit axol), or to .env when you run axol in a "
-            "terminal, then run this again. See "
-            "https://docs.almond.bot/advanced/joint-tracker#calibrate"
+            "No Reforge API key. Contact Almond to get it. Add it as "
+            f"{API_KEY_ENV} to the control panel's service (sudo systemctl edit "
+            "axol), or to .env when you run axol in a terminal. Then run this "
+            "again. See https://docs.almond.bot/advanced/joint-tracker#calibrate"
         )
     run_user, home = run_account()
     interface_dir = Path(
