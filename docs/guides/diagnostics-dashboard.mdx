@@ -180,7 +180,7 @@ The **Calibration** page has the calibration cards at the top and the [tuning](#
 |---|---|
 | **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID and pick the board. Each step you take shows a button on the run panel. You lift the arms at the start and lower them at the end. In between they move on their own. |
 | **Joint Tracker license** ([`reforge.setup`](/advanced/joint-tracker#calibrate)) | Installs Reforge's tools and registers both arms for a Joint Tracker license. The arms don't move. |
-| **Joint Tracker calibration** ([`reforge.calibrate`](/advanced/joint-tracker#calibrate)) | Moves both arms to measure them, then saves a Joint Tracker model for each arm and turns Joint Tracker on. |
+| **Joint Tracker calibration** ([`reforge.calibrate`](/advanced/joint-tracker#calibrate)) | Moves both arms to measure them, then saves a Joint Tracker model for each arm and turns Joint Tracker on. On Axol on Jelly, it holds Jelly's wheels in place. |
 
 These cards appear on Axol only. To calibrate friction and gravity for every joint, use the **Factory** tab of the tuning workbench. See [Calibrating Axol](/guides/axol-calibration).
 
@@ -197,7 +197,7 @@ Gain fields (kp, kd, kd_host, kd_host_hz, kd_host_q) start at the joint's curren
 | **Recorded motion** | [`tune.motion`](/cli/tune-motion): replays a reference motion and scores how well each joint follows it. |
 | **Friction** | [`tune.friction`](/cli/tune-friction): measures one joint's friction. Turn on **Save to calibration** to keep the result. |
 | **Gravity** | [`tune.gravity`](/cli/tune-gravity): measures one link's center of mass. Run it after friction, from the wrist to the shoulder. |
-| **Factory** | [`tune.factory`](/cli/tune-factory): measures friction and gravity for all 14 joints. See [Calibrating Axol](/guides/axol-calibration). |
+| **Factory** | [`tune.factory`](/cli/tune-factory): measures friction and gravity for all 14 joints. On Axol on Jelly, it holds Jelly's wheels in place. See [Calibrating Axol](/guides/axol-calibration). |
 | **Build motion** | [`motion.build`](/cli/motion-build): turns a recorded session into a reference motion for **Recorded motion**. |
 | **IK** | [`diag.offline kinematics`](/cli/diag-offline): analyzes a teleop recording without hardware. |
 

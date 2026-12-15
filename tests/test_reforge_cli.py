@@ -171,6 +171,56 @@ class RunTest(unittest.TestCase):
         )
         account.start()
         self.addCleanup(account.stop)
+        # Not on Jelly unless a test says so.
+        wheels = mock.patch(
+            "almond_axol.robot.jelly_hold.wheels_config", return_value=None
+        )
+        self.wheels_config = wheels.start()
+        self.addCleanup(wheels.stop)
+
+    def _jelly(self, *, fails: bool = False) -> mock.MagicMock:
+        jelly = mock.MagicMock()
+        jelly.enable = mock.AsyncMock(
+            side_effect=RuntimeError("no bus") if fails else None
+        )
+        jelly.disable = mock.AsyncMock()
+        self.wheels_config.return_value = object()
+        patcher = mock.patch("almond_axol.robot.jelly.Jelly", return_value=jelly)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return jelly
+
+    def test_calibration_holds_jelly_wheels_around_the_script(self) -> None:
+        _bundles(self.root)
+        jelly = self._jelly()
+        order: list[str] = []
+        jelly.enable.side_effect = lambda: order.append("enable")
+        jelly.disable.side_effect = lambda: order.append("disable")
+
+        def call(argv, env):
+            order.append("script")
+            return 0
+
+        with (
+            mock.patch("subprocess.call", side_effect=call),
+            mock.patch("almond_axol.settings.load_store", return_value=FakeStore()),
+        ):
+            reforge.run(_args(calibrate=True))
+        self.assertEqual(order, ["enable", "script", "disable"])
+
+    def test_wheels_that_dont_start_stop_before_the_script(self) -> None:
+        self._jelly(fails=True)
+        with mock.patch("subprocess.call") as call:
+            with self.assertRaises(SystemExit) as ctx:
+                reforge.run(_args(calibrate=True))
+        call.assert_not_called()
+        self.assertIn("Nothing moved", str(ctx.exception))
+
+    def test_license_setup_leaves_the_wheels_alone(self) -> None:
+        jelly = self._jelly()
+        with mock.patch("subprocess.call", return_value=0):
+            reforge.run(_args(calibrate=False))
+        jelly.enable.assert_not_called()
 
     def test_missing_api_key(self) -> None:
         with mock.patch.dict(os.environ, {"REFORGE_API_KEY": " "}):

@@ -33,6 +33,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import pwd
 import shutil
@@ -184,6 +185,33 @@ def script_env(
     return env
 
 
+def run_script(argv: list[str], env: dict[str, str], *, hold_wheels: bool) -> int:
+    """Run the script; for a calibration on Jelly, with the wheels held.
+
+    The arm sweeps can roll an unbraked base, which would skew the models.
+    The script runs in a worker thread so the wheel hold keeps its loop.
+    """
+    if not hold_wheels:
+        return subprocess.call(argv, env=env)
+    from ..robot.jelly_hold import WheelsNotStarted, held_wheels, wheels_config
+
+    async def held() -> int:
+        def say(line: str) -> None:
+            print(line, flush=True)
+
+        async with held_wheels(say, wheels_config()):
+            return await asyncio.to_thread(subprocess.call, argv, env=env)
+
+    try:
+        return asyncio.run(held())
+    except WheelsNotStarted as exc:
+        raise SystemExit(
+            f"Jelly's wheels didn't start ({exc}), so Jelly could roll during "
+            "calibration. Nothing moved. Check that Jelly is on, then run Joint "
+            "Tracker calibration again."
+        ) from exc
+
+
 def run(args: argparse.Namespace) -> None:
     if not os.environ.get(API_KEY_ENV, "").strip():
         raise SystemExit(
@@ -207,7 +235,7 @@ def run(args: argparse.Namespace) -> None:
     if args.calibrate:
         argv.append("--calibrate")
     print(f"Joint Tracker: robot {serial}, account {run_user}", flush=True)
-    rc = subprocess.call(argv, env=env)
+    rc = run_script(argv, env, hold_wheels=args.calibrate)
     if rc != 0:
         raise SystemExit(rc)
     if args.calibrate:

@@ -35,7 +35,7 @@ Calibration needs a Reforge API key. Contact Almond to get it.
 
    Then run `sudo systemctl restart axol`.
 2. In the [control panel](/guides/diagnostics-dashboard#calibration), open **Diagnostics**, then **Calibration**. Click **Joint Tracker license** and press **Run**. The arms don't move. The first run downloads Reforge's tools.
-3. Clear the space around both arms. Click **Joint Tracker calibration** and press **Run**. Both arms move while Reforge measures them.
+3. Clear the space around both arms. Click **Joint Tracker calibration** and press **Run**. Both arms move while Reforge measures them. On Axol on Jelly, the run holds Jelly's wheels in place until it ends. If the wheels don't start, the run stops before the arms move.
 4. When the run finishes, it saves each arm's model folder in the settings and turns Joint Tracker on for both arms. Restart any running operation, such as teleop, to use the models.
 
 Reforge's tools and the models are stored in `~/reforge-interface` of the account you installed Axol from. To use another account, add `Environment=AXOL_RUN_USER=<account>` to the service in the same way.

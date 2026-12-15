@@ -768,7 +768,8 @@ COMMANDS: dict[str, CommandDef] = {
         "tune.factory",
         "Factory calibration (all joints)",
         "Measure friction and gravity for all 14 joints of both arms, starting at the "
-        "wrists. Takes about 1.5 hours. The result is saved to this robot's "
+        "wrists. Takes about 1.5 hours. On Axol on Jelly, Jelly's wheels are held "
+        "in place. The result is saved to this robot's "
         "calibration, and uploaded to the cloud when an upload key is set.",
         "Diagnostics",
         "argparse",
@@ -1003,7 +1004,8 @@ COMMANDS: dict[str, CommandDef] = {
         "Joint Tracker calibration",
         "Move both arms to measure them, then save a Joint Tracker model for each "
         "arm and turn Joint Tracker on. Run Joint Tracker license first. Keep the "
-        "space around both arms clear.",
+        "space around both arms clear. On Axol on Jelly, Jelly's wheels are held "
+        "in place during the run.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..cli.reforge", "add_calibrate_parser"),

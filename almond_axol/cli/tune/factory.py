@@ -76,6 +76,7 @@ from ...robot.calibration_cloud import (
     supabase_credentials,
 )
 from ...robot.config import AxolConfig
+from ...robot.jelly_hold import WheelsNotStarted, held_wheels, wheels_config
 from ...robot.motor_models import note_motor_models
 from ...tuning import (
     JointFrameMotor,
@@ -906,18 +907,27 @@ async def _run(args: argparse.Namespace) -> None:
 
     document: dict[str, Any] = {"version": 1, "hub_serial": serial}
     try:
-        for side_str, channel in sides:
-            side_results: dict[str, dict[str, Any]] = {}
-            document[side_str] = side_results
-            await _calibrate_arm(
-                channel,
-                side_str == "left",
-                velocities_rad,
-                side_results,
-                serial,
-                args,
-                overrides.get(side_str, {}),
-            )
+        # On Jelly, hold the wheels so the base can't roll under the sweeps
+        # and skew the friction and gravity fits.
+        async with held_wheels(lambda line: print(f"  {line}"), wheels_config()):
+            for side_str, channel in sides:
+                side_results: dict[str, dict[str, Any]] = {}
+                document[side_str] = side_results
+                await _calibrate_arm(
+                    channel,
+                    side_str == "left",
+                    velocities_rad,
+                    side_results,
+                    serial,
+                    args,
+                    overrides.get(side_str, {}),
+                )
+    except WheelsNotStarted as exc:
+        raise SystemExit(
+            f"Jelly's wheels didn't start ({exc}), so Jelly could roll during "
+            "calibration. Nothing moved. Check that Jelly is on, then run "
+            "factory calibration again."
+        ) from exc
     except KeyboardInterrupt:
         print("\n  Interrupted — keeping what completed.")
 
