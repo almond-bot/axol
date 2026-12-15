@@ -151,9 +151,23 @@ def test_the_layout_matches_the_zedsrc_patch() -> None:
 
 
 def test_the_build_applies_the_depth_patches_last() -> None:
-    assert build_zed._PATCHES[-2] == PATCH
-    assert build_zed._PATCHES[-1].name == "zed-gstreamer-neural-max.patch"
+    names = [patch_file.name for patch_file in build_zed._PATCHES]
+    assert names[-3:] == [
+        PATCH.name,
+        "zed-gstreamer-neural-max.patch",
+        "zed-gstreamer-sbs-pool.patch",
+    ]
     assert all(patch_file.exists() for patch_file in build_zed._PATCHES)
+
+
+def test_the_stereo_surface_pool_outlasts_what_the_pipeline_holds() -> None:
+    """With every pooled surface held downstream, zedsrc makes and destroys a
+    surface per frame, and that faults the GPU once depth runs (Xid 31 on a
+    Jetson Thor). A camera's branches hold about five at once."""
+    text = (PATCH.parent / "zed-gstreamer-sbs-pool.patch").read_text()
+    assert "-#define GST_ZEDSRC_STEREO_SBS_POOL_SIZE 4" in text
+    size = re.search(r"^\+#define GST_ZEDSRC_STEREO_SBS_POOL_SIZE (\d+)$", text, re.M)
+    assert size is not None and int(size.group(1)) >= 16
 
 
 # -- the depth model -------------------------------------------------------------

@@ -82,6 +82,11 @@ _PATCHES = tuple(
         # zedsrc's depth-mode NEURAL_MAX (ZED SDK 5.6+). Too slow for the
         # scene's cameras today (almond_axol.video.depth_specs.depth_modes).
         "zed-gstreamer-neural-max.patch",
+        # zedsrc's pool of side-by-side stereo surfaces: 16 slots, not 4. With
+        # every slot held downstream it made and destroyed a surface per
+        # frame, which faulted the GPU (Xid 31) once depth was running and
+        # took every camera's depth down with it.
+        "zed-gstreamer-sbs-pool.patch",
     )
 )
 
