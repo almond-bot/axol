@@ -11,10 +11,10 @@ from unittest import mock
 from almond_axol.robot import battery_packs
 from almond_axol.robot.battery_packs import (
     LOAD_PATTERN_S,
+    ZERO_BAND_DRAW_A,
     LoadPulser,
     LoadResponse,
     PackPairing,
-    ZERO_BAND_DRAW_A,
     PairedPack,
     RuntimeEstimator,
     combine,

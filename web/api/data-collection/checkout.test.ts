@@ -15,12 +15,11 @@ const { POST, OPTIONS } = await import("./checkout.js")
 const { GET } = await import("./price.js")
 
 const request = {
-  service: "dataset",
-  method: "your_axol",
+  service: "task",
   hours: 12,
   task: "Fold the towel in half twice.",
   example: { kind: "dataset", value: "https://huggingface.co/datasets/org/towels" },
-  operation: "collect-data",
+  operation: "teleop",
   returnUrl: "https://192.168.1.50:8001/control/operations?data_collection=cancelled#top",
 }
 
@@ -35,9 +34,7 @@ function post(body: unknown) {
 }
 
 beforeEach(() => {
-  process.env.STRIPE_DATA_COLLECTION_PRICE_ID = "price_hourly"
   process.env.STRIPE_TELEOPERATOR_PRICE_ID = "price_teleoperator"
-  process.env.STRIPE_REMOTE_DATA_COLLECTION_PRICE_ID = "price_remote"
   vi.spyOn(console, "error").mockImplementation(() => {})
 })
 
@@ -58,7 +55,7 @@ describe("POST /api/data-collection/checkout", () => {
 
     const params = create.mock.calls[0][0]
     expect(params.mode).toBe("payment")
-    expect(params.line_items).toEqual([{ price: "price_remote", quantity: 12 }])
+    expect(params.line_items).toEqual([{ price: "price_teleoperator", quantity: 12 }])
     expect(params).not.toHaveProperty("payment_method_types")
     expect(params.success_url).toBe(
       "https://192.168.1.50:8001/control/operations?data_collection=paid#top"
@@ -68,41 +65,30 @@ describe("POST /api/data-collection/checkout", () => {
     )
     expect(params.metadata).toEqual({
       service: "data_collection",
-      request_type: "dataset",
-      collection_method: "your_axol",
+      request_type: "task",
+      collection_method: "",
       hours: "12",
       task: "Fold the towel in half twice.",
       example_kind: "dataset",
       example: "org/towels",
-      operation: "collect-data",
+      operation: "teleop",
     })
     expect(params.payment_intent_data.metadata).toEqual(params.metadata)
-    expect(params.payment_intent_data.description).toBe(
-      "Teleop Data Collection, training dataset, collected on your Axol, 12 h"
-    )
-    expect(params.custom_text.submit.message).toContain("per hour of usable data")
-  })
-
-  it("bills a one-off task on the teleoperator price", async () => {
-    create.mockResolvedValue({ id: "cs_3", url: "https://checkout.stripe.com/c/pay/cs_3" })
-    expect((await post({ ...request, service: "task", hours: 2 })).status).toBe(200)
-    const params = create.mock.calls[0][0]
-    expect(params.line_items).toEqual([{ price: "price_teleoperator", quantity: 2 }])
-    expect(params.metadata.request_type).toBe("task")
-    expect(params.metadata.collection_method).toBe("")
-    expect(params.payment_intent_data.description).toBe("Teleoperator credit, one-off task, 2 h")
+    expect(params.payment_intent_data.description).toBe("Teleoperator credit, one-off task, 12 h")
     expect(params.custom_text.submit.message).toContain("by the minute")
     expect(params.custom_text.submit.message).toContain("refunds any credit")
   })
 
-  it("charges data on Almond's Axol at its own price", async () => {
-    create.mockResolvedValue({ id: "cs_4", url: "https://checkout.stripe.com/c/pay/cs_4" })
-    expect((await post({ ...request, method: "almond_axol" })).status).toBe(200)
-    const params = create.mock.calls[0][0]
-    expect(params.line_items).toEqual([{ price: "price_hourly", quantity: 12 }])
-    expect(params.payment_intent_data.description).toBe(
-      "Teleop Data Collection, training dataset, collected by Almond with Axol, 12 h"
-    )
+  it("turns away a dataset request without calling Stripe", async () => {
+    for (const body of [
+      { ...request, service: "dataset", method: "your_axol", operation: "collect-data" },
+      { ...request, service: undefined },
+    ]) {
+      const response = await post(body)
+      expect(response.status).toBe(400)
+      expect((await response.json()).error).toContain("stopped taking data requests")
+    }
+    expect(create).not.toHaveBeenCalled()
   })
 
   it("sends an empty example when there is none", async () => {
@@ -125,7 +111,7 @@ describe("POST /api/data-collection/checkout", () => {
   })
 
   it("hides Stripe errors from the customer", async () => {
-    create.mockRejectedValue(new Error("No such price: 'price_hourly'"))
+    create.mockRejectedValue(new Error("No such price: 'price_teleoperator'"))
     const response = await post(request)
     expect(response.status).toBe(502)
     expect((await response.json()).error).toContain("hello@almond.bot")
@@ -139,39 +125,40 @@ describe("POST /api/data-collection/checkout", () => {
 })
 
 describe("GET /api/data-collection/price", () => {
-  it("reports the Stripe price's amount and currency", async () => {
+  const url = "https://axol.almond.bot/api/data-collection/price"
+
+  it("reports the teleoperator price's amount and currency", async () => {
     retrieve.mockResolvedValue({
-      id: "price_hourly",
+      id: "price_teleoperator",
       active: true,
       unit_amount: 5000,
       currency: "usd",
     })
-    const response = await GET()
-    expect(retrieve).toHaveBeenCalledWith("price_hourly")
+    const response = await GET(new Request(`${url}?price=teleoperator`))
+    expect(retrieve).toHaveBeenCalledWith("price_teleoperator")
     expect(await response.json()).toEqual({ unitAmount: 5000, currency: "usd" })
   })
 
-  it("reads the price asked for", async () => {
-    retrieve.mockResolvedValue({ id: "p", active: true, unit_amount: 1500, currency: "usd" })
-    const url = "https://axol.almond.bot/api/data-collection/price"
-    for (const key of ["teleoperator", "almond_axol", "your_axol", "bogus"]) {
-      await GET(new Request(`${url}?price=${key}`))
+  it("has no price for a panel that still has Request data", async () => {
+    for (const response of [
+      await GET(),
+      await GET(new Request(url)),
+      await GET(new Request(`${url}?price=almond_axol`)),
+      await GET(new Request(`${url}?price=your_axol`)),
+    ]) {
+      expect(response.status).toBe(410)
+      expect((await response.json()).error).toContain("stopped taking data requests")
     }
-    expect(retrieve.mock.calls).toEqual([
-      ["price_teleoperator"],
-      ["price_hourly"],
-      ["price_remote"],
-      ["price_hourly"],
-    ])
+    expect(retrieve).not.toHaveBeenCalled()
   })
 
   it("fails when the price is archived", async () => {
     retrieve.mockResolvedValue({
-      id: "price_hourly",
+      id: "price_teleoperator",
       active: false,
       unit_amount: 5000,
       currency: "usd",
     })
-    expect((await GET()).status).toBe(502)
+    expect((await GET(new Request(`${url}?price=teleoperator`))).status).toBe(502)
   })
 })

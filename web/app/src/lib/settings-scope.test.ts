@@ -8,8 +8,8 @@ import {
 } from "./settings-scope"
 
 describe("SETTINGS_SCOPES", () => {
-  it("lists General first, then each device", () => {
-    expect(SETTINGS_SCOPES.map((s) => s.key)).toEqual(["general", "axol", "mantis", "jelly"])
+  it("lists each device, then General", () => {
+    expect(SETTINGS_SCOPES.map((s) => s.key)).toEqual(["axol", "mantis", "jelly", "general"])
   })
 
   it("opens every scope on a tab of that scope", () => {
