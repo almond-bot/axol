@@ -40,11 +40,12 @@
      frames (*_optical) use the ROS optical convention (+z forward, +x
      right, +y down); an Isaac Sim camera attached with ROS camera axes
      needs no extra rotation. Mesh paths are relative to this file. Wrist
-     camera frames (*_wrist_camera_optical, ZED X Nano on its wrist mount):
-     the left lens, placed from the mount's CAD (the Nano's optical centre
-     on the ZED X One S's optical axis, NANO_LENS_ALONG_AXIS_M in front of
-     it, the left lens half the 18 mm baseline to the left), the same frame
-     as *_wrist_nano_left_optical. The mount and camera meshes and the
+     camera frames (*_wrist_camera_optical, ZED X Nano on its 35 degree
+     wrist mount): the left lens, placed from the mount's CAD (the Nano on
+     the mount's shelf, NANO_SHELF, which pitches it 10 degrees further
+     toward the fingers than the ZED X One S; the left lens half the 18 mm
+     baseline to the left of the optical centre), the same frame as
+     *_wrist_nano_left_optical. The mount and camera meshes and the
      wrist_camera links' hulls are the mount's; the links' masses are still
      the One S's. Head camera frames (head_camera_*_optical, ZED X Mini
      Wide): each lens's projection centre from Stereolabs' model, 7.2 mm
@@ -185,9 +186,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="0.0657204 9.79066e-06 0.00188002" rpy="-0.00578992 -1.51377 -0.00578992" />
+            <origin xyz="0.0656105 8.32354e-06 0.00186376" rpy="-0.0100399 -1.50482 -0.0100399" />
             <geometry>
-                <cylinder radius="0.07562" length="0.01391" />
+                <cylinder radius="0.07564" length="0.01378" />
             </geometry>
         </ik_collision>
     </link>
@@ -213,7 +214,7 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="-2.8516e-05 0.0109642 -0.0204667" rpy="0.58018 0.44598 -0.58018" />
+            <origin xyz="-2.20386e-05 0.0109618 -0.0204603" rpy="0.580477 0.446155 -0.580477" />
             <geometry>
                 <cylinder radius="0.06149" length="0.06156" />
             </geometry>
@@ -269,9 +270,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="3.85222e-06 0.0290118 -0.0283733" rpy="3.11993 -0.000579528 3.11993" />
+            <origin xyz="5.52772e-06 0.0290055 -0.028488" rpy="3.14144 -0.00020709 3.14144" />
             <geometry>
-                <cylinder radius="0.0431" length="0.05411" />
+                <cylinder radius="0.04253" length="0.05489" />
             </geometry>
         </ik_collision>
     </link>
@@ -409,9 +410,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="-0.0657204 9.79066e-06 0.00188002" rpy="-0.00578992 1.51377 0.00578992" />
+            <origin xyz="-0.0656105 8.32354e-06 0.00186376" rpy="-0.0100399 1.50482 0.0100399" />
             <geometry>
-                <cylinder radius="0.07562" length="0.01391" />
+                <cylinder radius="0.07564" length="0.01378" />
             </geometry>
         </ik_collision>
     </link>
@@ -437,7 +438,7 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="2.8516e-05 0.0109642 -0.0204667" rpy="0.58018 -0.44598 0.58018" />
+            <origin xyz="2.20386e-05 0.0109618 -0.0204603" rpy="0.580477 -0.446155 0.580477" />
             <geometry>
                 <cylinder radius="0.06149" length="0.06156" />
             </geometry>
@@ -493,9 +494,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="3.85357e-06 -0.0290118 -0.0283733" rpy="-3.11993 -0.000579471 -3.11993" />
+            <origin xyz="5.52906e-06 -0.0290055 -0.028488" rpy="-3.14144 -0.00020709 -3.14144" />
             <geometry>
-                <cylinder radius="0.0431" length="0.05411" />
+                <cylinder radius="0.04253" length="0.05489" />
             </geometry>
         </ik_collision>
     </link>
@@ -801,7 +802,7 @@
     </joint>
     <link name="deck">
         <ik_collision>
-            <origin xyz="0 0 0.124" rpy="-1.57495 -1.5708 0" />
+            <origin xyz="0 0 0.124" rpy="-3.13744 1.5708 0" />
             <geometry>
                 <box size="0.21001 0.60801 0.60801" />
             </geometry>
@@ -843,9 +844,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="-3.35942e-09 -0.0614347 -0.0526373" rpy="-2.38252 1.11977 2.38252" />
+            <origin xyz="3.71379e-08 -0.060116 -0.0533908" rpy="-2.41143 -0.929651 -2.41143" />
             <geometry>
-                <cylinder radius="0.02794" length="0.05611" />
+                <cylinder radius="0.02797" length="0.06183" />
             </geometry>
         </ik_collision>
     </link>
@@ -885,9 +886,9 @@
             </geometry>
         </collision>
         <ik_collision>
-            <origin xyz="3.29404e-07 -0.0614346 -0.0526373" rpy="-2.38253 1.11977 2.38253" />
+            <origin xyz="2.81908e-07 -0.0601159 -0.0533908" rpy="-2.41143 0.929653 2.41143" />
             <geometry>
-                <cylinder radius="0.02794" length="0.05611" />
+                <cylinder radius="0.02797" length="0.06183" />
             </geometry>
         </ik_collision>
     </link>
@@ -1164,13 +1165,13 @@
     <link name="head_camera_right_optical" />
     <link name="left_wrist_nano_left_optical" />
     <joint name="left_wrist_camera_optical_0" type="fixed">
-        <origin xyz="-0.00899708 -0.0787779 -0.0733583" rpy="-2.70526 -1.52454e-07 1.26536e-05" />
+        <origin xyz="-0.00899708 -0.0745212 -0.0770487" rpy="-2.53073 -2.34741e-06 1.24349e-05" />
         <parent link="left_wrist_camera" />
         <child link="left_wrist_camera_optical" />
     </joint>
     <link name="right_wrist_nano_left_optical" />
     <joint name="right_wrist_camera_optical_0" type="fixed">
-        <origin xyz="-0.00899793 -0.0787832 -0.0733577" rpy="-2.70526 6.71364e-06 -2.65359e-06" />
+        <origin xyz="-0.00899793 -0.0745266 -0.0770491" rpy="-2.53073 7.07244e-06 -1.44746e-06" />
         <parent link="right_wrist_camera" />
         <child link="right_wrist_camera_optical" />
     </joint>
@@ -1300,12 +1301,12 @@
         <limit effort="20" velocity="30" />
     </joint>
     <joint name="left_wrist_nano_left_optical_0" type="fixed">
-        <origin xyz="-0.00899708 -0.0787779 -0.0733583" rpy="-2.70526 -1.52454e-07 1.26536e-05" />
+        <origin xyz="-0.00899708 -0.0745212 -0.0770487" rpy="-2.53073 -2.34741e-06 1.24349e-05" />
         <parent link="left_wrist_camera" />
         <child link="left_wrist_nano_left_optical" />
     </joint>
     <joint name="right_wrist_nano_left_optical_0" type="fixed">
-        <origin xyz="-0.00899793 -0.0787832 -0.0733577" rpy="-2.70526 6.71364e-06 -2.65359e-06" />
+        <origin xyz="-0.00899793 -0.0745266 -0.0770491" rpy="-2.53073 7.07244e-06 -1.44746e-06" />
         <parent link="right_wrist_camera" />
         <child link="right_wrist_nano_left_optical" />
     </joint>

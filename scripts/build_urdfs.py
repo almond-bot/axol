@@ -679,13 +679,14 @@ HEAD_CAMERA_NOTE = (
     "projection centre from Stereolabs' model, 7.2 mm behind its front cover."
 )
 NANO_MOUNT_NOTE = (
-    "Wrist camera frames (*_wrist_camera_optical, ZED X Nano on its wrist "
-    "mount): the left lens, placed from the mount's CAD (the Nano's optical "
-    "centre on the ZED X One S's optical axis, NANO_LENS_ALONG_AXIS_M in "
-    "front of it, the left lens half the 18 mm baseline to the left), the "
-    "same frame as *_wrist_nano_left_optical. The mount and camera meshes and "
-    "the wrist_camera links' hulls are the mount's; the links' masses are "
-    "still the One S's. "
+    "Wrist camera frames (*_wrist_camera_optical, ZED X Nano on its 35 "
+    "degree wrist mount): the left lens, placed from the mount's CAD (the "
+    "Nano on the mount's shelf, NANO_SHELF, which pitches it 10 degrees "
+    "further toward the fingers than the ZED X One S; the left lens half "
+    "the 18 mm baseline to the left of the optical centre), the same frame "
+    "as *_wrist_nano_left_optical. The mount and camera meshes and the "
+    "wrist_camera links' hulls are the mount's; the links' masses are still "
+    "the One S's. "
 )
 NANO_CAMERA_NOTE = (
     "Wrist camera frames (*_wrist_nano_left_optical, ZED X Nano): the left "
@@ -2815,7 +2816,8 @@ def refit_classic_ik() -> None:
 
 
 # The ZED X Nano wrist mount (zed_x_nano_wrist_mount.py, a build123d model
-# of the ZED X One S mount's gripper plate with a shelf for the Nano). Its
+# of the ZED X One S mount's gripper plate with a shelf for the Nano; the
+# mount in use is its 35 degree one, zed_x_nano_wrist_mount_35deg). Its
 # frame: x across the gripper, y out of the plate's back face, z up the
 # plate, in mm; in a gripper's frame (both grippers carry the One S the
 # same way) that is x = x, y = -z, z = y - 45.3 mm.
@@ -2828,19 +2830,36 @@ NANO_PART_TO_GRIPPER = np.array(
         [0.0, 0.0, 0.0, 1.0],
     ]
 )
-# The mount puts the Nano's optical centre on the One S's optical axis, this
-# far in front of the One S's (its report: "optical centre vs One S: 7.9 mm
-# forward along the view axis, same height and pitch"). The Nano sits rolled
-# half a turn about that axis against the One S: its image is the One S's
-# upside down. Fitting a Nano's depth at the rest pose to the robot's own
-# body and the floor confirms it: 99% of the points within 1.5 cm with the
-# roll, 1% without (needing a 60 degree correction).
+# The first mount (a 25 degree shelf, NANO_SHELF_ON_AXIS) put the Nano's
+# optical centre on the One S's optical axis, this far in front of the One
+# S's (its report: "optical centre vs One S: 7.9 mm forward along the view
+# axis, same height and pitch"). The Nano sits rolled half a turn about that
+# axis against the One S: its image is the One S's upside down. Fitting a
+# Nano's depth at the rest pose to the robot's own body and the floor
+# confirmed it: 99% of the points within 1.5 cm with the roll, 1% without
+# (needing a 60 degree correction).
 NANO_LENS_ALONG_AXIS_M = 0.00789
 # Half the Nano's baseline: its left lens is this far to the image's left
 # of its optical centre (ZED convention: the right lens at +x of the left).
 NANO_HALF_BASELINE_M = 0.009
+# The shelf the Nano bolts to (44 x 30.35 mm, its two M3 holes 12.74 mm
+# behind its front face), as (tilt degrees, top, front) in the mount's
+# frame (mm): tilted about x, its top face is the plane n . p = top and its
+# front face f . p = front, with n = (0, -sin, cos) and f = (0, -cos, -sin)
+# of the tilt. The tilt is the Nano's pitch toward the fingers. Every mount
+# has the same shelf, so the Nano sits on each the same way, and the lens's
+# frame on the mount in use is the first mount's (above) carried from that
+# mount's shelf to this one's (nano_shelf_move).
+NANO_SHELF_ON_AXIS = (25.0, 68.0048, -4.7239)
+NANO_SHELF = (35.0, 64.0044, -13.5970)
+# How far (mm) a mount's shelf may sit from NANO_SHELF before --derive
+# refuses the mount's mesh: the lens frame would be wrong for that mount.
+NANO_SHELF_TOLERANCE_MM = 0.05
 # What --derive reads from the mount's folder (the part and the Stereolabs
 # camera placed on it, both in the mount's frame, mm), and what it writes.
+# The 35 degree mount's part is its zed_x_nano_wrist_mount_35deg.stl, and
+# its placed camera is the first mount's, moved from that mount's shelf to
+# this one's (_shelf_frame of each, as in nano_shelf_move, in mm).
 NANO_SOURCES = {
     "wrist_mount": "out/zed_x_nano_wrist_mount.stl",
     "wrist_camera": "refs/placed-zed-x-nano.stl",
@@ -2863,6 +2882,56 @@ def nano_lens_in_one_s() -> np.ndarray:
     return out
 
 
+def _shelf_axes(tilt_deg: float) -> tuple[np.ndarray, np.ndarray]:
+    """A shelf's normal and its direction out of its front face (mount frame)."""
+    tilt = np.radians(tilt_deg)
+    return (
+        np.array([0.0, -np.sin(tilt), np.cos(tilt)]),
+        np.array([0.0, -np.cos(tilt), -np.sin(tilt)]),
+    )
+
+
+def _shelf_frame(tilt_deg: float, top: float, front: float) -> np.ndarray:
+    """A shelf's frame in the mount's frame (mm): the origin on its top face's
+    front edge at x = 0, x across, y back along the shelf, z its normal."""
+    normal, forward = _shelf_axes(tilt_deg)
+    out = np.eye(4)
+    out[:3, 1] = -forward
+    out[:3, 2] = normal
+    out[:3, 3] = top * normal + front * forward
+    return out
+
+
+def nano_shelf_move() -> np.ndarray:
+    """What carries the Nano from the first mount's shelf to the shelf of the
+    mount in use, in a gripper's frame (m)."""
+    move = _shelf_frame(*NANO_SHELF) @ np.linalg.inv(_shelf_frame(*NANO_SHELF_ON_AXIS))
+    return NANO_PART_TO_GRIPPER @ move @ np.linalg.inv(NANO_PART_TO_GRIPPER)
+
+
+def check_nano_shelf(mount: trimesh.Trimesh) -> None:
+    """Stop unless ``mount`` (in its own frame, mm) has its shelf at
+    :data:`NANO_SHELF`: the lens frame is placed from those numbers."""
+    tilt, top, front = NANO_SHELF
+    normal, forward = _shelf_axes(tilt)
+    facing = mount.face_normals @ normal > 0.9995
+    on_top = facing & (
+        np.abs(mount.triangles_center @ normal - top) < NANO_SHELF_TOLERANCE_MM
+    )
+    area = float(mount.area_faces[on_top].sum())
+    if area < 1000.0:
+        raise SystemExit(
+            f"the mount has no {tilt:g} degree shelf at {top} mm "
+            f"({area:.0f} mm2 of it): update NANO_SHELF for this mount"
+        )
+    edge = float((mount.vertices[np.unique(mount.faces[on_top])] @ forward).max())
+    if abs(edge - front) > NANO_SHELF_TOLERANCE_MM:
+        raise SystemExit(
+            f"the mount's shelf ends at {edge:.4f} mm, not {front}: "
+            "update NANO_SHELF for this mount"
+        )
+
+
 def nano_meshes(mount_dir: Path | None) -> dict[str, trimesh.Trimesh]:
     """The Nano mount's meshes in a gripper's frame (m): the part, the
     camera, and their hull. From ``mount_dir`` when given (written to
@@ -2873,10 +2942,15 @@ def nano_meshes(mount_dir: Path | None) -> dict[str, trimesh.Trimesh]:
             name: trimesh.load(out_dir / f"{name}.stl", force="mesh")
             for name in NANO_SOURCES
         }
+        in_mount_frame = meshes["wrist_mount"].copy()
+        in_mount_frame.apply_transform(np.linalg.inv(NANO_PART_TO_GRIPPER))
+        check_nano_shelf(in_mount_frame)
     else:
         meshes = {}
         for name, rel in NANO_SOURCES.items():
             mesh = trimesh.load(mount_dir / rel, force="mesh")
+            if name == "wrist_mount":
+                check_nano_shelf(mesh)
             mesh.apply_transform(NANO_PART_TO_GRIPPER)
             mesh, error = _decimate(mesh, 2000, NANO_TOLERANCE[name])
             print(f"nano {name}: {len(mesh.faces)} faces, {error * 1e3:.2f} mm off")
@@ -2923,9 +2997,9 @@ def derive_on_jelly_v2(variant: Variant) -> None:
 def derive_nano(variant: Variant, meshes: dict[str, trimesh.Trimesh]) -> None:
     """A parallel-gripper model with the ZED X Nano wrist mount: each
     ``<side>_wrist_camera`` link's meshes and hull are the mount's, its
-    optical frame moves to the Nano's left lens, and
-    ``<side>_wrist_nano_left_optical`` (what the 3D scene reads wrist depth
-    from) is the same frame."""
+    optical frame moves to the Nano's left lens on the mount's shelf
+    (:func:`nano_shelf_move`), and ``<side>_wrist_nano_left_optical`` (what
+    the 3D scene reads wrist depth from) is the same frame."""
     root = _parse_generated(variant.derived_from)
     links = {ln.get("name"): ln for ln in root.findall("link")}
     joints = {j.find("child").get("link"): j for j in root.findall("joint")}
@@ -2966,7 +3040,11 @@ def derive_nano(variant: Variant, meshes: dict[str, trimesh.Trimesh]) -> None:
         )
         link.insert(anchor + 1, col)
         optical = joints[f"{side}_wrist_camera_optical"]
-        pose = _origin_pose(optical.find("origin")) @ nano_lens_in_one_s()
+        pose = (
+            nano_shelf_move()
+            @ _origin_pose(optical.find("origin"))
+            @ nano_lens_in_one_s()
+        )
         origin = optical.find("origin")
         origin.set("xyz", _fmt(pose[:3, 3]))
         origin.set("rpy", _fmt(_rpy(pose[:3, :3])))

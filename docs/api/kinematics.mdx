@@ -90,7 +90,7 @@ The parcel gripper model exists for Jelly only. The other versions keep the para
 
 **Jelly v2.** With `jelly.design` set to `v2` (**Jelly type** in the control panel), Axol on Jelly uses Jelly v2's models: `axol_jelly_v2.urdf`, or `axol_jelly_v2_parcel.urdf` with a parcel gripper. The solver reads the setting from `KinematicsConfig.jelly_design`, and teleop fills it in from `JellyConfig.design`. IK keeps the arms clear of Jelly v2's deck, lift column, rear housing and lidar dome.
 
-**Wrist camera.** With `axol.wrist_camera` set to `zed_x_nano` (**Wrist camera** in the control panel), every version but `axol.urdf` uses its `*_nano.urdf` model with the parallel gripper. The solver reads it from `KinematicsConfig.wrist_camera`. Each gripper carries a ZED X Nano on its mount instead of the ZED X One S. IK keeps the arms clear of the Nano's mount. The Nano's left lens is the `*_wrist_camera_optical` frame, and `*_wrist_nano_left_optical` is the same frame. The 3D scene fuses the Nanos' depth.
+**Wrist camera.** With `axol.wrist_camera` set to `zed_x_nano` (**Wrist camera** in the control panel), every version but `axol.urdf` uses its `*_nano.urdf` model with the parallel gripper. The solver reads it from `KinematicsConfig.wrist_camera`. Each gripper carries a ZED X Nano on its 35° mount instead of the ZED X One S. IK keeps the arms clear of the Nano's mount. The Nano's left lens is the `*_wrist_camera_optical` frame, and `*_wrist_nano_left_optical` is the same frame. The 3D scene fuses the Nanos' depth.
 
 All versions share the same arm chain, so their forward kinematics match. Every generated model has camera optical frames in the ROS optical convention (+z along the optical axis, +x to the right of the image, +y down):
 
