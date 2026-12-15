@@ -116,6 +116,36 @@ Each arm learns how far its jaws close on nothing the first time it closes empty
 
 When the agent has to move the gripper across at the line-up on several picks in a row, and each of those picks held, it starts later line-ups from that correction.
 
+## Move several objects
+
+For a task with several objects, such as "Put the resistors in the white box", the agent finds everything once and then works from what it found.
+
+1. **Survey.** With the arms at rest, the agent looks through the head camera. It finds each object and each container of the task. For each one it keeps where it is, how big it is and where the fingers close on it. The chat shows the camera image with every item marked and named.
+2. **Pick and place.** One step picks an object up and puts it in the container. The arm then goes straight to the next object. It doesn't go to rest in between.
+3. **Rest.** The arms go to rest when the task is done.
+
+These steps show in the chat:
+
+| Step | What the robot does |
+|---|---|
+| **Finding the task's objects** | The survey. Nothing moves. |
+| **Reading the workspace** | The agent reads the list of surveyed items. Each one is on the desk, held, placed in a container or missing. |
+| **Picking up** an item | The gripper lines up 10 cm above the item and finds it in the wrist camera. It moves across until the item is centered between the fingers, at most 3 times. Then it goes in, closes, lifts and goes straight up, clear of everything surveyed. |
+| **Putting it in** a container | The gripper goes above the opening and comes down until the object is 2 cm above the rim. It opens and goes straight back up. It never goes below the rim. |
+| **Moving** an item **in** a container | Both steps in one. The object goes in only when the jaws hold it. |
+| **Running** steps | A short list of steps the agent is sure of, run one after the other. Each shows as a line with its number. |
+
+What to expect:
+
+- The kept positions stay right after the lift or the base moves, and while an arm hides the desk from the head camera.
+- If the wrist camera doesn't show the item where the survey put it, the pick stops 10 cm above it with the gripper open. The agent then lines up on the wrist image itself, or surveys again.
+- A step that is refused or fails stops there. The chat shows the stage it reached and the reason. The agent doesn't repeat the same step blindly.
+- The robot guards each move in these steps like any other. See [How the robot guards each move](#how-the-robot-guards-each-move).
+- The arm plans around a surveyed container's walls, also while the 3D scene doesn't show them.
+- After the first object goes in, the agent keeps the arm pose above the container. The next objects go there by that pose.
+- The agent surveys again when something is missing or has moved, or when the 3D scene started over.
+- Objects that touch each other can be found as one. Spread them out before the survey.
+
 ## Find an object by name
 
 The agent can find an object from a few words instead of marking points on the image. It returns the image with a box around the object and two yellow marks where the fingers would close, across the object's narrow side.
@@ -201,8 +231,13 @@ Visual servoing uses Meta's SAM 3 camera model. Without it, a pick goes in along
 The agent keeps what it learns between tasks. Press the **Memory** button at the top of the chat window to see it.
 
 - **Notes** are short lessons under a topic, such as an object or a place. The agent writes a note when it finds something out the hard way, for example how to grasp an object. Every new chat starts with the notes.
+- The robot also writes notes while a task runs. It keeps the correction a pick needed, and what worked after a move was refused. The same lesson is kept once.
 - **Skills** are the steps of a task that worked. The agent saves a skill as a draft. It uses a skill only after you press **Approve skill**.
-- **Poses** are arm poses the agent keeps under a name, such as the pose a task starts from. It goes back to a pose joint for joint, and the grippers stay as they are.
+- **Poses** are arm poses the agent keeps under a name, such as the pose a task starts from or the pose above a container. It goes back to a pose joint for joint, and the grippers stay as they are.
+
+Each message you send starts with the notes, poses and skills that match its words.
+
+Each note and pose is kept with the robot setup it was learned on: the robot model, the gripper, the wrist camera, the lift height and where the base stood on the map. On another setup, or after the base moved, the agent treats it as a hint and checks it before it relies on it.
 
 On the **Memory** view you can:
 

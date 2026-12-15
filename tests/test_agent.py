@@ -660,7 +660,8 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     chat = _chat(tmp_path, RobotTools(lambda: None, None))
     names = [t.name for t in server_tools(chat)]
     assert names == [
-        "robot_state", "look", "find", "see_robot", "sensors", "measure",
+        "robot_state", "workspace", "survey", "pick_and_place", "pick_item",
+        "place_in", "do_steps", "look", "find", "see_robot", "sensors", "measure",
         "heights", "triangulate", "preview", "line_up", "align", "grasp",
         "pick", "servo_to", "place", "reach_point", "move_gripper",
         "move_gripper_to", "move_joints", "set_gripper", "set_lift",
@@ -681,11 +682,21 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
         tool_label("line_up", {"arm": "right"})
         == "Lining up the right gripper for a closer look"
     )
-    # The pick tools take finger pixels or the object in words.
+    # The pick tools take finger pixels, the object in words, or a surveyed
+    # item's name (which needs no camera).
     for name in ("line_up", "pick"):
         spec = next(t for t in server_tools(chat) if t.name == name).input_schema
-        assert spec["required"] == ["camera"]
-        assert {"x1", "y1", "x2", "y2", "object"} <= set(spec["properties"])
+        assert spec["required"] == []
+        assert {"x1", "y1", "x2", "y2", "object", "item"} <= set(spec["properties"])
+    assert tool_label("pick", {"item": "resistor 1"}) == "Picking up resistor 1"
+    assert tool_label("pick_and_place", {"item": "screw", "container": "box"}) == (
+        "Moving screw in box"
+    )
+    assert tool_label("place_in", {"container": "white box"}) == (
+        "Putting it in white box"
+    )
+    assert tool_label("do_steps", {"steps": [{}, {}]}) == "Running 2 steps"
+    assert tool_label("survey", {}) == "Finding the task's objects"
     assert tool_label("pick", {"object": "black box"}) == "Picking up black box"
     assert tool_label("find", {"camera": "overhead", "text": "red block"}) == (
         "Finding red block in the overhead camera"

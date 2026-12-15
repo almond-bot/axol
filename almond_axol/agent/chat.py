@@ -47,11 +47,15 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
+from . import flow
 from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
-from .robot import AgentError, RobotTools
+from .robot import STOPPED, AgentError, RobotTools
 from .transcript import TranscriptRecorder
+from .workspace import Workspace
+from .workspace import differs as setup_differs
+from .workspace import stamp as setup_stamp
 
 _logger = logging.getLogger(__name__)
 
@@ -145,6 +149,33 @@ MEMORY_TOOLS = frozenset(
     }
 )
 
+# The tools that move the robot. A refusal of one and the next of them that
+# works make a lesson (AgentChat._lesson), when it comes within this many
+# calls.
+MOVE_TOOLS = frozenset(
+    {
+        "pick",
+        "line_up",
+        "align",
+        "grasp",
+        "pick_item",
+        "place",
+        "place_in",
+        "pick_and_place",
+        "servo_to",
+        "reach_point",
+        "move_gripper",
+        "move_gripper_to",
+        "move_joints",
+        "set_lift",
+        "go_to_pose",
+        "go_to_rest",
+        "move_base",
+        "do_steps",
+    }
+)
+LESSON_WITHIN = 6
+
 NO_LIDAR = (
     "This robot has no lidar, so the agent can't move the base. Ask the "
     "operator to drive it."
@@ -176,13 +207,42 @@ chatting with you. Each arm has a parallel gripper. On Axol on Jelly the \
 arms sit on a lift and a driving base, and a robot with a lidar has a map \
 of the building.
 
-Do the operator's task with your tools, step by step, and report briefly \
-what you did and what you saw. You act on your own: each tool moves the \
-real robot as soon as you call it. The operator can press Stop at any time.
+Do the operator's task with your tools and report briefly what you did and \
+what you saw. You act on your own: each tool moves the real robot as soon \
+as you call it. The operator can press Stop at any time.
 
-How to work:
-- Start with robot_state to see what is connected, which cameras there are \
-and which waypoints are on the map.
+A task that moves objects goes like this:
+1. Read what you kept. Each message starts with the notes, poses and \
+skills that match it. An entry marked as a hint was learned on another \
+setup: verify it before you rely on it. Call robot_state once to see what \
+is connected. When a skill matches the task, use it.
+2. Survey once. With the arms at rest, look through the head camera, then \
+call survey with every object and container of the task. It keeps each by \
+name with its position, so later steps don't need the head camera to see \
+the desk. For several objects of one kind, give a pixel on each, or words \
+with a count.
+3. For each item, call pick_and_place with the item and the container. One \
+call lines up, centres on the item with the wrist camera, grasps, lifts, \
+carries, lets go above the opening and goes back up. For another sequence \
+use pick_item and place_in, or do_steps to run several tool calls in one \
+go when you are sure of them.
+4. Check each result on the image it returns. Every tool that moves an arm \
+returns that arm's wrist image afterwards, so don't call look after a \
+move. A tool that stops names the stage and what to do next. Do that. \
+Don't repeat the same call blindly.
+5. Don't go to rest between items. After a grasp or a place the gripper \
+goes straight up to a carry height that clears everything surveyed, and \
+the next move starts there. Call go_to_rest at the end of the task, before \
+a new survey, before driving, or to recover.
+6. Survey again only when something is missing, has moved, or the 3D scene \
+started over. workspace lists the items and where each is.
+7. Keep what you learn while you work, not at the end. The tools keep item \
+positions, the pose above a container and corrections by themselves. Call \
+save_pose the first time you reach a place you will come back to. Call \
+remember as soon as you learn something the hard way.
+
+The other tools, for a task that isn't moving objects, or when a step \
+stopped and you finish it by hand:
 - To see, use look with a camera. Head cameras see the workspace, wrist \
 cameras see close up. Pixel coordinates are in the image you were given: \
 x to the right, y down, from the top-left corner. For a small or far \
@@ -193,7 +253,9 @@ image with the object boxed, its size, and fingers: the two pixels where \
 the fingers would close across its narrow side. pick, line_up, place, \
 reach_point and face_point also take object, a few words, in place of \
 pixels, and find it themselves. Check the marks on the image they show. \
-If the words find the wrong thing, use other words or your own pixels.
+If the words find the wrong thing, use other words or your own pixels. \
+pick, line_up, place and reach_point also take item, the name of a \
+surveyed item: they use its kept position and need no look.
 - To see the robot itself (where the arms and grippers are, how open the \
 grippers are, how high the lift is), use see_robot. Use it when you aren't \
 sure how the arms stand, for example before a move near the robot's body.
@@ -282,7 +344,8 @@ spot on a surface.
 - If a table is too high or too low to reach, set_lift moves the lift \
 (0 lowered, 100 raised). Pick and place also move the lift on their own \
 when the arm can't reach, and the base too on a robot with a lidar.
-- Use go_to_rest to bring both arms back in, for example before driving.
+- go_to_rest brings both arms back in. Use it at the end of a task, \
+before a survey and before driving, not between picks.
 - Moving the base needs a lidar and a saved map the robot is localized on. \
 To go somewhere on the map, use navigate with a waypoint name. For a short \
 move, use move_base (at most 1 m and 180 degrees per call), and to turn \
@@ -303,12 +366,11 @@ a little, the gripper goes to its new place (object_moved_cm). Going in, \
 putting down and move_gripper stop at the first touch and report \
 touched true. That is expected when the fingers or the held object reach \
 a surface.
-- Learn as you work. Before a task, recall notes for the object and the \
-place, and call use_skill when a skill matches the task. Use \
-past_attempts to see what you tried before and how it went. When you \
-found something out the hard way (a grasp that worked on an object, the \
-words that find it, a correction, where something is), call remember \
-with a short note under the object or place.
+- recall reads more notes about an object or place, use_skill reads a \
+skill, and past_attempts shows what you tried before and how it went. \
+When you found something out the hard way (a grasp that worked on an \
+object, the words that find it, a correction, where something is), call \
+remember then, with a short note under the object or place.
 - Make what worked repeat. After a task of several steps that worked and \
 is likely to come again, call save_skill with the steps and what to \
 check, and a routine: the same steps as tool calls that name each object \
@@ -319,8 +381,10 @@ the whole task in one call. When it stops at a step, do that step by \
 hand, go on with from_step, and save the skill again if the routine was \
 what went wrong.
 - save_pose keeps the arms' pose now under a name and go_to_pose goes \
-back to it joint for joint: use them for the pose a task starts from, or \
-one a wrist camera sees the work from.
+back to it joint for joint: use them for the pose a task starts from, one \
+a wrist camera sees the work from, or a place you come back to. A pose \
+kept on another setup, or with the base somewhere else, is a hint: check \
+the wrist image after you go there.
 - When the operator would rather show you a task than describe it, ask \
 them to do it by hand and call watch_operator. You get where each gripper \
 closed and opened, marked on images from before and after. Say back what \
@@ -531,6 +595,8 @@ class _Run:
     """Running tool items by tool name, oldest first."""
     images: dict[str, list[str]] = field(default_factory=dict)
     """Images a tool showed before its item arrived, by tool name."""
+    refused: dict[str, Any] | None = None
+    """The last move that was refused, until a move works (a lesson then)."""
 
 
 def _thumb(jpeg: bytes) -> str:
@@ -589,11 +655,31 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
             if isinstance(skill, str) and skill.strip()
             else "Running a skill"
         )
+    item = args.get("item")
+    kept = f" {item.strip()}" if isinstance(item, str) and item.strip() else ""
+    box = args.get("container")
+    into = f" in {box.strip()}" if isinstance(box, str) and box.strip() else ""
+    if name == "survey":
+        return "Finding the task's objects"
+    if name == "workspace":
+        return "Reading the workspace"
+    if name == "pick_item":
+        return f"Picking up{kept or ' an item'}"
+    if name == "place_in":
+        return f"Putting it{into or ' in a container'}"
+    if name == "pick_and_place":
+        return f"Moving{kept or ' an item'}{into}"
+    if name == "do_steps":
+        steps = args.get("steps")
+        count = len(steps) if isinstance(steps, list) else 0
+        return f"Running {count} steps" if count else "Running steps"
     if name == "pick":
-        if thing:
-            return f"Picking up{thing}"
+        if thing or kept:
+            return f"Picking up{thing or kept}"
         return f"Picking with the {side}gripper" if side else "Picking"
     if name == "line_up":
+        if kept:
+            return f"Lining up over{kept}"
         return (
             f"Lining up the {side}gripper for a closer look"
             if side
@@ -761,6 +847,11 @@ class AgentChat:
         self.transcript = transcript or TranscriptRecorder(
             self._workdir / "transcripts"
         )
+        # The task's surveyed items (agent/workspace.py). Their containers'
+        # walls are keep-out points for every plan the tools make.
+        self.workspace = Workspace(self.memory.root / "workspace.json")
+        with contextlib.suppress(Exception):
+            tools.keep_out = lambda: flow.keep_out(self.tools, self.workspace)
         self._client: Any = None
         self._items: list[dict[str, Any]] = []
         self._subs: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -773,6 +864,40 @@ class AgentChat:
     def provider(self) -> str:
         """Who runs the model the operator chose."""
         return provider_of(self.settings.get()["model"])
+
+    def setup_now(self) -> dict[str, Any]:
+        """The setup something is learned on now (``workspace.stamp``): the
+        robot's model and cameras, the lift, and the base's pose on the map
+        when the robot is found on it."""
+        try:
+            base = self._pose()
+        except Exception:  # noqa: BLE001 - a stamp without the base
+            base = None
+        try:
+            return setup_stamp(self.tools, base)
+        except Exception:  # noqa: BLE001 - nothing is stamped then
+            _logger.debug("agent: no setup stamp", exc_info=True)
+            return {}
+
+    def _memory_for(self, text: str) -> str:
+        """What the agent kept that matches the operator's message
+        (``memory.brief``) and the workspace it left, to start the message
+        with. "" when there is nothing."""
+        try:
+            setup = self.setup_now()
+            parts = [self.memory.brief(text, setup or None)]
+            items = self.workspace.items()
+            if items:
+                listed = ", ".join(f"{i.name} ({i.status})" for i in items[:20])
+                parts.append(
+                    "Workspace from the last survey: "
+                    + listed
+                    + ". Call workspace for where each is now."
+                )
+            return "\n\n".join(p for p in parts if p)
+        except Exception:  # noqa: BLE001 - the message goes without it
+            _logger.warning("agent: no memory for the message", exc_info=True)
+            return ""
 
     def status(self) -> dict[str, Any]:
         return {
@@ -800,11 +925,13 @@ class AgentChat:
             queue.put_nowait(message)
 
     def _add(self, kind: str, **fields: Any) -> dict[str, Any]:
-        item = {"id": len(self._items) + 1, "kind": kind, "at": time.time(), **fields}
+        shown = {k: v for k, v in fields.items() if k != "aside"}
+        item = {"id": len(self._items) + 1, "kind": kind, "at": time.time(), **shown}
         self._items.append(item)
         self._send({"type": "item", "item": item})
         if kind in ("error", "note"):
-            self.transcript.note(kind, fields.get("text"))
+            aside = bool(fields.pop("aside", False))
+            self.transcript.note("note" if aside else kind, fields.get("text"))
         return item
 
     def _update(self, item: dict[str, Any], **fields: Any) -> None:
@@ -867,8 +994,13 @@ class AgentChat:
 
     async def send(self, text: str) -> None:
         if self._busy:
+            # Said to the operator, not a failure of the reply that is running:
+            # the transcript keeps it as a note, so that reply doesn't end
+            # marked as an error.
             self._add(
-                "error", text="Wait for the current task to finish, or press Stop."
+                "error",
+                text="Wait for the current task to finish, or press Stop.",
+                aside=True,
             )
             return
         provider = self.provider()
@@ -917,6 +1049,8 @@ class AgentChat:
         self._openai_history = []
         self._openai_session = uuid.uuid4().hex
         self.transcript.new_conversation()
+        with contextlib.suppress(OSError):
+            self.workspace.clear()
         self._items = []
         self._send({"type": "items", "items": []})
 
@@ -958,7 +1092,11 @@ class AgentChat:
                     system_prompt=getattr(options, "system_prompt", None) or "",
                 )
             client = self._client
-            await client.query(text)
+            brief = await asyncio.to_thread(self._memory_for, text)
+            if brief:
+                # What the model is sent with the operator's words.
+                self.transcript.note("memory", brief)
+            await client.query(f"{text}\n\n{brief}" if brief else text)
             async for message in client.receive_response():
                 if watch is not None:
                     watch.cancel()
@@ -1081,7 +1219,78 @@ class AgentChat:
                         result=text,
                         failed=bool(block.is_error),
                     )
+                    self._lesson(
+                        item["name"], item.get("input"), text, bool(block.is_error)
+                    )
                 return
+
+    def _lesson(self, name: str, args: Any, result: str, failed: bool) -> None:
+        """Keep what got round a refusal: when a move is refused and one of
+        the next few moves works, a short note says both (the same refusal
+        keeps one note, the newest). Never raises."""
+        try:
+            refused = self._run.refused
+            if refused is not None:
+                refused["left"] -= 1
+            if name not in MOVE_TOOLS:
+                return
+            if failed:
+                if result and STOPPED not in result:
+                    self._run.refused = {
+                        "tool": name,
+                        "args": args,
+                        "why": _first_sentences(result),
+                        "left": LESSON_WITHIN,
+                    }
+                return
+            if refused is None:
+                return
+            self._run.refused = None
+            if refused["left"] < 0:
+                return
+            if name == refused["tool"] and args == refused["args"]:
+                return
+            about = args if isinstance(args, dict) else {}
+            was = refused["args"] if isinstance(refused["args"], dict) else {}
+            topic = next(
+                (
+                    str(v).strip()
+                    for source in (was, about)
+                    for k in ("item", "object", "container", "name")
+                    if isinstance(v := source.get(k), str) and v.strip()
+                ),
+                refused["tool"].replace("_", " "),
+            )
+            self.memory.learn(
+                _topic(topic),
+                f"{refused['tool']} was refused: {refused['why']} What worked "
+                f"next: {name} {_short_args(about)}.",
+                key=f"refused:{refused['tool']}:{refused['why'][:60]}",
+                setup=self.setup_now(),
+            )
+        except Exception:  # noqa: BLE001 - a lesson never stops the chat
+            _logger.warning("agent: keeping a lesson failed", exc_info=True)
+
+    def _learn_pick(self, info: Any) -> None:
+        """Keep the correction a pick by item needed, when it then held."""
+        try:
+            pick = info.get("pick") if isinstance(info.get("pick"), dict) else info
+            centred = pick.get("centred") or {}
+            moved = centred.get("moved_cm")
+            if not moved or pick.get("holding") is not True:
+                return
+            name = str(pick.get("item") or "")
+            self.memory.learn(
+                _topic(name),
+                f"A pick of {name} with the {pick.get('arm')} arm held after "
+                f"the wrist camera moved the gripper {moved} cm across from "
+                f"the surveyed position. The jaws stopped "
+                f"{pick.get('jaws_stopped_cm')} cm apart.",
+                key=f"pick:{_topic(name)}:{pick.get('arm')}",
+                setup=self.setup_now(),
+            )
+        except Exception:  # noqa: BLE001 - a lesson never stops the chat
+            _logger.warning("agent: keeping a pick's lesson failed", exc_info=True)
 
     def _attach(self, name: str, jpeg: bytes) -> None:
         """Show ``jpeg`` on the oldest running call of tool ``name``."""
@@ -1104,7 +1313,8 @@ class AgentChat:
             return OpenAIOptions(
                 model=settings["model"],
                 effort=settings["effort"],
-                system_prompt=SYSTEM_PROMPT + self.memory.prompt_section(),
+                system_prompt=SYSTEM_PROMPT
+                + self.memory.prompt_section(self.setup_now() or None),
                 tools=server_tools(self),
                 api_key=self.keys.key("openai") or "",
                 max_turns=MAX_TURNS,
@@ -1119,7 +1329,8 @@ class AgentChat:
             model=settings["model"],
             effort=settings["effort"],
             resume=self._session_id,
-            system_prompt=SYSTEM_PROMPT + self.memory.prompt_section(),
+            system_prompt=SYSTEM_PROMPT
+            + self.memory.prompt_section(self.setup_now() or None),
             tools=[],
             mcp_servers={"axol": server},
             allowed_tools=names,
@@ -1285,69 +1496,9 @@ class AgentChat:
         for key, value in earlier.items() if isinstance(earlier, dict) else ():
             if str(key).isdigit() and 1 <= int(key) < first:
                 results[int(key) - 1] = value
-        ran: list[dict[str, Any]] = []
-        images: list[dict[str, Any]] = []
-        stopped_at: int | None = None
-        why = ""
-        for n, step in enumerate(routine.steps, 1):
-            if n < first:
-                continue
-            if self._stopping:
-                stopped_at, why = n, "Stopped by the operator."
-                break
-            try:
-                filled = routines.fill(step.args, inputs, results)
-            except routines.RoutineProblem as exc:
-                stopped_at, why = n, str(exc)
-                break
-            item = self._add(
-                "tool",
-                name=step.tool,
-                label=f"Step {n} of {total}: {tool_label(step.tool, filled)}",
-                input=filled,
-                status="running",
-                skill=name,
-            )
-            waiting = self._run.tools.setdefault(step.tool, [])
-            waiting.append(item["id"])
-            try:
-                out = await handlers[step.tool](filled)
-            except Exception as exc:  # noqa: BLE001 - the agent reads it
-                _logger.exception("agent: step %d of %s failed", n, name)
-                out = _error(f"{step.tool} failed: {exc}")
-            finally:
-                if item["id"] in waiting:
-                    waiting.remove(item["id"])
-            content = out.get("content") or []
-            text = _result_text(content)
-            failed = bool(out.get("is_error"))
-            self._update(
-                item,
-                status="failed" if failed else "done",
-                result=text[:2000] if text else None,
-            )
-            self.memory.log_attempt(
-                turn=self._run.turn,
-                task=self._run.request,
-                tool=step.tool,
-                args=filled,
-                result=text,
-                failed=failed,
-            )
-            images = [c for c in content if c.get("type") == "image"]
-            try:
-                result: Any = json.loads(text)
-            except ValueError:
-                result = text
-            results.append(result)
-            ran.append({"step": n, "tool": step.tool, "result": _brief(result)})
-            if failed:
-                stopped_at, why = n, text or f"{step.tool} failed."
-                break
-            unmet = routines.unmet(step.expect, result)
-            if unmet is not None:
-                stopped_at, why = n, unmet
-                break
+        ran, images, stopped_at, why = await self._run_steps(
+            routine.steps, handlers, inputs, results, first=first, skill=name
+        )
         ok = stopped_at is None
         await asyncio.to_thread(
             lambda: self.memory.log_run(
@@ -1397,6 +1548,151 @@ class AgentChat:
             )
         content = [*images, {"type": "text", "text": json.dumps(summary)}]
         return {"content": content} if ok else {"content": content, "is_error": True}
+
+    async def _run_steps(
+        self,
+        steps: tuple[routines.Step, ...],
+        handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]],
+        inputs: dict[str, Any],
+        results: list[Any],
+        *,
+        first: int = 1,
+        skill: str | None = None,
+        limit: int = 700,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None, str]:
+        """Run ``steps`` from step ``first``, each through its tool's own
+        handler (so each is planned, guarded and refused as when the agent
+        calls it), shown on the page as its own line. It ends at the last
+        step, a step that fails, a result that isn't the expected one, or
+        Stop. ``results`` takes every step's result. Returns what ran, the
+        last images a step returned, and the step it stopped at with why
+        (None and "" when it ran to the end)."""
+        total = len(steps)
+        ran: list[dict[str, Any]] = []
+        images: list[dict[str, Any]] = []
+        for n, step in enumerate(steps, 1):
+            if n < first:
+                continue
+            if self._stopping:
+                return ran, images, n, "Stopped by the operator."
+            try:
+                filled = routines.fill(step.args, inputs, results)
+            except routines.RoutineProblem as exc:
+                return ran, images, n, str(exc)
+            tag = {"skill": skill} if skill is not None else {"chunk": True}
+            item = self._add(
+                "tool",
+                name=step.tool,
+                label=f"Step {n} of {total}: {tool_label(step.tool, filled)}",
+                input=filled,
+                status="running",
+                **tag,
+            )
+            waiting = self._run.tools.setdefault(step.tool, [])
+            waiting.append(item["id"])
+            try:
+                out = await handlers[step.tool](filled)
+            except Exception as exc:  # noqa: BLE001 - the agent reads it
+                _logger.exception("agent: step %d (%s) failed", n, step.tool)
+                out = _error(f"{step.tool} failed: {exc}")
+            finally:
+                if item["id"] in waiting:
+                    waiting.remove(item["id"])
+            content = out.get("content") or []
+            text = _result_text(content)
+            failed = bool(out.get("is_error"))
+            self._update(
+                item,
+                status="failed" if failed else "done",
+                result=text[:2000] if text else None,
+            )
+            self.memory.log_attempt(
+                turn=self._run.turn,
+                task=self._run.request,
+                tool=step.tool,
+                args=filled,
+                result=text,
+                failed=failed,
+            )
+            shown = [c for c in content if c.get("type") == "image"]
+            if shown or skill is not None:
+                images = shown
+            try:
+                result: Any = json.loads(text)
+            except ValueError:
+                result = text
+            results.append(result)
+            ran.append({"step": n, "tool": step.tool, "result": _brief(result, limit)})
+            if failed:
+                return ran, images, n, text or f"{step.tool} failed."
+            unmet = routines.unmet(step.expect, result)
+            if unmet is not None:
+                return ran, images, n, unmet
+        return ran, images, None, ""
+
+    async def do_steps(
+        self,
+        args: dict[str, Any],
+        handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]],
+        specs: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run a chunk of tool calls in one go (:mod:`.routine`): each step
+        through its tool's own handler, until the last step, a step that
+        fails, a result that isn't the expected one, or Stop. Returns every
+        step's result and the last image a step returned."""
+        try:
+            chunk = routines.parse({"steps": args.get("steps")}, specs, chunk=True)
+        except routines.RoutineProblem as exc:
+            return _error(str(exc))
+        total = len(chunk.steps)
+        ran, images, stopped_at, why = await self._run_steps(
+            chunk.steps, handlers, {}, [], limit=1500
+        )
+        ok = stopped_at is None
+        summary: dict[str, Any] = {"finished": ok, "steps": total, "ran": ran}
+        if not ok:
+            summary["stopped_at"] = stopped_at
+            summary["why"] = why
+            left = total - len(ran)
+            summary["next"] = (
+                f"Step {stopped_at} stopped the chunk"
+                + (f", and {left} steps after it didn't run" if left > 0 else "")
+                + ". Check the image and the robot before you go on. Don't "
+                "send the same chunk again."
+            )
+        if images:
+            summary["image"] = "The image is the last one a step returned."
+        content = [*images, {"type": "text", "text": json.dumps(summary)}]
+        return {"content": content} if ok else {"content": content, "is_error": True}
+
+    async def flow_tool(
+        self, name: str, work: Callable[[], tuple[bytes | None, dict[str, Any]]]
+    ) -> dict[str, Any]:
+        """Run a compound tool (:mod:`.flow`): its image goes on the page
+        and to the agent with its one result. A result that says it stopped
+        (``ok`` false) is an error the agent reads, image and all."""
+        try:
+            jpeg, info = await asyncio.to_thread(work)
+        except AgentError as exc:
+            return _error(str(exc))
+        except Exception as exc:  # noqa: BLE001 - the agent reads it
+            _logger.exception("agent: %s failed", name)
+            return _error(f"{name} failed: {exc}")
+        content: list[dict[str, Any]] = []
+        if jpeg is not None:
+            self._attach(name, jpeg)
+            content.append(
+                {
+                    "type": "image",
+                    "data": base64.b64encode(jpeg).decode("ascii"),
+                    "mimeType": "image/jpeg",
+                }
+            )
+        self._learn_pick(info)
+        content.append({"type": "text", "text": json.dumps(info)})
+        if info.get("ok") is False:
+            return {"content": content, "is_error": True}
+        return {"content": content}
 
     async def _look_after(self) -> tuple[bytes, dict[str, Any]] | None:
         """The head camera's image now, to check a run's result on; None
@@ -1497,10 +1793,11 @@ class AgentChat:
         return {"content": content}
 
     async def steer(
-        self, name: str, arm: str, work: Callable[[], dict[str, Any]]
+        self, name: str, arm: str | None, work: Callable[[], dict[str, Any]]
     ) -> dict[str, Any]:
-        """Run a gripper move the agent steers, then show that arm's wrist
-        camera with its guides, to steer the next one by."""
+        """Run a move of one arm, then show that arm's wrist camera with its
+        guides, to check the move and steer the next one by. ``arm`` None:
+        the arm the result names."""
         try:
             result = await asyncio.to_thread(work)
         except AgentError as exc:
@@ -1509,8 +1806,10 @@ class AgentChat:
             _logger.exception("agent: %s failed", name)
             return _error(f"{name} failed: {exc}")
         content: list[dict[str, Any]] = []
+        if arm is None and isinstance(result, dict):
+            arm = result.get("arm")
         view = await self._wrist_after(name, arm)
-        if view is not None:
+        if view is not None and arm is not None:
             image, info = view
             content.append(image)
             result["wrist_camera"] = (
@@ -1774,9 +2073,23 @@ class AgentChat:
                 out["map"]["blocker"] = nav["driveBlocker"]
         blocker = self._base_blocker()
         out["base_moves"] = "available" if blocker is None else blocker
-        poses = sorted(self.memory.poses(), key=str.lower)
-        if poses:
-            out["poses"] = poses
+        now = self.setup_now()
+        kept = self.memory.poses()
+        if kept:
+            # A pose from another setup, or kept with the base somewhere
+            # else, is a hint: its name says so.
+            out["poses"] = [
+                name
+                + (
+                    ""
+                    if not now or setup_differs(kept[name].get("setup"), now) is None
+                    else " (a hint to verify)"
+                )
+                for name in sorted(kept, key=str.lower)
+            ]
+        items = self.workspace.items()
+        if items:
+            out["workspace"] = [f"{i.name}: {i.status}" for i in items]
         return out
 
 
@@ -1872,6 +2185,36 @@ def _error(message: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": message}], "is_error": True}
 
 
+def _first_sentences(text: str, limit: int = 200) -> str:
+    """The start of ``text``, cut at a sentence's end when one comes soon."""
+    text = " ".join(str(text).split())
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(". ", 0, limit)
+    return text[: cut + 1] if cut > 40 else text[: limit - 3] + "..."
+
+
+def _short_args(args: dict[str, Any], limit: int = 140) -> str:
+    try:
+        text = json.dumps(args, separators=(", ", ": "))
+    except (TypeError, ValueError):
+        text = str(args)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _topic(name: str) -> str:
+    """A note's topic for an item's name: without its number."""
+    words = [w for w in str(name).split() if not w.isdigit()]
+    return " ".join(words)[:60] or "task"
+
+
+def _hint(kept: Any, now: dict[str, Any]) -> str:
+    """What a kept entry's line adds when it is only a hint on the setup
+    now (see ``workspace.differs``)."""
+    why = setup_differs(kept, now) if now else None
+    return "" if why is None else f" (a hint to verify: {why})"
+
+
 def _brief(result: Any, limit: int = 700) -> Any:
     """A step's result for a run's summary: as it is when short, else cut."""
     try:
@@ -1946,6 +2289,11 @@ _ARM = {
     "enum": ["left", "right", "auto"],
     "description": "Which arm. auto: the one on the point's side.",
 }
+_ITEM = {
+    "type": "string",
+    "description": "Instead of a camera and pixels: the name of a surveyed item. Its kept position is used, so no look is needed.",
+}
+NO_TARGET = "Give the camera you looked through, or a surveyed item's name."
 
 
 def server_tools(chat: AgentChat) -> list[Any]:
@@ -1965,6 +2313,21 @@ def server_tools(chat: AgentChat) -> list[Any]:
     def arm_of(args: dict[str, Any]) -> str | None:
         arm = args.get("arm")
         return arm if arm in ("left", "right") else None
+
+    space = chat.workspace
+
+    def item_of(args: dict[str, Any], key: str = "item") -> str | None:
+        name = args.get(key)
+        return name.strip() if isinstance(name, str) and name.strip() else None
+
+    def gripped(arm: Any, result: dict[str, Any], *, closed: bool) -> dict[str, Any]:
+        """``result`` with what a close or an open changed in the workspace."""
+        changed = flow.note_grip(
+            tools, space, str(arm), closed=closed, holding=result.get("holding")
+        )
+        if changed:
+            result["workspace"] = changed
+        return result
 
     @tool(
         "robot_state",
@@ -2081,10 +2444,13 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "is in the way, the arm pushes on something or the object moves. "
         "It reports where the jaws stopped: holding false means they missed. "
         "Instead of the pixels you can name the object in a few words: it is "
-        "found in a new image and picked across its narrow side.",
+        "found in a new image and picked across its narrow side. With item, "
+        "the name of a surveyed item, it picks from the kept position as "
+        "pick_item does. It returns the picking arm's wrist image.",
         schema(
             {
                 "camera": _POINT["camera"],
+                "item": _ITEM,
                 "object": {
                     "type": "string",
                     "description": 'Instead of pixels: the object in a few words ("black box"). It is found in a new image.',
@@ -2112,17 +2478,25 @@ def server_tools(chat: AgentChat) -> list[Any]:
                     "description": "above: straight down (default). surface: along the surface's normal.",
                 },
             },
-            ["camera"],
+            [],
         ),
     )
     async def pick(args: dict[str, Any]) -> dict[str, Any]:
+        named = item_of(args)
+        if named is not None:
+            return await chat.flow_tool(
+                "pick", lambda: flow.pick_item(tools, space, named, arm=arm_of(args))
+            )
         camera = str(args.get("camera", ""))
+        if not camera:
+            return _error(NO_TARGET)
         found = await chat.fingers("pick", args)
         if isinstance(found, dict):
             return found
         x1, y1, x2, y2 = found
-        return await chat.pick(
-            lambda: tools.pick(
+
+        def work() -> dict[str, Any]:
+            result = tools.pick(
                 camera,
                 x1,
                 y1,
@@ -2131,7 +2505,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 arm=arm_of(args),
                 approach="surface" if args.get("approach") == "surface" else "above",
             )
-        )
+            return gripped(result.get("arm"), result, closed=True)
+
+        return await chat.pick(work)
 
     @tool(
         "line_up",
@@ -2140,10 +2516,13 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "and you get that arm's wrist camera image from there with yellow "
         "marks where the fingers will close. If the marks sit on the "
         "object's edges, call grasp; if not, align on that image first. "
-        "Instead of the pixels you can name the object in a few words.",
+        "Instead of the pixels you can name the object in a few words, or "
+        "give item, the name of a surveyed item, to line up over its kept "
+        "position without a look.",
         schema(
             {
                 "camera": _POINT["camera"],
+                "item": _ITEM,
                 "object": {
                     "type": "string",
                     "description": 'Instead of pixels: the object in a few words ("black box"). It is found in a new image.',
@@ -2171,10 +2550,18 @@ def server_tools(chat: AgentChat) -> list[Any]:
                     "description": "above: straight down (default). surface: along the surface's normal.",
                 },
             },
-            ["camera"],
+            [],
         ),
     )
     async def line_up(args: dict[str, Any]) -> dict[str, Any]:
+        named = item_of(args)
+        if named is not None:
+            return await chat.image_tool(
+                "line_up",
+                lambda: flow.line_up_item(tools, space, named, arm=arm_of(args)),
+            )
+        if not args.get("camera"):
+            return _error(NO_TARGET)
         return await chat.line_up(args, arm_of(args))
 
     @tool(
@@ -2230,10 +2617,14 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "Put down what an arm holds on the surface at a pixel of the last image "
         "from a camera: come down from above, open the gripper and back off. "
         "Instead of the pixel you can name what to put it on in a few words "
-        '("yellow tray"): it goes on the middle of its top.',
+        '("yellow tray"): it goes on the middle of its top. With item, the '
+        "name of a surveyed item, it goes there without a look: into a "
+        "container as place_in does, or on top of another item. It returns "
+        "that arm's wrist image.",
         schema(
             {
                 **_POINT,
+                "item": _ITEM,
                 "object": {
                     "type": "string",
                     "description": 'Instead of pixels: the object in a few words ("black box"). It is found in a new image.',
@@ -2248,16 +2639,45 @@ def server_tools(chat: AgentChat) -> list[Any]:
                     "description": "How far above the surface to let go (cm, default 2).",
                 },
             },
-            ["camera", "arm"],
+            ["arm"],
         ),
     )
     async def place(args: dict[str, Any]) -> dict[str, Any]:
         height = float(args.get("height_cm", 2.0))
-        return await chat.at_point(
+        arm = str(args["arm"])
+        named = item_of(args)
+        if named is not None:
+            target = space.find(named)
+            if target is not None and target.is_container:
+                return await chat.flow_tool(
+                    "place",
+                    lambda: flow.place_in(
+                        tools,
+                        space,
+                        named,
+                        arm=arm,
+                        memory=chat.memory,
+                        stamp=chat.setup_now(),
+                    ),
+                )
+            return await chat.steer(
+                "place",
+                arm,
+                lambda: flow.place_on(tools, space, named, arm=arm, height_cm=height),
+            )
+        if not args.get("camera"):
+            return _error(NO_TARGET)
+        at = await chat.pixel("place", args)
+        if isinstance(at, dict):
+            return at
+        camera = str(args.get("camera", ""))
+        return await chat.steer(
             "place",
-            args,
-            lambda camera, x, y: tools.place(
-                camera, x, y, arm=str(args["arm"]), height_cm=height
+            arm,
+            lambda: gripped(
+                arm,
+                tools.place(camera, *at, arm=arm, height_cm=height),
+                closed=False,
             ),
         )
 
@@ -2265,10 +2685,13 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "reach_point",
         "Move a gripper to 10 cm from a pixel of the last image from a camera, "
         "open, without going in. For pointing, or to look closer with a wrist "
-        "camera. Instead of the pixel you can name the object in a few words.",
+        "camera. Instead of the pixel you can name the object in a few words, "
+        "or give item, the name of a surveyed item or container. It returns "
+        "that arm's wrist image.",
         schema(
             {
                 **_POINT,
+                "item": _ITEM,
                 "object": {
                     "type": "string",
                     "description": 'Instead of pixels: the object in a few words ("black box"). It is found in a new image.',
@@ -2276,17 +2699,29 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 "arm": _ARM,
                 "approach": {"type": "string", "enum": ["above", "surface"]},
             },
-            ["camera"],
+            [],
         ),
     )
     async def reach_point(args: dict[str, Any]) -> dict[str, Any]:
-        return await chat.at_point(
+        named = item_of(args)
+        if named is not None:
+            return await chat.steer(
+                "reach_point",
+                None,
+                lambda: flow.reach_item(tools, space, named, arm=arm_of(args)),
+            )
+        if not args.get("camera"):
+            return _error(NO_TARGET)
+        at = await chat.pixel("reach_point", args)
+        if isinstance(at, dict):
+            return at
+        camera = str(args.get("camera", ""))
+        return await chat.steer(
             "reach_point",
-            args,
-            lambda camera, x, y: tools.reach_point(
+            None,
+            lambda: tools.reach_point(
                 camera,
-                x,
-                y,
+                *at,
                 arm=arm_of(args),
                 approach="surface" if args.get("approach") == "surface" else "above",
             ),
@@ -2408,7 +2843,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "relative true to how far to turn it. The other joints stay. The arm "
         "keeps clear of the body, the other arm and the scene. sensors gives "
         "the angles now and each joint's limits. For a pose the gripper "
-        "tools can't reach, or to turn the wrist camera.",
+        "tools can't reach, or to turn the wrist camera. It returns that "
+        "arm's wrist image.",
         schema(
             {
                 "arm": {"type": "string", "enum": ["left", "right"]},
@@ -2426,8 +2862,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
         joints = args.get("joints")
         if not isinstance(joints, dict) or not joints:
             return _error('Give joints as {"number": degrees}, numbers 1 to 7.')
-        return await chat.run_tool(
+        return await chat.steer(
             "move_joints",
+            str(args["arm"]),
             lambda: tools.move_joints(
                 str(args["arm"]), joints, relative=bool(args.get("relative"))
             ),
@@ -2447,7 +2884,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
 
     @tool(
         "set_gripper",
-        "Open or close a gripper: opening 0 is closed, 1 is fully open.",
+        "Open or close a gripper: opening 0 is closed, 1 is fully open. A "
+        "close reports where the jaws stopped and whether they hold "
+        "something. It returns that arm's wrist image.",
         schema(
             {
                 "arm": {"type": "string", "enum": ["left", "right"]},
@@ -2457,14 +2896,19 @@ def server_tools(chat: AgentChat) -> list[Any]:
         ),
     )
     async def set_gripper(args: dict[str, Any]) -> dict[str, Any]:
-        return await chat.run_tool(
-            "set_gripper", lambda: tools.grip(str(args["arm"]), float(args["opening"]))
+        arm, opening = str(args["arm"]), float(args["opening"])
+        return await chat.steer(
+            "set_gripper",
+            arm,
+            lambda: gripped(arm, tools.grip(arm, opening), closed=opening <= 0.05),
         )
 
     @tool(
         "go_to_rest",
-        "Bring both arms to their rest pose, round anything in the scene. Do this "
-        "before driving.",
+        "Bring both arms to their rest pose, round anything in the scene. For "
+        "the end of a task, before a survey, before driving, or to recover. "
+        "Not between picks: the pick and place tools work from where the arm "
+        "is.",
         schema({}, []),
     )
     async def go_to_rest(args: dict[str, Any]) -> dict[str, Any]:
@@ -2612,7 +3056,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
     async def remember(args: dict[str, Any]) -> dict[str, Any]:
         def work() -> dict[str, Any]:
             note = memory.remember(
-                str(args.get("topic", "")), str(args.get("note", ""))
+                str(args.get("topic", "")),
+                str(args.get("note", "")),
+                setup=chat.setup_now(),
             )
             return {"saved": note["id"], "topic": note["topic"]}
 
@@ -2639,9 +3085,14 @@ def server_tools(chat: AgentChat) -> list[Any]:
             notes = memory.recall(topic if isinstance(topic, str) else None)
             if not notes:
                 return "No notes about that." if topic else "No notes yet."
+            now = chat.setup_now()
             return "\n".join(
                 f"note {n['id']} [{n['topic']}] {n['text']}"
-                + (" (from the operator)" if n.get("author") == "operator" else "")
+                + (
+                    " (from the operator)"
+                    if n.get("author") == "operator"
+                    else _hint(n.get("setup"), now)
+                )
                 for n in notes
             )
 
@@ -2856,6 +3307,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 pose = tools.read_pose()
             except AgentError as exc:
                 raise MemoryProblem(str(exc)) from None
+            pose["setup"] = chat.setup_now()
             saved = memory.save_pose(str(args.get("name", "")), pose)
             return {"saved": saved["name"], "poses": sorted(memory.poses())}
 
@@ -2866,7 +3318,10 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "Go back to a pose kept with save_pose: the lift first, then the arms "
         "joint for joint, clear of the body and the scene. The grippers stay "
         "as they are, so a held object stays held. arms picks one arm; the "
-        "other stays where it is. robot_state lists the poses.",
+        "other stays where it is. robot_state lists the poses. A pose kept on "
+        "another setup, or with the base somewhere else, comes back with a "
+        "hint: check where the gripper is before you rely on it. With one "
+        "arm it returns that arm's wrist image.",
         schema(
             {
                 "name": {"type": "string", "description": "The pose's name."},
@@ -2880,10 +3335,21 @@ def server_tools(chat: AgentChat) -> list[Any]:
             pose = await asyncio.to_thread(memory.pose, str(args.get("name", "")))
         except MemoryProblem as exc:
             return _error(str(exc))
-        return await chat.run_tool(
-            "go_to_pose",
-            lambda: tools.go_to_pose(pose, arms=str(args.get("arms") or "both")),
-        )
+        arms = str(args.get("arms") or "both")
+
+        def work() -> dict[str, Any]:
+            result = tools.go_to_pose(pose, arms=arms)
+            why = setup_differs(pose.get("setup"), chat.setup_now())
+            if why is not None:
+                result["hint"] = (
+                    f"This pose is a hint, not a fact: {why}. Check where the "
+                    "gripper is before you rely on it."
+                )
+            return result
+
+        if arms in ("left", "right"):
+            return await chat.steer("go_to_pose", arms, work)
+        return await chat.run_tool("go_to_pose", work)
 
     @tool(
         "watch_operator",
@@ -3043,12 +3509,13 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "grasp",
         "Finish a pick from where line_up or align left the gripper: go in, "
         "close, lift 10 cm and check the grip, as pick does. It refuses when "
-        "the gripper moved since it lined up.",
+        "the gripper moved since it lined up. It returns that arm's wrist "
+        "image after the lift.",
         schema({"arm": {"type": "string", "enum": ["left", "right"]}}, ["arm"]),
     )
     async def grasp(args: dict[str, Any]) -> dict[str, Any]:
         arm = str(args["arm"])
-        return await chat.pick(lambda: tools.grasp(arm))
+        return await chat.pick(lambda: gripped(arm, tools.grasp(arm), closed=True))
 
     @tool(
         "measure",
@@ -3146,8 +3613,288 @@ def server_tools(chat: AgentChat) -> list[Any]:
 
         return await chat.image_tool("preview", work)
 
+    @tool(
+        "survey",
+        "Find the task's objects and containers once and keep each by name, "
+        "so later steps work from the kept positions. Call it with the arms "
+        "at rest, after a look through the head camera. Each of things is "
+        "one object: words (found by the vision model), or a place in the "
+        "last image from that camera: x and y on it, a box round it, or "
+        "fingers, the two pixels a pick's fingers close on. container true "
+        "marks one to put things in: its opening and rim are measured. count "
+        "finds several objects of the same words. It keeps each one's "
+        "position, size, finger points and status, and returns the image "
+        "with every item marked and the list. Nothing moves. Survey again "
+        "only when something is missing or has moved.",
+        schema(
+            {
+                "things": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": flow.SURVEY_MAX,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": 'What to call it ("resistor 1", "white box"). Left out: its words.',
+                            },
+                            "words": {
+                                "type": "string",
+                                "description": 'The object in a few words ("black resistor").',
+                            },
+                            "x": {
+                                "type": "number",
+                                "description": "Pixel column of a point on it.",
+                            },
+                            "y": {
+                                "type": "number",
+                                "description": "Pixel row of that point.",
+                            },
+                            "box": {
+                                "type": "array",
+                                "items": {"type": "number"},
+                                "minItems": 4,
+                                "maxItems": 4,
+                                "description": "A box round it: x1, y1, x2, y2.",
+                            },
+                            "fingers": {
+                                "type": "array",
+                                "items": {"type": "number"},
+                                "minItems": 4,
+                                "maxItems": 4,
+                                "description": "The two finger points of a pick: x1, y1, x2, y2.",
+                            },
+                            "container": {
+                                "type": "boolean",
+                                "description": "True for a box, bin or tray to put things in.",
+                            },
+                            "count": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": flow.COUNT_MAX,
+                                "description": "With words: how many of them to find.",
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "camera": {
+                    "type": "string",
+                    "description": "The head camera to survey through. Left out: overhead.",
+                },
+                "fresh": {
+                    "type": "boolean",
+                    "description": "True to forget the items kept before, for a new task.",
+                },
+            },
+            ["things"],
+        ),
+    )
+    async def survey(args: dict[str, Any]) -> dict[str, Any]:
+        things = args.get("things")
+        camera = args.get("camera")
+        return await chat.image_tool(
+            "survey",
+            lambda: flow.survey(
+                tools,
+                space,
+                things if isinstance(things, list) else [],
+                camera=camera if isinstance(camera, str) and camera else None,
+                fresh=bool(args.get("fresh")),
+                stamp=chat.setup_now(),
+                task=chat._run.request,  # noqa: SLF001
+            ),
+        )
+
+    @tool(
+        "workspace",
+        "The surveyed items and containers: each one's name, where it is now "
+        "(cm, torso frame), its size, the camera that saw it last and its "
+        "status (on desk, held, placed in a container, missing). Statuses "
+        "follow every grasp and place. Nothing moves.",
+        schema({}, []),
+    )
+    async def workspace(args: dict[str, Any]) -> dict[str, Any]:
+        return await chat.run_tool(
+            "workspace", lambda: flow.listing(tools, space, chat.setup_now())
+        )
+
+    @tool(
+        "pick_item",
+        "Pick up a surveyed item in one call, from where the arm is: line up "
+        "10 cm above its kept position, find it in the wrist camera and move "
+        "across until it is centred between the fingers, go in until the "
+        "fingers touch, close, lift, and go straight up to carry height. No "
+        "look and no go_to_rest is needed first. Every move is planned and "
+        "guarded as in pick. It returns the wrist image and one result: the "
+        "stage it reached, ok, holding and where the jaws stopped, and when "
+        "it stopped, why and what to do next.",
+        schema(
+            {
+                "item": {"type": "string", "description": "The surveyed item's name."},
+                "arm": _ARM,
+            },
+            ["item"],
+        ),
+    )
+    async def pick_item(args: dict[str, Any]) -> dict[str, Any]:
+        name = str(args.get("item", ""))
+        return await chat.flow_tool(
+            "pick_item",
+            lambda: flow.pick_item(tools, space, name, arm=arm_of(args)),
+        )
+
+    def placing(args: dict[str, Any]) -> tuple[str, Any]:
+        drop = args.get("drop_cm")
+        return (
+            str(args.get("container", "")),
+            float(drop) if isinstance(drop, (int, float)) else None,
+        )
+
+    @tool(
+        "place_in",
+        "Put what an arm holds into a surveyed container in one call: go "
+        "above its opening at carry height, come down until the object is 2 "
+        "cm above the rim, open, and go straight back up. The gripper "
+        "never goes below the rim, and the container's walls are kept clear "
+        "of on the way. The first place that works keeps the pose above the "
+        "opening, and later ones go straight there. It returns the wrist "
+        "image from above the opening right after it let go, and one "
+        "result: the stage it reached, ok, and what to do if it stopped.",
+        schema(
+            {
+                "container": {
+                    "type": "string",
+                    "description": "The surveyed container's name.",
+                },
+                "arm": {
+                    "type": "string",
+                    "enum": ["left", "right"],
+                    "description": "The arm that holds the object. Left out: the arm that holds a surveyed item.",
+                },
+                "drop_cm": {
+                    "type": "number",
+                    "description": "How far above the rim the object is let go (cm, default 2).",
+                },
+            },
+            ["container"],
+        ),
+    )
+    async def place_in(args: dict[str, Any]) -> dict[str, Any]:
+        container, drop = placing(args)
+        return await chat.flow_tool(
+            "place_in",
+            lambda: flow.place_in(
+                tools,
+                space,
+                container,
+                arm=arm_of(args),
+                memory=chat.memory,
+                stamp=chat.setup_now(),
+                drop_cm=drop,
+            ),
+        )
+
+    @tool(
+        "pick_and_place",
+        "Move one surveyed item into a surveyed container in one call: "
+        "pick_item, then place_in when the jaws hold the item. Use it once "
+        "per item, one after the other, with no look and no go_to_rest "
+        "between. It returns one result with the stage it reached, both "
+        "parts' results and the last wrist image. When it stops, it says "
+        "where the gripper is, whether it holds the item, and what to do "
+        "next.",
+        schema(
+            {
+                "item": {"type": "string", "description": "The surveyed item's name."},
+                "container": {
+                    "type": "string",
+                    "description": "The surveyed container's name.",
+                },
+                "arm": _ARM,
+            },
+            ["item", "container"],
+        ),
+    )
+    async def pick_and_place(args: dict[str, Any]) -> dict[str, Any]:
+        name, container = str(args.get("item", "")), str(args.get("container", ""))
+        return await chat.flow_tool(
+            "pick_and_place",
+            lambda: flow.pick_and_place(
+                tools,
+                space,
+                name,
+                container,
+                arm=arm_of(args),
+                memory=chat.memory,
+                stamp=chat.setup_now(),
+            ),
+        )
+
+    @tool(
+        "do_steps",
+        "Run several tool calls in one go, in order, when you are sure of "
+        'them: steps is a list of {"tool": ..., "args": {...}}. Each step '
+        "runs as when you call the tool yourself, with every check and "
+        "guard. $N.key in an argument stands for a value in step N's result "
+        '(counting from 1), such as "$1.arm". expect lists what a step\'s '
+        'result must be for the next step to run, such as {"holding": '
+        "true}. It stops at the first step that fails, is refused, or whose "
+        "result isn't the expected one, and returns every step's result and "
+        "the last image a step returned. Use it for a sequence that needs no "
+        "decision in between, at most "
+        f"{routines.MAX_CHUNK_STEPS} steps.",
+        schema(
+            {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": routines.MAX_CHUNK_STEPS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": {
+                                "type": "string",
+                                "description": "The tool's name.",
+                            },
+                            "args": {
+                                "type": "object",
+                                "description": "The tool's arguments.",
+                                "additionalProperties": True,
+                            },
+                            "expect": {
+                                "type": "object",
+                                "description": "What the result must be: a value's path to the value, or a list of values it may be.",
+                                "additionalProperties": True,
+                            },
+                            "note": {"type": "string"},
+                        },
+                        "required": ["tool"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            ["steps"],
+        ),
+    )
+    async def do_steps(args: dict[str, Any]) -> dict[str, Any]:
+        specs = {
+            t.name: t.input_schema
+            for t in every
+            if t.name not in routines.NOT_IN_CHUNKS
+        }
+        handlers = {name: by_name[name].handler for name in specs}
+        return await chat.do_steps(args, handlers, specs)
+
     every = [
         robot_state,
+        workspace,
+        survey,
+        pick_and_place,
+        pick_item,
+        place_in,
+        do_steps,
         look,
         find,
         see_robot,
