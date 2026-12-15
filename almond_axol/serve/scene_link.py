@@ -183,6 +183,20 @@ same ``T_torso_scene`` as picks, so a picked point and the obstacles line
 up), as :class:`~almond_axol.kinematics.arm_ik.Obstacles`. They come from
 the coarse cells the hub holds (the shown, confirmed cells at 2 cm), and the
 snapshot is reused until the scene or the torso pose changes.
+
+``obstacles(under_arm=True)`` also says which of those points are things in
+the room for certain (``Obstacles.solid``: the worker saw them with the robot
+away from them), so a plan that starts with the arm over or inside something
+keeps clear of it on the way out instead of dropping it as the arm's own
+outline. The worker keeps such cells while the arm hides them
+(:mod:`almond_axol.scene.worker`).
+
+:meth:`SceneHub.support_problem` answers whether the scene holds the surface
+around a point the overhead camera sees (the robot agent asks before a pick).
+It compares the two column by column, so a table the scene holds several
+cells thick still counts. Where the scene holds nothing yet, the hub takes
+the surface from the camera's newest depth and plans with it
+(:data:`LIVE_PATCH_S`).
 """
 
 from __future__ import annotations
@@ -234,6 +248,27 @@ LIDAR_CHECK_S = 5.0
 # Arm planning keeps clear of the scene's cells this close to the torso (m):
 # past both arms' reach.
 OBSTACLE_RANGE_M = 1.5
+# The surface around a pick (SceneHub.support_problem): the ring of points
+# looked at, from this far outside the object (m) and this wide (m), from
+# this far below its top to this far above it (m).
+SUPPORT_CLEAR_M = 0.02
+SUPPORT_RING_M = 0.12
+SUPPORT_BAND_M = (-0.25, 0.03)
+# The scene holds the surface the overhead camera sees when a cell lies
+# within this of it (m, each way) ...
+SUPPORT_AGREE_M = 0.03
+# ... under this share of the 2 cm columns the camera sees there, of at
+# least this many.
+SUPPORT_SHARE = 0.7
+SUPPORT_MIN_COLUMNS = 10
+# The overhead camera's depth image stands in for cells the scene lacks
+# when it is at most this old (s) ...
+LIVE_DEPTH_FRESH_S = 2.0
+# ... and its points stay obstacles this long (s): fusion confirms a cell
+# in three frames, so the scene has them long before.
+LIVE_PATCH_S = 20.0
+# About this many depth points of the overhead camera are read for it.
+HEAD_POINTS = 150_000
 
 # Byte rate each viewer may use, and the burst it may run ahead.
 # The panel's covers three live point clouds (about 130 KB a frame each) at
@@ -305,6 +340,72 @@ POSE_LOST = (
     "Ask the operator to check the map, then look again."
 )
 RETRY_HINT = "Restart Teleop to try again."
+
+
+def surface_missing(share: float, age_s: float, wait_s: float) -> str:
+    """What the agent is told when the scene lacks the surface under an
+    object and the overhead camera's depth is too old to stand in for it."""
+    seen = f"only {round(share * 100)}% of" if share >= 0.005 else "none of"
+    return (
+        f"The 3D scene shows {seen} the surface around that object, and the "
+        f"overhead camera's newest depth image is {round(age_s)} s old. Wait "
+        f"{max(1, round(wait_s))} seconds with the overhead camera on, then "
+        "look again."
+    )
+
+
+def ring_points(
+    points: np.ndarray, top: np.ndarray, axis: np.ndarray, width: float
+) -> np.ndarray:
+    """The points around an object for :meth:`SceneHub.support_problem`, as
+    ``(n, 3)``: two coordinates across ``axis`` and the height along it, all
+    from ``top`` (m). The ring starts :data:`SUPPORT_CLEAR_M` outside the
+    object's ``width``."""
+    pts = np.asarray(points, np.float64).reshape(-1, 3)
+    if not len(pts):
+        return np.zeros((0, 3))
+    axis = np.asarray(axis, np.float64)
+    axis = axis / (np.linalg.norm(axis) or 1.0)
+    helper = np.array([1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9 else np.array([0, 1.0, 0])
+    e1 = np.cross(axis, helper)
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(axis, e1)
+    rel = pts - np.asarray(top, np.float64)
+    h = rel @ axis
+    a, b = rel @ e1, rel @ e2
+    r = np.hypot(a, b)
+    inner = max(width / 2.0 + SUPPORT_CLEAR_M, 0.03)
+    low, high = SUPPORT_BAND_M
+    near = (r >= inner) & (r <= inner + SUPPORT_RING_M) & (h > low) & (h < high)
+    return np.c_[a[near], b[near], h[near]]
+
+
+def surface_share(seen: np.ndarray, held: np.ndarray) -> tuple[float, int]:
+    """``(share, columns)``: of the 2 cm columns in which the overhead
+    camera sees a surface (``seen``, from :func:`ring_points`), the share
+    under which the scene holds a cell within :data:`SUPPORT_AGREE_M`
+    (``held``), and how many columns there are. A scene that holds the
+    surface several cells thick, or a little off, still counts: what
+    matters is that the arm finds something there."""
+    if not len(seen):
+        return 1.0, 0
+    cols = np.floor(seen[:, :2] / scn.VOXEL).astype(np.int64)
+    order = np.lexsort((seen[:, 2], cols[:, 1], cols[:, 0]))
+    cols, heights = cols[order], seen[order, 2]
+    first = np.r_[True, np.any(cols[1:] != cols[:-1], axis=1)]
+    starts = np.flatnonzero(first)
+    counts = np.diff(np.r_[starts, len(cols)])
+    # Each column's surface: its median height.
+    surface = heights[starts + counts // 2]
+    columns = np.c_[(cols[starts] + 0.5) * scn.VOXEL, surface]
+    if not len(held):
+        return 0.0, len(columns)
+    from scipy.spatial import cKDTree
+
+    gap, _ = cKDTree(held).query(
+        columns, k=1, p=np.inf, distance_upper_bound=SUPPORT_AGREE_M
+    )
+    return float(np.mean(np.isfinite(gap))), len(columns)
 
 
 class SceneWorker(Protocol):
@@ -750,6 +851,17 @@ def latest_base_in(frame: str) -> Any:
     return None
 
 
+def _rows_in(rows: np.ndarray, among: np.ndarray) -> np.ndarray:
+    """Which ``(n, 3)`` integer ``rows`` are among the ``(m, 3)`` rows
+    ``among`` (cell coordinates within +-2^20)."""
+
+    def pack(a: np.ndarray) -> np.ndarray:
+        a = np.asarray(a, np.int64) + (1 << 20)
+        return (a[:, 0] << 42) | (a[:, 1] << 21) | a[:, 2]
+
+    return np.isin(pack(rows), pack(among))
+
+
 def _pose12(T: np.ndarray) -> list[float]:
     return [round(float(v), 5) for v in np.asarray(T, float)[:3].ravel()]
 
@@ -854,7 +966,14 @@ class SceneHub:
         self._cursor = 0
         self._worker_polled = 0.0
         # The last obstacle snapshot: (revision, epoch, T_torso_scene, value).
-        self._obstacles: tuple[int, int, np.ndarray, Any] | None = None
+        # obstacles(): (key, T_torso_scene, Obstacles, each point's cell).
+        self._obstacles: tuple[Any, np.ndarray, Any, Any] | None = None
+        # obstacles(under_arm=True): (the plain Obstacles, the marked one).
+        self._solid: tuple[Any, Any] | None = None
+        # The overhead camera's depth standing in for cells the scene lacks
+        # (support_problem): (cells, epoch, expires, number).
+        self._patch: tuple[np.ndarray, int, float, int] | None = None
+        self._patch_n = 0
 
     # -- viewers -----------------------------------------------------------
 
@@ -1430,7 +1549,7 @@ class SceneHub:
             return None
         return np.array(self._torso(self._frame()), np.float64)
 
-    def obstacles(self) -> Any:
+    def obstacles(self, *, under_arm: bool = False) -> Any:
         """The scene's cells near the robot for arm planning, or None.
 
         An :class:`~almond_axol.kinematics.arm_ik.Obstacles` of the cells
@@ -1438,6 +1557,11 @@ class SceneHub:
         None while the scene isn't running (no viewer, no depth camera) or
         has no cells there. Thread-safe; cached until the scene or the
         torso pose changes.
+
+        ``under_arm``: the points the scene saw with the robot away from
+        them are marked ``solid``, so a plan keeps clear of what the arm now
+        covers (a box it reached into) instead of dropping it as the arm's
+        own outline. Blocks for a worker round trip when the scene changed.
         """
         if self._worker is None:
             return None
@@ -1448,20 +1572,71 @@ class SceneHub:
             return None
         with self._lock:
             rev, epoch = self._rev, self._epoch
+            patch = self._patch
+            if patch is not None and (
+                patch[1] != epoch or time.monotonic() >= patch[2]
+            ):
+                patch = self._patch = None
+            key = (rev, epoch, None if patch is None else patch[3])
             cached = self._obstacles
             if (
                 cached is not None
-                and cached[:2] == (rev, epoch)
-                and np.allclose(cached[2], T, atol=1e-4)
+                and cached[0] == key
+                and np.allclose(cached[1], T, atol=1e-4)
             ):
-                return cached[3]
-            held = [e.lod0 for e in self._chunks.values() if e.lod0 is not None]
-        value = self._build_obstacles(held, T)
+                value, cells = cached[2], cached[3]
+            else:
+                cached = None
+                held = [e.lod0 for e in self._chunks.values() if e.lod0 is not None]
+        if cached is None:
+            value, cells = self._build_obstacles(
+                held, T, None if patch is None else patch[0]
+            )
+            with self._lock:
+                self._obstacles = (key, T, value, cells)
+        if not under_arm or value is None:
+            return value
         with self._lock:
-            self._obstacles = (rev, epoch, T, value)
-        return value
+            marked = self._solid
+        if marked is not None and marked[0] is value:
+            return marked[1]
+        out = self._with_solid(value, cells, T)
+        with self._lock:
+            self._solid = (value, out)
+        return out
 
-    def _build_obstacles(self, held: list[bytes], T: np.ndarray) -> Any:
+    def _with_solid(self, value: Any, cells: np.ndarray, T: np.ndarray) -> Any:
+        """``value`` with its proven points marked solid (see
+        :meth:`obstacles`), or ``value`` when the worker can't say."""
+        from ..kinematics.arm_ik import Obstacles
+
+        ask = getattr(self._worker, "unproven", None)
+        if ask is None:
+            return value
+        voxel = _number(self._worker_status.get("voxel"), scn.VOXEL)
+        torso = -T[:3, :3].T @ T[:3, 3]
+        try:
+            with self._worker_lock:
+                maybe = ask(torso, OBSTACLE_RANGE_M + 2.0 * voxel)
+        except Exception:  # noqa: BLE001 - plan as without the marks
+            _logger.exception("scene: asking for the unproven cells failed")
+            return value
+        if maybe is None:
+            return value
+        solid = cells[:, 3] == 0  # the scene's own cells, not the live patch's
+        maybe = np.asarray(maybe, np.int64).reshape(-1, 3)
+        if len(maybe):
+            solid &= ~_rows_in(cells[:, :3], maybe)
+        return Obstacles(
+            value.points, radius=value.radius, margin=value.margin, solid=solid
+        )
+
+    def _build_obstacles(
+        self, held: list[bytes], T: np.ndarray, patch: np.ndarray | None = None
+    ) -> tuple[Any, np.ndarray | None]:
+        """``(obstacles, cells)``: the planning points for the chunks
+        ``held`` (and the live ``patch``'s cells), and each point's cell as
+        ``(x, y, z, from_patch)`` integers."""
         from ..kinematics.arm_ik import Obstacles
 
         voxel = _number(self._worker_status.get("voxel"), scn.VOXEL)
@@ -1483,8 +1658,21 @@ class SceneHub:
                 parts.append(scn.chunk_points(scn.decode_chunk(msg), voxel))
             except ValueError:
                 _logger.warning("scene: skipping a malformed chunk for planning")
+        index = [
+            np.c_[np.floor(p / voxel).astype(np.int64), np.zeros(len(p), np.int64)]
+            for p in parts
+        ]
+        if patch is not None and len(patch):
+            # The overhead camera's newest depth where the scene held
+            # nothing (support_problem): only the cells the scene lacks.
+            extra = np.asarray(patch, np.int64).reshape(-1, 3)
+            if index:
+                extra = extra[~_rows_in(extra, np.concatenate(index)[:, :3])]
+            if len(extra):
+                parts.append(((extra + 0.5) * voxel).astype(np.float32))
+                index.append(np.c_[extra, np.ones(len(extra), np.int64)])
         if not parts:
-            return None
+            return None, None
         cells = np.concatenate(parts).astype(np.float64)
         # Per axis, not a matrix product: nothing wakes the BLAS threads.
         points = (
@@ -1493,10 +1681,129 @@ class SceneHub:
             + cells[:, 2:] * rotation[:, 2]
             + origin
         )
-        points = points[(points * points).sum(1) <= OBSTACLE_RANGE_M * OBSTACLE_RANGE_M]
+        near = (points * points).sum(1) <= OBSTACLE_RANGE_M * OBSTACLE_RANGE_M
+        points = points[near]
         if not len(points):
+            return None, None
+        return Obstacles(points, radius=voxel / 2.0), np.concatenate(index)[near]
+
+    def head_points(self) -> tuple[np.ndarray, float] | None:
+        """The overhead camera's newest depth as torso-frame points (the
+        robot cut out, about :data:`HEAD_POINTS` of them) and its age (s),
+        or None when there is none."""
+        with self._lock:
+            held = self._clouds.get(HEAD_SLOT)
+        if held is None or self._worker is None:
             return None
-        return Obstacles(points, radius=voxel / 2.0)
+        try:
+            frame = live_clouds.decode_cloud(held[1])
+            depth = np.asarray(frame.depth, np.float32)
+            step = max(1, int(math.sqrt(depth.size / HEAD_POINTS)))
+            d = depth[::step, ::step]
+            v, u = np.nonzero(np.isfinite(d) & (d > 0.05))
+            z = d[v, u].astype(np.float64)
+            fx, fy, cx, cy = (float(k) for k in frame.K)
+            cam = np.c_[
+                (u * step - cx) / fx * z, (v * step - cy) / fy * z, z, np.ones(len(z))
+            ]
+            T = np.asarray(self._torso(self._frame()), np.float64) @ np.asarray(
+                frame.T_scene_cam, np.float64
+            )
+            return (cam @ T.T)[:, :3], max(0.0, scene_feed.now() - float(held[2]))
+        except Exception:  # noqa: BLE001 - no depth to compare with
+            _logger.debug("scene: reading the overhead depth failed", exc_info=True)
+            return None
+
+    def support_problem(
+        self, top: np.ndarray, axis: np.ndarray, width: float
+    ) -> str | None:
+        """Why an arm can't keep clear of the surface around an object, or
+        None when it can. ``top`` is the object's top and ``axis`` the way
+        up from it (torso frame), ``width`` its width (m).
+
+        The surface is what the overhead camera's newest depth shows in a
+        ring around the object. The scene must hold a cell near it under
+        most of that ring (:func:`surface_share`). Where it doesn't (the
+        scene started over and is filling in), the camera's depth around
+        the object is used as obstacles until the scene has them
+        (:data:`LIVE_PATCH_S`). The answer is a refusal only when that depth
+        is too old to use, and then says what is missing and how long to
+        wait. None too when the camera sees no surface there: nothing to
+        compare with.
+        """
+        top = np.asarray(top, np.float64).reshape(3)
+        axis = np.asarray(axis, np.float64).reshape(3)
+        axis = axis / (np.linalg.norm(axis) or 1.0)
+        head = self.head_points()
+        if head is None:
+            return None
+        points, age = head
+        seen = ring_points(points, top, axis, width)
+        obstacles = self.obstacles()
+        held = (
+            np.zeros((0, 3))
+            if obstacles is None
+            else ring_points(obstacles.points, top, axis, width)
+        )
+        share, columns = surface_share(seen, held)
+        if columns < SUPPORT_MIN_COLUMNS or share >= SUPPORT_SHARE:
+            return None
+        if age > LIVE_DEPTH_FRESH_S:
+            _logger.info(
+                "scene: %.0f%% of the surface around a pick is in the scene, "
+                "and the overhead depth is %.1f s old",
+                share * 100.0,
+                age,
+            )
+            return surface_missing(share, age, self._fill_wait_s())
+        added = self._patch_from(points, top, axis, width)
+        _logger.info(
+            "scene: %.0f%% of the surface around a pick is in the scene; "
+            "planning with %d cells of the overhead camera's depth",
+            share * 100.0,
+            added,
+        )
+        return None
+
+    def _fill_wait_s(self) -> float:
+        """About how long the scene takes to show a surface the overhead
+        camera sees (s): three fused frames, and a second."""
+        cameras = self._worker_status.get("cameras") or []
+        head = next(
+            (c for c in cameras if isinstance(c, dict) and c.get("slot") == HEAD_SLOT),
+            None,
+        )
+        fps = _number(head.get("fps") if head else None, 0.0)
+        return min(20.0, 3.0 / max(fps, 0.2) + 1.0)
+
+    def _patch_from(
+        self, points: np.ndarray, top: np.ndarray, axis: np.ndarray, width: float
+    ) -> int:
+        """Keep the overhead camera's points around ``top`` as obstacle
+        cells for :data:`LIVE_PATCH_S`. Returns how many cells."""
+        T = np.asarray(self._torso(self._frame()), np.float64)
+        voxel = _number(self._worker_status.get("voxel"), scn.VOXEL)
+        rel = np.asarray(points, np.float64) - top
+        h = rel @ axis
+        r = np.linalg.norm(rel - np.outer(h, axis), axis=1)
+        reach = max(width / 2.0 + SUPPORT_CLEAR_M, 0.03) + SUPPORT_RING_M
+        near = points[(r <= reach) & (h > SUPPORT_BAND_M[0]) & (h < 0.15)]
+        if not len(near):
+            return 0
+        in_scene = (near - T[:3, 3]) @ T[:3, :3]  # R^T (p - t)
+        cells = np.unique(np.floor(in_scene / voxel).astype(np.int64), axis=0)
+        with self._lock:
+            old = self._patch
+            if old is not None and old[1] == self._epoch:
+                cells = np.unique(np.concatenate([old[0], cells]), axis=0)
+            self._patch_n += 1
+            self._patch = (
+                cells,
+                self._epoch,
+                time.monotonic() + LIVE_PATCH_S,
+                self._patch_n,
+            )
+        return len(cells)
 
     def planning_problem(self) -> str | None:
         """Why an arm move can't trust the scene now, or None when it can.

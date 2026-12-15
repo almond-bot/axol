@@ -1363,6 +1363,14 @@ class RobotTools:
         filled in again)."""
         if chosen.grasp.axis is None:
             return
+        check = getattr(self._scene, "support_problem", None)
+        if check is not None:
+            # The scene hub compares its cells with the overhead depth, and
+            # plans with that depth where it has no cells yet.
+            why = check(chosen.grasp.point, chosen.grasp.axis, chosen.width)
+            if why:
+                raise AgentError(why)
+            return
         head = self._head_points()
         if head is None or not len(head):
             return
@@ -1521,12 +1529,16 @@ class RobotTools:
         moves = math.hypot(float(base[0]), float(base[1])) >= 0.005
         return moves and not self._has_lidar()
 
-    def _obstacles(self, *, touch: bool = True) -> Any:
+    def _obstacles(self, *, touch: bool = True, under_arm: bool = False) -> Any:
         """The scene for a plan: as the page plans (``touch``: the move may
         reach a surface at its target), or kept further from, target
-        included, for a move that touches nothing."""
+        included, for a move that touches nothing. ``under_arm``: with what
+        the scene last saw where the arm is now (``SceneHub.obstacles``)."""
         try:
-            obstacles = self._scene.obstacles()
+            try:
+                obstacles = self._scene.obstacles(under_arm=under_arm)
+            except TypeError:  # a scene that doesn't keep what the arm covers
+                obstacles = self._scene.obstacles()
         except Exception:  # noqa: BLE001 - plan without the scene
             _logger.exception("agent: reading the scene for planning failed")
             obstacles = None
@@ -1705,7 +1717,12 @@ class RobotTools:
         self._check_scene()
         session = self._session()
         try:
-            move = session.go_to_rest(obstacles=self._obstacles())
+            # Going to rest touches nothing: it keeps the room of a move
+            # between surfaces, from what the arm now covers too.
+            scene = self._obstacles(under_arm=True)
+            if hasattr(scene, "with_margin"):
+                scene = scene.with_margin(TRANSIT_MARGIN_M)
+            move = session.go_to_rest(obstacles=scene)
         except JogError as exc:
             raise AgentError(str(exc)) from exc
         if move.get("id") is None:

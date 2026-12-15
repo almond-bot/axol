@@ -1228,3 +1228,195 @@ def test_arm_moves_trust_the_scene_only_while_the_head_camera_fills_it(
         assert hub.planning_problem() == scene_link.POSE_LOST
 
     _run(main())
+
+
+# -- the surface under a pick, and what the arm covers --------------------------
+
+_CLOUD_K = (300.0, 300.0, 159.5, 99.5)
+_CLOUD_SIZE = (320, 200)
+# A table top 30 cm up in the scene, and a part on it.
+_TABLE_Z = 0.30
+_PART = np.array([0.30, 0.30, _TABLE_Z + 0.01])
+
+
+def _table_cloud(*, age_s: float = 0.0, seq: int = 1) -> bytes:
+    """The overhead camera's depth of the table from 60 cm straight above
+    the part."""
+    import cv2
+
+    from almond_axol.scene import clouds as live_clouds
+
+    w, h = _CLOUD_SIZE
+    ok, jpeg = cv2.imencode(".jpg", np.full((h * 2, w * 2, 3), 120, np.uint8))
+    assert ok
+    T = np.eye(4)
+    T[:3, :3] = np.column_stack([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+    T[:3, 3] = (_PART[0], _PART[1], _TABLE_Z + 0.6)
+    depth = np.full((h, w), 0.6, np.float32)
+    return live_clouds.encode_cloud(
+        1, seq, feed.now() - age_s, "overhead", _CLOUD_K, T, depth,
+        jpeg.tobytes(), (w * 2, h * 2),
+    )  # fmt: skip
+
+
+def _slab(layers: range, version: int = 1) -> bytes:
+    """Chunk (0, 0, 0) with the cells of a table 0.64 m square in the given
+    layers (2 cm each)."""
+    g = np.arange(32)
+    xyz = np.stack(np.meshgrid(g, g, np.array(list(layers))), -1).reshape(-1, 3)
+    idx = np.sort(scn.xyz_to_idx(xyz, 0))
+    rgb = np.full((len(idx), 3), 100, np.uint8)
+    seen = np.full(len(idx), 7, np.uint16)
+    return scn.encode_chunk(0, (0, 0, 0), 0, version, idx, rgb, seen)
+
+
+def _support_hub(worker: FakeWorker, cloud: bytes | None) -> SceneHub:
+    worker.extra_status["cameras"] = [{**_cam("overhead"), "fps": 2.5}]
+    hub = _hub(worker)
+    hub._step()
+    hub._worker_status = worker.status()
+    if cloud is not None:
+        hub._apply_clouds([cloud])
+    return hub
+
+
+def test_a_table_the_scene_holds_several_cells_thick_is_a_surface(
+    depth_source,  # noqa: ANN001
+) -> None:
+    # The scene holds the table four cells thick, as it does after the lift
+    # moved a few times: its top layer is where the camera sees the table,
+    # and its lowest is 6 cm under that.
+    worker = FakeWorker([_slab(range(11, 15))])
+
+    async def main() -> None:
+        hub = _support_hub(worker, _table_cloud())
+        obstacles = hub.obstacles()
+        assert hub.support_problem(_PART, np.array([0.0, 0.0, 1.0]), 0.012) is None
+        # Nothing was missing: the plan gets the scene's own cells.
+        assert hub.obstacles() is obstacles
+
+    _run(main())
+
+
+def test_the_overhead_depth_stands_in_for_a_surface_the_scene_lacks(
+    depth_source,  # noqa: ANN001
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The scene started over and holds only something 8 cm under the table.
+    worker = FakeWorker([_slab(range(10, 11))])
+    up = np.array([0.0, 0.0, 1.0])
+
+    async def main() -> None:
+        hub = _support_hub(worker, _table_cloud())
+        before = hub.obstacles()
+        assert not np.any(np.abs(before.points[:, 2] - _TABLE_Z) < 0.02)
+        # The camera sees the table now: the pick goes ahead, planned on
+        # the camera's depth around the part.
+        assert hub.support_problem(_PART, up, 0.012) is None
+        after = hub.obstacles()
+        added = after.points[np.abs(after.points[:, 2] - _TABLE_Z) < 0.02]
+        assert len(added) > 100
+        assert np.all(np.linalg.norm(added[:, :2] - _PART[:2], axis=1) < 0.2)
+        assert len(after) == len(before) + len(added)
+        # Asked again, the scene with those cells holds the surface.
+        assert hub.support_problem(_PART, up, 0.012) is None
+        assert hub.obstacles() is after
+        # They are not marked as proven things: only the scene's cells are.
+        worker.unproven = lambda centre, radius: np.zeros((0, 3), np.int64)  # type: ignore[attr-defined]
+        marked = hub.obstacles(under_arm=True)
+        assert int(marked.solid.sum()) == len(before)
+        # The scene fuses the table: its cells replace the stand-ins.
+        worker.push(_slab(range(10, 15), version=2))
+        hub._step()
+        fused = hub.obstacles()
+        assert len(fused) == 5 * 32 * 32
+        # The stand-ins go after a while.
+        clock = scene_link.time.monotonic()
+        monkeypatch.setattr(
+            scene_link.time, "monotonic", lambda: clock + scene_link.LIVE_PATCH_S + 1
+        )
+        worker.push(_slab(range(10, 11), version=3))
+        hub._step()
+        assert len(hub.obstacles()) == len(before)
+
+    _run(main())
+
+
+def test_a_missing_surface_and_an_old_depth_image_say_what_to_wait_for(
+    depth_source,  # noqa: ANN001
+) -> None:
+    worker = FakeWorker([_slab(range(10, 11))])
+    up = np.array([0.0, 0.0, 1.0])
+
+    async def main() -> None:
+        hub = _support_hub(worker, _table_cloud(age_s=12.0))
+        why = hub.support_problem(_PART, up, 0.012)
+        assert why == (
+            "The 3D scene shows none of the surface around that object, and the "
+            "overhead camera's newest depth image is 12 s old. Wait 2 seconds "
+            "with the overhead camera on, then look again."
+        )
+        # Nothing was added from a depth image that old.
+        assert not np.any(np.abs(hub.obstacles().points[:, 2] - _TABLE_Z) < 0.02)
+        # A new image settles it.
+        hub._apply_clouds([_table_cloud(seq=2)])
+        assert hub.support_problem(_PART, up, 0.012) is None
+        # Without any depth image there is nothing to compare with.
+        bare = _support_hub(FakeWorker([_slab(range(10, 11))]), None)
+        assert bare.support_problem(_PART, up, 0.012) is None
+
+    _run(main())
+
+
+def test_the_share_of_the_surface_the_scene_holds() -> None:
+    rng = np.random.default_rng(0)
+    top, up = _PART, np.array([0.0, 0.0, 1.0])
+    xy = rng.uniform(-0.2, 0.2, (20000, 2))
+    seen = np.c_[top[:2] + xy, np.full(len(xy), _TABLE_Z)]
+    ring = scene_link.ring_points(seen, top, up, 0.012)
+    assert len(ring) and np.all(np.hypot(ring[:, 0], ring[:, 1]) >= 0.03)
+    g = (np.arange(32) + 0.5) * scn.VOXEL
+    cells = np.stack(np.meshgrid(g, g, [_TABLE_Z - 0.01]), -1).reshape(-1, 3)
+    held = scene_link.ring_points(cells, top, up, 0.012)
+    share, columns = scene_link.surface_share(ring, held)
+    assert share == 1.0 and columns > 150
+    # Half of the table in the scene: half of the surface.
+    half = scene_link.ring_points(cells[cells[:, 0] < top[0]], top, up, 0.012)
+    share, _columns = scene_link.surface_share(ring, half)
+    assert 0.4 < share < 0.65
+    # Cells 6 cm under the surface are not it.
+    low = scene_link.ring_points(cells - (0.0, 0.0, 0.06), top, up, 0.012)
+    assert scene_link.surface_share(ring, low)[0] == 0.0
+    assert scene_link.surface_share(ring, np.zeros((0, 3)))[0] == 0.0
+
+
+def test_obstacles_mark_what_was_seen_with_the_robot_away(depth_source) -> None:  # noqa: ANN001
+    worker = FakeWorker([chunk((0, 0, 0), 10)])
+    asked: list[tuple[np.ndarray, float]] = []
+    cells = np.floor(
+        scn.chunk_points(scn.decode_chunk(chunk((0, 0, 0), 10)), scn.VOXEL) / scn.VOXEL
+    ).astype(np.int64)
+
+    def unproven(centre: np.ndarray, radius: float) -> np.ndarray:
+        asked.append((np.asarray(centre), radius))
+        return cells[[2, 5]]
+
+    async def main() -> None:
+        hub = _hub(worker)
+        hub._step()
+        plain = hub.obstacles()
+        # A worker that can't say: the points as they are.
+        assert hub.obstacles(under_arm=True) is plain
+        worker.unproven = unproven  # type: ignore[attr-defined]
+        hub._solid = None
+        marked = hub.obstacles(under_arm=True)
+        np.testing.assert_allclose(marked.points, plain.points)
+        expected = np.ones(10, bool)
+        expected[[2, 5]] = False
+        np.testing.assert_array_equal(marked.solid, expected)
+        assert asked and asked[0][1] >= scene_link.OBSTACLE_RANGE_M
+        # One round trip per scene.
+        assert hub.obstacles(under_arm=True) is marked and len(asked) == 1
+        assert hub.obstacles() is plain and plain.solid is None
+
+    _run(main())

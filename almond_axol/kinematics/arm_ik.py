@@ -543,9 +543,15 @@ class Obstacles:
     (:data:`OBSTACLE_TARGET_M`, :data:`OBSTACLE_HAND_TARGET_M`): a move
     that touches nothing (the robot agent's moves between surfaces) passes
     a small one, so the hand keeps clear of what is near its target too.
+
+    ``solid``, when set, marks the points that are things in the room for
+    certain (the 3D scene saw them with the robot away from them). They are
+    never dropped as the robot's own ghost, however close the arm is: a box
+    the arm reaches into is still there when it plans its way out
+    (:meth:`ArmKinematics.scene_obstacles`).
     """
 
-    __slots__ = ("points", "radius", "margin", "tree", "hand", "target_m")
+    __slots__ = ("points", "radius", "margin", "tree", "hand", "target_m", "solid")
 
     def __init__(
         self,
@@ -555,6 +561,7 @@ class Obstacles:
         margin: float = OBSTACLE_MARGIN_M,
         hand: Obstacles | None = None,
         target_m: tuple[float, float] | None = None,
+        solid: np.ndarray | None = None,
     ) -> None:
         from scipy.spatial import cKDTree
 
@@ -565,6 +572,7 @@ class Obstacles:
         self.tree = cKDTree(self.points)
         self.hand = hand
         self.target_m = target_m
+        self.solid = None if solid is None else np.asarray(solid, dtype=bool)
 
     def __len__(self) -> int:
         return len(self.points)
@@ -581,17 +589,20 @@ class Obstacles:
         out.tree = self.tree
         out.hand = None
         out.target_m = target_m
+        out.solid = getattr(self, "solid", None)
         return out
 
     def subset(self, keep: np.ndarray) -> Obstacles:
         """The points where ``keep`` is True (``self`` when that is all)."""
         if bool(np.all(keep)):
             return self
+        solid = getattr(self, "solid", None)
         return Obstacles(
             self.points[keep],
             radius=self.radius,
             margin=self.margin,
             target_m=self.target_m,
+            solid=None if solid is None else solid[keep],
         )
 
     def without_near(self, centres: np.ndarray, radius: float) -> Obstacles:
@@ -1258,7 +1269,11 @@ class ArmKinematics:
         - those inside the arms and body at ``q``, grown by
           :data:`OBSTACLE_SELF_M`. The scene leaves the robot out of its
           depth, so points there are its ghost (a calibration error, a pose
-          that lagged), or something the gripper holds or touches.
+          that lagged), or something the gripper holds or touches. Points
+          marked ``obstacles.solid`` stay: the scene saw them with the robot
+          away, so they are what the arm reached over or into. An arm part
+          that starts closer to one than the margin keeps the gap it starts
+          with (:meth:`_scene_floors`).
         - those within ``target_radius`` of a target tip position, so a
           gripper can reach a point on a surface. The hand's capsules (the
           gripper and fingers) also ignore those within ``hand_radius``:
@@ -1284,25 +1299,30 @@ class ArmKinematics:
         within = OBSTACLE_SELF_M + obstacles.radius
         tree = obstacles.tree
         body_a, body_b, box_c = self._body
+        ghost = np.zeros(len(points), dtype=bool)
         for side in SIDES:
             own = self.frames(q[self.indices(side)], side)
-            keep[
+            ghost[
                 _points_near_capsules(
                     tree, points, own.cap_a, own.cap_b, self._cap_radius[side], within
                 )
-            ] = False
+            ] = True
         if len(body_a):
-            keep[
+            ghost[
                 _points_near_capsules(
                     tree, points, body_a, body_b, self._radius[self._n_arm :], within
                 )
-            ] = False
+            ] = True
         for k in range(len(box_c)):
             near = tree.query_ball_point(box_c[k], self._box_reach[k] + within)
             if near:
                 near = np.asarray(near, dtype=np.intp)
                 local = (points[near] - box_c[k]) @ self._box_r[k]
-                keep[near[_box_sdf(local, self._box_half[k]) < within]] = False
+                ghost[near[_box_sdf(local, self._box_half[k]) < within]] = True
+        solid = getattr(obstacles, "solid", None)
+        if solid is not None:
+            ghost &= ~solid
+        keep &= ~ghost
         trimmed = obstacles.subset(keep)
         targets = np.asarray(targets, dtype=np.float64).reshape(-1, 3)
         out = trimmed.without_near(targets, target_radius)
@@ -1317,6 +1337,7 @@ class ArmKinematics:
             margin=out.margin,
             hand=hand,
             target_m=out.target_m,
+            solid=getattr(out, "solid", None),
         )
 
     def capsules(
