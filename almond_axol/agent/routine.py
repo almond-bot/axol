@@ -36,6 +36,11 @@ The format, as the agent writes it and as it is kept (JSON)::
 Nothing here touches the robot: :func:`parse` checks a routine against the
 tools it may call, :func:`fill` makes one step's arguments, and
 :func:`unmet` checks a result. ``chat.py`` runs the steps.
+
+``do_steps`` runs a list of steps the same way, once, in the reply that
+gives them: a chunk of tool calls with no round trip to the model between
+them. A chunk has no inputs, may use pixels (its images are still the
+newest) and is short (:data:`MAX_CHUNK_STEPS`).
 """
 
 from __future__ import annotations
@@ -48,6 +53,8 @@ from typing import Any
 # Most steps a routine has, and inputs it takes.
 MAX_STEPS = 40
 MAX_INPUTS = 8
+# Most steps one do_steps chunk has.
+MAX_CHUNK_STEPS = 12
 # The longest routine as JSON (characters).
 MAX_ROUTINE_CHARS = 12_000
 # Tools a routine never calls: what the agent keeps and reads between
@@ -64,6 +71,22 @@ NOT_IN_ROUTINES = frozenset(
         "run_skill",
         "watch_operator",
         "save_pose",
+        "do_steps",
+    }
+)
+# Tools a do_steps chunk never calls: running or recording a task itself,
+# and reading what was kept (the model reads that between chunks).
+NOT_IN_CHUNKS = frozenset(
+    {
+        "do_steps",
+        "run_skill",
+        "watch_operator",
+        "save_skill",
+        "list_skills",
+        "use_skill",
+        "recall",
+        "forget",
+        "past_attempts",
     }
 )
 
@@ -119,13 +142,22 @@ def _strings(value: Any) -> list[str]:
     return []
 
 
-def parse(raw: Any, tools: dict[str, dict[str, Any]] | None = None) -> Routine:
+def parse(
+    raw: Any,
+    tools: dict[str, dict[str, Any]] | None = None,
+    *,
+    chunk: bool = False,
+) -> Routine:
     """The routine in ``raw`` (a dict, or its JSON), checked.
 
     ``tools`` maps each tool a routine may call to its input schema; with
     it, every step's tool and arguments are checked against the tool. Raises
     :class:`RoutineProblem` saying which step is wrong and how.
+
+    ``chunk``: the steps are a ``do_steps`` chunk (see the module docs).
     """
+    most = MAX_CHUNK_STEPS if chunk else MAX_STEPS
+    what = "A chunk" if chunk else "A routine"
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
@@ -156,12 +188,12 @@ def parse(raw: Any, tools: dict[str, dict[str, Any]] | None = None) -> Routine:
         inputs[name] = " ".join(str(about or "").split())[:200]
     steps_raw = raw.get("steps")
     if not isinstance(steps_raw, list) or not steps_raw:
-        raise RoutineProblem("A routine needs at least one step.")
-    if len(steps_raw) > MAX_STEPS:
-        raise RoutineProblem(f"A routine has at most {MAX_STEPS} steps.")
+        raise RoutineProblem(f"{what} needs at least one step.")
+    if len(steps_raw) > most:
+        raise RoutineProblem(f"{what} has at most {most} steps.")
     steps: list[Step] = []
     for n, item in enumerate(steps_raw, 1):
-        steps.append(_step(n, item, inputs, tools))
+        steps.append(_step(n, item, inputs, tools, chunk=chunk))
     routine = Routine(tuple(steps), inputs)
     if len(routine.to_json()) > MAX_ROUTINE_CHARS:
         raise RoutineProblem(
@@ -175,6 +207,8 @@ def _step(
     item: Any,
     inputs: dict[str, str],
     tools: dict[str, dict[str, Any]] | None,
+    *,
+    chunk: bool = False,
 ) -> Step:
     if not isinstance(item, dict):
         raise RoutineProblem(f'Step {n} must be {{"tool": ..., "args": {{...}}}}.')
@@ -188,8 +222,9 @@ def _step(
     if not isinstance(tool, str) or not tool.strip():
         raise RoutineProblem(f"Step {n} doesn't say which tool to call.")
     tool = tool.strip().rsplit("__", 1)[-1]
-    if tool in NOT_IN_ROUTINES:
-        raise RoutineProblem(f"Step {n}: a routine can't call {tool}.")
+    if tool in (NOT_IN_CHUNKS if chunk else NOT_IN_ROUTINES):
+        what = "do_steps" if chunk else "a routine"
+        raise RoutineProblem(f"Step {n}: {what} can't call {tool}.")
     args = item.get("args")
     args = {} if args is None else args
     if not isinstance(args, dict):
@@ -235,7 +270,7 @@ def _step(
         if missing:
             raise RoutineProblem(f"Step {n}: {tool} needs {', '.join(missing)}.")
         for key, value in args.items():
-            if _is_pixel(key) and isinstance(value, (int, float)):
+            if not chunk and _is_pixel(key) and isinstance(value, (int, float)):
                 raise RoutineProblem(
                     f"Step {n}: {key} is a pixel of one image, which the next "
                     "run won't have. Name the object in words instead "

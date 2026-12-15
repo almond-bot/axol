@@ -195,6 +195,11 @@ TRANSIT_TARGET_M = (0.03, 0.06)
 APPROACH_SPEED = 0.3
 # Most times one move is planned again to follow an object that moved.
 MAX_FOLLOWS = 3
+# A keep-out point (RobotTools.keep_out) counts as shown by the 3D scene
+# when the scene has a point this close to it (m), and stands for a sphere
+# of this radius (m) when it doesn't.
+KEEP_OUT_SEEN_M = 0.02
+KEEP_OUT_RADIUS_M = 0.005
 
 NOT_RUNNING = (
     "Teleop isn't running. Ask the operator to press Start Teleop on the Teleop page."
@@ -568,8 +573,10 @@ class _LinedUp:
 
     chosen: _Chosen
     camera: str
-    """The camera whose pixels the line-up took."""
-    pixels: tuple[float, float, float, float]
+    """The camera whose pixels the line-up took (a surveyed item: the camera
+    that placed it)."""
+    pixels: tuple[float, float, float, float] | None
+    """The line-up's two finger pixels; None for a surveyed item."""
     approach: Approach
     learned: np.ndarray
     """The kept correction line_up applied (torso frame, m)."""
@@ -625,6 +632,11 @@ class RobotTools:
         self._guard: MoveGuard | None = None
         # Each arm lined up by line_up or align, for grasp.
         self._lined: dict[str, _LinedUp] = {}
+        # Torso-frame points every plan also keeps clear of, or None: the
+        # walls of the containers the agent surveyed (workspace.py), which
+        # the 3D scene may not show while an arm hides them.
+        self.keep_out: Callable[[], np.ndarray | None] | None = None
+        self._kept_out: tuple[Any, Any, Any] | None = None
 
     # -- stopping --------------------------------------------------------------
 
@@ -1517,10 +1529,58 @@ class RobotTools:
             obstacles = self._scene.obstacles()
         except Exception:  # noqa: BLE001 - plan without the scene
             _logger.exception("agent: reading the scene for planning failed")
-            return None
+            obstacles = None
+        obstacles = self._with_keep_out(obstacles)
         if obstacles is None or touch or not hasattr(obstacles, "with_margin"):
             return obstacles
         return obstacles.with_margin(TRANSIT_MARGIN_M, TRANSIT_TARGET_M)
+
+    def _with_keep_out(self, obstacles: Any) -> Any:
+        """``obstacles`` plus the :attr:`keep_out` points the scene doesn't
+        show (none of its points within :data:`KEEP_OUT_SEEN_M`): the arm
+        plans round a surveyed container's walls even while the scene has
+        lost them. Never raises."""
+        if self.keep_out is None:
+            return obstacles
+        try:
+            extra = self.keep_out()
+            if extra is None or not len(extra):
+                return obstacles
+            extra = np.asarray(extra, np.float64).reshape(-1, 3)
+            key = (extra.shape[0], float(extra.sum()))
+            cached = self._kept_out
+            if cached is not None and cached[0] == key and cached[2] is obstacles:
+                return cached[1]
+            from ..kinematics.arm_ik import Obstacles  # noqa: PLC0415
+
+            tree = getattr(obstacles, "tree", None)
+            if obstacles is None or tree is None:
+                merged: Any = Obstacles(extra, radius=KEEP_OUT_RADIUS_M)
+            else:
+                far, _ = tree.query(extra, distance_upper_bound=KEEP_OUT_SEEN_M)
+                unseen = extra[~np.isfinite(far)]
+                if not len(unseen):
+                    merged = obstacles
+                else:
+                    hand = getattr(obstacles, "hand", None)
+                    merged = Obstacles(
+                        np.concatenate([np.asarray(obstacles.points), unseen]),
+                        radius=obstacles.radius,
+                        margin=obstacles.margin,
+                        hand=None
+                        if hand is None
+                        else Obstacles(
+                            np.concatenate([np.asarray(hand.points), unseen]),
+                            radius=hand.radius,
+                            margin=hand.margin,
+                        ),
+                        target_m=getattr(obstacles, "target_m", None),
+                    )
+            self._kept_out = (key, merged, obstacles)
+            return merged
+        except Exception:  # noqa: BLE001 - plan with the scene alone
+            _logger.warning("agent: adding the keep-out points failed", exc_info=True)
+            return obstacles
 
     def _wait(
         self,
@@ -1785,6 +1845,39 @@ class RobotTools:
         up = np.array([0.0, 0.0, 1.0])
         side = arm if arm in ("left", "right") else closest_arm(point, T)
         first = self._grasp_along(session, look, point, p, up, T, side, x1, y1, x2, y2)
+        return self._lean_into_reach(session, first)
+
+    def grasp_at(
+        self,
+        top: np.ndarray,
+        a: np.ndarray,
+        b: np.ndarray,
+        *,
+        arm: str | None = None,
+        surface: float | None = None,
+    ) -> _Chosen:
+        """The pick from above of an object whose place is known without a
+        look (a surveyed item, :mod:`.flow`): ``top`` is the middle of its
+        top and ``a`` and ``b`` where the two fingers touch it, torso frame.
+        ``surface`` is how far below its top it stands (m), when known.
+        Nothing follows the object: no camera's pixels chose it."""
+        session = self._session()
+        p = np.asarray(top, np.float64)
+        up = np.array([0.0, 0.0, 1.0])
+        side = arm if arm in ("left", "right") else ("left" if p[1] >= 0 else "right")
+        first = self._grasp_between(
+            session, None, p, up, None, side,
+            np.asarray(a, np.float64), np.asarray(b, np.float64), surface=surface,
+        )  # fmt: skip
+        return self._lean_into_reach(session, first)
+
+    def _lean_into_reach(self, session: Any, first: _Chosen) -> _Chosen:
+        """``first`` (a pick straight down), leaned back toward the arm's
+        shoulder by the first of :data:`PICK_TILTS_DEG` that puts its poses
+        in reach, or ``first`` itself when it is in reach or none does."""
+        up = np.array([0.0, 0.0, 1.0])
+        side = first.side
+        p = np.asarray(first.grasp.point, np.float64)
         if self._in_reach(session, first):
             return first
         # Lean about the fingers' line, so they stay level: toward the
@@ -1919,7 +2012,28 @@ class RobotTools:
                     "or use the other approach."
                 )
             ends.append(o + d * (float((p - o) @ axis) / across))
-        close = ends[1] - ends[0]
+        side = arm if arm in ("left", "right") else closest_arm(point, T)
+        return self._grasp_between(session, look, p, axis, T, side, ends[0], ends[1])
+
+    def _grasp_between(
+        self,
+        session: Any,
+        look: Look | None,
+        p: np.ndarray,
+        axis: np.ndarray,
+        T: np.ndarray | None,
+        side: str,
+        a: np.ndarray,
+        b: np.ndarray,
+        *,
+        surface: float | None = None,
+    ) -> _Chosen:
+        """The pick at ``p`` (torso frame) coming in along ``axis``, the
+        fingers touching the object at ``a`` and ``b``. ``look`` and ``T``
+        (``T_torso_scene``) are the image the points came from, to follow
+        the object in; None: nothing follows it. ``surface``: how far below
+        ``p`` the object stands (m); None: read from the depth."""
+        close = b - a
         close = close - axis * float(close @ axis)
         width = float(np.linalg.norm(close))
         if width < MIN_WIDTH_M:
@@ -1927,7 +2041,6 @@ class RobotTools:
                 "The two finger points are too close together. Put them on "
                 "either side of the object."
             )
-        side = arm if arm in ("left", "right") else closest_arm(point, T)
         stroke = self.max_width(session, side)
         if stroke is not None and width > stroke:
             raise AgentError(
@@ -1945,7 +2058,8 @@ class RobotTools:
         )
         # Down the approach axis: the tip frame goes as deep as puts the
         # fingers' lowest part just above the surface under the object.
-        surface = self._surface(p, axis, width)
+        if surface is None:
+            surface = self._surface(p, axis, width)
         fingers_in = float(min(surface - PICK_CLEAR_M, PICK_MAX_IN_M))
         tip_in = fingers_in + (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
         # Across: the object goes against a fixed jaw, or in the middle.
@@ -1965,7 +2079,9 @@ class RobotTools:
             ),
             width=width,
             closing=x_axis,
-            track=self._track(look, p, axis, width, surface, T),
+            track=None
+            if look is None or T is None
+            else self._track(look, p, axis, width, surface, T),
         )
 
     def _track(
@@ -2404,7 +2520,7 @@ class RobotTools:
         self,
         chosen: _Chosen,
         camera: str,
-        pixels: tuple[float, float, float, float],
+        pixels: tuple[float, float, float, float] | None,
         approach: Approach,
         *,
         learned: np.ndarray,
@@ -2451,6 +2567,8 @@ class RobotTools:
         look = self.last_look(wrist)
         marked = self._finger_marks(look, chosen)
         out.update(camera=wrist, width=info["width"], height=info["height"])
+        if info.get("guides") is not None:
+            out["guides"] = info["guides"]
         if marked is None:
             out["marks"] = None
             out["next"] = (
@@ -2550,7 +2668,7 @@ class RobotTools:
         corrected = lined.learned + lined.aligned
         steps = ["went on from where it lined up"]
         servo = None
-        if float(np.linalg.norm(corrected)) == 0.0:
+        if float(np.linalg.norm(corrected)) == 0.0 and lined.pixels is not None:
             # A servo watches the overhead pixel, which a correction moved off.
             x1, y1, x2, y2 = lined.pixels
             servo = (lined.camera, (x1 + x2) / 2, (y1 + y2) / 2)

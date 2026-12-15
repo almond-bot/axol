@@ -122,6 +122,40 @@ def _shown_box(look: Look, box: list[float]) -> list[float]:
     return [a[0], a[1], b[0], b[1]]
 
 
+def finder(tools: RobotTools) -> tuple[Any, bool]:
+    """The servo that finds objects and whether it runs as in the simulator.
+    Raises :class:`AgentError` when this robot can't find by name."""
+    servo = tools._servo  # noqa: SLF001
+    if servo is None:
+        raise AgentError(NO_FINDER)
+    sim = not tools._on_hardware()  # noqa: SLF001
+    if servo.unavailable(sim=sim) is not None:
+        raise AgentError(
+            "Finding an object by name needs SAM 3, which isn't installed on "
+            "this robot. Look and give pixels instead."
+        )
+    return servo, sim
+
+
+def estimate(tools: RobotTools, packet: Any, prompt: Any, axis: Any = None) -> Any:
+    """The tracker's estimate of ``prompt``'s object in one frame
+    (``packet``): a :class:`~almond_axol.servo.types.TargetEstimate`, its
+    points in the torso frame. Nothing moves."""
+    servo, sim = finder(tools)
+    try:
+        return servo.find(
+            packet,
+            prompt,
+            sim=sim,
+            axis=axis,
+            stopped=tools._stop.is_set,  # noqa: SLF001
+        )
+    except RuntimeError as exc:
+        if "Stopped" in str(exc):
+            raise AgentError(STOPPED) from None
+        raise AgentError(str(exc)) from None
+
+
 def find(
     tools: RobotTools,
     camera: str,
@@ -138,27 +172,13 @@ def find(
     from ..servo.sources import packet_of  # noqa: PLC0415
 
     tools._check()  # noqa: SLF001
-    servo = tools._servo  # noqa: SLF001
-    if servo is None:
-        raise AgentError(NO_FINDER)
-    sim = not tools._on_hardware()  # noqa: SLF001
-    reason = servo.unavailable(sim=sim)
-    if reason is not None:
-        raise AgentError(
-            "Finding an object by name needs SAM 3, which isn't installed on "
-            "this robot. Look and give pixels instead."
-        )
+    finder(tools)
     prompt, name = _prompt(tools, camera, text, point, box)
     look, msg = tools._take_look(camera)  # noqa: SLF001
     packet = packet_of(msg, tools._torso_now())  # noqa: SLF001
     if packet is None:
         raise AgentError("The camera image couldn't be read. Look again.")
-    try:
-        est = servo.find(packet, prompt, sim=sim, stopped=tools._stop.is_set)  # noqa: SLF001
-    except RuntimeError as exc:
-        if "Stopped" in str(exc):
-            raise AgentError(STOPPED) from None
-        raise AgentError(str(exc)) from None
+    est = estimate(tools, packet, prompt)
     tools._keep_look(look)  # noqa: SLF001
     sw, sh = look.shown
     out: dict[str, Any] = {"camera": camera, "width": sw, "height": sh, "found": name}

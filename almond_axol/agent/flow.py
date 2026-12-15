@@ -1,0 +1,1585 @@
+"""A task of several objects, done from kept positions and in few calls.
+
+The single tools (:mod:`.robot`) each take a pixel from an image the agent
+just looked at, so a task of several objects went: go to rest so the head
+camera sees the desk, look, choose pixels, pick, find the box again, place,
+and the same again for the next object. These are the functions behind the
+tools that end that loop:
+
+- :func:`survey` finds the task's objects and containers once and keeps
+  each by name in the workspace (:mod:`.workspace`).
+- :func:`line_up_item`, :func:`pick_item`, :func:`reach_item` and
+  :func:`place_on` work from a kept position, so the head camera doesn't
+  have to see the desk and the arm doesn't go to rest first.
+- :func:`place_in` drops what an arm holds into a kept container, from
+  above its rim, and keeps the pose it dropped from for the next time.
+- :func:`pick_and_place` is both, one call per object.
+
+**Nothing is skipped.** Each stage is the single tool's own move: planned
+round the scene, refused when it falls short, watched by its guard, ended
+by the first touch where it may touch. A compound tool only saves the round
+trips between them. When a stage is refused or a check fails it stops there
+and says the stage, why, and what to do next. It never tries the same move
+again by itself.
+
+**Seeing for itself.** Before a grasp, :func:`pick_item` finds the object in
+the wrist camera's own image and moves across until it is centred between
+the fingers (at most :data:`ALIGN_TRIES` moves). When the wrist camera
+doesn't show the object where it should be, the tool stops lined up and
+hands the wrist image to the agent, which aligns by hand. What the wrist
+camera measured becomes the item's kept position.
+
+**Carrying.** After a grasp or a place the gripper goes straight up to a
+carry height that clears every kept item and container's rim, and the next
+move starts from there. The kept containers' walls are also keep-out points
+for every plan (:func:`keep_out`).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from typing import Any
+
+import numpy as np
+
+from ..constants import GRIPPER_TIP_OFFSET
+from . import perceive
+from . import workspace as ws
+from .grasp import orient_along
+from .robot import (
+    ALIGN_MAX_M,
+    LIFT_M,
+    OPEN_MARGIN_M,
+    PICK_WRIST_SLOTS,
+    STANDOFF_M,
+    STOPPED,
+    AgentError,
+    Look,
+    RobotTools,
+    _cm,
+    _empty_gap,
+    _shifted,
+    encode_jpeg,
+    gripper_shape,
+    mark_pair,
+)
+from .robot import EMPTY_MARGIN_M as _EMPTY_MARGIN_M
+from .workspace import HELD, MISSING, ON_DESK, Item, Workspace
+
+_logger = logging.getLogger(__name__)
+
+# Most things one survey takes, and most of one kind it finds by words.
+SURVEY_MAX = 16
+COUNT_MAX = 8
+# An object is centred between the fingers when the wrist camera puts it
+# this close to the line they come down on (m) ...
+CENTRED_M = 0.003
+# ... and pick_item moves across at most this many times to get there.
+ALIGN_TRIES = 3
+# What the wrist camera finds is the kept item when its size is within
+# these shares of the kept one (or this many metres of it).
+SIZE_SHARE = (0.5, 2.0)
+SIZE_SLACK_M = 0.012
+# Carrying: the fingertips (and what hangs from them) clear every kept item
+# and rim by this (m).
+CARRY_CLEAR_M = 0.05
+# Dropping into a container: what the gripper holds stays this far above
+# the rim (m). The gripper never goes below the rim.
+DROP_CLEAR_M = 0.02
+# How far a held object is taken to hang below the fingertips (m): half its
+# length, at most the first, and the second when its size isn't known.
+HANG_MAX_M = 0.06
+HANG_DEFAULT_M = 0.03
+# The pose above a container's opening is at least this far above where the
+# gripper lets go (m).
+ABOVE_DROP_M = 0.02
+# A saved drop pose counts as over its container when it leaves the gripper
+# this close to where the opening is now (m).
+POSE_OFF_M = 0.02
+# ... and is too low when it ends this far (m) under the height this place
+# carries at (a longer object hangs lower).
+POSE_LOW_M = 0.01
+# A grip counts as closing on, or letting go of, a kept item this close to
+# the fingertips (m, across).
+NEAR_ITEM_M = 0.04
+
+UP = np.array([0.0, 0.0, 1.0])
+NO_SCENE = "The 3D scene isn't running. Ask the operator to show it in Teleop."
+SCENE_STARTED_OVER = (
+    "The 3D scene started over since the survey, so the kept positions no "
+    "longer hold. Go to rest and survey again."
+)
+
+
+# -- frames and small helpers --------------------------------------------------------
+
+
+def _torso(tools: RobotTools, item: Item | None = None) -> np.ndarray:
+    """``T_torso_scene`` now, checked against ``item``'s scene epoch."""
+    T = tools._torso_now()  # noqa: SLF001
+    if T is None:
+        raise AgentError(NO_SCENE)
+    if item is not None and item.epoch is not None:
+        epoch = getattr(tools._scene, "epoch", item.epoch)  # noqa: SLF001
+        if epoch != item.epoch:
+            raise AgentError(SCENE_STARTED_OVER)
+    return T
+
+
+def _fingertip_drop(tools: RobotTools) -> float:
+    """How far past the tip frame the fingertips end (m, along the fingers)."""
+    session = tools._session_fn()  # noqa: SLF001
+    shape = gripper_shape(
+        getattr(getattr(session, "controller", None), "gripper_joints", None)
+    )
+    return shape.reach_m - abs(GRIPPER_TIP_OFFSET[2])
+
+
+def _hang(item: Item | None) -> float:
+    if item is None or item.length <= 0:
+        return HANG_DEFAULT_M
+    return float(min(HANG_MAX_M, max(item.length / 2.0, 0.01)))
+
+
+def carry_z(
+    tools: RobotTools, space: Workspace, held: Item | None, T: np.ndarray
+) -> float | None:
+    """The tip height (torso frame, m) to carry at: the fingertips and what
+    hangs from them :data:`CARRY_CLEAR_M` above every kept item and rim.
+    None with an empty workspace."""
+    tops = [
+        float(ws.to_torso(T, item.scene)[2])
+        for item in space.items()
+        if item.status == ON_DESK or item.is_container
+    ]
+    if not tops:
+        return None
+    return max(tops) + CARRY_CLEAR_M + _hang(held) + _fingertip_drop(tools)
+
+
+def _rise(tools: RobotTools, arm: str, z: float | None, steps: list[str]) -> None:
+    """Take ``arm``'s gripper straight up to tip height ``z`` (a move that
+    touches nothing). A refusal goes into ``steps``; the next move is
+    planned clear of the scene either way."""
+    if z is None:
+        return
+    position, quaternion = tools._tip(tools._session(), arm)  # noqa: SLF001
+    if position[2] >= z - 0.005:
+        return
+    try:
+        tools.move_to(arm, [position[0], position[1], z], quaternion, reach=False)
+        steps.append(f"went straight up to carry height, {_cm(z)} cm")
+    except AgentError as exc:
+        if str(exc) == STOPPED:
+            raise
+        steps.append(f"couldn't go up to carry height: {exc}")
+
+
+def keep_out(tools: RobotTools, space: Workspace) -> np.ndarray | None:
+    """The kept containers' walls as torso-frame points (see
+    :attr:`~.robot.RobotTools.keep_out`), or None."""
+    containers = [i for i in space.items() if i.is_container]
+    if not containers:
+        return None
+    T = tools._torso_now()  # noqa: SLF001
+    if T is None:
+        return None
+    epoch = getattr(tools._scene, "epoch", None)  # noqa: SLF001
+    walls = [
+        ws.wall_points(item, T)
+        for item in containers
+        if item.epoch is None or epoch is None or item.epoch == epoch
+    ]
+    walls = [w for w in walls if len(w)]
+    return np.concatenate(walls) if walls else None
+
+
+def _wrist(tools: RobotTools, arm: str) -> tuple[bytes | None, dict[str, Any]]:
+    """``arm``'s wrist image now and what to add to a result about it."""
+    try:
+        view = tools.wrist_view(arm)
+    except AgentError as exc:
+        if str(exc) == STOPPED:
+            raise
+        return None, {}
+    except Exception:  # noqa: BLE001 - the result still counts
+        _logger.warning("agent: the wrist view failed", exc_info=True)
+        return None, {}
+    if view is None:
+        return None, {}
+    jpeg, info = view
+    extra: dict[str, Any] = {"camera": info.get("camera", f"{arm}_arm")}
+    if info.get("guides") is not None:
+        extra["guides"] = info["guides"]
+    return jpeg, extra
+
+
+def _stopped(
+    tools: RobotTools,
+    out: dict[str, Any],
+    arm: str | None,
+    stage: str,
+    why: str,
+    then: str,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """A compound tool's result when it stopped at ``stage``."""
+    if why == STOPPED:
+        raise AgentError(STOPPED)
+    out.update(ok=False, stage=stage, stopped=why, next=then)
+    jpeg = None
+    if arm in ("left", "right"):
+        jpeg, extra = _wrist(tools, arm)
+        if jpeg is not None:
+            out["wrist_camera"] = (
+                f"The image is the {extra['camera']} camera where it stopped."
+            )
+            if "guides" in extra:
+                out["guides"] = extra["guides"]
+    return jpeg, out
+
+
+# -- survey ---------------------------------------------------------------------------
+
+
+def _region_points(look: Look, T: np.ndarray, box: list[float]) -> np.ndarray:
+    """The depth points (torso frame) inside ``box`` (``x1, y1, x2, y2`` in
+    the camera image's pixels) of ``look``."""
+    iw, ih = look.image
+    gw, gh = look.grid
+    x1, x2 = sorted((float(box[0]), float(box[2])))
+    y1, y2 = sorted((float(box[1]), float(box[3])))
+    c1 = max(0, math.floor((x1 + 0.5) * gw / iw - 0.5))
+    c2 = min(gw - 1, math.ceil((x2 + 0.5) * gw / iw - 0.5))
+    r1 = max(0, math.floor((y1 + 0.5) * gh / ih - 0.5))
+    r2 = min(gh - 1, math.ceil((y2 + 0.5) * gh / ih - 0.5))
+    if c2 < c1 or r2 < r1:
+        return np.zeros((0, 3))
+    depth = np.asarray(look.depth[r1 : r2 + 1, c1 : c2 + 1], np.float64)
+    v, u = np.nonzero(np.isfinite(depth) & (depth > 0.05))
+    z = depth[v, u]
+    fx, fy, cx, cy = (float(k) for k in look.K)
+    cam = np.c_[(u + c1 - cx) / fx * z, (v + r1 - cy) / fy * z, z, np.ones(len(z))]
+    M = np.asarray(T, np.float64) @ np.asarray(look.T_scene_cam, np.float64)
+    return (cam @ M.T)[:, :3]
+
+
+def _container_shape(tools: RobotTools, points: np.ndarray) -> dict[str, Any] | None:
+    """A container's opening from the depth points on it (torso frame): the
+    middle at the rim, the two half sides (inside the walls) and how high
+    the rim stands. None when the points show no rim."""
+    import cv2  # noqa: PLC0415
+
+    if len(points) < 40:
+        return None
+    z = points[:, 2]
+    low, high = float(np.percentile(z, 2)), float(np.percentile(z, 98))
+    if high - low < 0.008:
+        return None
+    rim = points[z > high - 0.012]
+    if len(rim) < 12:
+        return None
+    (cx, cy), (w, h), angle = cv2.minAreaRect(rim[:, :2].astype(np.float32))
+    if min(w, h) < 0.02:
+        return None
+    a = math.radians(float(angle))
+    u = np.array([math.cos(a), math.sin(a), 0.0])
+    v = np.array([-math.sin(a), math.cos(a), 0.0])
+    centre = np.array([float(cx), float(cy), high])
+    try:
+        below = tools.support_below(centre, UP, float(max(w, h)))
+    except Exception:  # noqa: BLE001 - the region's own lowest then
+        below = None
+    half_u = max(0.01, w / 2.0 - ws.WALL_M)
+    half_v = max(0.01, h / 2.0 - ws.WALL_M)
+    inner = points[
+        (np.abs((points - centre) @ u) < half_u * 0.6)
+        & (np.abs((points - centre) @ v) < half_v * 0.6)
+    ]
+    floor = float(np.median(inner[:, 2])) if len(inner) else low
+    return {
+        "centre": centre,
+        "u": u * half_u,
+        "v": v * half_v,
+        "rim": float(below) if below is not None and below > 0.005 else high - low,
+        "deep": max(0.0, high - floor),
+    }
+
+
+def _label(rgb: np.ndarray, x: float, y: float, text: str) -> np.ndarray:
+    import cv2  # noqa: PLC0415
+
+    out = np.ascontiguousarray(rgb)
+    scale = max(0.45, out.shape[1] / 2200)
+    at = (round(x) + 8, round(y) - 8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(out, text, at, font, scale, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(out, text, at, font, scale, (255, 214, 0), 1, cv2.LINE_AA)
+    return out
+
+
+def _outline(rgb: np.ndarray, corners: list[tuple[float, float]]) -> np.ndarray:
+    import cv2  # noqa: PLC0415
+
+    out = np.ascontiguousarray(rgb)
+    poly = np.array([[round(x), round(y)] for x, y in corners], np.int32)
+    cv2.polylines(out, [poly.reshape(-1, 1, 2)], True, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.polylines(out, [poly.reshape(-1, 1, 2)], True, (60, 220, 255), 2, cv2.LINE_AA)
+    return out
+
+
+def _painted(rgb: np.ndarray, box: list[float]) -> np.ndarray:
+    """``rgb`` with ``box`` painted in the colour around it, so the finder's
+    next answer for the same words is another object."""
+    out = np.array(rgb)
+    h, w = out.shape[:2]
+    x1, y1 = max(0, math.floor(box[0]) - 3), max(0, math.floor(box[1]) - 3)
+    x2, y2 = min(w - 1, math.ceil(box[2]) + 3), min(h - 1, math.ceil(box[3]) + 3)
+    a, b = max(0, x1 - 6), max(0, y1 - 6)
+    c, d = min(w - 1, x2 + 6), min(h - 1, y2 + 6)
+    ring = np.ones((d - b + 1, c - a + 1), bool)
+    ring[y1 - b : y2 - b + 1, x1 - a : x2 - a + 1] = False
+    around = out[b : d + 1, a : c + 1][ring]
+    fill = np.median(around, axis=0) if len(around) else np.array([120, 120, 120])
+    out[y1 : y2 + 1, x1 : x2 + 1] = fill.astype(out.dtype)
+    return out
+
+
+def _frame_packet(
+    look: Look, msg: bytes, T: np.ndarray, rgb: np.ndarray, n: int
+) -> Any:
+    """A frame packet of ``look``'s cloud with the image ``rgb`` in place of
+    its own (the camera image's size)."""
+    from ..scene import clouds as live_clouds  # noqa: PLC0415
+    from ..servo.types import FramePacket, ServoFrame  # noqa: PLC0415
+
+    cloud = live_clouds.decode_cloud(msg)
+    frame = ServoFrame(
+        slot=look.camera,
+        seq=int(cloud.seq),
+        t=0.0,
+        rgb=np.ascontiguousarray(rgb),
+        depth=np.asarray(cloud.depth, np.float32),
+        K=cloud.K,
+        T_torso_cam=np.asarray(T, np.float64)
+        @ np.asarray(cloud.T_scene_cam, np.float64),
+    )
+    return FramePacket(key=(int(cloud.epoch), int(cloud.seq) * 100 + n), frame=frame)
+
+
+def _camera_image(msg: bytes) -> np.ndarray:
+    """A cloud message's colour image at its own size, RGB."""
+    import cv2  # noqa: PLC0415
+
+    from ..scene import clouds as live_clouds  # noqa: PLC0415
+
+    jpeg = live_clouds.decode_cloud(msg).jpeg
+    bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise AgentError("The camera image couldn't be read. Look again.")
+    return bgr[..., ::-1].copy()
+
+
+def _numbers(value: Any, n: int) -> list[float] | None:
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) == n
+        and all(isinstance(v, (int, float)) and math.isfinite(v) for v in value)
+    ):
+        return [float(v) for v in value]
+    return None
+
+
+def survey(
+    tools: RobotTools,
+    space: Workspace,
+    things: list[dict[str, Any]],
+    *,
+    camera: str | None = None,
+    fresh: bool = False,
+    stamp: dict[str, Any] | None = None,
+    task: str = "",
+) -> tuple[bytes, dict[str, Any]]:
+    """Find the task's objects and containers in ``camera``'s newest image
+    and keep each in ``space`` (see the module docs and :mod:`.workspace`).
+
+    Each of ``things`` names one: ``words`` (found by the vision model),
+    or a place in the last image the agent saw from that camera: ``x`` and
+    ``y`` on it, a ``box`` round it, or ``fingers`` (the two pixels a pick's
+    fingers close on, which needs no vision model). ``container`` marks one
+    to put things in, ``count`` asks for several of the same words, and
+    ``name`` is what to call it. Returns the image with everything it kept
+    marked, and the list. Nothing moves."""
+    from ..scene.types import HEAD_SLOT  # noqa: PLC0415
+    from ..servo.sources import packet_of  # noqa: PLC0415
+    from ..servo.types import Prompt  # noqa: PLC0415
+
+    tools._check()  # noqa: SLF001
+    camera = camera or HEAD_SLOT
+    if camera in PICK_WRIST_SLOTS and tools._on_hardware():  # noqa: SLF001
+        raise AgentError(
+            "Survey through the overhead camera: a wrist camera's place on "
+            "the robot isn't measured well enough to keep positions from."
+        )
+    if not isinstance(things, list) or not things:
+        raise AgentError(
+            "Say what to find: things is a list, each with words, a pixel "
+            "(x, y), a box or fingers."
+        )
+    if len(things) > SURVEY_MAX:
+        raise AgentError(f"Survey at most {SURVEY_MAX} things at a time.")
+    T = _torso(tools)
+    epoch = getattr(tools._scene, "epoch", None)  # noqa: SLF001
+    before = tools._looks.get(camera)  # noqa: SLF001
+    look, msg = tools._take_look(camera)  # noqa: SLF001
+    if epoch is None:
+        epoch = look.epoch
+    packet = packet_of(msg, T)
+    if packet is None:
+        raise AgentError("The camera image couldn't be read. Look again.")
+    session = tools._session_fn()  # noqa: SLF001
+    if fresh:
+        space.clear(task)
+    kept: list[tuple[Item, dict[str, Any]]] = []
+    missed: list[dict[str, Any]] = []
+    rgb = np.array(look.rgb)
+    painted: np.ndarray | None = None
+    finds = 0
+
+    def pixels_of(x: float, y: float) -> tuple[float, float]:
+        if before is None:
+            raise AgentError(f"Look through the {camera} camera first.")
+        return tools._prompt_pixels(before, x, y)  # noqa: SLF001
+
+    def keep(
+        thing: dict[str, Any],
+        label: str,
+        top: np.ndarray,
+        width: float,
+        length: float,
+        a: np.ndarray | None,
+        b: np.ndarray | None,
+        by: str,
+        shape: dict[str, Any] | None,
+    ) -> None:
+        nonlocal rgb
+        container = shape is not None
+        wanted = str(thing.get("name") or "").strip() or label
+        known = space.find(wanted) if thing.get("name") else None
+        name = known.name if known is not None else space.unique_name(wanted)
+        height = float(shape["rim"]) if shape else 0.0
+        if not container:
+            try:
+                below = tools.support_below(top, UP, width)
+            except Exception:  # noqa: BLE001 - read again at the pick
+                below = None
+            height = 0.0 if below is None else max(0.0, float(below))
+        item = Item(
+            name=name,
+            kind="container" if container else "item",
+            words=str(thing.get("words") or "").strip() or name,
+            scene=[float(v) for v in ws.to_scene(T, top)],
+            torso=[float(v) for v in top],
+            width=float(width),
+            length=float(length),
+            height=height,
+            grasp=None
+            if a is None or b is None
+            else [[float(v) for v in ws.to_scene(T, p)] for p in (a, b)],
+            grasp_by=by,
+            camera=camera,
+            seen=time.time(),
+            epoch=epoch,
+            status=ON_DESK,
+            arm="left" if float(top[1]) >= 0 else "right",
+            setup=dict(stamp or {}),
+            drop=known.drop if known is not None and container else None,
+        )
+        if shape is not None:
+            R = np.linalg.inv(T)[:3, :3]
+            item.axes = [[float(v) for v in R @ shape[k]] for k in ("u", "v")]
+        space.put(item, task=task or None)
+        row: dict[str, Any] = {
+            "name": name,
+            "kind": item.kind,
+            "at_cm": [_cm(v) for v in top],
+            "arm": item.arm,
+            "status": item.status,
+        }
+        if shape is not None:
+            row["opening_cm"] = [_cm(2 * np.linalg.norm(shape[k])) for k in ("u", "v")]
+            row["rim_cm"] = _cm(shape["rim"])
+            row["deep_cm"] = _cm(shape["deep"])
+            corners = [
+                tools.project(look, top + su * shape["u"] + sv * shape["v"])
+                for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1))
+            ]
+            if all(c is not None for c in corners):
+                rgb = _outline(rgb, corners)  # type: ignore[arg-type]
+        else:
+            row["size_cm"] = [_cm(width), _cm(length), _cm(height)]
+            stroke = None if session is None else tools.max_width(session, item.arm)
+            if stroke is not None and width > stroke:
+                row["note"] = (
+                    f"It is {_cm(width)} cm across and the gripper opens "
+                    f"{_cm(stroke)} cm. Give fingers on a narrower part."
+                )
+            if a is not None and b is not None:
+                pa, pb = tools.project(look, a), tools.project(look, b)
+                if pa is not None and pb is not None:
+                    rgb = mark_pair(rgb, *pa, *pb)
+        at = tools.project(look, top)
+        if at is not None:
+            row["pixel"] = [round(v) for v in at]
+            rgb = _label(rgb, at[0], at[1], name)
+        kept.append((item, row))
+
+    def from_estimate(thing: dict[str, Any], label: str, est: Any) -> bool:
+        if not est.found:
+            return False
+        top = est.array("top")
+        axis = est.array("grasp_axis")
+        if top is None or axis is None:
+            return False
+        if thing.get("container"):
+            shape = None
+            if est.box is not None:
+                shape = _container_shape(tools, _region_points(look, T, est.box))
+            if shape is None:
+                return False
+            keep(thing, label, shape["centre"], 2 * float(np.linalg.norm(shape["u"])),
+                 2 * float(np.linalg.norm(shape["v"])), None, None, "finder", shape)  # fmt: skip
+            return True
+        axis = axis - UP * float(axis @ UP)
+        norm = float(np.linalg.norm(axis))
+        axis = axis / norm if norm > 1e-6 else np.array([1.0, 0.0, 0.0])
+        width, length = float(est.width_m), float(est.length_m)
+        keep(thing, label, top, width, length, top - axis * width / 2.0,
+             top + axis * width / 2.0, "finder", None)  # fmt: skip
+        return True
+
+    for n, thing in enumerate(things, 1):
+        if not isinstance(thing, dict):
+            raise AgentError(
+                "Each of things is an object: words, x and y, box or fingers."
+            )
+        words = str(thing.get("words") or "").strip()
+        label = str(thing.get("name") or "").strip() or words or f"thing {n}"
+        fingers = _numbers(thing.get("fingers"), 4)
+        box = _numbers(thing.get("box"), 4)
+        x, y = thing.get("x"), thing.get("y")
+        point = (
+            (float(x), float(y))
+            if isinstance(x, (int, float)) and isinstance(y, (int, float))
+            else None
+        )
+        try:
+            if fingers is not None and not thing.get("container"):
+                x1, y1, x2, y2 = fingers
+                if before is None:
+                    raise AgentError(f"Look through the {camera} camera first.")
+                top_scene, _normal, T_now = tools.locate(
+                    camera, (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                )
+                top = ws.to_torso(T_now, top_scene)
+                ends = []
+                for px, py in ((x1, y1), (x2, y2)):
+                    origin, direction = tools.ray(before, px, py)
+                    o = ws.to_torso(T_now, origin)
+                    d = T_now[:3, :3] @ direction
+                    if abs(float(d[2])) < 1e-3:
+                        raise AgentError("The camera sees that side edge-on.")
+                    ends.append(o + d * ((top[2] - o[2]) / d[2]))
+                width = float(np.linalg.norm(ends[1] - ends[0]))
+                keep(thing, label, top, width, width, ends[0], ends[1], "agent", None)
+                continue
+            if thing.get("container") and box is not None and not words:
+                a = pixels_of(min(box[0], box[2]), min(box[1], box[3]))
+                b = pixels_of(max(box[0], box[2]), max(box[1], box[3]))
+                shape = _container_shape(
+                    tools, _region_points(look, T, [a[0], a[1], b[0], b[1]])
+                )
+                if shape is None:
+                    raise AgentError(
+                        "The depth shows no rim in that box. Give a box round "
+                        "the whole container, or its words."
+                    )
+                keep(thing, label, shape["centre"], 2 * float(np.linalg.norm(shape["u"])),
+                     2 * float(np.linalg.norm(shape["v"])), None, None, "agent", shape)  # fmt: skip
+                continue
+            if box is not None:
+                a = pixels_of(min(box[0], box[2]), min(box[1], box[3]))
+                b = pixels_of(max(box[0], box[2]), max(box[1], box[3]))
+                prompts = [Prompt(box=(a[0], a[1], b[0], b[1]))]
+            elif point is not None:
+                prompts = [Prompt(point=pixels_of(*point))]
+            elif words:
+                count = thing.get("count")
+                count = int(count) if isinstance(count, (int, float)) else 1
+                prompts = [Prompt(text=words)] * max(1, min(COUNT_MAX, count))
+            else:
+                raise AgentError("Give words, a pixel (x, y), a box or fingers.")
+            perceive.finder(tools)
+            found = 0
+            for i, prompt in enumerate(prompts):
+                tools._check()  # noqa: SLF001
+                use = packet
+                if i > 0:
+                    # The same words again: paint over what they found.
+                    assert painted is not None
+                    finds += 1
+                    use = _frame_packet(look, msg, T, painted, finds)
+                est = perceive.estimate(tools, use, prompt)
+                one = label if len(prompts) == 1 else f"{label} {i + 1}"
+                if not from_estimate(thing, one, est):
+                    break
+                found += 1
+                if len(prompts) > 1 and est.box is not None:
+                    if painted is None:
+                        painted = _camera_image(msg)
+                    painted = _painted(painted, est.box)
+            if found == 0:
+                why = (
+                    "The image shows it, but the depth shows no rim."
+                    if thing.get("container")
+                    else "Not found in this image."
+                )
+                missed.append({"thing": label, "why": why})
+            elif found < len(prompts):
+                missed.append(
+                    {"thing": label, "why": f"Found {found} of {len(prompts)}."}
+                )
+        except AgentError as exc:
+            if str(exc) == STOPPED:
+                raise
+            missed.append({"thing": label, "why": str(exc)})
+    tools._keep_look(look)  # noqa: SLF001
+    sw, sh = look.shown
+    out: dict[str, Any] = {
+        "camera": camera,
+        "width": sw,
+        "height": sh,
+        "items": [row for _item, row in kept],
+    }
+    if missed:
+        out["not_found"] = missed
+    hidden = _arms_in_view(tools, look, [item for item, _row in kept])
+    if hidden:
+        which = (
+            "Both grippers are" if len(hidden) > 1 else f"The {hidden[0]} gripper is"
+        )
+        out["note"] = (
+            f"{which} over the desk in this camera's view and may hide "
+            "things. Go to rest and survey again if something is missing."
+        )
+    out["next"] = (
+        "These are kept in the workspace. Use pick_and_place, pick_item and "
+        "place_in with their names. Positions are in cm in the torso frame."
+    )
+    return encode_jpeg(rgb), out
+
+
+def _arms_in_view(tools: RobotTools, look: Look, kept: list[Item]) -> list[str]:
+    """The arms whose gripper is in ``look``'s view and above what was
+    kept: between the camera and the desk."""
+    session = tools._session_fn()  # noqa: SLF001
+    if session is None or not kept:
+        return []
+    level = min(float(item.torso[2]) for item in kept) + 0.03
+    hidden = []
+    for arm in ("left", "right"):
+        try:
+            position, _ = tools._tip(session, arm)  # noqa: SLF001
+        except AgentError:
+            continue
+        tip = np.asarray(position, np.float64)
+        if tip[2] > level and tools.project(look, tip) is not None:
+            hidden.append(arm)
+    return hidden
+
+
+def listing(
+    tools: RobotTools, space: Workspace, stamp: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """The workspace for the agent to read: every item, where it is in the
+    torso frame now and its status."""
+    items = space.items()
+    if not items:
+        return {
+            "items": [],
+            "note": "The workspace is empty. Call survey to find the task's things.",
+        }
+    T = tools._torso_now()  # noqa: SLF001
+    epoch = getattr(tools._scene, "epoch", None)  # noqa: SLF001
+    rows = []
+    stale = False
+    for item in items:
+        row: dict[str, Any] = {
+            "name": item.name,
+            "kind": item.kind,
+            "status": item.status,
+            "arm": item.arm,
+            "seen_by": item.camera,
+            "seen_s_ago": round(max(0.0, time.time() - item.seen)),
+        }
+        over = item.epoch is not None and epoch is not None and item.epoch != epoch
+        stale = stale or over
+        if T is not None and not over:
+            row["at_cm"] = [_cm(v) for v in ws.to_torso(T, item.scene)]
+        else:
+            row["seen_at_cm"] = [_cm(v) for v in item.torso]
+        if item.is_container:
+            row["opening_cm"] = [_cm(item.width), _cm(item.length)]
+            row["rim_cm"] = _cm(item.height)
+            if item.drop:
+                row["drop_pose"] = item.drop.get("pose")
+        else:
+            row["size_cm"] = [_cm(item.width), _cm(item.length), _cm(item.height)]
+        why = None if stamp is None else ws.differs(item.setup, stamp)
+        if why is not None:
+            row["hint_only"] = f"Verify it: {why}."
+        rows.append(row)
+    out: dict[str, Any] = {"items": rows}
+    if space.task:
+        out["task"] = space.task
+    if stale:
+        out["note"] = SCENE_STARTED_OVER
+    elif T is None:
+        out["note"] = NO_SCENE
+    return out
+
+
+# -- picking a kept item ------------------------------------------------------------------
+
+
+def _item_to_pick(space: Workspace, name: str) -> Item:
+    item = space.get(name)
+    if item.is_container:
+        raise AgentError(
+            f"{item.name} is a container. Name an item to pick, or use "
+            "place_in to put something in it."
+        )
+    if item.status == HELD:
+        raise AgentError(f"The {item.arm} gripper already holds {item.name}.")
+    if item.grasp is None:
+        raise AgentError(
+            f"{item.name} has no finger points. Survey it again with fingers."
+        )
+    return item
+
+
+def _chosen(tools: RobotTools, item: Item, arm: str | None, T: np.ndarray) -> Any:
+    assert item.grasp is not None
+    top = ws.to_torso(T, item.scene)
+    a, b = (ws.to_torso(T, p) for p in item.grasp)
+    return tools.grasp_at(
+        top,
+        a,
+        b,
+        arm=arm if arm in ("left", "right") else item.arm,
+        surface=item.height if item.height > 0 else None,
+    )
+
+
+def line_up_item(
+    tools: RobotTools,
+    space: Workspace,
+    name: str,
+    *,
+    arm: str | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """:meth:`~.robot.RobotTools.line_up` over the kept item ``name``: the
+    gripper stops :data:`~.robot.STANDOFF_M` above it, turned and open, and
+    the wrist image comes back with the fingers marked. No look is needed:
+    the head camera may be hidden by the arm."""
+    tools._check()  # noqa: SLF001
+    item = _item_to_pick(space, name)
+    T = _torso(tools, item)
+    held = space.held_by(arm or item.arm or "")
+    if held is not None:
+        raise AgentError(
+            f"The {held.arm} gripper still holds {held.name}. Put it down "
+            "first, with place_in."
+        )
+    chosen = _chosen(tools, item, arm, T)
+    tools._check_support(chosen)  # noqa: SLF001
+    # The kept correction is for overhead positions: a wrist camera's own
+    # measurement needs none.
+    learned = None if item.refined else tools.learned_offset(chosen.side)
+    if learned is not None:
+        chosen = _shifted(chosen, learned)
+    jpeg, out = tools._line_up_to(  # noqa: SLF001
+        chosen,
+        item.camera if not item.refined else "overhead",
+        None,
+        "above",
+        learned=np.zeros(3) if learned is None else learned,
+        aligned=np.zeros(3),
+    )
+    out["item"] = item.name
+    return jpeg, out
+
+
+def _plausible(item: Item, est: Any, across: float) -> bool:
+    """Whether what the wrist camera found is the kept item: near where the
+    gripper lined up and about its size."""
+    if across > ALIGN_MAX_M:
+        return False
+    for seen, kept in (
+        (float(est.width_m), item.width),
+        (float(est.length_m), item.length),
+    ):
+        if kept <= 0:
+            continue
+        lo, hi = SIZE_SHARE[0] * kept, SIZE_SHARE[1] * kept
+        if not (min(lo, kept - SIZE_SLACK_M) <= seen <= max(hi, kept + SIZE_SLACK_M)):
+            return False
+    return True
+
+
+def _see_in_wrist(
+    tools: RobotTools, arm: str, item: Item, aim: np.ndarray, axis: np.ndarray
+) -> tuple[Any, np.ndarray] | None:
+    """The kept item as ``arm``'s wrist camera sees it now: the tracker's
+    estimate and how far across from ``aim`` (where the gripper lined up,
+    torso frame) its top is. None when the camera doesn't show it there."""
+    from ..servo.sources import packet_of  # noqa: PLC0415
+    from ..servo.types import Prompt  # noqa: PLC0415
+
+    wrist = f"{arm}_arm"
+    look, msg = tools._take_look(wrist)  # noqa: SLF001
+    packet = packet_of(msg, tools._torso_now())  # noqa: SLF001
+    if packet is None:
+        return None
+    prompts = []
+    at = tools.project(look, aim)
+    if at is not None:
+        prompts.append(Prompt(point=tools._prompt_pixels(look, *at)))  # noqa: SLF001
+    if item.words:
+        prompts.append(Prompt(text=item.words))
+    for prompt in prompts:
+        tools._check()  # noqa: SLF001
+        try:
+            est = perceive.estimate(tools, packet, prompt, axis)
+        except AgentError as exc:
+            if str(exc) == STOPPED:
+                raise
+            continue
+        top = est.array("top") if est.found else None
+        if top is None or est.array("grasp_axis") is None:
+            continue
+        off = top - aim
+        off = off - axis * float(off @ axis)
+        if _plausible(item, est, float(np.linalg.norm(off))):
+            return est, off
+    return None
+
+
+def _centre(
+    tools: RobotTools, space: Workspace, item: Item, arm: str, steps: list[str]
+) -> dict[str, Any]:
+    """Centre ``arm``'s lined-up gripper on ``item`` from its wrist camera
+    (see the module docs). ``centred`` True, or False with ``why``."""
+    try:
+        perceive.finder(tools)
+    except AgentError as exc:
+        return {"centred": False, "why": str(exc), "seen": False}
+    moved = np.zeros(3)
+    for move in range(ALIGN_TRIES + 1):
+        lined = tools._lined.get(arm)  # noqa: SLF001
+        if lined is None:
+            return {"centred": False, "why": "The gripper is no longer lined up."}
+        chosen = lined.chosen
+        aim = np.asarray(chosen.grasp.point, np.float64)
+        axis = np.asarray(chosen.grasp.axis, np.float64)
+        tools._wait_fresh(f"{arm}_arm")  # noqa: SLF001
+        seen = _see_in_wrist(tools, arm, item, aim, axis)
+        if seen is None:
+            return {
+                "centred": False,
+                "seen": False,
+                "why": f"The wrist camera doesn't show {item.words} where it lined up.",
+            }
+        est, off = seen
+        far = float(np.linalg.norm(off))
+        top = est.array("top")
+        if far <= CENTRED_M:
+            _refine(tools, space, item, arm, est, top)
+            out: dict[str, Any] = {"centred": True, "off_cm": _cm(far), "moves": move}
+            if move:
+                out["moved_cm"] = [_cm(v) for v in moved]
+            return out
+        if move == ALIGN_TRIES:
+            return {
+                "centred": False,
+                "seen": True,
+                "why": f"It is still {_cm(far)} cm off centre after "
+                f"{ALIGN_TRIES} moves.",
+            }
+        # Line up again on what the wrist camera measured, as align does.
+        if item.grasp_by == "agent":
+            half = np.asarray(chosen.closing, np.float64) * (chosen.width / 2.0)
+        else:
+            grasp_axis = est.array("grasp_axis")
+            grasp_axis = grasp_axis - axis * float(grasp_axis @ axis)
+            norm = float(np.linalg.norm(grasp_axis))
+            if norm < 1e-6:
+                grasp_axis, norm = np.asarray(chosen.closing, np.float64), 1.0
+            half = grasp_axis / norm * (float(est.width_m) / 2.0)
+        again = tools.grasp_at(
+            top,
+            top - half,
+            top + half,
+            arm=arm,
+            surface=item.height if item.height > 0 else None,
+        )
+        tools._check_support(again)  # noqa: SLF001
+        tools._line_up_to(  # noqa: SLF001
+            again,
+            lined.camera,
+            None,
+            lined.approach,
+            learned=lined.learned,
+            aligned=lined.aligned + off,
+        )
+        moved = moved + off
+        steps.append(f"moved {_cm(far)} cm across to centre it in the wrist camera")
+    return {"centred": False, "why": "It didn't centre."}
+
+
+def _refine(
+    tools: RobotTools, space: Workspace, item: Item, arm: str, est: Any, top: np.ndarray
+) -> None:
+    """Keep what the wrist camera measured as ``item``'s position."""
+    T = tools._torso_now()  # noqa: SLF001
+    if T is None:
+        return
+    changes: dict[str, Any] = {
+        "scene": [float(v) for v in ws.to_scene(T, top)],
+        "torso": [float(v) for v in top],
+        "camera": f"{arm}_arm",
+        "seen": time.time(),
+        "refined": True,
+    }
+    if item.grasp_by != "agent":
+        axis = est.array("grasp_axis")
+        axis = axis - UP * float(axis @ UP)
+        norm = float(np.linalg.norm(axis))
+        if norm > 1e-6:
+            half = axis / norm * (float(est.width_m) / 2.0)
+            changes["grasp"] = [
+                [float(v) for v in ws.to_scene(T, p)] for p in (top - half, top + half)
+            ]
+            changes["width"] = float(est.width_m)
+            changes["length"] = float(est.length_m)
+    try:
+        space.update(item.name, **changes)
+    except (AgentError, OSError):
+        _logger.warning("agent: keeping a refined position failed", exc_info=True)
+
+
+def pick_item(
+    tools: RobotTools,
+    space: Workspace,
+    name: str,
+    *,
+    arm: str | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """Pick the kept item ``name`` in one call: line up over it, centre on
+    it from the wrist camera, go in, close, lift and go up to carry height.
+    Returns the wrist image and one result: the ``stage`` it reached,
+    ``ok``, what the jaws say, and what to do when it stopped."""
+    out: dict[str, Any] = {"item": name}
+    steps: list[str] = []
+    out["steps"] = steps
+    side: str | None = None
+    try:
+        item = _item_to_pick(space, name)
+        out["item"] = item.name
+        jpeg, lined = line_up_item(tools, space, item.name, arm=arm)
+        side = str(lined["arm"])
+        out["arm"] = side
+        steps.append(lined["step"])
+        for key in ("kept_correction_cm", "lift_moved_to", "base_moved_cm", "width_cm"):
+            if key in lined:
+                out[key] = lined[key]
+    except AgentError as exc:
+        return _stopped(
+            tools, out, side, "line up", str(exc),
+            "Nothing was picked. If the item moved or the way is blocked, go "
+            "to rest and survey again.",
+        )  # fmt: skip
+    if lined.get("wrist_camera", "") is None:
+        steps.append("this arm has no wrist camera, so it went in as planned")
+    else:
+        try:
+            centred = _centre(tools, space, item, side, steps)
+        except AgentError as exc:
+            return _stopped(
+                tools, out, side, "centre", str(exc),
+                "The gripper is lined up over the item and open. Check the "
+                "image, then align and grasp by hand, or survey again.",
+            )  # fmt: skip
+        out["centred"] = centred
+        if not centred["centred"]:
+            return _stopped(
+                tools, out, side, "centre", centred["why"],
+                "The gripper is lined up 10 cm above where the item was kept, "
+                "open. On the image, call align with the two finger points, "
+                "then grasp. If the item isn't in the image, go to rest and "
+                "survey again.",
+            )  # fmt: skip
+    try:
+        grasped = tools.grasp(side)
+    except AgentError as exc:
+        return _stopped(
+            tools, out, side, "grasp", str(exc),
+            "Look at the image. Line up again with line_up and the item's "
+            "name, or survey again if it moved.",
+        )  # fmt: skip
+    steps.extend(grasped.get("steps", [])[1:])
+    for key in (
+        "holding", "jaws_stopped_cm", "jaws_after_lift_cm", "check", "touched",
+        "aligned_by_cm", "point_cm",
+    ):  # fmt: skip
+        if key in grasped:
+            out[key] = grasped[key]
+    holding = grasped.get("holding")
+    if holding in (True, "unsure", "unknown"):
+        space.update(item.name, status=HELD, arm=side)
+    else:
+        out["status"] = item.status
+        return _stopped(
+            tools, out, side, "grasp",
+            str(grasped.get("check") or "The jaws closed on nothing."),
+            "The item may have moved. Look at the image. Pick it again once, "
+            "then go to rest and survey again.",
+        )  # fmt: skip
+    try:
+        _rise(tools, side, carry_z(tools, space, item, _torso(tools)), steps)
+    except AgentError as exc:
+        return _stopped(
+            tools, out, side, "lift", str(exc),
+            "The gripper holds the item. Look before the next move.",
+        )  # fmt: skip
+    jpeg, extra = _wrist(tools, side)
+    if jpeg is not None:
+        out["wrist_camera"] = (
+            f"The image is the {extra['camera']} camera after the lift. Check "
+            "the item is between the fingers."
+        )
+        if "guides" in extra:
+            out["guides"] = extra["guides"]
+    out.update(ok=holding is True, stage="lifted", status=HELD)
+    if holding is not True:
+        out["next"] = (
+            "The jaws can't tell whether they hold it. Check the image before "
+            "you place."
+        )
+    return jpeg, out
+
+
+def reach_item(
+    tools: RobotTools, space: Workspace, name: str, *, arm: str | None = None
+) -> dict[str, Any]:
+    """Move a gripper to :data:`~.robot.STANDOFF_M` above the kept item or
+    container ``name``, without going in. It opens on the way, unless it
+    holds a kept item."""
+    tools._check()  # noqa: SLF001
+    item = space.get(name)
+    T = _torso(tools, item)
+    top = ws.to_torso(T, item.scene)
+    side = arm if arm in ("left", "right") else item.arm or "left"
+    _, quaternion = tools._tip(tools._session(), side)  # noqa: SLF001
+    q = orient_along(UP, quaternion)
+    grip = None if space.held_by(side) is not None else 1.0
+    out = tools.move_to(side, [float(v) for v in top + UP * STANDOFF_M], q, grip=grip)
+    out["item"] = item.name
+    out["point_cm"] = [_cm(v) for v in top]
+    return out
+
+
+# -- putting down ---------------------------------------------------------------------------
+
+
+def _holds_nothing(tools: RobotTools, arm: str) -> bool:
+    """Whether ``arm``'s jaws read as closed on nothing (False when the
+    robot doesn't say, or the arm hasn't learned its empty reading)."""
+    session = tools._session()  # noqa: SLF001
+    measured = tools._measured(session, arm)  # noqa: SLF001
+    empty = _empty_gap(arm)
+    if measured is None or empty is None:
+        return False
+    shape = gripper_shape(
+        getattr(getattr(session, "controller", None), "gripper_joints", None)
+    )
+    return max(0.0, measured) * shape.gap_m < empty + _EMPTY_MARGIN_M
+
+
+def place_in(
+    tools: RobotTools,
+    space: Workspace,
+    name: str,
+    *,
+    arm: str | None = None,
+    memory: Any = None,
+    stamp: dict[str, Any] | None = None,
+    drop_cm: float | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """Drop what ``arm`` holds into the kept container ``name``: go above
+    its opening at carry height, come down until the held object is
+    ``drop_cm`` (default :data:`DROP_CLEAR_M`) above the rim, open, and go
+    straight back up. The gripper never goes below the rim.
+
+    The first place that works keeps the pose above the opening in
+    ``memory`` (the agent's poses). Later places go there joint for joint
+    when the pose still holds on this setup, and by the position when it
+    doesn't or the pose is refused."""
+    out: dict[str, Any] = {"container": name}
+    steps: list[str] = []
+    out["steps"] = steps
+    side: str | None = None
+    try:
+        tools._check()  # noqa: SLF001
+        box = space.get(name)
+        out["container"] = box.name
+        if not box.is_container:
+            raise AgentError(
+                f"{box.name} isn't a container. Survey it with container true, "
+                "or use place with a pixel."
+            )
+        T = _torso(tools, box)
+        held = None
+        if arm in ("left", "right"):
+            side, held = arm, space.held_by(arm)
+        else:
+            holding = [i for i in space.items() if i.status == HELD]
+            if len(holding) == 1:
+                held, side = holding[0], holding[0].arm
+            else:
+                raise AgentError("Say which arm holds the object: left or right.")
+        assert side is not None
+        out["arm"] = side
+        if held is not None:
+            out["item"] = held.name
+        if _holds_nothing(tools, side):
+            if held is not None:
+                space.update(held.name, status=MISSING)
+            raise AgentError(
+                f"The {side} gripper holds nothing: its jaws are closed all "
+                "the way. The object may have dropped."
+            )
+        opening = ws.opening(box, T)
+        short = 2 * min(float(np.linalg.norm(opening[k])) for k in ("u", "v"))
+        if held is not None and held.width > short:
+            raise AgentError(
+                f"{held.name} is {_cm(held.width)} cm across and the opening "
+                f"of {box.name} is {_cm(short)} cm. It doesn't fit."
+            )
+        session = tools._session()  # noqa: SLF001
+        _, quaternion = tools._tip(session, side)  # noqa: SLF001
+        q = orient_along(UP, quaternion)
+        clear = DROP_CLEAR_M if drop_cm is None else max(0.005, float(drop_cm) / 100.0)
+        tip = _fingertip_drop(tools)
+        centre = opening["centre"]
+        drop = centre + UP * (clear + _hang(held) + tip)
+        carry = carry_z(tools, space, held, T)
+        above = centre.copy()
+        above[2] = max(drop[2] + ABOVE_DROP_M, carry or 0.0)
+    except AgentError as exc:
+        return _stopped(
+            tools, out, side, "plan", str(exc),
+            "Nothing moved. Check the workspace, and survey again if the "
+            "container moved.",
+        )  # fmt: skip
+    still_holds = "The gripper still holds the object."
+    # Straight up first, so the way across starts above everything kept.
+    try:
+        _rise(tools, side, above[2], steps)
+    except AgentError as exc:
+        return _stopped(tools, out, side, "go up", str(exc), still_holds)
+    went = _go_above(tools, space, box, side, above, q, memory, stamp, steps, out, T)
+    if went is not None:
+        return _stopped(
+            tools, out, side, "go above", went,
+            still_holds + " Look at the image, then try place_in once more or "
+            "steer with move_gripper_to.",
+        )  # fmt: skip
+    pose_here = None
+    # Keep the pose above the opening when it came here by the position,
+    # unless a kept pose only was refused this once.
+    by_pose = out.get("went_by", "").startswith("saved pose")
+    if not by_pose and not out.get("saved_pose", "").startswith("Refused"):
+        try:
+            pose_here = tools.read_pose()
+        except Exception:  # noqa: BLE001 - placed without keeping the pose
+            pose_here = None
+    try:
+        down = tools.move_to(side, [float(v) for v in drop], q, reach=False, touch=True)
+    except AgentError as exc:
+        return _stopped(
+            tools, out, side, "lower", str(exc),
+            still_holds + " It is above the opening. Look at the image.",
+        )  # fmt: skip
+    if down.get("touched"):
+        out["touched"] = True
+        return _stopped(
+            tools, out, side, "lower",
+            "It touched something above the rim on the way down.",
+            still_holds + " Check on the image that it is over the opening. "
+            "Centre it with move_gripper, then open with set_gripper.",
+        )  # fmt: skip
+    steps.append(
+        f"came down to {_cm(clear + _hang(held))} cm above the rim, over the opening"
+    )
+    try:
+        stroke = tools.max_width(session, side)
+        wide = 1.0
+        if stroke and held is not None and held.width > 0:
+            wide = min(1.0, (held.width + 2 * OPEN_MARGIN_M) / stroke)
+        opened = tools.grip(side, wide)
+    except AgentError as exc:
+        return _stopped(tools, out, side, "open", str(exc), still_holds)
+    steps.append("opened the gripper")
+    if "measured_opening" in opened:
+        out["jaws_opened_to"] = opened["measured_opening"]
+    if held is not None:
+        space.update(held.name, status=ws.placed_in(box.name), arm=side)
+        out["status"] = ws.placed_in(box.name)
+    # The view from the drop height shows what is in the container.
+    jpeg, extra = _wrist(tools, side)
+    if jpeg is not None:
+        out["wrist_camera"] = (
+            f"The image is the {extra['camera']} camera right after it let go, "
+            "from above the opening. Check the object is inside."
+        )
+        if "guides" in extra:
+            out["guides"] = extra["guides"]
+    if pose_here is not None and memory is not None:
+        _keep_drop_pose(
+            tools, space, box, side, above, q, pose_here, memory, stamp, out
+        )
+    try:
+        tools.move_to(side, [float(v) for v in above], q, reach=False)
+        steps.append("went straight back up to carry height")
+    except AgentError as exc:
+        if str(exc) == STOPPED:
+            raise
+        steps.append(f"couldn't go back up: {exc}")
+    out.update(ok=True, stage="placed")
+    return jpeg, out
+
+
+def _go_above(
+    tools: RobotTools,
+    space: Workspace,
+    box: Item,
+    arm: str,
+    above: np.ndarray,
+    q: list[float],
+    memory: Any,
+    stamp: dict[str, Any] | None,
+    steps: list[str],
+    out: dict[str, Any],
+    T: np.ndarray,
+) -> str | None:
+    """Take ``arm`` above ``box``'s opening: by its saved drop pose when
+    that holds now, else by the position. Returns why it couldn't, or None."""
+    target = [float(v) for v in above]
+    drop = box.drop or {}
+    pose = None
+    why_not = None
+    if drop.get("pose") and memory is not None:
+        if drop.get("arm") != arm:
+            why_not = "it was kept for the other arm"
+        else:
+            try:
+                pose = memory.pose(str(drop["pose"]))
+            except Exception:  # noqa: BLE001 - deleted since: by position
+                pose, why_not = None, "it was deleted"
+        if pose is not None and stamp is not None:
+            why_not = ws.differs(pose.get("setup"), stamp)
+        if pose is not None and why_not is None:
+            kept_at = drop.get("tip_scene")
+            off = None if kept_at is None else ws.to_torso(T, kept_at) - above
+            if off is None or float(np.linalg.norm(off[:2])) > POSE_OFF_M:
+                why_not = "the container isn't where the pose was kept for"
+            elif float(off[2]) < -POSE_LOW_M:
+                why_not = "it is too low for what the gripper holds"
+        if why_not is not None:
+            pose = None
+            out["saved_pose"] = (
+                f"Not used: {why_not}. It went by the kept position instead."
+            )
+    if pose is not None:
+        try:
+            tools.go_to_pose(pose, arms=arm)
+            position, _ = tools._tip(tools._session(), arm)  # noqa: SLF001
+            off = float(np.linalg.norm(np.asarray(position) - above))
+            if off > POSE_OFF_M:
+                tools.move_to(arm, target, q, reach=False)
+                steps.append(
+                    f"went to the saved pose {pose['name']}, {_cm(off)} cm off, "
+                    "and corrected it"
+                )
+            else:
+                steps.append(f"went above the opening by the saved pose {pose['name']}")
+            out["went_by"] = f"saved pose {pose['name']}"
+            return None
+        except AgentError as exc:
+            if str(exc) == STOPPED:
+                raise
+            out["saved_pose"] = f"Refused: {exc} It went by the kept position instead."
+    try:
+        moved = tools.move_to(arm, target, q)
+    except AgentError as exc:
+        if str(exc) == STOPPED:
+            raise
+        return str(exc)
+    for key in ("lift_moved_to", "base_moved_cm"):
+        if key in moved:
+            out[key] = moved[key]
+    steps.append("went above the opening at carry height")
+    out["went_by"] = "kept position"
+    return None
+
+
+def _keep_drop_pose(
+    tools: RobotTools,
+    space: Workspace,
+    box: Item,
+    arm: str,
+    above: np.ndarray,
+    q: list[float],
+    pose: dict[str, Any],
+    memory: Any,
+    stamp: dict[str, Any] | None,
+    out: dict[str, Any],
+) -> None:
+    """Keep the pose above ``box``'s opening for later places. Never raises."""
+    try:
+        T = tools._torso_now()  # noqa: SLF001
+        if T is None:
+            return
+        name = f"above {box.name}"[:40]
+        tip_scene = [float(v) for v in ws.to_scene(T, above)]
+        memory.save_pose(
+            name,
+            {
+                **pose,
+                "setup": dict(stamp or {}),
+                "for": {"container": box.name, "arm": arm, "tip_scene": tip_scene},
+            },
+        )
+        space.update(
+            box.name,
+            drop={
+                "pose": name,
+                "arm": arm,
+                "tip_scene": tip_scene,
+                "quaternion": [float(v) for v in q],
+            },
+        )
+        out["saved_pose"] = " ".join(
+            [
+                *([out["saved_pose"]] if out.get("saved_pose") else []),
+                f"Kept the pose above the opening as {name!r}. The next "
+                "place_in goes there by it.",
+            ]
+        )
+    except Exception:  # noqa: BLE001 - the place itself worked
+        _logger.warning("agent: keeping the drop pose failed", exc_info=True)
+
+
+def place_on(
+    tools: RobotTools,
+    space: Workspace,
+    name: str,
+    *,
+    arm: str,
+    height_cm: float = 2.0,
+) -> dict[str, Any]:
+    """Put down what ``arm`` holds on top of the kept item ``name``: come
+    down from above until it is ``height_cm`` over it (or touches), open and
+    back off, as :meth:`~.robot.RobotTools.place` does at a pixel."""
+    tools._check()  # noqa: SLF001
+    item = space.get(name)
+    T = _torso(tools, item)
+    held = space.held_by(arm)
+    top = ws.to_torso(T, item.scene)
+    session = tools._session()  # noqa: SLF001
+    _, quaternion = tools._tip(session, arm)  # noqa: SLF001
+    q = orient_along(UP, quaternion)
+    up_by = max(0.0, float(height_cm)) / 100.0
+    steps: list[str] = []
+    first = tools.move_to(arm, [float(v) for v in top + UP * (STANDOFF_M + up_by)], q)
+    steps.append("lined up above it")
+    try:
+        went = tools.move_to(
+            arm, [float(v) for v in top + UP * up_by], q, reach=False, touch=True
+        )
+    except AgentError as exc:
+        raise AgentError(
+            f"{exc} The gripper stopped on its way down and still holds the object."
+        ) from None
+    steps.append(
+        "went down until what it holds touched something"
+        if went.get("touched")
+        else "went down"
+    )
+    tools.grip(arm, 1.0)
+    steps.append("opened the gripper")
+    if held is not None:
+        _let_go(tools, space, held, arm)
+    tip, _ = tools._tip(session, arm)  # noqa: SLF001
+    try:
+        tools.move_to(arm, [tip[0], tip[1], tip[2] + LIFT_M], q, reach=False)
+        steps.append(f"backed off {round(LIFT_M * 100)} cm")
+    except AgentError as exc:
+        steps.append(f"couldn't back off: {exc}")
+    out: dict[str, Any] = {"arm": arm, "on": item.name, "steps": steps}
+    for key in ("lift_moved_to", "base_moved_cm"):
+        if key in first:
+            out[key] = first[key]
+    return out
+
+
+def pick_and_place(
+    tools: RobotTools,
+    space: Workspace,
+    name: str,
+    container: str,
+    *,
+    arm: str | None = None,
+    memory: Any = None,
+    stamp: dict[str, Any] | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """:func:`pick_item` then :func:`place_in`, one result. It goes on to
+    the place only when the jaws say they hold the item."""
+    box = space.get(container)
+    if not box.is_container:
+        raise AgentError(
+            f"{box.name} isn't a container. Survey it with container true."
+        )
+    jpeg, picked = pick_item(tools, space, name, arm=arm)
+    out: dict[str, Any] = {
+        "item": picked.get("item", name),
+        "container": box.name,
+        "pick": picked,
+    }
+    if not picked.get("ok"):
+        out.update(
+            ok=False,
+            stage=f"pick: {picked.get('stage')}",
+            stopped=picked.get("stopped")
+            or "The jaws can't tell whether they hold the item.",
+            next=picked.get("next"),
+        )
+        return jpeg, out
+    side = str(picked["arm"])
+    placed_jpeg, placed = place_in(
+        tools, space, box.name, arm=side, memory=memory, stamp=stamp
+    )
+    out["place"] = placed
+    out["arm"] = side
+    if not placed.get("ok"):
+        out.update(
+            ok=False,
+            stage=f"place: {placed.get('stage')}",
+            stopped=placed.get("stopped"),
+            next=placed.get("next"),
+        )
+        return placed_jpeg or jpeg, out
+    if placed_jpeg is not None:
+        # One image comes back, the place's: the pick's own is left out.
+        for key in ("wrist_camera", "guides"):
+            picked.pop(key, None)
+    out.update(ok=True, stage="placed", status=ws.placed_in(box.name))
+    return placed_jpeg or jpeg, out
+
+
+# -- statuses from the single tools -----------------------------------------------------
+
+
+def _fingertips(tools: RobotTools, arm: str) -> np.ndarray | None:
+    session = tools._session_fn()  # noqa: SLF001
+    if session is None:
+        return None
+    try:
+        position, _ = tools._tip(session, arm)  # noqa: SLF001
+    except AgentError:
+        return None
+    return np.asarray(position, np.float64)
+
+
+def _let_go(tools: RobotTools, space: Workspace, held: Item, arm: str) -> str:
+    """Set ``held``'s status after ``arm`` opened: in the container it is
+    over, else on the desk where the gripper is."""
+    T = tools._torso_now()  # noqa: SLF001
+    tip = _fingertips(tools, arm)
+    if T is None or tip is None:
+        space.update(held.name, status=ON_DESK)
+        return ON_DESK
+    for box in space.items():
+        if box.is_container and ws.inside(box, T, tip):
+            space.update(held.name, status=ws.placed_in(box.name))
+            return ws.placed_in(box.name)
+    # On the desk under the gripper: its height isn't known until a look.
+    was = ws.to_torso(T, held.scene)
+    at = np.array([tip[0], tip[1], was[2]])
+    shift = at - was
+    changes: dict[str, Any] = {
+        "status": ON_DESK,
+        "scene": [float(v) for v in ws.to_scene(T, at)],
+        "torso": [float(v) for v in at],
+        "refined": False,
+        "seen": time.time(),
+    }
+    if held.grasp is not None:
+        changes["grasp"] = [
+            [float(v) for v in ws.to_scene(T, ws.to_torso(T, p) + shift)]
+            for p in held.grasp
+        ]
+    space.update(held.name, **changes)
+    return ON_DESK
+
+
+def note_grip(
+    tools: RobotTools, space: Workspace, arm: str, *, closed: bool, holding: Any = None
+) -> str | None:
+    """Keep the workspace's statuses right when a single tool closes or
+    opens ``arm``'s gripper: a close that holds takes the kept item under
+    the fingers, and an open lets go of the item the arm held. Returns what
+    changed, for the tool's result, or None. Never raises."""
+    try:
+        if arm not in ("left", "right") or not space.items():
+            return None
+        held = space.held_by(arm)
+        if not closed:
+            if held is None:
+                return None
+            return f"{held.name}: {_let_go(tools, space, held, arm)}"
+        if held is not None or holding not in (True, "unsure"):
+            return None
+        T = tools._torso_now()  # noqa: SLF001
+        tip = _fingertips(tools, arm)
+        if T is None or tip is None:
+            return None
+        epoch = getattr(tools._scene, "epoch", None)  # noqa: SLF001
+        best: tuple[float, Item] | None = None
+        for item in space.items():
+            if item.is_container or item.status != ON_DESK:
+                continue
+            if item.epoch is not None and epoch is not None and item.epoch != epoch:
+                continue
+            far = float(np.linalg.norm((ws.to_torso(T, item.scene) - tip)[:2]))
+            if far <= NEAR_ITEM_M and (best is None or far < best[0]):
+                best = (far, item)
+        if best is None:
+            return None
+        space.update(best[1].name, status=HELD, arm=arm)
+        return f"{best[1].name}: {HELD}"
+    except Exception:  # noqa: BLE001 - a status never stops a tool
+        _logger.warning("agent: keeping an item's status failed", exc_info=True)
+        return None
