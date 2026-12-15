@@ -15,6 +15,12 @@ Maps live in ``~/.almond/maps/<name>/``: ``map.npz`` (both layers, the
 drive's trajectory and its keyframes), ``map.json`` (metadata), ``map.png``
 (a picture of the grid) and ``waypoints.json`` (see :mod:`.waypoints`).
 
+The trajectory keeps who drove each point (``trajectory_source``):
+:data:`BY_HAND` (an operator mapping, or driving during an update) or
+:data:`BY_ROBOT` (navigation, such as a tour of the map). :meth:`Map.route`
+is the hand-driven part, which a tour keeps to (see :mod:`.tour`). A map
+saved without it counts every point as driven by hand.
+
 A saved map can be *updated*: a :class:`MapBuilder` made with ``base=`` the
 saved map adds a new drive that started on it (see :meth:`MapBuilder.build`).
 The new drive is tied to the saved keyframes by loop closure, and where it
@@ -52,6 +58,10 @@ FREE = 1
 OCCUPIED = 2
 
 FORMAT_VERSION = 1
+
+# Who drove a trajectory point (``Map.trajectory_source``).
+BY_HAND = 1
+BY_ROBOT = 2
 # Saved keyframes keep their points thinned to this (m).
 _KEYFRAME_SAVE_VOXEL = 0.1
 # A map saved without keyframes gets some made from its cloud for an update:
@@ -242,15 +252,22 @@ class MapBuilder:
         self.config = config or (base.config if base is not None else MapConfig())
         self.keyframes: list[Keyframe] = []
         self.trajectory: list[np.ndarray] = []
+        # Who drove each trajectory point (BY_HAND or BY_ROBOT).
+        self.trajectory_source: list[int] = []
         # The keyframe each trajectory point was recorded under.
         self._trajectory_keyframe: list[int] = []
         self._cloud: list[np.ndarray] = []
         self._cloud_points = 0
         self._merged: np.ndarray = np.zeros((0, 3), np.float32)
 
-    def add(self, pose: np.ndarray, points_base: np.ndarray) -> bool:
-        """Offer a registered scan; returns True when it became a keyframe."""
+    def add(
+        self, pose: np.ndarray, points_base: np.ndarray, source: int = BY_HAND
+    ) -> bool:
+        """Offer a registered scan; returns True when it became a keyframe.
+        ``source``: who drove the robot here (:data:`BY_HAND` or
+        :data:`BY_ROBOT`)."""
         self.trajectory.append(pose[:3, 3].copy())
+        self.trajectory_source.append(int(source))
         self._trajectory_keyframe.append(max(len(self.keyframes) - 1, 0))
         if self.keyframes:
             last = self.keyframes[-1]
@@ -431,7 +448,15 @@ class MapBuilder:
             trajectory=traj.astype(np.float32),
             config=config or self.config,
             keyframes=list(keyframes),
+            trajectory_source=self._sources(len(traj)),
         )
+
+    def _sources(self, n: int) -> np.ndarray:
+        """Who drove each of this drive's ``n`` trajectory points."""
+        src = np.asarray(self.trajectory_source, np.uint8)
+        if len(src) != n:
+            return np.full(n, BY_HAND, np.uint8)
+        return src
 
     def _build_update(self, name: str) -> Map:
         """The saved map with this drive added (see the module docs)."""
@@ -476,6 +501,7 @@ class MapBuilder:
                 traj.astype(np.float32),
             ]
         )
+        sources = np.concatenate([base.sources(), self._sources(len(traj))])
         return Map(
             name=name,
             cloud=cloud,
@@ -483,6 +509,7 @@ class MapBuilder:
             trajectory=trajectory,
             config=cfg,
             keyframes=list(base.keyframes) + list(keyframes),
+            trajectory_source=sources,
         )
 
     def _closed(
@@ -669,11 +696,27 @@ class Map:
     created: float = field(default_factory=time.time)
     # The drive's keyframes (map frame), kept so the map can be updated.
     keyframes: list[Keyframe] = field(default_factory=list)
+    # Who drove each trajectory point (BY_HAND or BY_ROBOT); None: all by hand.
+    trajectory_source: np.ndarray | None = None
 
     @property
     def start(self) -> Pose2D:
         """Where mapping started: the map frame's origin."""
         return Pose2D(0.0, 0.0, 0.0)
+
+    def sources(self) -> np.ndarray:
+        """Who drove each trajectory point, one per point."""
+        n = len(np.asarray(self.trajectory).reshape(-1, 3))
+        src = self.trajectory_source
+        if src is None or len(src) != n:
+            return np.full(n, BY_HAND, np.uint8)
+        return np.asarray(src, np.uint8)
+
+    def route(self) -> np.ndarray:
+        """The trajectory points driven by hand, ``(n, 2)`` map-frame x, y,
+        in driving order."""
+        traj = np.asarray(self.trajectory, np.float64).reshape(-1, 3)
+        return traj[self.sources() == BY_HAND, :2]
 
     def save(self, directory: str | Path | None = None) -> Path:
         d = Path(directory) if directory is not None else map_path(self.name)
@@ -686,6 +729,7 @@ class Map:
             cloud=self.cloud.astype(np.float32),
             grid=self.grid.data,
             trajectory=self.trajectory.astype(np.float32),
+            trajectory_source=self.sources(),
             **_pack_keyframes(self.keyframes),
         )
         secure_atomic_write_bytes(d / "map.npz", buf.getvalue())
@@ -716,6 +760,7 @@ class Map:
             )
         with np.load(d / "map.npz") as z:
             cloud, data, traj = z["cloud"], z["grid"], z["trajectory"]
+            sources = z["trajectory_source"] if "trajectory_source" in z.files else None
             keyframes = _unpack_keyframes(z)
         known = MapConfig.__dataclass_fields__
         cfg = MapConfig(
@@ -732,6 +777,7 @@ class Map:
             cfg,
             float(meta.get("created", 0)),
             keyframes,
+            sources,
         )
 
 

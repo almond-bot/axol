@@ -59,13 +59,15 @@ You can make a map from the control panel or from a terminal. Either way, drive 
 
 Drive back through areas you already mapped, and finish at the starting spot. When you save, the map lines up each place you passed more than once. This keeps walls from coming out doubled or bent on a long drive.
 
+The map keeps the route you drove. When you [update the map](#update-a-map), the robot drives only along this route. Drive where the robot may go later, and keep clear of cables on the floor. The lidar doesn't see anything lower than about 10 cm, so the map shows cables as clear floor.
+
 Map an empty space if you can. A cell counts as an obstacle when the lidar saw something there at a height the robot could hit. People who walked through while you mapped are mostly removed, but objects that stood still for a while stay in the map. After you move furniture, [update the map](#update-a-map).
 
 The map is saved in `~/.almond/maps/office/`. `map.png` is a picture of it: white is clear floor, black is an obstacle, and grey is unexplored.
 
 ## Update a map
 
-When furniture moves, update the map instead of making a new one. Its waypoints stay where they are. The robot drives the update for you: it tours the map and stops at places where the lidar can see each part of it.
+When furniture moves, update the map instead of making a new one. Its waypoints stay where they are. The robot drives the update for you. It tours the route you drove when you made the map, then drives back to where it started.
 
 <Steps>
   <Step title="Open the map">
@@ -75,7 +77,7 @@ When furniture moves, update the map instead of making a new one. Its waypoints 
     Press **Update map**. The robot finds itself on the map, plans a tour and starts to drive. The map shows the tour's stops with their numbers, and a dashed line through the stops still to visit.
   </Step>
   <Step title="Watch the tour">
-    The panel under the map controls shows which stop the robot is driving to, how many it has visited and how many it skipped. Stay near the robot. Press **Stop tour** to stop it at any time.
+    The panel under the map controls shows which stop the robot is driving to, how many it has visited and how many it skipped. After the last stop, the panel says **Returning to start** while the robot drives back. Stay near the robot. Press **Stop tour** to stop it at any time.
   </Step>
   <Step title="Save it">
     When the panel says **Tour done**, press **Save map**. The map's name is filled in. Press **Save**, then **Replace it**. The robot then finds itself on the updated map.
@@ -86,8 +88,12 @@ Where the robot saw a place clearly, the update replaces what the map had there.
 
 The tour drives like the **Navigate** tab: the same speed limit, and it stops or drives around anything in its way. See [How it drives](#how-it-drives).
 
-- It picks its stops on the floor it can reach, so that together they see the walls and the floor of the whole map. It counts on seeing about 5 m from each stop.
+- It keeps to the route you drove when you made the map, within about 30 cm of it. Floor that nobody drove on can hide cables the lidar doesn't see, so the tour never goes there.
+- It picks its stops along that route, so that together they see what the route sees. It counts on seeing about 5 m from each stop.
 - It visits the stops in the order that keeps the drive short.
+- After the last stop, it drives back along the route to where it started. If it can't get back, it stops and the panel says how far from the start it is. Clear the way and press **Return to start**, or drive it back by hand.
+- If the robot is more than 1.5 m from the route, the tour doesn't start. Drive it back onto the route, then press **Start tour**.
+- Some maps have no saved route. On those, the tour can drive anywhere on the map, and the panel warns you. Watch for cables and other low clutter on the floor.
 - A stop counts as visited once the robot is within about 0.75 m of it. A stop is also visited once the lidar has seen most of what that stop was meant to show, on the way to another one. Then the robot goes on without driving to it.
 - If it can't reach a stop, or something stays in its way for 8 seconds, it skips that stop and the panel says so.
 - If the map shows an object that is gone, the tour drives through its place once the lidar sees it is empty.
@@ -98,6 +104,7 @@ The tour drives like the **Navigate** tab: the same speed limit, and it stops or
 |---|---|
 | **Stop tour** | Stop the robot. The update stays open. |
 | **Start tour** | Plan a new tour from where the robot is and drive it. |
+| **Return to start** | Drive the robot back to where the tour started. It shows when the tour stops away from its start. |
 | **Start over** | Drop the changes and find the robot on the map again. |
 | **Cancel update** | Drop the changes and go back to the map. |
 
@@ -108,6 +115,8 @@ To keep the old map, save the update under a new name. The new map gets a copy o
 The tour needs Teleop running on Axol on Jelly, with the robot on the map. If the tour can't start, the panel says why, and the update stays open. The update also stays open after you press **Stop tour**.
 
 To finish the update by hand, drive slowly past each place that changed. Start and finish in areas that didn't change, so the update lines up with the map. Then press **Save map**.
+
+When you save, the places you drove by hand during the update join the map's route. The next tour can go there too. The tour's own drive doesn't change the route.
 
 ## Keep the map up to date
 

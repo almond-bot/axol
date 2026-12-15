@@ -141,9 +141,9 @@ describe("tourView", () => {
   })
 
   it("says what to do when the tour ends or can't start", () => {
-    expect(tourView({ ...IDLE_NAV, tour: { ...tour, state: "done", next: null } }).detail).toBe(
-      "Press Save map to keep the changes."
-    )
+    expect(
+      tourView({ ...IDLE_NAV, tour: { ...tour, state: "done", done: 4, next: null } }).detail
+    ).toBe("Press Save map to keep the changes.")
     const off = tourView({
       ...IDLE_NAV,
       tour: { ...tour, state: "unavailable", message: "The robot isn't on the map yet." },
@@ -152,6 +152,31 @@ describe("tourView", () => {
     expect(off.action).toBe("start")
     expect(tourView({ ...IDLE_NAV, tour: null }).action).toBe("start")
     expect(tourView({ ...IDLE_NAV, tour: { ...tour, state: "planning" } }).busy).toBe(true)
+  })
+
+  it("says when it drives back to the start, and offers it after a stop", () => {
+    const back = tourView({ ...IDLE_NAV, state: "driving", tour: { ...tour, state: "returning" } })
+    expect(back.title).toBe("Returning to start")
+    expect(back.action).toBe("stop")
+    expect(back.canReturn).toBe(false)
+    const stopped = tourView({
+      ...IDLE_NAV,
+      tour: { ...tour, state: "stopped", message: "Tour stopped.", canReturn: true },
+    })
+    expect(stopped.canReturn).toBe(true)
+    expect(stopped.action).toBe("start")
+    expect(tourView({ ...IDLE_NAV, tour: { ...tour, state: "stopped" } }).canReturn).toBe(false)
+    // Back after a tour that stopped part way.
+    const home = tourView({ ...IDLE_NAV, tour: { ...tour, state: "done", next: null } })
+    expect(home.title).toBe("Back at the start.")
+    expect(home.action).toBe("start")
+  })
+
+  it("warns when the map has no saved route", () => {
+    const view = tourView({ ...IDLE_NAV, state: "driving", tour: { ...tour, onRoute: false } })
+    expect(view.warning).toContain("can drive anywhere on it")
+    expect(tourView({ ...IDLE_NAV, tour: { ...tour, onRoute: true } }).warning).toBeNull()
+    expect(tourView({ ...IDLE_NAV, tour }).warning).toBeNull()
   })
 })
 

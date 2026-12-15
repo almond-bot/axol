@@ -1,11 +1,12 @@
 /**
  * The tour of a saved map while it is updated: Update map starts it, and the
- * robot drives to viewpoints that let the lidar see the whole map. Shows how
- * far it got and which viewpoints it skipped, with **Stop tour**, or
- * **Start tour** to drive it again. The update stays open either way, so the
- * operator can also drive by hand and press Save map.
+ * robot drives to viewpoints along the route the map was made on, then back
+ * to where it started. Shows how far it got and which viewpoints it skipped,
+ * with **Stop tour**, or **Start tour** to drive it again, and **Return to
+ * start** when it stopped away from its start. The update stays open either
+ * way, so the operator can also drive by hand and press Save map.
  */
-import { AlertTriangle, Check, Loader2, Play, Square } from "lucide-react"
+import { AlertTriangle, Check, Loader2, Play, Square, Undo2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { type LidarMapCommand } from "@/lib/lidar-stream"
 import { type NavStatus } from "@/lib/nav-protocol"
@@ -54,17 +55,38 @@ export function MapTourPanel({
             Stop tour
           </Button>
         )}
-        {view.action === "start" && (
-          <Button
-            size="sm"
-            onClick={() => send({ type: "nav-tour-start" })}
-            title="Drive to places that let the lidar see the whole map"
-          >
-            <Play />
-            Start tour
-          </Button>
+        {(view.action === "start" || view.canReturn) && (
+          <div className="flex flex-wrap gap-2">
+            {view.canReturn && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => send({ type: "nav-tour-return" })}
+                title="Drive back to where the tour started"
+              >
+                <Undo2 />
+                Return to start
+              </Button>
+            )}
+            {view.action === "start" && (
+              <Button
+                size="sm"
+                onClick={() => send({ type: "nav-tour-start" })}
+                title="Drive the route the map was made on, then come back"
+              >
+                <Play />
+                Start tour
+              </Button>
+            )}
+          </div>
         )}
       </div>
+      {view.warning && (
+        <span className="flex items-center gap-1 text-xs text-amber-300">
+          <AlertTriangle className="size-3.5 shrink-0" />
+          {view.warning}
+        </span>
+      )}
       {view.progress !== null && (
         <div
           className="h-1.5 overflow-hidden rounded-full bg-white/10"

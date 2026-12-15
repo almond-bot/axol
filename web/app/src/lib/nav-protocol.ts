@@ -37,6 +37,8 @@ export type NavCommand =
   // While a saved map is updated: drive a tour of it, or stop the tour.
   | { type: "nav-tour-start" }
   | { type: "nav-tour-stop" }
+  // Drive a tour that ended away from its start back to it (`canReturn`).
+  | { type: "nav-tour-return" }
 
 /** A named place on a saved map, in metres and radians in the map frame. */
 export interface NavWaypoint {
@@ -103,10 +105,18 @@ export interface NavTourViewpoint {
 export interface NavTour {
   /**
    * `waiting` (finding the robot on the map), `planning`, `driving`,
-   * `done`, `stopped`, or `unavailable` (it couldn't start: `message` says why).
+   * `returning` (driving back to where it started), `done`, `stopped`, or
+   * `unavailable` (it couldn't start: `message` says why).
    */
-  state: "waiting" | "planning" | "driving" | "done" | "stopped" | "unavailable"
+  state: "waiting" | "planning" | "driving" | "returning" | "done" | "stopped" | "unavailable"
   message: string
+  /**
+   * Whether the tour keeps to the route the map was driven on. False: the map
+   * has no saved route, so it may drive anywhere on the map.
+   */
+  onRoute?: boolean
+  /** The tour ended away from its start: `nav-tour-return` drives it back. */
+  canReturn?: boolean
   total: number
   done: number
   skipped: number

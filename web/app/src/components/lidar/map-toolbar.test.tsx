@@ -214,10 +214,37 @@ describe("MapToolbar", () => {
       await render(updating({ tour: tour({ state: "stopped", message: "Tour stopped." }) }), send)
       expect(panel()).toContain("Tour stopped.")
       expect(button("Start tour")).toBeDefined()
+      expect(button("Return to start")).toBeUndefined()
 
       await render(updating({ tour: tour({ state: "waiting" }) }), send)
       expect(panel()).toContain("Finding the robot on the map.")
       expect(button("Stop tour")).toBeDefined()
+    })
+
+    it("drives back to the start, and offers it after a stop", async () => {
+      const send = await render(updating({ tour: tour({ state: "returning", next: null }) }))
+      expect(panel()).toContain("Returning to start")
+      expect(button("Stop tour")).toBeDefined()
+      await render(
+        updating({
+          tour: tour({
+            state: "stopped",
+            message: "Couldn't drive back to the start: no path leads there.",
+            canReturn: true,
+          }),
+        }),
+        send
+      )
+      expect(panel()).toContain("Couldn't drive back to the start")
+      await act(async () => button("Return to start")!.click())
+      expect(send).toHaveBeenCalledWith({ type: "nav-tour-return" })
+    })
+
+    it("warns that a map without a saved route can be toured anywhere", async () => {
+      await render(updating({ tour: tour({ onRoute: false }) }))
+      expect(panel()).toContain("This map has no saved route")
+      await render(updating({ tour: tour({ onRoute: true }) }))
+      expect(panel()).not.toContain("This map has no saved route")
     })
 
     it("offers a tour when none runs, and none on a robot that can't tour", async () => {
