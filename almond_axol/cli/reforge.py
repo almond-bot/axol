@@ -1,0 +1,194 @@
+"""
+axol reforge.setup / reforge.calibrate
+
+Set up and calibrate Reforge's Joint Tracker (see ``almond_axol.robot.joint_tracker``
+and ``docs/advanced/joint-tracker.mdx``) from the control panel or a shell.
+
+Both commands run Reforge's setup script (``reforge_setup.sh`` next to this
+module), which installs reforge-interface into its own Python 3.12 venv under
+the run account and registers both arms with Reforge's license service:
+
+    axol reforge.setup        license setup only; nothing moves
+    axol reforge.calibrate    license setup, then the calibration that moves
+                              both arms and builds a Joint Tracker model per arm
+
+After a successful calibration this command saves each arm's model folder to
+the shared settings (``axol.<side>.joint_tracker_model_dir``), which turns
+Joint Tracker on for that arm in every later operation. It goes through the
+settings store rather than the script so the write lands in the same
+``settings.json`` the control panel reads, even when serve runs as root and
+the script drops to the operator account.
+
+The Reforge API key comes from ``REFORGE_API_KEY`` in the environment or a
+``.env`` file (loaded by the ``axol`` entry point). The hub serial identifies
+the robot to Reforge; it defaults to the attached Axol hub.
+
+Examples:
+    axol reforge.setup
+    axol reforge.calibrate
+    axol reforge.calibrate --hub-serial 004800345542501420373234
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import pwd
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+SCRIPT = Path(__file__).with_name("reforge_setup.sh")
+API_KEY_ENV = "REFORGE_API_KEY"
+RUN_USER_ENV = "AXOL_RUN_USER"
+# The account the script drops to when started as root (its own default).
+DEFAULT_RUN_USER = "user"
+INTERFACE_DIR_ENV = "REFORGE_INTERFACE_DIR"
+SIDES = ("left", "right")
+
+
+def _add_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--hub-serial",
+        default=None,
+        metavar="SERIAL",
+        help="Robot ID for the Joint Tracker license. Leave empty to use the "
+        "attached hub's serial.",
+    )
+
+
+def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """Register ``reforge.setup`` (license only, nothing moves)."""
+    p = subparsers.add_parser(
+        "reforge.setup",
+        help="Set up the Joint Tracker license for both arms. Nothing moves.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=__doc__,
+    )
+    _add_common(p)
+    p.set_defaults(func=run, calibrate=False)
+
+
+def add_calibrate_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """Register ``reforge.calibrate`` (moves both arms)."""
+    p = subparsers.add_parser(
+        "reforge.calibrate",
+        help="Calibrate Joint Tracker on both arms and save the models. The arms move.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=__doc__,
+    )
+    _add_common(p)
+    p.set_defaults(func=run, calibrate=True)
+
+
+def run_account() -> tuple[str, Path]:
+    """The account the script runs under and its home directory.
+
+    Root (the installed service) hands the script to ``AXOL_RUN_USER``
+    (default ``user``), as the script itself does; anyone else runs it as
+    themselves. Reforge stores its host ID under that account, so the
+    license and the runtime must agree on it.
+    """
+    if os.geteuid() != 0:
+        entry = pwd.getpwuid(os.geteuid())
+        return entry.pw_name, Path(entry.pw_dir)
+    name = os.environ.get(RUN_USER_ENV) or DEFAULT_RUN_USER
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        raise SystemExit(
+            f"No account named {name} on this computer. Set {RUN_USER_ENV} to the "
+            "account you run Axol under, then run this again."
+        ) from None
+    return name, Path(entry.pw_dir)
+
+
+def resolve_hub_serial(explicit: str | None) -> str:
+    """The robot ID: ``--hub-serial``, else the attached Axol hub's serial."""
+    if explicit and explicit.strip():
+        return explicit.strip()
+    from ..robot.identity import attached_hub_serials, hub_serial
+
+    serial = hub_serial()
+    if not serial or serial not in attached_hub_serials():
+        raise SystemExit(
+            "No Axol hub found. Check the hub's USB cable, or enter the hub "
+            "serial, then run this again."
+        )
+    return serial
+
+
+def model_dirs(interface_dir: Path) -> dict[str, Path]:
+    """Each arm's Joint Tracker model folder inside reforge-interface."""
+    current = interface_dir / "src" / "robot" / "models" / "current"
+    return {side: current / side / "joint_tracker" for side in SIDES}
+
+
+def save_model_dirs(folders: dict[str, Path], store: Any = None) -> None:
+    """Point each arm's ``joint_tracker_model_dir`` setting at its model."""
+    for side, folder in folders.items():
+        if not (folder / "model_bundle.json").is_file():
+            raise SystemExit(
+                f"Joint Tracker model for the {side} arm is missing from {folder}. "
+                "Run the calibration again."
+            )
+    if store is None:
+        from ..settings import load_store
+
+        store = load_store()
+    store.update(
+        {f"axol.{side}.joint_tracker_model_dir": str(f) for side, f in folders.items()}
+    )
+
+
+def script_env(
+    *, serial: str, run_user: str, interface_dir: Path, base: dict[str, str]
+) -> dict[str, str]:
+    """The script's environment: the caller's, plus what both sides must share."""
+    env = dict(base)
+    env["AXOL_SERIAL"] = serial
+    env[RUN_USER_ENV] = run_user
+    env[INTERFACE_DIR_ENV] = str(interface_dir)
+    if not env.get("UV_BIN"):
+        uv = shutil.which("uv", path=env.get("PATH"))
+        if uv:
+            env["UV_BIN"] = uv
+    return env
+
+
+def run(args: argparse.Namespace) -> None:
+    if not os.environ.get(API_KEY_ENV, "").strip():
+        raise SystemExit(
+            f"No Reforge API key. Add {API_KEY_ENV} to the control panel's service "
+            "(sudo systemctl edit axol), or to .env when you run axol in a "
+            "terminal, then run this again. See "
+            "https://docs.almond.bot/advanced/joint-tracker#calibrate"
+        )
+    run_user, home = run_account()
+    interface_dir = Path(
+        os.environ.get(INTERFACE_DIR_ENV) or home / "reforge-interface"
+    )
+    serial = resolve_hub_serial(args.hub_serial)
+    env = script_env(
+        serial=serial,
+        run_user=run_user,
+        interface_dir=interface_dir,
+        base=dict(os.environ),
+    )
+    argv = ["bash", str(SCRIPT)]
+    if args.calibrate:
+        argv.append("--calibrate")
+    print(f"Joint Tracker: robot {serial}, account {run_user}", flush=True)
+    rc = subprocess.call(argv, env=env)
+    if rc != 0:
+        raise SystemExit(rc)
+    if args.calibrate:
+        folders = model_dirs(interface_dir)
+        save_model_dirs(folders)
+        for side, folder in folders.items():
+            print(f"Joint Tracker is on for the {side} arm: {folder}", flush=True)
+        print(
+            "Restart any running operation, such as teleop, to use the models.",
+            flush=True,
+        )

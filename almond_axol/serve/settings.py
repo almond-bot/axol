@@ -50,9 +50,10 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from ..constants import (
     GRIPPER_ALIASES,
@@ -1719,9 +1720,46 @@ class SettingsStore:
         self._path = path
         self._strict = strict
         self._lock = threading.Lock()
+        # Identity of the file last read or written. Another process (a CLI
+        # save, the Joint Tracker calibration, a hand edit) may rewrite the
+        # file while serve runs; a changed stamp re-reads it so serve neither
+        # serves stale values nor overwrites that change on its next save.
+        self._stamp = self._file_stamp()
         self._data = self._load()
 
+    def _file_stamp(self) -> tuple[int, int, int] | None:
+        try:
+            st = self._path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the lock, first picking up a file another process rewrote."""
+        with self._lock:
+            stamp = self._file_stamp()
+            if stamp is not None and stamp != self._stamp:
+                self._stamp = stamp
+                try:
+                    self._data = self._read()
+                except Exception:  # noqa: BLE001 - keep serving the last good copy
+                    _logger.exception(
+                        "failed to re-read %s; keeping the loaded settings", self._path
+                    )
+            yield
+
     def _load(self) -> dict[str, Any]:
+        try:
+            return self._read()
+        except Exception:  # noqa: BLE001 - a corrupt file must not kill serve
+            if self._strict:
+                raise
+            _logger.exception("failed to load %s; starting empty", self._path)
+        return {"values": {}, "cameras": None}
+
+    def _read(self) -> dict[str, Any]:
+        """Parse the file; a missing file is an empty store, anything else raises."""
         try:
             raw = json.loads(secure_read_text(self._path))
             if isinstance(raw, dict):
@@ -1748,10 +1786,6 @@ class SettingsStore:
                 return {"values": values, "cameras": raw.get("cameras")}
         except FileNotFoundError:
             pass
-        except Exception:  # noqa: BLE001 - a corrupt file must not kill serve
-            if self._strict:
-                raise
-            _logger.exception("failed to load %s; starting empty", self._path)
         return {"values": {}, "cameras": None}
 
     def _repair_mantis_source(self, values: dict[str, Any]) -> None:
@@ -1828,6 +1862,7 @@ class SettingsStore:
         # nest_tree already orders sections by registry and leaves by name;
         # keep that so the file reads top-down like the config it mirrors.
         secure_atomic_write_json(self._path, self._document_locked(), sort_keys=False)
+        self._stamp = self._file_stamp()
 
     def _document_locked(self) -> dict[str, Any]:
         return {
@@ -1840,7 +1875,7 @@ class SettingsStore:
 
     def snapshot(self) -> dict[str, Any]:
         """Stored values (flat canonical keys) and the camera spec."""
-        with self._lock:
+        with self._locked():
             return {
                 "values": dict(self._data["values"]),
                 "cameras": self._data["cameras"],
@@ -1848,7 +1883,7 @@ class SettingsStore:
 
     def document(self) -> dict[str, Any]:
         """The settings file as written to disk (nested, versioned)."""
-        with self._lock:
+        with self._locked():
             return self._document_locked()
 
     def update(
@@ -1909,7 +1944,7 @@ class SettingsStore:
                         f"{key} must be one of {', '.join(MANTIS_SOURCES)}"
                     )
             values = incoming
-        with self._lock:
+        with self._locked():
             if (
                 values is not None
                 and {
@@ -1967,7 +2002,7 @@ class SettingsStore:
         return self.snapshot()
 
     def cameras(self) -> dict[str, Any] | None:
-        with self._lock:
+        with self._locked():
             cams = self._data["cameras"]
             return dict(cams) if isinstance(cams, dict) else None
 
@@ -1981,13 +2016,13 @@ class SettingsStore:
         adapter chosen once (Settings, or the dashboard's CAN adapter picker)
         applies everywhere.
         """
-        with self._lock:
+        with self._locked():
             values = dict(self._data["values"])
         return _axol_channels_from_values(values)
 
     def mantis_can_channels(self) -> tuple[str | None, str | None]:
         """The handheld rig's persisted (left, right) SocketCAN mapping."""
-        with self._lock:
+        with self._locked():
             values = dict(self._data["values"])
         return _mantis_channels_from_values(values)
 
@@ -2067,7 +2102,7 @@ class SettingsStore:
         gripper motors' pings, and the UI reads the mirrored ``hasGripper``
         field of ``/api/robot/status``.
         """
-        with self._lock:
+        with self._locked():
             value = self._data["values"].get("axol.has_gripper")
         if value is None:
             return True
@@ -2085,7 +2120,7 @@ class SettingsStore:
         """
         target_op = _settings_op(op_id)
         merged: dict[str, Any] = {}
-        with self._lock:
+        with self._locked():
             values = dict(self._data["values"])
         for key, value in values.items():
             if value is None:

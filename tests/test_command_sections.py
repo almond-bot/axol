@@ -7,8 +7,8 @@ import unittest
 from almond_axol.serve.commands import COMMANDS
 
 # The dashboard's homes for a Diagnostics command: the Tests and Helpers card
-# grids, or a tab of the tuning workbench.
-_SECTIONS = {"test", "helper", "tuning"}
+# grids, the Calibration cards, or a tab of the tuning workbench.
+_SECTIONS = {"test", "helper", "calibration", "tuning"}
 
 # Tuning-section commands the workbench has no tab for stay CLI-only; the
 # dashboard renders no other grid for them. Keep this list honest.
@@ -49,7 +49,11 @@ class DiagnosticsSectionsTest(unittest.TestCase):
         self.assertEqual(tuning, _WORKBENCH_TABS | _CLI_ONLY_TUNING)
 
     def test_expected_test_and_helper_cards(self) -> None:
-        by_section: dict[str, set[str]] = {"test": set(), "helper": set()}
+        by_section: dict[str, set[str]] = {
+            "test": set(),
+            "helper": set(),
+            "calibration": set(),
+        }
         for cmd_id, cmd in COMMANDS.items():
             if cmd.category == "Diagnostics" and cmd.section in by_section:
                 by_section[cmd.section].add(cmd_id)
@@ -61,8 +65,11 @@ class DiagnosticsSectionsTest(unittest.TestCase):
                 "diag.base-cycle",
                 "diag.zed-cable",
                 "motor.burn-in",
-                "calibration.cameras",
             },
+        )
+        self.assertEqual(
+            by_section["calibration"],
+            {"calibration.cameras", "reforge.setup", "reforge.calibrate"},
         )
         self.assertEqual(
             by_section["helper"],

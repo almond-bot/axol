@@ -185,9 +185,9 @@ class CommandTest(unittest.TestCase):
             ],
         )  # fmt: skip
 
-    def test_it_is_a_diagnostics_test_that_owns_the_arms_and_cameras(self) -> None:
+    def test_it_is_a_calibration_card_that_owns_the_arms_and_cameras(self) -> None:
         cmd = commands.COMMANDS["calibration.cameras"]
-        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "test"))
+        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "calibration"))
         self.assertFalse(cmd.is_operation)
         self.assertTrue(cmd.uses_can_bus and cmd.drives_motors)
         self.assertTrue(cmd.uses_cameras and cmd.requires_cameras)

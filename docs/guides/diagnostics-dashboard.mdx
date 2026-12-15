@@ -1,6 +1,6 @@
 ---
 title: "Diagnostics Dashboard"
-description: "Check motor health, watch live telemetry, and run tests and tuning from the browser."
+description: "Check motor health, watch live telemetry, and run tests, calibration and tuning from the browser."
 ---
 
 The diagnostics dashboard is part of the [control panel](/guides/control-panel). Click **Diagnostics** in the sidebar, or open [axol.almond.bot/diagnostics](https://axol.almond.bot/diagnostics) (`https://<axol-host>:8001/diagnostics` on your network). It also works on a phone or tablet.
@@ -11,7 +11,7 @@ The dashboard has four pages, listed under **Diagnostics** in the sidebar:
 |---|---|
 | **Live** | The CAN devices, [motor status](#motor-status), [control loop timing](#control-loop-and-can-timing) and [live telemetry](#live-telemetry). |
 | **Tests and helpers** | [Tests](#tests) and [helpers](#helpers). |
-| **Tuning** | The [tuning](#tuning) workbench. |
+| **Calibration** | The [calibration](#calibration) cards and the [tuning](#tuning) workbench. |
 | **Run history** | Past runs and their output. See [Run history](#run-history). |
 
 The **Hardware** section at the top of **Live** lists each device on CAN (Axol or Mantis, and Jelly's wheels and lift), and lets you connect or disconnect each one.
@@ -129,7 +129,6 @@ Each test is a card. Click it, set the options in the dialog, and press **Run**.
 | **Base cycle** ([`diag.base-cycle`](/cli/diag-base-cycle)) | Drives Jelly up to 0.5 m in each direction, turns it both ways and runs the lift up and down. Jelly only. |
 | **ZED cable check** ([`diag.zed-cable`](/cli/diag-zed-cable)) | Checks a ZED X One camera's cable by capturing frames. It doesn't move the arms, and motor telemetry keeps streaming. |
 | **Motor burn-in** ([`motor.burn-in`](/cli/motor-burn-in)) | Sets the IDs and zeros of loose motors on a test stand, then turns each one a full turn both ways for hours. Pick the CAN interface the motors are on. Never run it on an assembled arm. |
-| **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID and pick the board. Each step you take shows a button on the run panel. You lift the arms at the start and lower them at the end. In between they move on their own. Axol only. |
 
 While a test runs, a panel in the corner shows the elapsed time and the run's latest line. Press **Show output** to read every line the run printed so far. When the run ends, the panel says **Finished**, **Stopped** or **Failed** and keeps the output open until you press **Close**. The full log is also kept in [Run history](#run-history).
 
@@ -173,9 +172,21 @@ Some tests pause for you, for example to put an item in the gripper or to clear 
 
 The lift helpers appear only on Axol on Jelly. **Update Mantis firmware** appears only when Mantis is selected. To restart or shut down the Host Computer, use **Restart** or **Shut down** on the control panel's [Host Computer card](/guides/control-panel#host-computer).
 
+## Calibration
+
+The **Calibration** page has the calibration cards at the top and the [tuning](#tuning) workbench below them. Click a card, set the options in the dialog, and press **Run**.
+
+| Card | What it does |
+|---|---|
+| **Calibrate cameras** ([`calibration.cameras`](/operations/camera-calibration)) | Measures where the head and wrist cameras sit, for MCAP episodes. Type the board's ID and pick the board. Each step you take shows a button on the run panel. You lift the arms at the start and lower them at the end. In between they move on their own. |
+| **Joint Tracker license** ([`reforge.setup`](/advanced/joint-tracker#calibrate)) | Installs Reforge's tools and registers both arms for a Joint Tracker license. The arms don't move. |
+| **Joint Tracker calibration** ([`reforge.calibrate`](/advanced/joint-tracker#calibrate)) | Moves both arms to measure them, then saves a Joint Tracker model for each arm and turns Joint Tracker on. |
+
+These cards appear on Axol only. To calibrate friction and gravity for every joint, use the **Factory** tab of the tuning workbench. See [Calibrating Axol](/guides/axol-calibration).
+
 ## Tuning
 
-The tuning workbench runs the tuning commands with every option on the page. Pick a tab, set the values, and press **Run**. Sine and step runs chart live while they run, and the full charts and scores appear when the run finishes.
+The tuning workbench is on the **Calibration** page, below the calibration cards. It runs the tuning commands with every option on the page. Pick a tab, set the values, and press **Run**. Sine and step runs chart live while they run, and the full charts and scores appear when the run finishes.
 
 Gain fields (kp, kd, kd_host, kd_host_hz, kd_host_q) start at the joint's current value: the defaults plus this robot's calibration. That is what runs if you leave a field empty. Angles are in degrees. Gains are in Nm/rad and Nm·s/rad.
 

@@ -20,11 +20,40 @@ Updating Axol replaces this install with Python 3.13 and no Joint Tracker. Run t
 
 ## Models
 
-Each arm needs its own model folder. Reforge creates the models with reforge-interface, so contact Reforge to get them.
+Each arm needs its own model folder. Calibrate both arms from the control panel to create them. See [Calibrate](#calibrate).
+
+## Calibrate
+
+Calibration needs a Reforge API key. Get one from your Reforge account.
+
+1. Add the key to the control panel's service on the Host Computer. Run `sudo systemctl edit axol` and add these lines:
+
+   ```ini
+   [Service]
+   Environment=REFORGE_API_KEY=<your key>
+   ```
+
+   Then run `sudo systemctl restart axol`.
+2. In the [control panel](/guides/diagnostics-dashboard#calibration), open **Diagnostics**, then **Calibration**. Click **Joint Tracker license** and press **Run**. The arms don't move. The first run downloads Reforge's tools.
+3. Clear the space around both arms. Click **Joint Tracker calibration** and press **Run**. Both arms move while Reforge measures them.
+4. When the run finishes, it saves each arm's model folder in the settings and turns Joint Tracker on for both arms. Restart any running operation, such as teleop, to use the models.
+
+Reforge's tools and the models are stored in `~/reforge-interface` of the account `user`. To use another account, add `Environment=AXOL_RUN_USER=<account>` to the service in the same way.
+
+To calibrate from a terminal, put `REFORGE_API_KEY=<your key>` in a `.env` file in the folder you run `axol` from. Then run:
+
+```bash
+axol reforge.setup
+axol reforge.calibrate
+```
+
+Calibration works on any install. The arms use the models only when Joint Tracker is installed. See [Install](#install).
 
 ## Turn it on
 
-Joint Tracker is off for an arm until you give it a model folder. On `teleop`, pass the folder for each arm:
+Joint Tracker is off for an arm until it has a model folder. Calibration saves one for each arm. To turn Joint Tracker off, clear `joint_tracker_model_dir` for each arm under **General settings → Advanced** in the control panel.
+
+To use another model folder for one run, pass it on the command line. On `teleop`, pass the folder for each arm:
 
 ```bash
 axol teleop --axol.left.joint_tracker_model_dir ~/joint-tracker/left --axol.right.joint_tracker_model_dir ~/joint-tracker/right
