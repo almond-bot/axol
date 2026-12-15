@@ -872,3 +872,28 @@ def test_the_script_prints_a_run_as_a_timeline(
     assert (
         json.loads((folder / TRANSCRIPT).read_text().splitlines()[0])["type"] == "user"
     )
+
+
+def test_a_message_sent_while_busy_is_a_note_and_the_memory_brief_is_kept(
+    tmp_path: Path,
+) -> None:
+    from almond_axol.agent.transcript import (
+        TranscriptRecorder,
+        conversation_folder,
+        read_events,
+    )
+
+    recorder = TranscriptRecorder(tmp_path / "transcripts")
+    recorder.user("1.000", "put the screws in the box")
+    recorder.note("memory", "Notes that match: the box is 13 x 10 x 6 cm.")
+    # Said to the operator while the reply runs: not that reply's failure.
+    recorder.note("note", "Wait for the current task to finish, or press Stop.")
+    recorder.end(stopped=False)
+    assert recorder.flush()
+    folder = conversation_folder(tmp_path / "transcripts", recorder.conversation)
+    assert folder is not None
+    events = read_events(folder)
+    kinds = [event["type"] for event in events]
+    assert "memory" in kinds and "error" not in kinds
+    assert events[-1]["type"] == "end" and events[-1]["status"] == "done"
+    recorder.close()

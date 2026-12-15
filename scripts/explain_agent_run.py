@@ -41,6 +41,7 @@ WHO = {
     "usage": "usage",
     "error": "error",
     "note": "note",
+    "memory": "memory",
     "end": "end",
 }
 

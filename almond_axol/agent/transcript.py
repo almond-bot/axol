@@ -390,7 +390,8 @@ class TranscriptRecorder:
         self._put("message", message=message, mono=time.monotonic())
 
     def note(self, kind: str, text: Any) -> None:
-        """An ``error`` or ``note`` line the chat showed the operator."""
+        """An ``error`` or ``note`` line the chat showed the operator, or the
+        ``memory`` brief it sends the model with the operator's message."""
         self._put("note", kind=kind, text=text)
 
     def cancelled(self) -> None:
@@ -530,7 +531,9 @@ class TranscriptRecorder:
         elif kind == "message":
             self._message(at, turn, data["message"], data["mono"])
         elif kind == "note":
-            shown = "error" if data["kind"] == "error" else "note"
+            # ``memory``: the notes, poses and items the chat appends to the
+            # operator's message for the model.
+            shown = data["kind"] if data["kind"] in ("error", "memory") else "note"
             if shown == "error" and turn is not None:
                 self._errors += 1
             self._write(at, turn, shown, text=str(data["text"] or ""))
