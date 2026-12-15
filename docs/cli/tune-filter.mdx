@@ -5,7 +5,7 @@ description: "Add network or IK noise to a clean motion and score how much the t
 
 Tests the teleop filter stack offline, with no robot or VR headset. The tool takes a clean joint signal, adds known noise, and replays it through the same smoothing chain and rates teleop uses. You get the same result every time for the same settings.
 
-The clean signal is a synthetic sine or a saved [reference motion](/cli/motion-build). To run the same test on the real arms, use [`tune.motion --noise --filter`](/cli/tune-motion). The diagnostics dashboard runs that version.
+The clean signal is a synthetic sine or a saved [reference motion](/cli/motion-build). To run the same test on the real arms, use [`tune.motion --noise --filter`](/cli/tune-motion).
 
 The teleop pipeline is:
 
@@ -39,7 +39,7 @@ The output is scored per joint against the clean signal. The noise is seeded, an
 | `--cutoff HZ` | Pose low-pass cutoff (default: teleop's `pose_cutoff`) |
 | `--seed N` | Noise seed. The same seed gives the same noisy stream (default: 0). |
 | `--label TEXT` | Note stored on the run |
-| `--save-run` | Save the time series and scores under `~/.almond/diagnostics/tuning/` for the diagnostics dashboard |
+| `--save-run` | Save the time series and scores under `~/.almond/diagnostics/tuning/` |
 
 ```bash
 axol tune.filter --noise network --save-run                  # wifi artifacts only

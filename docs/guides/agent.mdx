@@ -3,7 +3,7 @@ title: "Agent"
 description: "Tell Axol a task in plain words and let Claude or an OpenAI model do it with the robot."
 ---
 
-The **Agent** is a chat window on the **Teleop** page. You type a task, such as "Go to the table and pick up the glasses", and an AI model does it with the robot. It runs on Claude by default, or on an OpenAI model you choose. It drives to a saved waypoint, looks through the cameras, picks points on the image and moves a gripper there.
+The **Agent** is a chat window on the [Teleop page](/guides/control-panel). You type a task, such as "Go to the table and pick up the glasses", and an AI model does it with the robot. It runs on Claude by default, or on an OpenAI model you choose. It drives to a saved waypoint, looks through the cameras, picks points on the image and moves a gripper there.
 
 The agent moves the robot without asking you first. On a robot with a lidar, it may also move the base. Stay near the robot and keep a hand on a stop.
 
@@ -14,14 +14,13 @@ The agent moves the robot without asking you first. On a robot with a lidar, it 
   - For Claude, an Anthropic API key. Create one at [console.anthropic.com](https://console.anthropic.com).
   - For an OpenAI model, an OpenAI API key. Create one at [platform.openai.com](https://platform.openai.com).
 - Use of the agent is billed to the key's account.
-- Start **Teleop** from the control panel and turn on the 3D scene. The agent sees what the scene's cameras see.
+- Open the Teleop page and wait for **Ready**. Turn on **Scene** under **Layers**. The agent sees what the scene's cameras see.
 - To move the base, Axol on Jelly needs a lidar and a saved map, and the robot must be found on that map. To drive to places by name, the map needs waypoints. See [Navigation](/guides/navigation).
 
 ## Add your API keys
 
-1. On the **Teleop** page, press **Full screen**.
-2. Press the round **Agent** button at the bottom right.
-3. Paste a key under **Anthropic API key** or **OpenAI API key** and press **Save key**.
+1. On the Teleop page, press the round **Agent** button at the bottom right.
+2. Paste a key under **Anthropic API key** or **OpenAI API key** and press **Save key**.
 
 You can save one key or both. The chat opens when the robot has a key for the model you chose. If that model has no key and the other provider does, the agent switches to Opus 5.5 or GPT-6.2 Sol, whichever has a key.
 
@@ -57,11 +56,11 @@ A change applies from your next message. The agent keeps the chat when you chang
 
 ## Open and close the chat
 
-Press the round **Agent** button at the bottom right of the full screen view to open the chat. Press it again, or the chat's close button, to close it.
+Press the round **Agent** button at the bottom right of the Teleop page to open the chat. Press it again, or the chat's close button, to close it.
 
 - With the controls open, the chat opens beside them, so it doesn't cover them. In a narrow window it opens over them.
 - With the controls hidden, the chat opens at the right edge.
-- To move the chat, drag its title bar. It stays where you put it until you leave full screen. Double-click the title bar to put it back.
+- To move the chat, drag its title bar. It stays where you put it until you leave the page. Double-click the title bar to put it back.
 
 The agent keeps working with the chat closed. A spinner on the button shows that a task is running.
 
@@ -149,7 +148,7 @@ The gripper moves at most 4 cm/s while it follows. It stops when one of these ha
 | The gripper is lined up on the object. | The step finished. |
 | The gripper touched the object. Only when you asked it to come down until it touches. | The step finished. |
 | The camera lost the object for 1.5 s, or the object jumped more than 8 cm. | It lost sight of the object. |
-| The arm met something, the headset took over the arms, or a guard stopped it. | What stopped it. |
+| The arm met something, you took over the arms, or a guard stopped it. | What stopped it. |
 | 30 s passed. | It ran out of time. |
 | You pressed **Stop**, `Esc` or **Stop motion**. | It stopped. |
 
@@ -163,7 +162,7 @@ Visual servoing uses Meta's SAM 3 camera model. Without it, a pick goes in along
 
 1. On Hugging Face, open the [facebook/sam3](https://huggingface.co/facebook/sam3) page and accept the SAM License. You need a free Hugging Face account.
 2. Install SAM 3 on the robot:
-   - On [Thor](https://almond.bot/compute) compute, update the robot from the control panel. The update installs SAM 3 to run on the GPU.
+   - On [Thor](https://almond.bot/compute) compute, update the robot from the [**System** tab](/guides/control-panel#update-the-software) of **Settings**. The update installs SAM 3 to run on the GPU.
    - On other compute, add the `sam3` extra to the robot's install. See [Optional extras](/advanced/development-install#optional-extras). SAM 3 then runs on the CPU, which is too slow to follow an object well.
 3. On the robot, run `sudo /opt/axol/uv/tools/almond-axol/bin/hf auth login` and paste a Hugging Face access token.
 
@@ -198,14 +197,14 @@ Press **New chat** to clear the chat and start again. The agent doesn't remember
 | **Add an Anthropic API key to start.** or **Add an OpenAI API key to start.** | Save a key for the model you chose. See [Add your API keys](#add-your-api-keys). |
 | **The API key was refused.** | Check the key in the Anthropic Console or on the OpenAI platform, then save it again. |
 | **This API key can't use the model you chose. Choose another model.** | Choose another model, or check that the key's OpenAI project can use that model. |
-| **Teleop isn't running.** | Start **Teleop** from the control panel. |
+| **Teleop isn't running.** | Open the status menu on the Teleop page and press **Start Teleop**. |
 | **The robot can't reach Claude.** or **The robot can't reach OpenAI.** | Connect the robot to the internet, then send the message again. |
 | **Still waiting for Claude…** or **Still waiting for OpenAI…** | The model is slow to answer. Wait, or press **Stop** and send the message again. |
-| **No camera image yet.** | Turn on the 3D scene, and wait for the cameras to connect. |
+| **No camera image yet.** | Turn on **Scene** under **Layers**, and wait for the cameras to connect. |
 | **The arm can't reach that, even moving the lift and base.** | Drive closer, or ask the agent to use the other arm. |
 | **That is out of reach from here: no short way there keeps clear of the scene, even moving the lift and base.** | Drive the robot closer to the object, or move the object closer to the robot. |
-| **The overhead camera stopped sending depth, so the 3D scene is out of date.** | Check that the overhead camera shows a live image in Teleop. If it doesn't, stop and start **Teleop**. Then give the task again. |
-| **The 3D scene isn't up to date.** | Start **Teleop** with the cameras on, and turn on the 3D scene. |
+| **The overhead camera stopped sending depth, so the 3D scene is out of date.** | Check that the overhead camera shows a live image in Teleop. If it doesn't, press **Stop Teleop**, then **Start Teleop**. Then give the task again. |
+| **The 3D scene isn't up to date.** | Check that the cameras show a live image, and turn on **Scene** under **Layers**. |
 | **The robot lost its place on the map, so the 3D scene is out of date.** | On the **Navigate** tab, press **Find robot**. Then give the task again. |
 | **The 3D scene doesn't show the surface under that object yet.** | Wait a few seconds with the overhead camera on, then give the task again. |
 | **The way there passes too close to something the cameras see.** | Clear the way, or ask the agent to come from another side. |

@@ -19,7 +19,7 @@ Use the build's `firmware.bin` file, not the `.uf2` or `.elf`. The update takes 
 
 If the new firmware is never confirmed, the board goes back to the previous firmware within 15 s. This covers a crash, a hang, a power loss or a stopped command. The lift keeps its saved height and homing across the update.
 
-- Press Ctrl-C, or **Stop** in the control panel, during the transfer to cancel it. Nothing is installed.
+- Press Ctrl-C during the transfer to cancel it. Nothing is installed.
 - If the board already runs that build, the command says so and does nothing. Pass `--force` to install it again.
 - The lift must be idle. The command waits up to 10 s for a move or a pending position save to finish, and saving needs the 24 V supply on.
 
@@ -28,7 +28,5 @@ If the new firmware is never confirmed, the board goes back to the previous firm
 </Warning>
 
 <Note>
-  You can also update from the control panel's [diagnostics dashboard](/guides/diagnostics-dashboard) under **Diagnostics → Helpers → Update lift firmware**. Choose the `firmware.bin` on your computer, and the dialog uploads it and shows its version and build date. Then press **Run** to install it.
-
   The command uses the lift bus set up by [`can.setup`](/cli/can-setup). Pass `--channel` to use a different interface.
 </Note>

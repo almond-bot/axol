@@ -18,6 +18,8 @@ Sets a motor's zero to its current position and saves it to the motor's flash. U
 | `--guided` | Walk through the arm joints and zero each one at an end stop |
 | `--joints j1,j2,…` | Joints to walk in `--guided` mode (default: all seven). The gripper has no zero, because it calibrates itself when enabled |
 
+Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop) before you run the command from a terminal.
+
 ```bash
 axol motor.set-zero-pos --l --id 0x01                        # single motor
 axol motor.set-zero-pos --l --guided                         # all left-arm joints
@@ -39,12 +41,12 @@ Press Ctrl-C to skip a joint.
 `wrist_2` and `wrist_3` accept **either** end stop, because on some units one stop is placed better than the other. Move to the one you trust and press Enter. Axol detects which stop was used from the encoder reading. Don't leave these two joints right at an end stop when you connect, because that position is ambiguous.
 
 <Warning>
-  **Axol won't enable arms whose zeros were never set.** Before it powers any motor, every arm bring-up checks that each joint's reading is plausible for its end-stop zero. This covers [`teleop`](/cli/teleop), [`collect-data`](/cli/collect-data), [`run-policy`](/cli/run-policy), [`gravity-comp`](/cli/gravity-comp), the [control panel](/guides/control-panel) and the [diagnostics dashboard](/guides/diagnostics-dashboard). If a joint fails, the error names it. Run `axol motor.set-zero-pos --guided`, then try again.
+  **Axol won't enable arms whose zeros were never set.** Before it powers any motor, every arm bring-up checks that each joint's reading is plausible for its end-stop zero. This covers [`teleop`](/cli/teleop), [`collect-data`](/cli/collect-data), [`run-policy`](/cli/run-policy), [`gravity-comp`](/cli/gravity-comp) and Teleop on the [Teleop page](/guides/control-panel). If a joint fails, the error names it. Run `axol motor.set-zero-pos --guided`, then try again.
 </Warning>
 
 ## Zeroing record
 
-Every zero set on an arm is added to the robot's zeroing record, `~/.almond/joint_zero.json`. This includes zeros set with `--guided`, with `--id`, from the control panel or with the SDK's `set_zero_position`. A motor zeroed with `--channel` alone isn't on an arm, so it isn't recorded.
+Every zero set on an arm is added to the robot's zeroing record, `~/.almond/joint_zero.json`. This includes zeros set with `--guided`, with `--id`, from the Teleop page or with the SDK's `set_zero_position`. A motor zeroed with `--channel` alone isn't on an arm, so it isn't recorded.
 
 Each entry has:
 
@@ -59,10 +61,11 @@ Each entry has:
 
 Joints that are skipped or stopped before they are zeroed aren't recorded. [MCAP episodes](/operations/mcap#joint-zero) name the zeroing each arm was on.
 
-## From the control panel
+## From the Teleop page
 
-1. Open **Diagnostics** and press **Set zero position**.
-2. Choose **Guided** and pick the **Arm**.
-3. Press **Run**. Follow each instruction, then press **Continue**.
+1. Open **Settings**, then **Calibration**, and press **Set zero position**.
+2. Choose **Guided** and pick the **Arm**. To zero a single motor, choose **One motor**.
+3. Press **Run**. Teleop stops and the arms go to rest before the run starts.
+4. Follow each instruction on the panel at the top left, then press **Continue**.
 
 Press **Stop** to end the run. Joints zeroed before that keep their new zero. If `wrist_2` or `wrist_3` is one of them, power-cycle Axol.

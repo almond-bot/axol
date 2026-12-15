@@ -55,8 +55,8 @@ This command is configured through draccus. The robot settings (cameras, per-joi
 | `--max_first_action_offset_rad FLOAT` | Largest allowed gap between the first action and the arm's current pose (default: 0.15 rad). `0` turns the check off. See [First-action check](#first-action-check). |
 | `--reset_torque_threshold FLOAT` | Contact limit (Nm) for the return to rest between episodes (default: 6.0). `0` turns it off. |
 | `--reset_gravity_comp_kd FLOAT` | Damping (Nm·s/rad) while the arms hang limp after a contact stop (default: 0.25). Same as [`gravity-comp`](/cli/gravity-comp) `--kd`. |
-| `--policy_torque_threshold FLOAT` | Contact limit (Nm) while the policy drives (default: `0`, off). The control panel suggests `16.0`. |
-| `--park_to_zero BOOL` | On **Stop**, `Ctrl+C` or `q`, move the arms from rest on to the all-zero pose before releasing the motors (default: `true`). Control panel: **Park to zero on stop**. |
+| `--policy_torque_threshold FLOAT` | Contact limit (Nm) while the policy drives (default: `0`, off). |
+| `--park_to_zero BOOL` | On `Ctrl+C` or `q`, move the arms from rest on to the all-zero pose before releasing the motors (default: `true`). |
 | `--robot_config.cameras DICT` | Camera slots (`overhead`, `left_arm`, `right_arm`) and each ZED camera's serial number, as one inline value: `--robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"`. Assign the cameras the policy was trained on. At least one is required. |
 | ↳ `stereo` (auto-detected) | Stereo ZED X cameras are detected from their serial number, as in [`collect-data`](/cli/collect-data#stereo-cameras). Match the camera setup of the training dataset. |
 | `--robot_config.video_backend {auto,gst,sdk}` | Camera capture backend (default: `auto`). Use the backend the training data was recorded with. |
@@ -92,14 +92,14 @@ Each observation pairs the camera images with the arm state from the moment the 
 For joint-space policies, run-policy compares the first action of each episode with the arm's measured pose. If any arm joint is more than `--max_first_action_offset_rad` away:
 
 - Nothing is sent to the arms and the episode is discarded.
-- The log and the control panel name the joint and the offset.
+- The log names the joint and the offset.
 - Continue to start the next attempt.
 
 Demonstrations start from rest, so a large first offset usually means the policy sees inputs it wasn't trained on, such as a different scene or camera backend. Grippers and Cartesian actions aren't checked. Any accepted first action is still ramped in, not sent as one step.
 
 ### Contact stops
 
-If the return to rest between episodes hits something, the arms stop and go limp in a gravity-compensation hold. Free them by hand, then continue (**Enter** or the panel's **Return to rest**) to return to rest from where they are.
+If the return to rest between episodes hits something, the arms stop and go limp in a gravity-compensation hold. Free them by hand, then press **Enter** to return to rest from where they are.
 
 With `--policy_torque_threshold` set, the same check runs while the policy drives. A stop ends the episode without saving and drops the arms limp. Clear them, then continue to return to rest and start the next attempt.
 
@@ -111,10 +111,10 @@ With `--repo_id`, each saved episode is added to a LeRobot-format dataset. Resum
 
 **Starting needs the arms near zero.** Run-policy refuses to start while `shoulder_1`, `shoulder_2` or `elbow` is more than 25° from zero, the arms' natural resting pose. It names each joint that is out. The motors stay on and hold the arms. Guide them back by hand under [`axol gravity-comp`](/cli/gravity-comp), then start again. The first move then goes through zero on its way to the rest pose. See [Starting needs the arms near zero](/operations/teleop).
 
-**Stopping parks the arms.** When you end a run with `Ctrl+C`, `q` or **Stop** in the control panel:
+**Stopping parks the arms.** When you end a run with `Ctrl+C` or `q`:
 
 1. The arms return to the rest pose.
-2. With **Park to zero on stop** (`--park_to_zero`, on by default), they continue to zero, holding their grasp.
+2. With `--park_to_zero` (on by default), they continue to zero, holding their grasp.
 3. The motors turn off.
 
 The return to rest has 6 s and the move to zero has 10 s. If a move runs out of time or hits something, the arms hold where they stopped and the motors stay on. To lower them, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand. A second `Ctrl+C` doesn't interrupt the park.

@@ -73,15 +73,11 @@ The lidar can't see the floor close to Jelly. Mounted 1 m above the floor, its v
   </Step>
 </Steps>
 
-## See the scan in the control panel
+## See the scan on the Teleop page
 
-Once the lidar is set up, the control panel shows its live scan around the robot:
+Once the lidar is set up, the [Teleop page](/guides/control-panel) shows its live scan around the robot in the 3D view. Turn it off with **Scan** under **Layers**. Open the **Navigate** tab to build a map while you drive. See [Lidar map](/guides/control-panel#lidar-map).
 
-- **Data collection**: a **Lidar** view under the camera feeds, with the robot model at its live pose.
-- **Teleop**: the scan around the robot in the 3D view. Turn it off with the **Scan** layer. Turn on the **Map** layer to build a map while you drive.
-- **Sensors**: a live 3D map with the robot on it. See [Sensors](/guides/control-panel#sensors).
-
-Drag to orbit, scroll to zoom, and press the reset button to go back to the starting view.
+The **Layers** menu has these controls for the scan:
 
 | Control | What it does |
 |---|---|
@@ -90,7 +86,7 @@ Drag to orbit, scroll to zoom, and press the reset button to go back to the star
 | **Hide above** | Hides points above this height, so you can see under a ceiling. |
 | **Color by** | Colors points by their height or by how much light they reflect. |
 
-The control panel, `lidar.view` and the `nav` commands can all read the lidar at the same time.
+The Teleop page, `lidar.view` and the `nav` commands can all read the lidar at the same time.
 
 `lidar.setup` asks for your password, because it changes the network settings. It gives the lidar's port its own address, so the lidar can't clash with your network. See [`lidar.setup`](/cli/lidar-setup) for details.
 

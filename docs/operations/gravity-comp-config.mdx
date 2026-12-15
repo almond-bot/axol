@@ -6,9 +6,9 @@ description: "Every setting for axol gravity-comp, what it does and its default.
 
 import Robot from "/snippets/config/robot.mdx";
 
-Every setting for `axol gravity-comp`. Add any flag below to the command, or set it once in the control panel. See [Command configuration](/cli/configuration) for config files and syntax.
+Every setting for `axol gravity-comp`. Add any flag below to the command, or save it once in the shared settings file. See [Command configuration](/cli/configuration) for config files and syntax.
 
-The [shared settings file](/guides/control-panel-settings) (`~/.almond/settings.json`) is read by default. In it, the `axol` section holds the robot settings below. `--left_channel` and `--right_channel` live under `robot`, and `--kd` and `--rate_hz` under `gravity`.
+The [shared settings file](/cli/configuration#the-shared-settings-file) (`~/.almond/settings.json`) is read by default. In it, the `axol` section holds the robot settings below. `--left_channel` and `--right_channel` live under `robot`, and `--kd` and `--rate_hz` under `gravity`.
 
 ```bash
 axol gravity-comp --kd 0.8 --axol.left.elbow.mass 0.3

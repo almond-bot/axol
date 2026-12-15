@@ -11,7 +11,7 @@ Each calibration records which [joint zeroing](/cli/motor-set-zero-pos#zeroing-r
 
 ## What you need
 
-- Axol with the Camera Kit, with the head and wrist cameras assigned in the control panel's camera layout.
+- Axol with the Camera Kit, with the head and wrist cameras chosen on the [**Cameras** tab](/guides/control-panel#cameras) of **Settings**.
 - A calibration board (see below).
 - A clear table in front of Axol, in view of the head camera.
 - About 30 minutes.
@@ -45,7 +45,7 @@ To print a board of another size, run `axol calibration.cameras --print_board ~/
 
 ## Calibrate
 
-The session makes two separate recordings, both recorded like Collect data, with the same cameras, image mode and encoder:
+The session makes two separate recordings, both recorded like `collect-data`, with the same cameras, image mode and encoder:
 
 - **Recording A** is for fitting.
 - **Recording B** is for testing. It repeats the same kinds of motion with different poses and a different board placement.
@@ -55,12 +55,12 @@ Each recording has two parts. First you move the board in front of the head came
 The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. In between, every part of each arm keeps at least 10 cm from the table and from the robot's head. Between views, an arm goes up, across and down. The run doesn't know about other objects, so keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
 1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session. On Jelly, the run holds the wheels in place from start to finish. If Jelly's wheels don't start, the run stops before the arms move.
-2. In the [control panel](/guides/diagnostics-dashboard#tests), open **Diagnostics**, then **Tests and helpers**, and click **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**.
+2. On the [Teleop page](/guides/control-panel#calibration), open **Settings**, then **Calibration**, and press **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**. Teleop stops and the arms go to rest before the run starts.
 3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
    - If the board measures a little off its size, the run asks you to measure it. Measure across the long side with a ruler. If it matches the board picked in **Board**, press **Keep 30 mm** (the button shows the square size you picked). If it doesn't, press **Stop** and pick the right board. The result notes the size the head camera measured.
    - If the board measures far off its size, the run stops before the arms move.
 4. The arms float. Lift both arms by hand until each gripper is at least 20 cm above the table, clear of the board and away from the robot's head. They stay where you leave them. Press **Continue**. The run checks that they are clear, then moves them to a raised pose.
-5. Stand in front of the robot, facing it. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The run panel shows a map of the head camera's view, drawn as you see it facing the robot:
+5. Stand in front of the robot, facing it. Hold the board in front of the head camera, 40 to 80 cm away, and press **Start**. Move it slowly to every part of the camera's view, near and far, and tilt it toward the camera from each side. Pause about a second at each spot. The panel at the top left shows a map of the head camera's view, drawn as you see it facing the robot:
    - The white outline is where the board is now. **Board not seen** means the camera can't see the whole board.
    - Green areas are covered.
    - Move the board into the amber areas.
@@ -100,7 +100,7 @@ For **Other size**, give the four sizes instead of `--board.size`: `--board.squa
 
 `--recordings` also takes a finished run's evidence package folder, for example to check a run again with a changed limit. That package keeps its recordings, and the new package shares them without using more disk space.
 
-On the command line, run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
+On the command line, press **Stop Teleop** on the Teleop page, then run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
 
 ## Read the result
 
@@ -133,7 +133,7 @@ Some camera positions are found through the arm's joint angles: each wrist camer
 - repeatability between A and B for each camera's position on the robot;
 - how far the transform between the head camera's eyes, fitted on A, is from the factory value.
 
-To change the limits in the control panel, set **Pass limits** to **Custom** before you press **Run**. You can then change these limits for that run:
+To change the limits on the Teleop page, set **Pass limits** to **Custom** before you press **Run**. You can then change these limits for that run:
 
 | Field | Check |
 |---|---|
@@ -155,8 +155,8 @@ The reprojection RMS and the head camera's epipolar residual are always reported
 
 The tool saves every calibration to `~/.almond/camera_calibration.json`, replacing the one saved before. A failed calibration is saved too, marked as failed:
 
-- Data collection uses it only when **Allow failed camera calibration** is on. See [Camera mounts](/operations/mcap#camera-mounts).
-- With that setting off, recordings place the cameras from CAD until a calibration passes, even if the one it replaced had passed.
+- Data collection uses it only with `--allow_failed_camera_calibration true`. See [Camera mounts](/operations/mcap#camera-mounts).
+- Without that flag, recordings place the cameras from CAD until a calibration passes, even if the one it replaced had passed.
 
 To fix a failed check:
 
@@ -222,13 +222,13 @@ Keep each package with the episodes recorded under that calibration.
 
 ## How episodes use the calibration
 
-At the start of every episode, Collect data reads `~/.almond/camera_calibration.json`. It uses the file only when it passed and names this robot. The robot is named by its Axol hub serial.
+At the start of every episode, `collect-data` reads `~/.almond/camera_calibration.json`. It uses the file only when it passed and names this robot. The robot is named by its Axol hub serial.
 
 - Each measured camera is placed from the file. A lookup between the two frames in the file gives the file's values.
 - The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, `/ee_pose`, `/joint_command` and `/ee_target`. Measured and commanded positions are then in the same terms. The `joint_offsets_rad` metadata lists the offsets. Subtract them before you send recorded commands back to a robot.
 - A camera that was swapped after calibrating keeps its CAD position until you calibrate again.
 - A calibration stays in use until you replace it. To make calibrations expire, for example to enforce a recalibration schedule, run `axol calibration.cameras` with `--valid_days`. The file then gets a `due_at` time, and after it episodes use the CAD positions until you calibrate again.
-- Without a usable file, episodes use the CAD positions. When you start Collect data, it says why the file isn't used.
+- Without a usable file, episodes use the CAD positions. When you start `collect-data`, it says why the file isn't used.
 
 The episode's `calibration` metadata says which calibration was used and where each transform came from. See [Camera mounts](/operations/mcap#camera-mounts).
 
@@ -244,7 +244,7 @@ The sim run takes about 40 minutes on an 8-core computer, most of it rendering v
 
 ## Use your own calibration
 
-You can measure the cameras another way, for example with motion capture, and write the file yourself. Collect data reads any file in this form:
+You can measure the cameras another way, for example with motion capture, and write the file yourself. `collect-data` reads any file in this form:
 
 ```json
 {
@@ -267,7 +267,7 @@ You can measure the cameras another way, for example with motion capture, and wr
 - `camera_serial` is optional. When it is set, the transform applies only while that camera is fitted.
 - `due_at` is optional. When it is set, the file isn't used after that time.
 - `joint_offsets_rad` is optional. It gives a zero offset in radians for any arm joint, by its `/joint_states` name. Episodes add it to that joint's position. Each offset must be 10 degrees or less.
-- Frame names can be the defaults below or the names you set in **MCAP frame names**.
+- Frame names can be the defaults below or the names you set with `--mcap_frames`.
 - List only the frames you measured. Every other frame comes from the URDF.
 
 | Camera | Child frame | Parent frame |

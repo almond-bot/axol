@@ -1,11 +1,21 @@
 ---
 title: "serve"
-description: "Run the Axol web control panel to drive the robot from a browser."
+description: "Serve the Teleop page and keep Teleop running on the robot."
 ---
 
-Runs the **Axol web control panel**, a local server that lets you drive the robot from a browser instead of a terminal. From the panel you can start, watch and stop teleoperation, gravity compensation, data collection, dataset replay and policy inference.
+Serves the [Teleop page](/guides/control-panel), the browser page you drive Axol from, and the API the page uses.
 
-With the [one-command install](/installation), this command already runs as a system service (`axol.service`). It starts at boot and restarts automatically, and the control panel offers an update when a newer [release](https://github.com/almond-bot/axol/releases) exists. You run it by hand only on a development install:
+With the [one-command install](/installation), this command already runs as a system service (`axol.service`). It starts at boot and restarts automatically. The Teleop page offers an update when a newer [release](https://github.com/almond-bot/axol/releases) exists.
+
+The service keeps Axol ready to move, with no browser open:
+
+- It connects Axol, and Jelly when Jelly is attached.
+- It starts Teleop on the robot, starts the IK solver and streams the cameras.
+- If the robot is off, it tries again by itself until the robot answers.
+
+The arms hold their pose while the motors have power. If you press **Stop Teleop** on the page, Teleop stays stopped until you press **Start Teleop** or the service restarts.
+
+You run `axol serve` by hand only on a development install. Run by hand, it leaves the robot alone unless you pass `--keep-ready`:
 
 ```bash
 axol serve                    # https://localhost:8001 (LAN-reachable)
@@ -13,16 +23,24 @@ axol serve --port 9000
 axol serve --open             # also open a browser window on startup
 axol serve --host 127.0.0.1   # localhost only
 axol serve --no-tls           # plain HTTP instead of HTTPS
+axol serve --keep-ready       # connect Axol and keep Teleop running
 sudo "$(command -v axol)" serve              # hardware development (CAN setup, ZED daemon)
 ```
 
-Run it with `sudo` so the panel can set up CAN and restart the ZED daemon.
-Datasets go to `$HF_LEROBOT_HOME`, or to the panel's **Dataset root** setting.
-When that folder is in a user's home, each recording is owned by that user
-after every episode save, as with the installed service.
+On start it prints where the page is:
+
+```
+Axol Teleop page:
+  Local : https://localhost:8001
+  LAN   : https://192.168.1.50:8001
+```
+
+With `--keep-ready` it also prints `Keeping Axol ready: Teleop starts on the hardware by itself.`
+
+Run it with `sudo` so it can set up CAN and restart the ZED daemon.
 
 <Tip>
-  For a walkthrough of the control panel, from connecting to Axol and assigning cameras to running each operation, see the [Web Control Panel guide](/guides/control-panel).
+  For a walkthrough of the page, see the [Teleop page guide](/guides/control-panel).
 </Tip>
 
 | Flag | Description |
@@ -31,6 +49,7 @@ after every episode save, as with the installed service.
 | `--port INT` | Port to listen on. Default `8001`. |
 | `--open` | Open a browser window on startup. Off by default. |
 | `--no-tls` | Serve plain HTTP instead of HTTPS. TLS is on by default. |
+| `--keep-ready`, `--no-keep-ready` | Connect Axol and keep Teleop running on the robot, with no browser open. On by default for the installed service, off when you run `axol serve` by hand. |
 
 <Warning>
   `axol serve` is a trusted-LAN control service, not a multi-user authenticated API. Keep ports 8000/8001 behind the robot network or a host firewall; do not expose them directly to the internet.
@@ -38,22 +57,21 @@ after every episode save, as with the installed service.
 
 ## TLS
 
-TLS is **on by default**, so HTTPS pages such as the hosted VR app at `axol.almond.bot` can reach this machine. On first run a self-signed certificate is created in `~/.almond/vr/certs/`. VR teleop uses the same certificate, so accepting it once covers both.
+TLS is **on by default**, so the hosted Teleop page at `axol.almond.bot` can reach this machine. On first run a self-signed certificate is created in `~/.almond/vr/certs/`. The camera video on port 8000 uses the same certificate.
 
 To connect from a browser on another machine, open the printed **LAN** URL once and accept the certificate warning. Pass `--no-tls` to disable TLS entirely (plain HTTP).
 
 ## The web UI
 
-With the [one-command install](/installation), the control panel and VR interface come with each release. Open `https://<host-ip>:8001` to use them, or use the hosted UI at [axol.almond.bot](https://axol.almond.bot).
+With the [one-command install](/installation), the Teleop page comes with each release. Open `https://<host-ip>:8001` to use it, or use the hosted page at [axol.almond.bot](https://axol.almond.bot).
 
-On the **Main** or **Branch** [channel](/guides/control-panel#channel), the computer builds the control panel itself during each update. See [`web.install`](/cli/web-install).
+On an install from git, the computer builds the Teleop page itself during each update. See [`web.install`](/cli/web-install).
 
-In a repo checkout, `axol serve` serves `web/app/dist` when you have built it. Without a build, `axol serve` still runs and serves the API only. Use the hosted UI at [axol.almond.bot](https://axol.almond.bot), or build the UI once:
+In a repo checkout, `axol serve` serves `web/app/dist` when you have built it. Without a build, `axol serve` still runs and serves the API only. Use the hosted page at [axol.almond.bot](https://axol.almond.bot), or build the page once:
 
 ```bash
 cd web
 npm install
-npm run build --workspace=packages/axol-vr-client
 npm run build --workspace=app
 ```
 
@@ -63,12 +81,9 @@ For details, see [Build the web UI](/advanced/development-install#build-the-web-
 
 | Path | Description |
 |---|---|
-| `/control` | The control panel UI (operations, connections, settings). |
-| `/diagnostics` | The [diagnostics dashboard](/guides/diagnostics-dashboard): live motor data, health tiles and diagnostic scripts. |
-| `/vr` | The [VR teleop interface](/guides/vr-interface). |
-| `/` | Sends headset browsers to `/vr` and everything else to `/control`. |
-| `/api/*` | JSON + WebSocket API used by the UI. |
+| `/` | The [Teleop page](/guides/control-panel). |
+| `/api/*` | JSON and WebSocket API used by the page. |
 
 <Note>
-  Operations launched from the panel run inside the `serve` process, the same way as the [`teleop`](/cli/teleop), [`gravity-comp`](/cli/gravity-comp), [`waypoints`](/cli/waypoints), [`collect-data`](/cli/collect-data), [`replay-dataset`](/cli/replay-dataset) and [`run-policy`](/cli/run-policy) commands. Anything those commands need on the host is needed here too: CAN, the `lerobot`, `sim` and `tracker` extras, and ZED access.
+  Teleop started from the page runs inside the `serve` process, the same way as the [`teleop`](/cli/teleop) command. Anything that command needs on the Host Computer is needed here too: CAN, the `sim` extra and ZED access.
 </Note>

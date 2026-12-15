@@ -19,7 +19,7 @@ The [one-command install](/installation) and [`axol provision`](/cli/provision) 
 
 The hardware encoder elements ship with the Jetson system image and can't be installed with `apt`. On a first install, the ZED camera plugins are reported as missing in an informational note, because `gst.build-zed` hasn't run yet.
 
-Video to the headset still uses **aiortc**, a normal Python dependency. This command doesn't install GStreamer's WebRTC support.
+The live video stream to the browser uses **aiortc**, a normal Python dependency. This command doesn't install GStreamer's WebRTC support.
 
 <Note>
   `gst.install` runs only on a Jetson. It skips computers without `apt-get` and computers where everything is already installed. On other computers, and on a Jetson where this setup isn't available, Axol uses the ZED SDK camera path, which has higher latency.

@@ -10,12 +10,12 @@ Checks a ZED camera's GMSL cable end to end. The command restarts the ZED X serv
 
 It exits with an error on any failure. Dropped, garbled or frozen frames point at a bad cable.
 
-Run it with exactly one ZED camera connected, either a ZED X One (mono) or a ZED X (stereo). The command detects which one. Pass `--kind mono` or `--kind stereo` to choose. It doesn't touch the arms, so you can run it while the diagnostics dashboard shows live motor data.
+Run it with exactly one ZED camera connected, either a ZED X One (mono) or a ZED X (stereo). The command detects which one. Pass `--kind mono` or `--kind stereo` to choose. It doesn't touch the arms.
+
+Teleop uses the cameras while it runs. Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop) before you run the check.
 
 ```bash
 axol diag.zed-cable
 axol diag.zed-cable --kind stereo                   # force the stereo (ZED X) pipeline
 axol diag.zed-cable --output logs/cable_frame.png   # also save the last frame as PNG
 ```
-
-You can also run it from the [diagnostics dashboard](/guides/diagnostics-dashboard).

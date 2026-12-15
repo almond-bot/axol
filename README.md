@@ -6,11 +6,11 @@
 
 Command-line interface and Python SDK for the Almond Axol dual-arm robot. CLI invoked as `axol <command> [flags]`.
 
-The browser front-ends live under [`web/`](web/): a **VR teleoperation interface** (WebXR, hosted at [axol.almond.bot](https://axol.almond.bot)), a **web control panel** that drives the robot from a browser via `axol serve`, and a **diagnostics dashboard** for live motor telemetry and health. See [`web/README.md`](web/README.md) for the front-end details.
+The browser UI lives under [`web/`](web/). It is one page, the full-screen **Teleop** view served by `axol serve`: drive the arms and Jelly, watch the cameras, see motor health and the battery, and change the settings. See [`web/README.md`](web/README.md) for the front-end details.
 
 The full documentation is hosted at [docs.almond.bot](https://docs.almond.bot). The sources live under [`docs/`](docs/), and the pages below link to them.
 
-**New here?** See [Teleoperation](https://docs.almond.bot/operations/teleop) to go from installation to a live session, or the [Web Control Panel guide](https://docs.almond.bot/guides/control-panel) to drive Axol from a browser.
+**New here?** See [Teleoperation](https://docs.almond.bot/operations/teleop) to go from installation to a live session, or the [Teleop page guide](https://docs.almond.bot/guides/control-panel) to drive Axol from a browser.
 
 ## Requirements
 
@@ -28,7 +28,7 @@ One command installs `uv`, the `axol` CLI (from PyPI, with the `lerobot`, `sim`,
 curl https://axol.almond.bot/install -fsS | bash
 ```
 
-Then open [axol.almond.bot](https://axol.almond.bot) and connect to the machine. The install tracks [releases](https://github.com/almond-bot/axol/releases): when a newer release exists, the control panel shows an update banner, and pressing **Update** reinstalls at the new release and restarts the server once idle.
+Then open [axol.almond.bot](https://axol.almond.bot) and connect to the machine. The install tracks [releases](https://github.com/almond-bot/axol/releases): when a newer release exists, **Settings** shows it on the **System** tab, and pressing **Update** reinstalls at the new release and restarts the server. The installed service keeps Teleop running by itself, so the robot is ready to move when the page opens.
 
 On aarch64/Jetson, PyPI's pinned Torch 2.10 wheel is CPU-only. Local CUDA policy inference needs an explicitly managed JetPack-compatible Torch + Torchvision build; otherwise use remote inference or `--device cpu`. The hosted update paths refuse to overwrite an existing custom/CUDA build.
 
@@ -84,8 +84,7 @@ To drive Axol from a browser instead of the terminal, build the web UI once (it'
 ```bash
 cd web
 npm install
-npm run build --workspace=packages/axol-vr-client   # client package first
-npm run build --workspace=app                        # → web/app/dist
+npm run build --workspace=app   # → web/app/dist
 ```
 
 See the [installation guide](https://docs.almond.bot/installation) for the full walkthrough.
@@ -124,9 +123,9 @@ Pull requests must pass the `Python` and `Web` GitHub Actions checks before merg
 
 ### Operations
 
-Each operation can be driven from the web control panel or the CLI:
+Teleop runs from the web page. Every operation runs from the CLI:
 
-- [Teleoperation](https://docs.almond.bot/operations/teleop) — drive the robot live from a VR headset (or in sim)
+- [Teleoperation](https://docs.almond.bot/operations/teleop) — drive the robot live (or in sim)
 - [Gravity Compensation](https://docs.almond.bot/operations/gravity-comp) — hold the arms weightless for hand-guiding
 - [Data Collection](https://docs.almond.bot/operations/data-collection) — record teleop episodes to a LeRobot dataset
 - [Replay Dataset](https://docs.almond.bot/cli/replay-dataset) — replay a recorded dataset episode on the robot, once or on a loop
@@ -143,13 +142,9 @@ Each operation can be driven from the web control panel or the CLI:
 
 - [Remote Teleop](https://docs.almond.bot/guides/remote-teleop) — drive over the internet by sideloading Tailscale on a Meta Quest
 
-### Web Interfaces
+### Web Interface
 
-- [Web Control Panel](https://docs.almond.bot/guides/control-panel) — drive the robot from a browser via `axol serve`
-- [Diagnostics Dashboard](https://docs.almond.bot/guides/diagnostics-dashboard) — live motor telemetry, health tiles, and diagnostics scripts, served by `axol serve`
-- [VR Interface](https://docs.almond.bot/guides/vr-interface) — the in-repo WebXR teleop app (`web/`)
-- [Quest over USB](https://docs.almond.bot/guides/quest-over-usb) — low-latency wired controller transport (poses over a USB `adb` tunnel; camera stays on the LAN)
-- [Quest Without Wearing It](https://docs.almond.bot/guides/quest-headless) — keep the headset awake with nobody wearing it (proximity sensor off) for headless sessions
+- [Teleop page](https://docs.almond.bot/guides/control-panel) — drive the robot from a browser via `axol serve`
 
 ### Advanced
 
@@ -158,7 +153,7 @@ Each operation can be driven from the web control panel or the CLI:
 ### CLI Reference
 
 - [Command configuration](https://docs.almond.bot/cli/configuration) — draccus config model for `teleop`, `gravity-comp`, `waypoints`, `jog`, `collect-data`, `collect-dagger`, `replay-dataset`, `run-policy`, `inference-server`
-- [`serve`](https://docs.almond.bot/cli/serve) — web control panel + API server
+- [`serve`](https://docs.almond.bot/cli/serve) — the Teleop page + API server
 - [`can.setup`](https://docs.almond.bot/cli/can-setup)
 - [`can.enable`](https://docs.almond.bot/cli/can-enable)
 - [`can.driver`](https://docs.almond.bot/cli/can-driver)

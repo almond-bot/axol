@@ -203,6 +203,6 @@ With `self_collision` on (the default):
 - a hard guard between the upper arms and the base runs on every final step, so a pose target can't push an arm into the torso
 - the return-to-rest planner avoids collisions
 
-Plain teleop rarely needs it, because the operator's own arms keep targets plausible. [Box mode](/guides/vr-interface#box-mode) does need it: its parallel, closing gripper poses would otherwise fold the elbows into the base.
+Plain teleop rarely needs it, because the operator's own arms keep targets plausible. [Box mode](/cli/teleop#box-mode-settings) does need it: its parallel, closing gripper poses would otherwise fold the elbows into the base.
 
 With `self_collision` off, all of this is dropped, and the return-to-rest planner interpolates in joint space within the joint limits. Joint limits are clamped on every step either way. `self_collision_margin` and `self_collision_weight` tune the collision-aware solve.

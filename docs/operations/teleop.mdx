@@ -1,148 +1,91 @@
 ---
 title: "Teleop"
-description: "Drive Axol from the control panel, a Meta Quest headset, or both, and test the Mantis grippers."
+description: "Drive Axol live from the Teleop page, on the robot or in simulation, and test the Mantis grippers."
 ---
 
-Teleop drives Axol live. Drive it from the control panel's **Teleop** page, from a Meta Quest headset, or from both in the same run. You can drive the real robot or the browser **sim**.
+Teleop drives Axol live. Drive it from the [Teleop page](/guides/control-panel) with the mouse, the on-screen buttons, the keyboard or a game controller. You can drive the real robot or a simulated one.
 
-With **Mantis** selected, Teleop drives only the two grippers from the rig triggers. Start Teleop from the web control panel or with `axol teleop`.
+With **Mantis**, `axol teleop --mantis` drives only the two grippers from the rig triggers.
 
 ## Before you start
 
-- Install Axol with the [one-command install](/installation) on the Host Computer. For sim, a [development install](/advanced/development-install) is enough.
-- Select and connect the device. In the control panel, press **Use for operations** on the **Axol** or **Mantis** card on **Devices**. The panel brings up CAN and checks the motors when it connects. On the CLI, run [`axol can.setup`](/cli/can-setup) once.
-- A headset is optional for Axol. To use one, have a Meta Quest with the [TLS certificate authorized](#authorize-the-tls-certificate). Mantis Teleop needs no headset.
+- Install Axol with the [one-command install](/installation) on the Host Computer. For simulation, a [development install](/advanced/development-install) is enough.
+- Power on Axol. The Host Computer finds the CAN adapters, connects Axol and starts Teleop by itself.
 - For Mantis, finish the [hardware setup](/mantis/hardware). Tracking is not used here, so you don't need [Mantis Tracking](/mantis/tracking) yet.
-
-<Note>
-  Sim needs no CAN setup or motor check.
-</Note>
-
-## Authorize the TLS certificate
-
-The VR app connects to the robot over HTTPS with a self-signed certificate. Approve it once in each headset's browser, or the connection fails without an error.
-
-1. In the VR app, press **Connect**.
-2. If the certificate isn't approved yet, the connection fails and an **Authorize certificate** button appears. Tap it.
-3. Proceed past the warning in the popup. The app reconnects.
-
-To approve it by hand instead, open `https://<hostname>.local:8000` or `https://<local-ip>:8000` in the headset browser and proceed past the warning.
 
 ## Run it
 
 <Tabs>
   <Tab title="Axol">
     <Steps>
-      <Step title="Connect the host and robot">
-        Open the control panel and connect the **Host Computer**. With **Axol** selected, the panel connects the robot and runs `can.setup` the first time. If its card isn't green, press **Connect** on it. For sim, skip the robot connection. See [Connections](/guides/control-panel#connections).
+      <Step title="Open the Teleop page">
+        On a computer on the same network, open `https://<host-ip>:8001`. See [Open the page](/guides/control-panel#open-the-page).
+      </Step>
+
+      <Step title="Wait for Ready">
+        The status at the top left shows **Starting**, then **Ready**. If it shows **Waiting** or **Stopped**, open the status menu. See [Start and stop Teleop](/guides/control-panel#start-and-stop-teleop).
       </Step>
 
       <Step title="Assign cameras (optional)">
-        To see the camera feeds and build the [3D scene](#the-3d-scene), open **Axol settings → Cameras** and assign the ZED cameras to the overhead, left arm and right arm slots. See [Cameras](/guides/control-panel#cameras).
+        To see the camera feeds and build the [3D scene](#the-3d-scene), choose which camera sits where. See [Cameras](/guides/control-panel#cameras).
       </Step>
 
-      <Step title="Select Teleop and Start">
-        Open **Teleop** on the **Operations** page. Turn on **sim** to drive a simulated Axol instead of the robot. Press **Start**.
-      </Step>
-
-      <Step title="Drive from the page">
-        The arms hold their pose when Teleop starts. Plan a move, jog a gripper, or drive Jelly from the page's tabs. See [Teleop](/guides/control-panel#teleop) in the control panel guide.
-      </Step>
-
-      <Step title="Connect the headset (optional)">
-        Open [axol.almond.bot](https://axol.almond.bot) on the Quest. Enter the host's address, press **Connect**, then press **Enter VR**. Press both grips together to engage the arms. See the [controller layout](#quest-controller-layout).
+      <Step title="Drive">
+        The arms hold their pose when Teleop starts. Plan a move, jog a gripper, or drive Jelly from the control tabs. See [Drive Axol](/guides/control-panel#drive-axol).
       </Step>
     </Steps>
 
-    **From the CLI**, on the Host Computer:
+    To drive a simulated Axol, press **Stop Teleop**, turn on **Simulation** in the status menu, then press **Start in simulation**. See [Simulation](/guides/control-panel#simulation).
+
+    **From a terminal**, on a development install:
 
     ```bash
     axol teleop
-    ```
-
-    A run started from a terminal takes commands from the headset only. To drive from the **Teleop** page, start Teleop from the control panel. `axol jog` runs `axol teleop` with the same flags.
-
-    To drive the sim, add `--sim`. This opens a visualizer at [http://localhost:8002](http://localhost:8002) and runs the same VR server on port 8000. Use it to check the network and tracking before you power the robot.
-
-    ```bash
     axol teleop --sim
     ```
 
-    The terminal prints the hostname and IP address. In the headset, open [axol.almond.bot](https://axol.almond.bot), enter either address, press **Connect**, then press **Enter VR**.
+    The Teleop page doesn't drive a run started from a terminal. That run takes arm poses from [VR controllers](#vr-controller-input). To drive from the page, start the server with [`axol serve`](/cli/serve) and press **Start Teleop**.
 
-    <Tip>
-      To show the ZED camera feeds in the headset, pass their serial numbers: `--cameras "{overhead: 41234567, left_arm: 41234568, right_arm: 41234569}"`. You can move and resize each feed with the controllers. See [Camera views](/guides/vr-interface#camera-views).
-    </Tip>
+    `--sim` opens a visualizer at [http://localhost:8002](http://localhost:8002). `axol jog` runs `axol teleop` with the same flags.
 
     See [`teleop`](/cli/teleop) for every flag, including stiffness, gripper limits, per-joint gains and config files.
   </Tab>
 
   <Tab title="Mantis">
-    Mantis Teleop drives the two grippers from the rig triggers. It uses no tracking, headset or cameras. Use it to check the hub wiring, the left and right mapping, and the grippers. To record tracked Mantis data, use [data collection](/operations/data-collection).
+    Mantis Teleop drives the two grippers from the rig triggers. It uses no tracking and no cameras. Use it to check the hub wiring, the left and right mapping, and the grippers. To record tracked Mantis data, use [data collection](/operations/data-collection).
 
     <Steps>
-      <Step title="Select and connect Mantis">
-        Press **Use for operations** on the **Mantis** card. The panel connects the rigs, or you can press **Connect**. The card shows the CAN health of both grippers. If you haven't checked the side mapping yet, do that first. See [Mantis Hardware](/mantis/hardware#selecting-and-connecting-mantis).
+      <Step title="Stop Teleop on Axol">
+        If Axol is also connected to this Host Computer, press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop).
       </Step>
 
-      <Step title="Start and check the grippers">
-        Pick **Teleop** and press **Start**. Mantis has no sim or Jelly option.
+      <Step title="Start Mantis Teleop">
+        On the Host Computer:
 
+        ```bash
+        axol teleop --mantis
+        ```
+
+        The command uses the Mantis CAN channels saved as `mantis.left_channel` and `mantis.right_channel` in the [settings file](/cli/configuration#the-shared-settings-file). The defaults are `can_mantis_l` and `can_mantis_r`.
+      </Step>
+
+      <Step title="Check the grippers">
         When both triggers report in and are released, each gripper closes, then opens fully, to find its end stops. Keep your hands clear. Each trigger then closes its gripper in proportion to how far you squeeze it.
 
-        - Squeeze the **left** trigger. If the **right** gripper moves, swap the CAN side mapping.
+        - Squeeze the **left** trigger. If the **right** gripper moves, swap the two channel values.
         - If a fully squeezed trigger doesn't fully close its gripper, [check its full-squeeze endpoint](/mantis/hardware#testing-the-triggers-and-grippers).
 
-        A faulted gripper or a trigger that stops reporting stops the run. **Stop** turns off both grippers.
+        A faulted gripper or a trigger that stops reporting stops the run. Press `Ctrl+C` to turn off both grippers.
       </Step>
     </Steps>
-
-    **From the CLI**, using the channel map saved in **Mantis settings**:
-
-    ```bash
-    axol teleop --mantis
-    ```
 
     To track the rigs, finish [Mantis Tracking](/mantis/tracking), then run [data collection](/operations/data-collection).
   </Tab>
 </Tabs>
 
-## The page and the headset together
-
-The **Teleop** page and the headset drive the same run. Each arm follows one of them at a time. The **Headset** card at the top of the page shows which one drives each arm.
-
-- Press both grips together to give the arms to the headset. A move running on the page stops first.
-- While the headset drives, the page's arm controls say **The headset is driving the arms. Release both grips to use this page.** Previews still work.
-- Release both grips to use the page again. The arms hold where the headset left them.
-- Jelly's base and lift follow whoever started holding a control last. Let go and the other one can drive.
-- Press **Stop motion** (or `Esc`) on the page to stop an arm move or a drive to a goal.
-
-A drive to a goal keeps going while the **Teleop** page is open or the headset is connected. Touching any drive control, on the page or the headset, takes over from it.
-
-## Controllers with the headset off
-
-You can hold the Quest controllers and watch the **Teleop** page instead of wearing the headset. The headset still has to run the VR app, because only the headset can track the controllers.
-
-<Steps>
-  <Step title="Keep the headset awake">
-    The headset sleeps when nobody wears it, and sleep stops the controllers. Plug it into the Host Computer with a USB-C cable. On the **Teleop** page, open **Headset off your head** on the **Headset** card and press **Keep awake**. See [Quest without wearing it](/guides/quest-headless).
-  </Step>
-  <Step title="Set it on a stand">
-    Put the headset on a stand that faces your hands, so its cameras can see the controllers.
-  </Step>
-  <Step title="Set which way is forward">
-    Hold the Meta button on the right controller until the view recenters. Forward on the controllers is then forward for the arms.
-  </Step>
-  <Step title="Turn on Controllers only (optional)">
-    In the headset's **Settings**, turn on **Controllers only**. The headset keeps sending the controllers but stops drawing the cameras and the scene.
-  </Step>
-</Steps>
-
-The headset card shows **Not sending** when the headset has gone to sleep. Press **Keep awake**, or put the headset on for a moment.
-
 ## The 3D scene
 
-With depth cameras, Teleop builds a 3D scene of what is around Axol. The scene shows on the **Teleop** page and around you in the headset. On the page, you can click the scene to aim a gripper at a point. See [Scene](/guides/control-panel#scene) and [The scene around you](/guides/vr-interface#the-scene-around-you).
+With depth cameras, Teleop builds a 3D scene of what is around Axol. The scene shows on the Teleop page, and you can click it to aim a gripper at a point. See [Scene](/guides/control-panel#scene).
 
 | Camera | Adds to the scene |
 |---|---|
@@ -156,31 +99,34 @@ How often the head camera updates the scene depends on the [Compute](https://alm
 
 ### Live view
 
-**Live view** draws what the cameras see now over the scene, so labels and printed text are easy to read.
+**Live view** draws what the cameras see now over the scene, so labels and printed text are easy to read. Each depth camera draws points colored from its camera image. See [Live view](/guides/control-panel#live-view).
 
-- On the **Teleop** page, each depth camera draws its own points, colored from its camera image. See [Live view](/guides/control-panel#live-view).
-- In the headset, the head camera's view takes its color from the head camera's video. See [The scene around you](/guides/vr-interface#the-scene-around-you).
-- Turn it off under **Layers** on the page, or in the headset's **Settings**.
+**Earlier views** keeps what the depth cameras saw before, such as what a wrist camera saw during **Fill gaps**. See [Earlier views](/guides/control-panel#earlier-views).
 
-On the page, **Earlier views** keeps what the depth cameras saw before, such as what a wrist camera saw during **Fill gaps**. See [Earlier views](/guides/control-panel#earlier-views).
+Turn either one off under **Layers**.
 
 ### Neural depth
 
 The scene measures depth with the ZED SDK's neural depth, which runs on the GPU. On Thor, the cameras use the sharper `NEURAL_PLUS` model. Other computers use the fastest model (`NEURAL_LIGHT`). Each model must be prepared once for each computer. [`axol provision`](/cli/provision) does this, and the one-command install and each update run it. The first time takes a few minutes.
 
-To pick a different model, open **Axol settings**, then **Cameras**, and set **Head camera depth** or **Wrist camera depth**:
+To pick a different model, set `depth_models` in the `cameras` section of the [settings file](/cli/configuration#the-shared-settings-file). It takes a model for the `head` camera, the `wrist` cameras, or both:
+
+```json
+{
+  "cameras": { "depth_models": { "head": "NEURAL_MAX", "wrist": "NEURAL_PLUS" } }
+}
+```
 
 | Model | Use it for |
 |---|---|
-| **Automatic** | The best model for this computer. |
-| **Neural Light** | The fastest model. Use it when the video stutters. |
-| **Neural** | Between Neural Light and Neural Plus. |
-| **Neural Plus** | Sharper edges and fewer holes. Runs smoothly on Thor. |
-| **Neural Max** | The most detail. It takes about 0.15 s per frame on Thor, so that camera's video updates about 6 times a second. Use it on the head camera only. |
+| `NEURAL_LIGHT` | The fastest model. Use it when the video stutters. |
+| `NEURAL` | Between `NEURAL_LIGHT` and `NEURAL_PLUS`. |
+| `NEURAL_PLUS` | Sharper edges and fewer holes. Runs smoothly on Thor. |
+| `NEURAL_MAX` | The most detail. It takes about 0.15 s per frame on Thor, so that camera's video updates about 6 times a second. Use it on the head camera only. |
 
-If the computer can't run the model you picked, the camera uses **Automatic** and the Teleop log says why. To prepare a model that `axol provision` skips, run [`axol zed.depth-model --mode NEURAL_MAX`](/cli/zed-depth-model).
+A camera you leave out uses the best model for this computer. If the computer can't run the model you picked, the camera also uses that model, and the Teleop log says why. To prepare a model that `axol provision` skips, run [`axol zed.depth-model --mode NEURAL_MAX`](/cli/zed-depth-model).
 
-When a depth camera can't give depth, it still streams video. The scene's status line on the **Teleop** page says why:
+When a depth camera can't give depth, it still streams video. The **Scene** line in the **Layers** menu says why:
 
 | Message | What to do |
 |---|---|
@@ -193,62 +139,14 @@ When a depth camera can't give depth, it still streams video. The scene's status
 
 A camera can stop sending images while Teleop runs. On a Jetson this happens when its camera service restarts. Axol closes the camera, waits a few seconds and opens it again, and keeps trying until it works. You don't need to restart Teleop.
 
-While a camera reconnects, its video on the **Teleop** page shows **Reconnecting…** and the scene adds nothing from it. The scene's status line says how many cameras are reconnecting:
+While a camera reconnects, its panel on the Teleop page shows **Reconnecting…** and the scene adds nothing from it. The **Scene** line in the **Layers** menu says how many cameras are reconnecting:
 
 | Message | What it means |
 |---|---|
 | This camera stopped sending images. Reconnecting. | Axol is opening the camera again. This usually takes under 15 seconds. |
-| Restarting the cameras. | Axol could not get the camera back and is restarting all cameras. The headset and page video come back on their own. |
+| Restarting the cameras. | Axol could not get the camera back and is restarting all cameras. The video comes back by itself. |
 | No new images from this camera. | The camera sent nothing new for 5 seconds. Axol reconnects it if it stays quiet. |
-| This camera can't reconnect. Stop and start the operation. | Stop the operation, then start it again. |
-
-## Quest controller layout
-
-These bindings are for Axol. For the Mantis gestures used in data collection, see [Start gesture and recovery](/mantis/tracking#start-gesture-and-recovery).
-
-<img src="/assets/quest.png" alt="Quest controller diagram" />
-
-| # | Button | Action |
-|---|---|---|
-| 1 | Left grip | Press both grips together to **engage** both arms. After that, each grip freezes or resumes the arm on its side. |
-| 2 | Right grip | Same as the left grip. |
-| 3 | Left trigger | Close the left gripper. |
-| 4 | Right trigger | Close the right gripper. |
-| 5 | X | **Reset**: return both arms to the rest pose. Also returns the arms home from a contact hold. |
-| 7 | Y | **Exit AR**: close the VR session. The arms return to rest. |
-
-### Engaging and freezing
-
-- From rest, press both grips together to start moving the arms.
-- After that, a click on one grip freezes or resumes that arm only. A frozen arm holds its pose and its grasp, which helps steady a grasped object.
-- A reset, a contact stop or a dropped link disengages both arms. Press both grips again to re-engage.
-
-To move an arm only while you hold its grip, turn on **Hold grips to engage** (`--teleop.hold_to_engage`). Each grip then engages the arm on its side, from rest too, and releasing the grip freezes that arm. After a forced disengage, release any grip you were still holding before it engages again.
-
-### Controller haptics
-
-While an arm is engaged, its controller vibrates to tell you what the arm feels.
-
-| You feel | What it means |
-|---|---|
-| Short ticks that speed up | The arm is getting close to Axol's body or mount. At the fastest ticks, the arm stops following your hand toward the body. Off by default. |
-| Throbs that grow stronger and faster | The arm is pushing on something, such as the table or a wall. The harder it pushes, the stronger and closer together the throbs, up to a steady rumble. Real robot only. |
-
-A frozen arm's controller stays quiet.
-
-- Turn on the ticks with **Ticks near the body** in **Axol settings → Teleop & VR** (`--teleop.haptic_near true`), or with **Body ticks** in the headset's session settings.
-- Turn all vibration off with **Controller haptics** (`--teleop.haptics false`), or with **Haptics** in the headset.
-
-The throbs start when a joint meets 6 Nm of unexpected torque. They become a steady, full-strength rumble at 2.5 times that (15 Nm). If the controllers rumble during normal moves, raise **Haptic push torque** (`--teleop.haptic_torque`). Set `0` to turn the throbs off.
-
-The weight of what a gripper holds doesn't make its controller rumble, with either gripper.
-
-- Axol treats a gripper as holding something while you hold its trigger past halfway, or while box mode is on.
-- It learns the weight as you lift. Opening the gripper or leaving box mode clears it.
-- Pushing the held object down onto a surface doesn't rumble, because Axol can't tell that push from extra weight.
-- To feel the full load instead, turn off **Ignore held weight** (`--teleop.haptic_held_load false`).
-
-In box mode, the squeeze does rumble. As you close the grip width onto a box, the throbs start once a joint meets **Haptic push torque** and grow as you close further. A wrist that reaches its box-mode torque limit throbs at full strength. Back the width off until the throbs stop, or set **Squeeze force** to cap the clamp (see [Box mode](/guides/vr-interface#box-mode)).
+| This camera can't reconnect. Stop and start the operation. | Press **Stop Teleop**, then **Start Teleop**. |
 
 ## Safety behavior
 
@@ -262,44 +160,38 @@ Once the check passes, the arms move to zero and then out to the rest pose. `col
 
 ### Returning to rest
 
-On the real robot, every return to rest is guarded, including the **X** reset and the first move at startup. If an arm meets resistance, such as a held object or a person, the move stops.
+On the real robot, every return to rest is guarded, including **Go to rest** and the first move at startup. The same guard covers each move you or the [agent](/guides/agent) start from the Teleop page. If an arm meets resistance, such as a held object or a person, the move stops.
 
 1. The arms go limp in a **gravity-compensation hold**.
 2. Guide them clear by hand.
-3. Press **X** to plan a new return from where they are.
+3. Press **Go to rest** on the **Arm** tab to plan a new return from where they are.
 
-The hold has no timeout. If you leave VR or the link drops, the arms stay limp until you put the headset back on and press **X**.
+The hold has no timeout. The arms stay limp until you send them to rest.
 
-Set the sensitivity with **Return-to-rest contact stop** in **Axol settings → Robot** (`--teleop.reset_torque_threshold`). `0` turns the check off. Sim has no torque feedback, so it has no guard.
-
-### Contact stop while driving
-
-You can also stop the arms when they push hard while you drive them. This check is off by default, because Teleop often pushes on the scene on purpose. Set **Teleop contact stop** in **Axol settings → Robot** (`--teleop.teleop_torque_threshold`). The panel suggests `16` Nm.
-
-When a joint pushes past the threshold for a moment, tracking disengages and the arms go limp in the same hold. Guide them clear, then press **X** to return to rest. This works on the real robot only.
+Set the sensitivity in Nm with `--teleop.reset_torque_threshold`, or `teleop.reset_torque_threshold` in the [settings file](/cli/configuration#the-shared-settings-file). `0` turns the check off. Simulation has no torque feedback, so it has no guard.
 
 ### Hot wrists
 
-When a wrist motor gets hot, Axol lowers that wrist's torque until it cools, then restores it. While it cools, the wrist gives way to what it pushes on. The session log shows `wrist_2 is hot` or `wrist_3 is hot`. Back off and let the arm rest. To change the temperatures, see **Wrist temperature limit** in the [config parameters](/operations/teleop-config).
+When a wrist motor gets hot, Axol lowers that wrist's torque until it cools, then restores it. While it cools, the wrist gives way to what it pushes on. The log shows `wrist_2 is hot` or `wrist_3 is hot`, and the [health button](/guides/control-panel#motor-health-and-battery) on the Teleop page shows the motor's temperature. Back off and let the arm rest. To change the temperatures, see **Wrist temperature limit** in the [config parameters](/operations/teleop-config).
 
 ### Losing the link
 
-If pose updates stop while the arms are engaged, the arms freeze in place after about half a second. This happens when you take off the headset, open the system menu, quit the VR app or lose the network. The arms hold that pose until you come back.
+Controls you hold on the Teleop page stop when you let go, leave the page or switch to another window. The arms hold their pose.
 
-Re-entering VR doesn't move the arms. Press both grips to re-engage, and tracking resumes from where the arms are. Press **X** to send them to the rest pose.
+A drive to a goal keeps going only while the Teleop page is open. Touching any drive control takes over from it.
 
 ### Stopping
 
-When you press **Stop** in the control panel or `Ctrl+C` on the CLI, the arms return to the rest pose. With **Park to zero on stop** on (`--teleop.park_to_zero`, the default), they then move to zero and hang straight down, holding their grasp. Only then do the motors turn off, so the arms don't drop.
+When you press **Stop Teleop** on the Teleop page or `Ctrl+C` in the terminal, the arms return to the rest pose. With **Park to zero on stop** on (`--teleop.park_to_zero`, the default), they then move to zero and hang straight down, holding their grasp. Only then do the motors turn off, so the arms don't drop.
 
 - Each move is guarded like a return to rest. The move to rest can take up to 6 s and the move to zero up to 10 s.
 - If a move times out or hits something, the arms stop and hold where they are. The motors stay on, so the arms don't drop. Start [Gravity compensation](/operations/gravity-comp) to guide them down by hand.
 - Press `Ctrl+C` again to stop the park. The arms hold where they are in the same way.
-- Axol skips the park in `--sim`, while the arms are limp in a contact hold, and when the IK planner or the CAN feedback has failed.
+- Axol skips the park in simulation, while the arms are limp in a contact hold, and when the IK planner or the CAN feedback has failed.
 
-Turn off **Park to zero on stop** to stop at the rest pose.
+Turn off **Park to zero on stop** on the [**Robot** tab](/guides/control-panel#robot) to stop at the rest pose.
 
-If the arms are not at rest when you press **Stop** in the control panel, it asks what they should do. Data collection asks the same question.
+If the arms are not at rest when you press **Stop Teleop**, the page asks what they should do.
 
 | Choice | What happens |
 |---|---|
@@ -307,69 +199,70 @@ If the arms are not at rest when you press **Stop** in the control panel, it ask
 | **Hold position** | The arms stay where they are and the motors stay on. |
 | **Gravity comp** | The arms stay where they are, then [Gravity compensation](/operations/gravity-comp) starts so you can move them by hand. |
 
-Press **Keep running** to go back to the operation. `Ctrl+C` on the CLI always parks the arms.
+Press **Keep running** to go back to Teleop. `Ctrl+C` in the terminal always parks the arms.
 
 ### Driving Jelly
 
-On Axol on Jelly, the thumbsticks drive Jelly's base and lift. See [Jelly](/guides/vr-interface#jelly). Axol detects Jelly from the CAN devices that are attached.
+On Axol on Jelly, drive the base and the lift from the **Drive** and **Lift** tabs, the keyboard or a game controller. See [Drive Axol](/guides/control-panel#drive-axol). Axol detects Jelly from the CAN devices that are attached.
 
-- To leave attached Jelly hardware out, turn off **Jelly wheels** or **Jelly lift** in the Robot tab, or pass [`--jelly.wheels false` or `--jelly.lift false`](/cli/teleop).
-- To drive only Jelly, turn off **Axol arms**, or run [`axol teleop --arms false`](/cli/teleop).
-- If teleop stops with `Nothing to drive.`, every part is switched off or not attached. The error names the switch to turn on.
+- To leave attached Jelly hardware out, turn off **Jelly wheels** or **Jelly lift** on the [**Robot** tab](/guides/control-panel#robot), or pass [`--jelly.wheels false` or `--jelly.lift false`](/cli/teleop).
+- To drive only Jelly, run [`axol teleop --arms false`](/cli/teleop), or set `robot.arms` to `false` in the [settings file](/cli/configuration#the-shared-settings-file). Teleop also drives only Jelly when Jelly is attached and the arm hub is not.
+- If Teleop stops with `Nothing to drive.`, every part is switched off or not attached. The error names the switch to turn on.
 
 Lowering the lift brings Jelly's deck up toward the arms. Axol keeps the arms off it:
 
-- An arm that isn't tracking your hand moves up and forward out of the deck's way as the lift lowers. This includes arms at rest and frozen arms.
-- With the lift lowered, a return to rest (X) ends with the arms raised over the deck instead of hanging into it.
+- An arm at rest moves up and forward out of the deck's way as the lift lowers.
+- With the lift lowered, a return to rest ends with the arms raised over the deck instead of hanging into it.
 - When the lift rises again, an arm that moved out of the deck's way goes back to where it was, such as the rest pose. An arm you moved since then stays where it is.
-- An engaged arm pressed down onto the deck stays at that height when you move it past the deck's edge. Raise your hand to raise the arm.
 
-## Network tip
+## VR controller input
 
-If VR tracking feels jittery or arrives in bursts, set these on your router or access point:
+A Teleop run started from a terminal with `axol teleop` takes arm poses and buttons from VR controllers. So do [`axol collect-data`](/cli/collect-data) and [`axol collect-dagger`](/cli/collect-dagger). A client sends them to the command's VR server on port 8000. The Teleop page doesn't send them. See [`almond_axol.vr`](/api/vr) for the messages.
 
-| Setting | Value |
+These bindings are for Axol. For the Mantis gestures used in data collection, see [Start gesture and recovery](/mantis/tracking#start-gesture-and-recovery).
+
+| Button | Action |
 |---|---|
-| DTIM interval | `1` |
-| Beacon interval | `100` ms |
-| WMM APSD (U-APSD) | disabled |
+| Left grip, right grip | Press both grips together to **engage** both arms. After that, each grip freezes or resumes the arm on its side. |
+| Left trigger | Close the left gripper. |
+| Right trigger | Close the right gripper. |
+| X | **Reset**: return both arms to the rest pose. Also returns the arms to rest from a contact hold. |
+| Y | End the session. The arms return to rest. |
+| Thumbsticks | On Axol on Jelly, the left stick drives the base. The right stick turns it, and runs the lift forward and back. |
 
-These settings stop the access point from holding packets between beacons, which causes latency spikes in VR.
+- A frozen arm holds its pose and its grasp.
+- A reset, a contact stop or a dropped link disengages both arms. Press both grips again to engage.
+- With `--teleop.hold_to_engage true`, an arm moves only while you hold its grip.
+- If pose updates stop while the arms are engaged, the arms freeze in place after about half a second. Press both grips to engage again, and tracking resumes from where the arms are.
 
-## Latency tuning
+### Contact stop while driving
 
-Teleop smooths the pose stream before it reaches the arms, so tracking glitches and network jitter don't shake them. With the defaults, the arm lags your hand by about 100 to 120 ms on a clean link. Each setting below is a CLI flag or a [config file](/cli/configuration) field.
+You can also stop the arms when they push hard while the controllers drive them. This check is off by default. Set a limit in Nm with `--teleop.teleop_torque_threshold`.
 
-| Flag | Default | What it does | Delay it adds |
-|---|---|---|---|
-| `--vr_server.interp_smooth_window_s` | `0.12` | Smooths the pose and removes short tracking glitches. | Half the window: 60 ms at the default. The largest delay. |
-| `--vr_server.interp_max_delay_s` | `0.15` | Caps the buffer that evens out bursty network delivery. | None on a clean link. Grows only while the network is jittery. |
-| `--teleop.pose_cutoff` | `2.5` | Filters hand tremor out of the VR poses (Hz). | About 40 ms. |
-| `--teleop.ik_alpha` | `0.3` | Smooths the joint targets. | About 19 ms at the default, 8 ms at `0.5`. |
+When a joint pushes past the limit for a moment, tracking disengages and the arms go limp in a gravity-compensation hold. Guide them clear, then press **X** to return to rest. This works on the real robot only.
 
-If Teleop feels too slow, change one setting at a time, in this order, and test each on the real robot. The same smoothing makes contact-heavy work such as deburring or insertion feel steady.
+### Latency tuning
 
-1. `--vr_server.interp_smooth_window_s 0.08` saves 20 ms and still removes most short glitches.
-2. `--teleop.ik_alpha 0.4` saves a few ms with little loss of smoothness.
-3. `--teleop.pose_cutoff 3.5` cuts filter delay but lets more hand tremor through. Watch for joint jitter.
-4. `--vr_server.interp_smooth_window_s 0` turns the smoother off. Use it only over a [USB connection](/guides/quest-over-usb) with well-tracked controllers.
+Teleop smooths the pose stream before it reaches the arms, so tracking glitches and network jitter don't shake them. Each setting below is a CLI flag or a [config file](/cli/configuration) field.
 
-<Note>
-  The network buffer only adds delay while the network is bursty. For network lag, a [USB connection](/guides/quest-over-usb) and the [router settings](#network-tip) help more than any setting here.
+| Flag | Default | What it does |
+|---|---|---|
+| `--vr_server.interp_smooth_window_s` | `0.12` | Smooths the pose and removes short tracking glitches. It delays the arm by half the window. |
+| `--vr_server.interp_max_delay_s` | `0.15` | Caps the buffer that evens out bursty network delivery. It adds delay only while the network is jittery. |
+| `--vr_server.interp_max_lag_s` | `0.5` | A frame that arrives later than this is dropped, and the arms hold until on-time frames resume. `0` turns this off. |
+| `--teleop.pose_cutoff` | `2.5` | Filters hand tremor out of the poses (Hz). A higher value delays the arm less and lets more tremor through. |
+| `--teleop.ik_alpha` | `0.3` | Smooths the joint targets. A higher value delays the arm less. |
 
-  If the headset's Wi-Fi stalls and then delivers a backlog, the arms don't replay the late motion. They hold, then move to your current pose when on-time frames resume. A frame counts as late when it arrives more than `--vr_server.interp_max_lag_s` behind (default `0.5` s, `0` turns this off). The log shows `VR pose stream arriving … late` when a stall starts and `VR pose stream on time again after …` when it ends.
-
-  The arms also hold when the delay creeps up over a long session, as can happen on a slow link between continents. If they stay held, press **Y** to exit VR, then enter it again.
-</Note>
+Change one setting at a time, and test each on the real robot.
 
 ## Next steps
 
 <CardGroup cols={2}>
+  <Card title="Teleop page" icon="display" href="/guides/control-panel">
+    Every control on the page you drive Axol from.
+  </Card>
   <Card title="Config Parameters" icon="sliders" href="/operations/teleop-config">
     Every setting for teleop, with its default.
-  </Card>
-  <Card title="Remote Teleop" icon="globe" href="/guides/remote-teleop">
-    Drive the robot over the internet from anywhere with Tailscale.
   </Card>
   <Card title="Data Collection" icon="record-vinyl" href="/operations/data-collection">
     Record episodes to a LeRobot dataset.

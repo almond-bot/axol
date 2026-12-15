@@ -33,7 +33,7 @@ Data collection won't start until every step is done, even when you start it fro
     The Quest headset tracks its own controllers, so there is nothing to install and no tracker to identify. The headset knows which controller is left and which is right. The only thing to save is the **calibration key**, which names the controller model.
     <Steps>
       <Step title="Source">
-        Choose **Quest**. The Quest headset and the computer must be on the same network. You can also use a USB cable instead (see [Quest-over-USB](/guides/quest-over-usb), set up under **General settings → Quest**).
+        Choose **Quest**. The Quest headset and the computer must be on the same network. You can also use a USB cable instead (Quest over USB, set up under **General settings → Quest**).
       </Step>
       <Step title="Headset">
         1. Start a Quest bring-up collection run. In the control panel, start **Collect data** with `mantis_allow_uncalibrated` turned on under Advanced. From a terminal, run `axol collect-data --mantis true --mantis_allow_uncalibrated true --repo_id myorg/bringup --task test`. Teleop doesn't work for this step.

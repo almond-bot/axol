@@ -1,9 +1,9 @@
 ---
 title: "collect-dagger"
-description: "DAgger data collection: a trained policy drives while the operator intervenes from VR, and both are recorded."
+description: "DAgger data collection: a trained policy drives while the operator intervenes with VR controllers, and both are recorded."
 ---
 
-Runs a trained policy on the robot while the operator watches in VR and steps in to correct it. The whole session is recorded to a [LeRobot](https://github.com/huggingface/lerobot)-format dataset, both the policy's motion and the operator's corrections. This is the [DAgger](https://arxiv.org/abs/1011.0686) loop: you record demonstrations where the policy struggles, so retraining fixes those failures.
+Runs a trained policy on the robot while the operator watches and steps in to correct it. The whole session is recorded to a [LeRobot](https://github.com/huggingface/lerobot)-format dataset, both the policy's motion and the operator's corrections. This is the [DAgger](https://arxiv.org/abs/1011.0686) loop: you record demonstrations where the policy struggles, so retraining fixes those failures.
 
 Local policies run inference on the robot, one action per control tick. [Remote policies](#remote-policies-through-the-custom-policy-interface) run on a desktop. Cameras and recording work as in [`collect-data`](/cli/collect-data).
 
@@ -49,7 +49,7 @@ This command is configured through draccus. Local inference uses `--policy_path`
 | `--policy_max_accel FLOAT` | Local policies only: per-joint acceleration limit (rad/s²) on the policy's arm actions (default: 21.9911, 7π) |
 | `--device STR` | PyTorch device for local inference (default: `cuda`). Use `cpu` with the hosted Jetson install, which has CPU-only PyTorch. |
 | `--dataset_resolution {SVGA,HD1080,HD1200}` | Resolution of the dataset video and of the policy's images (default: `SVGA`, 960×600). A resumed dataset keeps its original resolution. |
-| `--stream_resolution {SVGA,HD1080,HD1200}` | Resolution of the headset stream, when smaller than the cameras' capture resolution (default: the capture resolution). |
+| `--stream_resolution {SVGA,HD1080,HD1200}` | Resolution of the live video stream, when smaller than the cameras' capture resolution (default: the capture resolution). |
 | `--vcodec STR` | Dataset video codec (default: `h264` on Jetson, `auto` elsewhere). Same as [`collect-data`](/cli/collect-data). |
 | `--root PATH` | Local dataset root (default: `$HF_LEROBOT_HOME`) |
 | `--push_to_hub true` | Push the dataset to HuggingFace Hub when done. Log in first. See [Upload to the HuggingFace Hub](/operations/data-collection#upload-to-the-huggingface-hub). |
@@ -90,7 +90,7 @@ The grip buttons move control between the policy and the operator during an epis
 - When you take over, teleop engages at the robot's measured pose, so the arm doesn't jump.
 - The grippers follow the controller triggers as soon as you take over. Set the triggers before you squeeze the grips. For example, hold a trigger down to keep a part gripped.
 - When you hand back, the policy restarts its plan from the corrected pose.
-- If the headset link drops while you drive, tracking disengages and control goes back to the policy.
+- If the controller link drops while you drive, tracking disengages and control goes back to the policy.
 
 Between episodes the grips work as plain teleop, and nothing is recorded. Squeeze both to engage and one to disengage, so you can reset the scene with the arms. The VR **reset** button sends the arms to rest. Inside an episode the reset button is disabled, and episodes end from the record button.
 
@@ -100,7 +100,7 @@ Between episodes the grips work as plain teleop, and nothing is recorded. Squeez
 
 - Hold either grip to drive that arm. The other arm holds its pose.
 - Release both grips to hand control back to the policy.
-- If the headset connection drops while you hold a grip, you keep control and the arm holds its position until you release.
+- If the controller connection drops while you hold a grip, you keep control and the arm holds its position until you release.
 
 The freeze and toggle controls above apply to local policies only.
 
@@ -117,7 +117,7 @@ axol collect-dagger --policy_type custom \
 
 The endpoint must accept the robot's state, action and camera layout. No checkpoint path is needed. `--task` labels the dataset and isn't sent to the endpoint, and the endpoint picks the instruction. Remote mode rejects `--subtasks`.
 
-Set DAgger's own `server_host` and `hold_to_intervene`. The control panel shows these fields too. Run-policy's inference settings don't select the DAgger endpoint.
+Set DAgger's own `server_host` and `hold_to_intervene`. Run-policy's inference settings don't select the DAgger endpoint.
 
 | Flag | Description |
 |---|---|
@@ -135,7 +135,7 @@ The startup move must finish before the first VR Record prompt opens. Whenever t
 
 ## Stopping a session
 
-With a local policy, ending the session parks the arms as in `collect-data`. They go to rest, then to zero holding the grasp, then the motors turn off. Zero applies with `--teleop_config.vr_teleop_config.park_to_zero` (on by default; the control panel's **Park to zero on stop**). The moves are limited to 6 s and 10 s. If a move runs out of time or hits something, the arms hold where they stopped and the motors stay on. To lower them, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand.
+With a local policy, ending the session parks the arms as in `collect-data`. They go to rest, then to zero holding the grasp, then the motors turn off. Zero applies with `--teleop_config.vr_teleop_config.park_to_zero` (on by default). The moves are limited to 6 s and 10 s. If a move runs out of time or hits something, the arms hold where they stopped and the motors stay on. To lower them, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand.
 
 With a remote policy:
 

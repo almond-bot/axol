@@ -9,6 +9,10 @@ Records teleoperation episodes from the VR controllers and the ZED cameras attac
   For the end-to-end workflow, see the [Data Collection guide](/operations/data-collection).
 </Tip>
 
+<Note>
+  Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop) before you start a session.
+</Note>
+
 This command is configured through draccus. The robot and teleop settings live in the nested `robot_config` and `teleop_config` configs: cameras, per-joint gains, IK and the VR server. Set them with dotted flags or a whole-config file (see [Command configuration](/cli/configuration)). The table below lists the common flags. Every nested field is listed with its default in [Data Collection Config Parameters](/operations/data-collection-config).
 
 | Flag | Description |
@@ -23,24 +27,24 @@ This command is configured through draccus. The robot and teleop settings live i
 | `--allow_failed_camera_calibration` | Record MCAP episodes with a camera calibration that failed its checks, for test recordings only. See [Camera mounts](/operations/mcap#camera-mounts). |
 | `--mcap_topics TEXT` | Rename MCAP topics, as `default=new` pairs separated by commas. See [Rename topics](/operations/mcap#rename-topics). |
 | `--mcap_frames TEXT` | Rename MCAP transform frames, as `default=new` pairs separated by commas. See [Rename frames](/operations/mcap#rename-frames). |
-| `--fps INT` | Dataset frame rate (default: 30). It can't be higher than the camera capture rate. The headset stream is separate. |
+| `--fps INT` | Dataset frame rate (default: 30). It can't be higher than the camera capture rate. The live video stream is separate. |
 | `--dataset_resolution {SVGA,HD1080,HD1200}` | Resolution of the dataset video (default: `SVGA`, 960×600). A resumed dataset keeps its original resolution. |
-| `--stream_resolution {SVGA,HD1080,HD1200}` | Resolution of the headset stream, when smaller than the cameras' capture resolution (default: the capture resolution). |
+| `--stream_resolution {SVGA,HD1080,HD1200}` | Resolution of the live video stream, when smaller than the cameras' capture resolution (default: the capture resolution). |
 | `--vcodec STR` | Dataset video codec (default: `h264` on Jetson, `auto` elsewhere). Accepts any LeRobot codec, e.g. `auto`, `h264` or `libsvtav1`. |
 | `--teleop_hz INT` | Motor command rate in Hz, separate from `--fps` for smooth control (default: 120) |
 | `--mantis true` | Record with Mantis instead of Axol. See [Recording with Mantis](#recording-with-mantis). |
-| `--mantis_source {quest,lighthouse}` | Mantis pose source. Default: the **Tracking** choice saved in **Mantis settings**, or `lighthouse` if none is saved. |
+| `--mantis_source {quest,lighthouse}` | Mantis pose source. Default: `mantis.source` in the [settings file](/cli/configuration#the-shared-settings-file), or `lighthouse` if none is saved. |
 | `--teleop_config.vr_teleop_config.reset_torque_threshold FLOAT` | Contact limit (Nm) for every return to rest (default: 6.0). `0` turns it off. See [After each episode](#after-each-episode). |
 | `--teleop_config.vr_teleop_config.reset_gravity_comp_kd FLOAT` | Damping (Nm·s/rad) while the arms hang limp after a contact stop (default: 0.25). Same as [`gravity-comp`](/cli/gravity-comp) `--kd`. |
-| `--teleop_config.vr_teleop_config.teleop_torque_threshold FLOAT` | Contact limit (Nm) while you drive the arms during a take (default: `0`, off). The control panel suggests `16.0`. |
-| `--teleop_config.vr_teleop_config.haptics BOOL`, `--teleop_config.vr_teleop_config.haptic_near BOOL`, `--teleop_config.vr_teleop_config.haptic_torque FLOAT`, `--teleop_config.vr_teleop_config.haptic_held_load BOOL` | [Controller haptics](/operations/teleop#controller-haptics) on or off (default: `true`), the ticks near the body (default: `false`), the torque (Nm) at which the rumble starts (default: `6.0`), and whether a held object's weight is kept out of the rumble (default: `true`). |
+| `--teleop_config.vr_teleop_config.teleop_torque_threshold FLOAT` | Contact limit (Nm) while you drive the arms during a take (default: `0`, off). |
+| `--teleop_config.vr_teleop_config.haptics BOOL`, `--teleop_config.vr_teleop_config.haptic_near BOOL`, `--teleop_config.vr_teleop_config.haptic_torque FLOAT`, `--teleop_config.vr_teleop_config.haptic_held_load BOOL` | Controller haptics on or off (default: `true`), the ticks near the body (default: `false`), the torque (Nm) at which the rumble starts (default: `6.0`), and whether a held object's weight is kept out of the rumble (default: `true`). |
 | `--root PATH` | Local dataset root (default: `$HF_LEROBOT_HOME`) |
 | `--record_jelly true` | Also record Jelly's lift height and wheel positions (default: `false`). Needs Axol on Jelly. See [Record Jelly](/operations/data-collection#record-jelly). |
 | `--push_to_hub true` | Push to HuggingFace Hub when done. Log in first. See [Upload to the HuggingFace Hub](/operations/data-collection#upload-to-the-huggingface-hub). |
 | `--robot_config.cameras DICT` | Camera slots (`overhead`, `left_arm`, `right_arm`) and each ZED camera's serial number, as one inline value: `--robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"`. At least one camera must record. |
-| ↳ `record` / `stream` (per camera) | `record` (default `true`) writes the camera to the dataset. `stream` (default `true`) sends it to the headset. A camera with both off is dropped. |
+| ↳ `record` / `stream` (per camera) | `record` (default `true`) writes the camera to the dataset. `stream` (default `true`) sends it to the live video stream. A camera with both off is dropped. |
 | ↳ `stereo` (auto-detected) | Stereo ZED X cameras are detected from their serial number. See [Stereo cameras](#stereo-cameras). |
-| ↳ `eyes` / `stream_eyes` (per stereo camera) | `eyes` picks which eyes are recorded (`both`, `left` or `right`). `stream_eyes` picks which are streamed to the headset (default `null`, same as `eyes`). |
+| ↳ `eyes` / `stream_eyes` (per stereo camera) | `eyes` picks which eyes are recorded (`both`, `left` or `right`). `stream_eyes` picks which are streamed (default `null`, same as `eyes`). |
 | `--robot_config.video_backend {auto,gst,sdk}` | Camera capture backend (default: `auto`). `auto` uses the GStreamer pipeline (`gst`) when it's installed, and the ZED SDK (`sdk`) otherwise. |
 | `--robot_config.axol_config.<side>.gripper.torque_limit FLOAT` | Max torque (Nm) for a gripper (default: 0.5, at most 5). `<side>` is `left` or `right`. |
 | `--robot_config.axol_config.left_stiffness S` | Left arm stiffness, from `0` (hand-guidable) to `1` (default, the tuned production gains). A scalar or one value per joint. Use `right_stiffness` for the right arm. See [`AxolConfig.left_stiffness`](/api/robot). |
@@ -64,39 +68,37 @@ axol collect-data --repo_id myorg/pick-place --task "Pick the red cube" --fps 30
 
 ### Stereo cameras
 
-Stereo ZED X cameras are detected from their serial number, both on the CLI and in the [control panel](/guides/control-panel#cameras):
+Stereo ZED X cameras are detected from their serial number:
 
 - A stereo **overhead** camera records both eyes, as `overhead_left` and `overhead_right`.
 - A stereo **wrist** camera (`left_arm` or `right_arm`) records its left eye under the slot name, like a mono camera.
 
 Setting `stereo: true` by hand turns off detection and uses `eyes` instead. The default `both` records `X_left` and `X_right`. `left` or `right` records one eye under the slot name `X`. To force a single-eye wrist camera, pass `eyes: left` too.
 
-To stream both eyes to the headset for depth while recording only one, set `eyes` and `stream_eyes` separately:
+To stream both eyes while recording only one, set `eyes` and `stream_eyes` separately:
 
 ```bash
 axol collect-data --repo_id myorg/pick-place --task "Pick the red cube" \
     --robot_config.cameras "{overhead: {serial: 41234567, eyes: left, stream_eyes: both}}"
 ```
 
-## Headset camera views
+## Live video stream
 
-During collection the camera feeds also stream to the headset, as in teleop. The operator sees the overhead and both wrist views at once and can move and resize them. See the [VR Interface guide](/guides/vr-interface#camera-views).
+During collection the camera feeds also stream over WebRTC, as in teleop. Each camera is captured once and feeds two outputs:
 
-Each camera is captured once and feeds two outputs:
-
-- The headset gets full resolution at 30 fps.
+- The live video stream gets full resolution at 30 fps.
 - The dataset gets `--fps`, scaled down to `--dataset_resolution`.
 
 If the installed GStreamer camera plugin doesn't support exposure timestamps, collection opens the cameras through the ZED SDK instead. The video runs in a separate process, so it doesn't slow the control loop.
 
 ## VR controller controls
 
-Axol and Quest-source Mantis episodes are driven from the Quest controllers. The session is locked to **data collection** mode. For the full controller layout and step-by-step flow, see the [Data Collection guide](/operations/data-collection#quest-controller-layout).
+Axol and Quest-source Mantis episodes are driven from VR controllers, through the command's [VR server](/api/vr). The session is locked to **data collection** mode. For the full controller layout and step-by-step flow, see the [Data Collection guide](/operations/data-collection#controller-layout).
 
 | Button | Action |
 |---|---|
-| **A** | Start a take after a 3-second countdown. While recording, press **A** to ask **Save episode?**, then **A** again to save or **X** to keep recording. The headset shows `Saving` until the write completes. |
-| **X** | During the countdown, cancel it. Otherwise, reset the arms to the rest pose, including from a contact hold. While recording, press **X** to ask **Discard episode?**, then **X** again to discard or **A** to keep recording. |
+| **A** | Start a take after a 3-second countdown. While recording, press **A** to ask to save, then **A** again to save or **X** to keep recording. |
+| **X** | During the countdown, cancel it. Otherwise, reset the arms to the rest pose, including from a contact hold. While recording, press **X** to ask to discard, then **X** again to discard or **A** to keep recording. |
 
 With a Lighthouse Mantis source, the rig triggers control the takes:
 
@@ -107,8 +109,6 @@ With a Lighthouse Mantis source, the rig triggers control the takes:
 A triple press while idle is ignored. Quest Mantis uses **A** instead.
 
 The side button on either rig is a one-handed alternative. A short press starts a take, or saves it while recording. Hold it for 1 second to discard the take.
-
-When you launch collection from the [control panel](/guides/control-panel#episode-controls), it also shows buttons to start, save and discard a take and to end a contact hold. You can run a session with the headset off. The controllers stay live, and whichever input arrives first ends the take.
 
 ## After each episode
 
@@ -126,7 +126,7 @@ Mantis has no arms to return. It turns off both gripper motors between takes, an
 
 `--mantis true` records with the Mantis rigs: tracked devices mounted on grippers, plus head and wrist cameras.
 
-- The grippers use the Mantis CAN channels saved in **Mantis settings** (default `can_mantis_l` and `can_mantis_r`).
+- The grippers use the Mantis CAN channels saved as `mantis.left_channel` and `mantis.right_channel` in the [settings file](/cli/configuration#the-shared-settings-file) (default `can_mantis_l` and `can_mantis_r`).
 - The head stereo camera uses the `overhead` slot and can record both eyes along with both wrists.
 - At startup both grippers close, then open fully, once to calibrate. Keep hands and objects clear of the jaws.
 - The gripper motors are off between takes. Starting a recording turns them on, and every save, discard, stop or error turns them off again.
@@ -135,15 +135,15 @@ Mantis has no arms to return. It turns off both gripper motors between takes, an
 
 The pose source works like this:
 
-- **Quest** waits for the headset's WebXR session and uses **A** for episode control.
-- **Lighthouse** starts and stops its tracker reader automatically, from the CLI and the control panel. Don't launch a second `tracker.bridge`.
+- **Quest** waits for the controller poses on the VR server and uses **A** for episode control.
+- **Lighthouse** starts and stops its tracker reader by itself. Don't launch a second `tracker.bridge`.
 - Recording can't start until the tracker sends two fresh poses and the triggers report in.
 
 ## Starting and stopping
 
 **Starting needs the arms near zero.** On Axol, collect-data refuses to start while `shoulder_1`, `shoulder_2` or `elbow` is more than 25° from zero, the arms' natural resting pose. It names each joint that is out. The motors stay on and hold the arms. Guide them back by hand under [`axol gravity-comp`](/cli/gravity-comp), then start again. The first move then goes through zero on its way to the rest pose. See [Starting needs the arms near zero](/operations/teleop).
 
-**Stopping parks the arms.** When you end a session with `Ctrl+C` or **Stop** in the control panel:
+**Stopping parks the arms.** When you end a session with `Ctrl+C`:
 
 1. The arms return to the rest pose.
 2. With `--teleop_config.vr_teleop_config.park_to_zero` (the default), they continue to the all-zero pose, hanging straight down, holding their grasp.
@@ -152,8 +152,6 @@ The pose source works like this:
 The return to rest has 6 s and the move to zero has 10 s. Set `park_to_zero` to `false` to stop at the rest pose.
 
 If a move runs out of time or hits something, the arms hold where they stopped and the motors stay on. A second `Ctrl+C` stops the park the same way. To lower the arms, run [`axol gravity-comp`](/cli/gravity-comp) and guide them down by hand.
-
-In the control panel, **Stop** asks what the arms should do when they are not at rest: **Go to rest**, **Hold position** or **Gravity comp**. See [Stopping](/operations/teleop#stopping). The choice doesn't change what happens to an episode in progress. With **Gravity comp**, gravity compensation starts once the session finishes saving, and the motors hold the arms until then.
 
 The park is skipped on Mantis, when a contact hold has left the arms limp, when the IK process has stopped, or when the CAN bus has stopped reporting positions.
 

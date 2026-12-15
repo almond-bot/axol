@@ -3,23 +3,21 @@ title: "Data Collection"
 description: "Record teleoperation episodes with camera video to a LeRobot dataset for training."
 ---
 
-Data collection records teleoperation episodes and camera video into a [LeRobot](/api/lerobot) dataset you can train on. Start it from the web control panel or with `axol collect-data`.
+Data collection records teleoperation episodes and camera video into a [LeRobot](/api/lerobot) dataset you can train on. Start it with `axol collect-data` in a terminal on the Host Computer.
 
-- **Axol** records joint positions by default. Turn on **Observe Cartesian** to record gripper poses instead.
+- **Axol** records joint positions by default. Pass `--robot_config.observe_cartesian true` to record gripper poses instead.
 - **Mantis** records gripper poses from Quest or Lighthouse tracking.
 
 Run it on the computer that is wired to the hardware and has the ZED cameras attached, usually a ZED Box or Jetson. Images and actions then share one clock.
 
 ## Before you start
 
-- Install Axol with the [one-command install](/installation) and connect the device you selected.
+- Install Axol with the [one-command install](/installation) and connect the hardware.
   - For **Axol**, connect the robot.
-  - For **Mantis**, finish its [hardware](/mantis/hardware) and [pose source](/mantis/tracking) setup. **Mantis settings → Tracking** must show setup complete, with an approved tracker-to-gripper transform for both sides.
-- Connect at least one ZED camera over GMSL. Assign it to a slot with **Record** turned on.
-  - Axol uses the overhead, left arm and right arm slots.
-  - Mantis uses separate Head, Left Mantis and Right Mantis slots.
-  - Both can record the stereo head camera and both wrist cameras together.
-- For Axol, and for Mantis with the Quest source, have a Meta Quest with the [TLS certificate authorized](/operations/teleop#authorize-the-tls-certificate). Mantis with Lighthouse needs no headset.
+  - For **Mantis**, finish its [hardware](/mantis/hardware) and [pose source](/mantis/tracking) setup. Collection needs an approved tracker-to-gripper transform for both sides.
+- Connect at least one ZED camera over GMSL. The cameras go in the `overhead`, `left_arm` and `right_arm` slots. With Mantis, `overhead` is the head camera and the arm slots are the rig cameras.
+- Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop). Teleop and data collection can't use the robot and the cameras together.
+- On Axol, the arm poses and the episode buttons come from VR controllers. See [VR controller input](/operations/teleop#vr-controller-input). Mantis with Lighthouse needs no headset.
 
 <Tip>
   To list the connected cameras and their serial numbers, run:
@@ -28,33 +26,14 @@ Run it on the computer that is wired to the hardware and has the ZED cameras att
   python -c "from almond_axol.zed import list_zed_devices; print(list_zed_devices())"
   ```
 
-  If a camera plugged in after boot doesn't show up, press **Restart camera service** under **Axol settings → Cameras** or **Mantis settings → Cameras**. On the CLI, run `sudo systemctl restart zed_x_daemon`.
+  If a camera plugged in after boot doesn't show up, run `sudo systemctl restart zed_x_daemon`.
 </Tip>
 
 ## Run it
 
 <Tabs>
   <Tab title="Axol">
-    <Steps>
-      <Step title="Connect the robot and assign cameras">
-        Connect the **Host Computer** and, with **Axol** selected, the robot. Open **Axol settings → Cameras** and assign each camera to the overhead, left arm or right arm slot. Turn on **Record** for at least one. Axol detects stereo ZED X cameras automatically. See [Cameras](/guides/control-panel#cameras).
-      </Step>
-
-      <Step title="Select Collect data and fill in the fields">
-        Pick **Collect data** and fill in:
-
-        - **Repo ID**: type a new name such as `myorg/pick-place`, or pick an existing dataset from the list to add to it. The list shows each dataset's episode count.
-        - **Task**: a description of the task.
-
-        Recording rate, teleoperation rate, stiffness and upload settings are in the [Settings](/guides/control-panel#settings) tabs.
-      </Step>
-
-      <Step title="Start and record from the headset">
-        Press **Start**, connect the headset and drive the arms. Record with the controllers, as described in [Recording an episode](#recording-an-episode). The panel shows the camera feeds and episode state, and has buttons for the same actions. See [Driving from the panel](#driving-from-the-panel).
-      </Step>
-    </Steps>
-
-    **From the CLI**, on the Host Computer:
+    On the Host Computer:
 
     ```bash
     axol collect-data \
@@ -63,7 +42,9 @@ Run it on the computer that is wired to the hardware and has the ZED cameras att
         --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
     ```
 
-    Replace the serial numbers with your cameras'. Assign at least one slot. Slots you leave out aren't recorded, so `--robot_config.cameras "{overhead: {serial: 41234567}}"` records the overhead camera only.
+    - `--repo_id` names the dataset. A new name starts a dataset. The name of a dataset that is already on the computer adds to it.
+    - `--task` describes the task.
+    - Replace the serial numbers with your cameras'. Assign at least one slot. Slots you leave out aren't recorded, so `--robot_config.cameras "{overhead: {serial: 41234567}}"` records the overhead camera only.
 
     The `cameras` value is one inline YAML dictionary. See [Command configuration](/cli/configuration#field-name-conventions).
 
@@ -83,49 +64,44 @@ Run it on the computer that is wired to the hardware and has the ZED cameras att
         --robot_config.cameras "{overhead: {serial: 41234567, stereo: true}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
     ```
 
-    Connect the headset and record from the controllers. See [Recording an episode](#recording-an-episode). Press `Ctrl+C` to finish. See [`collect-data`](/cli/collect-data) for every field, including `--fps`, `--teleop_hz`, stiffness and `--push_to_hub`.
+    Record from the controllers. See [Recording an episode](#recording-an-episode). Press `Ctrl+C` to finish. See [`collect-data`](/cli/collect-data) for every field, including `--fps`, `--teleop_hz`, stiffness and `--push_to_hub`.
   </Tab>
 
   <Tab title="Mantis">
     Before you record training data, pass the [Mantis tracking acceptance](/mantis/tracking#acceptance) with the same pose source. Collection refuses to start with a missing or unapproved tracker-to-gripper transform. The built-in VIVE factory transforms count as approved.
 
     <Steps>
-      <Step title="Select Mantis and check its settings">
-        Press **Use for operations** on the **Mantis** card and let it connect. Press **Open settings** on the card to open **Mantis settings**, then check:
+      <Step title="Start collection">
+        `collect-data` starts the tracker bridge and the trigger readers. Don't start a second `tracker.bridge`.
 
-        - **Tracking**: the pose source's setup is complete. See [Mantis Tracking](/mantis/tracking).
-        - **CAN**: the two channels are different.
-        - **Triggers**: the [trigger endpoints](/mantis/hardware#testing-the-triggers-and-grippers) are checked.
-        - **Cameras**: at least one **Head**, **Left Mantis** or **Right Mantis** camera has **Record** on. For stereo head video, turn on both **L** and **R** under **Record**.
+        ```bash
+        axol collect-data --mantis true --mantis_source lighthouse \
+          --repo_id myorg/mantis-pick --task "Pick the part" \
+          --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
+        ```
+
+        - The `overhead` slot is the head camera. It records both stereo eyes as `overhead_left` and `overhead_right`. Leave out any slots you don't use.
+        - Set the source to `quest` for Quest tracking. Without `--mantis_source`, the command uses `mantis.source` from the [settings file](/cli/configuration#the-shared-settings-file).
+        - The grippers use the CAN channels saved as `mantis.left_channel` and `mantis.right_channel`. The two must be different.
+        - `--mantis_allow_uncalibrated` is only for a calibration capture that won't be used for training.
       </Step>
 
-      <Step title="Select Collect data and fill in the fields">
-        Pick **Collect data** and fill in **Repo ID** and **Task** as for Axol. **Start** stays unavailable until the pose source, both transforms, the Mantis link and the cameras are ready. The **Before you start** list names what is missing.
-
-        `mantis_allow_uncalibrated` is only for a calibration capture that won't be used for training.
-      </Step>
-
-      <Step title="Start and bring up the pose source">
-        Press **Start**.
-
-        - **Quest**: open [axol.almond.bot](https://axol.almond.bot) and enter VR. Left and right come from the controllers.
+      <Step title="Bring up the pose source">
         - **Lighthouse**: power on both trackers inside the tracked area. Wait until both trackers report a pose and both triggers report in. No headset is needed.
+        - **Quest**: left and right come from the controllers, through the command's [VR server](/api/vr).
       </Step>
 
       <Step title="Record with the source's controls">
         <Tabs>
-          <Tab title="Quest">
-            Hold the rigs at the start pose and release both controller grips. Press both grips to align and engage. Then record with **A** and **X** as on Axol (see [Recording an episode](#recording-an-episode)), or with the panel's episode buttons.
-          </Tab>
           <Tab title="Lighthouse">
             Hold the rigs where the take should begin. **Squeeze both rig triggers together, then release both.** This aligns the rigs to the robot, engages tracking and starts the take. The grippers are powered only during a take.
 
             While recording, fully squeeze and release either trigger quickly:
 
             - **Three times** to end and save the take.
-            - **Four times** to end and discard it, like the panel's **Discard episode**.
+            - **Four times** to end and discard it.
 
-            After three squeezes, Axol waits a moment in case a fourth follows. The saved take ends where the first squeeze began, so the gesture doesn't appear in the data. Squeezing three times while idle does nothing. The panel's **Start recording** needs an engaged rig.
+            After three squeezes, Axol waits a moment in case a fourth follows. The saved take ends where the first squeeze began, so the gesture doesn't appear in the data. Squeezing three times while idle does nothing.
 
             The side button on either rig does the same with one thumb, and the grippers stay where they are:
 
@@ -136,57 +112,45 @@ Run it on the computer that is wired to the hardware and has the ZED cameras att
 
             A saved take ends where the button press began.
           </Tab>
+          <Tab title="Quest">
+            Hold the rigs at the start pose and release both controller grips. Press both grips to align and engage. Then record with **A** and **X** as on Axol. See [Recording an episode](#recording-an-episode).
+          </Tab>
         </Tabs>
       </Step>
 
       <Step title="Re-record after any tracking break">
-        If a tracker loses its pose, a trigger stops reporting or tracking disengages, the rig freezes and the take fails its quality check. The panel shows why the take wasn't saved. See [Driving from the panel](#driving-from-the-panel).
+        If a tracker loses its pose, a trigger stops reporting or tracking disengages, the rig freezes and the take fails its quality check. The log says why the take wasn't saved.
 
-        After every take, tracking disengages and the grippers turn off. To start the next take, restore both sides if needed, then repeat the start gesture wherever the rigs are. Nothing resumes automatically.
+        After every take, tracking disengages and the grippers turn off. To start the next take, restore both sides if needed, then repeat the start gesture wherever the rigs are. Nothing resumes by itself.
       </Step>
     </Steps>
 
-    **From the CLI**, `collect-data` starts the tracker bridge and trigger readers itself. Without `--mantis_source`, it uses the source saved in the settings.
-
-    ```bash
-    axol collect-data --mantis true --mantis_source lighthouse \
-      --repo_id myorg/mantis-pick --task "Pick the part" \
-      --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
-    ```
-
-    The `overhead` slot is the head camera. It records both stereo eyes as `overhead_left` and `overhead_right`. Leave out any slots you don't use.
-
-    Set the source to `quest` for Quest tracking. Don't start a second `tracker.bridge`. See [`collect-data`](/cli/collect-data) and the [tracker reference](/cli/tracker).
+    See [`collect-data`](/cli/collect-data) and the [tracker reference](/cli/tracker).
   </Tab>
 </Tabs>
 
-## Quest controller layout
+## Controller layout
 
-With Axol, and with Mantis on the Quest source, you record from the Quest controllers. The arm controls are the same as in [teleoperation](/operations/teleop). Data collection adds the **A** button for recording.
-
-The control panel can take the same actions. See [Driving from the panel](#driving-from-the-panel).
+With Axol, and with Mantis on the Quest source, you record from the VR controllers. The arm controls are the same as in [Teleop](/operations/teleop#vr-controller-input). Data collection adds the **A** button for recording.
 
 <img src="/assets/quest.png" alt="Quest controller diagram" />
 
 | # | Button | Action |
 |---|---|---|
-| 1 | Left grip | Press both grips together to **engage**. After that, each grip freezes or resumes the arm on its side. With **Hold grips to engage** on, hold a grip to move that arm. |
+| 1 | Left grip | Press both grips together to **engage**. After that, each grip freezes or resumes the arm on its side. With `hold_to_engage` on, hold a grip to move that arm. |
 | 2 | Right grip | Same as the left grip. |
-| 3 | Left trigger | Close the left gripper. While disengaged, point at a camera screen and hold to **move** it. Use both triggers on one screen to **resize** it. |
-| 4 | Right trigger | Close the right gripper. While disengaged, moves and resizes camera screens like the left trigger. |
-| 5 | X | **Reset** the arms to the rest pose, including out of a contact hold. Cancels the countdown. During a take, asks **Discard episode?** |
-| 6 | A | **Record**: start a take after a 3-second countdown. During a take, asks **Save episode?** |
-| 7 | Y | **Exit** the VR session. |
-| | Right **B** | **Reset the camera screens** to where you are looking. See [Camera views](/guides/vr-interface#camera-views). |
-| | Thumbsticks | **Drive [Jelly](/guides/vr-interface#jelly)** between takes, on Axol on Jelly. To record the lift and wheels, see [Record Jelly](#record-jelly). |
-
-The camera feeds are shown in the headset, so you can line up takes from the robot's view.
+| 3 | Left trigger | Close the left gripper. |
+| 4 | Right trigger | Close the right gripper. |
+| 5 | X | **Reset** the arms to the rest pose, including out of a contact hold. Cancels the countdown. During a take, asks to discard the episode. |
+| 6 | A | **Record**: start a take after a 3-second countdown. During a take, asks to save the episode. |
+| 7 | Y | **Exit** the session. |
+| | Thumbsticks | **Drive [Jelly](/hardware-setup/jelly)** between takes, on Axol on Jelly. To record the lift and wheels, see [Record Jelly](#record-jelly). |
 
 ## Recording an episode
 
 <Steps>
   <Step title="Drive to the start pose">
-    Put on the headset, engage tracking and drive the arms to where the take should begin.
+    Engage tracking and drive the arms to where the take should begin.
   </Step>
 
   <Step title="Start a take">
@@ -194,58 +158,42 @@ The camera feeds are shown in the headset, so you can line up takes from the rob
   </Step>
 
   <Step title="End the take">
-    The first press asks for confirmation in the headset, so a stray press never loses a take.
+    The first press asks for confirmation, so a stray press never loses a take.
 
-    - Press **A** for **Save episode?** Press **A** again to save, or **X** to keep recording.
-    - Press **X** for **Discard episode?** Press **X** again to discard and re-record, or **A** to keep recording.
+    - Press **A** to ask to save. Press **A** again to save, or **X** to keep recording.
+    - Press **X** to ask to discard. Press **X** again to discard and re-record, or **A** to keep recording.
 
-    After you confirm a save, the headset shows **Saving** and only **Y** works until the episode is written.
+    After you confirm a save, only **Y** works until the episode is written.
   </Step>
 
   <Step title="Let the arms return to rest">
-    After each take, the arms return to the rest pose on their own. The move is guarded: if an arm meets resistance, such as a gripper caught on a handle or a person, the move stops.
+    After each take, the arms return to the rest pose by themselves. The move is guarded: if an arm meets resistance, such as a gripper caught on a handle or a person, the move stops.
 
     1. The arms go limp in a **gravity-compensation hold**. The episode keeps saving.
     2. Guide the arms clear by hand.
     3. Press **X** to plan a new return from where they are.
 
-    You can't record while the arms are limp. Pressing **A** reminds you to reset first.
+    You can't record while the arms are limp. Reset first.
 
     The grips don't engage tracking until the arms are home and the episode is saved or discarded. Then release both grips and squeeze both again. A grip held through the save doesn't count.
   </Step>
 </Steps>
 
-The HUD shows **Episode N** at the top right: the number of the episode you are about to record, counting from 1.
-
-| Headset state | Meaning |
-|---|---|
-| `Data collection` | Driving the arms, ready to record |
-| `Recording` | Recording frames to the dataset |
-| `Saving` | Writing the episode to disk. Controls are blocked. |
-
 If `--root` already holds the dataset, collection adds to it. If you stop a new session before saving any episode, Axol deletes the empty dataset.
 
 ### Contact stops
 
-Every return to rest is guarded, including the **X** reset and the first move at startup. Set the sensitivity with **Return-to-rest contact stop** in **Axol settings → Robot** (`--teleop_config.vr_teleop_config.reset_torque_threshold`). Raise it if normal returns stop for no reason. Set `0` to turn it off.
+Every return to rest is guarded, including the **X** reset and the first move at startup. Set the sensitivity in Nm with `--teleop_config.vr_teleop_config.reset_torque_threshold`. Raise it if normal returns stop for no reason. Set `0` to turn it off.
 
-You can also stop the arms when they push hard during a take. This check is off by default, because recording often pushes on the scene on purpose. Set **Teleop contact stop** in **Axol settings → Robot** (`--teleop_config.vr_teleop_config.teleop_torque_threshold`). The panel suggests `16` Nm.
+You can also stop the arms when they push hard during a take. This check is off by default, because recording often pushes on the scene on purpose. Set a limit in Nm with `--teleop_config.vr_teleop_config.teleop_torque_threshold`.
 
-When it trips, tracking disengages, the take is discarded and the arms go limp. Guide them clear, then press **X** and record again. [Teleop](/operations/teleop) uses the same settings.
+When it trips, tracking disengages, the take is discarded and the arms go limp. Guide them clear, then press **X** and record again. [Teleop](/operations/teleop) uses the same settings, saved as `teleop.reset_torque_threshold` and `teleop.teleop_torque_threshold` in the [settings file](/cli/configuration#the-shared-settings-file).
 
 These stops apply to Axol's arms. Mantis has no arms to return home. Each Mantis take starts with the source's [start gesture](/mantis/tracking#start-gesture-and-recovery), and the grippers are off between takes.
 
-## Driving from the panel
+### When a take isn't saved
 
-When you start from the [control panel](/guides/control-panel), it also works as an operator display. It shows the camera feeds the headset receives, with a full-screen option. The **Episode control** box shows the phase, the episode number and the saved count, with these buttons:
-
-- **Start recording** starts the same 3-second countdown as the headset. Click it again to cancel.
-- **Save episode** and **Discard episode** ask you to click again to confirm.
-- **Return to rest** appears during a contact hold. It does the same as **X**.
-
-The controllers keep working. Whichever input arrives first ends the take. Anything you start on the controllers, such as a confirmation or a countdown, also shows in the panel. See [Episode controls](/guides/control-panel#episode-controls).
-
-When a take ends without being saved, the **Episode control** box shows the reason in red, and the log shows it too. The message stays until the next take starts recording. A take isn't saved when:
+The log says why a take wasn't saved. A take isn't saved when:
 
 - the Mantis quality check rejects it,
 - a camera fails during capture,
@@ -258,11 +206,9 @@ When a take ends without being saved, the **Episode control** box shows the reas
 - **Resuming checks the dataset.** If the saved episodes have a gap, Axol keeps the complete episodes before the gap, removes the rest and continues from there. If no complete episode is left, it asks you to delete the dataset.
 - **Takes with dropped video frames are discarded.** If the camera encoder drops frames under heavy load, the video doesn't match the recorded rows. Axol discards that take and logs why. The session keeps running, so record the take again.
 
-See the [VR Interface](/guides/vr-interface) guide for every controller binding and headset state.
-
 ## Record Jelly
 
-On Axol on Jelly, turn on **Record Jelly** in the **Recording** settings to also record the lift and the wheels (`--record_jelly true` on the command line). It is off by default.
+On Axol on Jelly, pass `--record_jelly true` to also record the lift and the wheels. It is off by default.
 
 Each frame then has an `observation.jelly` column next to `observation.state`:
 
@@ -273,15 +219,15 @@ Each frame then has an `observation.jelly` column next to `observation.state`:
 
 `observation.state` doesn't change, so a policy trained on the arms alone still runs with [Run Policy](/operations/run-policy).
 
-The session won't start unless Jelly's wheels and lift are both on and reporting. If the lift has never been homed, run **Home the lift** first. Keep the setting the same for every session that adds to one dataset.
+The session won't start unless Jelly's wheels and lift are both on and reporting. If the lift has never been homed, [home it](/cli/lift-home) first. Keep the setting the same for every session that adds to one dataset.
 
 ## Record MCAP instead
 
-To save each episode as an MCAP file with video, joint states, calibration and transforms, set **Recording format** to `mcap` in the **Recording** settings. See [MCAP Recording](/operations/mcap).
+To save each episode as an MCAP file with video, joint states, calibration and transforms, pass `--format mcap`. See [MCAP Recording](/operations/mcap).
 
 ## Upload to the HuggingFace Hub
 
-Turn on **Push to HuggingFace Hub** to upload the dataset when the session ends. The upload runs only if the session saved at least one episode. It uploads the whole dataset, including episodes from earlier sessions.
+Pass `--push_to_hub true` to upload the dataset when the session ends. The upload runs only if the session saved at least one episode. It uploads the whole dataset, including episodes from earlier sessions.
 
 Log in to HuggingFace on the robot first. Run this as the user who installed Axol, and use a token with write access:
 
@@ -289,21 +235,21 @@ Log in to HuggingFace on the robot first. Run this as the user who installed Axo
 /opt/axol/uv/tools/almond-axol/bin/hf auth login
 ```
 
-If `hf` is on your `PATH`, `hf auth login` works too. When the session starts, it checks the login and the **Repo ID**. The session stops, and the error says what to fix, if:
+If `hf` is on your `PATH`, `hf auth login` works too. When the session starts, it checks the login and the `--repo_id`. The session stops, and the error says what to fix, if:
 
 - the login is missing, rejected or read-only.
-- the HuggingFace Hub doesn't accept the **Repo ID**. A Hub repo ID uses letters, numbers, `-`, `_` and `.`, with no spaces and at most one `/` (for example `my-team/task_1`).
+- the HuggingFace Hub doesn't accept the `--repo_id`. A Hub repo ID uses letters, numbers, `-`, `_` and `.`, with no spaces and at most one `/` (for example `my-team/task_1`).
 
-A **Repo ID** with spaces works for a dataset you keep on the robot.
+A `--repo_id` with spaces works for a dataset you keep on the robot.
 
 ## Mix Axol and Mantis episodes
 
 Axol and Mantis episodes can go in one dataset. For each Axol run:
 
-- Turn on **Observe Cartesian**, so the recorded state and actions match Mantis.
+- Pass `--robot_config.observe_cartesian true`, so the recorded state and actions match Mantis.
 - Keep the gripper setting, camera slots, image resolution and recording rate the same as the Mantis runs.
 
-A dataset started on Mantis may have an `observation.pose_lag` column, which Axol fills in automatically. A dataset started on Axol without that column keeps its layout, and Mantis leaves the column out.
+A dataset started on Mantis may have an `observation.pose_lag` column, which Axol fills in by itself. A dataset started on Axol without that column keeps its layout, and Mantis leaves the column out.
 
 ## Next steps
 

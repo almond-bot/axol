@@ -16,7 +16,7 @@ The wheels can slip on the floor without the test knowing. Clear the area around
 
 The test runs for 1 hour by default. When the time is up, the cycle in progress finishes first. Then Jelly comes to rest and the wheels and lift are disabled. Press Ctrl-C to stop it sooner.
 
-Before Jelly moves, the test asks you to clear the area. Press Enter in the terminal. In the control panel, this test is called **Base cycle**, and it shows a **Start** button instead.
+Before Jelly moves, the test asks you to clear the area. Press Enter in the terminal.
 
 ```bash
 axol diag.base-cycle
@@ -42,7 +42,7 @@ axol diag.base-cycle --no-drive                    # lift only
 | `--no-lift` | Don't move the lift. |
 | `--channel IFACE` | Wheel CAN interface. Default: `can_alm_axol_b`. |
 | `--lift-channel IFACE` | Lift CAN interface. Default: the chest bus `can_alm_axol_c` if it exists, otherwise the wheel bus `can_alm_axol_b`. |
-| `--web-prompts` | Show the start check as a **Start** button in the control panel. The control panel sets this for you. |
+| `--web-prompts` | Print the start check as a `[prompt]` line and wait for a line on standard input, instead of a terminal prompt. |
 
 ## Before you start
 

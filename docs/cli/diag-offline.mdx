@@ -15,7 +15,7 @@ Analyzes a teleop recording (`axol teleop --teleop.record PREFIX`) offline, with
 |---|---|
 | `suite` | `wifi`, `filtering` or `kinematics` (required) |
 | `prefix` | Recording prefix used with `--teleop.record`, looked up in `~/.almond/recordings/` (default: the newest recording there) |
-| `--save-run` | Save the analysis under `~/.almond/diagnostics/tuning/` for the diagnostics dashboard |
+| `--save-run` | Save the analysis under `~/.almond/diagnostics/tuning/` |
 | `--label TEXT` | Note stored on the saved run |
 
 ```bash
@@ -25,6 +25,6 @@ axol diag.offline filtering rec1 --save-run
 axol diag.offline kinematics --save-run  # newest recording
 ```
 
-The `kinematics` suite feeds the dashboard's **IK** tuning tab: target versus achieved pose charts, the solve-time trace and the per-joint drift scores.
+With `--save-run`, the `kinematics` suite saves the target and achieved poses, the solve times and the per-joint drift scores.
 
 See also [`diag.teleop-jitter`](/cli/diag-teleop-jitter), which breaks one recording down by stage and frequency band, and [`tune.motion`](/cli/tune-motion), which runs the tests on the robot.

@@ -48,9 +48,9 @@ async with VRServer() as vr:
 | `l_tracked` / `r_tracked` | `bool` | Whether the headset can see the controller. `False` frames are estimated, so the pose smoother skips them and holds the last good pose. Defaults to `True`. |
 | `reset` | `bool` | A rising edge starts a return to rest. |
 | `state` | `VRState` | `TELEOP`, `DATA_COLLECTION` or `RECORDING`, set by the headset. `SAVING` and `ERROR` are only pushed by the server. |
-| `l_stick_x` / `l_stick_y` | `float [-1, 1]` | Left thumbstick (right is `+1`, forward is `-1`). Drives [Jelly](/guides/vr-interface#jelly)'s translation when one is configured. |
+| `l_stick_x` / `l_stick_y` | `float [-1, 1]` | Left thumbstick (right is `+1`, forward is `-1`). Drives [Jelly](/hardware-setup/jelly)'s translation when one is configured. |
 | `r_stick_x` | `float [-1, 1]` | Right thumbstick x (right is `+1`). Turns Jelly. |
-| `r_stick_y` | `float [-1, 1]` | Right thumbstick y (forward is `-1`). Runs Jelly's lift: forward raises it and back lowers it. In [box mode](/guides/vr-interface#box-mode) it sets the grip width while a grip leads. |
+| `r_stick_y` | `float [-1, 1]` | Right thumbstick y (forward is `-1`). Runs Jelly's lift: forward raises it and back lowers it. In [box mode](/cli/teleop#box-mode-settings) it sets the grip width while a grip leads. |
 | `l_stick_click` / `r_stick_click` | `bool` | Thumbstick press. Used in box mode. See the notes below. |
 
 Each push of the right thumbstick either turns Jelly or runs the lift. The direction you push first decides which, until the stick returns to center.
@@ -96,7 +96,7 @@ The headset never sets these. The teleop core adds them to the frame it forwards
 The headset can stream poses over up to three transports at once:
 
 - the network WebSocket,
-- a USB `adb reverse` tunnel ([Quest over USB](/guides/quest-over-usb)),
+- a USB `adb reverse` tunnel,
 - a WebRTC data channel ([remote teleop](/guides/remote-teleop)).
 
 Every copy carries the same `pose_source_id` and `seq`, and the server handles each frame once, from whichever link delivers it first. If the cable drops, the Wi-Fi copy takes over with no reconnect. A late copy never rewinds the controls. The server forgets a producer's sequence when its last connection closes and on `disable()`, so a reloaded client starts fresh.
@@ -148,7 +148,7 @@ The `joints` message has this shape:
 
 - `q` holds measured joint positions in radians when the robot reports them, and commanded targets otherwise. `l_grip` and `r_grip` run from `0` to `1`.
 - `pair` is the gripper pair geometry from `IKWorker.pair_status()`, or `null`.
-  - `aligned` is true when the grippers already form a box-mode pair. The **Box** button then reads *(aligned)*, since switching to [box mode](/guides/vr-interface#box-mode) needs no blend.
+  - `aligned` is true when the grippers already form a box-mode pair. The **Box** button then reads *(aligned)*, since switching to [box mode](/cli/teleop#box-mode-settings) needs no blend.
   - `width` is the grip width in metres, between the contact faces.
   - `tilt` is the pair's inward tilt in degrees, and `grasp` is `"flush"` or `"straight"`.
 

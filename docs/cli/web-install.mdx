@@ -1,29 +1,29 @@
 ---
 title: "web.install"
-description: "Build the control panel and VR interface on a computer that runs the main or a branch channel."
+description: "Build the Teleop page on a computer whose axol is installed from git."
 ---
 
-Builds the control panel and VR interface, so [`axol serve`](/cli/serve) can host them on a computer that runs the **Main** or **Branch** [channel](/guides/control-panel#channel). [`axol provision`](/cli/provision) runs it for you, including after each update. Run it yourself to rebuild:
+Builds the [Teleop page](/guides/control-panel), so [`axol serve`](/cli/serve) can host it on a computer whose `axol` is installed from git. [`axol provision`](/cli/provision) runs it for you, including after each update. Run it yourself to rebuild:
 
 ```bash
 axol web.install
 ```
 
-Each release comes with the control panel built in, so on the **Release** channel this command does nothing. The **Main** and **Branch** channels install code that has no release yet, so the computer builds the control panel itself.
+Each release comes with the Teleop page built in. On a release install the command prints `The Teleop page ships with this release.` and does nothing. A git install has code with no release yet, so the computer builds the page.
 
 ## What it does
 
 1. **Installs Node.js if needed.** On Linux it downloads a pinned Node.js release into `~/.almond/node` and checks it against a known checksum. On other systems it uses `node` from your PATH, which must be version 22 or newer.
 2. **Gets the source code.** It downloads the web app source for the installed commit into `~/.almond/web-src`.
-3. **Builds and installs the control panel.** It runs `npm ci` and `npm run build`, then puts the result where `axol serve` looks for it. Restart `axol serve` to use it.
+3. **Builds and installs the Teleop page.** It runs `npm ci` and `npm run build`, then puts the result where `axol serve` looks for it. Restart `axol serve` to use it.
 
-Running it again at the same commit skips the build. The first build downloads about 30 MB for Node.js plus the web app's packages, and takes a few minutes.
+Running it again at the same commit skips the build and prints `Teleop page already built for commit ...`. The first build downloads about 30 MB for Node.js plus the web app's packages, and takes a few minutes.
 
 In a development checkout, `web.install` builds nothing. Build the UI yourself, as described in [Build the web UI](/advanced/development-install#build-the-web-ui).
 
 ## If the build fails
 
-`axol serve` still runs and serves the API. Use the hosted control panel at [axol.almond.bot](https://axol.almond.bot) until you fix the build.
+`axol serve` still runs and serves the API. Use the hosted Teleop page at [axol.almond.bot](https://axol.almond.bot) until you fix the build.
 
 - **No write access.** On a computer set up with the one-command install, run `sudo axol web.install`.
 - **No network.** The build needs nodejs.org, GitHub and the npm registry. Check the connection, then run `axol web.install` again.

@@ -3,7 +3,7 @@ title: "Run Policy"
 description: "Run a trained policy on Axol, with inference on the Host Computer or a remote server."
 ---
 
-Run Policy lets a trained policy drive Axol's arms. Axol sends the arm positions and camera frames to the policy, and the policy sends back chunks of actions. Run it on the same computer as [data collection](/operations/data-collection): the one wired to the robot with the ZED cameras attached. Start it from the web control panel or with `axol run-policy`.
+Run Policy lets a trained policy drive Axol's arms. Axol sends the arm positions and camera frames to the policy, and the policy sends back chunks of actions. Run it on the same computer as [data collection](/operations/data-collection): the one wired to the robot with the ZED cameras attached. Start it with `axol run-policy` in a terminal on the Host Computer.
 
 For LeRobot policies, inference runs on the Host Computer by default. You can move it to a more powerful computer on the network instead. Custom policies connect to an endpoint you run, through the [custom policy interface](/api/policy-plan).
 
@@ -29,6 +29,7 @@ flowchart LR
 - Connect at least one of the ZED cameras the policy was trained on, and have their serial numbers ready. See the [Data Collection](/operations/data-collection#before-you-start) tip for how to list them.
 - Have a trained checkpoint and its policy type (`act`, `smolvla`, `pi0` and so on). The checkpoint can be a local path or a HuggingFace repo.
 - Use the **same** cameras, camera resolution, stereo setting and recording rate the policy was trained on.
+- Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop) before you start.
 - For GPU inference on the Host Computer, you need a PyTorch build with CUDA. Otherwise, use a remote server (below) or pass `--device cpu`.
 
 <Warning>
@@ -41,75 +42,46 @@ flowchart LR
 
 ## Run it
 
-<Tabs>
-  <Tab title="Control Panel">
-    <Steps>
-      <Step title="Connect the robot and assign cameras">
-        Connect the **Host Computer** and **Axol**. Under **Axol settings → Cameras**, assign at least one of the cameras the policy was trained on. See [Cameras](/guides/control-panel#cameras).
-      </Step>
+On the Host Computer:
 
-      <Step title="Select Run policy and fill in the fields">
-        Pick **Run policy** and fill in **Policy path**, **Policy type** and **Task**. The remote server's host and port, and the chunk settings, are in the **Inference** tab of [Settings](/guides/control-panel#settings).
-      </Step>
+```bash
+axol run-policy \
+    --policy_path myorg/pick-place-policy \
+    --policy_type act \
+    --task "Pick the red cube" \
+    --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
+```
 
-      <Step title="Start and run episodes">
-        Press **Start**, then use the **Episode control** box:
+This starts a policy server on the same computer. For CPU inference, add `--device cpu`.
 
-        | Button | What it does |
-        |---|---|
-        | **Start episode** | Start the next episode. |
-        | **Save** | Save the episode and wait for the next one. |
-        | **Discard** | Drop the episode. The arms go **limp** so you can move them clear by hand. Then press **Return to rest**. |
-        | **Return to rest** | Plan a return to rest from where the arms are. Appears after **Discard** or a contact stop. |
+Replace the serial numbers with your cameras' and assign the cameras the policy was trained on. Slots you leave out aren't used. The `cameras` value is one inline YAML dictionary. See [Command configuration](/cli/configuration#field-name-conventions).
 
-        To end the run, press **Stop** at the top of the card.
-      </Step>
-    </Steps>
-  </Tab>
+Control each episode from the `run-policy` terminal:
 
-  <Tab title="CLI">
-    On the Host Computer:
+| Key | Action |
+|---|---|
+| `s` | Save the episode. |
+| `r` | Discard the episode. The arms go **limp**. Move them clear, then press **Enter** to return to rest. |
+| `q` | Discard the episode and quit. |
 
-    ```bash
-    axol run-policy \
-        --policy_path myorg/pick-place-policy \
-        --policy_type act \
-        --task "Pick the red cube" \
-        --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
-    ```
-
-    This starts a policy server on the same computer. For CPU inference, add `--device cpu`.
-
-    Replace the serial numbers with your cameras' and assign the cameras the policy was trained on. Slots you leave out aren't used. The `cameras` value is one inline YAML dictionary. See [Command configuration](/cli/configuration#field-name-conventions).
-
-    Control each episode from the `run-policy` terminal:
-
-    | Key | Action |
-    |---|---|
-    | `s` | Save the episode. |
-    | `r` | Discard the episode. The arms go **limp**. Move them clear, then press **Enter** to return to rest. |
-    | `q` | Discard the episode and quit. |
-
-    See [`run-policy`](/cli/run-policy) for the chunk and dataset fields.
-  </Tab>
-</Tabs>
+See [`run-policy`](/cli/run-policy) for the chunk and dataset fields.
 
 ### Episodes
 
 - `--episode_time_s` limits each episode, 120 s by default. When it runs out, you get the same save, discard or quit choice.
 - If you set a dataset repo ID, each saved episode is added to a LeRobot dataset.
-- **Discard** makes the arms go limp first, because a failed episode often leaves them in a bad spot. Move them clear by hand, then return to rest.
+- A discard makes the arms go limp first, because a failed episode often leaves them in a bad spot. Move them clear by hand, then return to rest.
 
 ### Contact stops
 
 Between episodes, the arms return to the rest pose along a path that avoids collisions. The return is guarded. If an arm meets resistance, such as a held object or a person, the move stops and the arms go limp.
 
 1. Move the arms clear by hand.
-2. Press **Enter** in the terminal or **Return to rest** in the panel. Axol plans a new return from where the arms are.
+2. Press **Enter** in the terminal. Axol plans a new return from where the arms are.
 
-Set the sensitivity with **Return-to-rest contact stop** in the panel, or `--reset_torque_threshold` (default `6.0` Nm, `0` turns it off).
+Set the sensitivity with `--reset_torque_threshold` (default `6.0` Nm, `0` turns it off).
 
-You can also stop an episode when the arms push hard while the policy drives them. This check is off by default, because a policy often pushes on the scene on purpose. Set **Policy contact stop** in the panel, or `--policy_torque_threshold`. The panel suggests `16` Nm.
+You can also stop an episode when the arms push hard while the policy drives them. This check is off by default, because a policy often pushes on the scene on purpose. Set a limit in Nm with `--policy_torque_threshold`.
 
 When it trips, the episode is dropped without saving and the arms go limp. Move them clear, then return to rest and start the next episode.
 
@@ -127,7 +99,7 @@ Smooth motion still needs consistent targets and fast enough inference. See [`ru
 
 <Steps>
   <Step title="Start the inference server on the GPU computer">
-    Start the server from the CLI. The control panel doesn't run it. Install the `lerobot` extra on the GPU computer, then run:
+    Install the `lerobot` extra on the GPU computer, then run:
 
     ```bash
     axol inference-server --host 192.168.1.99
@@ -137,26 +109,16 @@ Smooth motion still needs consistent targets and fast enough inference. See [`ru
   </Step>
 
   <Step title="Point Run Policy at it">
-    On the Host Computer, run Run Policy as above with the server's address:
+    On the Host Computer, run Run Policy as above and add `--server_host` with the GPU computer's address:
 
-    <Tabs>
-      <Tab title="Control Panel">
-        In the **Inference** tab of [Settings](/guides/control-panel#settings), set the server host to the GPU computer's address, such as `192.168.1.99`, and press **Save**. Then press **Start** in the **Run policy** panel.
-      </Tab>
-
-      <Tab title="CLI">
-        Add `--server_host`:
-
-        ```bash
-        axol run-policy \
-            --policy_path myorg/pick-place-policy \
-            --policy_type act \
-            --task "Pick the red cube" \
-            --server_host 192.168.1.99 \
-            --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
-        ```
-      </Tab>
-    </Tabs>
+    ```bash
+    axol run-policy \
+        --policy_path myorg/pick-place-policy \
+        --policy_type act \
+        --task "Pick the red cube" \
+        --server_host 192.168.1.99 \
+        --robot_config.cameras "{overhead: {serial: 41234567}, left_arm: {serial: 41234568}, right_arm: {serial: 41234569}}"
+    ```
 
     The server downloads the policy, so it must be able to reach `--policy_path`. A HuggingFace Hub repo ID works.
   </Step>

@@ -17,11 +17,11 @@ Steps that don't apply to the computer, such as camera steps on a computer witho
 
 | Step | What it does |
 |---|---|
-| **adb** | Installs adb and the Quest udev rule for [Quest over USB](/guides/quest-over-usb). |
+| **adb** | Installs adb and the udev rule for a Quest headset connected over USB. |
 | [`tracker.install`](/cli/tracker) | Installs libsurvive and Vive USB permissions for Mantis Lighthouse tracking. |
 | [`zed.driver`](/cli/zed-driver) | Updates the GMSL camera driver to the version the ZED SDK needs. Takes effect after a reboot. |
 | [`zed.sdk`](/cli/zed-sdk) | Updates the ZED SDK to the pinned release once the camera driver is current. |
-| **Board IMU** (`gyro.install`) | Lets teleop read the carrier board's IMU without root. [Jelly](/guides/vr-interface#jelly) uses it to hold its heading. |
+| **Board IMU** (`gyro.install`) | Lets teleop read the carrier board's IMU without root. [Jelly](/hardware-setup/jelly) uses it to hold its heading. |
 | **CAN e-stop recovery** | Lets a manual `axol serve` or `axol teleop` reset the CAN interfaces after an emergency stop. See [`can.setup`](/cli/can-setup#recovery-after-an-emergency-stop). |
 | **Real-time scheduling** | Lets your login run the control loop and camera capture at real-time priority. Takes effect at your next login. See [Real-time scheduling](#real-time-scheduling). |
 | [`zed.install`](/cli/zed-install) | Installs the pyzed bindings for the ZED SDK. |
@@ -30,9 +30,9 @@ Steps that don't apply to the computer, such as camera steps on a computer witho
 | [`zed.depth-model`](/cli/zed-depth-model) | Prepares the neural depth model for Teleop's 3D scene. Takes a few minutes the first time and keeps the GPU busy. |
 | **Visual servoing on the GPU** (`servo.gpu`) | On [Thor](https://almond.bot/compute) compute, installs PyTorch for the GPU and SAM 3 for the agent's [visual servoing](/guides/agent#follow-an-object). Takes several minutes the first time. |
 | [`rt.install`](/cli/rt-install) | Builds and installs the `axol-rt` control core. **Required.** |
-| [`web.install`](/cli/web-install) | On the **Main** or **Branch** channel, builds the control panel and VR interface. Releases come with them built. |
+| [`web.install`](/cli/web-install) | On an install from git, builds the Teleop page. Releases come with it built. |
 | [`ik.warm`](/cli/ik-warm) | Compiles the IK solver ahead of time, so your first session doesn't wait about a minute. |
-| **Shared install permissions** | On a hosted install (`/opt/axol`), keeps `axol` runnable from your login after a control panel update. |
+| **Shared install permissions** | On a hosted install (`/opt/axol`), keeps `axol` runnable from your login after an update from the Teleop page. |
 | **Host tuning** | Applies the Jetson power, clock and CPU settings. See [Host tuning](#host-tuning). |
 
 On a computer without the ZED SDK at `/usr/local/zed`, the pyzed and ZED GStreamer steps are skipped. The GStreamer steps are also skipped on computers that aren't Jetsons. Everything else, including `axol-rt`, is installed on any Linux computer.
@@ -47,7 +47,7 @@ On a computer without the ZED SDK at `/usr/local/zed`, the pyzed and ZED GStream
 | `1` | `axol-rt` failed to install. Axol can't control hardware until you fix it. |
 | `3` | Only optional steps failed. The last line lists them (`Optional provisioning steps failed: ...`). Axol runs without them. |
 
-When `axol serve` runs `provision` during an update, it exits `0` if only optional steps failed. The update still goes ahead, and the control panel shows the missing steps as a warning.
+When `axol serve` runs `provision` during an update, it exits `0` if only optional steps failed. The update still goes ahead.
 
 `--require-rt` is accepted for compatibility. `provision` already exits `1` when `axol-rt` fails.
 
@@ -95,7 +95,7 @@ See [`jetson.setup`](/cli/jetson-setup) for why each one matters. A Raspberry Pi
 <Note>
   Host tuning resets at every reboot. `axol.service` reapplies it at each boot by running `axol provision --boot`, which runs only this step. `axol jetson.setup` does the same thing. You don't need to run it yourself: after an update, `axol provision` and a fresh login are enough.
 
-  When the control panel updates `axol`, its provisioning skips host tuning, because the service restart at the end of the update applies it.
+  When you update `axol` from the Teleop page, its provisioning skips host tuning, because the service restart at the end of the update applies it.
 </Note>
 
 ### Reboots
@@ -113,4 +113,4 @@ Some steps take effect only after a reboot, such as a new camera driver or a Jet
 
 The hosted installer runs `provision --no-reboot`, then `provision --apply-reboot` once the service is installed. The [`axol serve`](/cli/serve) updater runs `provision --no-reboot`, then reboots instead of restarting the service, and only while no operation is running.
 
-See [Development install: Headset-video stack](/advanced/development-install#headset-video-stack) for when you'd run this by hand.
+See [Development install: Camera streaming stack](/advanced/development-install#camera-streaming-stack) for when you'd run this by hand.

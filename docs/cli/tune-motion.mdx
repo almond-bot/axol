@@ -3,7 +3,7 @@ title: "tune.motion"
 description: "Replay a reference motion through the teleop controller and score tracking and smoothness per joint."
 ---
 
-Replays a [reference motion](/cli/motion-build) through the same controller teleop uses, and scores **tracking accuracy** and **smoothness** for each joint. The gains, feed-forward and damping come from the same config as teleop and the SDK: your panel settings on top of the calibration. The motion is the same on every run, so you can change one gain with `--gain`, replay, and compare the numbers. The diagnostics dashboard shows the runs as charts, side by side.
+Replays a [reference motion](/cli/motion-build) through the same controller teleop uses, and scores **tracking accuracy** and **smoothness** for each joint. The gains, feed-forward and damping come from the same config as teleop and the SDK: your saved settings on top of the calibration. The motion is the same on every run, so you can change one gain with `--gain`, replay, and compare the numbers.
 
 Every run is saved, with each joint's full time series and scores, under `~/.almond/diagnostics/tuning/`.
 
@@ -21,15 +21,15 @@ If an `--a4` joint fails the start check, its stored planner acceleration is pro
 | `--motion NAME` | Saved motion name (`axol motion.list`) or a path to a motion `.npz` file (required) |
 | `--arms both\|left\|right` | Which arms to bring up and drive (default: `both`). The other arm's bus is left alone, so an unpowered arm or a single-arm bench doesn't block the run. |
 | `--gain [SIDE.]JOINT.FIELD=VALUE` | Override one gain for this run, for example `left.elbow.kd=4.5`. Repeatable, and without a side it applies to both arms (see [Gain fields](#gain-fields)). |
-| `--stiffness S` | Stiffness-slider position, 0 to 1, for both arms (default: the panel's, 1.0 unless you changed it). At 1.0, gain overrides apply as given. |
-| `--defaults` | Ignore the panel settings and run the calibrated defaults |
+| `--stiffness S` | Arm stiffness, 0 to 1, for both arms (default: the saved **Left arm stiffness** and **Right arm stiffness**, 1.0 unless you changed them). At 1.0, gain overrides apply as given. |
+| `--defaults` | Ignore the saved settings and run the calibrated defaults |
 | `--repeat N` | Replay the motion N times in one session (default: 1; 0 runs until Ctrl-C). Each pass is scored and saved as its own run, and a one-line summary per pass closes the session. |
 | `--hold SIDE.JOINT[=DEG]` | Hold a joint still at the motion's start angle or at the given angle (repeatable). Only the move to the start is checked for collisions, so watch the first pass. |
 | `--label TEXT` | Note stored on the run |
 | `--torque-threshold NM` | Contact watchdog threshold (default: 8.0; 0 turns it off) |
 | `--no-save-run` | Don't save the run |
 | `--no-imu` | Skip the wrist IMU. By default each pass gets an `imu` shake score (see below). |
-| `--no-gripper` | Run on an Axol without grippers. The panel's `axol.has_gripper` setting already covers a robot set up that way. |
+| `--no-gripper` | Run on an Axol without grippers. The `axol.has_gripper` setting already covers a robot set up that way. |
 | `--record PREFIX` | Record the session like teleop's `--teleop.record`: measured joints to `PREFIX_meas.npz` and the realtime core's trace to `PREFIX_rt.npz` |
 
 ```bash
@@ -64,7 +64,7 @@ Firmware gains are written to the motor's ROM when the joint enables, so they st
 | `--ik` | Re-solve each waypoint through the IK solver, as teleop does, and drive the arms with the solver's output. Solve times and the difference from the reference are saved on the run. |
 | `--seed N` | Noise seed. The same seed gives the same noisy stream (default: 0). |
 
-With any of these, the run is still scored against the clean motion. The saved run also stores the stream that was sent, so the dashboard can overlay the clean, sent and measured positions for each joint. `--ik` solves the whole motion before playback starts, so slow solves don't change the playback timing.
+With any of these, the run is still scored against the clean motion. The saved run also stores the stream that was sent. `--ik` solves the whole motion before playback starts, so slow solves don't change the playback timing.
 
 ## Controllers and rates
 

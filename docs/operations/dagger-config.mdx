@@ -12,9 +12,9 @@ import Kinematics from "/snippets/config/kinematics.mdx";
 import VRServer from "/snippets/config/vr-server.mdx";
 import Jelly from "/snippets/config/jelly.mdx";
 
-Every setting for `axol collect-dagger`. Add any flag below to the command, or set it once in the control panel. See [Command configuration](/cli/configuration) for config files and syntax.
+Every setting for `axol collect-dagger`. Add any flag below to the command, or save it once in the shared settings file. See [Command configuration](/cli/configuration) for config files and syntax.
 
-The [shared settings file](/guides/control-panel-settings) (`~/.almond/settings.json`) is read by default. It stores these flags in the same sections as for [data collection](/operations/data-collection-config), without this command's prefixes.
+The [shared settings file](/cli/configuration#the-shared-settings-file) (`~/.almond/settings.json`) is read by default. It stores these flags in the same sections as for [data collection](/operations/data-collection-config), without this command's prefixes.
 
 | Flag | Section in the settings file |
 |---|---|
@@ -76,7 +76,7 @@ These fields apply with `--policy_type custom`, which uses the [custom policy in
 | `--teleop_hz` | `120` | Motor command rate (Hz) while you intervene, independent of `fps`. |
 | `--policy_fps` | `20` | Rate of new camera images for the policy, up to the capture rate. Between images the policy reuses the last ones. Recording and control stay at `fps`. |
 | `--dataset_resolution` | `SVGA` | Resolution of the recorded video and of the images the policy sees: `SVGA`, `HD1080` or `HD1200`. |
-| `--stream_resolution` | `null` | Resolution of the headset stream when it is smaller than the capture: `SVGA`, `HD1080` or `HD1200`. `null` streams at the capture resolution. The control panel sets it from **Streaming resolution**. |
+| `--stream_resolution` | `null` | Resolution of the live video stream when it is smaller than the capture: `SVGA`, `HD1080` or `HD1200`. `null` streams at the capture resolution. |
 | `--vcodec` | per platform | Dataset video codec: `h264` on Jetson, `auto` elsewhere. |
 | `--root` | `null` | Local dataset directory. Default is the LeRobot cache, `~/.cache/huggingface/lerobot`. |
 | `--push_to_hub` | `false` | Upload the dataset to the HuggingFace Hub when done. Log in first. See [Upload to the HuggingFace Hub](/operations/data-collection#upload-to-the-huggingface-hub). |
@@ -116,13 +116,13 @@ The IK solver that turns hand targets into joint angles. A higher weight means t
 
 ## VR server {#vr-server}
 
-The connection the headset streams poses over.
+The connection the VR controller poses arrive over.
 
 <VRServer prefix="teleop_config.vr_server_config." />
 
 ## Jelly {#jelly}
 
-Jelly Mobile, the optional powered base. You drive it from the headset thumbsticks between episodes. Jelly motion is never recorded.
+Jelly Mobile, the optional powered base. You drive it from the controller thumbsticks between episodes. Jelly motion is never recorded.
 
 <Jelly prefix="teleop_config.jelly." />
 

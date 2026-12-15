@@ -1,15 +1,24 @@
 ---
 title: "sensors"
-description: "Stream the cameras to the control panel's Sensors page."
+description: "Stream the cameras without moving the robot."
 ---
 
-Stream the cameras to the [Sensors](/guides/control-panel#sensors) page of the control panel. Nothing moves: it doesn't connect to the arms, the lift or Jelly.
+Streams the cameras' live video over WebRTC, as [`teleop`](/cli/teleop#camera-streaming) does. Nothing moves: it doesn't connect to the arms, the lift or Jelly.
 
-Start and stop it from the control panel with **Start** on the Sensors page. The panel fills in the cameras from **Settings → Cameras**. The page shows the lidar and its map without this command.
+Only one program can open the cameras. Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop) before you run it. Press `Ctrl+C` to stop.
+
+```bash
+axol sensors --cameras "{overhead: 41234567, left_arm: 41234568, right_arm: 41234569}"
+```
+
+To see the cameras in a browser, use the [camera panels](/guides/control-panel#camera-panels) on the Teleop page instead.
 
 This command is configured through draccus (see [Command configuration](/cli/configuration)).
 
 | Flag | Description |
 |---|---|
+| `--cameras DICT` | Camera slots (`overhead`, `left_arm`, `right_arm`) and each ZED camera's serial number. At least one is required. |
+| `--camera_eyes DICT` | Which eyes a stereo camera streams, by slot. |
+| `--resolution {SVGA,HD1080,HD1200}` | Resolution of the live video stream. |
 | `--log_level {DEBUG,INFO,WARNING,ERROR}` | Default: `INFO` |
 | `--config_path PATH` | Load a whole-config JSON/YAML file. Flags override it. |

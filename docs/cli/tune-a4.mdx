@@ -5,7 +5,7 @@ description: "Tune a joint's firmware position loop (0xA4) with a sine or consta
 
 Tunes the firmware position loop of one joint. This is the controller a joint runs when its `wire_mode` is `a4` (see the [config reference](/cli/configuration)).
 
-The tool streams a sine or a constant-speed triangle to the joint with the firmware gains, speed cap and planner acceleration you choose. It scores how well the joint tracks and how smoothly it creeps, and saves the run for the diagnostics dashboard (**Tuning → Firmware loop**). You can also run it from the dashboard (`axol serve`).
+The tool streams a sine or a constant-speed triangle to the joint with the firmware gains, speed cap and planner acceleration you choose. It scores how well the joint tracks and how smoothly it creeps.
 
 [`tune.pid`](/cli/tune-pid) tunes the impedance (MIT) controller instead. Under 0xA4 the motor runs its own cascade of position, speed and current loops, so the settings here are:
 
@@ -69,7 +69,7 @@ The triangle runs every pass at one slow speed, so it shows stick-slip along the
 | `--iq-abort A` | Stop past this motor current (default: 30; 0 turns it off). Keep it well above the current the pose needs to hold the arm up. |
 | `--tf-probe PCT` | Measure the motor's rated current instead of running the wave (see below) |
 | `--no-imu` | Skip the wrist IMU. By default each run gets an `imu` shake score (see [`tune.motion`](/cli/tune-motion)). |
-| `--save-run` | Save the run for the diagnostics dashboard |
+| `--save-run` | Save the run under `~/.almond/diagnostics/tuning/` |
 | `--label TEXT`, `--group ID` | Note and sweep ID stored on the run |
 
 ```bash
