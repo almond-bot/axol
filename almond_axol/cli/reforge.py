@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import pwd
 import shutil
@@ -170,11 +171,50 @@ def save_model_dirs(folders: dict[str, Path], store: Any = None) -> None:
     )
 
 
+def axol_requirement() -> str | None:
+    """A requirement for the exact almond-axol build installed here.
+
+    reforge-interface pins its own almond-axol, but its ``axol-rt`` client
+    must speak the protocol of the ``axol-rt`` binary this install built, so
+    the script installs this build over the pin. Git installs pin the commit,
+    index installs the version, and a directory install (a dev checkout) its
+    path. ``None`` when the package metadata can't say.
+    """
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    try:
+        dist = distribution("almond-axol")
+    except PackageNotFoundError:
+        return None
+    name = "almond-axol[sim]"
+    raw = dist.read_text("direct_url.json")
+    if raw is None:
+        return f"{name}=={dist.version}"
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    url = str(data.get("url") or "")
+    commit = (data.get("vcs_info") or {}).get("commit_id")
+    if url and commit:
+        return f"{name} @ git+{url.removeprefix('git+')}@{commit}"
+    if url.startswith("file://") and "dir_info" in data:
+        return f"{name} @ {url}"
+    return None
+
+
 def script_env(
-    *, serial: str, run_user: str, interface_dir: Path, base: dict[str, str]
+    *,
+    serial: str,
+    run_user: str,
+    interface_dir: Path,
+    base: dict[str, str],
+    requirement: str | None = None,
 ) -> dict[str, str]:
     """The script's environment: the caller's, plus what both sides must share."""
     env = dict(base)
+    if requirement:
+        env["AXOL_REQUIREMENT"] = requirement
     env["AXOL_SERIAL"] = serial
     env[RUN_USER_ENV] = run_user
     env[INTERFACE_DIR_ENV] = str(interface_dir)
@@ -230,6 +270,7 @@ def run(args: argparse.Namespace) -> None:
         run_user=run_user,
         interface_dir=interface_dir,
         base=dict(os.environ),
+        requirement=axol_requirement(),
     )
     argv = ["bash", str(SCRIPT)]
     if args.calibrate:

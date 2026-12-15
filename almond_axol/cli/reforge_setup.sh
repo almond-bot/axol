@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Reforge Joint Tracker setup for Axol, shipped for `axol reforge.setup` and
 # `axol reforge.calibrate` (almond_axol/cli/reforge.py). Those commands pass
-# AXOL_SERIAL, AXOL_RUN_USER, REFORGE_INTERFACE_DIR and UV_BIN, and save the
+# AXOL_SERIAL, AXOL_RUN_USER, REFORGE_INTERFACE_DIR, UV_BIN and
+# AXOL_REQUIREMENT (the almond-axol build this robot runs), and save the
 # model folders to Axol's settings after --calibrate, so this script never
 # writes settings.json itself. It also runs standalone.
 set -euo pipefail
@@ -69,6 +70,11 @@ cd "$REPO_DIR"
 "$UV" venv --allow-existing --python 3.12 .venv
 "$UV" pip install --python .venv/bin/python \
   "reforge-core[all]==3.1.3" -e src/robot
+# reforge-interface pins its own almond-axol. Replace it with the build this
+# robot runs, so it speaks the same protocol as the installed axol-rt.
+if [[ -n ${AXOL_REQUIREMENT:-} ]]; then
+  "$UV" pip install --python .venv/bin/python "$AXOL_REQUIREMENT"
+fi
 
 PY=.venv/bin/python
 LIC=.venv/bin/reforge-license

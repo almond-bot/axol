@@ -298,3 +298,51 @@ class CatalogTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AxolRequirementTest(unittest.TestCase):
+    """Reforge's venv gets the almond-axol build this robot runs."""
+
+    def _requirement(self, direct_url: str | None, version: str = "0.2.55"):
+        dist = mock.Mock(version=version)
+        dist.read_text.return_value = direct_url
+        with mock.patch("importlib.metadata.distribution", return_value=dist):
+            return reforge.axol_requirement()
+
+    def test_git_install_pins_the_commit(self) -> None:
+        raw = (
+            '{"url": "https://github.com/almond-bot/axol", "vcs_info": '
+            '{"vcs": "git", "commit_id": "abc123", "requested_revision": "x"}}'
+        )
+        self.assertEqual(
+            self._requirement(raw),
+            "almond-axol[sim] @ git+https://github.com/almond-bot/axol@abc123",
+        )
+
+    def test_index_install_pins_the_version(self) -> None:
+        self.assertEqual(self._requirement(None), "almond-axol[sim]==0.2.55")
+
+    def test_dev_checkout_uses_its_path(self) -> None:
+        raw = '{"url": "file:///home/op/axol", "dir_info": {"editable": true}}'
+        self.assertEqual(
+            self._requirement(raw), "almond-axol[sim] @ file:///home/op/axol"
+        )
+
+    def test_unknown_metadata_installs_nothing(self) -> None:
+        self.assertIsNone(self._requirement("{not json"))
+
+    def test_env_carries_the_requirement(self) -> None:
+        env = reforge.script_env(
+            serial="HUB",
+            run_user="op",
+            interface_dir=Path("/x"),
+            base={},
+            requirement="almond-axol[sim]==0.2.55",
+        )
+        self.assertEqual(env["AXOL_REQUIREMENT"], "almond-axol[sim]==0.2.55")
+
+    def test_script_installs_it_over_the_pin(self) -> None:
+        text = reforge.SCRIPT.read_text()
+        pin = text.index("-e src/robot")
+        override = text.index('"$AXOL_REQUIREMENT"')
+        self.assertLess(pin, override)
