@@ -51,6 +51,12 @@ _READY_TIMEOUT_S = 60.0
 # last one repeats. The first leaves nvargus-daemon time to come back when
 # zed_x_daemon restarted it.
 _RESTART_BACKOFF_S = (2.0, 5.0, 15.0, 30.0)
+# How long to wait for the exit code of a relay whose pipe closed (s), and how
+# often to look. The kernel closes a dying process's pipes before the process
+# can be reaped, and a relay that crashed still has its threads, cameras and
+# GPU to give back, so the code reads None at first.
+_EXIT_CODE_WAIT_S = 30.0
+_EXIT_CODE_POLL_S = 0.02
 
 _REQUEST_TIMEOUT_S = 15.0
 # ``Future.cancel()`` cannot stop a function already running in an executor.
@@ -1772,8 +1778,25 @@ class VideoRelayProcess:
                 continue
             if self._shutdown_requested.is_set():
                 return
-            if not self._restart(proc.exitcode):
+            if not self._restart(self._exit_code(proc)):
                 return
+
+    def _exit_code(self, proc: Any) -> int | None:
+        """The exit code of a relay whose sentinel fired, once it can be read.
+
+        The sentinel is a pipe the relay holds open, and it closes before the
+        relay can be reaped. Reading ``exitcode`` right then gives None for a
+        relay that crashed, and None is not a reason to start a new one: the
+        cameras would stay off for the rest of the operation. None after the
+        wait means the code can't be known (or a stop came first).
+        """
+        deadline = time.monotonic() + _EXIT_CODE_WAIT_S
+        while True:
+            code = proc.exitcode
+            if code is not None or time.monotonic() >= deadline:
+                return code
+            if self._shutdown_requested.wait(_EXIT_CODE_POLL_S):
+                return proc.exitcode
 
     def _handle_status(self, msg: object) -> None:
         """One ``("camera", name, state, message)`` from the relay."""

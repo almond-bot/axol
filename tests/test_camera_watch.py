@@ -8,6 +8,10 @@ and a release can hang while the ZED SDK holds the camera.
 
 from __future__ import annotations
 
+import multiprocessing
+import multiprocessing.connection
+import os
+import signal
 import threading
 import time
 from typing import Any
@@ -471,6 +475,105 @@ def test_a_relay_stopped_on_purpose_is_not_restarted(exitcode: int | None) -> No
     relay = _relay(["overhead"])
     relay._spawn = lambda: pytest.fail("must not spawn")  # type: ignore[method-assign]
     assert relay._restart(exitcode) is False
+
+
+class _DyingProc(_Proc):
+    """A relay whose pipe closed: its exit code reads None for ``late`` reads.
+
+    A process's pipes close before it can be reaped, so the parent sees the
+    sentinel first. ``code`` None is an exit code that never comes.
+    """
+
+    def __init__(self, code: int | None, late: int = 3) -> None:
+        super().__init__(None)
+        self._code, self._late = code, late
+        self.reads = 0
+        self.sentinel, self._write = os.pipe()
+        os.close(self._write)  # the read end is ready from here on
+
+    @property
+    def exitcode(self) -> int | None:
+        self.reads += 1
+        return self._code if self.reads > self._late else None
+
+    @exitcode.setter
+    def exitcode(self, _value: int | None) -> None:
+        pass
+
+    def close(self) -> None:
+        os.close(self.sentinel)
+
+
+def _supervise(relay: video_proc.VideoRelayProcess, proc: _DyingProc) -> list:
+    """Run the supervisor on ``proc``; the exit codes it acted on."""
+    relay._proc, relay._status_conn = proc, None
+    acted: list[int | None] = []
+    relay._restart = lambda code: acted.append(code) or False  # type: ignore[method-assign]
+    thread = threading.Thread(target=relay._supervise)
+    thread.start()
+    thread.join(5.0)
+    try:
+        assert not thread.is_alive()
+    finally:
+        relay._shutdown_requested.set()
+        thread.join(5.0)
+        proc.close()
+    return acted
+
+
+def test_a_crashed_relay_is_restarted_when_its_exit_code_comes_late() -> None:
+    # A relay the camera libraries took down (SIGSEGV after a GPU fault): the
+    # supervisor acts on the crash, not on the None it reads first.
+    proc = _DyingProc(-signal.SIGSEGV)
+    assert _supervise(_relay(["overhead"]), proc) == [-signal.SIGSEGV]
+    assert proc.reads > 3
+
+
+def test_a_stopped_relay_is_not_taken_for_a_crash_when_its_exit_code_comes_late() -> (
+    None
+):
+    assert _supervise(_relay(["overhead"]), _DyingProc(-signal.SIGINT)) == [
+        -signal.SIGINT
+    ]
+
+
+def test_the_wait_for_an_exit_code_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(video_proc, "_EXIT_CODE_WAIT_S", 0.1)
+    started = time.monotonic()
+    assert _supervise(_relay(["overhead"]), _DyingProc(None)) == [None]
+    assert 0.1 * 0.9 <= time.monotonic() - started < 2.0
+
+
+def test_shutdown_ends_the_wait_for_an_exit_code() -> None:
+    relay = _relay(["overhead"])
+    proc = _DyingProc(None)
+    result: list[int | None] = []
+    thread = threading.Thread(target=lambda: result.append(relay._exit_code(proc)))
+    thread.start()
+    time.sleep(0.05)
+    relay._shutdown_requested.set()
+    thread.join(1.0)
+    proc.close()
+    assert result == [None]
+
+
+def test_a_real_crashed_process_gives_its_signal() -> None:
+    # The real thing: a child that dies of SIGSEGV with threads running. Its
+    # exit code is the signal however early the parent looks.
+    ctx = multiprocessing.get_context("spawn")
+    relay = _relay(["overhead"])
+    for _ in range(3):
+        proc = ctx.Process(target=_crash_with_threads, daemon=True)
+        proc.start()
+        multiprocessing.connection.wait([proc.sentinel])
+        assert relay._exit_code(proc) == -signal.SIGSEGV
+
+
+def _crash_with_threads() -> None:
+    for _ in range(40):
+        threading.Thread(target=time.sleep, args=(60,), daemon=True).start()
+    time.sleep(0.05)
+    os.kill(os.getpid(), signal.SIGSEGV)
 
 
 def test_a_recording_relay_is_not_restarted() -> None:
