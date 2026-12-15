@@ -30,6 +30,9 @@ The single idempotent provisioning path for the pieces ``uv tool install`` /
 * ``gyro.install``  — group access to the carrier board's BMI088 sampling
                       timer, Jelly heading hold's yaw reference (see
                       :mod:`almond_axol.robot.gyro`).
+* ``servo.gpu``     — the visual servo's own environment with PyTorch's CUDA
+                      build and SAM 3, on a Jetson Thor (see
+                      :mod:`almond_axol.cli.servo_gpu`).
 * ``rt.install``    — the ``axol-rt`` realtime core binary (Rust toolchain
                       via rustup if needed; sources fetched at the installed
                       package's ref for tool installs), required by hardware
@@ -126,7 +129,7 @@ from ..utils.host_update_lock import (
 from ..utils.state_files import privileged_service_active, spawned_by_serve
 from ..utils.sudo import prime_sudo, run_root
 from ..zed import calibration as zed_calibration
-from . import tracker_install, web_install
+from . import servo_gpu, tracker_install, web_install
 from .gst import build_zed as gst_build_zed
 from .gst import install as gst_install
 from .zed import depth_model as zed_depth_model
@@ -507,6 +510,11 @@ def _run_locked() -> None:
         # the first time, then a file check; without it the scene reports the
         # model isn't prepared.
         step("ZED neural depth model (zed.depth-model)", zed_depth_model.ensure)
+    # The visual servo's GPU environment on a Jetson Thor: PyTorch's CUDA
+    # build and SAM 3, apart from the tool env (serve keeps its CPU torch
+    # next to the ZED pipelines). Self-gates on JetPack 7; a quick check
+    # after the first build.
+    step("visual servo GPU environment (servo.gpu)", servo_gpu.run)
     # The required axol-rt hardware control core: rustup toolchain if needed,
     # then build from the in-repo crate (dev checkout) or from the sources
     # at the installed package's exact ref (tool installs). Like every other

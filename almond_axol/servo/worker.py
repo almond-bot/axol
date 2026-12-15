@@ -105,7 +105,13 @@ def _run(conn: Any, factory: Callable[[], Segmenter]) -> None:
 
 
 def _process_main(conn: Any, factory: Callable[[], Segmenter]) -> None:
-    """Process entry: lower priority, a named process, then the loop."""
+    """Process entry: the GPU environment when there is one (before
+    anything imports torch, see :mod:`.gpu_env`), lower priority, a named
+    process, then the loop."""
+    from . import gpu_env  # noqa: PLC0415
+
+    if gpu_env.activate():
+        _logger.info("servo: torch and SAM 3 from %s", gpu_env.site_packages())
     with contextlib.suppress(Exception):
         import ctypes  # noqa: PLC0415
 

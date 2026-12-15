@@ -43,7 +43,12 @@ class Segmenter(Protocol):
 
 
 def sam3_installed() -> bool:
-    """Whether the ``sam3`` extra (transformers with SAM 3) is installed."""
+    """Whether SAM 3 can run: the ``sam3`` extra (transformers) in this
+    environment, or the servo's GPU environment (:mod:`.gpu_env`)."""
+    from . import gpu_env  # noqa: PLC0415
+
+    if gpu_env.site_packages() is not None:
+        return True
     try:
         return importlib.util.find_spec("transformers") is not None
     except (ImportError, ValueError):
