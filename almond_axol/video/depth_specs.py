@@ -65,10 +65,11 @@ better ones (:func:`depth_modes`), and the fallback everywhere."""
 
 # On a Thor, the depth modes a camera asks for, best first. The relay opens
 # the camera with the first one that is prepared (:func:`pick_depth_mode`).
-# zedsrc computes a depth frame on its video thread, between two captures, so
-# a mode must finish within a frame: NEURAL_PLUS does (under 8 ms at SVGA,
-# under 17 ms at HD1200 on a Thor). NEURAL_MAX takes 66 ms at SVGA and 154 ms
-# at HD1200, which would stall the video, so no camera asks for it yet.
+# zedsrc computes a depth frame on its video thread, in the grab of the video
+# frame it belongs to, so that frame is late by the depth's time and a mode
+# must finish within a frame: NEURAL_PLUS does (under 8 ms at SVGA, under
+# 17 ms at HD1200 on a Thor). NEURAL_MAX takes 66 ms at SVGA and 154 ms at
+# HD1200, which would stall the video, so no camera asks for it yet.
 _THOR_HEAD_MODES = ("NEURAL_PLUS", SDK_DEPTH_MODE)
 _THOR_WRIST_MODES = ("NEURAL_PLUS", SDK_DEPTH_MODE)
 _HEAD_CAMERA = "ZED X Mini"

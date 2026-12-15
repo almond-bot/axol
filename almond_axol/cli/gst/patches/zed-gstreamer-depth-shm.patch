@@ -12,7 +12,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
  #include <cmath>
  #include <cstring>
  #include <sys/socket.h>
-@@ -66,6 +70,7 @@
+@@ -66,6 +70,7 @@ static void gst_zedsrc_finalize(GObject *object);
  
  static gboolean gst_zedsrc_start(GstBaseSrc *src);
  static gboolean gst_zedsrc_stop(GstBaseSrc *src);
@@ -20,7 +20,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
  static GstCaps *gst_zedsrc_get_caps(GstBaseSrc *src, GstCaps *filter);
  static gboolean gst_zedsrc_set_caps(GstBaseSrc *src, GstCaps *caps);
  static gboolean gst_zedsrc_negotiate(GstBaseSrc *src);
-@@ -321,6 +326,8 @@
+@@ -321,6 +326,8 @@ enum {
      PROP_SVO_REC_FILENAME,
      PROP_SVO_REC_COMPRESSION,
      PROP_IMU_SOCKET,
@@ -29,7 +29,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
      N_PROPERTIES
  };
  
-@@ -546,6 +553,10 @@
+@@ -546,6 +553,10 @@ typedef enum {
  
  // Axol IMU export
  #define DEFAULT_PROP_IMU_SOCKET ""
@@ -40,7 +40,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
  //////////////////////////////////////////////////////////////////////////////////////////////////////////////
  
  typedef enum {
-@@ -1746,6 +1757,19 @@
+@@ -1746,6 +1757,19 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
                              "Send every IMU sample to this Unix datagram socket (empty: off)",
                              DEFAULT_PROP_IMU_SOCKET,
                              (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
@@ -60,7 +60,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
  
      g_object_class_install_property(
          gobject_class, PROP_SVO_REAL_TIME,
-@@ -2021,6 +2045,22 @@
+@@ -2021,6 +2045,19 @@ static void gst_zedsrc_init(GstZedSrc *src) {
      src->imu_last_ts = 0;
      src->imu_pose_ready = FALSE;
      src->imu_pose_sent_ns = 0;
@@ -72,9 +72,6 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +    src->depth_map = NULL;
 +    src->depth_map_size = 0;
 +    src->depth_failed = FALSE;
-+    src->depth_pending = FALSE;
-+    src->depth_pending_cap = 0.0;
-+    src->depth_pending_ts = 0;
 +    src->depth_last = 0.0;
 +    src->depth_seq = 0;
 +    src->depth_k_ready = FALSE;
@@ -83,7 +80,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
      // <---- Parameters initialization
  
      src->stop_requested = FALSE;
-@@ -2381,6 +2421,13 @@
+@@ -2381,6 +2418,13 @@ void gst_zedsrc_set_property(GObject *object, guint property_id, const GValue *v
          str = g_value_get_string(value);
          g_string_assign(src->imu_socket, str ? str : "");
          break;
@@ -97,7 +94,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
      case PROP_SVO_REAL_TIME:
          src->svo_real_time = g_value_get_boolean(value);
          break;
-@@ -2738,6 +2785,12 @@
+@@ -2738,6 +2782,12 @@ void gst_zedsrc_get_property(GObject *object, guint property_id, GValue *value,
      case PROP_IMU_SOCKET:
          g_value_set_string(value, src->imu_socket ? src->imu_socket->str : "");
          break;
@@ -110,18 +107,18 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
      case PROP_SVO_REAL_TIME:
          g_value_set_boolean(value, src->svo_real_time);
          break;
-@@ -2859,6 +2912,10 @@
-     }
+@@ -2860,6 +2910,10 @@ void gst_zedsrc_finalize(GObject *object) {
      if (src->imu_socket) {
          g_string_free(src->imu_socket, TRUE);
-+    }
+     }
 +    gst_zedsrc_depth_release(src);
 +    if (src->depth_shm) {
 +        g_string_free(src->depth_shm, TRUE);
-     }
++    }
  
      G_OBJECT_CLASS(gst_zedsrc_parent_class)->finalize(object);
-@@ -3497,6 +3554,9 @@
+ }
+@@ -3497,6 +3551,9 @@ static gboolean gst_zedsrc_stop(GstBaseSrc *bsrc) {
      src->imu_pose_ready = FALSE;
      src->imu_pose_sent_ns = 0;
  
@@ -131,7 +128,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
      gst_zedsrc_reset(src);
  
      return TRUE;
-@@ -3813,6 +3873,259 @@
+@@ -3813,6 +3870,241 @@ static void gst_zedsrc_export_imu(GstZedSrc *src) {
  }
  // <---- Axol IMU export
  
@@ -143,11 +140,15 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +// shared-memory block the application created ("SDM1", layout below),
 +// together with the frame's exposure time on CLOCK_MONOTONIC.
 +//
-+// Video frames come first. Every frame is grabbed with depth off, except one
-+// due for depth: that frame is only read() before it goes downstream, and its
-+// depth is computed by grab() at the start of the next create(), in the time
-+// the source otherwise spends waiting for the next exposure. Nothing here can
-+// fail the pipeline: a block that can't be attached turns the export off.
++// Every frame is grabbed with depth off, except one due for depth: that frame
++// is grabbed with depth on and its depth map is written before it goes
++// downstream, so it is late by the depth's compute time. The depth has to
++// come from the frame's own grab(). A read() with a grab() for its depth
++// after the frame went downstream (which kept every video frame on time)
++// ends in CUDA error 700 inside the SDK, and takes the process's cameras
++// down, when another process loads the GPU (ZED SDK 5.6.1 on a Jetson Thor).
++// Nothing here can fail the pipeline: a block that can't be attached turns
++// the export off.
 +#define AXOL_SDM_MAGIC 0x314D4453u   // "SDM1"
 +#define AXOL_SDM_VERSION 1u
 +#define AXOL_SDM_HOLD_S 2.0   // a reader's demand lasts this long
@@ -172,7 +173,7 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +    guint64 seq_end;
 +    gdouble cap_ts;      // exposure, CLOCK_MONOTONIC seconds
 +    guint64 zed_ts_ns;   // the SDK's image timestamp
-+    gfloat compute_ms;   // grab() with depth plus both retrieves
++    gfloat compute_ms;   // both retrieves and the copy (not grab()'s depth)
 +    guint32 reserved[7];
 +};
 +#pragma pack(pop)
@@ -207,7 +208,6 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +    delete static_cast<sl::Mat *>(src->depth_img);
 +    src->depth_mat = NULL;
 +    src->depth_img = NULL;
-+    src->depth_pending = FALSE;
 +    src->depth_last = 0.0;
 +    src->depth_k_ready = FALSE;
 +}
@@ -257,9 +257,9 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +    return TRUE;
 +}
 +
-+// Whether the frame about to be read should get depth: a reader wants it and
-+// the previous depth frame was picked at least a period ago. Both times are
-+// taken here, before read() waits for the exposure, so they are a whole
++// Whether the frame about to be grabbed should get depth: a reader wants it
++// and the previous depth frame was picked at least a period ago. Both times
++// are taken here, before grab() waits for the exposure, so they are a whole
 +// number of frames apart.
 +static gboolean gst_zedsrc_depth_due(GstZedSrc *src) {
 +    if (!gst_zedsrc_depth_attach(src)) {
@@ -284,45 +284,23 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +    return TRUE;
 +}
 +
-+// The frame just read() gets its depth at the start of the next create().
-+static void gst_zedsrc_depth_mark(GstZedSrc *src) {
++// Publish the depth of the frame grab() just returned (grabbed with depth on).
++static void gst_zedsrc_depth_export(GstZedSrc *src) {
++    if (!src->depth_map) {
++        return;
++    }
 +    sl::Timestamp now_ts = src->zed.getTimestamp(sl::TIME_REFERENCE::CURRENT);
 +    sl::Timestamp exp_ts = src->zed.getTimestamp(sl::TIME_REFERENCE::IMAGE);
-+    const gdouble now = axol_mono_s();
++    const gdouble t0 = axol_mono_s();
 +    gdouble age = 0.0;
 +    if (now_ts.getNanoseconds() > exp_ts.getNanoseconds()) {
 +        age = (gdouble) (now_ts.getNanoseconds() - exp_ts.getNanoseconds()) * 1e-9;
 +    }
-+    src->depth_pending = TRUE;
-+    src->depth_pending_cap = now - age;
-+    src->depth_pending_ts = exp_ts.getNanoseconds();
-+}
-+
-+// Compute and publish the depth of the frame read() last, if it is pending.
-+static void gst_zedsrc_depth_export(GstZedSrc *src) {
-+    if (!src->depth_pending || !src->depth_map) {
-+        src->depth_pending = FALSE;
-+        return;
-+    }
-+    src->depth_pending = FALSE;
++    const gdouble cap_ts = t0 - age;
 +    AxolSdmHeader *hdr = reinterpret_cast<AxolSdmHeader *>(src->depth_map);
 +    const guint32 w = hdr->width;
 +    const guint32 h = hdr->height;
-+    const gdouble t0 = axol_mono_s();
 +
-+    sl::RuntimeParameters rt;
-+    rt.enable_depth = true;
-+    rt.confidence_threshold = src->confidence_threshold;
-+    rt.texture_confidence_threshold = src->texture_confidence_threshold;
-+    rt.measure3D_reference_frame =
-+        static_cast<sl::REFERENCE_FRAME>(src->measure3D_reference_frame);
-+    rt.enable_fill_mode = src->fill_mode;
-+    rt.remove_saturated_areas = src->remove_saturated_areas == TRUE;
-+    sl::ERROR_CODE err = src->zed.grab(rt);
-+    if (err > sl::ERROR_CODE::SUCCESS) {
-+        GST_WARNING_OBJECT(src, "depth grab() failed: %s", sl::toString(err).c_str());
-+        return;
-+    }
 +    if (!src->depth_mat) {
 +        src->depth_mat = new sl::Mat();
 +        src->depth_img = new sl::Mat();
@@ -330,7 +308,8 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +    sl::Mat *depth = static_cast<sl::Mat *>(src->depth_mat);
 +    sl::Mat *img = static_cast<sl::Mat *>(src->depth_img);
 +    sl::Resolution size(w, h);
-+    err = src->zed.retrieveMeasure(*depth, sl::MEASURE::DEPTH, sl::MEM::CPU, size);
++    sl::ERROR_CODE err =
++        src->zed.retrieveMeasure(*depth, sl::MEASURE::DEPTH, sl::MEM::CPU, size);
 +    if (err == sl::ERROR_CODE::SUCCESS) {
 +        err = src->zed.retrieveImage(*img, sl::VIEW::LEFT, sl::MEM::CPU, size);
 +    }
@@ -377,8 +356,8 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
 +            rrow[3 * x + 2] = irow[4 * x + 0];
 +        }
 +    }
-+    slot->cap_ts = src->depth_pending_cap;
-+    slot->zed_ts_ns = src->depth_pending_ts;
++    slot->cap_ts = cap_ts;
++    slot->zed_ts_ns = exp_ts.getNanoseconds();
 +    slot->compute_ms = (gfloat) ((axol_mono_s() - t0) * 1e3);
 +    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 +    __atomic_store_n(&slot->seq_end, seq, __ATOMIC_RELEASE);
@@ -391,37 +370,34 @@ diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
  static void gst_zedsrc_attach_metadata(GstZedSrc *src, GstBuffer *buf, GstClockTime clock_time,
                                         guint64 frame_age_ns) {
      ZedInfo info;
-@@ -4409,7 +4722,15 @@
+@@ -4409,6 +4701,13 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
          return GST_FLOW_ERROR;
      }
  
--    ret = src->zed.grab(zedRtParams);
 +    // Axol depth export: depth only on the frames gst_zedsrc_depth_due
-+    // picks, computed after they went downstream.
-+    gboolean depth_read = FALSE;
++    // picks, computed by their own grab().
++    gboolean depth_frame = FALSE;
 +    if (gst_zedsrc_depth_export_on(src)) {
-+        zedRtParams.enable_depth = false;
-+        gst_zedsrc_depth_export(src);
-+        depth_read = gst_zedsrc_depth_due(src);
++        depth_frame = gst_zedsrc_depth_due(src);
++        zedRtParams.enable_depth = depth_frame == TRUE;
 +    }
-+    ret = depth_read ? src->zed.read() : src->zed.grab(zedRtParams);
+     ret = src->zed.grab(zedRtParams);
      if (ret == sl::ERROR_CODE::END_OF_SVOFILE_REACHED) {
          GST_INFO_OBJECT(src, "End of SVO file");
-         cuCtxPopCurrent_v2(NULL);
-@@ -4418,6 +4739,9 @@
-         GST_ERROR_OBJECT(src, "grab() failed: %s", sl::toString(ret).c_str());
+@@ -4419,6 +4718,9 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
          cuCtxPopCurrent_v2(NULL);
          return GST_FLOW_ERROR;
-+    }
-+    if (depth_read) {
-+        gst_zedsrc_depth_mark(src);
      }
++    if (depth_frame) {
++        gst_zedsrc_depth_export(src);
++    }
  
      // Get clock for timestamp
+     guint64 frame_age_ns = 0;  // now - exposure (ZED clock), co-sampled below
 diff --git a/gst-zed-src/gstzedsrc.h b/gst-zed-src/gstzedsrc.h
 --- a/gst-zed-src/gstzedsrc.h
 +++ b/gst-zed-src/gstzedsrc.h
-@@ -195,6 +195,22 @@
+@@ -195,6 +195,19 @@ struct _GstZedSrc {
      gfloat imu_pose[7];   // IMU in the left camera frame: metres, quaternion x y z w
      guint64 imu_pose_sent_ns;
  
@@ -432,9 +408,6 @@ diff --git a/gst-zed-src/gstzedsrc.h b/gst-zed-src/gstzedsrc.h
 +    guint8 *depth_map;
 +    gsize depth_map_size;
 +    gboolean depth_failed;
-+    gboolean depth_pending;      // the frame read() last still needs its depth
-+    gdouble depth_pending_cap;   // its exposure, CLOCK_MONOTONIC seconds
-+    guint64 depth_pending_ts;    // its SDK timestamp (ns)
 +    gdouble depth_last;          // CLOCK_MONOTONIC seconds of the last depth frame
 +    guint64 depth_seq;
 +    gboolean depth_k_ready;
