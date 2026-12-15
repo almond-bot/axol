@@ -50,6 +50,7 @@ MODEL = "claude-opus-5-5"
 EFFORT = "high"
 # The models the operator can choose, best first, and their names on the page.
 MODELS: tuple[tuple[str, str], ...] = (
+    ("claude-fable-5-2", "Fable 5.2"),
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-sonnet-5-5", "Sonnet 5.5"),
     ("claude-haiku-5-5", "Haiku 5.5"),
@@ -295,7 +296,10 @@ class AgentSettings:
         now = self.get()
         if model is not None:
             if model not in dict(MODELS):
-                raise ValueError("Choose Opus 5.5, Sonnet 5.5 or Haiku 5.5.")
+                names = [label for _, label in MODELS]
+                raise ValueError(
+                    f"Choose {', '.join(names[:-1])} or {names[-1]}."
+                )
             now["model"] = model
         if effort is not None:
             if effort not in EFFORTS:

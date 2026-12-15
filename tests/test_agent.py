@@ -1164,7 +1164,7 @@ def test_the_model_and_effort_are_saved_and_checked(tmp_path: Path) -> None:
     (tmp_path / "agent-settings.json").write_text('{"model": "x", "effort": 3}')
     assert settings.get() == {"model": "claude-opus-5-5", "effort": "high"}
     labels = [m["label"] for m in AgentSettings.choices()["models"]]
-    assert labels == ["Opus 5.5", "Sonnet 5.5", "Haiku 5.5"]
+    assert labels == ["Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5"]
 
 
 def test_a_new_model_applies_from_the_next_message_in_the_same_chat(
