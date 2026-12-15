@@ -297,7 +297,7 @@ function CamerasTab({
       <div className="flex items-center gap-2 text-white/45">
         <span className="min-w-0 flex-1">
           {running
-            ? "Teleop is using the cameras. Turn off Motors to choose a different camera."
+            ? "Teleop is using the cameras. Stop Teleop in the status menu to choose a different camera."
             : looking || !found
               ? "Looking for cameras…"
               : found.error

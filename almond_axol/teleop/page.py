@@ -60,6 +60,9 @@ HEADSET_DRIVING = (
 )
 ARMS_RESETTING = "The arms are moving to rest. Wait for them to stop."
 ARMS_LIMP = "The arms are limp after a contact. Press Go to rest to continue."
+MOTORS_OFF = "The motors are off. Turn on Motors to move the arms."
+# How long the Motors switch waits for the arms to reach rest (s).
+MOTORS_TIMEOUT_S = 120.0
 
 # A planned move meant to touch something (the slow last centimetres of a
 # pick or a place) ends at the touch on its own; the arms go limp only past
@@ -320,6 +323,8 @@ class TeleopArbiter:
         self._limp: str | None = None
         # The arms are limp after a page or agent move.
         self._limp_from_page = False
+        # The session's Motors switch (VRTeleop), when it has one.
+        self._motors: Any = None
 
     # -- wiring ---------------------------------------------------------------
 
@@ -329,6 +334,35 @@ class TeleopArbiter:
         self._server = server
         if core is not None:
             core.handover = self
+
+    def bind_motors(self, motors: Any) -> None:
+        """Attach the session's Motors switch (``VRTeleop``: ``motors_state``,
+        ``request_motors``)."""
+        self._motors = motors
+
+    def motors_state(self) -> dict[str, Any]:
+        """The arm motors: ``on``, ``changing``, ``error``, ``switchable``."""
+        motors = self._motors
+        if motors is None:
+            return {"on": True, "changing": None, "error": None, "switchable": False}
+        return dict(motors.motors_state())
+
+    def set_motors(self, on: bool, timeout: float = MOTORS_TIMEOUT_S) -> dict[str, Any]:
+        """Turn the arm motors on (the arms then go to rest) or off (after
+        going to rest). Blocks until done or ``timeout``; returns
+        :meth:`motors_state`."""
+        motors = self._motors
+        if motors is None:
+            from ..jog.controller import JogError
+
+            raise JogError("This session's motors can't be switched.")
+        if not on:
+            self.cancel()
+        return dict(motors.request_motors(bool(on), timeout))
+
+    def _motors_off(self) -> bool:
+        motors = self._motors
+        return motors is not None and not motors.motors_state().get("on", True)
 
     @property
     def jelly(self) -> Any | None:
@@ -437,6 +471,8 @@ class TeleopArbiter:
 
     def _arms_blocker(self) -> str | None:
         """Why the page can't move the arms now, or None."""
+        if self._motors_off():
+            return MOTORS_OFF
         core = self._core
         if core is None:
             return None
@@ -763,6 +799,10 @@ class TeleopArbiter:
         plays the headset's guarded return to rest, as its reset button
         does.
         """
+        if self._motors_off():
+            from ..jog.controller import JogError
+
+            raise JogError(MOTORS_OFF)
         core = self._core
         if core is not None and core.ik_paused:
             if not self._limp_from_page:
@@ -806,4 +846,5 @@ class TeleopArbiter:
         headset = self.headset_state()
         state["owner"] = headset["owner"]
         state["headset"] = headset
+        state["motors"] = self.motors_state()
         return state

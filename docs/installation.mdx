@@ -45,7 +45,7 @@ The command:
 - Installs the camera streaming software, `adb`, and Lighthouse tracking for [Mantis](/mantis/tracking) (see [`axol provision`](/cli/provision)). Steps that need the ZED SDK are skipped when it is not installed.
 - Upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)), then an outdated ZED SDK (see [`zed.sdk`](/cli/zed-sdk)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
 - On a Jetson, tunes the system for real-time robot control (see [`jetson.setup`](/cli/jetson-setup)). The tuning is applied again at every boot.
-- Starts a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). It serves the Teleop page at `https://<host-ip>:8001`. The service also keeps Axol connected. The motors stay off until you turn on **Motors** on the page.
+- Starts a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). It serves the Teleop page at `https://<host-ip>:8001`. The service also starts Teleop, with the arm motors off. They stay off until you turn on **Motors** on the page.
 
 If an optional step fails, such as Lighthouse tracking, the install finishes with a warning that names it. Axol works without it. Fix the problem and run the install command again to add it. If a required step fails, the install stops with an error that names the step. Fix the problem and run the install command again.
 
@@ -65,7 +65,7 @@ The service runs as root, but everything it writes in that folder stays readable
 
 Axol updates to each new [release on GitHub](https://github.com/almond-bot/axol/releases). When a new release is out, the **System** tab of **Settings** on the Teleop page shows its version.
 
-- Press **Update** to install it. The arms move to rest, Teleop stops, and the service restarts on the new release. Then turn on **Motors** to drive. See [Update the software](/guides/control-panel#update-the-software).
+- Press **Update** to install it. The arms move to rest, Teleop stops, and the service restarts on the new release. Teleop starts again with the arm motors off. Turn on **Motors** to drive. See [Update the software](/guides/control-panel#update-the-software).
 - Axol never updates until you press **Update**.
 - Running the install command again also updates to the latest release.
 - If the Host Computer has no internet access, install each release from its offline bundle. See [Offline updates](/offline-updates).

@@ -285,7 +285,7 @@ _EPOCH_AT = 4
 _FLAGS_AT = 8
 _VERSION_AT = 20
 
-# No depth camera is streaming. The page says to turn on Motors while Teleop
+# No depth camera is streaming. The page says to start Teleop while Teleop
 # is off, and shows this once Teleop runs.
 OFF_MESSAGE = "The scene needs a camera with depth, such as the ZED X Mini head camera."
 NO_ENGINE_MESSAGE = "The scene engine isn't installed. Update Axol."
@@ -293,7 +293,7 @@ PAUSED_MESSAGE = "Scene paused."
 # Why an arm move can't be planned on the scene now (SceneHub.planning_problem).
 SCENE_NOT_LIVE = (
     "The 3D scene isn't up to date, so a move can't keep clear of what is "
-    "around the robot. Ask the operator to turn on Motors and show the 3D "
+    "around the robot. Ask the operator to start Teleop and show the 3D "
     "scene, then look again."
 )
 HEAD_CAMERA_DOWN = (

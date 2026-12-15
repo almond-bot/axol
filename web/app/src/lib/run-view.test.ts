@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import { runView, teleopSession } from "./run-view"
-import type { KeepReadyStatus, SessionInfo } from "./supervisor"
+import type { KeepReadyStatus, MotorsState, SessionInfo } from "./supervisor"
 
 const session = (patch: Partial<SessionInfo> = {}): SessionInfo => ({
   id: "s1",
@@ -21,6 +21,18 @@ const keeper = (patch: Partial<KeepReadyStatus> = {}): KeepReadyStatus => ({
   message: null,
   ...patch,
 })
+
+const motors = (patch: Partial<MotorsState> = {}): MotorsState => ({
+  on: false,
+  changing: null,
+  error: null,
+  switchable: true,
+  ...patch,
+})
+
+/** The service's Teleop: started with the arm motors off. */
+const idleTeleop = (patch: Partial<SessionInfo> = {}) =>
+  session({ args: { sim: false, "teleop.start_motors": false }, ...patch })
 
 const view = (patch: Partial<Parameters<typeof runView>[0]> = {}) =>
   runView({
@@ -57,9 +69,10 @@ describe("runView", () => {
     expect(view({ session: session(), solverReady: false })).toMatchObject({
       tone: "busy",
       label: "Starting",
-      // The switch is on, and turning it off stops the start.
+      // The switch shows the motors coming on and waits. Stop Teleop stops the start.
       motorsOn: true,
-      canSwitchMotors: true,
+      canSwitchMotors: false,
+      canStopTeleop: true,
     })
     const step = (current: number, args = {}) =>
       view({
@@ -170,6 +183,120 @@ describe("runView", () => {
       label: "Offline",
       motorsOn: false,
       canSwitchMotors: false,
+    })
+  })
+})
+
+describe("runView with Teleop running and the arm motors off", () => {
+  it("says the motors are off and lets the switch turn them on", () => {
+    expect(view({ session: idleTeleop(), motors: motors() })).toMatchObject({
+      tone: "idle",
+      label: "Motors off",
+      detail: "Turn on Motors to move the arms.",
+      motorsOn: false,
+      canSwitchMotors: true,
+      motorsInTeleop: true,
+      canStopTeleop: true,
+      canStartTeleop: false,
+    })
+  })
+
+  it("is ready with the motors on", () => {
+    expect(view({ session: idleTeleop(), motors: motors({ on: true }) })).toMatchObject({
+      tone: "ready",
+      label: "Ready",
+      detail: null,
+      motorsOn: true,
+      motorsInTeleop: true,
+    })
+  })
+
+  it("holds the switch while the arms move to rest", () => {
+    const on = view({ session: idleTeleop(), motors: motors({ changing: "on" }) })
+    expect(on).toMatchObject({
+      tone: "busy",
+      label: "Moving to rest",
+      detail: "The motors are on. The arms are moving to rest.",
+      motorsOn: true,
+      canSwitchMotors: false,
+    })
+    const off = view({ session: idleTeleop(), motors: motors({ on: true, changing: "off" }) })
+    expect(off).toMatchObject({
+      label: "Moving to rest",
+      detail: "The arms are moving to rest. Then the motors turn off.",
+      motorsOn: false,
+      canSwitchMotors: false,
+    })
+  })
+
+  it("shows why a switch did not happen", () => {
+    const held = "The arms stopped before they reached rest, so the motors stayed on."
+    expect(
+      view({ session: idleTeleop(), motors: motors({ on: true, error: held }) })
+    ).toMatchObject({ tone: "warn", label: "Ready", detail: held, motorsOn: true })
+    const far = "The left elbow is too far from zero."
+    expect(view({ session: idleTeleop(), motors: motors({ error: far }) })).toMatchObject({
+      tone: "warn",
+      label: "Motors off",
+      detail: far,
+      motorsOn: false,
+    })
+  })
+
+  it("is starting, with the switch off, until the session reports its motors", () => {
+    expect(view({ session: idleTeleop(), motors: null })).toMatchObject({
+      tone: "busy",
+      label: "Starting",
+      motorsOn: false,
+      canSwitchMotors: false,
+      canStopTeleop: true,
+    })
+    expect(view({ session: idleTeleop({ status: "starting" }), motors: motors() })).toMatchObject({
+      label: "Starting",
+      motorsOn: false,
+      canSwitchMotors: false,
+    })
+  })
+
+  it("starts and stops runs with the switch on a host that can't switch the motors", () => {
+    expect(
+      view({ session: session(), motors: motors({ on: true, switchable: false }) })
+    ).toMatchObject({
+      label: "Ready",
+      motorsOn: true,
+      canSwitchMotors: true,
+      motorsInTeleop: false,
+    })
+  })
+})
+
+describe("runView with Teleop stopped", () => {
+  it("offers Start Teleop after an operator stopped it", () => {
+    expect(
+      view({
+        keepReady: keeper({
+          state: "paused",
+          message: "Teleop is stopped. Press Start Teleop to start it again.",
+        }),
+      })
+    ).toMatchObject({
+      tone: "idle",
+      label: "Stopped",
+      detail: "Teleop is stopped. Press Start Teleop to start it again.",
+      motorsOn: false,
+      canSwitchMotors: true,
+      canStartTeleop: true,
+      canStopTeleop: false,
+    })
+  })
+
+  it("is starting while the robot computer brings Teleop up", () => {
+    expect(view({ keepReady: keeper({ state: "starting" }) })).toMatchObject({
+      tone: "busy",
+      label: "Starting",
+      detail: "Teleop is starting.",
+      canSwitchMotors: false,
+      canStartTeleop: false,
     })
   })
 })

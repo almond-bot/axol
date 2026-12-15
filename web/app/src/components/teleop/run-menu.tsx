@@ -1,11 +1,11 @@
 /**
- * The run, first on Teleop's toolbar. The **Motors** switch turns the robot's
- * motors on and starts Teleop, and off again. Next to it, one word says where
- * Teleop is (Ready, Starting, Waiting, Connected), with a menu that explains
- * it.
+ * The run, first on Teleop's toolbar. The **Motors** switch turns the arm
+ * motors on (the arms go to rest) and off (after going to rest). Next to it,
+ * one word says where Teleop is (Ready, Motors off, Starting, Waiting), with a
+ * menu that explains it and stops or starts Teleop.
  */
 import { useState } from "react"
-import { Loader2, RefreshCw } from "lucide-react"
+import { Loader2, Play, RefreshCw, Square } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { OverlayPopover } from "@/components/teleop/overlay"
@@ -26,6 +26,8 @@ export function RunMenu({
   pending,
   locked,
   onMotors,
+  onStopTeleop,
+  onStartTeleop,
   onRecheck,
 }: {
   view: RunView
@@ -36,6 +38,8 @@ export function RunMenu({
   /** The robot is locked until the motors read off. */
   locked: boolean
   onMotors: (on: boolean) => void
+  onStopTeleop: () => void
+  onStartTeleop: () => void
   onRecheck: () => void
 }) {
   const [open, setOpen] = useState(false)
@@ -44,7 +48,11 @@ export function RunMenu({
   return (
     <>
       <label
-        title={motorsOn ? "Turn the motors off" : "Turn the motors on"}
+        title={
+          motorsOn
+            ? "Move the arms to rest, then turn the motors off"
+            : "Turn the motors on and move the arms to rest"
+        }
         className={cn(
           "flex h-8 items-center gap-2 rounded-md border bg-black/65 pr-1.5 pl-2.5 text-xs backdrop-blur transition-colors",
           motorsOn ? "border-[#eff483]/50 text-[#eff483]" : "border-white/15 text-white/80"
@@ -79,6 +87,38 @@ export function RunMenu({
               "Axol is ready. The arms hold their pose until you move them. The lift and base move only while you hold their controls."}
           </p>
         </div>
+
+        {view.canStopTeleop && (
+          <div className="flex flex-col gap-1.5 border-t border-white/10 pt-2">
+            <p className="leading-relaxed text-white/60">
+              Stop Teleop to use the robot or the cameras from a terminal.
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setOpen(false)
+                onStopTeleop()
+              }}
+            >
+              <Square /> Stop Teleop
+            </Button>
+          </div>
+        )}
+        {view.canStartTeleop && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => {
+              setOpen(false)
+              onStartTeleop()
+            }}
+          >
+            <Play /> Start Teleop
+          </Button>
+        )}
 
         {locked && (
           <Button variant="outline" size="sm" disabled={busy} onClick={onRecheck}>

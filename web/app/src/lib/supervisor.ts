@@ -1387,15 +1387,28 @@ export interface PolicyState {
 }
 
 /**
- * How the robot computer keeps Axol and Jelly connected with no page open.
- * It never turns the motors on: that is the page's Motors switch.
+ * How the robot computer keeps Teleop running with no page open: the
+ * cameras, the 3D scene and the IK solver, with the arm motors off. It never
+ * turns the arm motors on: that is the page's Motors switch.
  */
 export interface KeepReadyStatus {
-  /** The robot computer connects the robot by itself (the installed service does). */
+  /** The robot computer starts Teleop by itself (the installed service does). */
   enabled: boolean
-  state: "off" | "waiting" | "connecting" | "ready"
-  /** Why the robot isn't connected yet, for the operator. */
+  /** `paused`: an operator stopped Teleop, and it stays stopped until started. */
+  state: "off" | "paused" | "waiting" | "connecting" | "starting" | "ready"
+  /** Why Teleop isn't running yet, for the operator. */
   message: string | null
+}
+
+/** The running Teleop's arm motors. */
+export interface MotorsState {
+  on: boolean
+  /** A switch on its way: the arms move to rest first. */
+  changing: "on" | "off" | null
+  /** Why the last switch did not happen. */
+  error: string | null
+  /** Teleop can turn the motors off and keep running (on the robot, not in the simulator). */
+  switchable: boolean
 }
 
 export interface OpStatus {
@@ -1410,6 +1423,8 @@ export interface OpStatus {
   lockout?: boolean
   /** Absent on a host that predates it. */
   keepReady?: KeepReadyStatus
+  /** The running Teleop's arm motors; null while no Teleop runs. */
+  motors?: MotorsState | null
 }
 
 export async function fetchOpStatus(): Promise<OpStatus> {
@@ -1433,6 +1448,21 @@ export async function startOperation(
       body: JSON.stringify({ op, args, cameras: cameras ?? null, ...(prepare ? { prepare } : {}) }),
     })
   )
+}
+
+/**
+ * Turn the running Teleop's arm motors on (the arms then move to rest) or
+ * off (after the arms move to rest). Teleop keeps running.
+ */
+export async function setTeleopMotors(on: boolean): Promise<MotorsState> {
+  const answer = await json<{ motors: MotorsState }>(
+    await fetch(apiUrl("/api/teleop/motors"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ on }),
+    })
+  )
+  return answer.motors
 }
 
 /** What a teleop Stop does with the arms: park them, or leave them holding. */

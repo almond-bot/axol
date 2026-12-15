@@ -29,7 +29,7 @@ flowchart LR
 - Connect at least one of the ZED cameras the policy was trained on, and have their serial numbers ready. See the [Data Collection](/operations/data-collection#before-you-start) tip for how to list them.
 - Have a trained checkpoint and its policy type (`act`, `smolvla`, `pi0` and so on). The checkpoint can be a local path or a HuggingFace repo.
 - Use the **same** cameras, camera resolution, stereo setting and recording rate the policy was trained on.
-- Turn off **Motors** on the [Teleop page](/guides/control-panel#motors) before you start.
+- Before you start, press **Stop Teleop** in the status menu of the [Teleop page](/guides/control-panel#stop-teleop).
 - For GPU inference on the Host Computer, you need a PyTorch build with CUDA. Otherwise, use a remote server (below) or pass `--device cpu`.
 
 <Warning>

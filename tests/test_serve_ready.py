@@ -1,4 +1,5 @@
-"""The keep-ready supervisor: it connects the hardware and never starts Teleop."""
+"""The keep-ready supervisor: it keeps Teleop running with the arm motors off,
+and stands aside when something else needs the robot."""
 
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ class _World:
     def __init__(self) -> None:
         self.now = 0.0
         self.running = False
+        self.phase: str | None = None
         self.session = False
         self.updating = False
         self.lockout = False
@@ -51,6 +53,7 @@ class _World:
         # The reason each step fails with, or None when it works.
         self.discover_reason: str | None = None
         self.connect_reason: str | None = None
+        self.start_reason: str | None = None
         self.jelly_error: Exception | None = None
         self.calls: list[str] = []
         # Runs between the keeper's steps, as another request would.
@@ -74,9 +77,23 @@ class _World:
         if self.jelly_error is not None:
             raise self.jelly_error
 
+    async def start_teleop(self) -> str | None:
+        self.calls.append("start_teleop")
+        if self.start_reason is not None:
+            return self.start_reason
+        self.running = True
+        self.phase = "ready"
+        return None
+
+    def end_run(self) -> None:
+        """The operation ends (a Stop, an error, motor power lost)."""
+        self.running = False
+        self.phase = None
+
     def hooks(self) -> ReadyHooks:
         return ReadyHooks(
             operation_running=lambda: self.running or self.lockout,
+            teleop_phase=lambda: self.phase,  # type: ignore[arg-type,return-value]
             session_active=lambda: self.session,
             updating=lambda: self.updating,
             lockout=lambda: self.lockout,
@@ -84,45 +101,52 @@ class _World:
             discover=self.discover,
             connect_robot=self.connect_robot,
             connect_jelly=self.connect_jelly,
+            start_teleop=self.start_teleop,
         )
 
     def keeper(self, *, enabled: bool = True) -> ReadyKeeper:
         return ReadyKeeper(self.hooks(), enabled=enabled, clock=self.clock)
 
 
-_CONNECT = ["discover", "connect_robot", "connect_jelly"]
+_FULL_BRING_UP = ["discover", "connect_robot", "connect_jelly", "start_teleop"]
+
+
+def _status(state: str, message: str | None = None, enabled: bool = True) -> dict:
+    return {"enabled": enabled, "state": state, "message": message}
+
+
+async def _tick_until_start(world: _World, keeper: ReadyKeeper) -> float:
+    """Tick a second at a time until Teleop starts; how long that took."""
+    started = world.calls.count("start_teleop")
+    waited = 0.0
+    for _ in range(200):
+        await keeper.tick()
+        if world.calls.count("start_teleop") > started:
+            return waited
+        world.now += 1.0
+        waited += 1.0
+    raise AssertionError("Teleop never started")
 
 
 class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
-    async def test_connects_the_hardware_when_nothing_blocks_it(self) -> None:
+    async def test_starts_teleop_when_nothing_blocks_it(self) -> None:
         world = _World()
         keeper = world.keeper()
-        self.assertEqual(keeper.status()["state"], "connecting")
+        self.assertEqual(keeper.status(), _status("starting"))
 
         await keeper.tick()
 
-        self.assertEqual(world.calls, _CONNECT)
-        self.assertEqual(
-            keeper.status(), {"enabled": True, "state": "ready", "message": None}
-        )
+        self.assertEqual(world.calls, _FULL_BRING_UP)
+        self.assertEqual(keeper.status(), _status("ready"))
 
-    def test_the_keeper_has_no_way_to_start_an_operation(self) -> None:
-        # The motors come on from the page's Motors switch, never from here.
+    def test_teleop_starts_on_the_robot_with_the_arm_motors_off(self) -> None:
+        self.assertEqual(
+            ready.TELEOP_ARGS, {"sim": False, "teleop.start_motors": False}
+        )
         names = {field.name for field in dataclasses.fields(ReadyHooks)}
-
-        self.assertEqual(
-            names,
-            {
-                "operation_running",
-                "session_active",
-                "updating",
-                "lockout",
-                "hardware_profile",
-                "discover",
-                "connect_robot",
-                "connect_jelly",
-            },
-        )
+        # The keeper starts Teleop and never stops it: other actions do that.
+        self.assertIn("start_teleop", names)
+        self.assertNotIn("stop", names)
 
     async def test_a_disabled_keeper_never_touches_the_hardware(self) -> None:
         world = _World()
@@ -133,11 +157,9 @@ class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(world.calls, [])
         self.assertIsNone(keeper._task)
-        self.assertEqual(
-            keeper.status(), {"enabled": False, "state": "off", "message": None}
-        )
+        self.assertEqual(keeper.status(), _status("off", enabled=False))
 
-    async def test_does_nothing_while_an_operation_runs(self) -> None:
+    async def test_does_nothing_while_another_operation_runs(self) -> None:
         world = _World()
         world.running = True
         keeper = world.keeper()
@@ -145,36 +167,19 @@ class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
         await keeper.tick()
 
         self.assertEqual(world.calls, [])
-        # The operation has the hardware, so it was connected.
-        self.assertEqual(keeper.status()["state"], "ready")
+        self.assertEqual(keeper.status(), _status("waiting", ready.MSG_OTHER_OPERATION))
 
-    async def test_checks_again_only_after_a_while(self) -> None:
+    async def test_reports_a_teleop_that_is_starting_or_stopping(self) -> None:
         world = _World()
-        keeper = world.keeper()
-        await keeper.tick()
-        world.calls.clear()
-
-        world.now = ready.CHECK_S - 0.1
-        await keeper.tick()
-        self.assertEqual(world.calls, [])
-
-        world.now = ready.CHECK_S
-        await keeper.tick()
-        self.assertEqual(world.calls, _CONNECT)
-
-    async def test_connects_again_as_soon_as_an_operation_ends(self) -> None:
-        world = _World()
-        keeper = world.keeper()
-        await keeper.tick()
-        world.calls.clear()
-
         world.running = True
-        await keeper.tick()
-        world.running = False
-        # No waiting out the check interval: the run just handed the links back.
+        world.phase = "starting"
+        keeper = world.keeper()
+
         await keeper.tick()
 
-        self.assertEqual(world.calls, _CONNECT)
+        self.assertEqual(keeper.status(), _status("starting"))
+        world.phase = "stopping"
+        self.assertEqual(keeper.status(), _status("waiting", ready.MSG_STOPPING))
 
     async def test_skips_while_something_else_owns_the_hardware(self) -> None:
         cases = (
@@ -191,14 +196,11 @@ class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
                 await keeper.tick()
 
                 self.assertEqual(world.calls, [])
-                self.assertEqual(
-                    keeper.status(),
-                    {"enabled": True, "state": "waiting", "message": message},
-                )
+                self.assertEqual(keeper.status(), _status("waiting", message))
 
                 setattr(world, attribute, False)
                 await keeper.tick()
-                self.assertEqual(world.calls, _CONNECT)
+                self.assertEqual(world.calls, _FULL_BRING_UP)
 
     async def test_skips_while_mantis_is_the_active_device(self) -> None:
         world = _World()
@@ -210,62 +212,147 @@ class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(world.calls, [])
         self.assertEqual(keeper.status()["message"], ready.MSG_MANTIS)
 
+    async def test_a_pause_keeps_teleop_stopped_until_resumed(self) -> None:
+        world = _World()
+        keeper = world.keeper()
+        await keeper.tick()
+        world.calls.clear()
+
+        # An operator's Stop Teleop: while the run winds down, it reports live.
+        keeper.pause()
+        self.assertTrue(keeper.paused)
+        self.assertEqual(keeper.status(), _status("ready"))
+        world.end_run()
+        for _ in range(5):
+            world.now += 600.0
+            await keeper.tick()
+
+        self.assertEqual(world.calls, [])
+        self.assertEqual(keeper.status(), _status("paused", ready.MSG_PAUSED))
+
+        keeper.resume()
+        self.assertFalse(keeper.paused)
+        await keeper.tick()
+
+        self.assertEqual(world.calls, _FULL_BRING_UP)
+        self.assertEqual(keeper.status(), _status("ready"))
+
+    async def test_a_resume_clears_the_retry_delay(self) -> None:
+        world = _World()
+        world.connect_reason = "Axol isn't answering. Turn on its power."
+        keeper = world.keeper()
+        await keeper.tick()
+        self.assertEqual(keeper._failures, 1)
+        keeper.pause()
+        keeper.resume()
+
+        self.assertEqual(keeper._failures, 0)
+        self.assertEqual(keeper.status(), _status("starting"))
+
+    async def test_a_stop_for_another_task_starts_teleop_again_later(self) -> None:
+        world = _World()
+        keeper = world.keeper()
+        await keeper.tick()
+        world.now += 300.0
+        await keeper.tick()
+
+        keeper.note_stop()
+        world.end_run()
+        waited = await _tick_until_start(world, keeper)
+
+        # Not a failure: no message, and the restart waits RESTART_S.
+        self.assertEqual(waited, ready.RESTART_S)
+        self.assertEqual(keeper._failures, 0)
+        self.assertEqual(keeper.status(), _status("ready"))
+
+    async def test_hold_off_delays_the_next_start(self) -> None:
+        world = _World()
+        keeper = world.keeper()
+
+        keeper.hold_off(15.0)
+        waited = await _tick_until_start(world, keeper)
+
+        self.assertEqual(waited, 15.0)
+
     async def test_backs_off_after_a_failed_attempt(self) -> None:
         world = _World()
         world.connect_reason = "Axol isn't answering. Turn on its power."
         keeper = world.keeper()
 
-        await keeper.tick()
-        self.assertEqual(world.calls, ["discover", "connect_robot"])
-        self.assertEqual(
-            keeper.status(),
-            {
-                "enabled": True,
-                "state": "waiting",
-                "message": "Axol isn't answering. Turn on its power.",
-            },
-        )
+        attempts: list[float] = []
+        for _ in range(200):
+            before = len(world.calls)
+            await keeper.tick()
+            if len(world.calls) > before:
+                attempts.append(world.now)
+            world.now += 1.0
 
-        # Not again until the delay has passed, and the delay grows.
-        waits = []
-        for _ in range(5):
-            world.calls.clear()
-            start = world.now
-            while not world.calls:
-                world.now += 0.5
-                await keeper.tick()
-            waits.append(world.now - start)
+        gaps = [b - a for a, b in zip(attempts, attempts[1:])]
+        self.assertEqual(gaps[:4], [5.0, 10.0, 20.0, 30.0])
+        self.assertTrue(all(gap == ready.RETRY_MAX_S for gap in gaps[3:]))
+        self.assertNotIn("start_teleop", world.calls)
+        self.assertEqual(keeper.status(), _status("waiting", world.connect_reason))
 
-        self.assertEqual(waits[0], ready.RETRY_MIN_S)
-        self.assertEqual(waits[1], ready.RETRY_MIN_S * 2)
-        self.assertEqual(waits[-1], ready.RETRY_MAX_S)
-
-    async def test_a_failure_clears_once_the_hardware_connects(self) -> None:
+    async def test_a_failed_start_is_retried_and_then_clears_its_message(self) -> None:
         world = _World()
-        world.discover_reason = "Axol isn't plugged in. Check its USB cable."
+        world.start_reason = "Motor fault: left elbow (stall). Fix it before starting."
+        keeper = world.keeper()
+
+        await keeper.tick()
+        self.assertEqual(keeper.status(), _status("waiting", world.start_reason))
+
+        world.start_reason = None
+        world.now += 4.0
+        await keeper.tick()
+        self.assertEqual(world.calls.count("start_teleop"), 1)
+        world.now += 1.0
+        await keeper.tick()
+
+        self.assertEqual(world.calls.count("start_teleop"), 2)
+        self.assertEqual(keeper.status(), _status("ready"))
+
+    async def test_a_run_that_ends_by_itself_after_working_starts_again_soon(
+        self,
+    ) -> None:
+        world = _World()
         keeper = world.keeper()
         await keeper.tick()
-        self.assertEqual(world.calls, ["discover"])
+        world.now += ready.STABLE_RUN_S
+        await keeper.tick()
+        world.calls.clear()
 
-        world.discover_reason = None
-        world.now = ready.RETRY_MIN_S
+        world.end_run()
         await keeper.tick()
 
-        self.assertEqual(
-            keeper.status(), {"enabled": True, "state": "ready", "message": None}
-        )
-        # And the next failure starts from the short delay again.
-        self.assertEqual(keeper._failures, 0)
+        # Not a pause, and no failure to report.
+        self.assertEqual(world.calls, [])
+        self.assertEqual(keeper.status(), _status("starting"))
+        waited = await _tick_until_start(world, keeper)
+        self.assertEqual(waited, ready.RETRY_MIN_S)
+        self.assertEqual(world.calls, _FULL_BRING_UP)
 
-    async def test_a_silent_jelly_does_not_count_as_a_failure(self) -> None:
+    async def test_runs_that_keep_ending_early_wait_longer(self) -> None:
         world = _World()
-        world.jelly_error = RuntimeError("no wheels")
+        keeper = world.keeper()
+        waits: list[float] = []
+        for _ in range(4):
+            waits.append(await _tick_until_start(world, keeper))
+            world.now += 1.0
+            world.end_run()
+
+        self.assertEqual(waits, [0.0, 5.0, 10.0, 20.0])
+        await keeper.tick()
+        self.assertEqual(keeper.status(), _status("waiting", ready.MSG_RUN_ENDED))
+
+    async def test_a_silent_jelly_does_not_keep_teleop_from_starting(self) -> None:
+        world = _World()
+        world.jelly_error = RuntimeError("lift did not answer")
         keeper = world.keeper()
 
         with self.assertLogs(ready._logger, level="WARNING"):
             await keeper.tick()
 
-        self.assertEqual(world.calls, _CONNECT)
+        self.assertEqual(world.calls, _FULL_BRING_UP)
         self.assertEqual(keeper.status()["state"], "ready")
 
     async def test_stands_aside_when_an_update_begins_mid_attempt(self) -> None:
@@ -278,61 +365,59 @@ class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
         world.during_connect = begin_update
         await keeper.tick()
 
-        # Jelly is not opened once the update has the robot.
         self.assertEqual(world.calls, ["discover", "connect_robot"])
-        self.assertEqual(keeper.status()["message"], ready.MSG_UPDATING)
-
-        # Standing aside is not a failure: no delay once the update is done.
+        self.assertEqual(keeper.status(), _status("waiting", ready.MSG_UPDATING))
+        # Standing aside is not a failure: no delay once the update is over.
         world.updating = False
         world.during_connect = None
         world.calls.clear()
         await keeper.tick()
-        self.assertEqual(world.calls, _CONNECT)
+        self.assertEqual(world.calls, _FULL_BRING_UP)
 
-    async def test_stands_aside_when_an_operation_starts_mid_attempt(self) -> None:
+    async def test_stands_aside_when_a_hold_off_lands_mid_attempt(self) -> None:
         world = _World()
         keeper = world.keeper()
+        world.during_connect = lambda: keeper.hold_off(15.0)
 
-        def start_operation() -> None:
-            world.running = True
-
-        world.during_connect = start_operation
         await keeper.tick()
 
-        self.assertEqual(world.calls, ["discover", "connect_robot"])
+        # The links connect, but Teleop waits for whoever asked.
+        self.assertEqual(world.calls, ["discover", "connect_robot", "connect_jelly"])
         self.assertEqual(keeper._failures, 0)
 
-    async def test_prepare_runs_the_connect_steps_for_a_start(self) -> None:
+    async def test_prepare_runs_the_bring_up_without_starting(self) -> None:
         world = _World()
-        # Also with the keeper off: a hand-run server's Start connects first.
+        # Off or on, the steps are the same: an operator's Start asks for them.
         keeper = world.keeper(enabled=False)
 
         self.assertIsNone(await keeper.prepare())
-        self.assertEqual(world.calls, _CONNECT)
+        self.assertEqual(world.calls, ["discover", "connect_robot", "connect_jelly"])
+        self.assertFalse(world.running)
 
         world.calls.clear()
-        world.connect_reason = "Axol isn't answering. Turn on its power."
-        self.assertEqual(
-            await keeper.prepare(), "Axol isn't answering. Turn on its power."
-        )
+        world.connect_reason = "Axol isn't plugged in. Check its USB cable."
+        self.assertEqual(await keeper.prepare(), world.connect_reason)
         self.assertEqual(world.calls, ["discover", "connect_robot"])
 
     async def test_an_attempt_waits_for_an_operators_start(self) -> None:
         world = _World()
         keeper = world.keeper()
 
-        async with keeper.lock:
-            attempt = asyncio.create_task(keeper.tick())
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            # The Start holds the lock: the keeper has not touched anything.
-            self.assertEqual(world.calls, [])
-            self.assertEqual(keeper.status()["state"], "connecting")
-            # The Start's own operation comes up before it lets go.
-            world.running = True
-        await attempt
-
+        # An operator's Start holds the lock across its bring-up and start.
+        await keeper.lock.acquire()
+        tick = asyncio.create_task(keeper.tick())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
         self.assertEqual(world.calls, [])
+        self.assertEqual(keeper.status()["state"], "connecting")
+        world.running = True
+        world.phase = "ready"
+        keeper.lock.release()
+        await tick
+
+        # The operator's run is up: nothing to connect or start a second time.
+        self.assertEqual(world.calls, [])
+        self.assertEqual(keeper.status(), _status("ready"))
 
     async def test_never_raises(self) -> None:
         world = _World()
@@ -346,10 +431,7 @@ class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(ready._logger, level="ERROR"):
             await keeper.tick()
 
-        self.assertEqual(
-            keeper.status(),
-            {"enabled": True, "state": "waiting", "message": ready.MSG_UNEXPECTED},
-        )
+        self.assertEqual(keeper.status(), _status("waiting", ready.MSG_UNEXPECTED))
         # It keeps trying after the delay.
         keeper._hooks = world.hooks()
         world.now = ready.RETRY_MIN_S
@@ -368,25 +450,26 @@ class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(ready._logger, level="ERROR"):
             status = keeper.status()
 
-        self.assertEqual(status["state"], "waiting")
-        self.assertEqual(status["message"], ready.MSG_UNEXPECTED)
+        self.assertEqual(status, _status("waiting", ready.MSG_UNEXPECTED))
 
     async def test_the_loop_runs_until_closed(self) -> None:
         world = _World()
-        keeper = ReadyKeeper(world.hooks(), enabled=True, tick_s=0.001)
+        keeper = ReadyKeeper(
+            world.hooks(), enabled=True, clock=world.clock, tick_s=0.001
+        )
 
         keeper.start()
         task = keeper._task
-        keeper.start()  # a second start changes nothing
+        keeper.start()  # a second start must not add a second loop
         self.assertIs(keeper._task, task)
         for _ in range(200):
-            if world.calls:
+            if world.running:
                 break
             await asyncio.sleep(0.002)
         await keeper.close()
         await keeper.close()
 
-        self.assertEqual(world.calls[:3], _CONNECT)
+        self.assertEqual(world.calls, _FULL_BRING_UP)
         assert task is not None
         self.assertTrue(task.done())
 
@@ -559,6 +642,35 @@ def _keeper_loop_hook(app: Any) -> Any:
     return app.router.on_startup[-1]
 
 
+class _FakeMotorsSession:
+    """The running Teleop's page target, as far as the Motors route uses it."""
+
+    def __init__(self, *, on: bool) -> None:
+        self.on = on
+        self.error: str | None = None
+        self.requests: list[bool] = []
+
+    def motors_state(self) -> dict[str, Any]:
+        return {
+            "on": self.on,
+            "changing": None,
+            "error": self.error,
+            "switchable": True,
+        }
+
+    def set_motors(self, on: bool, timeout: float = 120.0) -> dict[str, Any]:
+        del timeout
+        self.requests.append(on)
+        if self.error is None:
+            self.on = on
+        return self.motors_state()
+
+
+def _active(session: Any) -> Any:
+    """Make ``session`` the page's running command target."""
+    return patch("almond_axol.jog.session.active_session", return_value=session)
+
+
 class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
     def _client(self, app: Any) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -588,19 +700,24 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
         async with self._client(app) as client:
             body = (await client.get("/api/op/status")).json()
 
+        self.assertEqual(body["keepReady"], _status("off", enabled=False))
+        # Every key the page reads is there; no Teleop runs, so no motors.
         self.assertEqual(
-            body["keepReady"], {"enabled": False, "state": "off", "message": None}
+            {"running", "session", "policy", "lockout", "keepReady", "motors"},
+            set(body),
         )
-        # Every key the page already reads is still there.
-        self.assertEqual(
-            {"running", "session", "policy", "lockout", "keepReady"}, set(body)
-        )
+        self.assertIsNone(body["motors"])
         self.assertEqual(runner.starts, 0)
 
-    async def test_the_keeper_connects_axol_and_starts_nothing(self) -> None:
+    async def test_the_keeper_starts_teleop_with_the_arm_motors_off(self) -> None:
+        cameras = {
+            "serials": {"overhead": 41234567},
+            "stream_resolution": "off",
+            "stream": {"overhead": False},
+        }
         runner = _OpRunner()
         robot = _Robot(state="disconnected")
-        app = _keep_ready_app(runner, robot=robot)
+        app = _keep_ready_app(runner, robot=robot, settings=_CameraSettings(cameras))
 
         with self._hardware():
             async with self._client(app) as client:
@@ -608,63 +725,183 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
                 await app.state.keep_ready.tick()
                 after = (await client.get("/api/op/status")).json()
 
-        self.assertEqual(
-            before["keepReady"],
-            {"enabled": True, "state": "connecting", "message": None},
-        )
+        self.assertEqual(before["keepReady"], _status("starting"))
         self.assertEqual(robot.connects, 1)
-        # The motors stay off: no operation was started.
-        self.assertEqual(runner.starts, 0)
-        self.assertFalse(after["running"])
+        self.assertEqual(len(runner.started), 1)
+        command, args, sent_cameras = runner.started[0]
+        self.assertEqual(command, "teleop")
+        self.assertIs(args["sim"], False)
+        self.assertIs(args["teleop.start_motors"], False)
+        # The saved spec is passed to no one: the start streams every camera.
+        self.assertEqual(sent_cameras["stream"], {"overhead": True})
         self.assertEqual(
-            after["keepReady"], {"enabled": True, "state": "ready", "message": None}
+            sent_cameras["stream_resolution"], ready.DEFAULT_STREAM_RESOLUTION
         )
+        self.assertTrue(after["running"])
+        self.assertEqual(after["keepReady"], _status("ready"))
 
-    async def test_a_stop_leaves_the_keeper_connecting(self) -> None:
+    async def test_stopping_teleop_pauses_the_keeper_and_a_start_resumes_it(
+        self,
+    ) -> None:
         runner = _OpRunner()
-        robot = _Robot()
-        app = _keep_ready_app(runner, robot=robot)
+        app = _keep_ready_app(runner, robot=_Robot())
+        keeper = app.state.keep_ready
 
         with self._hardware():
             async with self._client(app) as client:
-                started = await client.post(
-                    "/api/op/start", json={"op": "teleop", "args": {}, "prepare": True}
-                )
-                running = (await client.get("/api/op/status")).json()
+                await keeper.tick()
                 stopped = await client.post("/api/op/stop", json={"arms": "rest"})
-                await app.state.keep_ready.tick()
-                await app.state.keep_ready.tick()
-                idle = (await client.get("/api/op/status")).json()
+                for _ in range(3):
+                    await keeper.tick()
+                paused = (await client.get("/api/op/status")).json()
+                started = await client.post(
+                    "/api/op/start",
+                    json={
+                        "op": "teleop",
+                        "args": {"teleop.start_motors": False},
+                        "prepare": True,
+                    },
+                )
+                resumed = (await client.get("/api/op/status")).json()
 
-        self.assertEqual(started.status_code, 200, started.text)
-        self.assertEqual(running["keepReady"]["state"], "ready")
         self.assertEqual(stopped.status_code, 200, stopped.text)
-        # Nothing brings Teleop back: one start, the operator's.
-        self.assertEqual(runner.starts, 1)
-        self.assertFalse(idle["running"])
-        self.assertEqual(
-            idle["keepReady"], {"enabled": True, "state": "ready", "message": None}
-        )
+        self.assertFalse(paused["running"])
+        self.assertEqual(paused["keepReady"], _status("paused", ready.MSG_PAUSED))
+        # The keeper started Teleop once; the second start is the operator's.
+        self.assertEqual(started.status_code, 200, started.text)
+        self.assertEqual(runner.starts, 2)
+        self.assertFalse(keeper.paused)
+        self.assertEqual(resumed["keepReady"], _status("ready"))
 
-    async def test_a_run_that_ends_by_itself_is_not_started_again(self) -> None:
+    async def test_a_stop_that_only_asks_does_not_pause(self) -> None:
+        runner = _OpRunner()
+        runner.arms_need_stop_choice = lambda: True  # type: ignore[method-assign]
+        app = _keep_ready_app(runner, robot=_Robot())
+
+        with self._hardware():
+            await app.state.keep_ready.tick()
+            async with self._client(app) as client:
+                asked = await client.post("/api/op/stop", json={"arms": "ask"})
+
+        self.assertEqual(asked.json(), {"needsChoice": True})
+        self.assertFalse(app.state.keep_ready.paused)
+        self.assertEqual(runner.stops, 0)
+
+    async def test_a_start_answers_the_teleop_the_keeper_started(self) -> None:
         runner = _OpRunner()
         app = _keep_ready_app(runner, robot=_Robot())
 
         with self._hardware():
+            await app.state.keep_ready.tick()
             async with self._client(app) as client:
-                await client.post(
-                    "/api/op/start", json={"op": "teleop", "args": {}, "prepare": True}
+                again = await client.post(
+                    "/api/op/start",
+                    json={"op": "teleop", "args": {}, "prepare": True},
                 )
-                # Motor power lost, an error: the run ends without a Stop.
-                runner.running = False
-                assert runner.session is not None
-                runner.session.status = "exited"
-                for _ in range(3):
-                    await app.state.keep_ready.tick()
+
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(again.json()["id"], runner.session.id)
+        self.assertEqual(runner.starts, 1)
+        self.assertEqual(runner.stops, 0)
+
+    async def test_another_operation_stops_the_idle_teleop_first(self) -> None:
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot())
+        keeper = app.state.keep_ready
+
+        with self._hardware():
+            await keeper.tick()
+            async with self._client(app) as client:
+                response = await client.post(
+                    "/api/op/start", json={"op": "gravity-comp", "args": {}}
+                )
                 status = (await client.get("/api/op/status")).json()
 
-        self.assertEqual(runner.starts, 1)
-        self.assertFalse(status["running"])
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(runner.stops, 1)
+        self.assertEqual(
+            [start[0] for start in runner.started], ["teleop", "gravity-comp"]
+        )
+        # Not a pause: Teleop comes back once the other operation ends.
+        self.assertFalse(keeper.paused)
+        self.assertEqual(
+            status["keepReady"], _status("waiting", ready.MSG_OTHER_OPERATION)
+        )
+
+    async def test_a_teleop_with_its_motors_on_is_not_stopped(self) -> None:
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot())
+
+        with self._hardware():
+            await app.state.keep_ready.tick()
+            async with self._client(app) as client:
+                with _active(_FakeMotorsSession(on=True)):
+                    response = await client.post(
+                        "/api/op/start", json={"op": "gravity-comp", "args": {}}
+                    )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(runner.stops, 0)
+
+    async def test_a_teleop_starting_with_its_motors_on_is_not_stopped(self) -> None:
+        # Teleop started from the page, still starting: no motors state yet.
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot(), keep_ready=False)
+
+        with self._hardware():
+            async with self._client(app) as client:
+                first = await client.post(
+                    "/api/op/start", json={"op": "teleop", "args": {}, "prepare": True}
+                )
+                other = await client.post(
+                    "/api/op/start", json={"op": "gravity-comp", "args": {}}
+                )
+
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(other.status_code, 409)
+        self.assertEqual(runner.stops, 0)
+
+    async def test_status_reports_the_running_teleops_motors(self) -> None:
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, keep_ready=False)
+        session = _FakeMotorsSession(on=False)
+
+        async with self._client(app) as client:
+            with _active(session):
+                body = (await client.get("/api/op/status")).json()
+
+        self.assertEqual(body["motors"], session.motors_state())
+
+    async def test_the_motors_route_needs_a_running_teleop(self) -> None:
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, keep_ready=False)
+
+        async with self._client(app) as client:
+            with _active(None):
+                response = await client.post("/api/teleop/motors", json={"on": True})
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("error", response.json())
+
+    async def test_the_motors_route_turns_the_motors_on_and_off(self) -> None:
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, keep_ready=False)
+        session = _FakeMotorsSession(on=False)
+
+        async with self._client(app) as client:
+            with _active(session):
+                on = await client.post("/api/teleop/motors", json={"on": True})
+                off = await client.post("/api/teleop/motors", json={"on": False})
+                session.error = "The arms stopped before they reached rest."
+                refused = await client.post("/api/teleop/motors", json={"on": False})
+
+        self.assertEqual(session.requests, [True, False, False])
+        self.assertEqual(on.status_code, 200, on.text)
+        self.assertTrue(on.json()["motors"]["on"])
+        self.assertEqual(off.status_code, 200, off.text)
+        self.assertFalse(off.json()["motors"]["on"])
+        self.assertEqual(refused.status_code, 409)
+        self.assertEqual(refused.json()["error"], session.error)
 
     async def test_the_keeper_respects_a_manual_disconnect(self) -> None:
         runner = _OpRunner()
@@ -680,9 +917,9 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(disconnected.status_code, 200)
         self.assertEqual(robot.connects, 0)
         self.assertEqual(runner.starts, 0)
-        self.assertEqual(status["state"], "waiting")
         self.assertEqual(
-            status["message"], "Axol was disconnected by hand. Connect it again."
+            status,
+            _status("waiting", "Axol was disconnected by hand. Connect it again."),
         )
 
     async def test_the_keeper_waits_for_axol_to_be_plugged_in(self) -> None:
@@ -704,8 +941,9 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
             status["message"], "Axol isn't plugged in. Check its USB cable."
         )
 
-    async def test_the_keeper_reports_motors_that_do_not_answer(self) -> None:
+    async def test_the_keeper_does_not_start_over_a_motor_fault(self) -> None:
         silent = {"arm": "left", "joint": "ELBOW", "problem": "unreachable"}
+        hot = {"arm": "right", "joint": "WRIST_1", "problem": "over temperature"}
         cases = (
             ([silent], 0, "Axol isn't answering. Turn on its power."),
             (
@@ -713,6 +951,7 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
                 7,
                 "Some of Axol's motors aren't answering. Check their power.",
             ),
+            ([hot], 15, None),
         )
         for faults, reachable, message in cases:
             with self.subTest(message):
@@ -726,7 +965,10 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(runner.starts, 0)
                 self.assertEqual(status["keepReady"]["state"], "waiting")
-                self.assertEqual(status["keepReady"]["message"], message)
+                if message is None:
+                    self.assertIn("Motor fault", status["keepReady"]["message"])
+                else:
+                    self.assertEqual(status["keepReady"]["message"], message)
 
     async def test_the_keeper_leaves_the_robot_alone_during_an_update(self) -> None:
         runner = _OpRunner()
@@ -755,18 +997,18 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
             task = keeper._task
             self.assertIsNotNone(task)
             for _ in range(500):
-                if robot.connects:
+                if runner.starts:
                     break
                 await asyncio.sleep(0.005)
             await app.router.on_shutdown[-1]()
 
         self.assertEqual(robot.connects, 1)
-        self.assertEqual(runner.starts, 0)
+        self.assertEqual(runner.starts, 1)
         self.assertTrue(task.done())
 
 
 class PrepareStartApiTest(unittest.IsolatedAsyncioTestCase):
-    """``prepare`` on ``POST /api/op/start``: what the Motors switch sends."""
+    """``prepare`` on ``POST /api/op/start``, with the keeper off."""
 
     _TELEOP = {"op": "teleop", "args": {}, "prepare": True}
 

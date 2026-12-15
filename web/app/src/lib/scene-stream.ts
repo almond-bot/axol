@@ -435,7 +435,7 @@ export function sceneStatusLine(
   if (link === "connecting" || !status) return { text: "Connecting to the scene…", tone: "wait" }
   switch (status.state) {
     case "off":
-      if (!teleopRunning) return { text: "Turn on Motors to see the 3D scene.", tone: "off" }
+      if (!teleopRunning) return { text: "Start Teleop to see the 3D scene.", tone: "off" }
       return {
         text:
           status.message ??

@@ -358,7 +358,7 @@ describe("sceneStatusLine", () => {
       message: "The scene needs a camera with depth, such as the ZED X Mini head camera.",
     }
     expect(sceneStatusLine({ link: "open", status: off }, false)).toEqual({
-      text: "Turn on Motors to see the 3D scene.",
+      text: "Start Teleop to see the 3D scene.",
       tone: "off",
     })
     expect(sceneStatusLine({ link: "open", status: off }, true)).toEqual({

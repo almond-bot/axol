@@ -89,6 +89,21 @@ _FINE_SLEEP = 0.0015
 # treats the bus as gone and skips the return-to-rest.
 _BUS_PROBE_TIMEOUT_S = 0.5
 
+# With the arm motors off (VRTeleopConfig.start_motors), how often the loop
+# reads where the arms hang, for the IK solver, the headset and the 3D scene,
+# and how often it republishes that reading to the 3D scene, which needs a
+# joint sample at least every MAX_JOINT_GAP_S (30 ms) to pose a frame.
+_MOTORS_OFF_READ_HZ = 20.0
+_MOTORS_OFF_TICK_S = 0.01
+
+MOTORS_OFF_HELD = (
+    "The arms stopped before they reached rest, so the motors stayed on. "
+    "Move the arms clear, then turn off Motors again."
+)
+MOTORS_STAYED_ON = (
+    "Some arm motors did not turn off. Turn off Motors again, or press the E-Stop."
+)
+
 
 @contextlib.contextmanager
 def _defer_sigint_during_cleanup():
@@ -151,6 +166,12 @@ class VRTeleop:
     # step() and the frame callback as the headset alone.
     _arbiter: TeleopArbiter | None = None
     _scene_warned = False
+    # The arm motors' state (see VRTeleopConfig.start_motors): on unless the
+    # session started with them off, or the Motors switch turned them off.
+    _motors_on = True
+    _motors_request: bool | None = None
+    _motors_changing: str | None = None
+    _motors_error: str | None = None
 
     def __init__(
         self,
@@ -288,8 +309,20 @@ class VRTeleop:
         self._vr_server.set_on_setting(self._live.apply)
         if arbiter is not None:
             arbiter.bind(self._core, self._vr_server)
+            arbiter.bind_motors(self)
 
         self._scene_warned = False
+        # The Motors switch (request_motors): the control loop owns every
+        # change, so the requests and their waiters meet under this lock.
+        self._motors_on = True
+        self._motors_request = None
+        self._motors_changing = None
+        self._motors_error = None
+        self._motors_lock = threading.Lock()
+        self._motors_waiters: list[threading.Event] = []
+        self._motors_read_failed = False
+        self._limp_next_read = 0.0
+        self._limp_joints: tuple[np.ndarray, np.ndarray, float | None] | None = None
         self._parent_conn: multiprocessing.connection.Connection | None = None
         self._ik_process: multiprocessing.context.SpawnProcess | None = None
         self._ik_thread: threading.Thread | None = None
@@ -462,17 +495,19 @@ class VRTeleop:
         self._live.announce()
 
         progress.step("arms")
-        await self._robot.enable()
+        motors_off = await self._connect_arms()
         pos_l, pos_r = await self._robot.get_positions()
-        # The startup trajectory plays from here to rest unsupervised; refuse
-        # it from far away. Arms that far from zero may be raised (a park that
-        # stopped early leaves them held up), so __aenter__'s teardown leaves
-        # the motors holding them rather than turning them off.
-        try:
-            check_start_pose((pos_l, pos_r))
-        except StartPoseError:
-            self._hold_on_disable = True
-            raise
+        if not motors_off:
+            # The startup trajectory plays from here to rest unsupervised;
+            # refuse it from far away. Arms that far from zero may be raised
+            # (a park that stopped early leaves them held up), so
+            # __aenter__'s teardown leaves the motors holding them rather
+            # than turning them off.
+            try:
+                check_start_pose((pos_l, pos_r))
+            except StartPoseError:
+                self._hold_on_disable = True
+                raise
         if self._jelly is not None:
             # After the arms so a Jelly failure (missing CAN interface, GPIO
             # chip) surfaces before the IK worker spins up; its command task
@@ -537,13 +572,224 @@ class VRTeleop:
         self._core.seed_filters(cur_l, cur_r)
         # Built here, not on the first grasp mid-session (see prepare_haptics).
         await asyncio.to_thread(self._core.prepare_haptics)
-        self._core.set_startup_trajectory(startup_traj)
+        if motors_off:
+            # Nothing moves until the Motors switch: the IK follows the arms
+            # where they hang (see _follow_limp_arms) and plays no startup
+            # trajectory.
+            self._motors_on = False
+            self._core.pause_ik()
+            self._core.resync_to_positions(cur_l, cur_r)
+        else:
+            self._core.set_startup_trajectory(startup_traj)
 
         self._ik_stop.clear()
         self._ik_thread = threading.Thread(
             target=self._ik_loop, daemon=True, name="ik-loop"
         )
         self._ik_thread.start()
+
+    async def _connect_arms(self) -> bool:
+        """Open the arms for this session: True when their motors stay off.
+
+        With ``config.start_motors`` off on hardware the buses open for
+        reading only. Motors found holding (a session that ended with the
+        arms held) are taken over as on, so the switch never reads off while
+        a motor holds.
+        """
+        if self._config.start_motors or not self._motors_supported():
+            await self._robot.enable()
+            return False
+        await self._robot.connect()  # type: ignore[attr-defined]
+        if await self._any_motor_holding():
+            _logger.info("Motors are holding: taking them over with the motors on.")
+            await self._robot.enable()
+            return False
+        _logger.info("Teleop started with the arm motors off.")
+        return True
+
+    def _motors_supported(self) -> bool:
+        """Whether the Motors switch can turn this robot's motors off.
+
+        Hardware only: a robot that can open its buses without enabling and
+        report which motors hold. The simulator's motors are always on.
+        """
+        return (
+            self._guard_supported()
+            and callable(getattr(self._robot, "connect", None))
+            and callable(getattr(self._robot, "get_holding", None))
+        )
+
+    async def _any_motor_holding(self) -> bool:
+        holding = await self._robot.get_holding()  # type: ignore[attr-defined]
+        return any(bool(flag) for arm in holding if arm for flag in arm)
+
+    # -- the Motors switch ----------------------------------------------------
+
+    def motors_state(self) -> dict[str, object]:
+        """The arm motors for the Teleop page: on, changing, and the last error.
+
+        ``changing`` is ``"on"`` or ``"off"`` while a switch is being carried
+        out (the arms are moving to rest), else None. Safe from any thread.
+        """
+        return {
+            "on": bool(self._motors_on),
+            "changing": self._motors_changing
+            or (
+                None
+                if self._motors_request is None
+                or self._motors_request == self._motors_on
+                else ("on" if self._motors_request else "off")
+            ),
+            "error": self._motors_error,
+            "switchable": self._motors_supported(),
+        }
+
+    def request_motors(self, on: bool, timeout: float | None = None) -> dict:
+        """Turn the arm motors on (then move the arms to rest) or off (after
+        moving them to rest), without ending the session.
+
+        The control loop carries it out. Waits up to ``timeout`` seconds for
+        it (None: forever) and returns :meth:`motors_state`. Safe from any
+        thread; a later request replaces one the loop has not started yet.
+        """
+        if not self._motors_supported():
+            if not on:
+                self._motors_error = "The simulator's motors are always on."
+            return self.motors_state()
+        done = threading.Event()
+        with self._motors_lock:
+            self._motors_request = bool(on)
+            self._motors_error = None
+            self._motors_waiters.append(done)
+        done.wait(timeout)
+        return self.motors_state()
+
+    def _motors_done(self) -> None:
+        with self._motors_lock:
+            self._motors_request = None
+            waiters, self._motors_waiters = self._motors_waiters, []
+        for waiter in waiters:
+            waiter.set()
+
+    async def _motors_step(self) -> bool:
+        """One control tick's worth of the Motors switch.
+
+        Carries out a pending switch, or with the motors off reads where the
+        arms hang. True when the tick is spent here and nothing is commanded.
+        """
+        want = self._motors_request
+        if want is not None:
+            if want != self._motors_on:
+                self._motors_changing = "on" if want else "off"
+                try:
+                    if want:
+                        await self._turn_motors_on()
+                    else:
+                        await self._turn_motors_off()
+                finally:
+                    self._motors_changing = None
+                    self._motors_done()
+                return True
+            self._motors_done()
+        if self._motors_on:
+            return False
+        now = time.perf_counter()
+        if now >= self._limp_next_read:
+            self._limp_next_read = now + 1.0 / _MOTORS_OFF_READ_HZ
+            await self._follow_limp_arms()
+        elif self._limp_joints is not None:
+            self._publish_scene_joints(*self._limp_joints)
+        await asyncio.sleep(_MOTORS_OFF_TICK_S)
+        return True
+
+    async def _read_arms(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        return await asyncio.wait_for(
+            self._robot.get_positions(), timeout=_BUS_PROBE_TIMEOUT_S
+        )
+
+    async def _follow_limp_arms(self) -> None:
+        """With the motors off: keep the IK, the page, the headset and the 3D
+        scene on the arms where they hang (they can be moved by hand)."""
+        try:
+            left, right = await self._read_arms()
+        except Exception:  # noqa: BLE001 - a missed read is retried next tick
+            if not self._motors_read_failed:
+                self._motors_read_failed = True
+                _logger.warning(
+                    "The arm positions could not be read with the motors off.",
+                    exc_info=True,
+                )
+            return
+        if self._motors_read_failed:
+            self._motors_read_failed = False
+            _logger.info("The arm positions read again.")
+        if left is None or right is None:
+            self._limp_joints = None
+            return
+        self._core.resync_to_positions(left, right)
+        if self._arbiter is not None:
+            self._arbiter.controller.follow(left, right)
+        lift = self._jelly.lift_raised if self._jelly is not None else None
+        out = np.concatenate([left, right]).astype(np.float32)
+        self._core.maybe_broadcast_joints(out, self._robot, lift=lift)
+        self._limp_joints = (left, right, lift)
+        self._publish_scene_joints(left, right, lift)
+
+    async def _turn_motors_on(self) -> None:
+        """Enable the arm motors where the arms are, then move them to rest."""
+        left, right = await self._read_arms()
+        try:
+            check_start_pose((left, right))
+        except StartPoseError as exc:
+            self._motors_error = str(exc)
+            return
+        try:
+            await self._robot.enable()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported on the switch
+            # enable() rolled back the motors it brought up. Reopen the
+            # buses to go on reading the arms.
+            _logger.exception("The arm motors did not turn on")
+            self._motors_error = f"The motors did not turn on: {exc}"
+            with contextlib.suppress(Exception):
+                await self._robot.connect()  # type: ignore[attr-defined]
+            return
+        left, right = await self._robot.get_positions()
+        if self._arbiter is not None:
+            self._arbiter.release_page_arms()
+        # Hold where the arms are, then go to rest from there.
+        self._core.resync_to_positions(left, right)
+        self._core.request_reset()
+        self._core.resume_ik()
+        self._motors_on = True
+        _logger.info("Arm motors on: moving the arms to rest.")
+
+    async def _turn_motors_off(self) -> None:
+        """Move the arms to rest, then disable the arm motors."""
+        if self._arbiter is not None:
+            self._arbiter.cancel()
+            self._arbiter.release_page_arms()
+        if await self._park_arms():
+            # The park stopped early: the arms hold where they stopped.
+            self._motors_error = MOTORS_OFF_HELD
+            return
+        await self._robot.disable()
+        await self._robot.connect()  # type: ignore[attr-defined]
+        if await self._any_motor_holding():
+            # The core left them holding (a fault): take them over again
+            # rather than report off.
+            _logger.warning("Motors still hold after the disable: taking them over.")
+            await self._robot.enable()
+            left, right = await self._robot.get_positions()
+            self._core.resync_to_positions(left, right)
+            self._motors_error = MOTORS_STAYED_ON
+            return
+        self._motors_on = False
+        self._core.pause_ik()
+        left, right = await self._read_arms()
+        self._core.resync_to_positions(left, right)
+        _logger.info("Arm motors off.")
 
     async def disable(self) -> None:
         """Disable motors, stop IK subprocess, and stop VR server."""
@@ -561,8 +807,10 @@ class VRTeleop:
         hold_on_disable = getattr(self, "_hold_on_disable", False)
         self._hold_on_disable = False
         hold = (
-            take_stop_choice() == "hold" or hold_on_disable
-        ) and self._can_hold_on_stop()
+            (take_stop_choice() == "hold" or hold_on_disable)
+            and self._can_hold_on_stop()
+            and self._motors_on
+        )
         if hold:
             _logger.info("Leaving the arms holding where they are; the motors stay on.")
         else:
@@ -891,7 +1139,7 @@ class VRTeleop:
         True on hardware while a return to rest is playing or the arms have
         left the rest pose. Read from the server thread; plain flag reads.
         """
-        if not self._can_hold_on_stop():
+        if not self._can_hold_on_stop() or not self._motors_on:
             return False
         return bool(self._core.is_resetting or not self._core.at_rest)
 
@@ -925,6 +1173,8 @@ class VRTeleop:
         on and the operator lowers the arms under Gravity comp.
         """
         if not self._guard_supported():
+            return False
+        if not self._motors_on:
             return False
         if self._core.ik_paused:
             return False
@@ -1071,6 +1321,12 @@ class VRTeleop:
         deadline = time.perf_counter()
         try:
             while True:
+                # The Motors switch, and the motors-off idle (it commands
+                # nothing). Hardware only.
+                if guard and await self._motors_step():
+                    deadline = time.perf_counter()
+                    prev_iter = 0.0
+                    continue
                 # Every rest move — the startup trajectory, an X reset, a
                 # programmatic request_reset — plays through the shared guarded engine on
                 # hardware: torque watchdog, and a limp gravity-comp hold on
@@ -1264,6 +1520,8 @@ class VRTeleop:
         except asyncio.CancelledError:
             pass
         finally:
+            if guard:
+                self._motors_done()
             if self._robot_recorder is not None:
                 self._robot_recorder(False)
             if set_caps is not None and caps_applied:
@@ -1377,7 +1635,8 @@ class VRTeleop:
                 and self._vr_frame_times[-1] - self._vr_frame_times[0] > 2.0
             ):
                 self._vr_frame_times.pop(0)
-        self._core.note_frame_reset(frame.reset)
+        if self._motors_on:
+            self._core.note_frame_reset(frame.reset)
         self._core.note_tracking_quality(frame)
         # Box mode splits the stick clicks into grasp taps and lift holds
         # (see VRTeleopCore.box_stick_frame); taps work without Jelly too.

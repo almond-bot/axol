@@ -19,6 +19,7 @@ from almond_axol.teleop.page import (
     ARMS_LIMP,
     ARMS_RESETTING,
     HEADSET_DRIVING,
+    MOTORS_OFF,
     TOUCH_LIMP_FACTOR,
     PagePlanConfig,
     TeleopArbiter,
@@ -195,6 +196,81 @@ def test_a_return_to_rest_or_a_contact_stop_refuses_page_moves() -> None:
     # Go to rest after a contact plays the headset's guarded return.
     assert arbiter.go_to_rest() == {"id": None, "duration": 0.0}
     assert core.reset_requests == 1
+
+
+class _FakeMotors:
+    """The session's Motors switch (VRTeleop) as the arbiter sees it."""
+
+    def __init__(self, *, on: bool) -> None:
+        self.on = on
+        self.requests: list[tuple[bool, float | None]] = []
+
+    def motors_state(self) -> dict[str, Any]:
+        return {"on": self.on, "changing": None, "error": None, "switchable": True}
+
+    def request_motors(self, on: bool, timeout: float | None = None) -> dict:
+        self.requests.append((on, timeout))
+        self.on = on
+        return self.motors_state()
+
+
+def test_with_the_motors_off_the_page_cannot_move_the_arms() -> None:
+    arbiter, core = _arbiter()
+    arbiter.bind_motors(_FakeMotors(on=False))
+    # The motors come first, ahead of a limp hold or a reset.
+    core.ik_paused = True
+    with pytest.raises(JogError, match=MOTORS_OFF):
+        arbiter.plan("left", [0.3, 0.2, 0.3], QUAT)
+    with pytest.raises(JogError, match=MOTORS_OFF):
+        arbiter.go_to_rest()
+    with pytest.raises(JogError, match=MOTORS_OFF):
+        arbiter.set_grip("left", 0.5)
+    with pytest.raises(JogError, match=MOTORS_OFF):
+        arbiter.hold(0.5, 0, 0, 0, arms={"left": [0, 0, 1, 0, 0, 0]})
+    # Go to rest did not ask the headset side for a reset either.
+    assert core.reset_requests == 0
+    # Jelly still drives: the drive pad in that same hold is latched.
+    assert arbiter.state()["hold"]["drive"] == [0.5, 0.0, 0.0]
+    assert arbiter.state()["motors"]["on"] is False
+
+
+def test_the_motors_switch_goes_through_the_session() -> None:
+    arbiter, _ = _arbiter()
+    motors = _FakeMotors(on=False)
+    arbiter.bind_motors(motors)
+    cancels: list[bool] = []
+    real_cancel = arbiter.cancel
+
+    def cancel() -> bool:
+        cancels.append(True)
+        return real_cancel()
+
+    arbiter.cancel = cancel  # type: ignore[method-assign]
+
+    on = arbiter.set_motors(True, timeout=3.0)
+    assert on["on"] is True
+    assert cancels == []
+    assert arbiter.state()["motors"]["on"] is True
+
+    off = arbiter.set_motors(False)
+    assert off["on"] is False
+    # Turning off stops any page move first.
+    assert cancels == [True]
+    assert motors.requests[0] == (True, 3.0)
+    assert motors.requests[1][0] is False
+
+
+def test_without_a_motors_switch_the_motors_read_on_and_cannot_switch() -> None:
+    arbiter, _ = _arbiter()
+    assert arbiter.motors_state() == {
+        "on": True,
+        "changing": None,
+        "error": None,
+        "switchable": False,
+    }
+    assert arbiter.state()["motors"]["switchable"] is False
+    with pytest.raises(JogError):
+        arbiter.set_motors(False)
 
 
 def test_engaging_stops_a_page_move_and_hands_over_after_the_sync() -> None:

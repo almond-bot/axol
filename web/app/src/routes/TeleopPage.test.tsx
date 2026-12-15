@@ -14,6 +14,8 @@ const api = vi.hoisted(() => ({
   startArgs: [] as unknown[][],
   settings: null as SettingsSnapshot | null,
   infoFails: 0,
+  /** A Stop asks what the arms do (they are away from rest). */
+  needsChoice: true,
 }))
 
 const teleop = (patch: Partial<SessionInfo> = {}): SessionInfo => ({
@@ -91,7 +93,15 @@ vi.mock("@/lib/supervisor", async (importOriginal) => ({
   },
   stopOperationOrAsk: async () => {
     api.calls.push("stop:ask")
-    return { needsChoice: true }
+    if (api.needsChoice) return { needsChoice: true }
+    api.op = { running: false, session: teleop({ status: "exited" }), policy: null }
+    return api.op.session
+  },
+  setTeleopMotors: async (on: boolean) => {
+    api.calls.push(`motors:${on}`)
+    const motors = { on, changing: null, error: null, switchable: true }
+    if (api.op) api.op = { ...api.op, motors }
+    return motors
   },
   stopOperation: async (arms?: string) => {
     api.calls.push(`stop:${arms}`)
@@ -150,6 +160,7 @@ beforeEach(() => {
   api.op = { running: true, session: teleop(), policy: null }
   api.opFails = false
   api.infoFails = 0
+  api.needsChoice = true
   api.served = true
   api.calls = []
   api.startArgs = []
@@ -264,6 +275,72 @@ describe("TeleopPage", () => {
 
     await act(async () => toggle("Motors").click())
     expect(api.startArgs).toEqual([["teleop", {}, undefined, true]])
+  })
+
+  it("turns the arm motors on and off inside the running Teleop", async () => {
+    // The service's Teleop: running, with the arm motors off.
+    api.op = {
+      running: true,
+      session: teleop({ args: { sim: false, "teleop.start_motors": false } }),
+      policy: null,
+      keepReady: { enabled: true, state: "ready", message: null },
+      motors: { on: false, changing: null, error: null, switchable: true },
+    }
+    await render()
+    await act(async () => (workspace.props!.onSolverReady as (r: boolean) => void)(true))
+    expect(button("Motors off")).toBeDefined()
+    expect(toggle("Motors").getAttribute("aria-checked")).toBe("false")
+
+    await act(async () => toggle("Motors").click())
+    await settle()
+    // The switch neither starts nor stops a run.
+    expect(api.calls).toEqual(["motors:true"])
+    expect(api.startArgs).toEqual([])
+    expect(toggle("Motors").getAttribute("aria-checked")).toBe("true")
+    expect(button("Ready")).toBeDefined()
+
+    await act(async () => toggle("Motors").click())
+    await settle()
+    expect(api.calls).toEqual(["motors:true", "motors:false"])
+  })
+
+  it("stops Teleop from the status menu", async () => {
+    api.needsChoice = false
+    api.op = {
+      running: true,
+      session: teleop({ args: { sim: false, "teleop.start_motors": false } }),
+      policy: null,
+      motors: { on: false, changing: null, error: null, switchable: true },
+    }
+    await render()
+    await act(async () => (workspace.props!.onSolverReady as (r: boolean) => void)(true))
+    await click("Motors off")
+    expect(document.body.textContent).toContain(
+      "Stop Teleop to use the robot or the cameras from a terminal."
+    )
+    await click("Stop Teleop")
+    expect(api.calls).toEqual(["stop:ask"])
+    expect(api.startArgs).toEqual([])
+  })
+
+  it("starts Teleop with the motors off from the status menu", async () => {
+    api.op = {
+      running: false,
+      session: null,
+      policy: null,
+      keepReady: {
+        enabled: true,
+        state: "paused",
+        message: "Teleop is stopped. Press Start Teleop to start it again.",
+      },
+    }
+    await render()
+    expect(workspace.props!.idleHint).toBe(
+      "Teleop is stopped. Press Start Teleop to start it again."
+    )
+    await click("Stopped")
+    await click("Start Teleop")
+    expect(api.startArgs).toEqual([["teleop", { "teleop.start_motors": false }, undefined, true]])
   })
 
   it("offers no simulation: the page works with the real Axol only", async () => {

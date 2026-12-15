@@ -129,6 +129,15 @@ class VRTeleopConfig:
             motors are released, so nothing drops when the torque comes
             off. ``False`` stops the park at the rest pose. Both legs are
             the guarded, collision-aware return described above.
+        start_motors: ``True`` (default): the session turns the arm motors
+            on as it starts and moves the arms to rest. ``False`` (the
+            service's always-on Teleop): it starts with the arm motors off,
+            reading the arms where they hang, with the IK solver, the
+            cameras and the 3D scene running; the Teleop page's **Motors**
+            switch turns them on (and moves the arms to rest) and off
+            (after moving them to rest) without ending the session. Motors
+            found already holding are taken over as on. Hardware only: the
+            simulator always starts with its motors on.
         reengage: What happens to an arm's controller↔arm mapping when its
             grip re-engages (after a freeze, a disengage, or a pause in which
             the operator walked away or the arm was moved by hand).
@@ -615,6 +624,7 @@ class VRTeleopConfig:
     haptic_torque: float = 6.0
     haptic_held_load: bool = True
     park_to_zero: bool = True
+    start_motors: bool = True
     reengage: ReengageMode = "clutch"
     reengage_ramp_speed: float = 0.15
     reengage_ramp_min_s: float = 0.75

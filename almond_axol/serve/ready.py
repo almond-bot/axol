@@ -1,16 +1,22 @@
-"""Keeps Axol connected for as long as ``axol serve`` runs as the service.
+"""Keeps Teleop running, with the arm motors off, for as long as ``axol serve``
+runs as the service.
 
-The Teleop page shows the robot's motors before anything runs, and its
-**Motors** switch turns them on. Both need the idle links up: the CAN adapters
-identified, Axol connected and surveyed, Jelly's wheels and lift connected.
-:class:`ReadyKeeper` is the supervisor that gets the links there and keeps
-them there with no browser open. Whenever nothing else owns the hardware it
-runs those steps, then tries again (with a growing delay) when one fails.
+The Teleop page expects the robot to be usable the moment it opens: the
+cameras streaming, the 3D scene and the IK solver running. :class:`ReadyKeeper`
+is the supervisor that gets it there and keeps it there with no browser open.
+Whenever nothing else owns the hardware it identifies the CAN adapters,
+connects Axol and Jelly, and starts Teleop on the hardware with the arm motors
+off (``teleop.start_motors`` false), then tries again (with a growing delay)
+when any of that fails or the run ends by itself.
 
-It never turns the motors on. The idle links only read the motors, and
-starting Teleop, which enables them, is an operator's action on the page
-(``POST /api/op/start``). Nothing here starts an operation, at boot or after a
-run ends.
+It never turns the arm motors on. Teleop only reads the arms while their
+motors are off, and the page's **Motors** switch turns them on inside the
+running session (``POST /api/teleop/motors``).
+
+Anything else that needs the robot (another operation, an update, a
+diagnostics session) stops that idle Teleop first and holds the keeper off
+(:meth:`ReadyKeeper.hold_off`); the keeper starts Teleop again once the robot
+is free.
 
 The keeper owns the *decisions* only. Everything it reads and drives comes in
 through :class:`ReadyHooks`, which ``serve/app.py`` builds from the same
@@ -42,14 +48,21 @@ _logger = logging.getLogger(__name__)
 
 # How often the keeper looks at the robot.
 TICK_S = 2.0
-# How long a successful check lasts. The idle links reopen a bus that went
-# quiet by themselves, so this only has to catch a link that closed.
-CHECK_S = 6.0
-# Wait after a failed attempt: doubles from the first value up to the second,
-# so an unpowered robot is not probed in a tight loop yet connects soon after
-# its power comes on.
+# Wait after a failed attempt (or a run that ended by itself): doubles from
+# the first value up to the second, so an unpowered robot is not probed in a
+# tight loop yet comes up soon after its power does.
 RETRY_MIN_S = 5.0
 RETRY_MAX_S = 30.0
+# A run that stays up this long worked: the next failure starts the delay over.
+STABLE_RUN_S = 30.0
+# After an operator's Stop, how long the keeper waits before it starts Teleop
+# again, so a follow-up action (another operation, an update) gets the robot.
+RESTART_S = 10.0
+
+# What the keeper starts: Teleop on the hardware with the arm motors off.
+# ``sim`` is a per-run field, so it is named here rather than left to a saved
+# value.
+TELEOP_ARGS: dict[str, Any] = {"sim": False, "teleop.start_motors": False}
 
 # The streaming resolution Teleop uses when the saved camera spec has
 # streaming switched off. Same value the runner assumes for a spec that never
@@ -59,7 +72,7 @@ DEFAULT_STREAM_RESOLUTION = "SVGA"
 # Per-slot ``stream`` values that opt a camera out (``OperationRunner._branch``).
 _STREAM_OFF = (False, None, "off", "")
 
-KeepReadyState = Literal["off", "waiting", "connecting", "ready"]
+KeepReadyState = Literal["off", "paused", "waiting", "connecting", "starting", "ready"]
 # What a live hardware Teleop is doing, or None when none is running.
 TeleopPhase = Literal["starting", "ready", "stopping"]
 
@@ -67,12 +80,14 @@ MSG_LOCKOUT = (
     "The last operation could not confirm that the motors are off. "
     "Press the E-Stop, then release it."
 )
-MSG_UPDATING = "An update is installing."
-MSG_SESSION = "A setup or diagnostics session is running."
+MSG_UPDATING = "An update is installing. Teleop starts when it finishes."
+MSG_SESSION = "A setup or diagnostics session is running. Teleop starts when it ends."
 MSG_MANTIS = "Mantis is the active device."
-MSG_UNEXPECTED = (
-    "The Host Computer could not connect the robot. It tries again by itself."
-)
+MSG_OTHER_OPERATION = "Another operation is running. Teleop starts when it ends."
+MSG_STOPPING = "Teleop is stopping."
+MSG_RUN_ENDED = "Teleop stopped. It starts again by itself."
+MSG_UNEXPECTED = "Teleop could not start. It tries again by itself."
+MSG_PAUSED = "Teleop is stopped. Press Start Teleop to start it again."
 
 
 def streaming_camera_spec(cameras: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -114,11 +129,13 @@ class ReadyHooks:
     The predicates are cheap, synchronous reads of server state. Each step is
     one of the server's own actions and returns ``None`` when it is done, or
     the reason it could not be, as a short sentence for the operator. No step
-    enables a motor.
+    enables an arm motor.
     """
 
     # An in-process operation is starting, running or stopping.
     operation_running: Callable[[], bool]
+    # What the running operation is, when it is Teleop on Axol's hardware.
+    teleop_phase: Callable[[], TeleopPhase | None]
     # A setup or diagnostics subprocess session owns hardware.
     session_active: Callable[[], bool]
     # A software update is in progress.
@@ -133,6 +150,8 @@ class ReadyHooks:
     connect_robot: Callable[[], Awaitable[str | None]]
     # Connect Jelly's wheels and lift where present. Never blocks the arms.
     connect_jelly: Callable[[], Awaitable[None]]
+    # Start Teleop on the hardware with the arm motors off, cameras streaming.
+    start_teleop: Callable[[], Awaitable[str | None]]
 
 
 # An attempt that stood aside (an update, another owner of the hardware)
@@ -141,7 +160,7 @@ _STOOD_ASIDE = object()
 
 
 class ReadyKeeper:
-    """Keeps the idle links connected. See the module docstring."""
+    """Keeps Teleop running with the arm motors off. See the module docstring."""
 
     def __init__(
         self,
@@ -150,25 +169,33 @@ class ReadyKeeper:
         enabled: bool = False,
         clock: Callable[[], float] = time.monotonic,
         tick_s: float = TICK_S,
-        check_s: float = CHECK_S,
         retry_min_s: float = RETRY_MIN_S,
         retry_max_s: float = RETRY_MAX_S,
+        stable_run_s: float = STABLE_RUN_S,
+        restart_s: float = RESTART_S,
     ) -> None:
         self._hooks = hooks
         self._enabled = enabled
         self._clock = clock
         self._tick_s = tick_s
-        self._check_s = check_s
         self._retry_min_s = retry_min_s
         self._retry_max_s = retry_max_s
-        # Failed attempts in a row, and the earliest time of the next look.
+        self._stable_run_s = stable_run_s
+        self._restart_s = restart_s
+        # Failed attempts in a row, and the earliest time of the next one.
         self._failures = 0
         self._next_at = 0.0
-        # Why the last attempt did not leave the hardware connected.
+        # Why the last attempt (or run) did not leave Teleop running.
         self._message: str | None = None
-        # An attempt has finished (connected or not) since the keeper started.
-        self._tried = False
+        # When the keeper first saw the current operation running.
+        self._running_since: float | None = None
+        # The run that is ending was stopped on purpose (note_stop).
+        self._stopped = False
         self._attempting = False
+        # An operator stopped Teleop to use the robot from a terminal: start
+        # nothing until they start it again (resume). Not saved, so a serve
+        # restart starts un-paused.
+        self._paused = False
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
 
@@ -210,6 +237,40 @@ class ReadyKeeper:
             await self.tick()
             await asyncio.sleep(self._tick_s)
 
+    # -- others that need the robot -------------------------------------------
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def pause(self) -> None:
+        """An operator stopped Teleop: leave the robot alone until resume()."""
+        if not self._paused:
+            _logger.info("keep-ready: paused until Teleop is started again")
+        self._paused = True
+        self._stopped = True
+
+    def resume(self) -> None:
+        """An operator started something: the keeper looks after Teleop again."""
+        if self._paused:
+            _logger.info("keep-ready: resumed")
+        self._paused = False
+        self._failures = 0
+        self._message = None
+
+    def hold_off(self, seconds: float) -> None:
+        """Start nothing for ``seconds``: something else is taking the robot."""
+        self._next_at = max(self._next_at, self._clock() + seconds)
+
+    def note_stop(self) -> None:
+        """An operator stopped the running operation: that is not a failure.
+
+        Teleop starts again after :data:`RESTART_S`, so a follow-up action
+        (another operation, an update) gets the robot first.
+        """
+        self._stopped = True
+        self.hold_off(self._restart_s)
+
     # -- status -----------------------------------------------------------------
 
     def status(self) -> dict[str, Any]:
@@ -218,6 +279,8 @@ class ReadyKeeper:
         message: str | None = None
         if not self._enabled:
             state = "off"
+        elif self._paused and not self._hooks.operation_running():
+            state, message = "paused", MSG_PAUSED
         else:
             try:
                 state, message = self._live_state()
@@ -230,16 +293,20 @@ class ReadyKeeper:
         hooks = self._hooks
         locked = hooks.lockout()
         if not locked and hooks.operation_running():
-            # The operation has the hardware, so it was connected.
-            return "ready", None
+            phase = hooks.teleop_phase()
+            if phase == "ready":
+                return "ready", None
+            if phase == "starting":
+                return "starting", None
+            return "waiting", MSG_STOPPING if phase else MSG_OTHER_OPERATION
         blocker = self._blocker(locked)
         if blocker is not None:
             return "waiting", blocker
-        if self._attempting or not self._tried:
+        if self._attempting:
             return "connecting", None
         if self._message is not None:
             return "waiting", self._message
-        return "ready", None
+        return "starting", None
 
     def _blocker(self, locked: bool) -> str | None:
         """Why the keeper must not touch the hardware now, or None when it may."""
@@ -267,21 +334,36 @@ class ReadyKeeper:
         except Exception:  # noqa: BLE001 - the supervisor must outlive any step
             _logger.exception("keep-ready attempt failed")
             self._attempting = False
-            self._tried = True
             self._retry_later(MSG_UNEXPECTED)
 
     async def _decide(self) -> None:
         hooks = self._hooks
+        now = self._clock()
         locked = hooks.lockout()
         # The lockout reports as running too, but nothing runs behind it.
         if not locked and hooks.operation_running():
-            # The operation owns the buses and hands the links back when it
-            # ends. Look again as soon as it has.
-            self._failures = 0
-            self._next_at = 0.0
-            self._message = None
+            if self._running_since is None:
+                self._running_since = now
+            elif now - self._running_since >= self._stable_run_s:
+                self._failures = 0
             return
-        if self._blocker(locked) is not None:
+        if self._running_since is not None:
+            ran = now - self._running_since
+            self._running_since = None
+            if self._stopped:
+                # Stopped on purpose: start again after the hold-off.
+                self._message = None
+            elif ran >= self._stable_run_s:
+                # It ended by itself after working (motor power lost, say):
+                # start again soon.
+                self._failures = 0
+                self._message = None
+                self.hold_off(self._retry_min_s)
+            else:
+                # It ended early, again and again: a delay that grows.
+                self._retry_later(MSG_RUN_ENDED)
+        self._stopped = False
+        if self._paused or self._blocker(locked) is not None:
             return
         if self._clock() < self._next_at:
             return
@@ -292,16 +374,16 @@ class ReadyKeeper:
                 # everything checked above.
                 if self._must_stand_aside():
                     return
-                reason = await self._prepare(self._must_stand_aside)
+                reason = await self._bring_up()
         finally:
             self._attempting = False
         if reason is _STOOD_ASIDE:
             return
-        self._tried = True
         if reason is None:
-            self._failures = 0
+            # Count the run from here, so one that dies before the next look
+            # is still seen to have ended.
+            self._running_since = self._clock()
             self._message = None
-            self._next_at = self._clock() + self._check_s
             return
         if str(reason) != self._message:
             _logger.info("keep-ready: %s", reason)
@@ -332,14 +414,32 @@ class ReadyKeeper:
             _logger.warning("keep-ready: Jelly connect failed", exc_info=True)
         return _STOOD_ASIDE if stand_aside() else None
 
+    async def _bring_up(self) -> object:
+        """Prepare and start: None, the reason it failed, or stood aside."""
+        reason = await self._prepare(self._must_stand_aside)
+        if reason is not None:
+            return reason
+        if self._clock() < self._next_at:
+            # Something asked for the robot while the links connected.
+            return _STOOD_ASIDE
+        reason = await self._hooks.start_teleop()
+        if reason is not None and self._must_stand_aside():
+            # Someone else took the hardware first; that is not a failure.
+            return _STOOD_ASIDE
+        return reason
+
     def _must_stand_aside(self) -> bool:
         """Whether the world changed under an attempt (each step awaits)."""
         hooks = self._hooks
         locked = hooks.lockout()
-        return hooks.operation_running() or self._blocker(locked) is not None
+        return (
+            self._paused
+            or hooks.operation_running()
+            or self._blocker(locked) is not None
+        )
 
     def _retry_later(self, message: str) -> None:
         self._failures += 1
         delay = self._retry_min_s * 2 ** min(self._failures - 1, 16)
-        self._next_at = self._clock() + min(delay, self._retry_max_s)
+        self.hold_off(min(delay, self._retry_max_s))
         self._message = message

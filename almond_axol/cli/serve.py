@@ -75,8 +75,9 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Keep Axol and Jelly connected with no browser open. The motors "
-            "stay off until you turn on Motors on the Teleop page. On by "
+            "Keep Teleop running with no browser open, with the arm motors "
+            "off: the cameras, the 3D scene and the IK solver stay up. The "
+            "Motors switch on the Teleop page turns the arm motors on. On by "
             "default when run as the installed service, off when run by hand."
         ),
     )
@@ -190,7 +191,10 @@ def run(args: argparse.Namespace) -> None:
             "web/ in a checkout)"
         )
     if keep_ready:
-        print("  Keeping Axol connected. Turn on Motors on the Teleop page to drive.")
+        print(
+            "  Keeping Teleop running with the arm motors off. Turn on Motors "
+            "on the Teleop page to move the arms."
+        )
 
     if args.open:
         _open_browser_when_ready(local)

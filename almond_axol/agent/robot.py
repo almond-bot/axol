@@ -182,7 +182,9 @@ APPROACH_SPEED = 0.3
 # Most times one move is planned again to follow an object that moved.
 MAX_FOLLOWS = 3
 
-NOT_RUNNING = "Teleop isn't running. Ask the operator to turn on Motors."
+NOT_RUNNING = (
+    "Teleop isn't running. Ask the operator to press Start Teleop on the Teleop page."
+)
 STOPPED = "Stopped by the operator."
 NO_SUPPORT_IN_SCENE = (
     "The 3D scene doesn't show the surface under that object yet, so the arm "

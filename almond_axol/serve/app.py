@@ -70,6 +70,8 @@ from .jelly_link import JELLY_DEVICES, JellyLink, device_presence
 from .lidar_link import DEFAULT_POINTS, LidarHub, MapInUseError, lidar_configured
 from .manager import Session, SessionManager
 from .ready import (
+    MSG_UNEXPECTED,
+    TELEOP_ARGS,
     ReadyHooks,
     ReadyKeeper,
     TeleopPhase,
@@ -110,6 +112,8 @@ _KEEP_READY_SURVEY_WAIT_S = 5.0
 _KEEP_READY_SILENT = "Axol isn't answering. Turn on its power."
 _KEEP_READY_SOME_SILENT = "Some of Axol's motors aren't answering. Check their power."
 _KEEP_READY_NO_LINK = "Axol could not connect. Check its power and its USB cable."
+# How long the keeper waits after stopping its idle Teleop for something else.
+_FREE_ROBOT_HOLD_S = 15.0
 
 
 class RunRequest(BaseModel):
@@ -314,6 +318,12 @@ class OpStopRequest(BaseModel):
     """
 
     arms: Literal["ask", "rest", "hold"] | None = None
+
+
+class MotorsRequest(BaseModel):
+    """Turn the arm motors of the running Teleop on or off."""
+
+    on: bool
 
 
 class EpisodeRequest(BaseModel):
@@ -1627,6 +1637,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         release, main and another branch; ``bundle`` installs the uploaded
         offline bundle.
         """
+        await _free_robot()
         if req is not None and req.bundle:
             bundle = bundles.ready_bundle()
             if bundle is None:
@@ -2423,6 +2434,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             return JSONResponse(
                 {"error": f"unknown command: {command_id}"}, status_code=400
             )
+        await _free_robot()
 
         async with session_launch_reservation:
             # Subprocess-backed commands do not pass through OperationRunner,
@@ -4013,7 +4025,68 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             "policy": runner.policy_state(),
             "lockout": runner.hardware_cleanup_lockout(),
             "keepReady": keeper.status(),
+            "motors": _teleop_motors(),
         }
+
+    def _teleop_motors() -> dict[str, Any] | None:
+        """The running Teleop's arm motors, or None when no Teleop runs."""
+        session = _jog_session()
+        state = getattr(session, "motors_state", None)
+        if state is None:
+            return None
+        try:
+            return dict(state())
+        except Exception:  # noqa: BLE001 - a status read never fails
+            return None
+
+    def _idle_teleop() -> bool:
+        """The running operation is Teleop with its arm motors off: nothing
+        moves, so anything else that needs the robot may stop it."""
+        if _keep_ready_teleop_phase() is None:
+            return False
+        motors = _teleop_motors()
+        if motors is None:
+            # Still starting: idle only when it starts with the motors off.
+            session = runner.current()
+            return session is not None and not flag_value(
+                session.args.get("teleop.start_motors"), True
+            )
+        return not motors.get("on", True)
+
+    async def _free_robot() -> None:
+        """Stop the idle Teleop (motors off) so something else gets the robot.
+
+        Holds the keeper off while it stops, and waits up to 30 s for it to
+        end. Nothing happens while another operation runs.
+        """
+        if not runner.is_running() or not _idle_teleop():
+            return
+        keeper.hold_off(_FREE_ROBOT_HOLD_S)
+        _logger.info("Stopping the idle Teleop for another task.")
+        await asyncio.to_thread(runner.stop, None)
+        deadline = time.monotonic() + 30.0
+        while runner.is_running() and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+
+    @app.post("/api/teleop/motors")
+    async def teleop_motors(req: MotorsRequest) -> JSONResponse:
+        """Turn the arm motors on (then move the arms to rest) or off (after
+        moving them to rest). Teleop, the cameras and the scene keep running."""
+        session = _jog_session()
+        if session is None or not hasattr(session, "set_motors"):
+            return JSONResponse(
+                {"error": "Teleop is starting. Try again in a moment."},
+                status_code=409,
+            )
+        try:
+            state = await asyncio.to_thread(session.set_motors, req.on)
+        except Exception as exc:  # noqa: BLE001 - reported on the switch
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        if state.get("error"):
+            return JSONResponse(
+                {"error": state["error"], "motors": state}, status_code=409
+            )
+        return JSONResponse({"motors": state})
 
     @app.post("/api/op/clear-lockout")
     async def op_clear_lockout() -> JSONResponse:
@@ -4039,6 +4112,14 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
 
     @app.post("/api/op/start")
     async def op_start(req: OpStartRequest) -> JSONResponse:
+        # An operator's Start ends the pause their Stop began (see .ready).
+        keeper.resume()
+        if req.op == "teleop" and _keep_ready_teleop_phase() in ("starting", "ready"):
+            # Teleop is already up on Axol: that is what was asked for.
+            session = runner.current()
+            assert session is not None
+            return JSONResponse(session.to_dict())
+        await _free_robot()
         if not _start_wants_prepare(req):
             return await _start_operation(req)
         # One bring-up at a time: a Start pressed while the keep-ready
@@ -4244,6 +4325,13 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             if runner.arms_need_stop_choice():
                 return JSONResponse({"needsChoice": True})
             arms = None
+        if _keep_ready_teleop_phase() is not None:
+            # Stopping Teleop frees the robot (for a terminal command, say):
+            # it stays stopped until the next Start.
+            keeper.pause()
+        elif runner.is_running():
+            # Teleop comes back once the other operation ends.
+            keeper.note_stop()
         session = await asyncio.to_thread(runner.stop, arms)
         if session is None:
             return JSONResponse({"error": "no operation running"}, status_code=404)
@@ -4258,12 +4346,14 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
 
     # -- keep ready (serve/ready.py) ----------------------------------------
     #
-    # The supervisor that keeps Axol and Jelly connected with no page open.
-    # It only connects the idle links, which read the motors and never enable
-    # one: Teleop starts when an operator asks (op_start). Its steps call the
-    # endpoint coroutines above, the ones a page's own requests run, so every
-    # reservation, discovery rule and manual-disconnect pause they hold
-    # applies to it unchanged. A Start with ``prepare`` runs the same steps.
+    # The supervisor that keeps Teleop running with no page open: it connects
+    # Axol and Jelly, then starts Teleop with the arm motors off (cameras,
+    # scene and IK running). It never enables an arm motor; the page's Motors
+    # switch does (/api/teleop/motors). Its steps call the endpoint coroutines
+    # above, the ones a page's own requests run, so every reservation,
+    # discovery rule and manual-disconnect pause they hold applies to it
+    # unchanged. A Start with ``prepare`` runs the same connect steps, and
+    # anything else that needs the robot stops the idle Teleop (_free_robot).
 
     def _response_body(response: JSONResponse) -> dict[str, Any]:
         """The JSON object one of this app's own responses carries."""
@@ -4305,7 +4395,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 # ``sim`` is a per-run field, so it is named here rather than
                 # left to a saved value.
                 "teleop",
-                settings.merged_args("teleop", {"sim": False}),
+                settings.merged_args("teleop", dict(TELEOP_ARGS)),
             )
             flags = {
                 flag: flag_value(args.get(flag), flag_default(cmd, flag))
@@ -4426,9 +4516,33 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                     _response_body(result).get("error"),
                 )
 
+    async def _keep_ready_start_teleop() -> str | None:
+        # No camera spec of its own: the start streams every assigned camera.
+        response = await _start_operation(
+            OpStartRequest(op="teleop", args=dict(TELEOP_ARGS))
+        )
+        body = _response_body(response)
+        if response.status_code == 200 and body.get("status") != "error":
+            return None
+        _logger.info("keep-ready: Teleop did not start: %s", body.get("error"))
+        if response.status_code == 200:
+            # The run failed while it was set up. Its session keeps the detail.
+            return MSG_UNEXPECTED
+        # Motors that do not answer are nearly always switched off. Say that
+        # rather than list them; any other refusal is passed on as it is.
+        link = robot.status()
+        faults = link.get("faults") or []
+        if link.get("connected") and faults:
+            if not link.get("reachableCount"):
+                return _KEEP_READY_SILENT
+            if all(fault.get("problem") == "unreachable" for fault in faults):
+                return _KEEP_READY_SOME_SILENT
+        return str(body.get("error") or MSG_UNEXPECTED)
+
     keeper = ReadyKeeper(
         ReadyHooks(
             operation_running=lambda: runner.is_running(),
+            teleop_phase=_keep_ready_teleop_phase,
             session_active=_diagnostic_session_active,
             # A provision rewrites the host as an update does.
             updating=lambda: bool(updater.updating or updater.installing),
@@ -4437,6 +4551,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             discover=_keep_ready_discover,
             connect_robot=_keep_ready_connect_robot,
             connect_jelly=_keep_ready_connect_jelly,
+            start_teleop=_keep_ready_start_teleop,
         ),
         enabled=keep_ready,
     )

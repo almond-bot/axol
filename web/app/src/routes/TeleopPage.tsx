@@ -4,9 +4,10 @@
  * hands it to the workspace, and it owns what talks to the host: starting
  * and stopping Teleop, saving settings, updating and powering down.
  *
- * The robot computer keeps Axol connected and never turns the motors on by
- * itself. The **Motors** switch turns them on and starts Teleop, and off
- * again. The page works with the real Axol only.
+ * The robot computer keeps Teleop running with the arm motors off: the
+ * cameras, the 3D scene and the IK solver are always up. The **Motors**
+ * switch turns the arm motors on and off inside that run, and the status
+ * menu stops and starts Teleop. The page works with the real Axol only.
  */
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Loader2 } from "lucide-react"
@@ -45,6 +46,7 @@ import {
   serverHttpBase,
   setServerBase,
   shutdownHost,
+  setTeleopMotors,
   startOperation,
   startUpdate,
   stopOperation,
@@ -249,7 +251,8 @@ export default function TeleopPage() {
 
   // Teleop on the robot: the host connects the hardware first. `again` is
   // the run being restarted, so a simulated one comes back as it was.
-  const launch = async (again: SessionInfo | null = null) => {
+  // `motors` false starts it with the arm motors off.
+  const launch = async (again: SessionInfo | null = null, motors = true) => {
     const args: Record<string, FormValue> = {}
     const inSim = String(again?.args?.sim) === "true"
     if (inSim)
@@ -257,6 +260,7 @@ export default function TeleopPage() {
         const value = again?.args?.[key]
         if (value != null) args[key] = value as FormValue
       }
+    else if (!motors) args["teleop.start_motors"] = false
     const started = await startOperation("teleop", args, undefined, !inSim)
     setOp((current) => (current ? { ...current, running: true, session: started } : current))
   }
@@ -268,12 +272,21 @@ export default function TeleopPage() {
     else setOp((current) => (current ? { ...current, session: stopped } : current))
   }
   // The switch stays where the operator put it until the host answers.
-  // Turning it on starts Teleop on the robot, turning it off stops the run.
+  // While Teleop runs it turns the arm motors on and off (the arms go to
+  // rest). With nothing running, on starts Teleop and off stops the run.
   const [pending, setPending] = useState<boolean | null>(null)
   const setMotors = (on: boolean) => {
     setPending(on)
-    void act(() => (on ? launch() : stop())).finally(() => setPending(null))
+    void act(async () => {
+      if (view.motorsInTeleop) {
+        const motors = await setTeleopMotors(on)
+        setOp((current) => (current ? { ...current, motors } : current))
+      } else if (on) await launch()
+      else await stop()
+    }).finally(() => setPending(null))
   }
+  const stopTeleop = () => act(stop)
+  const startTeleop = () => act(() => launch(null, false))
   // Stop the way the operator chose. Gravity comp leaves the motors holding,
   // waits for Teleop to end, then starts gravity compensation, so the arms
   // are never unpowered in between.
@@ -299,14 +312,16 @@ export default function TeleopPage() {
       loadSettings()
       if (teleop) setChangedIn(teleop.id)
     })
-  // The arms hold their pose while Teleop restarts.
+  // The arms hold their pose while Teleop restarts, and the motors come
+  // back as they were.
   const restart = () =>
     act(async () => {
+      const motors = view.motorsOn
       if (teleop) {
         await stopOperation("hold")
         await waitUntilIdle(60_000)
       }
-      await launch(teleop)
+      await launch(teleop, motors)
     })
 
   // Updating and powering down both need the host idle: park the arms first.
@@ -347,7 +362,7 @@ export default function TeleopPage() {
     teleopOnRobot: teleop !== null && String(teleop.args?.sim) !== "true",
     disabled: busy || op?.lockout === true || updating,
     stopTeleop: park,
-    startTeleop: () => launch(),
+    startTeleop: () => launch(null, false),
     onError: toast.error,
   })
 
@@ -357,6 +372,7 @@ export default function TeleopPage() {
     solverReady,
     keepReady: op?.keepReady ?? null,
     lockout: op?.lockout === true,
+    motors: op?.motors ?? null,
     calibrating: calibration.running,
   })
 
@@ -432,6 +448,8 @@ export default function TeleopPage() {
               pending={pending}
               locked={op?.lockout === true}
               onMotors={setMotors}
+              onStopTeleop={stopTeleop}
+              onStartTeleop={startTeleop}
               onRecheck={recheck}
             />
           }

@@ -27,7 +27,7 @@ Run `battery.find` with nothing else running on the robot and the charger unplug
 <Note>
   A pack accepts one Bluetooth connection at a time. The `axol` service holds the paired packs while it runs, so `battery.find` and `battery.status` can't reach them. To use these commands:
 
-  1. Turn off **Motors** on the Teleop page.
+  1. Press **Stop Teleop** in the status menu of the Teleop page.
   2. Stop the service with `sudo systemctl stop axol`.
   3. Run the command.
   4. Start the service again with `sudo systemctl start axol`. It reads the paired packs when it starts.

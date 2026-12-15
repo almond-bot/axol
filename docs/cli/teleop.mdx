@@ -6,7 +6,7 @@ description: "Run Teleop from a terminal, on the robot or in the browser visuali
 Runs Teleop from a terminal. Teleop runs on the real robot by default. Pass `--sim` to use the browser visualizer instead.
 
 <Note>
-  With the [one-command install](/installation), the [Teleop page](/guides/control-panel) runs Teleop while **Motors** is on. Turn off **Motors** on the page before you run `axol teleop` on the robot.
+  With the [one-command install](/installation), the [Teleop page](/guides/control-panel) keeps Teleop running. Before you run `axol teleop` on the robot, press **Stop Teleop** in the page's status menu.
 </Note>
 
 A terminal run takes its input from VR controllers through its VR server on port 8000: the hand poses, grips, triggers, buttons and thumbsticks. On start it prints the robot's hostname (`.local`) and local IP address for the client to connect to. See [`almond_axol.vr`](/api/vr) for the input. The Teleop page doesn't drive a terminal run.
