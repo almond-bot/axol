@@ -2,10 +2,12 @@
  * The run, first on Teleop's toolbar. The **Motors** switch turns the arm
  * motors on (the arms go to rest) and off (after going to rest). Next to it,
  * one word says where Teleop is (Ready, Motors off, Starting, Waiting), with a
- * menu that explains it and stops or starts Teleop.
+ * menu that explains it and stops or starts Teleop. A page that the robot
+ * computer doesn't serve also names the address it talks to there, and can
+ * switch to another one.
  */
 import { useState } from "react"
-import { Loader2, Play, RefreshCw, Square } from "lucide-react"
+import { Loader2, Play, RefreshCw, Server, Square } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { OverlayPopover } from "@/components/teleop/overlay"
@@ -29,6 +31,8 @@ export function RunMenu({
   onStopTeleop,
   onStartTeleop,
   onRecheck,
+  host = null,
+  onChangeHost,
 }: {
   view: RunView
   /** A start or stop the page sent is on its way. */
@@ -41,6 +45,9 @@ export function RunMenu({
   onStopTeleop: () => void
   onStartTeleop: () => void
   onRecheck: () => void
+  /** The robot computer's address, on a page it doesn't serve. Null hides it. */
+  host?: string | null
+  onChangeHost?: () => void
 }) {
   const [open, setOpen] = useState(false)
   const working = busy || view.tone === "busy"
@@ -124,6 +131,24 @@ export function RunMenu({
           <Button variant="outline" size="sm" disabled={busy} onClick={onRecheck}>
             {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />} Check motors again
           </Button>
+        )}
+
+        {host && onChangeHost && (
+          <div className="flex flex-col gap-1.5 border-t border-white/10 pt-2">
+            <p data-testid="run-host" className="truncate text-white/60" title={host}>
+              Robot computer: <span className="text-white/90">{host}</span>
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setOpen(false)
+                onChangeHost()
+              }}
+            >
+              <Server /> Change robot computer
+            </Button>
+          </div>
         )}
       </OverlayPopover>
     </>

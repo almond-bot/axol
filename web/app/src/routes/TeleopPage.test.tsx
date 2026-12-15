@@ -16,6 +16,8 @@ const api = vi.hoisted(() => ({
   infoFails: 0,
   /** A Stop asks what the arms do (they are away from rest). */
   needsChoice: true,
+  /** The server base each status poll went to. */
+  polled: [] as string[],
 }))
 
 const teleop = (patch: Partial<SessionInfo> = {}): SessionInfo => ({
@@ -30,101 +32,117 @@ const teleop = (patch: Partial<SessionInfo> = {}): SessionInfo => ({
   ...patch,
 })
 
-vi.mock("@/lib/supervisor", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/supervisor")>()),
-  servedByBackend: () => api.served,
-  fetchOpStatus: async () => {
-    if (api.opFails || !api.op) throw new Error("offline")
-    return api.op
-  },
-  fetchInfo: async () => {
-    if (api.infoFails > 0) {
-      api.infoFails -= 1
-      throw new Error("HTTP 502")
-    }
-    return {
-      hostname: "axol",
-      lanIp: "10.0.0.5",
-      viewerPort: 8002,
-      vrPort: 8000,
+vi.mock("@/lib/supervisor", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/supervisor")>()
+  return {
+    ...real,
+    servedByBackend: () => api.served,
+    fetchOpStatus: async () => {
+      api.polled.push(real.apiUrl(""))
+      if (api.opFails || !api.op) throw new Error("offline")
+      return api.op
+    },
+    fetchInfo: async () => {
+      if (api.infoFails > 0) {
+        api.infoFails -= 1
+        throw new Error("HTTP 502")
+      }
+      return {
+        hostname: "axol",
+        lanIp: "10.0.0.5",
+        viewerPort: 8002,
+        vrPort: 8000,
+        version: "0.2.55",
+        commit: "abc",
+        features: ["scene"],
+      }
+    },
+    fetchRobotStatus: async () => ({
+      state: "busy",
+      connected: true,
+      error: null,
+      lastPing: 1,
+      motors: [
+        {
+          arm: "left",
+          joint: "ELBOW",
+          reachable: null,
+          status: "OK",
+          temperature: 41,
+          voltage: 24,
+        },
+      ],
+      motorCount: 1,
+      reachableCount: 0,
+    }),
+    fetchJellyStatus: async () => {
+      throw new Error("HTTP 404")
+    },
+    fetchBatteryStatus: async () => {
+      throw new Error("HTTP 404")
+    },
+    fetchSafetyStatus: async () => {
+      throw new Error("HTTP 404")
+    },
+    fetchSettings: async () => api.settings,
+    fetchUpdateStatus: async () => ({
+      enabled: true,
+      channel: "release",
       version: "0.2.55",
-      commit: "abc",
-      features: ["scene"],
-    }
-  },
-  fetchRobotStatus: async () => ({
-    state: "busy",
-    connected: true,
-    error: null,
-    lastPing: 1,
-    motors: [
-      { arm: "left", joint: "ELBOW", reachable: null, status: "OK", temperature: 41, voltage: 24 },
-    ],
-    motorCount: 1,
-    reachableCount: 0,
-  }),
-  fetchJellyStatus: async () => {
-    throw new Error("HTTP 404")
-  },
-  fetchBatteryStatus: async () => {
-    throw new Error("HTTP 404")
-  },
-  fetchSafetyStatus: async () => {
-    throw new Error("HTTP 404")
-  },
-  fetchSettings: async () => api.settings,
-  fetchUpdateStatus: async () => ({
-    enabled: true,
-    channel: "release",
-    version: "0.2.55",
-    remoteVersion: "0.2.56",
-    updateAvailable: true,
-    idle: true,
-    state: "idle",
-    phase: null,
-    error: null,
-  }),
-  startOperation: async (...args: unknown[]) => {
-    api.calls.push(`start:${String(args[0])}`)
-    api.startArgs.push(args)
-    const started = teleop({ id: "s2", command: String(args[0]), status: "starting" })
-    api.op = { running: true, session: started, policy: null }
-    return started
-  },
-  stopOperationOrAsk: async () => {
-    api.calls.push("stop:ask")
-    if (api.needsChoice) return { needsChoice: true }
-    api.op = { running: false, session: teleop({ status: "exited" }), policy: null }
-    return api.op.session
-  },
-  setTeleopMotors: async (on: boolean) => {
-    api.calls.push(`motors:${on}`)
-    const motors = { on, changing: null, error: null, switchable: true }
-    if (api.op) api.op = { ...api.op, motors }
-    return motors
-  },
-  stopOperation: async (arms?: string) => {
-    api.calls.push(`stop:${arms}`)
-    api.op = { running: false, session: teleop({ status: "exited" }), policy: null }
-    return api.op.session
-  },
-  saveSettings: async (patch: unknown) => {
-    api.calls.push(`save:${JSON.stringify(patch)}`)
-    return { values: { "axol.gripper": "parallel" }, cameras: null, schema: [], advancedSchema: [] }
-  },
-  startUpdate: async (target?: unknown) => {
-    api.calls.push(target ? `update:${JSON.stringify(target)}` : "update")
-    return { started: true }
-  },
-  shutdownHost: async () => {
-    api.calls.push("shutdown")
-    return { ok: true }
-  },
-  restartHost: async () => {
-    api.calls.push("restart-host")
-    return { ok: true }
-  },
-}))
+      remoteVersion: "0.2.56",
+      updateAvailable: true,
+      idle: true,
+      state: "idle",
+      phase: null,
+      error: null,
+    }),
+    startOperation: async (...args: unknown[]) => {
+      api.calls.push(`start:${String(args[0])}`)
+      api.startArgs.push(args)
+      const started = teleop({ id: "s2", command: String(args[0]), status: "starting" })
+      api.op = { running: true, session: started, policy: null }
+      return started
+    },
+    stopOperationOrAsk: async () => {
+      api.calls.push("stop:ask")
+      if (api.needsChoice) return { needsChoice: true }
+      api.op = { running: false, session: teleop({ status: "exited" }), policy: null }
+      return api.op.session
+    },
+    setTeleopMotors: async (on: boolean) => {
+      api.calls.push(`motors:${on}`)
+      const motors = { on, changing: null, error: null, switchable: true }
+      if (api.op) api.op = { ...api.op, motors }
+      return motors
+    },
+    stopOperation: async (arms?: string) => {
+      api.calls.push(`stop:${arms}`)
+      api.op = { running: false, session: teleop({ status: "exited" }), policy: null }
+      return api.op.session
+    },
+    saveSettings: async (patch: unknown) => {
+      api.calls.push(`save:${JSON.stringify(patch)}`)
+      return {
+        values: { "axol.gripper": "parallel" },
+        cameras: null,
+        schema: [],
+        advancedSchema: [],
+      }
+    },
+    startUpdate: async (target?: unknown) => {
+      api.calls.push(target ? `update:${JSON.stringify(target)}` : "update")
+      return { started: true }
+    },
+    shutdownHost: async () => {
+      api.calls.push("shutdown")
+      return { ok: true }
+    },
+    restartHost: async () => {
+      api.calls.push("restart-host")
+      return { ok: true }
+    },
+  }
+})
 
 const workspace = vi.hoisted(() => ({ props: null as Record<string, unknown> | null }))
 vi.mock("@/components/teleop/teleop-workspace", () => ({
@@ -164,6 +182,7 @@ beforeEach(() => {
   api.served = true
   api.calls = []
   api.startArgs = []
+  api.polled = []
   api.settings = {
     values: { "axol.gripper": "parcel_v2", "jelly.design": "v2" },
     cameras: { serials: { overhead: "101", left_arm: "", right_arm: "202" } },
@@ -212,6 +231,21 @@ const button = (name: string) =>
 const click = async (name: string) => {
   await act(async () => button(name)!.click())
   await settle()
+}
+const connectDialog = () =>
+  document.querySelector('[role="dialog"][aria-labelledby="connect-title"]')
+const dialogButton = (name: string) =>
+  [...(connectDialog()?.querySelectorAll("button") ?? [])].find(
+    (b) => b.textContent?.trim() === name
+  )
+const addressInput = () =>
+  document.querySelector<HTMLInputElement>('input[aria-label="Robot computer address"]')!
+const typeAddress = async (value: string) => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!
+  await act(async () => {
+    setter.call(addressInput(), value)
+    addressInput().dispatchEvent(new Event("input", { bubbles: true }))
+  })
 }
 const toggle = (name: string) =>
   document.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${name}"]`)!
@@ -455,6 +489,76 @@ describe("TeleopPage", () => {
     api.opFails = true
     await settle(3100)
     expect(document.body.textContent).toContain("Can't reach axol.local.")
+  })
+
+  it("offers no other robot computer on the page the robot computer serves", async () => {
+    await render()
+    await click("Starting")
+    expect(container.querySelector('[data-testid="run-detail"]')).not.toBeNull()
+    expect(button("Change robot computer")).toBeUndefined()
+    expect(container.querySelector('[data-testid="run-host"]')).toBeNull()
+  })
+
+  it("switches to another robot computer from the status menu", async () => {
+    localStorage.setItem("axolServerHost", "100.95.154.52")
+    api.served = false
+    await render()
+    expect(api.polled.at(-1)).toBe("https://100.95.154.52:8001")
+    await click("Starting")
+    expect(container.querySelector('[data-testid="run-host"]')?.textContent).toBe(
+      "Robot computer: 100.95.154.52"
+    )
+
+    // Cancel changes nothing.
+    await click("Change robot computer")
+    expect(connectDialog()).not.toBeNull()
+    expect(addressInput().value).toBe("100.95.154.52")
+    // Online, the dialog reports nothing as unreachable.
+    expect(document.body.textContent).not.toContain("Can't reach")
+    await typeAddress("192.168.2.4:8001")
+    await act(async () => dialogButton("Cancel")!.click())
+    await settle(1100)
+    expect(connectDialog()).toBeNull()
+    expect(localStorage.getItem("axolServerHost")).toBe("100.95.154.52")
+    expect(api.polled.at(-1)).toBe("https://100.95.154.52:8001")
+
+    // An empty address can't be connected to.
+    await click("Starting")
+    await click("Change robot computer")
+    expect(addressInput().value).toBe("100.95.154.52")
+    await typeAddress("  ")
+    expect(dialogButton("Connect")!.disabled).toBe(true)
+
+    await typeAddress("192.168.2.4:8001")
+    await act(async () => dialogButton("Connect")!.click())
+    await settle(1100)
+    expect(connectDialog()).toBeNull()
+    expect(localStorage.getItem("axolServerHost")).toBe("192.168.2.4:8001")
+    expect(api.polled.at(-1)).toBe("https://192.168.2.4:8001")
+    expect(workspace.props!.video).toEqual({ host: "192.168.2.4:8001", vrPort: 8000 })
+    await click("Starting")
+    expect(container.querySelector('[data-testid="run-host"]')?.textContent).toBe(
+      "Robot computer: 192.168.2.4:8001"
+    )
+  })
+
+  it("offers the certificate for a robot computer that doesn't answer", async () => {
+    localStorage.setItem("axolServerHost", "100.95.154.52")
+    api.served = false
+    await render()
+    await click("Starting")
+    await click("Change robot computer")
+    await typeAddress("192.168.2.4")
+    api.opFails = true
+    await act(async () => dialogButton("Connect")!.click())
+    await settle(1100)
+    // The offline dialog takes over, for the address just entered.
+    expect(document.body.textContent).toContain("Can't reach 192.168.2.4.")
+    expect(dialogButton("Cancel")).toBeUndefined()
+    const open = vi.spyOn(window, "open").mockReturnValue(null)
+    await act(async () => dialogButton("Authorize certificate")!.click())
+    expect(open).toHaveBeenCalledWith("https://192.168.2.4:8001/__accept", "_blank", "noopener")
+    open.mockRestore()
   })
 
   it("asks the host who it is again when the first try fails", async () => {

@@ -132,6 +132,8 @@ export default function TeleopPage() {
     return saved
   })
   const [hostDraft, setHostDraft] = useState(host)
+  // The operator opened the address dialog from the status menu.
+  const [changingHost, setChangingHost] = useState(false)
 
   const [info, setInfo] = useState<ServerInfo | null>(null)
   const [op, setOp] = useState<OpStatus | null>(null)
@@ -408,6 +410,8 @@ export default function TeleopPage() {
 
   const connect = () => {
     const next = hostDraft.trim()
+    if (!next) return
+    setChangingHost(false)
     saveText(HOST_KEY, next)
     setServerBase(next)
     epoch.current += 1
@@ -420,6 +424,18 @@ export default function TeleopPage() {
   // The hosted page has no robot computer at its own address, so it asks.
   const servedHere = host ? servedByBackend() : ownAnswered
   const askHost = !online && !servedHere && (op === null ? misses >= 1 : true)
+  // From the status menu, the same dialog switches to another address. The
+  // robot computer's own page has a fixed address.
+  const changeHost = () => {
+    setHostDraft(host)
+    setChangingHost(true)
+  }
+  const cancelHost = () => {
+    setHostDraft(host)
+    setChangingHost(false)
+  }
+  const showConnect = askHost || changingHost
+  const canCancel = changingHost && !askHost
 
   return (
     <>
@@ -451,6 +467,8 @@ export default function TeleopPage() {
               onStopTeleop={stopTeleop}
               onStartTeleop={startTeleop}
               onRecheck={recheck}
+              host={servedHere ? null : host || null}
+              onChangeHost={changeHost}
             />
           }
           toolbarEnd={
@@ -492,13 +510,16 @@ export default function TeleopPage() {
         />
       </Suspense>
 
-      {askHost && (
+      {showConnect && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
           <Card
             role="dialog"
             aria-modal="true"
             aria-labelledby="connect-title"
             className="w-full max-w-sm gap-4 bg-[#1a1a1a] p-5"
+            onKeyDown={(event) => {
+              if (canCancel && event.key === "Escape") cancelHost()
+            }}
           >
             <div className="flex flex-col gap-1">
               <h1 id="connect-title" className="font-heading text-base font-semibold">
@@ -526,7 +547,12 @@ export default function TeleopPage() {
                 Connect
               </Button>
             </form>
-            {host && (
+            {canCancel && (
+              <Button variant="outline" size="sm" className="self-end" onClick={cancelHost}>
+                Cancel
+              </Button>
+            )}
+            {askHost && host && (
               <div role="alert" className="flex flex-col gap-2 text-xs text-amber-200">
                 <p>
                   Can&apos;t reach {host}. Check the address, and that the robot computer is on and
@@ -536,7 +562,8 @@ export default function TeleopPage() {
                   variant="outline"
                   size="sm"
                   className="self-start"
-                  onClick={() => void authorizeCert(serverHttpBase(host)).then(connect)}
+                  disabled={!hostDraft.trim()}
+                  onClick={() => void authorizeCert(serverHttpBase(hostDraft)).then(connect)}
                 >
                   Authorize certificate
                 </Button>
