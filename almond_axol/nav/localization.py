@@ -626,6 +626,7 @@ def find_map(
     load: Callable[[str], Map] = Map.load,
     localizer: Callable[[Map, np.ndarray], Localizer] = Localizer,
     stop: Callable[[], bool] = lambda: False,
+    scores: dict[str, float] | None = None,
 ) -> MapMatch | None:
     """The saved map the robot is on, from a scan, or None.
 
@@ -634,7 +635,8 @@ def find_map(
     Each map (``names``, default :func:`maps_by_use`) is searched around
     where the robot was last on it and then whole; the best match at or above
     ``min_match`` wins. Stops trying more maps after ``budget_s`` or once
-    ``stop()`` is true.
+    ``stop()`` is true. ``scores`` is filled with each tried map's score, so
+    a caller can say how close a search that found nothing came.
     """
     start = time.monotonic()
     best: MapMatch | None = None
@@ -648,6 +650,8 @@ def find_map(
             _logger.warning("could not try map %s", name, exc_info=True)
             continue
         _logger.info("map %s matches %.0f%%", name, score * 100)
+        if scores is not None:
+            scores[name] = float(score)
         if score >= min_match and (best is None or score > best.match):
             best = MapMatch(name, np.asarray(pose, float), float(score))
     return best

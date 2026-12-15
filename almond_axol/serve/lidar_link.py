@@ -71,9 +71,13 @@ A live map that nobody chose (the map starts live) looks for the saved map
 the robot is on: after its first second of scans, a thread searches each
 saved map (:func:`~almond_axol.nav.localization.find_map`), and on a good
 match the hub switches to localizing on that map, starting from where the
-match put the robot. The map status's ``"found"`` then names it. Choosing a
-map (``map-source``, live included) or resetting the map turns this off
-until the map stops.
+match put the robot. The map status's ``"found"`` then names it. One second
+of scans can fall short of a match the next second would make (someone
+standing by the robot is enough), so a search that finds nothing is tried
+again on fresh scans, :data:`MATCH_TRIES` searches in all with a growing
+wait between them. They end there, so a map being made in a new place is
+not swapped for a saved one minutes in. Choosing a map (``map-source``,
+live included) or resetting the map turns this off until the map stops.
 :meth:`LidarHub.delete_map` deletes a saved map that isn't in use.
 
 On a saved map, a running Jog session can drive the robot to goals
@@ -123,6 +127,11 @@ RETRY_S = 3.0
 STATUS_PERIOD_S = 1.0
 # Messages a slow viewer may have waiting before new scans are skipped.
 QUEUE_LIMIT = 4
+# Searches for the saved map the robot is on, per live map, and the wait (s)
+# after the first that finds none. The wait doubles each time: 5, 10, 20 and
+# 40 s, so the last search starts within about two minutes.
+MATCH_TRIES = 5
+MATCH_RETRY_S = 5.0
 
 
 def thin_frame(
@@ -431,12 +440,15 @@ class LidarHub:
         self._map_save_request: tuple[str, bool] | None = None
         self._map_save: dict[str, Any] | None = None
         # Finding the saved map the robot is on (see the module docs): on
-        # until someone chooses a map; the epoch it was tried for; the thread
-        # and its answer (epoch, match, odometry pose of the scans).
+        # until someone chooses a map; the epoch being searched, how many
+        # searches it has had and when the next may start; the thread and its
+        # answer (epoch, match, odometry pose of the scans, every map's score).
         self._auto_match = True
         self._match_tried: int | None = None
+        self._match_tries = 0
+        self._match_after = 0.0
         self._match_thread: threading.Thread | None = None
-        self._match_result: tuple[int, Any, np.ndarray] | None = None
+        self._match_result: tuple[int, Any, np.ndarray, dict[str, float]] | None = None
         # Where the next saved map should look for the robot first, and the
         # map found automatically (shown in the status).
         self._map_guess: Any = None
@@ -926,19 +938,31 @@ class LidarHub:
         own thread and its answer is taken here on a later frame."""
         result, self._match_result = self._match_result, None
         if result is not None:
-            self._take_match(live, *result)
+            epoch, match, odom_pose, scores = result
+            if match is None:
+                self._missed_match(epoch, scores)
+            else:
+                self._take_match(live, epoch, match, odom_pose)
             return
         if (
             not self._auto_match
             or self._map_source is not None
-            or self._match_tried == self._map_epoch
             or (self._match_thread is not None and self._match_thread.is_alive())
         ):
+            return
+        if self._match_tried != self._map_epoch:
+            # A new live map: its searches start over.
+            self._match_tried = self._map_epoch
+            self._match_tries = 0
+            self._match_after = 0.0
+        if self._match_tries >= MATCH_TRIES or time.monotonic() < self._match_after:
             return
         scans = getattr(live, "match_scans", lambda: None)()
         if scans is None:
             return
-        self._match_tried = self._map_epoch
+        self._match_tries += 1
+        # A search that ends without an answer waits like one that missed.
+        self._match_after = time.monotonic() + self._match_wait()
         # Loaded here, on the map thread, not first on the search's own.
         from ..nav.localization import find_map, maps_by_use
 
@@ -950,6 +974,7 @@ class LidarHub:
         mount = self._mount.copy()
 
         def search() -> None:
+            scores: dict[str, float] = {}
             try:
                 match = find_map(
                     points,
@@ -957,17 +982,41 @@ class LidarHub:
                     mount,
                     names,
                     stop=lambda: self._closed or epoch != self._map_epoch,
+                    scores=scores,
                 )
             except Exception:  # noqa: BLE001 - keep the live map
                 _logger.exception("looking for a saved map failed")
                 return
-            self._match_result = (epoch, match, odom_pose)
+            self._match_result = (epoch, match, odom_pose, scores)
             self._map_wake.set()
 
         self._match_thread = threading.Thread(
             target=search, name="lidar-map-find", daemon=True
         )
         self._match_thread.start()
+
+    def _match_wait(self) -> float:
+        """How long (s) to wait after the search just started before the next."""
+        return MATCH_RETRY_S * 2 ** (self._match_tries - 1)
+
+    def _missed_match(self, epoch: int, scores: dict[str, float]) -> None:
+        """A search found no saved map: wait, then look again on fresh scans.
+        The last search of a live map says in the log how close it came."""
+        if epoch != self._map_epoch:
+            return
+        self._match_after = time.monotonic() + self._match_wait()
+        if self._match_tries < MATCH_TRIES or not scores:
+            return
+        from ..nav.localization import FIND_MAP_RATIO
+
+        name = max(scores, key=lambda n: scores[n])
+        _logger.warning(
+            "No saved map matched the lidar scans. The closest was %s at %.0f%%, "
+            "and a match needs %.0f%%. Choose the map on the Teleop page.",
+            name,
+            scores[name] * 100,
+            FIND_MAP_RATIO * 100,
+        )
 
     def _take_match(
         self, live: LiveMap, epoch: int, match: Any, odom_pose: np.ndarray
