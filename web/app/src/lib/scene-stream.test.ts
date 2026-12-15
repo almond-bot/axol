@@ -350,6 +350,21 @@ describe("sceneStatusLine", () => {
         status: { ...live, state: "error", message: "Depth failed." },
       })
     ).toEqual({ text: "Depth failed.", tone: "bad" })
+    // Off: with Teleop off it needs Motors, and with Teleop running a camera.
+    const off = {
+      ...live,
+      state: "off" as const,
+      cameras: [],
+      message: "The scene needs a camera with depth, such as the ZED X Mini head camera.",
+    }
+    expect(sceneStatusLine({ link: "open", status: off }, false)).toEqual({
+      text: "Turn on Motors to see the 3D scene.",
+      tone: "off",
+    })
+    expect(sceneStatusLine({ link: "open", status: off }, true)).toEqual({
+      text: "The scene needs a camera with depth, such as the ZED X Mini head camera.",
+      tone: "off",
+    })
   })
 
   it("never calls a reconnecting camera live", () => {

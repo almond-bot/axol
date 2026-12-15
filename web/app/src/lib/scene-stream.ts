@@ -417,8 +417,15 @@ export function useSceneStream(enabled: boolean, capacity = PANEL_POINT_BUDGET) 
   return { stream, cloud: stream.cloud, ...snapshot }
 }
 
-/** One short line about the scene for the operator, and how it reads. */
-export function sceneStatusLine(snapshot: SceneSnapshot): {
+/**
+ * One short line about the scene for the operator, and how it reads.
+ * `teleopRunning` is whether Teleop runs on the robot: the cameras only
+ * stream then, so an off scene before that needs Motors, not a camera.
+ */
+export function sceneStatusLine(
+  snapshot: SceneSnapshot,
+  teleopRunning = true
+): {
   text: string
   tone: "ok" | "wait" | "bad" | "off"
 } {
@@ -426,15 +433,13 @@ export function sceneStatusLine(snapshot: SceneSnapshot): {
   if (link === "off") return { text: "Scene off", tone: "off" }
   if (link === "unavailable") return { text: "This robot doesn't build a 3D scene.", tone: "off" }
   if (link === "connecting" || !status) return { text: "Connecting to the scene…", tone: "wait" }
-  const depth = status.cameras.filter((c) => c.depth)
   switch (status.state) {
     case "off":
+      if (!teleopRunning) return { text: "Turn on Motors to see the 3D scene.", tone: "off" }
       return {
         text:
           status.message ??
-          (depth.length
-            ? "Turn on Motors to build the scene."
-            : "No depth camera. Assign the head camera in Settings, Cameras."),
+          "The scene needs a camera with depth, such as the ZED X Mini head camera.",
         tone: "off",
       }
     case "starting":

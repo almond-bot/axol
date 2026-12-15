@@ -873,7 +873,7 @@ export default function TeleopWorkspace({
   const sceneWanted = sceneAvailable && sceneOn
   const scene = useSceneStream(sceneWanted)
   const sceneFrame = scene.status?.frame ?? "base"
-  const sceneLine = sceneStatusLine(scene)
+  const sceneLine = sceneStatusLine(scene, Boolean(jogSession))
   const cameraNotices = cameraPanelNotices(scene.status)
   // On the lidar map, the scene needs the map's pose even with the map hidden.
   const sceneNeedsMap = sceneWanted && sceneFrame === "map"
