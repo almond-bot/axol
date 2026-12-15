@@ -33,6 +33,7 @@ from pathlib import Path
 
 from ..offline_bundle import ENV as OFFLINE_ENV
 from ..servo import gpu_env
+from ..utils.shared_install import share_tree
 
 _TEGRA_RELEASE = Path("/etc/nv_tegra_release")
 # JetPack 7 (the Thor's) is L4T R38 and later.
@@ -169,6 +170,8 @@ def run() -> None:
     torch, vision = versions
     env = gpu_env.root()
     if current(env, torch):
+        # Readable by every login, so `axol` run by hand uses it too.
+        share_tree(env)
         print(f"Servo GPU environment: current (torch {torch}) at {env}.")
         return
     if shutil.which("uv") is None:
@@ -181,6 +184,7 @@ def run() -> None:
         pins.write_text(constraints())
         for command in install_commands(env, torch, vision, pins):
             subprocess.run(command, timeout=_INSTALL_TIMEOUT_S, check=True)
+    share_tree(env)
     if not current(env, torch):
         raise RuntimeError(
             f"The servo GPU environment at {env} was installed, but torch "

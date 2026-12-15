@@ -329,3 +329,25 @@ def test_the_chat_runs_align_measure_and_preview_and_shows_their_images(
     assert info["moves"] == "nothing moved" and len(session.moves) == moves
     out = call("preview", {"action": "pick", "camera": "overhead"})
     assert out.get("is_error") and "pick needs x1" in out["content"][0]["text"]
+
+
+def test_servo_gpu_leaves_the_environment_readable_by_every_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import stat
+
+    from almond_axol.utils import shared_install
+
+    env = tmp_path / "env"
+    (env / "lib").mkdir(parents=True)
+    (env / "lib" / "torch.so").write_text("")
+    os.chmod(env / "lib" / "torch.so", 0o640)
+    os.chmod(env / "lib", 0o750)
+    monkeypatch.setattr(shared_install.os, "geteuid", lambda: 0)
+    assert shared_install.share_tree(env) >= 2
+    assert stat.S_IMODE((env / "lib").stat().st_mode) & 0o005 == 0o005
+    assert stat.S_IMODE((env / "lib" / "torch.so").stat().st_mode) & 0o004
+    # Not root: nothing changes.
+    monkeypatch.setattr(shared_install.os, "geteuid", lambda: 1000)
+    assert shared_install.share_tree(env) == 0
