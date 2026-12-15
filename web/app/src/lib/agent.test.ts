@@ -10,11 +10,14 @@ import {
   AgentSocket,
   IDLE_AGENT,
   addAgentNote,
+  agentKeyOf,
   applyAgentMessage,
   approveAgentSkill,
   deleteAgentNote,
   deleteAgentSkill,
+  forgetAgentKey,
   loadAgentMemory,
+  saveAgentKey,
   type AgentItem,
 } from "./agent"
 
@@ -43,6 +46,27 @@ describe("applyAgentMessage", () => {
     expect(s.busy).toBe(true)
     expect(s.key?.hint).toBe("…1234")
     expect(applyAgentMessage(s, { type: "items", items: [] }).items).toEqual([])
+  })
+
+  it("keeps each provider's key from the status", () => {
+    const none = { configured: false, source: null, hint: null }
+    const saved = { configured: true, source: "saved" as const, hint: "…1234" }
+    const s = applyAgentMessage(IDLE_AGENT, {
+      type: "status",
+      busy: false,
+      key: { ...none, provider: "anthropic" },
+      keys: {
+        anthropic: { ...none, provider: "anthropic" },
+        openai: { ...saved, provider: "openai" },
+      },
+    })
+    expect(agentKeyOf(s, "anthropic")?.configured).toBe(false)
+    expect(agentKeyOf(s, "openai")?.hint).toBe("…1234")
+    // A status with the chosen model's key only: that key, and no word on the other.
+    const old = applyAgentMessage(s, { type: "status", busy: false, key: saved })
+    expect(old.keys).toBeNull()
+    expect(agentKeyOf(old, "anthropic")).toEqual(saved)
+    expect(agentKeyOf(old, "openai")).toBeNull()
   })
 
   it("keeps the model and effort from the status", () => {
@@ -121,6 +145,36 @@ describe("AgentSocket", () => {
     vi.advanceTimersByTime(AGENT_RETRY_MS * 2)
     expect(sockets).toHaveLength(2)
     vi.unstubAllGlobals()
+  })
+})
+
+describe("the agent's API keys", () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("saves and removes one provider's key, and says what the robot refused", async () => {
+    const calls: [string, RequestInit | undefined][] = []
+    let reply = new Response(JSON.stringify({ configured: true }), { status: 200 })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push([url, init])
+        return reply.clone()
+      })
+    )
+    await saveAgentKey("sk-proj-wxyz", "openai")
+    await saveAgentKey("sk-ant-api03-abcd")
+    await forgetAgentKey("anthropic")
+    await forgetAgentKey()
+    expect(calls.map(([url, init]) => [init?.method, url, init?.body])).toEqual([
+      ["PUT", "/api/agent/key", JSON.stringify({ key: "sk-proj-wxyz", provider: "openai" })],
+      ["PUT", "/api/agent/key", JSON.stringify({ key: "sk-ant-api03-abcd" })],
+      ["DELETE", "/api/agent/key?provider=anthropic", undefined],
+      ["DELETE", "/api/agent/key", undefined],
+    ])
+    reply = new Response(JSON.stringify({ error: "That is an OpenAI API key." }), { status: 422 })
+    await expect(saveAgentKey("sk-proj-wxyz", "anthropic")).rejects.toThrow(
+      "That is an OpenAI API key."
+    )
   })
 })
 

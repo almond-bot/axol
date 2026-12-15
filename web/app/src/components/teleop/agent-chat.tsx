@@ -32,6 +32,7 @@ import {
   Send,
   Settings2,
   Square,
+  Trash2,
   X,
 } from "lucide-react"
 import { MemoryView } from "@/components/teleop/agent-memory"
@@ -42,14 +43,17 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Select, SelectOption } from "@/components/ui/select"
 import {
+  AGENT_PROVIDERS,
   AgentSocket,
   EFFORT_LABELS,
   PROVIDERS,
   IDLE_AGENT,
+  agentKeyOf,
   forgetAgentKey,
   saveAgentKey,
   saveAgentSettings,
   type AgentEffort,
+  type AgentKeyStatus,
   type AgentProvider,
   type AgentSettings,
   type AgentState,
@@ -74,54 +78,118 @@ function useAgent(): AgentConnection {
   return [state, socket]
 }
 
-function KeyForm({ provider, onSaved }: { provider: AgentProvider; onSaved: () => void }) {
+/** One provider's API key: whether the robot has one, a box for a new one, and Remove. */
+function KeyField({
+  provider,
+  status,
+}: {
+  provider: AgentProvider
+  status: AgentKeyStatus | null
+}) {
   const info = PROVIDERS[provider]
-  const other = PROVIDERS[provider === "openai" ? "anthropic" : "openai"]
   const [key, setKey] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  const submit = async (event: FormEvent) => {
-    event.preventDefault()
+  const run = async (work: () => Promise<unknown>) => {
     setSaving(true)
     setError(null)
     try {
-      await saveAgentKey(key)
+      await work()
       setKey("")
-      onSaved()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     } finally {
       setSaving(false)
     }
   }
+  const label = `${info.company} API key`
+  const ends = status?.hint?.replace("…", "") ?? ""
+  const has =
+    status?.source === "saved"
+      ? `Saved. Ends in ${ends}.`
+      : status?.source === "environment"
+        ? `Set on the robot. Ends in ${ends}.`
+        : `Create one at ${info.console}.`
   return (
-    <form onSubmit={submit} className="flex flex-col gap-2 p-3 text-xs text-white/65">
-      <p>
-        Tell Axol what to do in plain words, and {info.name} does it with the robot. Add an{" "}
-        {info.company} API key to start. You can create one at {info.console}.
-      </p>
-      <Input
-        type="password"
-        autoComplete="off"
-        aria-label={`${info.company} API key`}
-        placeholder={`${info.prefix}…`}
-        value={key}
-        onChange={(event) => setKey(event.target.value)}
-      />
-      <p>
-        To use {other.name} models, paste an {other.company} key here.
-      </p>
-      {error && <p className="text-amber-300">{error}</p>}
-      <Button type="submit" size="sm" disabled={!key.trim() || saving}>
-        {saving ? <Loader2 className="animate-spin" /> : <KeyRound />} Save key
-      </Button>
-      <p className="text-white/40">The key stays on the robot. The page never shows it again.</p>
+    <form
+      data-testid={`agent-key-${provider}`}
+      className="flex flex-col gap-1"
+      onSubmit={(event: FormEvent) => {
+        event.preventDefault()
+        void run(() => saveAgentKey(key, provider))
+      }}
+    >
+      <div className="flex items-center gap-2">
+        <span className="flex-1 text-white/80">{label}</span>
+        {status?.source === "saved" && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label={`Remove ${info.company} key`}
+            title="Remove the saved key"
+            disabled={saving}
+            onClick={() => void run(() => forgetAgentKey(provider))}
+            className="h-6 px-1.5 text-white/50"
+          >
+            <Trash2 />
+          </Button>
+        )}
+      </div>
+      <div className="flex items-center gap-1.5">
+        <Input
+          type="password"
+          autoComplete="off"
+          aria-label={label}
+          placeholder={`${info.prefix}…`}
+          value={key}
+          onChange={(event) => {
+            setKey(event.target.value)
+            setError(null)
+          }}
+          className="h-8 min-w-0 flex-1"
+        />
+        <Button
+          type="submit"
+          size="sm"
+          aria-label={`Save ${info.company} key`}
+          disabled={!key.trim() || saving}
+        >
+          {saving ? <Loader2 className="animate-spin" /> : <KeyRound />} Save key
+        </Button>
+      </div>
+      <p className={error ? "text-amber-300" : "text-white/40"}>{error ?? has}</p>
     </form>
   )
 }
 
-/** The model and effort, in a popover under a button in the header. */
-function SettingsMenu({ state }: { state: AgentState }) {
+/** Both providers' keys (see `KeyField`). */
+function KeyFields({ state }: { state: AgentState }) {
+  return (
+    <>
+      {AGENT_PROVIDERS.map((provider) => (
+        <KeyField key={provider} provider={provider} status={agentKeyOf(state, provider)} />
+      ))}
+    </>
+  )
+}
+
+/** What the chat shows until the robot has a key for the chosen model. */
+function KeyForm({ state }: { state: AgentState }) {
+  return (
+    <div className="flex flex-col gap-3 p-3 text-xs text-white/65">
+      <p>
+        Tell Axol what to do in plain words, and an AI model does it with the robot. Add an
+        Anthropic or OpenAI API key to start.
+      </p>
+      <KeyFields state={state} />
+      <p className="text-white/40">Keys stay on the robot. The page never shows them again.</p>
+    </div>
+  )
+}
+
+/** The model, the effort and the API keys, in a popover under a button in the header. */
+function SettingsMenu({ state, keys }: { state: AgentState; keys: boolean }) {
   const [open, setOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const box = useRef<HTMLDivElement>(null)
@@ -145,20 +213,26 @@ function SettingsMenu({ state }: { state: AgentState }) {
     }
   }
   return (
-    <div ref={box} className="relative">
+    <div ref={box}>
       <Button
         variant="ghost"
         size="sm"
-        aria-label="Model and effort"
+        aria-label="Settings"
         aria-expanded={open}
-        title="Choose the model and effort"
+        title="Model, effort and API keys"
         onClick={() => setOpen((on) => !on)}
         className={cn("px-1.5 text-white/50", open && "text-[#eff483]")}
       >
         <Settings2 />
       </Button>
       {open && (
-        <div className="absolute top-full right-0 z-30 mt-1.5 flex w-56 flex-col gap-2 rounded-lg border border-white/15 bg-[#141416]/95 p-3 text-xs text-white/70 shadow-xl shadow-black/50 backdrop-blur">
+        // As wide as the chat: it hangs from the header, not from the button.
+        // A dialog, so a press on it doesn't drag the chat.
+        <div
+          role="dialog"
+          aria-label="Agent settings"
+          className="absolute top-full right-2 left-2 z-30 mt-1.5 flex max-h-[70vh] cursor-auto flex-col gap-2 overflow-y-auto rounded-lg border border-white/15 bg-[#141416]/95 p-3 text-xs text-white/70 shadow-xl shadow-black/50 backdrop-blur select-text"
+        >
           <label className="flex flex-col gap-1">
             Model
             <Select
@@ -190,6 +264,11 @@ function SettingsMenu({ state }: { state: AgentState }) {
             credit.
           </p>
           {error && <p className="text-amber-300">{error}</p>}
+          {keys && (
+            <div className="mt-1 flex flex-col gap-3 border-t border-white/10 pt-3">
+              <KeyFields state={state} />
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -449,7 +528,7 @@ function ChatWindow({
         onPointerDown={onHeaderPointerDown}
         onDoubleClick={onHeaderDoubleClick}
         className={cn(
-          "flex items-center gap-2 border-b border-white/10 px-3 py-2",
+          "relative flex items-center gap-2 border-b border-white/10 px-3 py-2",
           onHeaderPointerDown && "cursor-grab touch-none select-none active:cursor-grabbing"
         )}
       >
@@ -460,7 +539,7 @@ function ChatWindow({
             {state.connected ? `Powered by ${brand}` : "Connecting to the robot…"}
           </p>
         </div>
-        <SettingsMenu state={state} />
+        <SettingsMenu state={state} keys={!needsKey} />
         {!needsKey && (
           <Button
             variant="ghost"
@@ -472,17 +551,6 @@ function ChatWindow({
             className={cn("px-1.5 text-white/50", memory && "text-[#eff483]")}
           >
             <BookOpen />
-          </Button>
-        )}
-        {state.key?.source === "saved" && (
-          <Button
-            variant="ghost"
-            size="sm"
-            title={`Remove the saved API key (${state.key.hint ?? ""})`}
-            onClick={() => void forgetAgentKey()}
-            className="px-1.5 text-white/50"
-          >
-            <KeyRound />
           </Button>
         )}
         <Button
@@ -509,7 +577,7 @@ function ChatWindow({
       </div>
 
       {needsKey ? (
-        <KeyForm key={provider} provider={provider} onSaved={() => undefined} />
+        <KeyForm state={state} />
       ) : memory ? (
         <MemoryView onBack={() => setMemory(false)} />
       ) : (

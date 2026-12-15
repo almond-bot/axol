@@ -5,7 +5,7 @@
  *
  * One conversation lives on the robot and every open chat window shows it.
  * `/api/agent/ws` sends the conversation as items (`items` once, then each
- * new or changed `item`) and a `status` (busy, whether an API key is saved,
+ * new or changed `item`) and a `status` (busy, which API keys are saved,
  * and the model and effort with the choices for them); the page sends
  * `send`, `stop` and `reset`. A new model or effort is saved with
  * `PUT /api/agent/settings` and applies from the next message.
@@ -33,9 +33,12 @@ export const PROVIDERS: Record<
   openai: { name: "OpenAI", company: "OpenAI", prefix: "sk-", console: "platform.openai.com" },
 }
 
+/** Every provider, in the order the page lists their keys. */
+export const AGENT_PROVIDERS: AgentProvider[] = ["anthropic", "openai"]
+
 export interface AgentKeyStatus {
   configured: boolean
-  /** Whose key: the provider of the chosen model. */
+  /** Whose key it is. */
   provider?: AgentProvider
   source: "saved" | "environment" | null
   /** The key's last four characters, for telling keys apart. */
@@ -83,7 +86,10 @@ export type AgentItem =
 export interface AgentState {
   items: AgentItem[]
   busy: boolean
+  /** The key of the provider that runs the chosen model. */
   key: AgentKeyStatus | null
+  /** Each provider's key, or null until the robot says. */
+  keys?: Partial<Record<AgentProvider, AgentKeyStatus>> | null
   settings: AgentSettings | null
   choices: AgentChoices | null
   connected: boolean
@@ -93,6 +99,7 @@ export const IDLE_AGENT: AgentState = {
   items: [],
   busy: false,
   key: null,
+  keys: null,
   settings: null,
   choices: null,
   connected: false,
@@ -105,6 +112,7 @@ export type AgentMessage =
       type: "status"
       busy: boolean
       key: AgentKeyStatus
+      keys?: Partial<Record<AgentProvider, AgentKeyStatus>>
       settings?: AgentSettings
       choices?: AgentChoices
     }
@@ -117,6 +125,7 @@ export function applyAgentMessage(state: AgentState, msg: AgentMessage): AgentSt
       ...state,
       busy: msg.busy,
       key: msg.key,
+      keys: msg.keys ?? null,
       settings: msg.settings ?? state.settings,
       choices: msg.choices ?? state.choices,
     }
@@ -137,11 +146,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T
 }
 
-export const saveAgentKey = (key: string) =>
+/** Save `provider`'s API key (no provider: the robot tells whose it is). */
+export const saveAgentKey = (key: string, provider?: AgentProvider) =>
   request<AgentKeyStatus>("/api/agent/key", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ key }),
+    body: JSON.stringify(provider ? { key, provider } : { key }),
   })
 
 /** Save a new model or effort; it applies from the next message. */
@@ -152,7 +162,18 @@ export const saveAgentSettings = (change: Partial<AgentSettings>) =>
     body: JSON.stringify(change),
   })
 
-export const forgetAgentKey = () => request<AgentKeyStatus>("/api/agent/key", { method: "DELETE" })
+/** Remove `provider`'s saved key (no provider: the chosen model's). */
+export const forgetAgentKey = (provider?: AgentProvider) =>
+  request<AgentKeyStatus>(`/api/agent/key${provider ? `?provider=${provider}` : ""}`, {
+    method: "DELETE",
+  })
+
+/** `provider`'s key, from the status of every key or of the chosen model's. */
+export function agentKeyOf(state: AgentState, provider: AgentProvider): AgentKeyStatus | null {
+  const known = state.keys?.[provider]
+  if (known) return known
+  return (state.key?.provider ?? "anthropic") === provider ? state.key : null
+}
 
 /** A lesson the agent keeps between tasks, under a topic (an object, a place or a task). */
 export interface AgentNote {

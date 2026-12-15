@@ -7,12 +7,18 @@ import type { AgentState } from "@/lib/agent"
 const fake = vi.hoisted(() => ({
   onState: null as null | ((state: AgentState) => void),
   sent: [] as unknown[],
-  saveKey: vi.fn(async (key: string) => ({
+  saveKey: vi.fn(async (key: string, provider?: string) => ({
     configured: true,
     source: "saved",
     hint: key.slice(-4),
+    provider,
   })),
-  forgetKey: vi.fn(async () => ({ configured: false, source: null, hint: null })),
+  forgetKey: vi.fn(async (provider?: string) => ({
+    configured: false,
+    source: null,
+    hint: null,
+    provider,
+  })),
   saveSettings: vi.fn(async (change: object) => ({
     model: "claude-opus-5-5",
     effort: "high",
@@ -89,6 +95,7 @@ beforeEach(() => {
   root = createRoot(container)
   fake.sent = []
   fake.saveKey.mockClear()
+  fake.forgetKey.mockClear()
 })
 
 afterEach(() => {
@@ -97,6 +104,14 @@ afterEach(() => {
 })
 
 const KEY = { configured: true, source: "saved" as const, hint: "…1234" }
+const SETTINGS = { model: "claude-opus-5-5", effort: "high" as const }
+const CHOICES = {
+  models: [
+    { id: "claude-opus-5-5", label: "Opus 5.5" },
+    { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+  ],
+  efforts: ["low" as const, "high" as const, "xhigh" as const],
+}
 
 async function render(state: Partial<AgentState>) {
   await act(async () => root.render(<AgentPanel onClose={() => undefined} />))
@@ -105,6 +120,7 @@ async function render(state: Partial<AgentState>) {
       items: [],
       busy: false,
       key: KEY,
+      keys: null,
       settings: null,
       choices: null,
       connected: true,
@@ -125,26 +141,93 @@ function type(el: HTMLTextAreaElement | HTMLInputElement, value: string) {
 }
 
 describe("AgentPanel", () => {
-  it("asks for an API key first and never shows it", async () => {
-    await render({ key: { configured: false, source: null, hint: null } })
-    const input = container.querySelector("input[type=password]") as HTMLInputElement
-    expect(input).toBeTruthy()
-    expect(container.textContent).toContain("Add an Anthropic API key to start.")
-    expect(container.textContent).toContain("To use OpenAI models, paste an OpenAI key here.")
-    await act(async () => type(input, "sk-ant-api03-abcd"))
-    await act(async () => button("Save key")?.click())
-    expect(fake.saveKey).toHaveBeenCalledWith("sk-ant-api03-abcd")
-    expect(input.value).toBe("")
+  const keyBox = (company: string) =>
+    container.querySelector(`input[aria-label="${company} API key"]`) as HTMLInputElement | null
+
+  it("asks for an Anthropic or OpenAI key first and never shows it", async () => {
+    const none = { configured: false, source: null, hint: null }
+    await render({
+      key: { ...none, provider: "anthropic" },
+      keys: {
+        anthropic: { ...none, provider: "anthropic" },
+        openai: { ...none, provider: "openai" },
+      },
+      settings: SETTINGS,
+      choices: CHOICES,
+    })
+    expect(container.textContent).toContain("Add an Anthropic or OpenAI API key to start.")
+    expect(container.textContent).toContain("Create one at console.anthropic.com.")
+    expect(container.textContent).toContain("Create one at platform.openai.com.")
+    expect(container.querySelector("textarea[aria-label='Message']")).toBeNull()
+    const anthropic = keyBox("Anthropic")!
+    const openai = keyBox("OpenAI")!
+    expect(anthropic.type).toBe("password")
+    expect(openai.type).toBe("password")
+    expect(button("Save Anthropic key")?.disabled).toBe(true)
+    await act(async () => type(anthropic, "sk-ant-api03-abcd"))
+    await act(async () => button("Save Anthropic key")?.click())
+    expect(fake.saveKey).toHaveBeenLastCalledWith("sk-ant-api03-abcd", "anthropic")
+    expect(anthropic.value).toBe("")
+    await act(async () => type(openai, "sk-proj-wxyz"))
+    await act(async () => button("Save OpenAI key")?.click())
+    expect(fake.saveKey).toHaveBeenLastCalledWith("sk-proj-wxyz", "openai")
+    expect(openai.value).toBe("")
+    // The settings don't ask for the keys a second time on the same screen.
+    await act(async () => button("Settings")?.click())
+    expect(container.querySelectorAll("input[type=password]")).toHaveLength(2)
   })
 
-  it("asks for an OpenAI key when an OpenAI model is chosen", async () => {
+  it("asks for both keys when an OpenAI model has none", async () => {
     await render({ key: { configured: false, source: null, hint: null, provider: "openai" } })
-    const input = container.querySelector("input[type=password]") as HTMLInputElement
-    expect(input.getAttribute("aria-label")).toBe("OpenAI API key")
-    expect(container.textContent).toContain("Add an OpenAI API key to start.")
-    expect(container.textContent).toContain("platform.openai.com")
     expect(container.textContent).toContain("Powered by OpenAI")
-    expect(container.textContent).toContain("To use Claude models, paste an Anthropic key here.")
+    expect(keyBox("Anthropic")).toBeTruthy()
+    expect(keyBox("OpenAI")).toBeTruthy()
+  })
+
+  it("keeps both keys in the settings, each with its own save and remove", async () => {
+    await render({
+      settings: SETTINGS,
+      choices: CHOICES,
+      keys: {
+        anthropic: { ...KEY, provider: "anthropic" },
+        openai: { configured: false, source: null, hint: null, provider: "openai" },
+      },
+    })
+    expect(keyBox("Anthropic")).toBeNull()
+    await act(async () => button("Settings")?.click())
+    const row = (provider: string) =>
+      container.querySelector(`[data-testid="agent-key-${provider}"]`) as HTMLElement
+    expect(row("anthropic").textContent).toContain("Saved. Ends in 1234.")
+    expect(row("openai").textContent).toContain("Create one at platform.openai.com.")
+    expect(button("Remove OpenAI key")).toBeUndefined()
+    await act(async () => type(keyBox("OpenAI")!, "sk-proj-wxyz"))
+    await act(async () => button("Save OpenAI key")?.click())
+    expect(fake.saveKey).toHaveBeenCalledWith("sk-proj-wxyz", "openai")
+    await act(async () => button("Remove Anthropic key")?.click())
+    expect(fake.forgetKey).toHaveBeenCalledWith("anthropic")
+    // What the robot refuses shows under that key's box.
+    fake.saveKey.mockRejectedValueOnce(
+      new Error("That is an OpenAI API key. Paste it in the OpenAI API key box.")
+    )
+    await act(async () => type(keyBox("Anthropic")!, "sk-proj-wxyz"))
+    await act(async () => button("Save Anthropic key")?.click())
+    expect(row("anthropic").textContent).toContain("That is an OpenAI API key.")
+    expect(keyBox("Anthropic")!.value).toBe("sk-proj-wxyz")
+  })
+
+  it("shows a key set on the robot without offering to remove it", async () => {
+    await render({
+      settings: SETTINGS,
+      choices: CHOICES,
+      key: { configured: true, source: "environment", hint: "…9999", provider: "openai" },
+      keys: {
+        anthropic: { configured: false, source: null, hint: null, provider: "anthropic" },
+        openai: { configured: true, source: "environment", hint: "…9999", provider: "openai" },
+      },
+    })
+    await act(async () => button("Settings")?.click())
+    expect(container.textContent).toContain("Set on the robot. Ends in 9999.")
+    expect(button("Remove OpenAI key")).toBeUndefined()
   })
 
   it("sends a task with Enter, shows each step and offers Stop while working", async () => {
@@ -197,17 +280,8 @@ describe("AgentPanel", () => {
   })
 
   it("changes the model and effort from the header", async () => {
-    await render({
-      settings: { model: "claude-opus-5-5", effort: "high" },
-      choices: {
-        models: [
-          { id: "claude-opus-5-5", label: "Opus 5.5" },
-          { id: "claude-haiku-5-5", label: "Haiku 5.5" },
-        ],
-        efforts: ["low", "high", "xhigh"],
-      },
-    })
-    await act(async () => button("Model and effort")?.click())
+    await render({ settings: SETTINGS, choices: CHOICES })
+    await act(async () => button("Settings")?.click())
     const model = container.querySelector('select[aria-label="Model"]') as HTMLSelectElement
     const effort = container.querySelector('select[aria-label="Effort"]') as HTMLSelectElement
     expect(model.value).toBe("claude-opus-5-5")
@@ -275,7 +349,7 @@ describe("AgentPanel", () => {
 
   it("hides the settings until the robot sends them", async () => {
     await render({})
-    expect(button("Model and effort")).toBeUndefined()
+    expect(button("Settings")).toBeUndefined()
   })
 })
 

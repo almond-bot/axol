@@ -1273,6 +1273,56 @@ def test_the_panel_changes_the_model_and_effort(
         assert bad.status_code == 422 and "effort" in bad.json()["error"]
 
 
+def test_the_panel_saves_and_removes_each_providers_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from almond_axol.agent import chat as chat_module
+    from almond_axol.serve import app as app_module
+
+    monkeypatch.setattr(chat_module, "KEY_PATH", tmp_path / "agent.json")
+    monkeypatch.setattr(chat_module, "SETTINGS_PATH", tmp_path / "s.json")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    claude = "sk-ant-api03-testkey000000000000"
+    openai = "sk-proj-testkey0000000000001111"
+    with TestClient(app_module.create_app()) as client:
+        keys = client.get("/api/agent/status").json()["keys"]
+        assert not keys["anthropic"]["configured"] and not keys["openai"]["configured"]
+        # Each box takes its own provider's key only.
+        wrong = client.put("/api/agent/key", json={"key": claude, "provider": "openai"})
+        assert wrong.status_code == 422
+        assert wrong.json()["error"] == (
+            "That is an Anthropic API key. Paste it in the Anthropic API key box."
+        )
+        unknown = client.put("/api/agent/key", json={"key": claude, "provider": "x"})
+        assert unknown.status_code == 422
+        for key, provider in ((claude, "anthropic"), (openai, "openai")):
+            ok = client.put("/api/agent/key", json={"key": key, "provider": provider})
+            assert ok.status_code == 200, ok.text
+        status = client.get("/api/agent/status").json()
+        assert status["keys"]["anthropic"]["hint"] == "…0000"
+        assert status["keys"]["openai"]["hint"] == "…1111"
+        assert status["key"]["provider"] == "anthropic"
+        assert claude not in json.dumps(status) and openai not in json.dumps(status)
+        # Removing one leaves the other, and the chat moves to a model with a key.
+        gone = client.delete("/api/agent/key", params={"provider": "anthropic"})
+        assert gone.status_code == 200 and gone.json()["provider"] == "openai"
+        status = client.get("/api/agent/status").json()
+        assert not status["keys"]["anthropic"]["configured"]
+        assert status["keys"]["openai"]["configured"]
+        assert status["settings"]["model"].startswith("gpt-")
+        assert (
+            client.delete("/api/agent/key", params={"provider": "x"}).status_code == 422
+        )
+        # With no provider named: the chosen model's key.
+        assert client.delete("/api/agent/key").status_code == 200
+        assert not client.get("/api/agent/status").json()["keys"]["openai"][
+            "configured"
+        ]
+
+
 # -- how deep a pick goes, and where the object sits between the fingers -----------
 
 

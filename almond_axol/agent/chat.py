@@ -67,6 +67,12 @@ MODELS: tuple[tuple[str, str], ...] = (
     ("gpt-6.1-terra", "GPT-6.1 Terra"),
     ("gpt-6-luna", "GPT-6 Luna"),
 )
+# The model the chat moves to when it changes provider by itself (the robot
+# has a key for the other one only): the one that suits most tasks.
+PROVIDER_MODEL: dict[str, str] = {
+    "anthropic": MODEL,
+    "openai": "gpt-6.2-sol",
+}
 # Who runs each model: Claude through the Agent SDK, OpenAI's through
 # openai_client.py. Each has its own key.
 PROVIDERS: dict[str, dict[str, str]] = {
@@ -271,9 +277,9 @@ class AgentKeys:
     variable."""
 
     def __init__(
-        self, path: Path = KEY_PATH, env: dict[str, str] | None = None
+        self, path: Path | None = None, env: dict[str, str] | None = None
     ) -> None:
-        self._path = path
+        self._path = path or KEY_PATH
         self._env = os.environ if env is None else env
 
     def _file(self) -> dict[str, Any]:
@@ -317,7 +323,12 @@ class AgentKeys:
         ``provider``'s, when given)."""
         key = key.strip()
         found = self.provider_of_key(key) if len(key) >= 20 else None
-        if found is None or (provider is not None and found != provider):
+        if found is not None and provider is not None and found != provider:
+            other = PROVIDERS[found]["company"]
+            raise ValueError(
+                f"That is an {other} API key. Paste it in the {other} API key box."
+            )
+        if found is None:
             want = provider or "anthropic"
             info = PROVIDERS[want]
             raise ValueError(
@@ -662,7 +673,9 @@ class AgentChat:
         return {
             "type": "status",
             "busy": self._busy,
+            # The key of the chosen model's provider, then every provider's.
             "key": self.keys.status(self.provider()),
+            "keys": {name: self.keys.status(name) for name in PROVIDERS},
             "settings": self.settings.get(),
             "choices": AgentSettings.choices(),
         }
@@ -695,20 +708,37 @@ class AgentChat:
         self._busy = busy
         self._send(self.status())
 
-    def take_key(self, key: str) -> dict[str, Any]:
-        """Save ``key`` (:meth:`AgentKeys.save`) and return the key status of
-        the provider that runs the chosen model.
-
-        A key from the other provider, while the chosen model has no key,
-        switches to that provider's first model: an operator who pastes an
-        OpenAI key into a chat set to a Claude model means to use OpenAI.
-        """
-        provider = self.keys.save(key)
-        chosen = self.provider()
-        if provider != chosen and not self.keys.status(chosen)["configured"]:
-            model = next(m for m, _label in MODELS if provider_of(m) == provider)
-            self.settings.save(model=model)
+    def take_key(self, key: str, provider: str | None = None) -> dict[str, Any]:
+        """Save ``key`` (:meth:`AgentKeys.save`; ``provider``: whose key the
+        operator said it is) and return the key status of the provider that
+        runs the chosen model (see :meth:`_follow_keys`)."""
+        self.keys.save(key, provider)
+        self._follow_keys()
         return self.keys.status(self.provider())
+
+    def drop_key(self, provider: str | None = None) -> dict[str, Any]:
+        """Forget ``provider``'s saved key (None: the chosen model's) and
+        return the key status of the provider that runs the chosen model
+        (see :meth:`_follow_keys`)."""
+        self.keys.forget(provider or self.provider())
+        self._follow_keys()
+        return self.keys.status(self.provider())
+
+    def _follow_keys(self) -> None:
+        """Choose a model the robot has a key for.
+
+        When the chosen model's provider has no key and the other one does,
+        switch to that provider's model (:data:`PROVIDER_MODEL`): an operator
+        who saves only an OpenAI key, or removes the Anthropic one, means to
+        use OpenAI.
+        """
+        chosen = self.provider()
+        if self.keys.status(chosen)["configured"]:
+            return
+        for other in PROVIDERS:
+            if other != chosen and self.keys.status(other)["configured"]:
+                self.settings.save(model=PROVIDER_MODEL[other])
+                return
 
     def announce_key(self) -> None:
         """Tell the page the key or the settings changed (a new model or

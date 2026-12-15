@@ -17,6 +17,9 @@ import pytest
 
 from almond_axol.agent import chat as chat_module
 from almond_axol.agent.chat import (
+    MODELS,
+    PROVIDER_MODEL,
+    PROVIDERS,
     AgentChat,
     AgentKeys,
     AgentSettings,
@@ -140,8 +143,12 @@ def test_each_provider_keeps_its_own_key(tmp_path: Path) -> None:
     }
     keys.forget("openai")
     assert keys.key("openai") is None and keys.key("anthropic") == CLAUDE_KEY
-    with pytest.raises(ValueError, match="isn't an OpenAI API key"):
+    with pytest.raises(ValueError, match="That is an Anthropic API key"):
         keys.save(CLAUDE_KEY, provider="openai")
+    with pytest.raises(ValueError, match="That is an OpenAI API key"):
+        keys.save(OPENAI_KEY, provider="anthropic")
+    with pytest.raises(ValueError, match="isn't an OpenAI API key"):
+        keys.save("not a key at all, long enough", provider="openai")
     with pytest.raises(ValueError, match="isn't an Anthropic API key"):
         keys.save("not a key at all, long enough")
     env = AgentKeys(tmp_path / "none.json", env={"OPENAI_API_KEY": OPENAI_KEY})
@@ -149,32 +156,59 @@ def test_each_provider_keeps_its_own_key(tmp_path: Path) -> None:
     assert env.status("anthropic")["configured"] is False
 
 
-def test_a_key_from_the_other_provider_switches_to_its_models(tmp_path: Path) -> None:
-    """Pasting an OpenAI key into a chat set to a Claude model with no key
-    means: use OpenAI."""
+def test_the_chat_follows_the_keys_the_robot_has(tmp_path: Path) -> None:
+    """Saving only an OpenAI key, or removing the Anthropic one, means: use
+    OpenAI. The status tells the page about both keys."""
     keys = AgentKeys(tmp_path / "agent.json", env={})
     settings = AgentSettings(tmp_path / "agent-settings.json")
     chat = AgentChat(object(), keys=keys, settings=settings, workdir=tmp_path / "work")
     assert chat.provider() == "anthropic"
+    both = chat.status()["keys"]
+    assert set(both) == {"anthropic", "openai"}
+    assert not both["anthropic"]["configured"] and not both["openai"]["configured"]
+
     status = chat.take_key(OPENAI_KEY)
     assert status["provider"] == "openai" and status["configured"] is True
-    assert settings.get()["model"] == "gpt-6.3-astra"
+    assert settings.get()["model"] == "gpt-6.2-sol"
     assert chat.status()["key"]["provider"] == "openai"
-    # And back: the Claude key while the OpenAI key is still there keeps the
-    # chosen model, since that model has a key.
-    status = chat.take_key(CLAUDE_KEY)
+    # The Claude key as well: the chosen model has a key, so it stays.
+    status = chat.take_key(CLAUDE_KEY, "anthropic")
     assert status["provider"] == "openai"
-    assert settings.get()["model"] == "gpt-6.3-astra"
-    # With the OpenAI key gone, a Claude key switches back to Claude.
-    keys.forget("openai")
-    keys.forget("anthropic")
-    status = chat.take_key(CLAUDE_KEY)
+    assert settings.get()["model"] == "gpt-6.2-sol"
+    both = chat.status()["keys"]
+    assert both["anthropic"]["hint"] == f"…{CLAUDE_KEY[-4:]}"
+    assert both["openai"] == {
+        "configured": True,
+        "source": "saved",
+        "hint": f"…{OPENAI_KEY[-4:]}",
+        "provider": "openai",
+    }
+    # Removing the other provider's key changes nothing else.
+    status = chat.drop_key("anthropic")
+    assert status["provider"] == "openai" and status["configured"] is True
+    assert keys.key("anthropic") is None and keys.key("openai") == OPENAI_KEY
+    # Removing the chosen model's key moves to a model that has one ...
+    chat.take_key(CLAUDE_KEY)
+    status = chat.drop_key()
+    assert keys.key("openai") is None
     assert status["provider"] == "anthropic" and status["configured"] is True
-    assert settings.get()["model"] == "claude-fable-5-2"
-    # A key that isn't one changes nothing.
+    assert settings.get()["model"] == "claude-opus-5-5"
+    # ... and stays put when there is none.
+    status = chat.drop_key("anthropic")
+    assert status == {
+        "configured": False,
+        "source": None,
+        "hint": None,
+        "provider": "anthropic",
+    }
+    assert settings.get()["model"] == "claude-opus-5-5"
+    # A key in the wrong box, or one that isn't a key, changes nothing.
+    with pytest.raises(ValueError, match="That is an OpenAI API key"):
+        chat.take_key(OPENAI_KEY, "anthropic")
     with pytest.raises(ValueError):
         chat.take_key("hello")
-    assert settings.get()["model"] == "claude-fable-5-2"
+    assert keys.key("openai") is None
+    assert settings.get()["model"] == "claude-opus-5-5"
 
 
 def test_the_openai_models_are_offered_with_their_provider(tmp_path: Path) -> None:
@@ -188,6 +222,10 @@ def test_the_openai_models_are_offered_with_their_provider(tmp_path: Path) -> No
     ]
     assert provider_of("gpt-6-luna") == "openai"
     assert provider_of("claude-opus-5-5") == "anthropic"
+    # The model the chat moves to for each provider is one it offers.
+    assert set(PROVIDER_MODEL) == set(PROVIDERS)
+    for provider, model in PROVIDER_MODEL.items():
+        assert model in dict(MODELS) and provider_of(model) == provider
     # The page asks for the key of the chosen model's provider.
     api = _OpenAI([])
     chat = _openai_chat(tmp_path, _setup()[0], api)

@@ -170,6 +170,8 @@ class JogGripRequest(BaseModel):
 
 class AgentKeyRequest(BaseModel):
     key: str
+    # Whose key it is ("anthropic" or "openai"); None: told from the key.
+    provider: str | None = None
 
 
 class AgentSettingsRequest(BaseModel):
@@ -3555,6 +3557,7 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
 
     # -- the robot agent (a chat that drives Teleop: almond_axol/agent) --------
 
+    from ..agent.chat import PROVIDERS as agent_providers
     from ..agent.chat import AgentChat
     from ..agent.robot import RobotTools
     from ..servo.runner import ServoRunner
@@ -3579,10 +3582,18 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         status.pop("type", None)
         return status
 
+    def _agent_provider_problem(provider: str | None) -> JSONResponse | None:
+        if provider is None or provider in agent_providers:
+            return None
+        return JSONResponse({"error": f"unknown provider: {provider}"}, status_code=422)
+
     @app.put("/api/agent/key", response_model=None)
     async def agent_save_key(req: AgentKeyRequest) -> dict[str, Any] | JSONResponse:
+        problem = _agent_provider_problem(req.provider)
+        if problem is not None:
+            return problem
         try:
-            status = await asyncio.to_thread(agent_chat.take_key, req.key)
+            status = await asyncio.to_thread(agent_chat.take_key, req.key, req.provider)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         except OSError as exc:
@@ -3592,13 +3603,18 @@ def create_app(static_dir: Path | None = None) -> FastAPI:
         agent_chat.announce_key()
         return status
 
-    @app.delete("/api/agent/key")
-    async def agent_forget_key() -> dict[str, Any]:
-        # The key of the provider that runs the chosen model.
-        provider = agent_chat.provider()
-        await asyncio.to_thread(agent_chat.keys.forget, provider)
+    @app.delete("/api/agent/key", response_model=None)
+    async def agent_forget_key(
+        provider: str | None = None,
+    ) -> dict[str, Any] | JSONResponse:
+        # ``provider``'s key, or the key of the provider that runs the
+        # chosen model.
+        problem = _agent_provider_problem(provider)
+        if problem is not None:
+            return problem
+        status = await asyncio.to_thread(agent_chat.drop_key, provider)
         agent_chat.announce_key()
-        return agent_chat.keys.status(provider)
+        return status
 
     @app.put("/api/agent/settings", response_model=None)
     async def agent_save_settings(

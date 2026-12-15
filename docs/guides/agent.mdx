@@ -17,26 +17,23 @@ The agent moves the robot without asking you first. On a robot with a lidar, it 
 - Start **Teleop** from the control panel and turn on the 3D scene. The agent sees what the scene's cameras see.
 - To move the base, Axol on Jelly needs a lidar and a saved map, and the robot must be found on that map. To drive to places by name, the map needs waypoints. See [Navigation](/guides/navigation).
 
-## Add your API key
+## Add your API keys
 
 1. On the **Teleop** page, press **Full screen**.
 2. Press the round **Agent** button at the bottom right.
-3. Paste the key and press **Save key**.
+3. Paste a key under **Anthropic API key** or **OpenAI API key** and press **Save key**.
 
-The chat asks for the key of the model you chose. The robot keeps one key of each kind.
+You can save one key or both. The chat opens when the robot has a key for the model you chose. If that model has no key and the other provider does, the agent switches to Opus 5.5 or GPT-6.2 Sol, whichever has a key.
 
-To use an OpenAI model, do one of these:
+To add, replace or remove a key later, press **Settings** at the top of the chat window. Each key has a box for a new key, and a saved key has a remove button.
 
-- Paste an OpenAI key in the key box. When the model you chose has no key, the agent switches to an OpenAI model.
-- Choose an OpenAI model first (see [Choose the model and effort](#choose-the-model-and-effort)), then save an OpenAI key.
+The keys are saved on the robot, and only the robot's owner account can read them. The page never shows a key again.
 
-The key is saved on the robot, and only the robot's owner account can read it. The page never shows the key again. To remove it, press the key button at the top of the chat window. This removes the key for the model you chose.
-
-If the robot's service has `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` set, the agent uses it, and you don't need to save that key.
+If the robot's service has `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` set, the agent uses it, and you don't need to save that key. **Settings** shows it as set on the robot.
 
 ## Choose the model and effort
 
-Press the settings button at the top of the chat window to choose:
+Press **Settings** at the top of the chat window to choose:
 
 | Setting | Choices | Default |
 |---|---|---|
@@ -198,7 +195,7 @@ Press **New chat** to clear the chat and start again. The agent doesn't remember
 
 | Message | What to do |
 |---|---|
-| **Add an Anthropic API key to start.** or **Add an OpenAI API key to start.** | Save a key for the model you chose. See [Add your API key](#add-your-api-key). |
+| **Add an Anthropic API key to start.** or **Add an OpenAI API key to start.** | Save a key for the model you chose. See [Add your API keys](#add-your-api-keys). |
 | **The API key was refused.** | Check the key in the Anthropic Console or on the OpenAI platform, then save it again. |
 | **This API key can't use the model you chose. Choose another model.** | Choose another model, or check that the key's OpenAI project can use that model. |
 | **Teleop isn't running.** | Start **Teleop** from the control panel. |
