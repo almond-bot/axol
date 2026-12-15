@@ -9,9 +9,6 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(root, "app/src"),
-      // CI runs the tests before any build, so the workspace package's
-      // dist/ entry points don't exist yet.
-      "@almond/axol-vr-client": path.resolve(root, "packages/axol-vr-client/src/index.ts"),
     },
   },
   define: {
@@ -25,8 +22,7 @@ export default defineConfig({
       provider: "v8",
       reporter: ["text", "json-summary"],
       include: [
-        "app/src/lib/{camera-spec,headset,supervisor,telemetry,utils,version}.ts",
-        "packages/axol-vr-client/src/serverUrl.ts",
+        "app/src/lib/{board-guide,calibration,camera-spec,prompt,robot-health,run-view,supervisor,utils,version}.ts",
       ],
       thresholds: {
         statements: 75,

@@ -1,10 +1,19 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { Matrix4, type Object3D } from "three"
-import type { URDFRobot } from "urdf-loader"
+import URDFLoader, { type URDFRobot } from "urdf-loader"
 import { describe, expect, it } from "vitest"
-import { parseKinematics } from "@/lib/episode-fk"
 import { applyTorsoFix } from "@/lib/torso-fix"
+
+/** A URDF's kinematic tree only: no visuals, no meshes to fetch. */
+function parseKinematics(urdf: string): URDFRobot {
+  const loader = new URDFLoader()
+  loader.parseVisual = false
+  loader.parseCollision = false
+  const robot = loader.parse(urdf)
+  for (const joint of Object.values(robot.joints)) joint.ignoreLimits = true
+  return robot
+}
 
 const URDFS = resolve(process.cwd(), "../almond_axol/kinematics/urdf")
 

@@ -1,10 +1,19 @@
-import type { AxolSettingDef, AxolSettingValue } from "@almond/axol-vr-client"
+import type { AxolSettingDef, AxolSettingValue } from "@/lib/axol-link"
 
 /** The order the control panel shows the setting groups in; any other group
  * the server names follows them. */
 export const GROUP_ORDER = ["Arms", "Haptics", "Box mode"]
 
 export type SettingGroup = { name: string; defs: AxolSettingDef[] }
+
+/** Settings for driving with a headset's controllers. */
+const CONTROLLER_GROUPS = new Set(["Haptics", "Box mode"])
+const CONTROLLER_KEYS = new Set(["reengage", "hold_to_engage", "position_multiplier"])
+
+/** Whether a setting changes how the Teleop page drives the robot. */
+export function drivesFromPage(def: AxolSettingDef): boolean {
+  return !CONTROLLER_KEYS.has(def.key) && !CONTROLLER_GROUPS.has(def.group ?? "")
+}
 
 /**
  * The announced settings filed by group, in `GROUP_ORDER`, each keeping the

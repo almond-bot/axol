@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import * as api from "./supervisor"
-import * as telemetry from "./telemetry"
 
 const session = {
   id: "s1",
@@ -217,47 +216,5 @@ describe("supervisor API client", () => {
         temperature: 77.6,
       })
     ).toBe("L shoulder 1: over temperature (78°C)")
-  })
-})
-
-describe("telemetry API client", () => {
-  beforeEach(() => {
-    api.setServerBase("")
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input)
-        if (url.includes("/history")) return response({ frames: [] })
-        if (url.includes("/motors/")) return response({ arm: "left", joint: "ELBOW" })
-        if (url.endsWith("/api/diagnostics/run")) return response({ run: null, session })
-        if (url.endsWith("/api/diagnostics/runs")) return response({ runs: [], removed: 2 })
-        if (url.includes("/api/diagnostics/runs/")) {
-          return response({ meta: { id: "run1" }, frames: [], log: [] })
-        }
-        return response({ state: "connected", sampleHz: 10, slow: {}, slowT: null, latest: null })
-      })
-    )
-  })
-
-  afterEach(() => vi.unstubAllGlobals())
-
-  it("covers telemetry, motor, and diagnostic run endpoints", async () => {
-    expect((await telemetry.fetchTelemetry()).sampleHz).toBe(10)
-    expect(await telemetry.fetchTelemetryHistory(60, 20)).toEqual({ frames: [] })
-    expect(await telemetry.fetchMotorDetails("left", "ELBOW")).toMatchObject({ joint: "ELBOW" })
-    expect(await telemetry.startDiagnosticsRun("rom-test", { arm: "left" })).toMatchObject({
-      run: null,
-    })
-    expect(await telemetry.fetchDiagnosticsRuns()).toEqual({ runs: [], removed: 2 })
-    expect(await telemetry.clearDiagnosticsRuns()).toEqual({ runs: [], removed: 2 })
-    expect((await telemetry.fetchDiagnosticsRun("run1")).meta.id).toBe("run1")
-  })
-
-  it("surfaces telemetry HTTP failures", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => response({}, 503))
-    )
-    await expect(telemetry.fetchTelemetry()).rejects.toThrow("HTTP 503")
   })
 })

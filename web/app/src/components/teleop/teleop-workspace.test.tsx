@@ -3,7 +3,7 @@ import { act, type ComponentProps } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { HeadsetState, JogPose, JogState } from "@/lib/jog"
+import type { JogPose, JogState } from "@/lib/jog"
 import type { SceneSnapshot } from "@/lib/scene-stream"
 import type { SessionInfo } from "@/lib/supervisor"
 import type { NavLayerInput } from "@/components/nav/use-nav-controller"
@@ -72,10 +72,6 @@ vi.mock("@/lib/vr-socket", async (importOriginal) => ({
 vi.mock("@/components/ui/toast", () => ({
   useToast: () => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn() }),
 }))
-vi.mock("@/lib/supervisor", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/supervisor")>()),
-  fetchUsbStatus: async () => ({ installed: true, serial: null, state: "none", ready: false }),
-}))
 
 import TeleopWorkspace from "./teleop-workspace"
 
@@ -113,15 +109,6 @@ const session = {
   status: "running",
   args: {},
 } as unknown as SessionInfo
-
-const headset = (patch: Partial<HeadsetState> = {}): HeadsetState => ({
-  connected: true,
-  engaged: { left: false, right: false },
-  owner: "none",
-  poseAgeMs: 30,
-  view: "controllers",
-  ...patch,
-})
 
 function liveState(patch: Partial<JogState> = {}): JogState {
   const pose: JogPose = { position: [0.3, 0.2, 0.1], quaternion: [0, 0, 0, 1] }
@@ -163,36 +150,17 @@ const text = (id: string) => container.querySelector(`[data-testid="${id}"]`)?.t
 const openLayers = () => act(async () => button("Layers")!.click())
 
 describe("TeleopWorkspace", () => {
-  it("drives from the page with no headset and no scene socket", async () => {
-    fake.state = liveState({ owner: "page", headset: headset({ connected: false }) })
+  it("drives from the page with no scene socket", async () => {
+    fake.state = liveState({ owner: "page" })
     fake.scene = { link: "unavailable", status: null }
     await render({ sceneAvailable: true })
     await openLayers()
-    expect(text("headset-status")).toBe("Not connected")
-    expect(text("owner-left")).toBe("Left: This page")
     expect(button("Plan move")).toBeDefined()
     expect(text("scene-status")).toBe("This robot doesn't build a 3D scene.")
     expect(fake.viewer?.scene).toBeNull()
     expect(fake.viewer?.followArm).toBeNull()
     // No scene, no picking on it.
     expect(container.querySelector('select[aria-label="Pick with"]')).toBeNull()
-  })
-
-  it("hands the arms to the headset and follows the gripper it drives", async () => {
-    fake.state = liveState({
-      owner: "headset",
-      headset: headset({ owner: "headset", engaged: { left: false, right: true } }),
-    })
-    await render()
-    expect(text("headset-status")).toBe("Driving right arm")
-    expect(text("owner-right")).toBe("Right: Headset")
-    expect(text("owner-left")).toBe("Left: Held by headset")
-    expect(text("headset-driving")).toBe(
-      "The headset is driving the arms. Release both grips to use this page."
-    )
-    expect(button("Plan move")).toBeUndefined()
-    expect(fake.viewer?.followArm).toBe("right")
-    expect(fake.viewer?.targets).toEqual({})
   })
 
   it("shows a gizmo per arm and plans every moved target in one move", async () => {
@@ -502,10 +470,9 @@ describe("TeleopWorkspace", () => {
     expect(scene().views).toBe(false)
   })
 
-  it("is the plain Jog page on a host without the Teleop page", async () => {
+  it("leaves the scene off on a host that doesn't build one", async () => {
     fake.state = liveState()
-    await render({ headsetSupported: false, sceneAvailable: true })
-    expect(container.querySelector('[data-testid="headset-card"]')).toBeNull()
+    await render({ sceneAvailable: false })
     expect(fake.sceneEnabled.every((on) => !on)).toBe(true)
     expect(button("Plan move")).toBeDefined()
   })
@@ -586,53 +553,55 @@ describe("TeleopWorkspace", () => {
     expect(navOf()?.clickGo).toBe(false)
   })
 
-  it("shows Jelly's battery in full screen", async () => {
+  it("shows the page's toolbar items, its settings and what it says while idle", async () => {
     fake.state = liveState({ owner: "page" })
-    const battery = {
-      voltage: 26.4,
-      percent: 72,
-      charging: false,
-      underLoad: false,
-      ageSeconds: 1,
-      live: true,
-      source: "bms" as const,
-    }
-    await render({ battery })
-    // On the page, the Jelly card above shows it.
-    expect(container.querySelector('[data-testid="fullscreen-battery"]')).toBeNull()
-    await act(async () => button("Full screen")!.click())
-    expect(text("fullscreen-battery")).toContain("72%")
-    await act(async () => button("Exit full screen")!.click())
-    await render({ battery: null })
-    await act(async () => button("Full screen")!.click())
-    expect(container.querySelector('[data-testid="fullscreen-battery"]')).toBeNull()
+    const settings = vi.fn((live: unknown) => (
+      <span data-testid="page-settings">{live ? "live" : "saved only"}</span>
+    ))
+    await render({
+      toolbarStart: <span data-testid="run">Ready</span>,
+      toolbarEnd: <span data-testid="health">Motors OK</span>,
+      settings,
+    })
+    expect(text("run")).toBe("Ready")
+    expect(text("health")).toBe("Motors OK")
+    // The popover holds the page's settings, with the live ones while running.
+    expect(container.querySelector('[data-testid="page-settings"]')).toBeNull()
+    await act(async () => button("Settings")!.click())
+    expect(text("page-settings")).toBe("live")
+    expect(container.querySelector('[data-testid="idle-hint"]')).toBeNull()
+
+    // With no run, the view says what the page tells it to.
+    fake.state = null
+    await render({ session: null, settings, idleHint: "Axol isn't answering. Turn on its power." })
+    expect(text("idle-hint")).toBe("Axol isn't answering. Turn on its power.")
+    expect(text("page-settings")).toBe("saved only")
+    expect(button("Stop motion")).toBeUndefined()
   })
 
-  it("fills the window in full screen, and Esc still stops motion there", async () => {
+  it("tells the page when the IK solver is ready", async () => {
+    const onSolverReady = vi.fn()
+    fake.state = liveState({ ready: false })
+    await render({ onSolverReady })
+    expect(onSolverReady).toHaveBeenLastCalledWith(false)
+    fake.state = liveState({ ready: true })
+    await render({ onSolverReady })
+    expect(onSolverReady).toHaveBeenLastCalledWith(true)
+  })
+
+  it("fills the window, and Esc stops motion", async () => {
     fake.state = liveState({ owner: "page", execution: { id: 1, arm: "left", progress: 0.3 } })
     await render()
     const layout = () => container.querySelector('[data-testid="teleop-layout"]')!
-    expect(layout().getAttribute("data-fullscreen")).toBeNull()
-    // On the page, the headset has its card; Stop motion is on the view.
-    expect(container.querySelector('[data-testid="headset-card"]')).not.toBeNull()
-    expect(button("Stop motion")).toBeDefined()
-
-    await act(async () => button("Full screen")!.click())
-    expect(layout().getAttribute("data-fullscreen")).toBe("true")
     expect(layout().className).toContain("fixed")
     expect(document.body.style.overflow).toBe("hidden")
-    // The headset folds to a chip; the controls and Stop motion stay.
-    expect(container.querySelector('[data-testid="headset-card"]')).toBeNull()
-    expect(text("headset-chip")).toBe("Headset: Not connected")
     expect(button("Stop motion")).toBeDefined()
     expect(container.querySelector('[role="tablist"][aria-label="Controls"]')).not.toBeNull()
 
-    // Esc stops the move and leaves full screen alone.
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
     })
     expect(fake.cancelled).toBe(1)
-    expect(layout().getAttribute("data-fullscreen")).toBe("true")
 
     // The dock folds to its tabs and comes back.
     await act(async () =>
@@ -643,11 +612,6 @@ describe("TeleopWorkspace", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="Show controls"]')!.click()
     )
     expect(button("Plan move")).toBeDefined()
-
-    await act(async () => button("Exit full screen")!.click())
-    expect(layout().getAttribute("data-fullscreen")).toBeNull()
-    expect(document.body.style.overflow).toBe("")
-    expect(container.querySelector('[data-testid="headset-card"]')).not.toBeNull()
   })
 
   it("looks from a camera the robot has, and falls back to Free", async () => {

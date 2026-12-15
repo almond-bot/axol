@@ -13,10 +13,6 @@ dist-ssr
 coverage
 *.local
 
-# Generated at build time from @webxr-input-profiles/assets (see
-# app/scripts/sync-webxr-profiles.mjs).
-app/public/webxr-profiles/
-
 # SSL certificates
 .cert
 

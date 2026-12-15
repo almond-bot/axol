@@ -1,0 +1,344 @@
+// @vitest-environment jsdom
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import type { OpStatus, SessionInfo, SettingsSnapshot } from "@/lib/supervisor"
+
+const api = vi.hoisted(() => ({
+  op: null as OpStatus | null,
+  opFails: false,
+  calls: [] as string[],
+  startArgs: [] as unknown[][],
+  settings: null as SettingsSnapshot | null,
+}))
+
+const teleop = (patch: Partial<SessionInfo> = {}): SessionInfo => ({
+  id: "s1",
+  command: "teleop",
+  args: {},
+  status: "running",
+  exitCode: null,
+  error: null,
+  startedAt: 0,
+  pid: null,
+  ...patch,
+})
+
+vi.mock("@/lib/supervisor", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/supervisor")>()),
+  servedByBackend: () => true,
+  fetchOpStatus: async () => {
+    if (api.opFails || !api.op) throw new Error("offline")
+    return api.op
+  },
+  fetchInfo: async () => ({
+    hostname: "axol",
+    lanIp: "10.0.0.5",
+    viewerPort: 8002,
+    vrPort: 8000,
+    version: "0.2.55",
+    commit: "abc",
+    features: ["scene"],
+  }),
+  fetchRobotStatus: async () => ({
+    state: "busy",
+    connected: true,
+    error: null,
+    lastPing: 1,
+    motors: [
+      { arm: "left", joint: "ELBOW", reachable: null, status: "OK", temperature: 41, voltage: 24 },
+    ],
+    motorCount: 1,
+    reachableCount: 0,
+  }),
+  fetchJellyStatus: async () => {
+    throw new Error("HTTP 404")
+  },
+  fetchBatteryStatus: async () => {
+    throw new Error("HTTP 404")
+  },
+  fetchSafetyStatus: async () => {
+    throw new Error("HTTP 404")
+  },
+  fetchSettings: async () => api.settings,
+  fetchUpdateStatus: async () => ({
+    enabled: true,
+    version: "0.2.55",
+    remoteVersion: "0.2.56",
+    updateAvailable: true,
+    idle: true,
+    state: "idle",
+    phase: null,
+    error: null,
+  }),
+  startOperation: async (...args: unknown[]) => {
+    api.calls.push(`start:${String(args[0])}`)
+    api.startArgs.push(args)
+    const started = teleop({ id: "s2", command: String(args[0]), status: "starting" })
+    api.op = { running: true, session: started, policy: null }
+    return started
+  },
+  stopOperationOrAsk: async () => {
+    api.calls.push("stop:ask")
+    return { needsChoice: true }
+  },
+  stopOperation: async (arms?: string) => {
+    api.calls.push(`stop:${arms}`)
+    api.op = { running: false, session: teleop({ status: "exited" }), policy: null }
+    return api.op.session
+  },
+  saveSettings: async (patch: unknown) => {
+    api.calls.push(`save:${JSON.stringify(patch)}`)
+    return { values: { "axol.gripper": "parallel" }, cameras: null, schema: [], advancedSchema: [] }
+  },
+  startUpdate: async () => {
+    api.calls.push("update")
+    return { started: true }
+  },
+  shutdownHost: async () => {
+    api.calls.push("shutdown")
+    return { ok: true }
+  },
+  restartHost: async () => {
+    api.calls.push("restart-host")
+    return { ok: true }
+  },
+}))
+
+const workspace = vi.hoisted(() => ({ props: null as Record<string, unknown> | null }))
+vi.mock("@/components/teleop/teleop-workspace", () => ({
+  default: (props: Record<string, unknown>) => {
+    workspace.props = props
+    const settings = props.settings as (live: ReactNode) => ReactNode
+    return (
+      <div data-testid="workspace">
+        {props.toolbarStart as ReactNode}
+        {props.toolbarEnd as ReactNode}
+        <div data-testid="settings">{settings(null)}</div>
+      </div>
+    )
+  },
+}))
+vi.mock("@/components/ui/toast", () => {
+  const toast = { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() }
+  return { useToast: () => toast }
+})
+
+import TeleopPage from "./TeleopPage"
+
+let container: HTMLDivElement
+let root: Root
+
+beforeEach(() => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  vi.useFakeTimers()
+  container = document.createElement("div")
+  document.body.appendChild(container)
+  root = createRoot(container)
+  localStorage.clear()
+  api.op = { running: true, session: teleop(), policy: null }
+  api.opFails = false
+  api.calls = []
+  api.startArgs = []
+  api.settings = {
+    values: { "axol.gripper": "parcel_v2", "jelly.design": "v2" },
+    cameras: { serials: { overhead: "101", left_arm: "", right_arm: "202" } },
+    robotModel: "mobile",
+    schema: [
+      {
+        key: "robot",
+        label: "Robot",
+        description: "",
+        settings: [
+          {
+            key: "axol.gripper",
+            label: "Gripper",
+            type: "select",
+            help: "",
+            options: ["parallel", "parcel_v2"],
+            default: "parallel",
+            ui: {},
+            targets: {},
+          },
+        ],
+      },
+    ],
+    advancedSchema: [],
+  }
+  workspace.props = null
+})
+
+afterEach(() => {
+  act(() => root.unmount())
+  container.remove()
+  vi.useRealTimers()
+})
+
+/** Let pending promises and the next polls run. */
+const settle = (ms = 0) => act(async () => vi.advanceTimersByTimeAsync(ms))
+
+async function render() {
+  await act(async () => root.render(<TeleopPage />))
+  await settle()
+  await settle()
+}
+
+const button = (name: string) =>
+  [...document.querySelectorAll("button")].find((b) => b.textContent?.trim().startsWith(name))
+const click = async (name: string) => {
+  await act(async () => button(name)!.click())
+  await settle()
+}
+
+describe("TeleopPage", () => {
+  it("hands the running Teleop and the robot's setup to the workspace", async () => {
+    await render()
+    const props = workspace.props!
+    expect((props.session as SessionInfo).id).toBe("s1")
+    expect(props.sim).toBe(false)
+    expect(props.sceneAvailable).toBe(true)
+    expect(props.hostRobot).toEqual({
+      model: "mobile",
+      gripper: "parcel",
+      jelly: "v2",
+      camera: "zed_x_one_s",
+    })
+    expect(props.cameraSlots).toEqual(["overhead", "right_arm"])
+    expect(props.video).toEqual({ host: "10.0.0.5", vrPort: 8000 })
+    // Motor health sits on the toolbar, read while the run owns the bus.
+    expect(container.querySelector('[data-testid="health-label"]')?.textContent).toBe(
+      "Motors OK41 °C"
+    )
+    // Running, with the solver not yet reported ready.
+    expect(button("Starting")).toBeDefined()
+    await act(async () => (props.onSolverReady as (ready: boolean) => void)(true))
+    expect(button("Ready")).toBeDefined()
+    expect(workspace.props!.idleHint).toBeNull()
+  })
+
+  it("says what the robot computer waits for while nothing runs", async () => {
+    api.op = {
+      running: false,
+      session: null,
+      policy: null,
+      keepReady: {
+        enabled: true,
+        paused: false,
+        state: "waiting",
+        message: "Axol isn't answering. Turn on its power.",
+      },
+    }
+    await render()
+    expect(workspace.props!.session).toBeNull()
+    expect(workspace.props!.idleHint).toBe("Axol isn't answering. Turn on its power.")
+    expect(button("Waiting")).toBeDefined()
+  })
+
+  it("starts Teleop on the robot, asking the host to connect the hardware", async () => {
+    api.op = { running: false, session: null, policy: null }
+    await render()
+    await click("Stopped")
+    await click("Start Teleop")
+    expect(api.startArgs).toEqual([["teleop", {}, undefined, true]])
+  })
+
+  it("starts in simulation with the robot it simulates, and no hardware", async () => {
+    api.op = { running: false, session: null, policy: null }
+    await render()
+    await click("Stopped")
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('[aria-label="Simulation"]')!.click()
+    )
+    await click("Start in simulation")
+    expect(api.startArgs).toEqual([
+      [
+        "teleop",
+        {
+          sim: true,
+          "kinematics.robot_model": "mobile",
+          "axol.gripper": "parcel",
+          "kinematics.jelly_design": "v2",
+        },
+        undefined,
+        false,
+      ],
+    ])
+    expect(localStorage.getItem("axolTeleopSim")).toBe("1")
+  })
+
+  it("asks what the arms do before it stops", async () => {
+    await render()
+    await act(async () => (workspace.props!.onSolverReady as (r: boolean) => void)(true))
+    await click("Ready")
+    await click("Stop Teleop")
+    expect(api.calls).toEqual(["stop:ask"])
+    expect(document.body.textContent).toContain("The arms are not at rest")
+    await click("Hold position")
+    expect(api.calls).toEqual(["stop:ask", "stop:hold"])
+  })
+
+  it("goes to gravity comp by holding, then starting it once Teleop has ended", async () => {
+    await render()
+    await act(async () => (workspace.props!.onSolverReady as (r: boolean) => void)(true))
+    await click("Ready")
+    await click("Stop Teleop")
+    await click("Gravity comp")
+    await settle(600)
+    expect(api.calls).toEqual(["stop:ask", "stop:hold", "start:gravity-comp"])
+  })
+
+  it("saves a setting and restarts Teleop with the arms holding", async () => {
+    await render()
+    const robotTab = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (b) => b.textContent === "Robot"
+    )!
+    await act(async () => robotTab.click())
+    expect(button("Restart Teleop")).toBeUndefined()
+    await act(async () => {
+      const gripper = document.querySelector<HTMLSelectElement>('select[aria-label="Gripper"]')!
+      gripper.value = "parallel"
+      gripper.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    await settle()
+    expect(api.calls).toEqual(['save:{"values":{"axol.gripper":"parallel"}}'])
+    await click("Restart Teleop")
+    await settle(600)
+    expect(api.calls.slice(1)).toEqual(["stop:hold", "start:teleop"])
+    // The new run has the new settings: nothing left to restart for.
+    await settle(1100)
+    expect(button("Restart Teleop")).toBeUndefined()
+  })
+
+  it("parks the arms before an update and before shutting down", async () => {
+    await render()
+    const systemTab = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (b) => b.textContent === "System"
+    )!
+    await act(async () => systemTab.click())
+    await click("Update")
+    await settle(600)
+    expect(api.calls).toEqual(["stop:rest", "update"])
+
+    api.calls = []
+    api.op = { running: true, session: teleop(), policy: null }
+    await settle(1100)
+    await click("Shut down")
+    await click("Press again to shut down")
+    await settle(600)
+    expect(api.calls).toEqual(["stop:rest", "shutdown"])
+  })
+
+  it("goes offline after missed polls and comes back", async () => {
+    await render()
+    api.opFails = true
+    await settle(3100)
+    expect(button("Offline")).toBeDefined()
+    expect(workspace.props!.idleHint).toContain("Can't reach the robot computer")
+    // Served by the robot computer, it never asks for an address.
+    expect(document.body.textContent).not.toContain("Connect to Axol")
+    api.opFails = false
+    await settle(1100)
+    expect(button("Offline")).toBeUndefined()
+  })
+})

@@ -1,4 +1,4 @@
-import { validateDataCollectionRequest } from "../../app/src/lib/data-collection.js"
+import { validateDataCollectionRequest } from "../_lib/data-collection.js"
 import { returnTo } from "../_lib/requests.js"
 import {
   PAYMENT_UNAVAILABLE,

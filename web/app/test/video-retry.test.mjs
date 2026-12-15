@@ -6,7 +6,7 @@ import {
   videoDisconnectRearmDelay,
   videoPeerNeedsRetry,
   videoRequestIsDue,
-} from "../src/videoRetry.ts"
+} from "../src/lib/axol-link/videoRetry.ts"
 
 test("only terminal peer states require an immediate retry", () => {
   for (const state of ["failed", "closed"]) {

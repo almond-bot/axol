@@ -4,7 +4,7 @@
  * in Teleop's 3D view.
  */
 import { useEffect, useMemo, useRef, useState } from "react"
-import { useAxolVideo, type CameraStreams } from "@almond/axol-vr-client"
+import { useAxolVideo, type CameraStreams } from "@/lib/axol-link"
 import { vrHostname } from "@/lib/vr-socket"
 
 /**

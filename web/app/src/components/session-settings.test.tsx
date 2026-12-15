@@ -139,4 +139,26 @@ describe("SessionSettings", () => {
     expect(container.textContent).toContain("Box lead hand")
     expect(container.textContent).not.toContain("Reach")
   })
+
+  it("offers only the settings it is asked to show", async () => {
+    const force = { ...reach, key: "gripper_torque", label: "Grip force" }
+    const ws = new FakeSocket()
+    await act(async () =>
+      root.render(
+        <SessionSettings
+          socket={ws as unknown as WebSocket}
+          embedded
+          show={(def) => def.key !== "position_multiplier"}
+        />
+      )
+    )
+    await act(async () =>
+      ws.push({
+        type: "settings",
+        value: { schema: [reach, force], values: { position_multiplier: 1, gripper_torque: 1 } },
+      })
+    )
+    expect(container.textContent).toContain("Grip force")
+    expect(container.textContent).not.toContain("Reach")
+  })
 })

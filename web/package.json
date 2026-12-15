@@ -1,17 +1,16 @@
 {
-  "name": "almond-axol-vr",
+  "name": "almond-axol-web",
   "private": true,
   "type": "module",
   "workspaces": [
-    "app",
-    "packages/*"
+    "app"
   ],
   "scripts": {
-    "build": "npm run typecheck:api && npm run build -w @almond/axol-vr-client && npm run build -w axol-vr-app",
+    "build": "npm run typecheck:api && npm run build -w axol-app",
     "format": "prettier --write \"**/*.{ts,tsx,json,css}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,json,css}\"",
-    "lint": "npm run lint -w axol-vr-app",
-    "test": "vitest run --coverage && npm test -w axol-vr-app",
+    "lint": "npm run lint -w axol-app",
+    "test": "vitest run --coverage && npm test -w axol-app",
     "typecheck:api": "tsc -p api"
   },
   "devDependencies": {

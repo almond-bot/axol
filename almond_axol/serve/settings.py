@@ -476,9 +476,8 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 help=(
                     "The gripper fitted to both arms. parallel is the stock two-finger "
                     "gripper. parcel_v1 and parcel_v2 are the two versions of the "
-                    "hinged-plate parcel gripper, which adds box mode settings to "
-                    "Teleop & VR. If the parcel jaws stay closed after startup, "
-                    "select the other version."
+                    "hinged-plate parcel gripper. If the parcel jaws stay closed "
+                    "after startup, select the other version."
                 ),
             ),
             SettingDef(
@@ -627,10 +626,9 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 label="Jelly wheels",
                 type="boolean",
                 help=(
-                    "Drive Jelly's wheels when they are attached. The left stick moves "
-                    "the base and the right stick turns it. A policy never drives "
-                    "Jelly. To record the lift and wheels, turn on Record Jelly. Set "
-                    "speeds and heading hold in Jelly's Parameters tab."
+                    "Drive Jelly's wheels when they are attached. On a game "
+                    "controller, the left stick moves the base and the right stick "
+                    "turns it. A policy never drives Jelly."
                 ),
             ),
             SettingDef(
@@ -638,9 +636,9 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 label="Jelly lift",
                 type="boolean",
                 help=(
-                    "Run Jelly's lift from the stick clicks when its controller is "
-                    "attached: left lowers, right raises. Turn off to leave the lift "
-                    "still even when it is attached."
+                    "Move Jelly's lift when its controller is attached. On a game "
+                    "controller, D-pad up raises it and D-pad down lowers it. Turn "
+                    "off to leave the lift still even when it is attached."
                 ),
             ),
         ),
@@ -1056,8 +1054,7 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 help=(
                     "jax (the default) uses the Pyroki solver. mink uses the MuJoCo "
                     "solver for teleop tracking, Cartesian policy actions, and "
-                    "Cartesian return-to-rest and park paths. The weights in this "
-                    "section tune jax only."
+                    "Cartesian return-to-rest and park paths."
                 ),
                 # One switch for both config fields that name the backend.
                 # collect-dagger inherits collect-data's (settings_like).

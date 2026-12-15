@@ -1,4 +1,4 @@
-import { act, useRef } from "react"
+import { act, useEffect, useRef } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
@@ -71,7 +71,10 @@ let latest: Hook | null = null
 
 function Probe({ ws }: { ws: FakeSocket }) {
   const wsRef = useRef(ws as unknown as WebSocket)
-  latest = useAxolSettings(wsRef, true)
+  const value = useAxolSettings(wsRef, true)
+  useEffect(() => {
+    latest = value
+  })
   return null
 }
 

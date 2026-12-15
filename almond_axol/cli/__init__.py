@@ -123,7 +123,7 @@ _DIAG_ALIASES: dict[str, str] = {
 _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
     "teleop": (
         "teleop",
-        "Drive Axol from the control panel's Teleop page or a VR headset.",
+        "Drive Axol from the Teleop page.",
     ),
     "gravity-comp": ("gravity_comp", "Hold the Axol in gravity-compensation mode."),
     "calibration.cameras": (
@@ -135,7 +135,7 @@ _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
         "Teach waypoints by hand, then replay them as straight-line moves.",
     ),
     "jog": ("jog", "Run Teleop (use `axol teleop`)."),
-    "sensors": ("sensors", "Stream the cameras to the control panel's Sensors page."),
+    "sensors": ("sensors", "Stream the cameras."),
     "collect-data": ("collect_data", "Record teleoperation episodes."),
     "collect-dagger": (
         "collect_dagger",

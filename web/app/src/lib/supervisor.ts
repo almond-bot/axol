@@ -210,6 +210,13 @@ export interface ServerInfo {
   commit?: string | null
   /** Tag-pinned git tool install (true) vs dev checkout (false). */
   releaseInstall?: boolean
+  /** What the host can do, e.g. "scene" (older hosts omit this). */
+  features?: string[]
+}
+
+/** Whether the host builds the 3D scene from its depth cameras. */
+export function hasScene(info: ServerInfo | null | undefined): boolean {
+  return Array.isArray(info?.features) && info.features.includes("scene")
 }
 
 export async function fetchInfo(): Promise<ServerInfo> {
@@ -1377,6 +1384,20 @@ export interface PolicyState {
   trackingQuality?: TrackingQuality
 }
 
+/**
+ * How the robot computer keeps Teleop running by itself, so the robot is
+ * ready to move whenever the page opens.
+ */
+export interface KeepReadyStatus {
+  /** The robot computer starts Teleop by itself (the installed service does). */
+  enabled: boolean
+  /** The operator pressed Stop: it waits for Start. */
+  paused: boolean
+  state: "off" | "paused" | "waiting" | "starting" | "ready"
+  /** Why Teleop isn't running yet, for the operator. */
+  message: string | null
+}
+
 export interface OpStatus {
   running: boolean
   session: SessionInfo | null
@@ -1387,22 +1408,30 @@ export interface OpStatus {
    *  own probe afterwards could not prove them torque-free either, so it
    *  keeps the robot reserved (older hosts omit this). */
   lockout?: boolean
+  /** Absent on a host that leaves starting Teleop to the page. */
+  keepReady?: KeepReadyStatus
 }
 
 export async function fetchOpStatus(): Promise<OpStatus> {
   return json(await fetch(apiUrl("/api/op/status")))
 }
 
+/**
+ * Start an operation. With `prepare`, the robot computer first connects the
+ * hardware the run needs (the arms, Jelly's wheels and lift), as it does
+ * when it starts Teleop by itself.
+ */
 export async function startOperation(
   op: OperationId,
   args: Record<string, FormValue>,
-  cameras?: CameraSpec
+  cameras?: CameraSpec,
+  prepare = false
 ): Promise<SessionInfo> {
   return json(
     await fetch(apiUrl("/api/op/start"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ op, args, cameras: cameras ?? null }),
+      body: JSON.stringify({ op, args, cameras: cameras ?? null, ...(prepare ? { prepare } : {}) }),
     })
   )
 }
@@ -1726,6 +1755,26 @@ export async function runCommand(
       body: JSON.stringify({ command, args }),
     })
   )
+}
+
+/**
+ * Start a setup or calibration command as a run the page can follow: its
+ * hands-on steps wait for `sendSessionInput`. Rejects when the host refuses
+ * it or the command fails to start.
+ */
+export async function startCalibrationRun(
+  command: string,
+  args: Record<string, unknown>
+): Promise<SessionInfo> {
+  const { session } = await json<{ session: SessionInfo }>(
+    await fetch(apiUrl("/api/diagnostics/run"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command, args }),
+    })
+  )
+  if (session.status === "error") throw new Error(session.error ?? "The run could not start.")
+  return session
 }
 
 export async function stopSession(id: string): Promise<SessionInfo> {
