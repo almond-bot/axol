@@ -1492,9 +1492,9 @@ class IKWorker:
                 min_duration=cfg.reset_min_duration,
                 collision_margin=cfg.mink_reset_collision_margin,
             )
-        from .trajectory import plan_collision_aware_trajectory
+        from .trajectory import plan_collision_aware_trajectory, retimed
 
-        return plan_collision_aware_trajectory(
+        way = plan_collision_aware_trajectory(
             self._solver,
             q_current,
             q_target,
@@ -1506,6 +1506,15 @@ class IKWorker:
             collision_margin=cfg.reset_collision_margin,
             collision_weight=cfg.reset_collision_weight,
             max_iterations=cfg.reset_max_iterations,
+        )
+        # The same way, from rest to rest with the acceleration and jerk
+        # bounded (the smoothstep above starts and ends with a step in it).
+        return retimed(
+            q_current,
+            way,
+            speed=cfg.reset_speed,
+            rate=cfg.frequency,
+            min_duration=cfg.reset_min_duration,
         )
 
     def path_goal(self, name: str) -> np.ndarray:

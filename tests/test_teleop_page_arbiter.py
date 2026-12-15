@@ -360,7 +360,7 @@ def test_go_to_rest_after_a_page_contact_plans_around_the_scene() -> None:
     scene); after a headset contact it plays the headset's return."""
     arbiter, core = _arbiter()
     planned: list[Any] = []
-    arbiter.controller.go_to_rest = lambda *, obstacles=None: (  # type: ignore[method-assign]
+    arbiter.controller.go_to_rest = lambda *, obstacles=None, parked=None: (  # type: ignore[method-assign]
         planned.append(obstacles) or {"id": 7, "duration": 1.0}
     )
     # A headset contact: the headset's return.

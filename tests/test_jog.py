@@ -698,7 +698,7 @@ class JogSessionArmTest(unittest.TestCase):
             )
         )
 
-    def test_go_to_rest_returns_both_arms_clear_of_the_body(self) -> None:
+    def test_go_to_rest_returns_the_arm_that_is_away_clear_of_the_body(self) -> None:
         self.assertEqual(self.session.go_to_rest(), {"id": None, "duration": 0.0})
         self._move_left_away()
         away = self.session.current_q()
@@ -707,17 +707,20 @@ class JogSessionArmTest(unittest.TestCase):
         self.assertIsNotNone(move["id"])
         self.assertTrue(move["reached"])
         self.assertFalse(move["avoided"])
-        self.assertEqual(self.session.state()["execution"]["arm"], "both")
+        # Only the left arm is away, so only it moves.
+        self.assertEqual(self.session.state()["execution"]["arm"], "left")
         with self.assertRaises(JogError):
             self.session.go_to_rest()
         kin = self.planner.kinematics
         lowest = float("inf")
         while self.session.state()["execution"] is not None:
-            lowest = min(lowest, float(kin.clearances(self.session.current_q()).min()))
+            q = self.session.current_q()
+            lowest = min(lowest, float(kin.clearances(q).min()))
+            np.testing.assert_array_equal(q[7:], away[7:])
             time.sleep(TICK)
         last = self.session.state()["lastExecution"]
         self.assertEqual(
-            (last["id"], last["arm"], last["status"]), (move["id"], "both", "done")
+            (last["id"], last["arm"], last["status"]), (move["id"], "left", "done")
         )
         np.testing.assert_allclose(self.session.current_q(), rest_q(), atol=1e-5)
         self.assertGreater(lowest, -1e-3)

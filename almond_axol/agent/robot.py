@@ -1257,7 +1257,8 @@ class RobotTools:
         obstacles = self._obstacles(touch=touch)
         grips = None if grip is None else {arm: float(grip)}
         try:
-            plan = session.plan_arms(
+            # Reach the point another way round when the pose is out of reach.
+            plan = getattr(session, "plan_reaching", session.plan_arms)(
                 {arm: (position, quaternion)}, grips, obstacles=obstacles
             )
             reached = plan
@@ -2946,7 +2947,7 @@ class RobotTools:
         for label, (position, quaternion), touch in stages:
             obstacles = self._obstacles(touch=touch)
             try:
-                plan = session.plan_arms(
+                plan = getattr(session, "plan_reaching", session.plan_arms)(
                     {side: (list(position), list(quaternion))},
                     None,
                     obstacles=obstacles,

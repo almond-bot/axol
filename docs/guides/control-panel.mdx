@@ -115,7 +115,7 @@ The control tabs are on the right edge. Press the arrow beside the tabs to fold 
 - The **Gripper** slider opens or closes that arm's gripper.
 - Under **Move target** and **Turn target**, choose a step size and press a button to nudge the target. X is forward, Y is left and Z is up.
 - If the target is out of reach, the plan goes to the closest pose it can reach and says how far off it is.
-- **Reset targets** puts both targets back on the grippers. **Go to rest** moves both arms to the rest pose.
+- **Reset targets** puts both targets back on the grippers. **Go to rest** moves the arms to the rest pose. An arm that is already at rest stays still.
 - Drag empty space to orbit, and scroll to zoom.
 
 On Axol on Jelly, a target the arm can't reach from where the robot stands gets a plan that moves the lift and the base first. The plan line says how far. **Execute move** then moves the lift, drives the base and moves the arm. Holding any drive control, or pressing **Stop move**, stops it.
@@ -267,13 +267,13 @@ The page remembers these settings in this browser.
 
 ### Plans and the scene
 
-While the scene shows, every plan and preview keeps the arms clear of what the cameras see, such as the table and the objects on it. A move that would pass through them goes up and over, so it can take longer than a straight move. The gripper can still reach a point on a surface, such as the top of an object you picked.
+While the scene shows, every plan and preview keeps the arms clear of what the cameras see, such as the table and the objects on it. A move that would pass through them goes up and over, so it can take longer than a straight move. The arm slows for each turn on the way and does not stop there. The gripper can still reach a point on a surface, such as the top of an object you picked.
 
 - If the scene blocks the way, the plan stops at the closest pose that stays clear and says how far it is from the target. Move the target, or turn off **Avoid scene**.
 - **Avoid scene** is on the **Arm** tab while the scene shows. Turn it off to plan as if the scene weren't there, for example when the scene still shows an object you moved away.
 - With the scene off, plans avoid only the arms and the body.
 - The scene holds only what the cameras have seen. Check the 3D view before you execute a move near something the cameras haven't seen.
-- **Go to rest** goes around the scene too. If the scene blocks the way, the arms stop short of rest and the page says so. Clear the way, or turn off **Avoid scene**, then press **Go to rest** again.
+- **Go to rest** goes around the scene too. An arm that is low over something, such as a box it put a part in, goes straight up first. If the scene blocks the way, the arms stop short of rest and the page says so. Clear the way, or turn off **Avoid scene**, then press **Go to rest** again.
 
 ### Fill gaps in the scene
 

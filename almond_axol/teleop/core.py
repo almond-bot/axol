@@ -927,6 +927,19 @@ class VRTeleopCore:
         """Something else moved the arms off the rest pose: a stop must park."""
         self._at_rest = False
 
+    @property
+    def rest_target(self) -> np.ndarray | None:
+        """Where the last return to rest ended (the rest pose, moved clear
+        of Jelly's deck at the lift height then), as ``(14,)`` radians: the
+        left arm's joints, then the right's. None before the first. An arm
+        still there is at rest."""
+        target = self._rest_target
+        if target is None or not self.left_indices or not self.right_indices:
+            return None
+        return np.concatenate(
+            [target[self.left_indices], target[self.right_indices]]
+        ).astype(np.float32)
+
     def _apply_pending_seed(self) -> None:
         """Seed the filters at a deferred sync's pose (control thread)."""
         pending = self._pending_seed

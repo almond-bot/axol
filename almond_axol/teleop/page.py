@@ -770,6 +770,18 @@ class TeleopArbiter:
         self._require_arms()
         return self.controller.plan_arms(targets, grips, obstacles=obstacles)
 
+    def plan_reaching(
+        self,
+        targets: dict[str, tuple[list[float], list[float]]],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
+    ) -> dict[str, Any]:
+        """:meth:`plan_arms` that may take the gripper another way round
+        (see :meth:`JogController.plan_reaching`)."""
+        self._require_arms()
+        return self.controller.plan_reaching(targets, grips, obstacles=obstacles)
+
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
         self._require_arms()
         return self.controller.set_grip(arm, opening)
@@ -819,7 +831,17 @@ class TeleopArbiter:
             # A few ticks for the page to take up the held pose.
             time.sleep(4.0 / self._rate)
         self._require_arms()
-        return self.controller.go_to_rest(obstacles=obstacles)
+        # An arm still where the headset's return to rest left it is at rest.
+        parked = getattr(core, "rest_target", None)
+        return self.controller.go_to_rest(obstacles=obstacles, parked=parked)
+
+    def go_to_joints(
+        self, goal: np.ndarray, *, obstacles: Any = None
+    ) -> dict[str, Any]:
+        """Move the arms to a joint configuration around ``obstacles`` (see
+        :meth:`JogController.go_to_joints`), such as a pose saved earlier."""
+        self._require_arms()
+        return self.controller.go_to_joints(goal, obstacles=obstacles)
 
     def cancel(self) -> bool:
         return self.controller.cancel()

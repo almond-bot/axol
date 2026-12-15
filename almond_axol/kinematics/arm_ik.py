@@ -1871,6 +1871,48 @@ class ArmKinematics:
             )
         return out
 
+    def keeps_floors(
+        self,
+        q_from: np.ndarray,
+        qs: Any,
+        obstacles: Obstacles | None = None,
+        *,
+        slack: float = 0.0,
+    ) -> bool:
+        """Whether each configuration in ``qs`` keeps the floors a
+        :meth:`path` from ``q_from`` keeps: every pair above its floor (or
+        its clearance at ``q_from``, when that is closer), and each moving
+        arm as far from ``obstacles``. ``slack`` (m) lets each come that
+        much closer, for a check of points between a path's waypoints.
+        """
+        q_from = np.asarray(q_from, dtype=np.float64)
+        qs = np.asarray(qs, dtype=np.float64).reshape(-1, len(q_from))
+        if not len(qs):
+            return True
+        moving = [
+            side
+            for side in SIDES
+            if float(
+                np.max(np.abs(qs[:, self.indices(side)] - q_from[self.indices(side)]))
+            )
+            > 0.0
+        ]
+        scene = self._scene_floors(
+            obstacles,
+            {side: self.frames(q_from[self.indices(side)], side) for side in moving},
+        )
+        if scene is not None and slack:
+            scene = _SceneFloors(
+                scene.obstacles, {s: f - slack for s, f in scene.floors.items()}
+            )
+        if not self.num_pairs and scene is None:
+            return True
+        floors = np.minimum(self.floors, self._distances(q_from)) - slack
+        changing = np.zeros(self.num_pairs, dtype=bool)
+        for side in moving:
+            changing[self._moving[side].pairs] = True
+        return all(self._clear(q, floors, scene, changing) for q in qs)
+
     def _clear(
         self,
         q: np.ndarray,

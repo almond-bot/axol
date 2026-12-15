@@ -88,6 +88,7 @@ The agent can:
 - Measure the size of an object or a gap, or how far something is from a gripper's fingers. Nothing moves.
 - Check a camera's depth when it is missing or looks wrong. See [When the depth is wrong](#when-the-depth-is-wrong).
 - Plan a pick or a move without moving, to check that it is clear and in reach first.
+- Reach a point another way when the gripper can't get there as planned. It turns the gripper half a turn, which is the same grasp for two fingers. If that is still out of reach, the fingers lean toward the robot, up to 30 degrees, with the fingertips level.
 - Put an object down at a point in a camera image, or on something it finds by name.
 - Move a gripper to a point or a position, or by a few centimeters. It can steer by what the wrist camera shows.
 - Turn a gripper about its fingers, or tilt it.

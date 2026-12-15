@@ -68,8 +68,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from ..constants import urdf_path
-from ..kinematics.arm_ik import Obstacles
+from ..kinematics.arm_ik import OBSTACLE_MARGIN_M, Obstacles, rotation_angle
 from ..kinematics.gripper_joints import GripperJoints, gripper_joints
+from ..kinematics.timing import resample
 from .planner import Arm, JogPlan, JogPlanner, Pose, base_box, next_move_id
 from .reach import ReachGoal
 from .servo import FRAMES, ArmJog, Frame, JogLimits
@@ -113,6 +114,23 @@ PARK_TOLERANCE_RAD = 0.01
 # second. The gripper's own speed limit applies on top.
 GRIP_RATE = 1.0
 
+# An arm where the headset's own return to rest left it (its rest pose,
+# moved clear of Jelly's deck) is at rest too, when it is within this of
+# that pose (rad, any joint) and that pose within PARKED_NEAR_RAD of rest.
+PARKED_TOLERANCE_RAD = 0.02
+PARKED_NEAR_RAD = 0.5
+# A move to rest (or to a joint pose) touches nothing, so it keeps this far
+# from the scene (m) when a way that does exists (see _route_to).
+ROUTE_MARGIN_M = 0.04
+# Reaching a pose another way (JogController.plan_reaching): the fingers
+# lean this far toward the shoulder (degrees, each in turn), and the gripper
+# turns half a turn only for a move that starts at least this far (m) from
+# its target (nearer, the wrist would swing round next to the object).
+REACH_LEANS_DEG = (10.0, 20.0, 30.0)
+REACH_TURN_MIN_M = 0.15
+# The fingers' closing line must be this much across the way to the
+# shoulder (the sine of the angle between them) for a lean to help.
+REACH_LEAN_ACROSS = 0.2
 # Number of joints per arm (the gripper is the 8th entry of a motion command).
 ARM_DOF = 7
 # A preview seeded from the last one is kept only while the arms hold the
@@ -219,16 +237,11 @@ class _Execution:
 
 def _slowed(trajectory: list[np.ndarray], speed: float) -> list[np.ndarray]:
     """``trajectory`` resampled to play at ``speed`` (below 1: slower) at
-    the same rate, straight between its samples."""
-    q = np.asarray(trajectory, dtype=np.float64)
-    if len(q) < 2:
+    the same rate, along a smooth curve through its samples: every
+    velocity is ``speed`` times what it was, with no steps between."""
+    if len(trajectory) < 2:
         return list(trajectory)
-    count = max(2, round((len(q) - 1) / speed) + 1)
-    at = np.linspace(0.0, len(q) - 1, count)
-    low = np.minimum(np.floor(at).astype(int), len(q) - 2)
-    frac = (at - low)[:, None]
-    out = q[low] + (q[low + 1] - q[low]) * frac
-    return [row.astype(np.float32) for row in out]
+    return list(resample(np.asarray(trajectory, dtype=np.float64), speed))
 
 
 def _quaternion(rotation: np.ndarray) -> list[float]:
@@ -735,12 +748,26 @@ class JogController:
         """Plan a move of ``arm``'s tip to a pose. Blocking: run off the event loop."""
         return self.plan_arms({arm: (position, quaternion)}, obstacles=obstacles)
 
+    def plan_reaching(
+        self,
+        targets: dict[str, tuple[list[float], list[float]]],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
+    ) -> dict[str, Any]:
+        """:meth:`plan_arms` for a caller that wants the gripper's tip at a
+        point and can take the gripper another way round when the pose as
+        asked is out of reach (the robot agent's moves): see ``relax``
+        there."""
+        return self.plan_arms(targets, grips, obstacles=obstacles, relax=True)
+
     def plan_arms(
         self,
         targets: dict[str, tuple[list[float], list[float]]],
         grips: dict[str, float] | None = None,
         *,
         obstacles: Obstacles | None = None,
+        relax: bool = False,
     ) -> dict[str, Any]:
         """Plan one move that takes each given arm's tip to its pose, both
         arms together when both are given. Blocking: run off the event loop.
@@ -751,6 +778,15 @@ class JogController:
         With ``obstacles`` the move also keeps clear of them. The answer
         says whether it did (``avoided``: some were within reach) and, per
         arm, whether they stopped it short (``blocked``).
+
+        ``relax`` (one arm only): when the pose as asked can't be reached
+        by a clear path, the same tip position is tried with the gripper
+        another way, and the first that works is planned instead
+        (:meth:`_other_ways`): turned half a turn about the way the fingers
+        point (a two-finger gripper is the same that way round), then with
+        the fingers leaning toward the shoulder about their closing line.
+        The answer then has ``relaxed`` (``turned``, ``lean_deg``), and its
+        ``target`` is the pose planned. Every clearance check is the same.
         """
         if not targets:
             raise JogError("Move a target before planning.")
@@ -767,6 +803,18 @@ class JogController:
         }
         planner = self._require_planner()
         q_now = self.current_q()
+        relaxed = None
+        turned = False
+        if relax and len(poses) == 1:
+            # A gripper already turned the other way round stays that way:
+            # the pose as asked would swing the wrist half a turn.
+            arm = next(iter(poses))
+            turned = self._is_turned(planner, arm, poses[arm], q_now)
+            if turned:
+                position, rotation = poses[arm]
+                flipped = rotation @ np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
+                poses = {arm: (position, flipped)}
+                relaxed = {"turned": True, "lean_deg": 0.0}
         plan = planner.plan_arms(
             q_now,
             poses,
@@ -782,13 +830,114 @@ class JogController:
             ),
             obstacles=obstacles,
         )
+        if relax and len(poses) == 1 and not self._plan_ok(plan):
+            arm = next(iter(poses))
+            for pose, note in self._other_ways(planner, arm, poses[arm], q_now):
+                note["turned"] = note["turned"] != turned
+                other = planner.plan_arms(
+                    q_now,
+                    {arm: pose},
+                    speed=self._arm_speed,
+                    rate=self._rate,
+                    min_duration=self._min_duration,
+                    lift_raised=self.lift_raised(),
+                    grip=(
+                        max(self._grip[0], openings.get("left", 0.0)),
+                        max(self._grip[1], openings.get("right", 0.0)),
+                    ),
+                    obstacles=obstacles,
+                )
+                if self._plan_ok(other):
+                    _logger.info(
+                        "jog: the %s arm reaches it another way: %s", arm, note
+                    )
+                    plan, relaxed = other, note
+                    break
         with self._lock:
             # Only the latest plan can be executed.
             self._plans = {plan.id: plan}
             self._plan_grips = {plan.id: openings} if openings else {}
             self._reach_goals = {}
             self._last_plan = plan
-        return self._plan_dict(plan, planner)
+        out = self._plan_dict(plan, planner)
+        if relaxed is not None:
+            out["relaxed"] = relaxed
+        return out
+
+    @staticmethod
+    def _plan_ok(plan: JogPlan) -> bool:
+        """Whether every arm of ``plan`` reaches its target by a clear path."""
+        return plan.problem is None and all(
+            move.solution.reached and not move.blocked for move in plan.moves.values()
+        )
+
+    def _is_turned(
+        self, planner: JogPlanner, arm: Arm, pose: Pose, q_now: np.ndarray
+    ) -> bool:
+        """Whether ``arm``'s two-finger gripper is now nearer ``pose``
+        turned half a turn about the way the fingers point than ``pose``
+        as given (by a clear margin: a quarter turn either way is as
+        given)."""
+        kin = getattr(planner, "kinematics", None)
+        if kin is None or getattr(kin, "gripper", None) != "parallel":
+            return False
+        now = np.asarray(kin.tip(np.asarray(q_now, np.float64), arm)[1], np.float64)
+        rotation = np.asarray(pose[1], dtype=np.float64)
+        as_given = rotation_angle(now, rotation)
+        other = rotation_angle(now, rotation @ np.diag([-1.0, -1.0, 1.0]))
+        return other + math.radians(20.0) < as_given
+
+    def _other_ways(
+        self, planner: JogPlanner, arm: Arm, pose: Pose, q_now: np.ndarray
+    ) -> list[tuple[Pose, dict[str, Any]]]:
+        """Other gripper poses with the tip where ``pose`` has it, for a
+        plan whose pose as asked fell short, nearest to it first. Only
+        those the arm reaches (without the scene) are listed.
+
+        - Turned half a turn about the way the fingers point: the same
+          grasp for a two-finger gripper. Only for a move that starts
+          :data:`REACH_TURN_MIN_M` from its target.
+        - The fingers leaning toward the shoulder (:data:`REACH_LEANS_DEG`)
+          about their closing line, so both fingertips stay level and the
+          wrist comes back toward the arm.
+        """
+        kin = getattr(planner, "kinematics", None)
+        if kin is None or not hasattr(kin, "frames"):
+            return []
+        position = np.asarray(pose[0], dtype=np.float64)
+        rotation = np.asarray(pose[1], dtype=np.float64)
+        q = np.asarray(q_now, dtype=np.float64)
+        tip = kin.tip(q, arm)[0]
+        turns = [False]
+        if (
+            getattr(kin, "gripper", None) == "parallel"
+            and float(np.linalg.norm(tip - position)) >= REACH_TURN_MIN_M
+        ):
+            turns.append(True)
+        shoulder = kin.frames(q[planner.indices(arm)], arm).origins[0]
+        toward = np.asarray(shoulder, dtype=np.float64) - position
+        toward /= max(float(np.linalg.norm(toward)), 1e-9)
+        lift = self.lift_raised()
+        out: list[tuple[Pose, dict[str, Any]]] = []
+        for lean in (0.0, *REACH_LEANS_DEG):
+            for turned in turns:
+                if lean == 0.0 and not turned:
+                    continue  # the pose as asked
+                R = rotation @ np.diag([-1.0, -1.0, 1.0]) if turned else rotation
+                if lean:
+                    # About the closing line (the tip's X), the way that
+                    # brings the wrist (the tip's +Z) toward the shoulder.
+                    x, z = R[:, 0], R[:, 2]
+                    across = np.cross(x, z)
+                    side = float(across @ toward)
+                    if abs(side) < REACH_LEAN_ACROSS:
+                        continue
+                    angle = math.copysign(math.radians(lean), side)
+                    R = Rotation.from_rotvec(angle * x).as_matrix() @ R
+                candidate = (position.astype(np.float32), R.astype(np.float32))
+                if planner.solve(q_now, arm, candidate, lift, grip=self._grip).reached:
+                    out.append((candidate, {"turned": turned, "lean_deg": lean}))
+        return out
 
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
         """Move ``arm``'s gripper to ``opening`` (0 closed to 1 open)."""
@@ -954,25 +1103,44 @@ class JogController:
                 return None
             return execution.touch
 
-    def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
-        """Move both arms to the rest pose, clear of the body, each other and
+    def go_to_rest(
+        self, *, obstacles: Any = None, parked: np.ndarray | None = None
+    ) -> dict[str, Any]:
+        """Move the arms to the rest pose, clear of the body, each other and
         ``obstacles`` (the 3D scene: the arms go up over it when the straight
         way runs into it). Runs like an executed plan (Stop move halts it).
-        Blocking: run off the event loop. ``id`` is None when the arms are
-        already at rest; ``reached`` is False when the scene stopped the arms
-        short of rest.
+        Blocking: run off the event loop.
+
+        Only an arm that is away from rest moves. An arm at the rest pose
+        stays exactly where it is, and so does one at ``parked`` (``(14,)``:
+        where the headset's own return to rest left the arms, which is the
+        rest pose moved clear of Jelly's deck).
+
+        ``id`` is None when both arms are already at rest; ``reached`` is
+        False when the scene stopped the arms short of rest.
         """
         from .backends import rest_q
 
-        return self._route_to(rest_q(), obstacles)
+        rest = rest_q()
+        resting = None
+        if parked is not None:
+            parked = np.asarray(parked, dtype=np.float64).reshape(-1)
+            if (
+                parked.shape == rest.shape
+                and np.all(np.isfinite(parked))
+                and float(np.max(np.abs(parked - rest))) <= PARKED_NEAR_RAD
+            ):
+                resting = parked
+        return self._route_to(rest, obstacles, resting=resting)
 
     def go_to_joints(
         self, goal: np.ndarray, *, obstacles: Any = None
     ) -> dict[str, Any]:
-        """Move both arms to the joint configuration ``goal`` (``(14,)``
+        """Move the arms to the joint configuration ``goal`` (``(14,)``
         radians: the left arm's seven joints, then the right's), as
         :meth:`go_to_rest` goes to rest: clear of the body, each other and
-        ``obstacles``, at the return-to-rest speed. A joint past its limit is
+        ``obstacles``, at the return-to-rest speed. Only an arm that is
+        away from its part of ``goal`` moves. A joint past its limit is
         refused. ``id`` is None when the arms are already there; ``reached``
         is False when something stopped them short.
         """
@@ -994,9 +1162,16 @@ class JogController:
             )
         return self._route_to(goal, obstacles)
 
-    def _route_to(self, goal: np.ndarray, obstacles: Any) -> dict[str, Any]:
-        """Plan and start a move of both arms to the joint configuration
-        ``goal`` (see :meth:`go_to_rest`)."""
+    def _route_to(
+        self,
+        goal: np.ndarray,
+        obstacles: Any,
+        *,
+        resting: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Plan and start a move of the arms to the joint configuration
+        ``goal`` (see :meth:`go_to_rest`). ``resting``: another pose at
+        which an arm counts as there already."""
         if not self._robot.has_arms:
             raise JogError("The arms are not connected.")
         planner = self._require_planner()
@@ -1004,23 +1179,82 @@ class JogController:
             if self._execution is not None:
                 raise JogError("A move is already running. Stop it first.")
         q_now = self.current_q()
-        goal = np.asarray(goal, dtype=q_now.dtype)
-        if float(np.max(np.abs(q_now - goal))) <= PARK_TOLERANCE_RAD:
+        goal = np.asarray(goal, dtype=q_now.dtype).copy()
+        # Only an arm that is away from its goal moves: the other holds its
+        # joints exactly, whatever the route does.
+        arms: list[Arm] = []
+        for side in SIDES:
+            own = planner.indices(side)
+            there = float(np.max(np.abs(q_now[own] - goal[own]))) <= PARK_TOLERANCE_RAD
+            if not there and resting is not None:
+                there = (
+                    float(np.max(np.abs(q_now[own] - resting[own])))
+                    <= PARKED_TOLERANCE_RAD
+                )
+            if there:
+                goal[own] = q_now[own]
+            else:
+                arms.append(side)
+        if not arms:
             return {"id": None, "duration": 0.0}
         planner.kinematics.set_lift(self.lift_raised())
         planner.kinematics.set_gripper(*self._grip)
         speed, min_duration = _rest_settings()
-        trajectory, avoided = planner.route_to(
-            q_now,
-            goal,
-            speed=speed,
-            rate=self._rate,
-            min_duration=min_duration,
-            lift_raised=self.lift_raised(),
-            grip=self._grip,
-            obstacles=obstacles,
-        )
-        reached = float(np.max(np.abs(trajectory[-1] - goal))) <= PARK_TOLERANCE_RAD
+        scene = obstacles
+        # An arm that hangs near rest has nothing under its hand but the
+        # robot itself: it goes straight to its goal.
+        from .backends import rest_q
+
+        rest = rest_q()
+        rise = [
+            side
+            for side in arms
+            if float(
+                np.max(
+                    np.abs(q_now[planner.indices(side)] - rest[planner.indices(side)])
+                )
+            )
+            > PARKED_NEAR_RAD
+        ]
+
+        def route(
+            around: Any, settle: float | None = None
+        ) -> tuple[list[np.ndarray], bool, bool]:
+            trajectory, avoided = planner.route_to(
+                q_now,
+                goal,
+                speed=speed,
+                rate=self._rate,
+                min_duration=min_duration,
+                lift_raised=self.lift_raised(),
+                grip=self._grip,
+                obstacles=around,
+                arms=arms,
+                rise=rise,
+                settle_margin=settle,
+            )
+            reached = float(np.max(np.abs(trajectory[-1] - goal))) <= PARK_TOLERANCE_RAD
+            return trajectory, avoided, reached
+
+        # The move touches nothing, so it keeps ROUTE_MARGIN_M from the scene
+        # when a way that does exists. Next, that margin until the arms are
+        # above their goal and the usual one on the way down to it (the
+        # hands at rest hang closer than that to the robot's own deck).
+        # Last, the margin it was given all the way.
+        if not isinstance(scene, Obstacles):
+            trajectory, avoided, reached = route(scene)
+        else:
+            given = scene.margin
+            wide = scene
+            if given < ROUTE_MARGIN_M:
+                wide = scene.with_margin(ROUTE_MARGIN_M, scene.target_m)
+            trajectory, avoided, reached = route(wide)
+            if not reached and wide.margin > OBSTACLE_MARGIN_M:
+                settled = route(wide, OBSTACLE_MARGIN_M)
+                if settled[2]:
+                    trajectory, avoided, reached = settled
+            if not reached and given < wide.margin:
+                trajectory, avoided, reached = route(scene)
         with self._lock:
             if self._execution is not None:
                 raise JogError("A move is already running. Stop it first.")
@@ -1030,7 +1264,12 @@ class JogController:
                 > PLAN_START_TOLERANCE_RAD
             ):
                 raise JogError("The arms moved while the path was planned. Try again.")
-            move = _Execution(next_move_id(), "both", trajectory, self._rate)
+            move = _Execution(
+                next_move_id(),
+                arms[0] if len(arms) == 1 else "both",
+                trajectory,
+                self._rate,
+            )
             self._execution = move
             self._plans = {}
             self._last_result = None
@@ -1296,9 +1535,11 @@ class JogController:
         """Advance a running move or held jogs by ``dt`` seconds.
 
         Returns the ``(8,)`` command per arm (gripper included), or None
-        without arms or before they start. A running move is resampled by
-        elapsed time and advances at most two of its samples per call, so a
-        late tick never jumps the arm.
+        without arms or before they start. A running move is read by
+        elapsed time, between its two samples either side of it, so the
+        command moves by what ``dt`` asks whatever the ticks do: an early
+        or late tick never sends a sample twice or skips one. It advances
+        at most two samples per call, so a late tick never jumps the arm.
         """
         if not self._robot.has_arms:
             return None
@@ -1315,11 +1556,13 @@ class JogController:
                     }
                     self._execution = None
                 else:
-                    index = min(
-                        len(trajectory) - 1,
-                        int(execution.elapsed * execution.rate + 1e-6),
-                    )
-                    self._command = trajectory[index].copy()
+                    at = execution.elapsed * execution.rate
+                    index = min(len(trajectory) - 1, int(at + 1e-6))
+                    command = trajectory[index].copy()
+                    if index + 1 < len(trajectory):
+                        ahead = min(max(at - index, 0.0), 1.0)
+                        command += (trajectory[index + 1] - command) * ahead
+                    self._command = command.astype(np.float32)
                     execution.step = index + 1
                     execution.elapsed += min(max(dt, 0.0), 2.0 / execution.rate)
             self._step_grips_locked(dt)

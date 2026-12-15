@@ -264,6 +264,15 @@ class JogSession:
     ) -> dict[str, Any]:
         return self.controller.plan_arms(targets, grips, obstacles=obstacles)
 
+    def plan_reaching(
+        self,
+        targets: dict[str, tuple[list[float], list[float]]],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
+    ) -> dict[str, Any]:
+        return self.controller.plan_reaching(targets, grips, obstacles=obstacles)
+
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
         return self.controller.set_grip(arm, opening)
 
