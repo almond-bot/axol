@@ -255,6 +255,30 @@ class MovedBoxTest(_TempHome):
         self.assertFalse(last_change("lab")["canUndo"])
 
 
+class UnconfirmedRetryTest(_TempHome):
+    def test_a_parked_robot_does_not_rebuild_an_update_the_scans_did_not_confirm(
+        self,
+    ) -> None:
+        m = base_map()
+        m.save()
+        saved = Map.load("lab")
+        clock = Clock()
+        up = MapUpkeep(saved, MOUNT, clock=clock)
+        now = world(BOX_B)
+        for seed in (10, 11, 12):
+            drive(up, saved, now, clock, seed=seed)
+        up.finish()
+        self.assertTrue(up.ready())
+        # The scans didn't confirm it: the same confirmed cells with no
+        # travel since are not tried again.
+        add, rem = up.layer.confirmed()
+        up._unconfirmed = up._attempt_key(add, rem)
+        self.assertFalse(up.ready())
+        # Driving on (10 cm counted) makes it worth another try.
+        up.travel += 0.1
+        self.assertTrue(up.ready())
+
+
 class NoChangeTest(_TempHome):
     def test_a_box_seen_on_one_visit_changes_nothing(self) -> None:
         m = base_map()

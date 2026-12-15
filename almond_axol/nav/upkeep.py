@@ -653,6 +653,10 @@ class MapUpkeep:
         self._last_used = -math.inf
         self._last_scan: _Scan | None = None
         self.travel = 0.0
+        # The confirmed changes and the travel at an update the scans didn't
+        # confirm: a parked robot would rebuild the same update every minute
+        # (several seconds of CPU each) and get the same answer.
+        self._unconfirmed: tuple[bytes, float] | None = None
         self._last_xy: np.ndarray | None = None
         self._saved_at = -math.inf
         #: Fixes offered and why each was or wasn't used.
@@ -784,7 +788,14 @@ class MapUpkeep:
             add, rem = self.layer.confirmed()
             if not (add.any() or rem.any()):
                 return False
+            if self._unconfirmed == self._attempt_key(add, rem):
+                return False
             return bool(self._near(add | rem))
+
+    def _attempt_key(self, add: np.ndarray, rem: np.ndarray) -> tuple[bytes, float]:
+        """What an update attempt depends on: the confirmed cells, and how far
+        the robot has driven (in the 10 cm steps :attr:`travel` counts)."""
+        return np.packbits(add).tobytes() + np.packbits(rem).tobytes(), self.travel
 
     def _near(self, cells: np.ndarray) -> list[_Scan]:
         """Recorded scans that see some of ``cells``, newest first."""
@@ -848,6 +859,8 @@ class MapUpkeep:
         added, removed = int(added_cells.sum()), int(removed_cells.sum())
         if added + removed == 0:
             _logger.info("map upkeep: the scans didn't confirm the changes yet")
+            with self._lock:
+                self._unconfirmed = self._attempt_key(add, rem)
             return None
         occupied = max(int((old == OCCUPIED).sum()), 1)
         if (added + removed) / occupied > cfg.max_change:

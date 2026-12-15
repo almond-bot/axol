@@ -97,6 +97,65 @@ def _yaw(pose: np.ndarray) -> float:
     return math.atan2(pose[1, 0], pose[0, 0])
 
 
+class SteadyPose:
+    """The pose the Teleop page and the 3D scene are given: held while the
+    robot stands still.
+
+    With Jelly parked, odometry still re-registers every scan and its pose
+    moves by a few millimetres from scan to scan, with single-scan spikes of
+    2 to 3 cm (measured on a Thor: 5 mm rms forward-back, 62 mm peak to peak
+    over 3 minutes). Drawn as is, the robot and its scan shake on the map, and
+    every depth frame the scene fuses lands a little off. Once the last
+    :attr:`settle` poses sit within :attr:`spread_m` and :attr:`spread_rad`
+    of each other, this holds their mean; a pose more than :attr:`release_m`
+    or :attr:`release_rad` from it lets go and follows the raw pose again.
+    Navigation and the map builder keep the raw pose.
+    """
+
+    settle = 10
+    spread_m = 0.03
+    spread_rad = math.radians(0.5)
+    release_m = 0.04
+    release_rad = math.radians(1.0)
+
+    def __init__(self) -> None:
+        self.held: np.ndarray | None = None
+        self._recent: deque[np.ndarray] = deque(maxlen=self.settle)
+
+    def reset(self) -> None:
+        self.held = None
+        self._recent.clear()
+
+    def update(self, pose: np.ndarray) -> np.ndarray:
+        """The pose to show for this scan's raw ``pose``."""
+        pose = np.asarray(pose, float)
+        self._recent.append(pose)
+        if self.held is not None:
+            moved = float(np.linalg.norm(pose[:3, 3] - self.held[:3, 3]))
+            turned = abs(math.remainder(_yaw(pose) - _yaw(self.held), 2 * math.pi))
+            if moved <= self.release_m and turned <= self.release_rad:
+                return self.held
+            self.held = None
+            self._recent.clear()
+            self._recent.append(pose)
+            return pose
+        if len(self._recent) < self.settle:
+            return pose
+        xyz = np.array([p[:3, 3] for p in self._recent])
+        centre = xyz.mean(axis=0)
+        yaws = np.array([_yaw(p) for p in self._recent])
+        turns = np.array([math.remainder(y - yaws[-1], 2 * math.pi) for y in yaws])
+        if (
+            np.linalg.norm(xyz - centre, axis=1).max() <= self.spread_m
+            and np.abs(turns - turns.mean()).max() <= self.spread_rad
+        ):
+            held = pose.copy()
+            held[:3, 3] = centre
+            self.held = held
+            return held
+        return pose
+
+
 def _update_navigator(nav_map: Any, t_base_lidar: np.ndarray, localizer: Any) -> Any:
     """Navigation while updating a saved map: on the saved map, without
     keeping it up to date (the update saves it)."""
@@ -182,6 +241,10 @@ class LiveMap:
         self.voxel = voxel
         self.max_voxels = max_voxels
         self.pose: np.ndarray | None = None
+        # ``pose`` held still while the robot stands still: what the page
+        # draws and the 3D scene places depth with (see SteadyPose).
+        self._steady = SteadyPose()
+        self.shown_pose: np.ndarray | None = None
         # Host time.monotonic() at the middle of the scan ``pose`` is for.
         self.stamp: float | None = None
         self.state = "starting"
@@ -506,6 +569,7 @@ class LiveMap:
 
     def _track(self, pose: np.ndarray) -> None:
         self.pose = np.asarray(pose, float)
+        self.shown_pose = self._steady.update(self.pose)
         here = tuple(float(v) for v in self.pose[:3, 3])
         if self.trail:
             step = math.dist(here[:2], self.trail[-1][:2])
@@ -553,13 +617,14 @@ class LiveMap:
     # -- messages --------------------------------------------------------
 
     def pose_message(self, epoch: int) -> dict[str, Any] | None:
-        if self.pose is None:
+        pose = self.shown_pose if self.shown_pose is not None else self.pose
+        if pose is None:
             return None
         return {
             "type": "pose",
             "epoch": epoch,
             # Rows of T_map_base without the last (0, 0, 0, 1).
-            "m": [round(float(v), 4) for v in self.pose[:3].ravel()],
+            "m": [round(float(v), 4) for v in pose[:3].ravel()],
             "state": self.state,
             "match": None if self.match is None else round(self.match, 3),
             # Host monotonic time of the scan the pose is for (s).

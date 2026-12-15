@@ -261,7 +261,7 @@ class CoreGroupsTest(TestCase):
                 "background": background,
                 "recorder": recorder,
                 "camera": camera,
-                "scene": recorder,
+                "scene": recorder | background,
                 "irq": {0},
             },
             n,
@@ -609,7 +609,7 @@ class DescribeLayoutTest(TestCase):
             (
                 14,
                 "14 cores online: CAN 12-13, control 2, IK 3, relay 4-5, "
-                "recorder 10-11, camera 0-1,5-9, scene 10-11",
+                "recorder 10-11, camera 0-1,5-9, scene 0-1,6-11",
             ),
             (
                 4,
@@ -657,13 +657,20 @@ class OnlineCpusTest(TestCase):
 
 
 class SceneWorkerTest(TestCase):
-    def test_scene_cores_avoid_the_camera_cores_where_there_is_room(self) -> None:
-        for n in (12, 14):
+    def test_scene_gets_every_throughput_core_but_none_of_the_control_ones(
+        self,
+    ) -> None:
+        for n in (8, 12, 14):
             with patch.object(affinity.os, "cpu_count", return_value=n):
                 groups = affinity.core_groups()
             assert groups is not None
-            self.assertFalse(groups["scene"] & groups["camera"], n)
-            self.assertFalse(groups["scene"] & (groups["can"] | groups["ik"]), n)
+            self.assertTrue(
+                groups["recorder"] | groups["background"] <= groups["scene"]
+            )
+            control = groups["can"] | groups["ik"] | groups["realtime"]
+            self.assertFalse(groups["scene"] & control, n)
+            # Never the relay's Python core (its send loop is GIL-bound).
+            self.assertNotIn(min(groups["relay"]), groups["scene"], n)
 
     def test_limit_blas_threads_never_raises(self) -> None:
         # True on Linux numpy (OpenBLAS), False where numpy uses Accelerate.

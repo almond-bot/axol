@@ -249,6 +249,7 @@ class _FakeLive:
 
     def __init__(self) -> None:
         self.pose: np.ndarray | None = None
+        self.shown_pose: np.ndarray | None = None
         self.stamp: float | None = None
         self.state = "starting"
         self.match = None

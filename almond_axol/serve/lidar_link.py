@@ -1134,7 +1134,10 @@ class LidarHub:
         now_mono = time.monotonic()
         t = scene_feed.now() - (now_mono - (stamp if stamp is not None else now_mono))
         try:
-            scene_feed.publish_base(t, live.pose, "lidar", epoch)
+            shown = getattr(live, "shown_pose", None)
+            scene_feed.publish_base(
+                t, live.pose if shown is None else shown, "lidar", epoch
+            )
         except ValueError:
             _logger.exception("publishing the map pose to the scene failed")
 

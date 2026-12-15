@@ -6,6 +6,7 @@ import json
 import math
 import threading
 import time
+import unittest
 from types import SimpleNamespace
 
 import numpy as np
@@ -491,3 +492,74 @@ def test_sensors_operation_streams_cameras_until_stopped(
     sensors._run(sensors.SensorsCmdConfig(cameras={"head": 123}), stop)
     assert time.monotonic() - started >= 0.25
     assert seen == {"name": "sensors", "cameras": {"head": 123}}
+
+
+class SteadyPoseTest(unittest.TestCase):
+    """The page and the scene get a pose held still while the robot is."""
+
+    @staticmethod
+    def _pose(x: float, y: float = 0.0, yaw_deg: float = 0.0) -> np.ndarray:
+        c, s = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+        out = np.eye(4)
+        out[:2, :2] = [[c, -s], [s, c]]
+        out[0, 3], out[1, 3] = x, y
+        return out
+
+    def test_a_parked_robot_s_jitter_is_held(self) -> None:
+        from almond_axol.serve.lidar_map import SteadyPose
+
+        rng = np.random.default_rng(3)
+        steady = SteadyPose()
+        shown = [
+            steady.update(self._pose(1.0, 2.0 + rng.normal(0, 0.005)))
+            for _ in range(200)
+        ]
+        # A spike of 2.5 cm (seen on the Thor) does not move it either.
+        shown.append(steady.update(self._pose(1.0, 2.025)))
+        held = np.array([p[1, 3] for p in shown[20:]])
+        self.assertEqual(np.ptp(held), 0.0)
+        self.assertAlmostEqual(held[0], 2.0, delta=0.004)
+
+    def test_driving_is_followed_at_once(self) -> None:
+        from almond_axol.serve.lidar_map import SteadyPose
+
+        steady = SteadyPose()
+        for _ in range(20):
+            steady.update(self._pose(0.0))
+        assert steady.held is not None
+        # Driving away at 0.3 m/s (3 cm a scan): held for the first scan
+        # (within 4 cm), then followed.
+        shown = [steady.update(self._pose(0.03 * k)) for k in range(1, 20)]
+        self.assertEqual(shown[0][0, 3], 0.0)
+        for k, pose in enumerate(shown[1:], start=2):
+            self.assertAlmostEqual(pose[0, 3], 0.03 * k)
+
+    def test_a_turn_in_place_lets_go(self) -> None:
+        from almond_axol.serve.lidar_map import SteadyPose
+
+        steady = SteadyPose()
+        for _ in range(20):
+            steady.update(self._pose(0.0))
+        shown = steady.update(self._pose(0.0, yaw_deg=2.0))
+        self.assertAlmostEqual(math.degrees(math.atan2(shown[1, 0], shown[0, 0])), 2.0)
+
+    def test_the_live_map_publishes_the_steady_pose(self) -> None:
+        from almond_axol.serve.lidar_map import LiveMap
+
+        live = LiveMap.__new__(LiveMap)
+        from almond_axol.serve.lidar_map import SteadyPose
+
+        live._steady = SteadyPose()
+        live.shown_pose = None
+        live.trail = []
+        live.distance = 0.0
+        live.state = "ok"
+        live.match = 0.9
+        live.stamp = None
+        for k in range(30):
+            live._track(self._pose(0.0, 0.004 * (k % 2)))
+        message = live.pose_message(1)
+        assert message is not None
+        assert live.pose is not None and live.shown_pose is not None
+        self.assertEqual(message["m"][7], round(float(live.shown_pose[1, 3]), 4))
+        self.assertNotEqual(live.pose[1, 3], live.shown_pose[1, 3])

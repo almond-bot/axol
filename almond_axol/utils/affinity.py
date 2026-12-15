@@ -146,12 +146,15 @@ def core_groups() -> dict[str, set[int]] | None:
     recorder preserves the WebRTC/control isolation without creating that
     single-core bottleneck.
 
-    ``scene`` is where Teleop's 3D scene worker runs
-    (:func:`pin_scene`): the recorder's pair where it has one (12+ cores), no
-    ``SCHED_FIFO`` camera thread is ever scheduled there and only
-    ``collect-data``'s recorder (which runs no scene) uses it; the background
-    cores elsewhere, where the camera threads' FIFO class keeps them ahead of
-    the worker.
+    ``scene`` is where Teleop's 3D scene worker runs (:func:`pin_scene`):
+    the recorder's pair (12+ cores, where no ``SCHED_FIFO`` camera thread is
+    ever scheduled and only ``collect-data``'s recorder, which runs no scene,
+    works) plus every background core. The worker runs at nice 10, and the
+    camera threads' FIFO class keeps them ahead of it on the shared cores.
+    Its depth fusion needs several cores: held to the recorder pair on a Thor
+    (2026-12-15) its threads waited for a core 42% of the time, both cores
+    sat at 95% while the background ones idled at 20-30%, and it fused 2.5
+    frames a second per camera against its 10.
 
     Below 8 cores there's no room to dedicate an IK core, so ``ik`` shares the
     control group; on 4-5 cores the relay also shares the background group (still
@@ -218,7 +221,7 @@ def core_groups() -> dict[str, set[int]] | None:
     camera = (relay | bg) - relay_py
     if recorder != bg:
         camera -= recorder
-    scene = recorder
+    scene = recorder | bg
     ids = _online_cpus(n)
     groups = {
         "can": can,
