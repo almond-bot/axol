@@ -248,8 +248,12 @@ def test_hub_switches_to_the_found_map_from_where_the_robot_is_now(
 def _search(hub: LidarHub, live: _Live) -> None:
     """One search from start to its answer being taken."""
     before = len(hub.test_searches)  # type: ignore[attr-defined]
+    # A frame that comes while the last search's thread is still ending starts
+    # none (the next frame does): wait for it, so this one call counts.
+    if hub._match_thread is not None:
+        hub._match_thread.join(5.0)
     hub._find_map(live)
-    for _ in range(200):
+    for _ in range(1000):
         if len(hub.test_searches) > before:  # type: ignore[attr-defined]
             break
         time.sleep(0.01)

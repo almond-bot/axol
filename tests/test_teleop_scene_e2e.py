@@ -476,7 +476,15 @@ def test_sim_scan_fills_gaps_with_the_wrist_cameras(
             reader = threading.Thread(target=drain, daemon=True)
             reader.start()
             host = PageScanHost(session, scene)
+            # Plan on a settled scene: while it is still filling in, there are
+            # no gaps yet, or the view planned on it is blocked a moment later.
             before = host.view_plan()
+            end = time.monotonic() + 60
+            while time.monotonic() < end:
+                time.sleep(1.0)
+                last, before = before, host.view_plan()
+                if before.views and abs(before.gaps - last.gaps) < 0.02 * before.gaps:
+                    break
             assert before.gaps > 0 and before.views, before
             tips = host.tips()
             assert start_scan(session, scene) == {"started": True}
