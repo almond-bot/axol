@@ -35,12 +35,22 @@ class CloudSource:
 
     def latest(self) -> FramePacket | None:
         msg = self.scene.latest_cloud(self.slot)
-        if msg is None or len(msg) < _EPOCH_SEQ_AT + _EPOCH_SEQ.size:
+        if msg is None:
             return None
-        epoch, seq = _EPOCH_SEQ.unpack_from(msg, _EPOCH_SEQ_AT)
-        T = self.scene.torso_from_scene()
-        return FramePacket(
-            key=(int(epoch), int(seq)),
-            cloud=bytes(msg),
-            T_torso_scene=None if T is None else np.asarray(T, np.float64),
-        )
+        return packet_of(msg, self.scene.torso_from_scene())
+
+
+def packet_of(msg: bytes, T_torso_scene: Any) -> FramePacket | None:
+    """The frame packet for one scene point cloud message (``LPC1``), placed
+    in the torso frame by ``T_torso_scene`` (None: the scene frame). None
+    for a message too short to be one."""
+    if len(msg) < _EPOCH_SEQ_AT + _EPOCH_SEQ.size:
+        return None
+    epoch, seq = _EPOCH_SEQ.unpack_from(msg, _EPOCH_SEQ_AT)
+    return FramePacket(
+        key=(int(epoch), int(seq)),
+        cloud=bytes(msg),
+        T_torso_scene=(
+            None if T_torso_scene is None else np.asarray(T_torso_scene, np.float64)
+        ),
+    )

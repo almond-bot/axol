@@ -68,12 +68,37 @@ def make_segmenter(name: str) -> Segmenter:
     )
 
 
+# The hue (OpenCV's 0..180) a colour's name stands for.
+COLOUR_HUES = {
+    "red": 0.0,
+    "orange": 14.0,
+    "brown": 14.0,
+    "yellow": 27.0,
+    "green": 60.0,
+    "cyan": 90.0,
+    "blue": 115.0,
+    "purple": 140.0,
+    "pink": 160.0,
+}
+
+
+def colour_in(text: str) -> float | None:
+    """The hue of the first colour named in ``text``, or None."""
+    for word in text.lower().replace("-", " ").split():
+        hue = COLOUR_HUES.get(word.strip(".,;:!?\"'"))
+        if hue is not None:
+            return hue
+    return None
+
+
 class ColourSegmenter:
     """The region around a pixel that has its colour (see the module docs).
 
     ``start`` takes the hue and brightness at the prompt's pixel (a box's
     middle) and keeps the connected region of pixels close to them; ``track``
-    keeps the region of that colour nearest to where the target was.
+    keeps the region of that colour nearest to where the target was. A text
+    prompt that names a colour ("the red block") takes the largest region of
+    that colour.
     """
 
     name = "colour"
@@ -117,11 +142,35 @@ class ColourSegmenter:
         self._centre = (float(cx), float(cy))
         return Segmentation(mask, 1.0)
 
+    def _largest(self, frame: ServoFrame) -> Segmentation:
+        """The largest region of the colour kept in ``_hue``."""
+        import cv2  # noqa: PLC0415
+
+        match = self._matching(frame).astype(np.uint8)
+        count, labels, stats, centres = cv2.connectedComponentsWithStats(match, 8)
+        if count <= 1:
+            self._hue = None
+            return Segmentation(None, 0.0)
+        label = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+        if int(stats[label, cv2.CC_STAT_AREA]) < 6:
+            self._hue = None
+            return Segmentation(None, 0.0)
+        cx, cy = centres[label]
+        self._centre = (float(cx), float(cy))
+        return Segmentation(labels == label, 1.0)
+
     def start(self, frame: ServoFrame, prompt: Prompt) -> Segmentation:
         import cv2  # noqa: PLC0415
 
         if prompt.text is not None:
-            raise ValueError("The colour segmenter takes a point or a box, not text.")
+            hue = colour_in(prompt.text)
+            if hue is None:
+                raise ValueError(
+                    "The colour segmenter finds an object by a colour's name "
+                    f"({', '.join(COLOUR_HUES)}), a point or a box."
+                )
+            self._hue = hue
+            return self._largest(frame)
         if prompt.point is not None:
             x, y = prompt.point
         else:

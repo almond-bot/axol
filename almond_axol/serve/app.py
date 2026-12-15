@@ -3677,6 +3677,16 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         return {
             "notes": memory.notes(),
             "skills": [s.to_dict() for s in memory.skills()],
+            "poses": [
+                {
+                    "name": name,
+                    "saved": pose.get("saved"),
+                    "author": pose.get("author") or "agent",
+                }
+                for name, pose in sorted(
+                    memory.poses().items(), key=lambda item: item[0].lower()
+                )
+            ],
         }
 
     @app.get("/api/agent/memory")
@@ -3734,6 +3744,18 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             )
         if not gone:
             return JSONResponse({"error": "That skill is gone."}, status_code=404)
+        return {"deleted": name}
+
+    @app.delete("/api/agent/poses/{name}", response_model=None)
+    async def agent_delete_pose(name: str) -> dict[str, Any] | JSONResponse:
+        try:
+            gone = await asyncio.to_thread(agent_chat.memory.delete_pose, name)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The pose couldn't be deleted: {exc}"}, status_code=500
+            )
+        if not gone:
+            return JSONResponse({"error": "That pose is gone."}, status_code=404)
         return {"deleted": name}
 
     @app.websocket("/api/agent/ws")

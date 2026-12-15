@@ -283,6 +283,11 @@ class JogSession:
     def go_to_rest(self, *, obstacles: Any = None) -> dict[str, Any]:
         return self.controller.go_to_rest(obstacles=obstacles)
 
+    def go_to_joints(
+        self, goal: np.ndarray, *, obstacles: Any = None
+    ) -> dict[str, Any]:
+        return self.controller.go_to_joints(goal, obstacles=obstacles)
+
     def cancel(self) -> bool:
         return self.controller.cancel()
 

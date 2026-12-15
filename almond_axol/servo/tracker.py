@@ -165,6 +165,9 @@ class Tracker:
         placed = place_target(seg.mask, frame, self._axis)
         if placed is None:
             out.note = "no depth on the mask"
+            # Where the image shows it, for a caller that places it another
+            # way (the agent's find).
+            out.extra["box"] = mask_box(seg.mask)
             return out
         self._last_box = mask_box(seg.mask)
         ratio = 1.0

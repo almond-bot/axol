@@ -80,16 +80,25 @@ Each step shows as a line in the chat:
 The agent can:
 
 - Look through any camera in the 3D scene.
+- Look closer at a part of a camera image, enlarged up to 4 times.
+- Find an object by a few words, such as "black box". It marks the object on the image and reads its size. See [Find an object by name](#find-an-object-by-name).
 - Pick up an object, then lift it 10 cm. The agent marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. The fingers still close on the same two points. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
 - Follow an object with a gripper, watching it through a camera. See [Follow an object](#follow-an-object).
 - Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera. Yellow marks on the wrist image show where the fingers will close. If they miss the object's edges, the agent moves the gripper across to points it marks on the wrist image, up to 8 cm, then goes in from there.
 - Measure the size of an object or a gap, or how far something is from a gripper's fingers. Nothing moves.
+- Check a camera's depth when it is missing or looks wrong. See [When the depth is wrong](#when-the-depth-is-wrong).
 - Plan a pick or a move without moving, to check that it is clear and in reach first.
-- Put an object down at a point in a camera image.
-- Move a gripper to a point, or by a few centimeters.
-- Open and close a gripper.
+- Put an object down at a point in a camera image, or on something it finds by name.
+- Move a gripper to a point or a position, or by a few centimeters. It can steer by what the wrist camera shows.
+- Turn a gripper about its fingers, or tilt it.
+- Turn single joints of an arm.
+- Open and close a gripper. After a close, it reads whether the jaws stopped on something.
 - Move the lift to a height.
 - Move the arms to the rest pose.
+- Keep an arm pose under a name and go back to it.
+- Read the robot's sensors: joint angles, how hard each joint pushes and how far apart the jaws are.
+- Run a saved skill from start to end. See [Skills that repeat a task](#skills-that-repeat-a-task).
+- Watch you do a task by hand. See [Show a task](#show-a-task).
 - Check a drawing of the robot from the front, the side and above. It shows where the arms and grippers are, how open each gripper is and how high the lift is.
 
 On Axol on Jelly with a lidar, the agent can also move the base:
@@ -106,6 +115,27 @@ After a pick, the agent checks how far apart the jaws stopped, as they closed an
 Each arm learns how far its jaws close on nothing the first time it closes empty. Until then, a close that is almost all the way is reported as unsure, and the agent checks the wrist camera.
 
 When the agent has to move the gripper across at the line-up on several picks in a row, and each of those picks held, it starts later line-ups from that correction.
+
+## Find an object by name
+
+The agent can find an object from a few words instead of marking points on the image. It returns the image with a box around the object and two yellow marks where the fingers would close, across the object's narrow side.
+
+- Ask in plain words: "Pick up the black box" or "Put it on the yellow tray".
+- The agent checks the marks on the image before it picks. If the words find the wrong object, it tries other words or marks the points itself.
+- When the gripper doesn't open wide enough for the object, the agent picks a narrower part.
+
+Finding by name uses the same camera model as following an object. See [Install visual servoing](#install-visual-servoing). The model loads the first time the agent uses it, so plan for up to a minute.
+
+## When the depth is wrong
+
+A camera's depth can be missing or wrong on clear, shiny, thin and dark objects. A pick then lands beside the object. The agent has other ways to place an object:
+
+- **Read the depth as numbers.** The agent reads the heights over a part of an image and sees where the depth is missing.
+- **Use two views.** The agent marks the same point in two camera images, or in one wrist camera's image before and after it moves the arm. The two views place the point without any depth.
+- **Touch.** The agent lowers the gripper until it touches, which gives the real height of what is under it.
+- **Steer by the wrist camera.** The agent lines the gripper up above the object, then moves it by what the wrist image shows until the object sits between the finger marks.
+
+You can ask for one of these, for example "The depth is wrong on the glasses, use the wrist camera to line up".
 
 ## How the robot guards each move
 
@@ -158,7 +188,7 @@ The first time the agent follows an object, the camera model loads. Plan for up 
 
 ### Install visual servoing
 
-Visual servoing uses Meta's SAM 3 camera model. Without it, a pick goes in along the path it planned.
+Visual servoing uses Meta's SAM 3 camera model. Without it, a pick goes in along the path it planned, and the agent can't find an object by name.
 
 1. On Hugging Face, open the [facebook/sam3](https://huggingface.co/facebook/sam3) page and accept the SAM License. You need a free Hugging Face account.
 2. Install SAM 3 on the robot:
@@ -172,23 +202,52 @@ The agent keeps what it learns between tasks. Press the **Memory** button at the
 
 - **Notes** are short lessons under a topic, such as an object or a place. The agent writes a note when it finds something out the hard way, for example how to grasp an object. Every new chat starts with the notes.
 - **Skills** are the steps of a task that worked. The agent saves a skill as a draft. It uses a skill only after you press **Approve skill**.
+- **Poses** are arm poses the agent keeps under a name, such as the pose a task starts from. It goes back to a pose joint for joint, and the grippers stay as they are.
 
 On the **Memory** view you can:
 
 - Read the steps of each skill, then approve or delete it.
 - Delete a note that is wrong.
 - Add a note of your own, such as "The glasses case is on the left of the desk." The agent can't delete your notes.
+- Delete a pose that is wrong.
 
 When the agent changes an approved skill, the change waits as a **New draft**. The agent follows the approved steps until you approve the new draft.
 
 Before a task, the agent also looks at its earlier tries at the same task and how they ended.
+
+### Skills that repeat a task
+
+A skill can hold a **Routine**: the task as a list of steps that the robot runs in order. The agent then repeats the task without working out each step again.
+
+- A routine names each object in words, and each pose and waypoint by its name. The agent finds the object again on every run, so the task still works when the object moved.
+- A routine can take inputs, such as which object to move. The **Memory** view lists them after **Needs**.
+- The chat shows each step as a line with its number.
+- The robot guards each step like any other move. See [How the robot guards each move](#how-the-robot-guards-each-move).
+- The run stops at the first step that fails, or that ends another way than the skill expects, such as a pick that holds nothing. The agent then does that step itself and goes on with the rest.
+
+The agent tries a draft's routine once before it asks you to approve the skill. After you approve it, ask for the task by the skill's name, for example "Run box to tray with the red block".
+
+The **Memory** view shows how many times each routine ran and how many runs finished. When the last run stopped, it shows the step and the reason.
+
+## Show a task
+
+You can show the agent a task instead of describing it.
+
+1. Tell the agent that you will show it, for example "Watch me put the block on the tray".
+2. Wait for the **Watching you do the task** line in the chat.
+3. Do the task by hand, in VR or with the controls on the page.
+4. Hold the arms still for 6 seconds when you are done.
+
+The agent watches for up to a minute. Ask for longer when the task needs it, up to 5 minutes.
+
+The agent records where each gripper closed and opened, how far apart the jaws stopped and the path of each arm. It marks those places on the overhead camera's images from before and after. Then it tells you what it saw and saves the task as a draft skill.
 
 ## Stop the agent
 
 - Press **Stop** in the chat window. The agent stops, and the arms, lift and base stop.
 - Press `Esc` or **Stop motion** to stop the robot. The agent sees that the move stopped.
 
-Press **New chat** to clear the chat and start again. The agent doesn't remember the earlier chat, but it keeps its notes and skills.
+Press **New chat** to clear the chat and start again. The agent doesn't remember the earlier chat, but it keeps its notes, skills and poses.
 
 ## Troubleshooting
 
@@ -221,6 +280,12 @@ Press **New chat** to clear the chat and start again. The agent doesn't remember
 | **The robot isn't found on the map yet.** | Press **Find robot**, or drive the robot to an area the map covers. |
 | **The gripper opens only 9.5 cm.** | Ask the agent to pick a narrower part of the object. |
 | **Visual servoing needs SAM 3, which isn't installed on this robot.** | See [Install visual servoing](#install-visual-servoing). |
+| **Finding an object by name needs SAM 3, which isn't installed on this robot.** | See [Install visual servoing](#install-visual-servoing). Until then, the agent marks points on the image itself. |
+| **I can't find black box in the overhead camera.** | Make sure the camera sees the object, or ask with other words. |
+| **The image shows it, but the camera has no depth on it, so its size and place aren't known.** | Ask the agent to place the object from two camera views, or to go down until the gripper touches it. See [When the depth is wrong](#when-the-depth-is-wrong). |
+| **The operator hasn't approved Box to tray yet.** | Open **Memory**, read the skill and press **Approve skill**. |
+| **Box to tray has no routine to run.** | Ask the agent to save the skill again with a routine, or let it follow the steps. |
+| **Joint 4 of the left arm goes from -120 to 120 degrees, not to 400.** | Ask for an angle inside the joint's range. |
 | **Lost sight of the object.** | Make sure the head camera sees the object and nothing covers it, then ask again. |
 | **This robot can't feel contact through its arms.** | Ask the agent to stop lined up over the object instead. |
 | **I can't see the surface under that object.** | Make sure the overhead camera sees the table around the object, then ask again. |

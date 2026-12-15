@@ -457,7 +457,8 @@ def test_the_panel_reads_notes_and_skills_and_the_operator_changes_them(
 
     monkeypatch.setenv("ALMOND_HOME", str(tmp_path))
     with TestClient(app_module.create_app()) as client:
-        assert client.get("/api/agent/memory").json() == {"notes": [], "skills": []}
+        empty = {"notes": [], "skills": [], "poses": []}
+        assert client.get("/api/agent/memory").json() == empty
         added = client.put(
             "/api/agent/notes", json={"topic": "glasses", "text": "Fold them."}
         )
@@ -467,12 +468,28 @@ def test_the_panel_reads_notes_and_skills_and_the_operator_changes_them(
         assert bad.status_code == 422 and "topic" in bad.json()["error"]
 
         memory = AgentMemory(tmp_path / "agent")
-        memory.save_skill("Box pick", "Picking the box.", "1. Line up.")
+        routine = {
+            "inputs": {},
+            "steps": [{"tool": "go_to_pose", "args": {"name": "over the table"}}],
+        }
+        memory.save_skill(
+            "Box pick", "Picking the box.", "1. Line up.", routine=routine
+        )
+        memory.save_pose(
+            "Over the table",
+            {"arms": {"left": [0.0] * 7, "right": [0.0] * 7}, "grip": {}, "lift": 0.2},
+        )
         got = client.get("/api/agent/memory").json()
         assert [n["text"] for n in got["notes"]] == ["Fold them."]
         assert got["skills"][0]["slug"] == "box-pick"
         assert got["skills"][0]["status"] == "draft"
         assert got["skills"][0]["draft"] == "1. Line up."
+        # A skill's routine and its runs, and the poses by name (not their joints).
+        assert got["skills"][0]["draftRoutine"] == routine
+        assert got["skills"][0]["routine"] is None and got["skills"][0]["runs"] == 0
+        (pose,) = got["poses"]
+        assert pose["name"] == "Over the table" and pose["author"] == "agent"
+        assert set(pose) == {"name", "saved", "author"}
 
         ok = client.post("/api/agent/skills/box-pick/approve")
         assert ok.status_code == 200 and ok.json()["status"] == "approved"
@@ -484,4 +501,6 @@ def test_the_panel_reads_notes_and_skills_and_the_operator_changes_them(
         assert client.delete(f"/api/agent/notes/{note_id}").status_code == 404
         assert client.delete("/api/agent/skills/box-pick").status_code == 200
         assert client.delete("/api/agent/skills/box-pick").status_code == 404
-        assert client.get("/api/agent/memory").json() == {"notes": [], "skills": []}
+        assert client.delete("/api/agent/poses/over the table").status_code == 200
+        assert client.delete("/api/agent/poses/over the table").status_code == 404
+        assert client.get("/api/agent/memory").json() == empty

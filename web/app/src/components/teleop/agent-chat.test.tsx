@@ -46,14 +46,31 @@ const fake = vi.hoisted(() => ({
         created: null,
         updated: null,
         author: "agent",
+        routine: null,
+        draftRoutine: {
+          inputs: { object: "what to pick up" },
+          steps: [
+            {
+              tool: "pick",
+              args: { camera: "overhead", object: "{object}" },
+              expect: { holding: [true, "unsure"] },
+            },
+            { tool: "go_to_pose", args: { name: "over the table" } },
+          ],
+        },
+        runs: 3,
+        worked: 2,
+        lastFailure: "step 1: holding is false",
       },
     ],
+    poses: [{ name: "Over the table", saved: "2026-12-15T02:00:00Z", author: "agent" }],
   } as import("@/lib/agent").AgentMemory,
   loadMemory: vi.fn(),
   addNote: vi.fn(async (topic: string, text: string) => ({ id: 2, topic, text })),
   deleteNote: vi.fn(async (id: number) => ({ deleted: id })),
   approveSkill: vi.fn(async (slug: string) => ({ slug })),
   deleteSkill: vi.fn(async (slug: string) => ({ deleted: slug })),
+  deletePose: vi.fn(async (name: string) => ({ deleted: name })),
 }))
 
 vi.mock("@/lib/agent", async (importOriginal) => {
@@ -79,6 +96,7 @@ vi.mock("@/lib/agent", async (importOriginal) => {
     deleteAgentNote: fake.deleteNote,
     approveAgentSkill: fake.approveSkill,
     deleteAgentSkill: fake.deleteSkill,
+    deleteAgentPose: fake.deletePose,
   }
 })
 
@@ -325,6 +343,20 @@ describe("AgentPanel", () => {
 
     await act(async () => button("Delete note")?.click())
     expect(fake.deleteNote).toHaveBeenCalledWith(1)
+
+    // A skill's routine, what a run needs, and how its runs went.
+    expect(skill.textContent).toContain("Needs: object (what to pick up)")
+    expect(skill.textContent).toContain("1. pick: camera overhead, object {object}")
+    expect(skill.textContent).toContain("2. go_to_pose: name over the table")
+    const runs = container.querySelector('[data-testid="agent-skill-runs"]') as HTMLElement
+    expect(runs.textContent).toBe(
+      "Ran 3 times, finished 2. Last run stopped at step 1: holding is false"
+    )
+    // The poses the agent keeps, which the operator deletes.
+    const pose = container.querySelector('[data-testid="agent-pose"]') as HTMLElement
+    expect(pose.textContent).toContain("Over the table")
+    await act(async () => button("Delete pose")?.click())
+    expect(fake.deletePose).toHaveBeenCalledWith("Over the table")
 
     const topic = container.querySelector("input[aria-label='Note topic']") as HTMLInputElement
     const text = container.querySelector("textarea[aria-label='Note text']") as HTMLTextAreaElement

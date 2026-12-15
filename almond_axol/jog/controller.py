@@ -962,6 +962,39 @@ class JogController:
         """
         from .backends import rest_q
 
+        return self._route_to(rest_q(), obstacles)
+
+    def go_to_joints(
+        self, goal: np.ndarray, *, obstacles: Any = None
+    ) -> dict[str, Any]:
+        """Move both arms to the joint configuration ``goal`` (``(14,)``
+        radians: the left arm's seven joints, then the right's), as
+        :meth:`go_to_rest` goes to rest: clear of the body, each other and
+        ``obstacles``, at the return-to-rest speed. A joint past its limit is
+        refused. ``id`` is None when the arms are already there; ``reached``
+        is False when something stopped them short.
+        """
+        goal = np.asarray(goal, dtype=np.float64).reshape(-1)
+        if goal.shape != (2 * ARM_DOF,) or not np.all(np.isfinite(goal)):
+            raise JogError("A joint move needs seven angles for each arm.")
+        if not self._robot.has_arms:
+            raise JogError("The arms are not connected.")
+        kin = self._require_planner().kinematics
+        low, high = np.asarray(kin.lower), np.asarray(kin.upper)
+        past = np.flatnonzero((goal < low - 1e-6) | (goal > high + 1e-6))
+        if len(past):
+            i = int(past[0])
+            side = "left" if i < ARM_DOF else "right"
+            raise JogError(
+                f"Joint {i % ARM_DOF + 1} of the {side} arm goes from "
+                f"{np.degrees(low[i]):.0f} to {np.degrees(high[i]):.0f} degrees, "
+                f"not to {np.degrees(goal[i]):.0f}."
+            )
+        return self._route_to(goal, obstacles)
+
+    def _route_to(self, goal: np.ndarray, obstacles: Any) -> dict[str, Any]:
+        """Plan and start a move of both arms to the joint configuration
+        ``goal`` (see :meth:`go_to_rest`)."""
         if not self._robot.has_arms:
             raise JogError("The arms are not connected.")
         planner = self._require_planner()
@@ -969,15 +1002,15 @@ class JogController:
             if self._execution is not None:
                 raise JogError("A move is already running. Stop it first.")
         q_now = self.current_q()
-        rest = rest_q()
-        if float(np.max(np.abs(q_now - rest))) <= PARK_TOLERANCE_RAD:
+        goal = np.asarray(goal, dtype=q_now.dtype)
+        if float(np.max(np.abs(q_now - goal))) <= PARK_TOLERANCE_RAD:
             return {"id": None, "duration": 0.0}
         planner.kinematics.set_lift(self.lift_raised())
         planner.kinematics.set_gripper(*self._grip)
         speed, min_duration = _rest_settings()
         trajectory, avoided = planner.route_to(
             q_now,
-            rest,
+            goal,
             speed=speed,
             rate=self._rate,
             min_duration=min_duration,
@@ -985,7 +1018,7 @@ class JogController:
             grip=self._grip,
             obstacles=obstacles,
         )
-        reached = float(np.max(np.abs(trajectory[-1] - rest))) <= PARK_TOLERANCE_RAD
+        reached = float(np.max(np.abs(trajectory[-1] - goal))) <= PARK_TOLERANCE_RAD
         with self._lock:
             if self._execution is not None:
                 raise JogError("A move is already running. Stop it first.")

@@ -70,6 +70,10 @@ _logger = logging.getLogger(__name__)
 
 # The images the agent sees are at most this wide (pixels).
 LOOK_WIDTH = 1280
+# A zoomed look enlarges its part of the view at most this many times, and
+# shows at least this many pixels of it a side.
+ZOOM_MAX = 4.0
+ZOOM_MIN_PX = 32
 # How far back from the point the gripper lines up before going in (m).
 STANDOFF_M = 0.10
 # How far the gripper lifts after a pick, or backs off after a place (m).
@@ -321,6 +325,32 @@ class Look:
     depth: np.ndarray
     rgb: np.ndarray
     """The image as shown to the agent (``shown`` size), RGB."""
+    view: tuple[float, float, float, float] | None = None
+    """For a zoomed look: the part of the whole view it shows, as ``(x0,
+    y0, w, h)`` in the whole view's pixels (``whole`` size). None: all of it."""
+    whole: tuple[int, int] | None = None
+    """The whole view's size in shown pixels, when ``view`` is set."""
+
+    @property
+    def full(self) -> tuple[int, int]:
+        """The whole view's size, in the pixels ``to_full`` returns."""
+        return self.whole if self.whole is not None else self.shown
+
+    def to_full(self, x: float, y: float) -> tuple[float, float]:
+        """Pixel ``(x, y)`` of the shown image in the whole view's pixels."""
+        if self.view is None:
+            return x, y
+        x0, y0, w, h = self.view
+        sw, sh = self.shown
+        return x0 + (x + 0.5) * w / sw - 0.5, y0 + (y + 0.5) * h / sh - 0.5
+
+    def from_full(self, x: float, y: float) -> tuple[float, float]:
+        """The whole view's pixel ``(x, y)`` in the shown image's pixels."""
+        if self.view is None:
+            return x, y
+        x0, y0, w, h = self.view
+        sw, sh = self.shown
+        return (x + 0.5 - x0) * sw / w - 0.5, (y + 0.5 - y0) * sh / h - 0.5
 
 
 def _decode_jpeg(data: bytes) -> np.ndarray:
@@ -343,6 +373,47 @@ def encode_jpeg(rgb: np.ndarray, quality: int = 85) -> bytes:
     if not ok:
         raise AgentError("The camera image couldn't be encoded.")
     return data.tobytes()
+
+
+def _zoomed(look: Look, box: tuple[float, float, float, float]) -> Look:
+    """``look`` showing only ``box`` (``x1, y1, x2, y2`` in its pixels),
+    enlarged to at most :data:`LOOK_WIDTH` wide and :data:`ZOOM_MAX` times."""
+    import cv2  # noqa: PLC0415
+
+    sw, sh = look.shown
+    try:
+        x1, y1, x2, y2 = (float(v) for v in box)
+    except (TypeError, ValueError):
+        raise AgentError("zoom is a box of four pixels: x1, y1, x2, y2.") from None
+    x1, x2 = sorted((x1, x2))
+    y1, y2 = sorted((y1, y2))
+    x1, y1 = max(0.0, x1), max(0.0, y1)
+    x2, y2 = min(float(sw), x2), min(float(sh), y2)
+    if x2 - x1 < ZOOM_MIN_PX or y2 - y1 < ZOOM_MIN_PX:
+        raise AgentError(
+            f"That zoom box is too small or outside the {sw} x {sh} image. "
+            f"Give a box at least {ZOOM_MIN_PX} pixels a side."
+        )
+    a, b = round(x1), round(y1)
+    w, h = max(1, round(x2 - x1)), max(1, round(y2 - y1))
+    crop = look.rgb[b : b + h, a : a + w]
+    h, w = crop.shape[:2]
+    scale = min(ZOOM_MAX, LOOK_WIDTH / w, LOOK_WIDTH / h)
+    out = (max(1, round(w * scale)), max(1, round(h * scale)))
+    rgb = cv2.resize(crop, out, interpolation=cv2.INTER_CUBIC)
+    return Look(
+        camera=look.camera,
+        epoch=look.epoch,
+        K=look.K,
+        T_scene_cam=look.T_scene_cam,
+        grid=look.grid,
+        image=look.image,
+        shown=out,
+        depth=look.depth,
+        rgb=np.ascontiguousarray(rgb),
+        view=(float(a), float(b), float(w), float(h)),
+        whole=(sw, sh),
+    )
 
 
 def mark(rgb: np.ndarray, x: float, y: float) -> np.ndarray:
@@ -381,6 +452,11 @@ def mark_pair(
 
 def _cm(v: float) -> float:
     return round(float(v) * 100.0, 1)
+
+
+def _unit(v: Any) -> list[float]:
+    """A direction for the agent to read: two decimals, never ``-0.0``."""
+    return [round(float(x), 2) + 0.0 for x in v]
 
 
 @dataclass(frozen=True)
@@ -451,6 +527,9 @@ class RobotTools:
         self._move_timeout = move_timeout_s
         self._grip_s = grip_s
         self._looks: dict[str, Look] = {}
+        # Each camera's image before its last one, for a point placed from
+        # two views of one camera (perceive.triangulate).
+        self._earlier: dict[str, Look] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         # The last move's guard, for its verdict and what its checks cost.
@@ -530,9 +609,41 @@ class RobotTools:
 
     # -- seeing ------------------------------------------------------------------
 
-    def look(self, camera: str) -> tuple[bytes, dict[str, Any]]:
+    def look(
+        self,
+        camera: str,
+        zoom: tuple[float, float, float, float] | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
         """``camera``'s newest image (JPEG, at most :data:`LOOK_WIDTH` wide)
-        and its size. Keeps it, so a later pixel refers to this image."""
+        and its size. Keeps it, so a later pixel refers to this image.
+
+        ``zoom`` is a box ``(x1, y1, x2, y2)`` in the pixels of the camera's
+        whole view: the image is that part alone, enlarged (at most
+        :data:`ZOOM_MAX` times), and later pixels refer to the enlarged
+        image."""
+        look, _msg = self._take_look(camera)
+        if zoom is not None:
+            look = _zoomed(look, zoom)
+        self._keep_look(look)
+        sw, sh = look.shown
+        info: dict[str, Any] = {"camera": camera, "width": sw, "height": sh}
+        if look.view is not None:
+            x0, y0, w, h = look.view
+            info["zoom"] = [round(x0), round(y0), round(x0 + w), round(y0 + h)]
+        return encode_jpeg(look.rgb), info
+
+    def _keep_look(self, look: Look) -> None:
+        """Make ``look`` its camera's last image (what a later pixel refers
+        to), keeping the one before it."""
+        with self._lock:
+            before = self._looks.get(look.camera)
+            if before is not None:
+                self._earlier[look.camera] = before
+            self._looks[look.camera] = look
+
+    def _take_look(self, camera: str) -> tuple[Look, bytes]:
+        """``camera``'s newest image as a :class:`Look` (not kept), and the
+        scene cloud message it came from."""
         from ..scene import clouds as live_clouds  # noqa: PLC0415
 
         msg = self._scene.latest_cloud(camera)
@@ -564,9 +675,7 @@ class RobotTools:
             depth=frame.depth,
             rgb=rgb,
         )
-        with self._lock:
-            self._looks[camera] = look
-        return encode_jpeg(rgb), {"camera": camera, "width": sw, "height": sh}
+        return look, bytes(msg)
 
     def last_look(self, camera: str) -> Look:
         with self._lock:
@@ -596,6 +705,8 @@ class RobotTools:
         sw, sh = look.shown
         if not (0 <= x < sw and 0 <= y < sh):
             raise AgentError(f"({x:g}, {y:g}) is outside the {sw} x {sh} image.")
+        x, y = look.to_full(x, y)
+        sw, sh = look.full
         iw, ih = look.image
         gw, gh = look.grid
         u = (x + 0.5) * iw / sw - 0.5
@@ -614,17 +725,26 @@ class RobotTools:
         if T is None:
             return None
         p = np.linalg.inv(T) @ np.r_[np.asarray(point, np.float64), 1.0]
+        return self.project_scene(look, p[:3])
+
+    def project_scene(
+        self, look: Look, point: np.ndarray
+    ) -> tuple[float, float] | None:
+        """:meth:`project` for a point in the scene frame."""
+        p = np.r_[np.asarray(point, np.float64), 1.0]
         cam = np.linalg.inv(look.T_scene_cam) @ p
         if cam[2] <= 1e-3:
             return None
         fx, fy, cx, cy = look.K
         gx = fx * cam[0] / cam[2] + cx
         gy = fy * cam[1] / cam[2] + cy
-        (gw, gh), (iw, ih), (sw, sh) = look.grid, look.image, look.shown
+        (gw, gh), (iw, ih), (sw, sh) = look.grid, look.image, look.full
         u = (gx + 0.5) * iw / gw - 0.5
         v = (gy + 0.5) * ih / gh - 0.5
         x = (u + 0.5) * sw / iw - 0.5
         y = (v + 0.5) * sh / ih - 0.5
+        x, y = look.from_full(x, y)
+        sw, sh = look.shown
         if not (0 <= x < sw and 0 <= y < sh):
             return None
         return float(x), float(y)
@@ -688,7 +808,8 @@ class RobotTools:
     def _depth_point(
         look: Look, origin: np.ndarray, direction: np.ndarray, x: float, y: float
     ) -> np.ndarray | None:
-        sw, sh = look.shown
+        x, y = look.to_full(x, y)
+        sw, sh = look.full
         gw, gh = look.grid
         col = min(gw - 1, max(0, int(x * gw / sw)))
         row = min(gh - 1, max(0, int(y * gh / sh)))
@@ -1288,7 +1409,17 @@ class RobotTools:
                         getattr(session, "controller", None), "gripper_joints", None
                     )
                 )
-                _record_closed(arm, max(0.0, measured) * shape.gap_m)
+                gap = max(0.0, measured) * shape.gap_m
+                empty = _empty_gap(arm)
+                missed = MISSED_GAP_M if empty is None else empty + EMPTY_MARGIN_M
+                out["jaws_stopped_cm"] = _cm(gap)
+                if gap < missed:
+                    out["holding"] = False
+                elif empty is None and gap < UNSURE_GAP_M:
+                    out["holding"] = "unsure"
+                else:
+                    out["holding"] = True
+                _record_closed(arm, gap)
         return out
 
     @staticmethod
@@ -1931,6 +2062,8 @@ class RobotTools:
         sw, sh = look.shown
         if not (0 <= x < sw and 0 <= y < sh):
             raise AgentError(f"({x:g}, {y:g}) is outside the {sw} x {sh} image.")
+        x, y = look.to_full(x, y)
+        sw, sh = look.full
         iw, ih = look.image
         return (x + 0.5) * iw / sw - 0.5, (y + 0.5) * ih / sh - 0.5
 
@@ -2285,6 +2418,120 @@ class RobotTools:
                 "the gripper. To line up on them, use align."
             )
         return encode_jpeg(rgb), out
+
+    # -- finding, the depth's numbers, two views, raw readings (perceive.py) ----------
+
+    def find(
+        self,
+        camera: str,
+        *,
+        text: str | None = None,
+        point: tuple[float, float] | None = None,
+        box: tuple[float, float, float, float] | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Find one object in ``camera``'s newest image by a few words, a
+        pixel on it or a box around it (:func:`.perceive.find`)."""
+        from . import perceive  # noqa: PLC0415
+
+        return perceive.find(self, camera, text=text, point=point, box=box)
+
+    def fingers_for(
+        self, camera: str, text: str
+    ) -> tuple[bytes, tuple[float, float, float, float], dict[str, Any]]:
+        """The two finger pixels to pick the object ``text`` names
+        (:func:`.perceive.fingers_for`)."""
+        from . import perceive  # noqa: PLC0415
+
+        return perceive.fingers_for(self, camera, text)
+
+    def point_for(
+        self, camera: str, text: str
+    ) -> tuple[bytes, tuple[float, float], dict[str, Any]]:
+        """The pixel in the middle of the object ``text`` names
+        (:func:`.perceive.point_for`)."""
+        from . import perceive  # noqa: PLC0415
+
+        return perceive.point_for(self, camera, text)
+
+    def heights(
+        self,
+        camera: str,
+        box: tuple[float, float, float, float],
+        *,
+        rows: int = 8,
+        cols: int = 8,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """The depth's own heights over a box of the last image from
+        ``camera`` (:func:`.perceive.heights`)."""
+        from . import perceive  # noqa: PLC0415
+
+        return perceive.heights(self, camera, box, rows=rows, cols=cols)
+
+    def triangulate(
+        self,
+        camera_a: str,
+        a: tuple[float, float],
+        camera_b: str,
+        b: tuple[float, float],
+    ) -> dict[str, Any]:
+        """A point placed from two views, without depth
+        (:func:`.perceive.triangulate`)."""
+        from . import perceive  # noqa: PLC0415
+
+        return perceive.triangulate(self, camera_a, a, camera_b, b)
+
+    def sensors(self) -> dict[str, Any]:
+        """The robot's own readings now (:func:`.perceive.sensors`)."""
+        from . import perceive  # noqa: PLC0415
+
+        return perceive.sensors(self)
+
+    # -- direct control and watching (direct.py) -------------------------------------
+
+    def move_gripper(self, arm: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Move and turn ``arm``'s gripper in a frame
+        (:func:`.direct.move_gripper`)."""
+        from . import direct  # noqa: PLC0415
+
+        return direct.move_gripper(self, arm, *args, **kwargs)
+
+    def move_gripper_to(
+        self, arm: str, position: tuple[float, float, float], **kwargs: Any
+    ) -> dict[str, Any]:
+        """Move ``arm``'s gripper to a pose (:func:`.direct.move_gripper_to`)."""
+        from . import direct  # noqa: PLC0415
+
+        return direct.move_gripper_to(self, arm, position, **kwargs)
+
+    def move_joints(
+        self, arm: str, joints_deg: dict[int, float], *, relative: bool = False
+    ) -> dict[str, Any]:
+        """Turn ``arm``'s joints (:func:`.direct.move_joints`)."""
+        from . import direct  # noqa: PLC0415
+
+        return direct.move_joints(self, arm, joints_deg, relative=relative)
+
+    def read_pose(self) -> dict[str, Any]:
+        """Both arms' joints, the grippers and the lift now
+        (:func:`.direct.read_pose`)."""
+        from . import direct  # noqa: PLC0415
+
+        return direct.read_pose(self)
+
+    def go_to_pose(self, pose: dict[str, Any], *, arms: str = "both") -> dict[str, Any]:
+        """Go back to a pose :meth:`read_pose` read
+        (:func:`.direct.go_to_pose`)."""
+        from . import direct  # noqa: PLC0415
+
+        return direct.go_to_pose(self, pose, arms=arms)
+
+    def watch(
+        self, *, seconds: float = 60.0, still_s: float = 6.0
+    ) -> tuple[list[bytes], dict[str, Any]]:
+        """Watch the operator move the arms (:func:`.direct.watch`)."""
+        from . import direct  # noqa: PLC0415
+
+        return direct.watch(self, seconds=seconds, still_s=still_s)
 
     # -- planning without moving -----------------------------------------------------
 

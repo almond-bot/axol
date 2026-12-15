@@ -10,7 +10,7 @@
  * `send`, `stop` and `reset`. A new model or effort is saved with
  * `PUT /api/agent/settings` and applies from the next message.
  *
- * The agent's memory (its notes and skills) is read with
+ * The agent's memory (its notes, skills and poses) is read with
  * `GET /api/agent/memory`; the operator adds and deletes notes and approves
  * or deletes skills (`/api/agent/notes`, `/api/agent/skills/{slug}`).
  */
@@ -200,11 +200,45 @@ export interface AgentSkill {
   created: string | null
   updated: string | null
   author: string | null
+  /** The approved routine, when the skill has one. */
+  routine?: AgentRoutine | null
+  /** The routine of the draft that waits for the operator. */
+  draftRoutine?: AgentRoutine | null
+  /** How many times the routine ran, and how many of those ran to the end. */
+  runs?: number
+  worked?: number
+  /** Where the last run stopped ("step 2: ..."), or null when it finished. */
+  lastFailure?: string | null
+}
+
+/**
+ * A skill's steps as tool calls, which the agent runs in order as one
+ * command. `inputs` are what a run is given, by name, with what each means.
+ */
+export interface AgentRoutine {
+  inputs: Record<string, string>
+  steps: AgentRoutineStep[]
+}
+
+export interface AgentRoutineStep {
+  tool: string
+  args: Record<string, unknown>
+  /** What the step's result must be for the run to go on. */
+  expect?: Record<string, unknown>
+  note?: string
+}
+
+/** An arm pose the agent keeps by name, to go back to. */
+export interface AgentPose {
+  name: string
+  saved: string | null
+  author: "agent" | "operator"
 }
 
 export interface AgentMemory {
   notes: AgentNote[]
   skills: AgentSkill[]
+  poses?: AgentPose[]
 }
 
 export const loadAgentMemory = () => request<AgentMemory>("/api/agent/memory")
@@ -226,6 +260,19 @@ export const deleteAgentSkill = (slug: string) =>
   request<{ deleted: string }>(`/api/agent/skills/${encodeURIComponent(slug)}`, {
     method: "DELETE",
   })
+
+export const deleteAgentPose = (name: string) =>
+  request<{ deleted: string }>(`/api/agent/poses/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  })
+
+/** One step of a routine as a line: the tool and what it is given. */
+export function routineStepText(step: AgentRoutineStep): string {
+  const args = Object.entries(step.args ?? {})
+    .map(([key, value]) => `${key} ${typeof value === "string" ? value : JSON.stringify(value)}`)
+    .join(", ")
+  return args ? `${step.tool}: ${args}` : step.tool
+}
 
 /** How long to wait before connecting again after the socket drops (ms). */
 export const AGENT_RETRY_MS = 1500

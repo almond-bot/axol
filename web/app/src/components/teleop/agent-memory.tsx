@@ -1,8 +1,9 @@
 /**
- * The agent's memory in its chat window: the notes it keeps between tasks
- * and the skills it wrote down (see lib/agent.ts). The operator approves a
- * skill before the agent uses it, deletes skills and notes, and adds notes
- * of their own.
+ * The agent's memory in its chat window: the notes it keeps between tasks,
+ * the skills it wrote down (with the routine a skill runs and how its runs
+ * went) and the arm poses it keeps by name (see lib/agent.ts). The operator
+ * approves a skill before the agent uses it, deletes skills, notes and
+ * poses, and adds notes of their own.
  */
 import { useCallback, useEffect, useState, type FormEvent } from "react"
 import { ArrowLeft, Check, Loader2, Plus, Trash2 } from "lucide-react"
@@ -12,9 +13,12 @@ import {
   addAgentNote,
   approveAgentSkill,
   deleteAgentNote,
+  deleteAgentPose,
   deleteAgentSkill,
   loadAgentMemory,
+  routineStepText,
   type AgentMemory,
+  type AgentRoutine,
   type AgentSkill,
 } from "@/lib/agent"
 import { cn } from "@/lib/utils"
@@ -42,6 +46,22 @@ function Steps({ title, text }: { title: string; text: string }) {
   )
 }
 
+/** A routine as text: what a run is given, then its steps in order. */
+function routineText(routine: AgentRoutine): string {
+  const inputs = Object.entries(routine.inputs ?? {}).map(([name, what]) =>
+    what ? `${name} (${what})` : name
+  )
+  const steps = (routine.steps ?? []).map((step, i) => `${i + 1}. ${routineStepText(step)}`)
+  return [...(inputs.length ? [`Needs: ${inputs.join(", ")}`] : []), ...steps].join("\n")
+}
+
+/** How a skill's runs went, or null before its first run. */
+function runRecord(skill: AgentSkill): string | null {
+  const runs = skill.runs ?? 0
+  if (runs === 0) return null
+  return `Ran ${runs} ${runs === 1 ? "time" : "times"}, finished ${skill.worked ?? 0}.`
+}
+
 function SkillCard({
   skill,
   onChanged,
@@ -66,6 +86,7 @@ function SkillCard({
     }
   }
   const waiting = skill.draft !== null
+  const record = runRecord(skill)
   return (
     <li
       data-testid="agent-skill"
@@ -90,6 +111,26 @@ function SkillCard({
       )}
       {skill.draft !== null && (
         <Steps title={skill.approved !== null ? "New draft" : "Steps"} text={skill.draft} />
+      )}
+      {skill.routine && (
+        <Steps
+          title={skill.draftRoutine ? "Approved routine" : "Routine"}
+          text={routineText(skill.routine)}
+        />
+      )}
+      {skill.draftRoutine && (
+        <Steps
+          title={skill.routine ? "New routine" : "Routine"}
+          text={routineText(skill.draftRoutine)}
+        />
+      )}
+      {record && (
+        <p data-testid="agent-skill-runs" className="text-white/55">
+          {record}
+          {skill.lastFailure && (
+            <span className="text-amber-300/90"> Last run stopped at {skill.lastFailure}</span>
+          )}
+        </p>
       )}
       <div className="flex gap-1.5">
         {waiting && (
@@ -205,6 +246,15 @@ export function MemoryView({ onBack }: { onBack: () => void }) {
     await reload()
   }
 
+  const removePose = async (name: string) => {
+    try {
+      await deleteAgentPose(name)
+    } catch (reason) {
+      setError(message(reason))
+    }
+    await reload()
+  }
+
   return (
     <div
       data-testid="agent-memory"
@@ -228,7 +278,7 @@ export function MemoryView({ onBack }: { onBack: () => void }) {
             <h3 className="text-sm font-medium text-white/90">Skills</h3>
             <p className="text-white/45">
               The agent writes down the steps after a task that worked. It uses a skill once you
-              approve it.
+              approve it. A skill with a routine repeats the task the same way each time.
             </p>
             {memory.skills.length === 0 ? (
               <p className="text-white/45">No skills yet.</p>
@@ -280,6 +330,38 @@ export function MemoryView({ onBack }: { onBack: () => void }) {
               </ul>
             )}
             <NoteForm onAdded={reload} />
+          </section>
+          <section className="flex flex-col gap-2">
+            <h3 className="text-sm font-medium text-white/90">Poses</h3>
+            <p className="text-white/45">
+              The agent keeps an arm pose by name so it can go back to it. Delete a pose that is
+              wrong.
+            </p>
+            {(memory.poses ?? []).length === 0 ? (
+              <p className="text-white/45">No poses yet.</p>
+            ) : (
+              <ul className="flex flex-col gap-1.5">
+                {(memory.poses ?? []).map((pose) => (
+                  <li
+                    key={pose.name}
+                    data-testid="agent-pose"
+                    className="flex items-center gap-2 rounded-md border border-white/10 p-2"
+                  >
+                    <p className="min-w-0 flex-1 truncate font-medium text-white/80">{pose.name}</p>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label="Delete pose"
+                      title="Delete pose"
+                      onClick={() => void removePose(pose.name)}
+                      className="h-6 px-1 text-white/45"
+                    >
+                      <Trash2 />
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         </>
       )}

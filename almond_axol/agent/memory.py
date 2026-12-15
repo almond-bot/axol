@@ -21,6 +21,16 @@ task that worked, as a ``SKILL.md`` with front matter. The agent only ever
 writes ``DRAFT.md``; the operator approves a draft (it becomes ``SKILL.md``)
 or deletes the skill. A new draft of an approved skill waits beside it until
 the operator approves it, and the agent keeps using the approved one.
+
+A skill may carry a **routine** (:mod:`.routine`): its steps as tool calls
+that ``run_skill`` runs in order (``ROUTINE.json`` approved, ``DRAFT.json``
+beside a draft). Each run adds a line to the skill's ``runs.jsonl`` (did it
+finish, and where it stopped), so a skill shows how often it works.
+
+**Poses** (``poses.json``) are arm poses kept by name: both arms' joint
+angles, the grippers' openings and the lift's height, as ``save_pose`` read
+them. ``go_to_pose`` goes back to one, joint for joint, so a task can start
+from the same pose every time.
 """
 
 from __future__ import annotations
@@ -59,6 +69,11 @@ MAX_SKILLS = 50
 MAX_SKILL_NAME_CHARS = 60
 MAX_SKILL_DESCRIPTION_CHARS = 300
 MAX_SKILL_STEPS_CHARS = 8000
+# Run lines kept per skill.
+RUNS_KEPT = 200
+# Most poses, and the longest pose name (chars).
+MAX_POSES = 50
+MAX_POSE_NAME_CHARS = 40
 # Words too common to tell attempts apart.
 _STOP_WORDS = frozenset(
     "the a an and or of to in on at for with from up it its is was this that "
@@ -67,6 +82,9 @@ _STOP_WORDS = frozenset(
 
 APPROVED = "SKILL.md"
 DRAFT = "DRAFT.md"
+ROUTINE = "ROUTINE.json"
+DRAFT_ROUTINE = "DRAFT.json"
+RUNS = "runs.jsonl"
 
 
 class MemoryProblem(ValueError):
@@ -89,6 +107,17 @@ class Skill:
     created: str | None
     updated: str | None
     author: str | None
+    routine: dict[str, Any] | None = None
+    """The approved routine (:mod:`.routine`), or None: the agent follows
+    the procedure by hand."""
+    draft_routine: dict[str, Any] | None = None
+    """The routine of the draft waiting for the operator, or None."""
+    runs: int = 0
+    """How many times ``run_skill`` ran the routine."""
+    worked: int = 0
+    """How many of those runs finished every step."""
+    last_failure: str | None = None
+    """Where the newest run that stopped early stopped, or None."""
 
     @property
     def status(self) -> str:
@@ -110,6 +139,11 @@ class Skill:
             "created": self.created,
             "updated": self.updated,
             "author": self.author,
+            "routine": self.routine,
+            "draftRoutine": self.draft_routine,
+            "runs": self.runs,
+            "worked": self.worked,
+            "lastFailure": self.last_failure,
         }
 
 
@@ -178,6 +212,10 @@ class AgentMemory:
     @property
     def attempts_path(self) -> Path:
         return self.root / "attempts.jsonl"
+
+    @property
+    def poses_path(self) -> Path:
+        return self.root / "poses.json"
 
     @property
     def skills_dir(self) -> Path:
@@ -406,7 +444,15 @@ class AgentMemory:
         if approved is None and draft is None:
             return None
         meta = meta_a if approved is not None else meta_d
+        runs, worked, last_failure = _run_stats(folder / RUNS)
         return Skill(
+            routine=_read_routine(folder / ROUTINE) if approved is not None else None,
+            draft_routine=(
+                _read_routine(folder / DRAFT_ROUTINE) if draft is not None else None
+            ),
+            runs=runs,
+            worked=worked,
+            last_failure=last_failure,
             slug=folder.name,
             name=meta.get("name") or folder.name.replace("-", " "),
             description=meta.get("description", ""),
@@ -436,10 +482,18 @@ class AgentMemory:
             return self._skill(self.skills_dir / key)
 
     def save_skill(
-        self, name: str, description: str, steps: str, *, author: str = "agent"
+        self,
+        name: str,
+        description: str,
+        steps: str,
+        *,
+        author: str = "agent",
+        routine: dict[str, Any] | None = None,
     ) -> Skill:
         """Write a draft of skill ``name``: a new skill, a new version of
-        its draft, or a new draft beside its approved version."""
+        its draft, or a new draft beside its approved version. ``routine``
+        is the draft's routine (:meth:`.routine.Routine.to_dict`, already
+        checked), or None for a skill the agent follows by hand."""
         name, description, steps = (
             _one_line(name),
             _one_line(description),
@@ -487,6 +541,11 @@ class AgentMemory:
                 "updated": now,
             }
             _write_atomic(folder / DRAFT, _skill_file(meta, steps))
+            if routine is None:
+                with contextlib.suppress(FileNotFoundError):
+                    (folder / DRAFT_ROUTINE).unlink()
+            else:
+                _write_atomic(folder / DRAFT_ROUTINE, json.dumps(routine, indent=2))
             saved = self._skill(folder)
         assert saved is not None
         return saved
@@ -506,6 +565,13 @@ class AgentMemory:
             meta["status"] = "approved"
             meta["updated"] = _stamp(self._clock())
             _write_atomic(folder / APPROVED, _skill_file(meta, body))
+            # The draft's routine becomes the skill's; a draft without one
+            # leaves a skill the agent follows by hand.
+            try:
+                os.replace(folder / DRAFT_ROUTINE, folder / ROUTINE)
+            except FileNotFoundError:
+                with contextlib.suppress(FileNotFoundError):
+                    (folder / ROUTINE).unlink()
             with contextlib.suppress(FileNotFoundError):
                 (folder / DRAFT).unlink()
             saved = self._skill(folder)
@@ -533,6 +599,7 @@ class AgentMemory:
             raise MemoryProblem(f"No skill called {name!r}. Skills: {names}.")
         if skill.approved is not None:
             text = f"Skill: {skill.name}\nWhen: {skill.description}\n\n{skill.approved}"
+            text += _routine_text(skill.routine, skill, draft=False)
             if skill.draft is not None:
                 text += (
                     "\n\n(A newer draft of this skill waits for the operator. "
@@ -543,7 +610,147 @@ class AgentMemory:
             f"Skill: {skill.name} (draft: the operator hasn't approved it; follow "
             "it only with care and tell the operator you are using a draft)\n"
             f"When: {skill.description}\n\n{skill.draft}"
+            + _routine_text(skill.draft_routine, skill, draft=True)
         )
+
+    def routine_of(self, name: str, *, draft: bool = False) -> dict[str, Any]:
+        """Skill ``name``'s routine to run: the approved one, or with
+        ``draft`` the one waiting for the operator (to try it out)."""
+        skill = self.skill(name)
+        if skill is None:
+            names = ", ".join(s.name for s in self.skills()) or "none yet"
+            raise MemoryProblem(f"No skill called {name!r}. Skills: {names}.")
+        if draft:
+            if skill.draft is None:
+                raise MemoryProblem(f"{skill.name} has no draft to try.")
+            routine = skill.draft_routine
+        else:
+            if skill.approved is None:
+                raise MemoryProblem(
+                    f"The operator hasn't approved {skill.name} yet. To try "
+                    "your draft once, run it with draft true and tell the "
+                    "operator it is a draft."
+                )
+            routine = skill.routine
+        if routine is None:
+            raise MemoryProblem(
+                f"{skill.name} has no routine to run. Read it with use_skill "
+                "and follow its steps, or save it again with a routine."
+            )
+        return routine
+
+    def log_run(
+        self,
+        name: str,
+        *,
+        ok: bool,
+        steps: int,
+        stopped_at: int | None = None,
+        message: str = "",
+        inputs: dict[str, Any] | None = None,
+        draft: bool = False,
+    ) -> None:
+        """Add one run of skill ``name``'s routine to its record. Never
+        raises."""
+        folder = self.skills_dir / slug(name)
+        try:
+            line = json.dumps(
+                {
+                    "at": round(float(self._clock()), 3),
+                    "ok": bool(ok),
+                    "steps": int(steps),
+                    "stopped_at": stopped_at,
+                    "message": _one_line(message)[:ATTEMPT_RESULT_CHARS],
+                    "inputs": _short_json(inputs or {}, ATTEMPT_ARGS_CHARS),
+                    "draft": bool(draft),
+                }
+            )
+            with self._lock:
+                if not folder.is_dir():
+                    return
+                path = folder / RUNS
+                try:
+                    kept = path.read_text().splitlines()
+                except OSError:
+                    kept = []
+                kept = (kept + [line])[-RUNS_KEPT:]
+                _write_atomic(path, "\n".join(kept) + "\n")
+        except Exception:  # noqa: BLE001 - the record never stops the agent
+            _logger.warning("agent: recording a skill's run failed", exc_info=True)
+
+    # -- poses -------------------------------------------------------------------------
+
+    def poses(self) -> dict[str, dict[str, Any]]:
+        """Every kept pose by name (a broken file counts as none)."""
+        with self._lock:
+            return self._read_poses()
+
+    def _read_poses(self) -> dict[str, dict[str, Any]]:
+        try:
+            data = json.loads(self.poses_path.read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k): v
+            for k, v in data.items()
+            if isinstance(v, dict) and isinstance(v.get("arms"), dict)
+        }
+
+    def pose(self, name: str) -> dict[str, Any]:
+        """The pose kept as ``name``."""
+        poses = self.poses()
+        key = _pose_key(name)
+        for known, pose in poses.items():
+            if _pose_key(known) == key:
+                return {"name": known, **pose}
+        names = ", ".join(sorted(poses)) or "none yet"
+        raise MemoryProblem(f"No pose called {name!r}. Poses: {names}.")
+
+    def save_pose(
+        self, name: str, pose: dict[str, Any], *, author: str = "agent"
+    ) -> dict[str, Any]:
+        """Keep ``pose`` (``arms``: each arm's joint angles in radians,
+        ``grip``, ``lift``) as ``name``, replacing a pose of that name."""
+        name = _one_line(name)
+        key = _pose_key(name)
+        if not key:
+            raise MemoryProblem("Give the pose a name of a few words.")
+        if len(name) > MAX_POSE_NAME_CHARS:
+            raise MemoryProblem(
+                f"Keep the name under {MAX_POSE_NAME_CHARS} characters."
+            )
+        with self._lock:
+            poses = self._read_poses()
+            same = [k for k in poses if _pose_key(k) == key]
+            if not same and len(poses) >= MAX_POSES:
+                raise MemoryProblem(
+                    f"There are {MAX_POSES} poses already. Ask the operator to "
+                    "delete some on the Memory view."
+                )
+            for k in same:
+                del poses[k]
+            poses[name] = {
+                **pose,
+                "saved": _stamp(self._clock()),
+                "author": "operator" if author == "operator" else "agent",
+            }
+            _write_atomic(self.poses_path, json.dumps(poses, indent=2))
+            return {"name": name, **poses[name]}
+
+    def delete_pose(self, name: str) -> bool:
+        """The operator deletes pose ``name``. False when there is none."""
+        key = _pose_key(name)
+        with self._lock:
+            poses = self._read_poses()
+            same = [k for k in poses if _pose_key(k) == key]
+            if not same:
+                return False
+            for k in same:
+                del poses[k]
+            _write_atomic(self.poses_path, json.dumps(poses, indent=2))
+        return True
 
     # -- what the agent starts with --------------------------------------------------
 
@@ -577,13 +784,20 @@ class AgentMemory:
         if approved:
             parts.append(
                 "Skills the operator approved. Call use_skill before a task that "
-                "matches one:\n"
-                + "\n".join(f"- {s.name}: {s.description}" for s in approved)
+                "matches one; run_skill runs one that has a routine:\n"
+                + "\n".join(_skill_line(s, s.routine) for s in approved)
             )
         if drafts:
             parts.append(
                 "Draft skills the operator hasn't approved yet:\n"
-                + "\n".join(f"- {s.name}: {s.description}" for s in drafts)
+                + "\n".join(_skill_line(s, s.draft_routine) for s in drafts)
+            )
+        poses = self.poses()
+        if poses:
+            parts.append(
+                "Arm poses kept by name, for go_to_pose: "
+                + ", ".join(sorted(poses, key=str.lower))
+                + "."
             )
         if not parts:
             return ""
@@ -611,3 +825,79 @@ def _short_json(value: Any, limit: int) -> str:
     except (TypeError, ValueError):
         text = str(value)
     return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _pose_key(name: str) -> str:
+    return " ".join(str(name).lower().split())
+
+
+def _read_routine(path: Path) -> dict[str, Any] | None:
+    """A kept routine, or None when there is none or it can't be read."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("steps"), list):
+        return None
+    return data
+
+
+def _run_stats(path: Path) -> tuple[int, int, str | None]:
+    """How many runs a skill's record has, how many finished, and where the
+    newest one that stopped early stopped."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return 0, 0, None
+    runs = worked = 0
+    last_failure = None
+    for raw in lines:
+        try:
+            line = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(line, dict):
+            continue
+        runs += 1
+        if line.get("ok"):
+            worked += 1
+            last_failure = None
+        else:
+            at = line.get("stopped_at")
+            where = f"step {at}: " if isinstance(at, int) else ""
+            last_failure = f"{where}{line.get('message') or 'stopped'}"
+    return runs, worked, last_failure
+
+
+def _record(skill: Skill) -> str:
+    """A skill's runs in a few words, or "" before any."""
+    if not skill.runs:
+        return ""
+    text = f"ran {skill.runs} times, finished {skill.worked}"
+    if skill.last_failure:
+        text += f"; the last run stopped at {skill.last_failure}"
+    return text
+
+
+def _skill_line(skill: Skill, routine: dict[str, Any] | None) -> str:
+    line = f"- {skill.name}: {skill.description}"
+    if routine is None:
+        return line
+    inputs = ", ".join(routine.get("inputs") or {})
+    line += f" (routine{': inputs ' + inputs if inputs else ''}"
+    record = _record(skill)
+    return line + (f"; {record})" if record else ")")
+
+
+def _routine_text(routine: dict[str, Any] | None, skill: Skill, *, draft: bool) -> str:
+    """What use_skill adds about a skill's routine."""
+    if routine is None:
+        return ""
+    how = (
+        "run_skill runs it with draft true, to try it" if draft else "run_skill runs it"
+    )
+    text = f"\n\nRoutine ({how}):\n{json.dumps(routine, indent=2)}"
+    record = _record(skill)
+    if record:
+        text += f"\nSo far it {record}."
+    return text

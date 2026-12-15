@@ -660,12 +660,14 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     chat = _chat(tmp_path, RobotTools(lambda: None, None))
     names = [t.name for t in server_tools(chat)]
     assert names == [
-        "robot_state", "look", "see_robot", "measure", "preview", "line_up",
-        "align", "grasp", "pick", "servo_to", "place", "reach_point",
-        "move_gripper", "set_gripper", "set_lift", "go_to_rest", "navigate",
-        "move_base", "face_point", "see_map",
+        "robot_state", "look", "find", "see_robot", "sensors", "measure",
+        "heights", "triangulate", "preview", "line_up", "align", "grasp",
+        "pick", "servo_to", "place", "reach_point", "move_gripper",
+        "move_gripper_to", "move_joints", "set_gripper", "set_lift",
+        "go_to_rest", "save_pose", "go_to_pose", "navigate", "move_base",
+        "face_point", "see_map", "watch_operator",
         "remember", "recall", "forget", "past_attempts", "save_skill",
-        "list_skills", "use_skill",
+        "list_skills", "use_skill", "run_skill",
     ]  # fmt: skip
     assert tool_label("set_lift", {"percent": 40}) == "Moving the lift to 40%"
     assert (
@@ -679,10 +681,19 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
         tool_label("line_up", {"arm": "right"})
         == "Lining up the right gripper for a closer look"
     )
-    line_up = next(t for t in server_tools(chat) if t.name == "line_up")
-    assert line_up.input_schema["required"] == ["camera", "x1", "y1", "x2", "y2"]
-    pick = next(t for t in server_tools(chat) if t.name == "pick")
-    assert pick.input_schema["required"] == ["camera", "x1", "y1", "x2", "y2"]
+    # The pick tools take finger pixels or the object in words.
+    for name in ("line_up", "pick"):
+        spec = next(t for t in server_tools(chat) if t.name == name).input_schema
+        assert spec["required"] == ["camera"]
+        assert {"x1", "y1", "x2", "y2", "object"} <= set(spec["properties"])
+    assert tool_label("pick", {"object": "black box"}) == "Picking up black box"
+    assert tool_label("find", {"camera": "overhead", "text": "red block"}) == (
+        "Finding red block in the overhead camera"
+    )
+    assert tool_label("go_to_pose", {"name": "over the table"}) == (
+        "Going to the pose over the table"
+    )
+    assert tool_label("watch_operator", {}) == "Watching you do the task"
     assert (
         tool_label("mcp__axol__pick", {"arm": "left"})
         == "Picking with the left gripper"
@@ -980,7 +991,9 @@ def test_move_base_drives_relative_to_the_map_pose(tmp_path: Path) -> None:
     assert "saved map" in error(asyncio.run(chat.move_base(10.0, 0.0, 0.0)))
     no_lidar = _nav_chat(tmp_path, nav, has_lidar=lambda: False)
     assert "no lidar" in error(asyncio.run(no_lidar.move_base(10.0, 0.0, 0.0)))
-    assert "no lidar" in error(asyncio.run(no_lidar.face_point("overhead", 1, 1)))
+    assert "no lidar" in error(
+        asyncio.run(no_lidar.face_point({"camera": "overhead", "x": 1, "y": 1}))
+    )
     assert no_lidar.state()["base_moves"].startswith("This robot has no lidar")
     bare = _chat(tmp_path, RobotTools(lambda: None, None))
     assert "no lidar" in error(asyncio.run(bare.move_base(10.0, 0.0, 0.0)))
@@ -1007,7 +1020,9 @@ def test_face_point_turns_until_the_point_is_ahead(tmp_path: Path) -> None:
     tools = RobotTools(lambda: None, hub)
     tools.look("overhead")
     chat = _nav_chat(tmp_path, nav, tools, has_lidar=lambda: True)
-    out = _result(asyncio.run(chat.face_point("overhead", 319.5, 199.5)))
+    out = _result(
+        asyncio.run(chat.face_point({"camera": "overhead", "x": 319.5, "y": 199.5}))
+    )
     want = math.degrees(math.atan2(1.0, 1.0))
     assert nav.pose[2] == pytest.approx(math.radians(want), abs=math.radians(6.0))
     assert abs(out["point_off_straight_ahead_deg"]) <= 6.0

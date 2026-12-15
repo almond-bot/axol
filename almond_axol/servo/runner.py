@@ -39,6 +39,9 @@ _logger = logging.getLogger(__name__)
 
 # The tracker process stops this long after the last servo (s).
 IDLE_S = 300.0
+# Longest to wait for the tracker to find an object in one frame (s): its
+# first frame loads the model.
+FIND_TIMEOUT_S = 90.0
 BACKEND_ENV = "AXOL_SERVO_BACKEND"
 
 NO_SAM3 = (
@@ -157,6 +160,50 @@ class ServoRunner:
                 self._timer = None
         if handle is not None:
             handle.close()
+
+    def find(
+        self,
+        packet: Any,
+        prompt: Prompt,
+        *,
+        sim: bool = False,
+        axis: Any = None,
+        stopped: Callable[[], bool] = lambda: False,
+        timeout_s: float = FIND_TIMEOUT_S,
+    ) -> Any:
+        """Where ``prompt``'s object is in one frame (``packet``, a
+        :class:`~.types.FramePacket`): the tracker's estimate
+        (:class:`~.types.TargetEstimate`; ``found`` False when it isn't
+        there). Nothing moves. ``axis`` is the way a gripper would come to
+        it (torso frame, from the object back toward the wrist; default
+        up). Blocks: run it off the event loop. Raises ``RuntimeError`` with
+        a sentence when no tracker can run, it fails or takes too long."""
+        import numpy as np  # noqa: PLC0415
+
+        backend = self.backend(sim=sim)
+        if backend is None:
+            raise RuntimeError(NO_SAM3)
+        tracker = self._tracker(backend)
+        up = np.array([0.0, 0.0, 1.0]) if axis is None else np.asarray(axis, float)
+        try:
+            tracker.begin(packet, prompt, up)
+            end = self._clock() + timeout_s
+            while True:
+                estimate = tracker.poll()
+                if estimate is not None:
+                    return estimate
+                problem = tracker.error
+                if problem:
+                    raise RuntimeError(f"The vision model failed: {problem}")
+                if stopped():
+                    raise RuntimeError("Stopped by the operator.")
+                if self._clock() > end:
+                    raise RuntimeError(
+                        "The vision model took too long to answer. Try again."
+                    )
+                self._sleep(0.02)
+        finally:
+            self._idle_later()
 
     def run(
         self,
