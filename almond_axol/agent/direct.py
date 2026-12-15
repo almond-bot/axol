@@ -12,11 +12,16 @@ kept clear, the arm's push and the path watched, Stop stops it). What is
 direct is what the agent chooses: the frame, the pose, the joint.
 
 **Frames.** :func:`move_gripper` moves a gripper by centimetres in one of
-three frames. ``torso``: x forward, y left, z up. ``wrist_camera``: x to the
-right of that arm's wrist image, y down it, z into it, so "the object is to
-the right of the fingers in the image" becomes a move without any depth.
-``gripper``: x along the line the fingers close on, y across it, z the way
-the fingers point. It can turn the gripper in the same call: ``twist``
+three frames. ``torso``: x forward, y left, z up. ``gripper``: x along the
+line the fingers close on, y across it, z the way the fingers point.
+``wrist_camera``: the gripper's axes again, each matched to the wrist
+image's axis it shows as best (right, down, into the image) and signed to
+point that way (:func:`_wrist_frame`). The camera sits on a tilted mount (35
+degrees on the ZED X Nano), so its own "down the image" mixes in the way the
+fingers point; these axes don't: a step across the image never moves along
+the fingers, and a step along the fingers (into the image) is a step along
+the approach line drawn on the wrist image. It can turn the gripper in the
+same call: ``twist``
 about the way the fingers point (clockwise seen from behind the gripper,
 so what the wrist image shows turns the other way), ``tilt`` about the
 fingers' closing line, ``roll`` about the third axis.
@@ -36,6 +41,7 @@ and can write the task down as a skill.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 from typing import Any
@@ -106,6 +112,41 @@ def _pose_now(tools: RobotTools, session: Any, arm: str) -> dict[str, Any]:
     }
 
 
+# What each of the gripper's axes is, for a wrist_camera move's result:
+# (named when it points its own way, named when it points the other way).
+_GRIPPER_AXES = (
+    ("along the line the fingers close on", "along the line the fingers close on"),
+    ("across the fingers' closing line", "across the fingers' closing line"),
+    ("back toward the wrist", "the way the fingers point"),
+)
+
+
+def _wrist_frame(
+    camera: np.ndarray, gripper: np.ndarray
+) -> tuple[np.ndarray, list[str]]:
+    """The wrist_camera frame: the gripper's axes (columns of ``gripper``:
+    closing line, across it, back toward the wrist), each given to the
+    camera axis (columns of ``camera``: right in its image, down it, into
+    it) it lines up with, in the pairing that lines up best overall, and
+    signed to point the camera axis's way. Columns: dx, dy, dz in the torso
+    frame; and what each is."""
+    best: tuple[float, tuple[int, ...]] | None = None
+    for order in itertools.permutations(range(3)):
+        score = sum(
+            abs(float(camera[:, i] @ gripper[:, j])) for i, j in enumerate(order)
+        )
+        if best is None or score > best[0] + 1e-9:
+            best = (score, order)
+    assert best is not None
+    columns, names = [], []
+    for i, j in enumerate(best[1]):
+        axis = gripper[:, j]
+        sign = 1.0 if float(camera[:, i] @ axis) >= 0.0 else -1.0
+        columns.append(sign * axis)
+        names.append(_GRIPPER_AXES[j][0 if sign > 0 else 1])
+    return np.column_stack(columns), names
+
+
 def _camera_axes(tools: RobotTools, arm: str) -> np.ndarray:
     """``arm``'s wrist camera's axes in the torso frame now (columns: right
     in its image, down it, into it)."""
@@ -155,19 +196,23 @@ def move_gripper(
     session = tools._session()  # noqa: SLF001
     position, quaternion = tools._tip(session, arm)  # noqa: SLF001
     xa, ya, za = quat_axes(quaternion)
+    R = np.column_stack([xa, ya, za])
+    axes: list[str] | None = None
     if frame == "torso":
         d = step
     elif frame == "gripper":
         d = xa * step[0] + ya * step[1] - za * step[2]
     else:
-        d = _camera_axes(tools, arm) @ step
-    R = np.column_stack([xa, ya, za])
+        steer, axes = _wrist_frame(_camera_axes(tools, arm), R)
+        d = steer @ step
     if any(turns):
         R = _rot(-za, turns[0]) @ _rot(xa, turns[1]) @ _rot(ya, turns[2]) @ R
         quaternion = axes_quat(R[:, 0], R[:, 1], R[:, 2])
     target = [float(v) for v in np.asarray(position, np.float64) + d]
     out = tools.move_to(arm, target, quaternion, reach=False, touch=True)
     out["moved_cm"] = [_cm(v) for v in d]
+    if axes is not None:
+        out["wrist_camera_axes"] = dict(zip(("dx", "dy", "dz"), axes))
     out.update(_pose_now(tools, session, arm))
     return out
 

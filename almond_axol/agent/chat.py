@@ -157,6 +157,14 @@ NOT_LOCALIZED = (
     "robot, or to drive it to an area the map covers."
 )
 NO_MAP_RUNNING = "The map isn't running. Ask the operator to show the map in Teleop."
+GUIDES_NOTE = (
+    "The yellow line starts between the fingertips and runs the way the "
+    "fingers point, with ticks 3, 5, 10 and 20 cm past them. The two yellow "
+    "rings are the fingers' opening where that line meets the first surface "
+    "(surface_cm past the fingertips), or at the fingertips when it meets "
+    "none. Something is centred when it sits between the rings at its own "
+    "depth."
+)
 
 KEY_PATH = almond_path("agent.json")
 SETTINGS_PATH = almond_path("agent-settings.json")
@@ -227,15 +235,23 @@ views with no depth (two cameras, or one wrist camera before and after a \
 move to the side); and a gripper that goes down with move_gripper until \
 touched true has found the real height of what is under it.
 - You can steer an arm yourself when the pick tools don't do it. \
-move_gripper moves a few cm and turns the gripper, in the torso frame, in \
-the wrist camera's (right, down and into its image) or in the gripper's \
-own. move_gripper_to goes to a position with the fingers pointing a way \
-you choose. move_joints turns single joints. sensors gives the joint \
-angles, each joint's push and how far apart the jaws are. A pick that \
-needs no depth: line up above the object, look through the wrist camera, \
-move in its frame until the object sits between the finger marks, go \
-down until touched, come up half a cm, close with set_gripper (holding \
-says whether the jaws stopped on something), and lift.
+move_gripper moves a few cm and turns the gripper, in the torso frame, the \
+wrist camera's or the gripper's own. move_gripper_to goes to a position \
+with the fingers pointing a way you choose. Both return that arm's wrist \
+image. move_joints turns single joints. sensors gives the joint angles, \
+each joint's push and how far apart the jaws are.
+- Every wrist image has guides. The yellow line starts between the \
+fingertips and runs the way the fingers point, with ticks 3, 5, 10 and 20 \
+cm past them. The two yellow rings are the fingers' opening where that line \
+meets the first surface. The camera sees the fingers at an angle, so \
+something between the fingers in the image is only between them at the \
+fingertips. It is centred when it sits between the rings at its own depth.
+- A pick that needs no depth: line up above the object and look through \
+the wrist camera. Move in the wrist_camera frame (dx across the image, dy \
+up or down it) until the line runs into the object and the object sits \
+between the rings. Go along the fingers with dz until touched, come up \
+half a cm, close with set_gripper (holding says whether the jaws stopped \
+on something), and lift.
 - To check a move before you make it, use preview: it plans a pick, a \
 reach_point or a move_gripper and says whether each stage is clear, in \
 reach, and whether the lift or base would move. Nothing moves. Use it when \
@@ -1126,6 +1142,8 @@ class AgentChat:
                 f"of its whole view: {size}. Pixels of this image work with "
                 "every tool. Look without zoom for the whole view."
             )
+        if info.get("guides") is not None:
+            text += " " + GUIDES_NOTE + " guides: " + json.dumps(info["guides"])
         return _image(jpeg, text)
 
     async def fingers(
@@ -1440,33 +1458,71 @@ class AgentChat:
             _logger.exception("agent: pick failed")
             return _error(f"pick failed: {exc}")
         content: list[dict[str, Any]] = []
-        view = None
         arm = result.get("arm") if isinstance(result, dict) else None
-        if arm in ("left", "right"):
-            try:
-                view = await asyncio.to_thread(self.tools.wrist_view, arm)
-            except AgentError:
-                view = None
-            except Exception:  # noqa: BLE001 - the pick's result still counts
-                _logger.exception("agent: the wrist view after a pick failed")
-                view = None
+        view = await self._wrist_after("pick", arm)
         if view is not None:
-            jpeg, info = view
-            self._attach("pick", jpeg)
-            content.append(
-                {
-                    "type": "image",
-                    "data": base64.b64encode(jpeg).decode("ascii"),
-                    "mimeType": "image/jpeg",
-                }
-            )
+            image, info = view
+            content.append(image)
             result["wrist_camera"] = (
                 f"The image is the {info.get('camera', arm + '_arm')} camera after "
                 "the lift. Check the object is between the fingers there: the "
                 "arm hides the gripper from the head camera."
             )
+            if info.get("guides") is not None:
+                result["guides"] = info["guides"]
         content.append({"type": "text", "text": json.dumps(result)})
         return {"content": content}
+
+    async def steer(
+        self, name: str, arm: str, work: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Run a gripper move the agent steers, then show that arm's wrist
+        camera with its guides, to steer the next one by."""
+        try:
+            result = await asyncio.to_thread(work)
+        except AgentError as exc:
+            return _error(str(exc))
+        except Exception as exc:  # noqa: BLE001 - the agent reads it
+            _logger.exception("agent: %s failed", name)
+            return _error(f"{name} failed: {exc}")
+        content: list[dict[str, Any]] = []
+        view = await self._wrist_after(name, arm)
+        if view is not None:
+            image, info = view
+            content.append(image)
+            result["wrist_camera"] = (
+                f"The image is the {info.get('camera', arm + '_arm')} camera "
+                "after the move. " + GUIDES_NOTE
+            )
+            if info.get("guides") is not None:
+                result["guides"] = info["guides"]
+        content.append({"type": "text", "text": json.dumps(result)})
+        return {"content": content}
+
+    async def _wrist_after(
+        self, name: str, arm: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """``arm``'s wrist camera image taken now, shown on tool ``name``'s
+        line, as image content, and its numbers; None without one."""
+        if arm not in ("left", "right"):
+            return None
+        try:
+            view = await asyncio.to_thread(self.tools.wrist_view, arm)
+        except AgentError:
+            return None
+        except Exception:  # noqa: BLE001 - the tool's result still counts
+            _logger.exception("agent: the wrist view after %s failed", name)
+            return None
+        if view is None:
+            return None
+        jpeg, info = view
+        self._attach(name, jpeg)
+        image = {
+            "type": "image",
+            "data": base64.b64encode(jpeg).decode("ascii"),
+            "mimeType": "image/jpeg",
+        }
+        return image, info
 
     async def at_point(
         self,
@@ -1904,7 +1960,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "coordinates of this image with pick, place, reach_point and "
         "face_point. With zoom, a box in the pixels of the camera's whole "
         "view, you get that part alone, enlarged up to 4 times: for a small "
-        "or far object. Pixels of a zoomed image work with every tool.",
+        "or far object. Pixels of a zoomed image work with every tool. A "
+        "wrist camera's image has the gripper's guides drawn on it, and their "
+        "pixels in the result.",
         schema(
             {
                 "camera": _POINT["camera"],
@@ -2215,17 +2273,21 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "move_gripper",
         "Move a gripper by a few centimetres and turn it, in a straight line, "
         "only the arm moving. frame torso (default): dx forward, dy left, dz "
-        "up. frame wrist_camera: dx to the right of that arm's wrist image, "
-        "dy down it, dz into it, so you can steer by what the wrist camera "
-        "shows without any depth. frame gripper: dx along the line the "
-        "fingers close on, dy across it, dz the way the fingers point. "
+        "up. frame wrist_camera: the gripper's own axes as that arm's wrist "
+        "image shows them. dx is across the jaws, + to the right in the "
+        "image. dy is across the fingers, + down the image. dz is along the "
+        "fingers, + the way they point, along the yellow line on the image. "
+        "dx and dy never move the gripper along the fingers, so you can centre "
+        "on what the wrist image shows without any depth. frame gripper: dx "
+        "along the line the fingers close on, dy across it, dz the way the "
+        "fingers point. "
         "twist_deg turns the gripper about the way its fingers point, "
         "clockwise seen from behind the gripper (what its wrist image shows "
         "turns the other way). tilt_deg turns it about the line the fingers "
         "close on, roll_deg about the third axis. The point between the "
         "fingertips stays put. It stops at the first touch and reports "
         "touched true, so it can go down until contact. It returns where the "
-        "gripper is and points afterwards.",
+        "gripper is and points afterwards, and that arm's wrist image.",
         schema(
             {
                 "arm": {"type": "string", "enum": ["left", "right"]},
@@ -2251,8 +2313,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
         d = [num(k) / 100.0 for k in ("dx_cm", "dy_cm", "dz_cm")]
         if any(abs(v) > 0.5 for v in d):
             return _error("Move at most 50 cm at a time.")
-        return await chat.run_tool(
+        return await chat.steer(
             "move_gripper",
+            str(args["arm"]),
             lambda: tools.move_gripper(
                 str(args["arm"]),
                 *d,
@@ -2271,7 +2334,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "left, right or up. fingers_deg turns the line the fingers close on "
         "about that (0: along the robot's forward axis). Only the arm moves: "
         "a position out of its reach is refused. For a position you measured "
-        "(measure, find, triangulate, sensors) rather than a pixel.",
+        "(measure, find, triangulate, sensors) rather than a pixel. It "
+        "returns that arm's wrist image.",
         schema(
             {
                 "arm": {"type": "string", "enum": ["left", "right"]},
@@ -2300,8 +2364,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
             return _error("Give the position as x_cm, y_cm and z_cm.")
         fingers = args.get("fingers_deg")
         opening = args.get("opening")
-        return await chat.run_tool(
+        return await chat.steer(
             "move_gripper_to",
+            str(args["arm"]),
             lambda: tools.move_gripper_to(
                 str(args["arm"]),
                 position,

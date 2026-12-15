@@ -116,6 +116,86 @@ def test_a_gripper_move_follows_the_frame_it_is_given_in() -> None:
         bare.move_gripper("left", 0.01, 0.0, 0.0, frame="wrist_camera")
 
 
+def test_the_wrist_camera_frame_follows_the_gripper_on_a_tilted_camera() -> None:
+    """The ZED X Nano looks along the fingers from a mount tilted 35
+    degrees, so its own "down the image" also runs along the fingers. The
+    wrist_camera frame is the gripper's axes: a step down the image keeps
+    the height of a gripper that points down."""
+    tilt = math.radians(35.0)
+    c, s = math.cos(tilt), math.sin(tilt)
+    T = _looking_down(AT, 1.0)
+    T[:3, :3] = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]) @ T[:3, :3]
+    down_the_image = T[:3, 1]
+    assert abs(down_the_image[2]) > 0.5
+    session = _FakeSession()
+    clock = _Clock()
+    hub = _WristHub(_camera_cloud(T, 1.0), z=0.2)
+    tools = RobotTools(lambda: session, hub, clock=clock, sleep=clock.sleep, grip_s=0.0)
+
+    out = tools.move_gripper("left", 0.0, 0.03, 0.0, frame="wrist_camera")
+    moved = np.asarray(session.moves[-1][1]) - START
+    assert moved[2] == pytest.approx(0.0, abs=1e-9)
+    assert np.linalg.norm(moved) == pytest.approx(0.03)
+    assert float(moved @ down_the_image) > 0.02
+    assert out["wrist_camera_axes"] == {
+        "dx": "along the line the fingers close on",
+        "dy": "across the fingers' closing line",
+        "dz": "the way the fingers point",
+    }
+    # dx is across the jaws, to the image's right; dz along the fingers,
+    # here down.
+    session.tip = {"position": START, "quaternion": [0.0, 0.0, 0.0, 1.0]}
+    tools.move_gripper("left", 0.02, 0.0, 0.05, frame="wrist_camera")
+    assert session.moves[-1][1] == pytest.approx([0.32, 0.2, 0.35])
+
+
+def test_on_the_nano_mount_the_wrist_frame_is_the_grippers_axes() -> None:
+    """From the camera's pose in the gripper in the robot model: the image's
+    right is across the jaws, down it is across the fingers, and into it
+    is the way the fingers point."""
+    from almond_axol.agent.direct import _wrist_frame
+    from almond_axol.constants import urdf_path
+    from almond_axol.recording.mcap.urdf_tree import UrdfTree
+
+    tree = UrdfTree.load(urdf_path("mobile", jelly="v2", wrist_camera="zed_x_nano"))
+    for side in ("left", "right"):
+        T = np.asarray(
+            tree.fk(f"{side}_gripper", f"{side}_wrist_nano_left_optical", {})
+        )
+        steer, names = _wrist_frame(T[:3, :3], np.eye(3))
+        assert np.allclose(np.abs(steer), np.eye(3))
+        assert steer[2, 2] == -1.0 and names[2] == "the way the fingers point"
+
+
+def test_a_steered_move_comes_back_with_the_wrist_image_and_its_guides(
+    tmp_path: Path,
+) -> None:
+    tools = RobotTools(lambda: None, None)
+    guides = {"fingertips": [690, 528], "surface_cm": 7.5}
+    shown: list[str] = []
+
+    def wrist_view(arm: str) -> tuple[bytes, dict[str, Any]]:
+        shown.append(arm)
+        return b"jpeg", {
+            "camera": f"{arm}_arm",
+            "width": 4,
+            "height": 3,
+            "guides": guides,
+        }
+
+    tools.wrist_view = wrist_view  # type: ignore[method-assign]
+    chat = _chat(tmp_path, tools)
+    out = asyncio.run(chat.steer("move_gripper", "left", lambda: {"done": True}))
+    image, text = out["content"]
+    result = json.loads(text["text"])
+    assert image["type"] == "image" and shown == ["left"]
+    assert result["guides"] == guides and "yellow line" in result["wrist_camera"]
+    # Without a wrist camera, the result alone.
+    tools.wrist_view = lambda arm: None  # type: ignore[method-assign]
+    out = asyncio.run(chat.steer("move_gripper", "right", lambda: {"done": True}))
+    assert [c["type"] for c in out["content"]] == ["text"]
+
+
 def test_a_gripper_turns_about_its_own_axes_with_the_tip_in_place() -> None:
     tools, session = _setup()
     # A twist is about the way the fingers point: the closing line turns

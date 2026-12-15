@@ -10,9 +10,11 @@ They run against the fake Teleop session and table scene of
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -21,6 +23,8 @@ import pytest
 from almond_axol.agent import robot as agent_robot
 from almond_axol.agent.robot import STANDOFF_M, AgentError, RobotTools
 from almond_axol.cli import servo_gpu
+from almond_axol.constants import AxolModel
+from almond_axol.scene import clouds as live_clouds
 from almond_axol.servo import gpu_env
 from almond_axol.servo.segmenter import sam3_installed
 from tests.test_agent import (
@@ -108,7 +112,7 @@ def test_grasp_goes_in_from_the_line_up_and_keeps_a_correction_that_held() -> No
         assert out["aligned_by_cm"][0] == pytest.approx(6.7, abs=0.2)
         assert session.grips[-1] == ("left", 0.0)
     # Three aligned picks that held agree: the next line-up starts there.
-    learned = tools.learned_offset()
+    learned = tools.learned_offset("left")
     assert learned is not None
     assert np.allclose(learned, [40 * PX_M, 0.0, 0.0], atol=2e-3)
     session.moves.clear()
@@ -124,10 +128,152 @@ def test_a_correction_that_missed_or_disagrees_is_not_kept(tmp_path: Path) -> No
     tools.align("left", 359.5, 179.5, 359.5, 219.5)
     assert tools.grasp("left")["holding"] is False
     assert not agent_robot.OFFSETS_PATH.exists()
+    # Jaws that stopped on the object, which then slipped out on the lift,
+    # had the fingers round it: that correction is kept.
+    session.moves.clear()
+    session.measured_grip = lambda: (  # type: ignore[attr-defined]
+        (0.3, 0.3) if len(session.moves) < 4 else (0.0, 0.0)
+    )
+    tools.line_up("overhead", 319.5, 179.5, 319.5, 219.5)
+    tools.align("left", 359.5, 179.5, 359.5, 219.5)
+    out = tools.grasp("left")
+    assert out["holding"] is False and "slipped out" in out["check"]
+    assert len(agent_robot.OFFSETS_PATH.read_text().splitlines()) == 1
+    agent_robot.OFFSETS_PATH.unlink()
     # Corrections that point different ways keep nothing.
     for dx in (0.06, -0.06, 0.06):
-        agent_robot._record_offset("left", "overhead", np.array([dx, 0.0, 0.0]))
-    assert tools.learned_offset() is None
+        agent_robot._record_offset(
+            "left", "overhead", np.array([dx, 0.0, 0.0]), tools.camera_setup()
+        )
+    assert tools.learned_offset("left") is None
+
+
+def test_a_kept_correction_is_for_one_arm_on_one_camera_setup() -> None:
+    tools, session = _setup()
+    setup = tools.camera_setup()
+    shift = np.array([0.02, 0.0, 0.0])
+    for _ in range(3):
+        agent_robot._record_offset("left", "overhead", shift, setup)
+    assert np.allclose(tools.learned_offset("left"), shift)
+    # The right arm doesn't take the left arm's correction.
+    assert tools.learned_offset("right") is None
+    _, out = tools.line_up("overhead", 319.5, 179.5, 319.5, 219.5, arm="right")
+    assert out["arm"] == "right" and "kept_correction_cm" not in out
+    # Lines from before the stamp, or stamped for another camera setup,
+    # don't count. They stay in the file.
+    old = {"time": 0.0, "arm": "right", "camera": "overhead"}
+    lines = [json.dumps({**old, "offset_m": [0.03, 0.0, 0.0]})] * 3
+    other = {**old, "setup": "v1/mobile/parallel/v2/zed_x_one_s"}
+    lines += [json.dumps({**other, "offset_m": [0.03, 0.0, 0.0]})] * 3
+    with agent_robot.OFFSETS_PATH.open("a") as f:
+        f.write("\n".join(lines) + "\n")
+    assert tools.learned_offset("right") is None
+    assert np.allclose(tools.learned_offset("left"), shift)
+    assert len(agent_robot.OFFSETS_PATH.read_text().splitlines()) == 9
+    # The setup names the robot model and wrist camera the planner loaded:
+    # another wrist camera starts over.
+    kin = SimpleNamespace(
+        robot_model=AxolModel.MOBILE,
+        gripper="parallel",
+        jelly="v2",
+        wrist_camera="zed_x_nano",
+    )
+    session.controller.planner = SimpleNamespace(kinematics=kin)
+    nano = tools.camera_setup()
+    assert nano != setup and nano.endswith("mobile/parallel/v2/zed_x_nano")
+    assert tools.learned_offset("left") is None
+
+
+# -- the guides on every wrist image ----------------------------------------------
+
+
+class _NoDepthWristHub(_WristHub):
+    """The wrist hub with a wrist camera that sees no depth."""
+
+    def latest_cloud(self, slot: str) -> bytes | None:
+        msg = super().latest_cloud(slot)
+        if slot != "left_arm" or msg is None:
+            return msg
+        c = live_clouds.decode_cloud(msg)
+        return live_clouds.encode_cloud(
+            c.epoch,
+            c.seq,
+            0.0,
+            "left_arm",
+            c.K,
+            c.T_scene_cam,
+            np.zeros_like(c.depth),
+            c.jpeg,
+            c.image_size,
+        )
+
+
+# Fingers pointing down, their tips 70.5 cm under the fake wrist camera and
+# 29.5 cm over the table, 5 cm toward the robot from the camera's middle;
+# the fake session's jaws are half open: 4.75 cm apart.
+TIP = [0.45, 0.25, 0.5]
+TIPS = np.array([0.45, 0.25, 0.495])
+OPENING_M = 0.5 * 0.095
+
+
+def _yellow(jpeg: bytes) -> int:
+    import cv2
+
+    bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    b, g, r = (bgr[..., i].astype(int) for i in range(3))
+    return int(np.count_nonzero((r > 200) & (g > 170) & (b < 90)))
+
+
+def test_a_wrist_image_shows_the_approach_line_and_the_marks_at_depth() -> None:
+    tools, session = _setup()
+    session.tip = {"position": TIP, "quaternion": [0.0, 0.0, 0.0, 1.0]}
+    jpeg, info = tools.look("left_arm")
+    guides = info["guides"]
+    look = tools.last_look("left_arm")
+    tips = tools.project(look, TIPS)
+    assert tips is not None
+    assert guides["fingertips"] == pytest.approx(list(tips), abs=1.0)
+    # The approach line, with its ticks where the fingers would be that far in.
+    assert [cm for *_, cm in guides["approach"]] == [3, 5, 10, 20]
+    for x, y, cm in guides["approach"]:
+        want = tools.project(look, TIPS - (0.0, 0.0, cm / 100.0))
+        assert [x, y] == pytest.approx(list(want), abs=1.0)
+    # It meets the table 29.5 cm past the fingertips. The marks are there,
+    # the jaws' opening apart: 4.75 cm, 1 m from the camera.
+    assert guides["surface_cm"] == pytest.approx(29.5, abs=0.3)
+    (ax, ay), (bx, by) = guides["marks_at_depth"]
+    assert abs(bx - ax) == pytest.approx(OPENING_M / PX_M, abs=1.5)
+    middle = tools.project(look, np.array([0.45, 0.25, 0.2]))
+    assert [(ax + bx) / 2, ay] == pytest.approx(list(middle), abs=1.0)
+    assert ay == by and guides["opening_cm"] == pytest.approx(4.8, abs=0.1)
+    # They are drawn on the image the agent gets; the kept image, which
+    # later pixels refer to, stays plain.
+    assert _yellow(jpeg) > 50
+    assert int(np.abs(look.rgb.astype(int) - 120).max()) < 10
+    # wrist_view (after a pick or a steered move) carries them too, the
+    # overhead camera none.
+    assert tools.wrist_view("left")[1]["guides"]["surface_cm"] is not None
+    _, overhead = tools.look("overhead")
+    assert "guides" not in overhead
+
+
+def test_without_depth_on_the_line_the_marks_sit_at_the_fingertips() -> None:
+    session = _FakeSession()
+    session.tip = {"position": TIP, "quaternion": [0.0, 0.0, 0.0, 1.0]}
+    hub = _NoDepthWristHub(_camera_cloud(_looking_down(AT, 1.0), 1.0), z=0.2)
+    clock = _Clock()
+    tools = RobotTools(lambda: session, hub, clock=clock, sleep=clock.sleep, grip_s=0.0)
+    jpeg, info = tools.look("left_arm")
+    guides = info["guides"]
+    assert guides["surface_cm"] is None
+    (ax, ay), (bx, by) = guides["marks_at_depth"]
+    assert [(ax + bx) / 2, ay] == pytest.approx(guides["fingertips"], abs=1.0)
+    # 4.75 cm apart at the fingertips, 70.5 cm from the camera.
+    assert abs(bx - ax) == pytest.approx(OPENING_M / PX_M / 0.705, abs=1.5)
+    assert len(guides["approach"]) == 4 and _yellow(jpeg) > 50
+    # Without Teleop there is no gripper to draw: the image alone.
+    bare = RobotTools(lambda: None, hub, clock=clock, sleep=clock.sleep)
+    assert "guides" not in bare.look("left_arm")[1]
 
 
 def test_each_arm_learns_where_its_jaws_stop_on_nothing() -> None:
