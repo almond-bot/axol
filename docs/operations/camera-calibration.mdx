@@ -55,7 +55,7 @@ Each recording has two parts. First you move the board in front of the head came
 The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. In between, every part of each arm keeps at least 10 cm from the table and from the robot's head. Between views, an arm goes up, across and down. The run doesn't know about other objects, so keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
 1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session. On Jelly, the run holds the wheels in place from start to finish. If Jelly's wheels don't start, the run stops before the arms move.
-2. On the [Teleop page](/guides/control-panel#calibration), open **Settings**, then **Calibration**, and press **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**. Teleop stops and the arms go to rest before the run starts.
+2. On the [Teleop page](/guides/control-panel#calibration), open **Settings**, then **Calibration**, and press **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**. If Teleop is running, it stops and the arms go to rest before the run starts.
 3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
    - If the board measures a little off its size, the run asks you to measure it. Measure across the long side with a ruler. If it matches the board picked in **Board**, press **Keep 30 mm** (the button shows the square size you picked). If it doesn't, press **Stop** and pick the right board. The result notes the size the head camera measured.
    - If the board measures far off its size, the run stops before the arms move.
@@ -100,7 +100,7 @@ For **Other size**, give the four sizes instead of `--board.size`: `--board.squa
 
 `--recordings` also takes a finished run's evidence package folder, for example to check a run again with a changed limit. That package keeps its recordings, and the new package shares them without using more disk space.
 
-On the command line, press **Stop Teleop** on the Teleop page, then run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
+To run from the command line, turn off **Motors** on the Teleop page, then run `axol calibration.cameras --board.id <your board's ID>` on the robot. Each step then asks you to press Enter.
 
 ## Read the result
 

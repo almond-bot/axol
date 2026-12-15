@@ -8,7 +8,7 @@ Gravity compensation holds both arms weightless so you can move them by hand. Th
 ## Before you start
 
 - Install Axol with the [one-command install](/installation) and power on the robot.
-- Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop). Teleop stays stopped until you press **Start Teleop**.
+- Turn off **Motors** on the [Teleop page](/guides/control-panel#motors) before you run the command from a terminal.
 - Bring up CAN and check the motors. Run [`axol can.setup`](/cli/can-setup) once, then check a motor with [`axol motor.info`](/cli/motor-info).
 
 <Warning>
@@ -36,9 +36,9 @@ See [`gravity-comp`](/cli/gravity-comp) for every flag.
 
 ## From the Teleop page
 
-When you press **Stop Teleop** with the arms away from rest, the page asks what the arms should do. Choose **Gravity comp**. The arms stay where they are, then go weightless so you can move them by hand.
+When you turn off **Motors** with the arms away from rest, the page asks what the arms should do. Choose **Gravity comp**. The arms stay where they are, then go weightless so you can move them by hand.
 
-The status then shows **In use**. Open the status menu and press **Stop Teleop** to end gravity compensation. See [Stop Teleop](/guides/control-panel#stop-teleop).
+The status then shows **In use** and the **Motors** switch is on. Turn off **Motors** to end gravity compensation. See [Motors](/guides/control-panel#motors).
 
 <Tip>
   If an arm sags or pushes back, adjust the per-joint `mass` and `com` fields on `AxolConfig`. See [Gravity compensation](/api/robot#gravity-compensation).

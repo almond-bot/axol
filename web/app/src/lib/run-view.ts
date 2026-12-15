@@ -1,8 +1,8 @@
 /**
  * What the Teleop page says about its one run: a word for the toolbar, a
- * sentence under it, and whether Start or Stop applies. The robot computer
- * keeps Teleop running by itself (see `KeepReadyStatus`), so most of the
- * time there is nothing to press.
+ * sentence under it, and where the **Motors** switch stands. The switch
+ * turns the robot's motors on and starts Teleop, and off again. The robot
+ * computer never turns the motors on by itself (see `KeepReadyStatus`).
  */
 import type { KeepReadyStatus, SessionInfo } from "@/lib/supervisor"
 
@@ -14,8 +14,10 @@ export interface RunView {
   label: string
   /** One sentence for the 3D view while nothing runs, and for the menu. */
   detail: string | null
-  canStart: boolean
-  canStop: boolean
+  /** An operation has the robot's motors. */
+  motorsOn: boolean
+  /** The Motors switch can be moved. */
+  canSwitchMotors: boolean
 }
 
 /** What Teleop is doing while it starts, by the step the host reports. */
@@ -38,10 +40,14 @@ function startupDetail(session: SessionInfo, sim: boolean): string {
 const live = (s: SessionInfo | null) =>
   s !== null && (s.status === "starting" || s.status === "running" || s.status === "stopping")
 
+const inSim = (s: SessionInfo) => String(s.args?.sim) === "true"
+
 /** The live Teleop session, or null when none is (or another command runs). */
 export function teleopSession(session: SessionInfo | null): SessionInfo | null {
   return session && live(session) && session.command === "teleop" ? session : null
 }
+
+const OFF = { motorsOn: false, canSwitchMotors: false }
 
 export function runView({
   online,
@@ -64,95 +70,77 @@ export function runView({
 }): RunView {
   if (!online) {
     return {
+      ...OFF,
       tone: "bad",
       label: "Offline",
       detail: "Can't reach the robot computer. Check that it is on and on this network.",
-      canStart: false,
-      canStop: false,
     }
   }
   if (calibrating && !(session && live(session))) {
     return {
+      ...OFF,
       tone: "busy",
       label: "Calibrating",
-      detail: `${calibrating} is running. Teleop starts again when it ends.`,
-      canStart: false,
-      canStop: false,
+      detail: `${calibrating} is running.`,
     }
   }
   if (session && live(session)) {
+    // The page starts Teleop on the robot only. A simulated run is one a
+    // developer started on the host, and the switch stops it the same way.
+    const sim = inSim(session)
+    const stopping = session.status === "stopping"
+    const switches = { motorsOn: !stopping, canSwitchMotors: !stopping }
     if (session.command !== "teleop") {
       return {
+        ...switches,
         tone: "warn",
         label: "In use",
-        detail: `${session.command} is running on the robot. Stop it to use Teleop.`,
-        canStart: false,
-        canStop: session.status !== "stopping",
+        detail: `${session.command} is running on the robot. Turn off Motors to stop it.`,
       }
     }
-    const sim = String(session.args?.sim) === "true"
-    if (session.status === "stopping") {
-      return {
-        tone: "busy",
-        label: "Stopping",
-        detail: "Teleop is stopping.",
-        canStart: false,
-        canStop: false,
-      }
+    if (stopping) {
+      return { ...switches, tone: "busy", label: "Stopping", detail: "Teleop is stopping." }
     }
     if (session.status === "starting" || !solverReady) {
-      return {
-        tone: "busy",
-        label: "Starting",
-        detail: startupDetail(session, sim),
-        canStart: false,
-        canStop: true,
-      }
+      return { ...switches, tone: "busy", label: "Starting", detail: startupDetail(session, sim) }
     }
-    return {
-      tone: "ready",
-      label: sim ? "Sim ready" : "Ready",
-      detail: null,
-      canStart: false,
-      canStop: true,
-    }
+    return { ...switches, tone: "ready", label: sim ? "Sim ready" : "Ready", detail: null }
   }
   if (lockout) {
     return {
+      ...OFF,
       tone: "bad",
       label: "Locked",
       detail:
         "The robot is locked because Teleop could not confirm that the motors are off. Press the E-Stop, then release it.",
-      canStart: false,
-      canStop: false,
     }
   }
-  if (keepReady?.state === "starting") {
-    return {
-      tone: "busy",
-      label: "Starting",
-      detail: keepReady.message ?? "Teleop is starting.",
-      canStart: false,
-      canStop: false,
-    }
+  const idle = { motorsOn: false, canSwitchMotors: true }
+  if (keepReady?.state === "connecting") {
+    return { ...idle, tone: "busy", label: "Connecting", detail: "Connecting to the robot." }
   }
   if (keepReady?.state === "waiting") {
     return {
+      ...idle,
       tone: "warn",
       label: "Waiting",
       detail: keepReady.message ?? "Waiting for the robot.",
-      canStart: true,
-      canStop: false,
     }
   }
-  const failed = session?.command === "teleop" && session.status === "error" && session.error
+  if (session?.command === "teleop" && session.status === "error" && session.error) {
+    return {
+      ...idle,
+      tone: "bad",
+      label: "Stopped",
+      detail: `Teleop stopped with an error: ${session.error}`,
+    }
+  }
+  // The switch next to this label already shows that the motors are off, so
+  // the label says what the robot computer has done so far.
   return {
-    tone: failed ? "bad" : "idle",
-    label: "Stopped",
-    detail: failed
-      ? `Teleop stopped with an error: ${session.error}`
-      : "Press Start to drive Axol.",
-    canStart: true,
-    canStop: false,
+    ...idle,
+    tone: "idle",
+    label: keepReady?.state === "ready" ? "Connected" : "Stopped",
+    detail: "Turn on Motors to drive Axol.",
   }
 }

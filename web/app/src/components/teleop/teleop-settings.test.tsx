@@ -294,7 +294,7 @@ describe("TeleopSettings", () => {
     await open("Cameras")
     expect(detect).not.toHaveBeenCalled()
     expect(container.textContent).toContain(
-      "Teleop is using the cameras. Stop Teleop to choose a different camera."
+      "Teleop is using the cameras. Turn off Motors to choose a different camera."
     )
     // The saved camera stays as it is, with no claim that it is missing.
     expect(select("Head camera")!.selectedOptions[0].textContent).toBe("999")

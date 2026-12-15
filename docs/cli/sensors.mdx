@@ -5,7 +5,7 @@ description: "Stream the cameras without moving the robot."
 
 Streams the cameras' live video over WebRTC, as [`teleop`](/cli/teleop#camera-streaming) does. Nothing moves: it doesn't connect to the arms, the lift or Jelly.
 
-Only one program can open the cameras. Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop) before you run it. Press `Ctrl+C` to stop.
+Only one program can open the cameras. Turn off **Motors** on the [Teleop page](/guides/control-panel#motors) before you run it. Press `Ctrl+C` to stop.
 
 ```bash
 axol sensors --cameras "{overhead: 41234567, left_arm: 41234568, right_arm: 41234569}"

@@ -18,7 +18,7 @@ Sets a motor's zero to its current position and saves it to the motor's flash. U
 | `--guided` | Walk through the arm joints and zero each one at an end stop |
 | `--joints j1,j2,…` | Joints to walk in `--guided` mode (default: all seven). The gripper has no zero, because it calibrates itself when enabled |
 
-Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop) before you run the command from a terminal.
+Turn off **Motors** on the [Teleop page](/guides/control-panel#motors) before you run the command from a terminal.
 
 ```bash
 axol motor.set-zero-pos --l --id 0x01                        # single motor
@@ -65,7 +65,7 @@ Joints that are skipped or stopped before they are zeroed aren't recorded. [MCAP
 
 1. Open **Settings**, then **Calibration**, and press **Set zero position**.
 2. Choose **Guided** and pick the **Arm**. To zero a single motor, choose **One motor**.
-3. Press **Run**. Teleop stops and the arms go to rest before the run starts.
+3. Press **Run**. If Teleop is running, it stops and the arms go to rest before the run starts.
 4. Follow each instruction on the panel at the top left, then press **Continue**.
 
 Press **Stop** to end the run. Joints zeroed before that keep their new zero. If `wrist_2` or `wrist_3` is one of them, power-cycle Axol.

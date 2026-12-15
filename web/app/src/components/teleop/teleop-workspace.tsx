@@ -92,7 +92,6 @@ import type { SceneMiss, ScenePick } from "@/components/teleop/scene-layer"
 import { cameraPanelNotices, sceneStatusLine, useSceneStream } from "@/lib/scene-stream"
 import type { SceneAge } from "@/lib/scene-cloud"
 import { closestArm, graspFromHit, type GraspApproach } from "@/lib/grasp"
-import type { SimRobot } from "@/components/sim-robot-picker"
 import { useToast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
 import {
@@ -655,6 +654,13 @@ function RobotStatus({
   )
 }
 
+/** The robot a simulated run stands in for. */
+export interface SimRobot {
+  model: AxolModel
+  gripper: GripperType
+  jelly: JellyDesign
+}
+
 export default function TeleopWorkspace({
   session: jogSession,
   sim,
@@ -667,14 +673,15 @@ export default function TeleopWorkspace({
   toolbarStart = null,
   toolbarEnd = null,
   settings = null,
-  idleHint = "Press Start to drive Axol.",
+  idleHint = "Turn on Motors to drive Axol.",
   onSolverReady,
 }: {
   /** The live Teleop run, or null while none is. */
   session: SessionInfo | null
-  /** Whether the live run, or the next one, is in sim. */
+  /** Whether the live run is a simulated one. The page starts none, but the
+   *  host can run one for development. */
   sim: boolean
-  /** The robot a sim run simulates. */
+  /** The robot a simulated run stands in for, when the run doesn't say. */
   simRobot: SimRobot
   /** The robot this host is, once its settings have loaded. */
   hostRobot: HostRobot | null
@@ -793,7 +800,7 @@ export default function TeleopWorkspace({
 
   const running = Boolean(state?.running && jogSession)
   const sessionMode: Mode | null = running ? (state?.mode ?? null) : null
-  // The robot drawn is what the session runs, or what Start would run.
+  // The robot drawn is what the session runs, or this robot with none.
   const viewMode: Mode = sessionMode ?? (sim ? "sim" : "hardware")
   // Through a reconnect, so the view isn't rebuilt (and reframed) on a blip.
   const hostRobot = useHeldRobot(hostRobotNow)

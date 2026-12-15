@@ -10,7 +10,7 @@ Records teleoperation episodes from the VR controllers and the ZED cameras attac
 </Tip>
 
 <Note>
-  Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop) before you start a session.
+  Turn off **Motors** on the [Teleop page](/guides/control-panel#motors) before you start a session.
 </Note>
 
 This command is configured through draccus. The robot and teleop settings live in the nested `robot_config` and `teleop_config` configs: cameras, per-joint gains, IK and the VR server. Set them with dotted flags or a whole-config file (see [Command configuration](/cli/configuration)). The table below lists the common flags. Every nested field is listed with its default in [Data Collection Config Parameters](/operations/data-collection-config).

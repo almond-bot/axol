@@ -9,16 +9,17 @@ streams their output, and stops them. The four core operations (teleop,
 gravity-comp, collect-data, run-policy) run in-process so they share one robot
 connection; the setup/calibration commands run as ``axol`` subprocesses.
 
-Run as the installed service it also keeps the robot ready: it connects Axol
-and starts Teleop on the hardware with no browser open (``--keep-ready``, see
-``almond_axol/serve/ready.py``). A hand-run server leaves the hardware alone
-until it is asked.
+Run as the installed service it also keeps the robot connected: it identifies
+the CAN adapters and connects Axol and Jelly with no browser open
+(``--keep-ready``, see ``almond_axol/serve/ready.py``). It never turns the
+motors on: Teleop starts when an operator turns on Motors on the page. A
+hand-run server leaves the hardware alone until it is asked.
 
     axol serve                  # serve on https://localhost:8001
     axol serve --port 9000
     axol serve --open           # also open a browser window on startup
     axol serve --host 127.0.0.1 # localhost only
-    axol serve --keep-ready     # connect Axol and keep Teleop running
+    axol serve --keep-ready     # keep Axol and Jelly connected
 """
 
 from __future__ import annotations
@@ -74,9 +75,9 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Connect Axol and keep Teleop running on the hardware, with no "
-            "browser open. On by default when run as the installed service, "
-            "off when run by hand."
+            "Keep Axol and Jelly connected with no browser open. The motors "
+            "stay off until you turn on Motors on the Teleop page. On by "
+            "default when run as the installed service, off when run by hand."
         ),
     )
     parser.set_defaults(func=run)
@@ -92,7 +93,7 @@ def _runs_as_service() -> bool:
     spawns (a shell in a terminal that runs as a user service, say), so where
     systemd names the process it started (``SYSTEMD_EXEC_PID``, systemd 248
     and later) that must be this one. A developer's hand-run server must never
-    take the hardware by itself.
+    open the robot's buses by itself.
     """
     if not os.environ.get("INVOCATION_ID"):
         return False
@@ -189,7 +190,7 @@ def run(args: argparse.Namespace) -> None:
             "web/ in a checkout)"
         )
     if keep_ready:
-        print("  Keeping Axol ready: Teleop starts on the hardware by itself.")
+        print("  Keeping Axol connected. Turn on Motors on the Teleop page to drive.")
 
     if args.open:
         _open_browser_when_ready(local)

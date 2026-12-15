@@ -1,19 +1,14 @@
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 
-/** What Stop does with arms that are away from rest. */
-export type StopArmsChoice = "rest" | "hold" | "gravity"
+/** What turning the motors off does with arms that are away from rest. */
+export type StopArmsChoice = "rest" | "gravity"
 
 const CHOICES: { id: StopArmsChoice; label: string; hint: string }[] = [
   {
     id: "rest",
     label: "Go to rest",
     hint: "The arms move to the rest pose, then the motors turn off.",
-  },
-  {
-    id: "hold",
-    label: "Hold position",
-    hint: "The arms stay where they are with the motors on.",
   },
   {
     id: "gravity",
@@ -23,8 +18,9 @@ const CHOICES: { id: StopArmsChoice; label: string; hint: string }[] = [
 ]
 
 /**
- * Asked when teleop or data collection stops with the arms away from rest, so they never drop
- * when the motors turn off.
+ * Asked when Teleop stops with the arms away from rest, so they never drop when the motors turn
+ * off. Both choices leave the arms supervised: parked with the motors off, or in gravity
+ * compensation.
  */
 export function StopArmsDialog({
   open,
@@ -55,7 +51,7 @@ export function StopArmsDialog({
             The arms are not at rest
           </h3>
           <p className="text-sm leading-relaxed text-white/45">
-            Choose what the arms do when the operation stops.
+            Choose what the arms do when Teleop stops.
           </p>
         </div>
         <div className="flex flex-col gap-2">

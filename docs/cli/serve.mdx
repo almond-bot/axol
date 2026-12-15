@@ -1,21 +1,21 @@
 ---
 title: "serve"
-description: "Serve the Teleop page and keep Teleop running on the robot."
+description: "Serve the Teleop page and keep Axol connected."
 ---
 
 Serves the [Teleop page](/guides/control-panel), the browser page you drive Axol from, and the API the page uses.
 
 With the [one-command install](/installation), this command already runs as a system service (`axol.service`). It starts at boot and restarts automatically. The Teleop page offers an update when a newer [release](https://github.com/almond-bot/axol/releases) exists.
 
-The service keeps Axol ready to move, with no browser open:
+The service keeps Axol connected, with no browser open:
 
 - It connects Axol, and Jelly when Jelly is attached.
-- It starts Teleop on the robot, starts the IK solver and streams the cameras.
+- It reads the motors, so the page shows their health.
 - If the robot is off, it tries again by itself until the robot answers.
 
-The arms hold their pose while the motors have power. If you press **Stop Teleop** on the page, Teleop stays stopped until you press **Start Teleop** or the service restarts.
+The service never turns the motors on. They stay off until you turn on **Motors** on the page, which also starts Teleop. See [Motors](/guides/control-panel#motors).
 
-You run `axol serve` by hand only on a development install. Run by hand, it leaves the robot alone unless you pass `--keep-ready`:
+You run `axol serve` by hand only on a development install. Run by hand, it connects nothing until you turn on **Motors** on the page, unless you pass `--keep-ready`:
 
 ```bash
 axol serve                    # https://localhost:8001 (LAN-reachable)
@@ -23,7 +23,7 @@ axol serve --port 9000
 axol serve --open             # also open a browser window on startup
 axol serve --host 127.0.0.1   # localhost only
 axol serve --no-tls           # plain HTTP instead of HTTPS
-axol serve --keep-ready       # connect Axol and keep Teleop running
+axol serve --keep-ready       # keep Axol and Jelly connected
 sudo "$(command -v axol)" serve              # hardware development (CAN setup, ZED daemon)
 ```
 
@@ -35,7 +35,7 @@ Axol Teleop page:
   LAN   : https://192.168.1.50:8001
 ```
 
-With `--keep-ready` it also prints `Keeping Axol ready: Teleop starts on the hardware by itself.`
+With `--keep-ready` it also prints `Keeping Axol connected. Turn on Motors on the Teleop page to drive.`
 
 Run it with `sudo` so it can set up CAN and restart the ZED daemon.
 
@@ -49,7 +49,7 @@ Run it with `sudo` so it can set up CAN and restart the ZED daemon.
 | `--port INT` | Port to listen on. Default `8001`. |
 | `--open` | Open a browser window on startup. Off by default. |
 | `--no-tls` | Serve plain HTTP instead of HTTPS. TLS is on by default. |
-| `--keep-ready`, `--no-keep-ready` | Connect Axol and keep Teleop running on the robot, with no browser open. On by default for the installed service, off when you run `axol serve` by hand. |
+| `--keep-ready`, `--no-keep-ready` | Keep Axol and Jelly connected with no browser open. The motors stay off until you turn on **Motors** on the Teleop page. On by default for the installed service, off when you run `axol serve` by hand. |
 
 <Warning>
   `axol serve` is a trusted-LAN control service, not a multi-user authenticated API. Keep ports 8000/8001 behind the robot network or a host firewall; do not expose them directly to the internet.

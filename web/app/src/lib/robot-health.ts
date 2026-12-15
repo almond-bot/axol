@@ -57,14 +57,43 @@ export function motorProblem(m: MotorReading): string | null {
   return null
 }
 
-/** The arm motors by side, in joint order. */
-export function armMotors(
-  robot: RobotStatus | null | undefined
-): { side: "left" | "right"; motors: MotorHealth[] }[] {
-  const motors = robot?.motors ?? []
-  return (["left", "right"] as const)
-    .map((side) => ({ side, motors: motors.filter((m) => m.arm === side) }))
-    .filter((arm) => arm.motors.length > 0)
+/** A joint angle in whole degrees ("90°"), or a dash with no reading. */
+export function angleText(radians: number | null | undefined): string {
+  if (radians == null || !Number.isFinite(radians)) return "–"
+  // No "-0°" for a joint a hair below zero.
+  return `${Math.round((radians * 180) / Math.PI) || 0}°`
+}
+
+/** One joint of the arms table: the same joint on each arm that has it. */
+export interface ArmRow {
+  joint: string
+  left: MotorHealth | null
+  right: MotorHealth | null
+}
+
+/** The arm motors as rows of joints, left and right side by side. */
+export function armRows(robot: RobotStatus | null | undefined): ArmRow[] {
+  const rows = new Map<string, ArmRow>()
+  for (const m of robot?.motors ?? []) {
+    if (m.arm !== "left" && m.arm !== "right") continue
+    const row = rows.get(m.joint) ?? { joint: m.joint, left: null, right: null }
+    row[m.arm] = m
+    rows.set(m.joint, row)
+  }
+  return [...rows.values()]
+}
+
+/**
+ * The voltage an arm's motors see, or null with no reading. The middle
+ * reading, so one motor that reports none (a gripper reads 0 V) doesn't
+ * speak for the arm.
+ */
+export function supplyVoltage(motors: (MotorHealth | null)[]): number | null {
+  const volts = motors
+    .map((m) => m?.voltage)
+    .filter((v): v is number => v != null && v > 1)
+    .sort((a, b) => a - b)
+  return volts.length ? volts[Math.floor(volts.length / 2)] : null
 }
 
 export interface HealthSummary {
@@ -90,6 +119,8 @@ export function healthSummary(
   jelly: JellyStatus | null | undefined = null
 ): HealthSummary {
   const problems: string[] = []
+  // A warm motor is listed with the problems but is not a fault.
+  let faults = 0
   let tone: HealthTone = "ok"
   const temps: number[] = []
 
@@ -98,18 +129,23 @@ export function healthSummary(
     tone = "unknown"
   } else if (robot.state === "error") {
     tone = "bad"
+    faults += 1
     problems.push(deviceErrorText(robot.error, "Axol"))
   } else {
     const allDown = arms.length > 0 && arms.every((m) => m.reachable === false)
     if (allDown) {
       tone = "bad"
+      faults += 1
       problems.push("Axol isn't answering. Turn on its power.")
     } else {
       for (const m of arms) {
-        tone = worse(tone, motorTone(m))
+        const motor = motorTone(m)
+        tone = worse(tone, motor)
         const problem = motorProblem(m)
-        if (problem)
+        if (problem) {
+          if (motor === "bad") faults += 1
           problems.push(`${jointLabel(m.arm)} ${jointLabel(m.joint).toLowerCase()}: ${problem}`)
+        }
       }
     }
   }
@@ -125,16 +161,17 @@ export function healthSummary(
     }
     for (const m of wheelFaults(wheels)) {
       tone = "bad"
+      faults += 1
       problems.push(`${wheelName(m)} wheel: ${motorProblem(m) ?? "Fault"}`)
     }
   }
   const liftFault = liftFaultLabel(jelly?.lift)
   if (liftFault) {
     tone = "bad"
+    faults += 1
     problems.push(`Lift: ${liftFault}`)
   }
 
-  const faults = problems.length
   const label =
     tone === "bad"
       ? faults === 1

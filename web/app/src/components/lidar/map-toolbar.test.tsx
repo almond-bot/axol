@@ -203,10 +203,10 @@ describe("MapToolbar", () => {
     it("says why the tour didn't start and offers it again", async () => {
       const send = await render(
         updating({
-          tour: tour({ state: "unavailable", message: "Start Teleop so the robot can drive." }),
+          tour: tour({ state: "unavailable", message: "Turn on Motors so the robot can drive." }),
         })
       )
-      expect(panel()).toContain("The tour didn't start. Start Teleop so the robot can drive.")
+      expect(panel()).toContain("The tour didn't start. Turn on Motors so the robot can drive.")
       expect(panel()).toContain("Drive Jelly by hand past what changed, then press Save map.")
       await act(async () => button("Start tour")!.click())
       expect(send).toHaveBeenCalledWith({ type: "nav-tour-start" })

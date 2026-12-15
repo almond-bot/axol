@@ -433,7 +433,7 @@ export function sceneStatusLine(snapshot: SceneSnapshot): {
         text:
           status.message ??
           (depth.length
-            ? "Start Teleop to build the scene."
+            ? "Turn on Motors to build the scene."
             : "No depth camera. Assign the head camera in Settings, Cameras."),
         tone: "off",
       }

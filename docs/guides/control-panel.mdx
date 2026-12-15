@@ -9,7 +9,7 @@ You drive with the mouse, the on-screen buttons, the keyboard or a game controll
 
 | Where | What is there |
 |---|---|
-| Top left | The Teleop status, **View from**, **Layers** and **Show cameras**. |
+| Top left | The **Motors** switch, the Teleop status, **View from**, **Layers** and **Show cameras**. |
 | Top right | **Cut power** on a Jelly with a safety board, motor health, the battery, **Settings** and **Stop motion**. |
 | Right edge | The control tabs and **Telemetry**. |
 | Bottom right | The round **Agent** button. See [Agent](/guides/agent). |
@@ -29,41 +29,45 @@ You can also open [axol.almond.bot](https://axol.almond.bot). It asks for the ad
 On a development install, start the server yourself with `axol serve`. See [`serve`](/cli/serve).
 
 <Note>
-  Closing the page doesn't stop Teleop. To stop it, press **Stop Teleop**.
+  Closing the page doesn't stop Teleop or turn the motors off. To do that, turn off **Motors**.
 </Note>
 
 ## Start and stop Teleop
 
-The Host Computer keeps Teleop running. With no browser open, it connects Axol (and Jelly), starts Teleop on the robot, starts the IK solver and streams the cameras. If the robot is off, it tries again by itself until the robot answers. Most of the time you open the page and drive.
+The Host Computer keeps Axol connected with no browser open, and Jelly when Jelly is attached. If the robot is off, it tries again until the robot answers. It never turns the motors on. They stay off until you turn on **Motors**, including after the Host Computer starts and after an update.
 
-The first button on the toolbar shows the status. Click it to start or stop Teleop.
+The **Motors** switch is first on the toolbar. The button next to it shows the status in one word. Click the button to open the status menu, which says what the status means.
 
 | Status | What it means | What to do |
 |---|---|---|
-| **Ready** | Teleop is running. The arms hold their pose until you move them. | Drive. |
-| **Sim ready** | Teleop is running in [simulation](#simulation). | Drive the simulated robot. |
-| **Starting** | Teleop is starting. The menu names the step, such as **Connecting to Axol.** or **Starting the IK solver. This can take a minute.** | Wait. |
-| **Waiting** | Teleop can't start yet. The menu says why, for example that the robot isn't answering. | Fix what the menu names. Teleop starts by itself. |
-| **Stopping** | Teleop is stopping. | Wait. |
-| **Stopped** | Teleop is stopped. If it stopped with an error, the menu shows the error. | Press **Start Teleop**. |
-| **Locked** | Teleop could not confirm that the motors are off. | Press the E-Stop, then release it. If the status stays, press **Check motors again**. |
-| **Calibrating** | A [calibration](#calibration) is running. The menu names it. | Wait. Teleop starts again when the calibration ends. |
-| **In use** | Another operation is running on the robot, such as `collect-data`. | Stop that operation to use Teleop. |
 | **Offline** | The page can't reach the Host Computer. | Check that the Host Computer is on and on this network. |
+| **Connecting** | The Host Computer is connecting to the robot. | Wait. |
+| **Waiting** | The Host Computer can't connect to the robot yet. The menu says what it waits for, for example **Axol isn't answering. Turn on its power.** | Fix what the menu names. The Host Computer then connects by itself. |
+| **Connected** | Axol is connected and the motors are off. | Turn on **Motors** to drive Axol. |
+| **Stopped** | Teleop isn't running. If it stopped with an error, the menu shows the error. | Turn on **Motors** to start it again. |
+| **Starting** | Teleop is starting. The menu names the step, such as **Connecting to Axol.** or **Starting the IK solver. This can take a minute.** | Wait. |
+| **Ready** | Teleop is running. The arms hold their pose until you move them. | Drive. |
+| **Stopping** | Teleop is stopping. | Wait. |
+| **In use** | Another command has the motors, such as gravity compensation. The menu names it. | Turn off **Motors** to stop it. |
+| **Calibrating** | A [calibration](#calibration) is running. The menu names it. | Wait. If Teleop was running, it starts again when the calibration ends. |
+| **Locked** | Teleop could not confirm that the motors are off. | Press the E-Stop, then release it. If the status stays, press **Check motors again**. |
 
-### Stop Teleop
+### Motors
 
-Press **Stop Teleop** in the status menu before you power Axol down, or before you run an `axol` command that moves the robot, such as [`axol collect-data`](/cli/collect-data). Teleop then stays stopped until you press **Start Teleop** or the Host Computer restarts.
+Turn on **Motors** to turn the robot's motors on and start Teleop on the robot. The status shows **Starting**, then **Ready**.
 
-If the arms are away from rest, the page asks what they should do:
+Turn off **Motors** to stop Teleop and turn the motors off. Do this before you power Axol down, and before you run an `axol` command that moves the robot, such as [`axol collect-data`](/cli/collect-data).
+
+If the arms are not at rest when you turn off **Motors**, the page asks what they should do:
 
 | Choice | What happens |
 |---|---|
 | **Go to rest** | The arms move to the rest pose, then the motors turn off. |
-| **Hold position** | The arms stay where they are with the motors on. |
 | **Gravity comp** | The arms stay where they are, then go weightless so you can move them by hand. |
 
 Press **Keep running** to go back to Teleop. See [Stopping](/operations/teleop#stopping) for how the arms park.
+
+After **Gravity comp**, the status shows **In use** and the **Motors** switch is on. Turn off **Motors** to end gravity compensation.
 
 ## Drive Axol
 
@@ -260,7 +264,7 @@ The line under the buttons shows each step. Press **Stop scan** or **Stop move**
 
 Choose a camera under **View from** to see the 3D view as that camera sees it: **Head camera**, **Left wrist** or **Right wrist**. The view stays with the camera as the arms, the lift and Jelly move, so you can line up a pick from the gripper's point of view.
 
-- The list shows only the cameras your robot has. On a real robot, it shows the cameras assigned on the [**Cameras** tab](#cameras).
+- The list shows only the cameras assigned on the [**Cameras** tab](#cameras).
 - Drag or scroll the view to go back to **Free**.
 - The page remembers your choice in this browser.
 
@@ -283,7 +287,7 @@ See [Mapping and Navigation](/guides/navigation) for making, updating and drivin
 
 ## Camera panels
 
-On a real robot, the camera feeds float on the 3D view as panels, one per camera. A simulated run has no camera video.
+The camera feeds float on the 3D view as panels, one per camera. The cameras stream while **Motors** is on.
 
 - Drag a panel to move it. Drag its bottom-right corner to resize it.
 - Press the **×** on a panel to hide it.
@@ -312,11 +316,14 @@ The health button on the toolbar shows one line for the whole robot, with the ho
 Click the button to see:
 
 - What is wrong, one line for each problem.
-- Each arm motor's temperature and status.
-- On Axol on Jelly, each wheel motor and the lift.
+- A table of the arm joints, with the left and right arm side by side. Each joint shows its angle in degrees and its motor's temperature. A motor with a problem shows the problem in place of the numbers, such as **No reply**.
+- The supply voltage each arm's motors read.
+- On Axol on Jelly, each wheel motor's temperature and the lift.
 - The battery's charge and voltage, and the time left.
 
-If the list says **Axol isn't answering. Turn on its power.**, turn Axol on. Teleop starts by itself once the motors answer.
+The table shows live readings with **Motors** on or off.
+
+If the list says **Axol isn't answering. Turn on its power.**, turn Axol on. The Host Computer connects once the motors answer. Then turn on **Motors**.
 
 On Axol on Jelly, the battery charge also shows on the toolbar. Hover over it for details. A charge with `~`, such as `~40%`, was measured while Jelly was moving, so it reads low. See [Battery packs](/hardware-setup/jelly#battery-packs).
 
@@ -330,7 +337,7 @@ The **Session** tab shows while Teleop runs. A change applies right away and las
 
 | Setting | What it does |
 |---|---|
-| **Grip force** | How hard a closed gripper squeezes. Real robot only. |
+| **Grip force** | How hard a closed gripper squeezes. |
 | **Arm speed** | The fastest the arm joints move. Lower it for careful, slow work. |
 
 If the settings never load, press **Authorize** and accept the certificate once.
@@ -361,10 +368,10 @@ Every other setting is in the settings file. See [The shared settings file](/cli
 
 The **Cameras** tab sets which camera sits where: **Head camera**, **Left wrist camera** and **Right wrist camera**.
 
-1. Press **Stop Teleop**. Teleop uses the cameras while it runs, so the page can't list them.
+1. Turn off **Motors**. Teleop uses the cameras while it runs, so the page can't list them.
 2. Open **Settings**, then **Cameras**. Each menu lists the cameras plugged into the Host Computer, by serial number and model.
 3. Choose a camera for each place, or **None**.
-4. Press **Start Teleop**.
+4. Turn on **Motors**.
 
 Press **Look again** after you plug in a camera. If the page couldn't look for cameras, check their cables, then press **Look again**.
 
@@ -392,7 +399,7 @@ To run one:
 5. Press **Show output** to read every line. Press **Stop** to end the run early.
 6. When the run ends, the panel shows **Finished**, **Stopped** or **Failed**. Press **Close**.
 
-While a calibration runs, the status on the toolbar reads **Calibrating**. Teleop starts again when the calibration ends.
+While a calibration runs, the status on the toolbar reads **Calibrating**. If Teleop was running, it starts again when the calibration ends.
 
 ### System
 
@@ -406,7 +413,7 @@ When a newer [release](https://github.com/almond-bot/axol/releases) is out, the 
 2. Press **Update**. The arms move to rest and Teleop stops.
 3. Wait. The tab shows each step: **Upgrading…**, **Installing packages…**, **Restarting…** or **Rebooting host…**.
 
-When the update finishes, Teleop starts again. If the update fails, the tab shows the error. Each step's full output is in `/var/log/almond-axol/` on the Host Computer.
+When the update finishes, the motors stay off. Turn on **Motors** to drive. If the update fails, the tab shows the error. Each step's full output is in `/var/log/almond-axol/` on the Host Computer.
 
 On a Host Computer without internet access, see [Offline updates](/offline-updates).
 
@@ -438,21 +445,8 @@ If a branch is deleted, the Host Computer stays on the code it has. Switch to **
 
 On the **System** tab, press **Restart computer** or **Shut down**, then press the button again to confirm. Both move the arms to rest and stop Teleop first.
 
-- After **Restart computer**, the page reconnects by itself, and Teleop starts again.
+- After **Restart computer**, the page reconnects by itself. Turn on **Motors** to drive.
 - After **Shut down**, you need to be at the Host Computer to turn it back on.
-
-## Simulation
-
-Simulation runs Teleop on a simulated Axol in the page. The robot doesn't move.
-
-1. Press **Stop Teleop** if Teleop is running.
-2. In the status menu, turn on **Simulation**.
-3. Under **Sim robot**, pick the Axol to simulate. For **Axol on Jelly**, turn on **Jelly v2** or **Parcel gripper** to simulate those.
-4. Press **Start in simulation**. The status shows **Sim ready**.
-
-The sim robot applies to this run only. The saved **Mount** doesn't change.
-
-To go back to the robot, press **Stop Teleop**, turn off **Simulation**, then press **Start Teleop**.
 
 ## Next steps
 
@@ -467,6 +461,6 @@ To go back to the robot, press **Stop Teleop**, turn off **Simulation**, then pr
     Map a space and drive Axol on Jelly to waypoints.
   </Card>
   <Card title="serve reference" icon="terminal" href="/cli/serve">
-    Flags, TLS and the service that keeps Teleop running.
+    Flags, TLS and the service that keeps Axol connected.
   </Card>
 </CardGroup>

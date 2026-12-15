@@ -45,7 +45,7 @@ The command:
 - Installs the camera streaming software, `adb`, and Lighthouse tracking for [Mantis](/mantis/tracking) (see [`axol provision`](/cli/provision)). Steps that need the ZED SDK are skipped when it is not installed.
 - Upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)), then an outdated ZED SDK (see [`zed.sdk`](/cli/zed-sdk)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
 - On a Jetson, tunes the system for real-time robot control (see [`jetson.setup`](/cli/jetson-setup)). The tuning is applied again at every boot.
-- Starts a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). It serves the Teleop page at `https://<host-ip>:8001`. The service also connects Axol and starts Teleop, so the robot is ready when you open the page.
+- Starts a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). It serves the Teleop page at `https://<host-ip>:8001`. The service also keeps Axol connected. The motors stay off until you turn on **Motors** on the page.
 
 If an optional step fails, such as Lighthouse tracking, the install finishes with a warning that names it. Axol works without it. Fix the problem and run the install command again to add it. If a required step fails, the install stops with an error that names the step. Fix the problem and run the install command again.
 
@@ -53,7 +53,7 @@ If an optional step fails, such as Lighthouse tracking, the install finishes wit
   On a Jetson, the installer sets up PyTorch without GPU support. Teleoperation, recording and remote policy inference all work. To run a policy on the Jetson's GPU with `run-policy` or `collect-dagger`, you must install a PyTorch and Torchvision build for your JetPack version yourself. Each update replaces it, so install it again after updating. Until then, use remote inference, or run on the CPU with `--device cpu`.
 </Warning>
 
-When the install finishes, it prints where the Teleop page is. Open the page and drive. See [First connection](#first-connection) below.
+When the install finishes, it prints where the Teleop page is. Open the page, turn on **Motors** and drive. See [First connection](#first-connection) below.
 
 ### Where recordings are saved
 
@@ -65,7 +65,7 @@ The service runs as root, but everything it writes in that folder stays readable
 
 Axol updates to each new [release on GitHub](https://github.com/almond-bot/axol/releases). When a new release is out, the **System** tab of **Settings** on the Teleop page shows its version.
 
-- Press **Update** to install it. The arms move to rest, Teleop stops, and the service restarts on the new release. See [Update the software](/guides/control-panel#update-the-software).
+- Press **Update** to install it. The arms move to rest, Teleop stops, and the service restarts on the new release. Then turn on **Motors** to drive. See [Update the software](/guides/control-panel#update-the-software).
 - Axol never updates until you press **Update**.
 - Running the install command again also updates to the latest release.
 - If the Host Computer has no internet access, install each release from its offline bundle. See [Offline updates](/offline-updates).
@@ -82,7 +82,8 @@ sudo systemctl restart axol  # restart the service
 1. Turn Axol on.
 2. On any computer on the same network, open `https://<host-ip>:8001`. The Host Computer serves the page, so it works without internet access.
 3. The first time, your browser warns about the robot's security certificate. Accept it.
-4. Wait until the status at the top left reads **Ready**, then drive.
+4. Turn on **Motors** at the top left of the page.
+5. Wait until the status next to it reads **Ready**, then drive.
 
 You can also open [axol.almond.bot](https://axol.almond.bot) and enter the address of the Host Computer.
 

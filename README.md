@@ -28,7 +28,7 @@ One command installs `uv`, the `axol` CLI (from PyPI, with the `lerobot`, `sim`,
 curl https://axol.almond.bot/install -fsS | bash
 ```
 
-Then open [axol.almond.bot](https://axol.almond.bot) and connect to the machine. The install tracks [releases](https://github.com/almond-bot/axol/releases): when a newer release exists, **Settings** shows it on the **System** tab, and pressing **Update** reinstalls at the new release and restarts the server. The installed service keeps Teleop running by itself, so the robot is ready to move when the page opens.
+Then open [axol.almond.bot](https://axol.almond.bot) and connect to the machine. The install tracks [releases](https://github.com/almond-bot/axol/releases): when a newer release exists, **Settings** shows it on the **System** tab, and pressing **Update** reinstalls at the new release and restarts the server. The installed service keeps Axol connected and never turns the motors on. Turn on **Motors** on the page to drive.
 
 On aarch64/Jetson, PyPI's pinned Torch 2.10 wheel is CPU-only. Local CUDA policy inference needs an explicitly managed JetPack-compatible Torch + Torchvision build; otherwise use remote inference or `--device cpu`. The hosted update paths refuse to overwrite an existing custom/CUDA build.
 

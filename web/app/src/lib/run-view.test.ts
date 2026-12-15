@@ -17,7 +17,6 @@ const session = (patch: Partial<SessionInfo> = {}): SessionInfo => ({
 
 const keeper = (patch: Partial<KeepReadyStatus> = {}): KeepReadyStatus => ({
   enabled: true,
-  paused: false,
   state: "ready",
   message: null,
   ...patch,
@@ -39,10 +38,18 @@ describe("runView", () => {
       tone: "ready",
       label: "Ready",
       detail: null,
-      canStop: true,
-      canStart: false,
+      motorsOn: true,
+      canSwitchMotors: true,
     })
-    expect(view({ session: session({ args: { sim: true } }) }).label).toBe("Sim ready")
+  })
+
+  it("names a simulated run a developer started on the host", () => {
+    expect(view({ session: session({ args: { sim: true } }) })).toMatchObject({
+      label: "Sim ready",
+      // The switch stops it like any other run.
+      motorsOn: true,
+      canSwitchMotors: true,
+    })
   })
 
   it("is starting until the IK solver is ready", () => {
@@ -50,7 +57,9 @@ describe("runView", () => {
     expect(view({ session: session(), solverReady: false })).toMatchObject({
       tone: "busy",
       label: "Starting",
-      canStop: true,
+      // The switch is on, and turning it off stops the start.
+      motorsOn: true,
+      canSwitchMotors: true,
     })
     const step = (current: number, args = {}) =>
       view({
@@ -69,9 +78,13 @@ describe("runView", () => {
     expect(step(1)).toBe("Connecting to Axol.")
     expect(step(1, { sim: true })).toBe("Starting the simulator.")
     expect(step(2)).toBe("Starting the IK solver. This can take a minute.")
+  })
+
+  it("has the switch off and held while Teleop stops", () => {
     expect(view({ session: session({ status: "stopping" }) })).toMatchObject({
       label: "Stopping",
-      canStop: false,
+      motorsOn: false,
+      canSwitchMotors: false,
     })
   })
 
@@ -83,27 +96,33 @@ describe("runView", () => {
       tone: "warn",
       label: "Waiting",
       detail: "Axol isn't answering. Turn on its power.",
-      canStart: true,
+      motorsOn: false,
+      // Turning Motors on tries again, and says why it can't.
+      canSwitchMotors: true,
     })
-    expect(view({ keepReady: keeper({ state: "starting" }) })).toMatchObject({
+    expect(view({ keepReady: keeper({ state: "connecting" }) })).toMatchObject({
       tone: "busy",
-      label: "Starting",
-      canStart: false,
+      label: "Connecting",
+      detail: "Connecting to the robot.",
+      motorsOn: false,
     })
   })
 
-  it("waits for Start after a stop, and on a host that leaves starting to the page", () => {
-    for (const keepReady of [
-      keeper({ state: "paused", paused: true }),
-      keeper({ state: "off", enabled: false }),
-      null,
-    ]) {
+  it("has the motors off until the operator turns them on", () => {
+    // Connected by the service, on a hand-run host, and on a host that says nothing.
+    const cases = [
+      { keepReady: keeper(), label: "Connected" },
+      { keepReady: keeper({ state: "off", enabled: false }), label: "Stopped" },
+      { keepReady: null, label: "Stopped" },
+    ]
+    for (const { keepReady, label } of cases) {
       expect(view({ keepReady })).toMatchObject({
         tone: "idle",
-        label: "Stopped",
-        detail: "Press Start to drive Axol.",
-        canStart: true,
-        canStop: false,
+        // The switch shows the motors are off. The label doesn't say it again.
+        label,
+        detail: "Turn on Motors to drive Axol.",
+        motorsOn: false,
+        canSwitchMotors: true,
       })
     }
   })
@@ -111,23 +130,28 @@ describe("runView", () => {
   it("shows why the last run ended", () => {
     const failed = view({ session: session({ status: "error", error: "motor power lost" }) })
     expect(failed.tone).toBe("bad")
+    expect(failed.label).toBe("Stopped")
     expect(failed.detail).toBe("Teleop stopped with an error: motor power lost")
-    expect(failed.canStart).toBe(true)
+    expect(failed.canSwitchMotors).toBe(true)
   })
 
-  it("offers to stop another command that holds the robot", () => {
+  it("turns off another command that has the motors", () => {
     const other = view({ session: session({ command: "gravity-comp" }) })
-    expect(other).toMatchObject({ tone: "warn", label: "In use", canStop: true, canStart: false })
-    expect(other.detail).toContain("gravity-comp is running")
+    expect(other).toMatchObject({
+      tone: "warn",
+      label: "In use",
+      detail: "gravity-comp is running on the robot. Turn off Motors to stop it.",
+      motorsOn: true,
+      canSwitchMotors: true,
+    })
   })
 
   it("says which calibration has the robot", () => {
     expect(view({ calibrating: "Calibrate cameras" })).toMatchObject({
       tone: "busy",
       label: "Calibrating",
-      detail: "Calibrate cameras is running. Teleop starts again when it ends.",
-      canStart: false,
-      canStop: false,
+      detail: "Calibrate cameras is running.",
+      canSwitchMotors: false,
     })
     // While Teleop is still stopping for it, the page shows that.
     expect(
@@ -136,11 +160,16 @@ describe("runView", () => {
   })
 
   it("is locked until the motors read off, and offline without the host", () => {
-    expect(view({ lockout: true })).toMatchObject({ tone: "bad", label: "Locked", canStart: false })
+    expect(view({ lockout: true })).toMatchObject({
+      tone: "bad",
+      label: "Locked",
+      canSwitchMotors: false,
+    })
     expect(view({ online: false, session: session() })).toMatchObject({
       tone: "bad",
       label: "Offline",
-      canStop: false,
+      motorsOn: false,
+      canSwitchMotors: false,
     })
   })
 })

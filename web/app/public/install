@@ -246,9 +246,10 @@ fi
 # Update button -- the way to take the fix -- is unreachable. It is started
 # after provisioning, whatever the outcome.
 
-# The service keeps Axol ready: it connects the robot and starts Teleop with
-# no browser open (`axol serve --keep-ready`). Pass the flag on ExecStart when
-# the installed release knows it. This script can be newer than the release it
+# The service keeps Axol connected with no browser open (`axol serve
+# --keep-ready`). It never turns the motors on: that is the Motors switch on
+# the Teleop page. Pass the flag on ExecStart when the installed release
+# knows it. This script can be newer than the release it
 # installs, and `axol serve` exits on a flag it does not know, which would
 # leave the service restarting forever.
 SERVE_ARGS=""

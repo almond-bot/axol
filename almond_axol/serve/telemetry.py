@@ -192,6 +192,18 @@ class TelemetryHub:
         with self._lock:
             self._subs.pop(queue, None)
 
+    def latest_motion(self, max_age_s: float) -> dict[str, list[float]]:
+        """Each motor's newest ``[position, velocity, torque]``, by ``arm:JOINT``.
+
+        Empty when the newest frame is older than ``max_age_s``: a reading
+        nobody refreshed says nothing about where the joint is now.
+        """
+        with self._lock:
+            latest = self._frames[-1] if self._frames else None
+        if latest is None or time.time() - latest["t"] > max_age_s:
+            return {}
+        return latest["m"]
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             latest = self._frames[-1] if self._frames else None

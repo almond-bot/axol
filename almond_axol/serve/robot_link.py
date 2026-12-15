@@ -120,6 +120,10 @@ STATE_ERROR = "error"
 # encoder faults, lost comm — is a fault an operation must not start over.
 _HEALTHY_MOTOR_STATUSES = {"OK", "DISABLED", None}
 
+# How old the newest telemetry frame may be for ``status()`` to report joint
+# positions from it. Frames arrive at ``SAMPLE_HZ``.
+_MOTION_FRESH_S = 2.0
+
 
 def motor_faults(
     motors: list[dict[str, Any]], *, connected: bool
@@ -809,14 +813,30 @@ class RobotLink:
             last_ping = self._last_ping
         motors: list[dict[str, Any]] = []
         joints = self._joints()
+        # Where each joint is: the newest telemetry frame, which the link's
+        # own sampling feeds while it is idle and the passive observers feed
+        # while a task owns the bus.
+        motion = self.hub.latest_motion(_MOTION_FRESH_S)
         for arm in self._arms:
+            # While a task owns the bus this link reads nothing itself, but
+            # the passive observer still decodes the task's own traffic. Its
+            # readings expire within seconds, so a motor that loses power
+            # mid-task stops being reported rather than keeping a stale one.
+            observed: dict[Joint, dict[str, Any]] = {}
+            if state == STATE_BUSY and arm.observer is not None:
+                try:
+                    observed = arm.observer.slow_snapshot()
+                except Exception as exc:  # noqa: BLE001 - a status poll must not fail
+                    _logger.debug("observer snapshot failed: %s", exc)
             for joint in joints:
-                h = arm.health.get(joint.name, {})
+                h = arm.health.get(joint.name) or observed.get(joint) or {}
                 # No health at all means nobody is reading this motor (a task
-                # owns the bus): unknown, reported as null rather than as a
-                # reachable/unreachable claim this link cannot make.
+                # owns the bus and sends it nothing): unknown, reported as
+                # null rather than as a reachable/unreachable claim this link
+                # cannot make.
                 reachable = h.get("reachable")
                 motor = arm.motors.get(joint)
+                live = motion.get(motor_key(arm.side, joint.name))
                 motors.append(
                     {
                         "arm": arm.side,
@@ -828,6 +848,8 @@ class RobotLink:
                         "status": h.get("status"),
                         "temperature": h.get("temperature"),
                         "voltage": h.get("voltage"),
+                        # Joint angle in radians, or None with no fresh reading.
+                        "position": float(live[0]) if live else None,
                     }
                 )
         reachable = sum(1 for m in motors if m["reachable"] is True)

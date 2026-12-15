@@ -14,7 +14,7 @@ The agent moves the robot without asking you first. On a robot with a lidar, it 
   - For Claude, an Anthropic API key. Create one at [console.anthropic.com](https://console.anthropic.com).
   - For an OpenAI model, an OpenAI API key. Create one at [platform.openai.com](https://platform.openai.com).
 - Use of the agent is billed to the key's account.
-- Open the Teleop page and wait for **Ready**. Turn on **Scene** under **Layers**. The agent sees what the scene's cameras see.
+- Open the Teleop page, turn on **Motors** and wait for **Ready**. Turn on **Scene** under **Layers**. The agent sees what the scene's cameras see.
 - To move the base, Axol on Jelly needs a lidar and a saved map, and the robot must be found on that map. To drive to places by name, the map needs waypoints. See [Navigation](/guides/navigation).
 
 ## Add your API keys
@@ -256,13 +256,13 @@ Press **New chat** to clear the chat and start again. The agent doesn't remember
 | **Add an Anthropic API key to start.** or **Add an OpenAI API key to start.** | Save a key for the model you chose. See [Add your API keys](#add-your-api-keys). |
 | **The API key was refused.** | Check the key in the Anthropic Console or on the OpenAI platform, then save it again. |
 | **This API key can't use the model you chose. Choose another model.** | Choose another model, or check that the key's OpenAI project can use that model. |
-| **Teleop isn't running.** | Open the status menu on the Teleop page and press **Start Teleop**. |
+| **Teleop isn't running.** | Turn on **Motors** on the Teleop page. |
 | **The robot can't reach Claude.** or **The robot can't reach OpenAI.** | Connect the robot to the internet, then send the message again. |
 | **Still waiting for Claude…** or **Still waiting for OpenAI…** | The model is slow to answer. Wait, or press **Stop** and send the message again. |
 | **No camera image yet.** | Turn on **Scene** under **Layers**, and wait for the cameras to connect. |
 | **The arm can't reach that, even moving the lift and base.** | Drive closer, or ask the agent to use the other arm. |
 | **That is out of reach from here: no short way there keeps clear of the scene, even moving the lift and base.** | Drive the robot closer to the object, or move the object closer to the robot. |
-| **The overhead camera stopped sending depth, so the 3D scene is out of date.** | Check that the overhead camera shows a live image in Teleop. If it doesn't, press **Stop Teleop**, then **Start Teleop**. Then give the task again. |
+| **The overhead camera stopped sending depth, so the 3D scene is out of date.** | Check that the overhead camera shows a live image in Teleop. If it doesn't, turn **Motors** off, then on. Then give the task again. |
 | **The 3D scene isn't up to date.** | Check that the cameras show a live image, and turn on **Scene** under **Layers**. |
 | **The robot lost its place on the map, so the 3D scene is out of date.** | On the **Navigate** tab, press **Find robot**. Then give the task again. |
 | **The 3D scene doesn't show the surface under that object yet.** | Wait a few seconds with the overhead camera on, then give the task again. |

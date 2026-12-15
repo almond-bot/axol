@@ -4,9 +4,9 @@
  * hands it to the workspace, and it owns what talks to the host: starting
  * and stopping Teleop, saving settings, updating and powering down.
  *
- * The robot computer starts Teleop by itself, so opening the page is all it
- * takes to drive. **Stop Teleop** is for powering down, and **Start** for
- * coming back or for a run in simulation.
+ * The robot computer keeps Axol connected and never turns the motors on by
+ * itself. The **Motors** switch turns them on and starts Teleop, and off
+ * again. The page works with the real Axol only.
  */
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Loader2 } from "lucide-react"
@@ -16,7 +16,6 @@ import { Input } from "@/components/ui/input"
 import { useToast } from "@/components/ui/toast"
 import { BatteryIndicator } from "@/components/jelly-status"
 import { SafetyControl } from "@/components/safety-control"
-import type { SimRobot } from "@/components/sim-robot-picker"
 import { StopArmsDialog, type StopArmsChoice } from "@/components/stop-arms-dialog"
 import { CalibrationTab, useCalibration } from "@/components/teleop/calibration"
 import { HealthMenu } from "@/components/teleop/health-menu"
@@ -37,7 +36,6 @@ import {
   fetchSettings,
   fetchUpdateStatus,
   hasScene,
-  parseAxolModel,
   parseGripper,
   parseJellyDesign,
   parseWristCamera,
@@ -57,6 +55,7 @@ import {
   type OpStatus,
   type RobotStatus,
   type ServerInfo,
+  type SessionInfo,
   type SettingsPatch,
   type SettingsSnapshot,
   type UpdateStatus,
@@ -66,8 +65,8 @@ import {
 const TeleopWorkspace = lazy(() => import("@/components/teleop/teleop-workspace"))
 
 const HOST_KEY = "axolServerHost"
-const SIM_KEY = "axolTeleopSim"
-const SIM_ROBOT_KEY = "axolSimRobot"
+/** What a simulated run a developer started on the host is restarted with. */
+const SIM_ARGS = ["sim", "kinematics.robot_model", "axol.gripper", "kinematics.jelly_design"]
 /** Missed status polls in a row before the page says it is offline. */
 const OFFLINE_AFTER = 3
 
@@ -88,17 +87,6 @@ function saveText(key: string, value: string) {
     else localStorage.removeItem(key)
   } catch {
     // A remembered choice is a convenience.
-  }
-}
-
-function loadSimRobot(): SimRobot | null {
-  try {
-    const raw = JSON.parse(loadText(SIM_ROBOT_KEY) || "null") as Partial<SimRobot> | null
-    const model = parseAxolModel(raw?.model)
-    if (!raw || !model) return null
-    return { model, gripper: parseGripper(raw.gripper), jelly: parseJellyDesign(raw.jelly) }
-  } catch {
-    return null
   }
 }
 
@@ -248,37 +236,33 @@ export default function TeleopPage() {
     }
   }
 
-  const [sim, setSim] = useState(() => loadText(SIM_KEY) === "1")
-  const [simRobotChoice, setSimRobotChoice] = useState<SimRobot | null>(loadSimRobot)
-  // The robot a sim run simulates: this browser's last pick, else this robot.
-  const simRobot: SimRobot = simRobotChoice ?? {
-    model: snapshot?.robotModel ?? "classic",
-    gripper: parseGripper(snapshot?.values["axol.gripper"]),
-    jelly: parseJellyDesign(snapshot?.values["jelly.design"]),
-  }
-
-  const launch = async (inSim: boolean) => {
+  // Teleop on the robot: the host connects the hardware first. `again` is
+  // the run being restarted, so a simulated one comes back as it was.
+  const launch = async (again: SessionInfo | null = null) => {
     const args: Record<string, FormValue> = {}
-    if (inSim) {
-      args.sim = true
-      args["kinematics.robot_model"] = simRobot.model
-      if (simRobot.model === "mobile") {
-        args["axol.gripper"] = simRobot.gripper
-        args["kinematics.jelly_design"] = simRobot.jelly
+    const inSim = String(again?.args?.sim) === "true"
+    if (inSim)
+      for (const key of SIM_ARGS) {
+        const value = again?.args?.[key]
+        if (value != null) args[key] = value as FormValue
       }
-    }
     const started = await startOperation("teleop", args, undefined, !inSim)
     setOp((current) => (current ? { ...current, running: true, session: started } : current))
   }
-  const start = () => act(() => launch(sim))
 
   const [stopChoiceOpen, setStopChoiceOpen] = useState(false)
-  const stop = () =>
-    act(async () => {
-      const stopped = await stopOperationOrAsk()
-      if ("needsChoice" in stopped) setStopChoiceOpen(true)
-      else setOp((current) => (current ? { ...current, session: stopped } : current))
-    })
+  const stop = async () => {
+    const stopped = await stopOperationOrAsk()
+    if ("needsChoice" in stopped) setStopChoiceOpen(true)
+    else setOp((current) => (current ? { ...current, session: stopped } : current))
+  }
+  // The switch stays where the operator put it until the host answers.
+  // Turning it on starts Teleop on the robot, turning it off stops the run.
+  const [pending, setPending] = useState<boolean | null>(null)
+  const setMotors = (on: boolean) => {
+    setPending(on)
+    void act(() => (on ? launch() : stop())).finally(() => setPending(null))
+  }
   // Stop the way the operator chose. Gravity comp leaves the motors holding,
   // waits for Teleop to end, then starts gravity compensation, so the arms
   // are never unpowered in between.
@@ -307,12 +291,11 @@ export default function TeleopPage() {
   // The arms hold their pose while Teleop restarts.
   const restart = () =>
     act(async () => {
-      const inSim = String(teleop?.args?.sim) === "true"
       if (teleop) {
         await stopOperation("hold")
         await waitUntilIdle(60_000)
       }
-      await launch(inSim)
+      await launch(teleop)
     })
 
   // Updating and powering down both need the host idle: park the arms first.
@@ -353,7 +336,7 @@ export default function TeleopPage() {
     teleopOnRobot: teleop !== null && String(teleop.args?.sim) !== "true",
     disabled: busy || op?.lockout === true || updating,
     stopTeleop: park,
-    startTeleop: () => launch(false),
+    startTeleop: () => launch(),
     onError: toast.error,
   })
 
@@ -422,8 +405,8 @@ export default function TeleopPage() {
       >
         <TeleopWorkspace
           session={teleop}
-          sim={teleop ? String(teleop.args?.sim) === "true" : sim}
-          simRobot={simRobot}
+          sim={teleop !== null && String(teleop.args?.sim) === "true"}
+          simRobot={hostRobot ?? { model: "classic", gripper: "parallel", jelly: "v1" }}
           hostRobot={hostRobot}
           video={video}
           jellyStatus={jelly}
@@ -435,19 +418,9 @@ export default function TeleopPage() {
             <RunMenu
               view={view}
               busy={busy}
-              sim={sim}
-              onSimChange={(next) => {
-                setSim(next)
-                saveText(SIM_KEY, next ? "1" : "")
-              }}
-              simRobot={simRobot}
-              onSimRobotChange={(next) => {
-                setSimRobotChoice(next)
-                saveText(SIM_ROBOT_KEY, JSON.stringify(next))
-              }}
+              pending={pending}
               locked={op?.lockout === true}
-              onStart={start}
-              onStop={stop}
+              onMotors={setMotors}
               onRecheck={recheck}
             />
           }

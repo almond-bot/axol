@@ -110,13 +110,13 @@ PATH_POINTS = 400
 MAX_TARGETS = 50
 
 NO_MAP = "Pick a saved map to drive to goals."
-NO_SESSION = "Start Teleop to drive to a goal."
+NO_SESSION = "Turn on Motors to drive to a goal."
 NOT_ON_MAP = (
     "The robot isn't on the map yet. Press Find robot or Set position, or drive "
     "it to a mapped area."
 )
 # Why a tour of the map didn't start. The panel adds what to do instead.
-TOUR_NO_SESSION = "Start Teleop so the robot can drive."
+TOUR_NO_SESSION = "Turn on Motors so the robot can drive."
 TOUR_NOT_ON_MAP = "The robot isn't on the map yet."
 TOUR_NOT_FOUND = "The robot wasn't found on the map."
 TOUR_NOT_UPDATING = "Press Update map to tour the map."

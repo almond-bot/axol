@@ -1,7 +1,7 @@
 /**
  * The robot's health on Teleop's toolbar: one line (Motors OK, 2 faults)
- * with the hottest motor's temperature, and a popover with every arm motor,
- * Jelly's wheels and lift, and the battery.
+ * with the hottest motor's temperature, and a popover with every arm joint's
+ * angle and temperature, Jelly's wheels and lift, and the battery.
  */
 import { useState } from "react"
 import { Activity, TriangleAlert } from "lucide-react"
@@ -9,21 +9,23 @@ import { OverlayPopover } from "@/components/teleop/overlay"
 import { liftSummaryText, wheelName, batteryText, formatHours } from "@/lib/jelly-view"
 import { statusText } from "@/lib/motor-status"
 import {
-  armMotors,
+  angleText,
+  armRows,
   healthSummary,
   jointLabel,
   motorTone,
+  supplyVoltage,
   type HealthTone,
   type MotorReading,
 } from "@/lib/robot-health"
-import type { JellyBattery, JellyStatus, RobotStatus } from "@/lib/supervisor"
+import type { JellyBattery, JellyStatus, MotorHealth, RobotStatus } from "@/lib/supervisor"
 import { cn } from "@/lib/utils"
 
 const TEXT: Record<HealthTone, string> = {
-  ok: "text-emerald-300",
+  ok: "text-white/75",
   warn: "text-amber-300",
   bad: "text-red-300",
-  unknown: "text-white/45",
+  unknown: "text-white/35",
 }
 
 const BUTTON: Record<HealthTone, string> = {
@@ -33,30 +35,52 @@ const BUTTON: Record<HealthTone, string> = {
   unknown: "text-white/55",
 }
 
+const NUMBER = "text-right font-mono tabular-nums"
+
 const temp = (c: number | null) => (c == null ? "–" : `${Math.round(c)} °C`)
 
-/** One motor's row: name, temperature, state. */
-function MotorRow({ name, motor }: { name: string; motor: MotorReading }) {
-  const tone = motorTone(motor)
-  const state =
-    motor.reachable === false ? statusText("UNREACHABLE") : statusText(motor.status ?? null)
+/** What is wrong with a motor in a word or two, or null when it works. */
+function faultText(motor: MotorReading): { short: string; full: string } | null {
+  if (motor.reachable === false) return statusText("UNREACHABLE")
+  if (motor.status != null && motor.status !== "OK" && motor.status !== "DISABLED")
+    return statusText(motor.status)
+  return null
+}
+
+/** Sets the second arm's columns a little apart from the first arm's. */
+const lead = (index: number) => (index > 0 ? "pl-4" : "")
+
+/** One joint on one arm: its angle and temperature, or what is wrong with it. */
+function JointCells({ motor, index }: { motor: MotorHealth | null; index: number }) {
+  if (!motor) return <span className="col-span-2" />
+  const fault = faultText(motor)
+  if (fault)
+    return (
+      <span title={fault.full} className={cn("col-span-2 text-right", lead(index), TEXT.bad)}>
+        {fault.short}
+      </span>
+    )
+  return (
+    <>
+      <span className={cn(NUMBER, lead(index), "text-white/75")}>{angleText(motor.position)}</span>
+      <span className={cn(NUMBER, TEXT[motorTone(motor)])}>{temp(motor.temperature)}</span>
+    </>
+  )
+}
+
+/** A wheel's row: name, then its temperature or what is wrong with it. */
+function WheelRow({ name, motor }: { name: string; motor: MotorReading }) {
+  const fault = faultText(motor)
   return (
     <div className="contents">
       <span className="text-white/55">{name}</span>
-      <span
-        className={cn(
-          "text-right font-mono tabular-nums",
-          tone === "ok" || tone === "unknown" ? "text-white/75" : TEXT[tone]
-        )}
-      >
-        {temp(motor.temperature)}
-      </span>
-      <span
-        title={state.full}
-        className={cn("text-right", tone === "bad" ? TEXT.bad : "text-white/55")}
-      >
-        {state.short}
-      </span>
+      {fault ? (
+        <span title={fault.full} className={cn("text-right", TEXT.bad)}>
+          {fault.short}
+        </span>
+      ) : (
+        <span className={cn(NUMBER, TEXT[motorTone(motor)])}>{temp(motor.temperature)}</span>
+      )}
     </div>
   )
 }
@@ -67,6 +91,61 @@ function Section({ title, children }: { title: string; children: React.ReactNode
       <span className="text-[11px] font-medium tracking-wide text-white/40 uppercase">{title}</span>
       {children}
     </section>
+  )
+}
+
+const HEAD = "text-right text-[11px] text-white/40"
+
+/** Every arm joint, left and right side by side. */
+function ArmsTable({ robot }: { robot: RobotStatus | null }) {
+  const rows = armRows(robot)
+  const sides = (["left", "right"] as const).filter((side) => rows.some((row) => row[side]))
+  const volts = sides.map((side) => supplyVoltage(rows.map((row) => row[side])))
+  return (
+    <Section title="Arms">
+      <div
+        data-testid="arms-table"
+        className={cn(
+          "grid items-baseline gap-x-3 gap-y-1",
+          sides.length === 2 ? "grid-cols-[1fr_repeat(4,auto)]" : "grid-cols-[1fr_repeat(2,auto)]"
+        )}
+      >
+        <span />
+        {sides.map((side, index) => (
+          <span key={side} className={cn("col-span-2 text-right text-white/55", lead(index))}>
+            {jointLabel(side)}
+          </span>
+        ))}
+        <span className="text-[11px] text-white/40">Joint</span>
+        {sides.map((side, index) => (
+          <span key={side} className="contents">
+            <span className={cn(HEAD, lead(index))}>Angle</span>
+            <span className={HEAD}>Temp</span>
+          </span>
+        ))}
+        {rows.map((row) => (
+          <div key={row.joint} className="contents">
+            <span className="text-white/55">{jointLabel(row.joint)}</span>
+            {sides.map((side, index) => (
+              <JointCells key={side} motor={row[side]} index={index} />
+            ))}
+          </div>
+        ))}
+        {volts.some((v) => v != null) && (
+          <div className="contents">
+            <span className="text-white/55">Supply</span>
+            {volts.map((v, index) => (
+              <span
+                key={sides[index]}
+                className={cn(NUMBER, "col-span-2 text-white/75", lead(index))}
+              >
+                {v == null ? "–" : `${v.toFixed(1)} V`}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    </Section>
   )
 }
 
@@ -82,7 +161,7 @@ export function HealthMenu({
 }) {
   const [open, setOpen] = useState(false)
   const summary = healthSummary(robot, jelly)
-  const arms = armMotors(robot)
+  const hasReading = (robot?.motors ?? []).some((m) => motorTone(m) !== "unknown")
   const wheels =
     jelly && (jelly.wheels.state === "connected" || jelly.wheels.state === "busy")
       ? jelly.wheels
@@ -103,9 +182,9 @@ export function HealthMenu({
       }
       icon={summary.tone === "bad" ? <TriangleAlert /> : <Activity />}
       align="right"
-      title="Motor temperatures and faults"
+      title="Joint angles, motor temperatures and faults"
       buttonClassName={BUTTON[summary.tone]}
-      panelClassName="w-[min(20rem,calc(100vw-2rem))]"
+      panelClassName="w-[min(23rem,calc(100vw-2rem))]"
       open={open}
       onOpenChange={setOpen}
     >
@@ -119,26 +198,18 @@ export function HealthMenu({
           ))}
         </ul>
       )}
-      {!arms.some(({ motors }) => motors.some((m) => motorTone(m) !== "unknown")) ? (
+      {hasReading ? (
+        <ArmsTable robot={robot} />
+      ) : (
         <p data-testid="no-motor-data" className="text-white/55">
           No reading from the arm motors. They show here once Axol is connected.
         </p>
-      ) : (
-        arms.map(({ side, motors }) => (
-          <Section key={side} title={`${jointLabel(side)} arm`}>
-            <div className="grid grid-cols-[1fr_auto_auto] gap-x-4 gap-y-1">
-              {motors.map((m) => (
-                <MotorRow key={m.joint} name={jointLabel(m.joint)} motor={m} />
-              ))}
-            </div>
-          </Section>
-        ))
       )}
       {wheels && wheels.motors.length > 0 && (
         <Section title="Jelly wheels">
-          <div className="grid grid-cols-[1fr_auto_auto] gap-x-4 gap-y-1">
+          <div className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1">
             {wheels.motors.map((m) => (
-              <MotorRow key={m.id} name={jointLabel(wheelName(m))} motor={m} />
+              <WheelRow key={m.id} name={jointLabel(wheelName(m))} motor={m} />
             ))}
           </div>
         </Section>
@@ -152,17 +223,13 @@ export function HealthMenu({
         <Section title="Battery">
           <div className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1">
             <span className="text-white/55">Charge</span>
-            <span className="text-right font-mono text-white/75 tabular-nums">
-              {batteryText(battery)}
-            </span>
+            <span className={cn(NUMBER, "text-white/75")}>{batteryText(battery)}</span>
             <span className="text-white/55">Voltage</span>
-            <span className="text-right font-mono text-white/75 tabular-nums">
-              {battery.voltage.toFixed(1)} V
-            </span>
+            <span className={cn(NUMBER, "text-white/75")}>{battery.voltage.toFixed(1)} V</span>
             {battery.hoursLeft != null && !battery.charging && (
               <>
                 <span className="text-white/55">Time left</span>
-                <span className="text-right font-mono text-white/75 tabular-nums">
+                <span className={cn(NUMBER, "text-white/75")}>
                   {formatHours(battery.hoursLeft)}
                 </span>
               </>

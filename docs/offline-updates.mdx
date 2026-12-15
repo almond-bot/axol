@@ -25,7 +25,7 @@ The `linux-aarch64` bundle is for the Jetson Host Computers that Axol supports.
    scp axol-offline-v0.2.47-linux-aarch64.tar user@<host-ip>:
    ```
 
-3. On the [Teleop page](/guides/control-panel#stop-teleop), press **Stop Teleop** and choose **Go to rest**. The install restarts the service.
+3. On the [Teleop page](/guides/control-panel#motors), turn off **Motors**. If the page asks what the arms should do, choose **Go to rest**. The install restarts the service.
 4. On the Host Computer, extract the bundle and run its installer:
 
    ```bash
@@ -33,7 +33,7 @@ The `linux-aarch64` bundle is for the Jetson Host Computers that Axol supports.
    sudo ./axol-offline-v0.2.47-linux-aarch64/install
    ```
 
-The installer checks every file, installs the release and its software from the bundle, then restarts the `axol` service. Teleop starts again by itself. You can delete the `.tar` file and the extracted folder afterwards.
+The installer checks every file, installs the release and its software from the bundle, then restarts the `axol` service. Turn on **Motors** on the Teleop page to drive. You can delete the `.tar` file and the extracted folder afterwards.
 
 The **Update** button on the Teleop page checks GitHub for releases, so it doesn't appear on a Host Computer without internet access. Install each release from its bundle instead.
 

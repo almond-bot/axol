@@ -63,10 +63,43 @@ describe("HealthMenu", () => {
     })
     expect(label()).toBe("Motors OK47 °C")
     await open()
-    expect(container.textContent).toContain("Left arm")
-    expect(container.textContent).toContain("Right arm")
+    expect(container.textContent).toContain("Left")
+    expect(container.textContent).toContain("Right")
     expect(container.textContent).toContain("38 °C")
     expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it("shows each joint's angle and temperature while Teleop runs", async () => {
+    // A run owns the bus: nobody pings the motors, and they still report.
+    await render({
+      robot: robot([
+        motor({ joint: "SHOULDER_1", position: Math.PI / 2, temperature: 41, voltage: 26.4 }),
+        motor({ arm: "right", joint: "SHOULDER_1", position: -0.349, temperature: 39 }),
+      ]),
+    })
+    await open()
+    const table = container.querySelector('[data-testid="arms-table"]')!
+    expect(table.textContent).toContain("Shoulder 1")
+    expect(table.textContent).toContain("90°")
+    expect(table.textContent).toContain("-20°")
+    expect(table.textContent).toContain("41 °C")
+    expect(table.textContent).toContain("26.4 V")
+    // A working motor needs no state word next to it.
+    expect(table.textContent).not.toContain("OK")
+    expect(table.textContent).not.toContain("Off")
+  })
+
+  it("says what is wrong in the joint's own row", async () => {
+    await render({
+      robot: robot([
+        motor({ joint: "ELBOW", reachable: false, status: null, temperature: null }),
+        motor({ arm: "right", joint: "ELBOW", position: 1 }),
+      ]),
+    })
+    await open()
+    const table = container.querySelector('[data-testid="arms-table"]')!
+    expect(table.textContent).toContain("No reply")
+    expect(table.textContent).toContain("57°")
   })
 
   it("lists each fault first", async () => {

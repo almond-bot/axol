@@ -194,6 +194,8 @@ const click = async (name: string) => {
   await act(async () => button(name)!.click())
   await settle()
 }
+const toggle = (name: string) =>
+  document.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${name}"]`)!
 
 describe("TeleopPage", () => {
   it("hands the running Teleop and the robot's setup to the workspace", async () => {
@@ -228,7 +230,6 @@ describe("TeleopPage", () => {
       policy: null,
       keepReady: {
         enabled: true,
-        paused: false,
         state: "waiting",
         message: "Axol isn't answering. Turn on its power.",
       },
@@ -239,54 +240,50 @@ describe("TeleopPage", () => {
     expect(button("Waiting")).toBeDefined()
   })
 
-  it("starts Teleop on the robot, asking the host to connect the hardware", async () => {
-    api.op = { running: false, session: null, policy: null }
+  it("has the motors off until the Motors switch turns them on", async () => {
+    api.op = {
+      running: false,
+      session: null,
+      policy: null,
+      keepReady: { enabled: true, state: "ready", message: null },
+    }
     await render()
-    await click("Stopped")
-    await click("Start Teleop")
+    // The robot computer connected Axol. Nothing has started.
+    expect(api.startArgs).toEqual([])
+    expect(button("Connected")).toBeDefined()
+    expect(workspace.props!.idleHint).toBe("Turn on Motors to drive Axol.")
+    expect(toggle("Motors").getAttribute("aria-checked")).toBe("false")
+
+    await act(async () => toggle("Motors").click())
     expect(api.startArgs).toEqual([["teleop", {}, undefined, true]])
   })
 
-  it("starts in simulation with the robot it simulates, and no hardware", async () => {
+  it("offers no simulation: the page works with the real Axol only", async () => {
     api.op = { running: false, session: null, policy: null }
     await render()
     await click("Stopped")
-    await act(async () =>
-      document.querySelector<HTMLButtonElement>('[aria-label="Simulation"]')!.click()
-    )
-    await click("Start in simulation")
-    expect(api.startArgs).toEqual([
-      [
-        "teleop",
-        {
-          sim: true,
-          "kinematics.robot_model": "mobile",
-          "axol.gripper": "parcel",
-          "kinematics.jelly_design": "v2",
-        },
-        undefined,
-        false,
-      ],
-    ])
-    expect(localStorage.getItem("axolTeleopSim")).toBe("1")
+    expect(document.querySelector('[aria-label="Simulation"]')).toBeNull()
+    expect(document.body.textContent).not.toContain("Simulation")
+    expect(workspace.props!.sim).toBe(false)
   })
 
-  it("asks what the arms do before it stops", async () => {
+  it("asks what the arms do before the motors turn off", async () => {
     await render()
     await act(async () => (workspace.props!.onSolverReady as (r: boolean) => void)(true))
-    await click("Ready")
-    await click("Stop Teleop")
+    expect(toggle("Motors").getAttribute("aria-checked")).toBe("true")
+    await act(async () => toggle("Motors").click())
     expect(api.calls).toEqual(["stop:ask"])
     expect(document.body.textContent).toContain("The arms are not at rest")
-    await click("Hold position")
-    expect(api.calls).toEqual(["stop:ask", "stop:hold"])
+    // Every choice leaves the arms parked or in gravity compensation.
+    expect(document.body.textContent).not.toContain("Hold position")
+    await click("Go to rest")
+    expect(api.calls).toEqual(["stop:ask", "stop:rest"])
   })
 
   it("goes to gravity comp by holding, then starting it once Teleop has ended", async () => {
     await render()
     await act(async () => (workspace.props!.onSolverReady as (r: boolean) => void)(true))
-    await click("Ready")
-    await click("Stop Teleop")
+    await act(async () => toggle("Motors").click())
     await click("Gravity comp")
     await settle(600)
     expect(api.calls).toEqual(["stop:ask", "stop:hold", "start:gravity-comp"])

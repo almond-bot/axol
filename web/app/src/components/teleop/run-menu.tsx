@@ -1,14 +1,13 @@
 /**
- * The run, first on Teleop's toolbar: one word for where Teleop is (Ready,
- * Starting, Waiting, Stopped), and a popover to start and stop it. The robot
- * computer starts Teleop by itself, so **Stop** is for powering down and
- * **Start** for coming back.
+ * The run, first on Teleop's toolbar. The **Motors** switch turns the robot's
+ * motors on and starts Teleop, and off again. Next to it, one word says where
+ * Teleop is (Ready, Starting, Waiting, Connected), with a menu that explains
+ * it.
  */
 import { useState } from "react"
-import { Loader2, Play, RefreshCw, Square } from "lucide-react"
+import { Loader2, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
-import { SimRobotPicker, type SimRobot } from "@/components/sim-robot-picker"
 import { OverlayPopover } from "@/components/teleop/overlay"
 import type { RunTone, RunView } from "@/lib/run-view"
 import { cn } from "@/lib/utils"
@@ -24,83 +23,69 @@ const DOT: Record<RunTone, string> = {
 export function RunMenu({
   view,
   busy,
-  sim,
-  onSimChange,
-  simRobot,
-  onSimRobotChange,
+  pending,
   locked,
-  onStart,
-  onStop,
+  onMotors,
   onRecheck,
 }: {
   view: RunView
   /** A start or stop the page sent is on its way. */
   busy: boolean
-  /** The next Start runs in simulation. */
-  sim: boolean
-  onSimChange: (sim: boolean) => void
-  simRobot: SimRobot
-  onSimRobotChange: (robot: SimRobot) => void
+  /** Where the operator just put the switch, until the host answers. */
+  pending: boolean | null
   /** The robot is locked until the motors read off. */
   locked: boolean
-  onStart: () => void
-  onStop: () => void
+  onMotors: (on: boolean) => void
   onRecheck: () => void
 }) {
   const [open, setOpen] = useState(false)
   const working = busy || view.tone === "busy"
+  const motorsOn = pending ?? view.motorsOn
   return (
-    <OverlayPopover
-      label={view.label}
-      icon={
-        working ? (
-          <Loader2 className="animate-spin" />
-        ) : (
-          <span aria-hidden className={cn("size-2 shrink-0 rounded-full", DOT[view.tone])} />
-        )
-      }
-      title="Start or stop Teleop"
-      open={open}
-      onOpenChange={setOpen}
-    >
-      <div className="flex flex-col gap-1">
-        <span className="text-sm font-medium text-white/90">Teleop</span>
-        <p data-testid="run-detail" className="leading-relaxed text-white/60">
-          {view.detail ??
-            "Axol is ready. The arms hold their pose until you move them. The lift and base move only while you hold their controls."}
-        </p>
-      </div>
+    <>
+      <label
+        title={motorsOn ? "Turn the motors off" : "Turn the motors on"}
+        className={cn(
+          "flex h-8 items-center gap-2 rounded-md border bg-black/65 pr-1.5 pl-2.5 text-xs backdrop-blur transition-colors",
+          motorsOn ? "border-[#eff483]/50 text-[#eff483]" : "border-white/15 text-white/80"
+        )}
+      >
+        Motors
+        <Switch
+          aria-label="Motors"
+          checked={motorsOn}
+          disabled={busy || !view.canSwitchMotors}
+          onChange={onMotors}
+        />
+      </label>
 
-      {view.canStop && (
-        <Button variant="destructive" size="sm" disabled={busy} onClick={onStop}>
-          {busy ? <Loader2 className="animate-spin" /> : <Square />} Stop Teleop
-        </Button>
-      )}
+      <OverlayPopover
+        label={view.label}
+        icon={
+          working ? (
+            <Loader2 className="animate-spin" />
+          ) : (
+            <span aria-hidden className={cn("size-2 shrink-0 rounded-full", DOT[view.tone])} />
+          )
+        }
+        title="Teleop status"
+        open={open}
+        onOpenChange={setOpen}
+      >
+        <div className="flex flex-col gap-1">
+          <span className="text-sm font-medium text-white/90">Teleop</span>
+          <p data-testid="run-detail" className="leading-relaxed text-white/60">
+            {view.detail ??
+              "Axol is ready. The arms hold their pose until you move them. The lift and base move only while you hold their controls."}
+          </p>
+        </div>
 
-      {locked && (
-        <Button variant="outline" size="sm" disabled={busy} onClick={onRecheck}>
-          {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />} Check motors again
-        </Button>
-      )}
-
-      {view.canStart && (
-        <>
-          <Button size="sm" disabled={busy} onClick={onStart}>
-            {busy ? <Loader2 className="animate-spin" /> : <Play />}{" "}
-            {sim ? "Start in simulation" : "Start Teleop"}
+        {locked && (
+          <Button variant="outline" size="sm" disabled={busy} onClick={onRecheck}>
+            {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />} Check motors again
           </Button>
-          <label className="flex items-center justify-between gap-3 border-t border-white/10 pt-3 text-white/60">
-            <span>
-              Simulation
-              <span className="block text-[11px] text-white/40">
-                Try Teleop without moving the robot.
-              </span>
-            </span>
-            <Switch aria-label="Simulation" checked={sim} onChange={onSimChange} />
-          </label>
-          {sim && <SimRobotPicker value={simRobot} onChange={onSimRobotChange} />}
-        </>
-      )}
-    </OverlayPopover>
+        )}
+      </OverlayPopover>
+    </>
   )
 }

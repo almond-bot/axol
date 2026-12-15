@@ -10,7 +10,7 @@ From the page an operator:
 - sees the state of every motor and the battery,
 - changes the robot's settings, runs the calibrations, updates the software, and restarts or shuts down the robot computer.
 
-The robot computer keeps Teleop running by itself (`axol serve --keep-ready`, on by default as the installed service), so the page opens on a robot that is ready to move. There is no headset app.
+The robot computer keeps Axol and Jelly connected by itself (`axol serve --keep-ready`, on by default as the installed service) and never turns the motors on. The page's **Motors** switch turns them on and starts Teleop. There is no headset app.
 
 > Docs: [docs.almond.bot/guides/control-panel](https://docs.almond.bot/guides/control-panel). The FastAPI backend the page talks to lives in `almond_axol/serve/`.
 
@@ -33,7 +33,7 @@ web/
 
 | Toolbar item | File                                                       | What it shows                                                                           |
 | ------------ | ---------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Run status   | `components/teleop/run-menu.tsx`, `lib/run-view.ts`        | Ready, Starting, Waiting, Stopped. Start and stop Teleop, simulation.                   |
+| Run status   | `components/teleop/run-menu.tsx`, `lib/run-view.ts`        | The **Motors** switch and the status: Ready, Starting, Waiting, Motors off.             |
 | Motor health | `components/teleop/health-menu.tsx`, `lib/robot-health.ts` | Faults, every motor's temperature, Jelly's wheels and lift, the battery.                |
 | Settings     | `components/teleop/teleop-settings.tsx`                    | Session, Robot, Cameras, Calibration and System tabs.                                   |
 | Calibration  | `components/teleop/calibration.tsx`, `lib/calibration.ts`  | Runs the host's calibration commands. Teleop stops for a run and starts again after it. |
@@ -47,7 +47,7 @@ npm install
 npm run dev --workspace=app
 ```
 
-Open the printed URL. A page that `axol serve` did not serve asks for the robot computer's address. To work without a robot, run `uv run axol serve` and start Teleop with **Simulation** on.
+Open the printed URL. A page that `axol serve` did not serve asks for the robot computer's address. To work without a robot, run `uv run axol serve` and start a simulated Teleop through its API: `POST /api/op/start` with `{"op": "teleop", "args": {"sim": true}}`. The page has no simulation control.
 
 ## Build
 

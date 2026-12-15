@@ -506,6 +506,8 @@ export interface MotorHealth {
   status: string | null
   temperature: number | null
   voltage: number | null
+  /** Joint angle in radians, or null with no fresh reading (older hosts omit it). */
+  position?: number | null
 }
 
 /** A motor an operation must not drive through: unreachable or errored. */
@@ -1385,16 +1387,14 @@ export interface PolicyState {
 }
 
 /**
- * How the robot computer keeps Teleop running by itself, so the robot is
- * ready to move whenever the page opens.
+ * How the robot computer keeps Axol and Jelly connected with no page open.
+ * It never turns the motors on: that is the page's Motors switch.
  */
 export interface KeepReadyStatus {
-  /** The robot computer starts Teleop by itself (the installed service does). */
+  /** The robot computer connects the robot by itself (the installed service does). */
   enabled: boolean
-  /** The operator pressed Stop: it waits for Start. */
-  paused: boolean
-  state: "off" | "paused" | "waiting" | "starting" | "ready"
-  /** Why Teleop isn't running yet, for the operator. */
+  state: "off" | "waiting" | "connecting" | "ready"
+  /** Why the robot isn't connected yet, for the operator. */
   message: string | null
 }
 
@@ -1408,7 +1408,7 @@ export interface OpStatus {
    *  own probe afterwards could not prove them torque-free either, so it
    *  keeps the robot reserved (older hosts omit this). */
   lockout?: boolean
-  /** Absent on a host that leaves starting Teleop to the page. */
+  /** Absent on a host that predates it. */
   keepReady?: KeepReadyStatus
 }
 
@@ -1418,8 +1418,7 @@ export async function fetchOpStatus(): Promise<OpStatus> {
 
 /**
  * Start an operation. With `prepare`, the robot computer first connects the
- * hardware the run needs (the arms, Jelly's wheels and lift), as it does
- * when it starts Teleop by itself.
+ * hardware the run needs (the arms, Jelly's wheels and lift).
  */
 export async function startOperation(
   op: OperationId,

@@ -95,7 +95,7 @@ Some Jelly builds include a safety board. On those, you can also cut power from 
     Plug the **XT90** power lead and the **USB-C** control cable into the back of Axol. Then fit the cameras with the [Axol Cameras](/hardware-setup/cameras) guide. You connected the camera cables to the computer when you mounted it.
   </Step>
   <Step title="Drive">
-    Open the [Teleop page](/guides/control-panel#drive-axol). Drive the base on the **Drive** tab and the lift on the **Lift** tab, or use the keyboard or a game controller.
+    Open the [Teleop page](/guides/control-panel#drive-axol) and turn on **Motors**. Drive the base on the **Drive** tab and the lift on the **Lift** tab, or use the keyboard or a game controller.
   </Step>
 </Steps>
 
@@ -159,14 +159,14 @@ Axol pairs its packs by itself. A few minutes after it starts on Jelly with no p
   <Step title="Get ready">
     Switch Jelly on and unplug the charger. Close the LiTime app on your phone, because a pack accepts one connection at a time.
   </Step>
-  <Step title="Stop Teleop and the service">
-    Press **Stop Teleop** on the Teleop page. Then, on the Host Computer, run `sudo systemctl stop axol`.
+  <Step title="Turn off Motors and stop the service">
+    Turn off **Motors** on the Teleop page. Then, on the Host Computer, run `sudo systemctl stop axol`.
   </Step>
   <Step title="Find and pair the packs">
     Run `axol battery.find --pair`. The test takes about a minute. If no pack follows the load, the command marks the packs closest to Axol as `probably this robot` and prints the `battery.pair` command for them.
   </Step>
   <Step title="Start the service">
-    Run `sudo systemctl start axol`. Teleop starts again by itself.
+    Run `sudo systemctl start axol`. Turn on **Motors** on the Teleop page to drive.
   </Step>
 </Steps>
 

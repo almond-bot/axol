@@ -1,16 +1,16 @@
 ---
 title: "Teleop"
-description: "Drive Axol live from the Teleop page, on the robot or in simulation, and test the Mantis grippers."
+description: "Drive Axol live from the Teleop page, try it in simulation from a terminal, and test the Mantis grippers."
 ---
 
-Teleop drives Axol live. Drive it from the [Teleop page](/guides/control-panel) with the mouse, the on-screen buttons, the keyboard or a game controller. You can drive the real robot or a simulated one.
+Teleop drives Axol live. Drive it from the [Teleop page](/guides/control-panel) with the mouse, the on-screen buttons, the keyboard or a game controller. The page drives the real robot. For simulation, run [`axol teleop --sim`](/cli/teleop) from a terminal.
 
 With **Mantis**, `axol teleop --mantis` drives only the two grippers from the rig triggers.
 
 ## Before you start
 
 - Install Axol with the [one-command install](/installation) on the Host Computer. For simulation, a [development install](/advanced/development-install) is enough.
-- Power on Axol. The Host Computer finds the CAN adapters, connects Axol and starts Teleop by itself.
+- Power on Axol. The Host Computer finds the CAN adapters and connects Axol by itself. The motors stay off until you turn on **Motors**.
 - For Mantis, finish the [hardware setup](/mantis/hardware). Tracking is not used here, so you don't need [Mantis Tracking](/mantis/tracking) yet.
 
 ## Run it
@@ -22,20 +22,18 @@ With **Mantis**, `axol teleop --mantis` drives only the two grippers from the ri
         On a computer on the same network, open `https://<host-ip>:8001`. See [Open the page](/guides/control-panel#open-the-page).
       </Step>
 
-      <Step title="Wait for Ready">
-        The status at the top left shows **Starting**, then **Ready**. If it shows **Waiting** or **Stopped**, open the status menu. See [Start and stop Teleop](/guides/control-panel#start-and-stop-teleop).
+      <Step title="Assign cameras (optional)">
+        To see the camera feeds and build the [3D scene](#the-3d-scene), choose which camera sits where before you turn on **Motors**. See [Cameras](/guides/control-panel#cameras).
       </Step>
 
-      <Step title="Assign cameras (optional)">
-        To see the camera feeds and build the [3D scene](#the-3d-scene), choose which camera sits where. See [Cameras](/guides/control-panel#cameras).
+      <Step title="Turn on Motors">
+        Turn on **Motors** at the top left. The status next to it shows **Starting**, then **Ready**. If it shows **Waiting**, open the status menu to see what the Host Computer waits for. See [Start and stop Teleop](/guides/control-panel#start-and-stop-teleop).
       </Step>
 
       <Step title="Drive">
         The arms hold their pose when Teleop starts. Plan a move, jog a gripper, or drive Jelly from the control tabs. See [Drive Axol](/guides/control-panel#drive-axol).
       </Step>
     </Steps>
-
-    To drive a simulated Axol, press **Stop Teleop**, turn on **Simulation** in the status menu, then press **Start in simulation**. See [Simulation](/guides/control-panel#simulation).
 
     **From a terminal**, on a development install:
 
@@ -44,7 +42,7 @@ With **Mantis**, `axol teleop --mantis` drives only the two grippers from the ri
     axol teleop --sim
     ```
 
-    The Teleop page doesn't drive a run started from a terminal. That run takes arm poses from [VR controllers](#vr-controller-input). To drive from the page, start the server with [`axol serve`](/cli/serve) and press **Start Teleop**.
+    The Teleop page doesn't drive a run started from a terminal. That run takes arm poses from [VR controllers](#vr-controller-input). To drive from the page, start the server with [`axol serve`](/cli/serve) and turn on **Motors**.
 
     `--sim` opens a visualizer at [http://localhost:8002](http://localhost:8002). `axol jog` runs `axol teleop` with the same flags.
 
@@ -55,8 +53,8 @@ With **Mantis**, `axol teleop --mantis` drives only the two grippers from the ri
     Mantis Teleop drives the two grippers from the rig triggers. It uses no tracking and no cameras. Use it to check the hub wiring, the left and right mapping, and the grippers. To record tracked Mantis data, use [data collection](/operations/data-collection).
 
     <Steps>
-      <Step title="Stop Teleop on Axol">
-        If Axol is also connected to this Host Computer, press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop).
+      <Step title="Turn off Motors on Axol">
+        If Axol is also connected to this Host Computer, turn off **Motors** on the [Teleop page](/guides/control-panel#motors).
       </Step>
 
       <Step title="Start Mantis Teleop">
@@ -135,6 +133,8 @@ When a depth camera can't give depth, it still streams video. The **Scene** line
 | Neural depth needs the GStreamer camera pipeline. | Run [`axol gst.install`](/cli/gst-install) and `axol gst.build-zed`, then restart Teleop. |
 | This camera sent no depth. | Restart Teleop. |
 
+To restart Teleop from the page, turn **Motors** off, then on.
+
 ### When a camera stops
 
 A camera can stop sending images while Teleop runs. On a Jetson this happens when its camera service restarts. Axol closes the camera, waits a few seconds and opens it again, and keeps trying until it works. You don't need to restart Teleop.
@@ -146,7 +146,7 @@ While a camera reconnects, its panel on the Teleop page shows **Reconnecting…*
 | This camera stopped sending images. Reconnecting. | Axol is opening the camera again. This usually takes under 15 seconds. |
 | Restarting the cameras. | Axol could not get the camera back and is restarting all cameras. The video comes back by itself. |
 | No new images from this camera. | The camera sent nothing new for 5 seconds. Axol reconnects it if it stays quiet. |
-| This camera can't reconnect. Stop and start the operation. | Press **Stop Teleop**, then **Start Teleop**. |
+| This camera can't reconnect. Stop and start the operation. | Turn **Motors** off, then on. |
 
 ## Safety behavior
 
@@ -182,7 +182,7 @@ A drive to a goal keeps going only while the Teleop page is open. Touching any d
 
 ### Stopping
 
-When you press **Stop Teleop** on the Teleop page or `Ctrl+C` in the terminal, the arms return to the rest pose. With **Park to zero on stop** on (`--teleop.park_to_zero`, the default), they then move to zero and hang straight down, holding their grasp. Only then do the motors turn off, so the arms don't drop.
+When you turn off **Motors** on the Teleop page or press `Ctrl+C` in the terminal, the arms return to the rest pose. With **Park to zero on stop** on (`--teleop.park_to_zero`, the default), they then move to zero and hang straight down, holding their grasp. Only then do the motors turn off, so the arms don't drop.
 
 - Each move is guarded like a return to rest. The move to rest can take up to 6 s and the move to zero up to 10 s.
 - If a move times out or hits something, the arms stop and hold where they are. The motors stay on, so the arms don't drop. Start [Gravity compensation](/operations/gravity-comp) to guide them down by hand.
@@ -191,12 +191,11 @@ When you press **Stop Teleop** on the Teleop page or `Ctrl+C` in the terminal, t
 
 Turn off **Park to zero on stop** on the [**Robot** tab](/guides/control-panel#robot) to stop at the rest pose.
 
-If the arms are not at rest when you press **Stop Teleop**, the page asks what they should do.
+If the arms are not at rest when you turn off **Motors**, the page asks what they should do.
 
 | Choice | What happens |
 |---|---|
 | **Go to rest** | The arms park as described above, then the motors turn off. |
-| **Hold position** | The arms stay where they are and the motors stay on. |
 | **Gravity comp** | The arms stay where they are, then [Gravity compensation](/operations/gravity-comp) starts so you can move them by hand. |
 
 Press **Keep running** to go back to Teleop. `Ctrl+C` in the terminal always parks the arms.

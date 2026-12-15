@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest"
 
-import { armMotors, healthSummary, jointLabel, motorProblem, motorTone } from "./robot-health"
+import {
+  angleText,
+  armRows,
+  healthSummary,
+  jointLabel,
+  motorProblem,
+  motorTone,
+  supplyVoltage,
+} from "./robot-health"
 import type { JellyStatus, MotorHealth, RobotStatus } from "./supervisor"
 
 const motor = (patch: Partial<MotorHealth> = {}): MotorHealth => ({
@@ -183,14 +191,53 @@ describe("healthSummary", () => {
   })
 })
 
-describe("armMotors", () => {
-  it("groups the motors by arm, left first", () => {
-    const arms = armMotors(robot([motor({ arm: "right" }), motor(), motor({ joint: "WRIST_1" })]))
-    expect(arms.map((a) => [a.side, a.motors.length])).toEqual([
-      ["left", 2],
-      ["right", 1],
-    ])
-    expect(armMotors(null)).toEqual([])
+describe("healthSummary fault count", () => {
+  it("doesn't count a warm motor as a fault", () => {
+    const summary = healthSummary(
+      robot([
+        motor({ joint: "ELBOW", reachable: false, status: null, temperature: null }),
+        motor({ arm: "right", joint: "ELBOW", temperature: 62 }),
+      ])
+    )
+    expect(summary.label).toBe("1 fault")
+    // Both are still listed, so the operator sees the warm motor too.
+    expect(summary.problems).toHaveLength(2)
+  })
+})
+
+describe("armRows", () => {
+  it("puts the same joint of each arm on one row, in joint order", () => {
+    const rows = armRows(
+      robot([
+        motor({ arm: "right", joint: "SHOULDER_1" }),
+        motor({ joint: "SHOULDER_1", temperature: 31 }),
+        motor({ joint: "WRIST_1" }),
+      ])
+    )
+    expect(rows.map((row) => row.joint)).toEqual(["SHOULDER_1", "WRIST_1"])
+    expect(rows[0].left?.temperature).toBe(31)
+    expect(rows[0].right?.arm).toBe("right")
+    // A one-arm robot leaves the other side empty.
+    expect(rows[1].right).toBeNull()
+    expect(armRows(null)).toEqual([])
     expect(jointLabel("SHOULDER_1")).toBe("Shoulder 1")
+  })
+})
+
+describe("angleText", () => {
+  it("shows a joint angle in whole degrees", () => {
+    expect(angleText(Math.PI / 2)).toBe("90°")
+    expect(angleText(-0.349)).toBe("-20°")
+    expect(angleText(-0.001)).toBe("0°")
+    expect(angleText(null)).toBe("–")
+    expect(angleText(undefined)).toBe("–")
+  })
+})
+
+describe("supplyVoltage", () => {
+  it("is the middle reading, so a gripper that reads 0 V doesn't count", () => {
+    const volts = [26.6, 26.3, 0, 26.4].map((voltage) => motor({ voltage }))
+    expect(supplyVoltage(volts)).toBe(26.4)
+    expect(supplyVoltage([motor({ voltage: null }), null])).toBeNull()
   })
 })

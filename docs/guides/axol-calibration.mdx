@@ -19,14 +19,14 @@ Until you calibrate, Axol uses default values that work on any unit. Slow, preci
 <Tabs>
   <Tab title="Teleop page">
     1. On the [Teleop page](/guides/control-panel), open **Settings**, then **Calibration**.
-    2. Press **Factory calibration (all joints)**, then **Run**. Teleop stops and the arms go to rest before the calibration starts.
-    3. Follow the panel at the top left until it shows **Finished**. Teleop starts again by itself.
+    2. Press **Factory calibration (all joints)**, then **Run**. If Teleop is running, it stops and the arms go to rest before the calibration starts.
+    3. Follow the panel at the top left until it shows **Finished**. If Teleop was running, it starts again.
 
     See [Calibration](/guides/control-panel#calibration).
   </Tab>
 
   <Tab title="Terminal">
-    Press **Stop Teleop** on the [Teleop page](/guides/control-panel#stop-teleop). Then, in a terminal on the Host Computer, run:
+    Turn off **Motors** on the [Teleop page](/guides/control-panel#motors). Then, in a terminal on the Host Computer, run:
 
     ```bash
     axol tune.factory
@@ -60,7 +60,7 @@ The calibration measures where each link's weight sits, but it can't measure how
     Tie each camera cable to the arm on both sides of the wrist and elbow joints. Leave a loose loop across each joint, so the cable doesn't pull when the joint turns. A cable that pulls on a joint throws off its calibration.
   </Step>
   <Step title="Calibrate">
-    Press **Stop Teleop** on the Teleop page, then run `axol tune.factory --mass wrist_3=<mass>` with the mass you worked out.
+    Turn off **Motors** on the Teleop page, then run `axol tune.factory --mass wrist_3=<mass>` with the mass you worked out.
   </Step>
 </Steps>
 
