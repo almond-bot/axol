@@ -51,6 +51,7 @@ from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
 from .robot import AgentError, RobotTools
+from .transcript import TranscriptRecorder
 
 _logger = logging.getLogger(__name__)
 
@@ -715,6 +716,8 @@ class AgentChat:
             (tests pass a fake).
         memory: Its notes, attempts and skills (:mod:`.memory`); in
             ``workdir`` when not given.
+        transcript: Saves each conversation (:mod:`.transcript`); in
+            ``workdir`` when not given.
     """
 
     def __init__(
@@ -732,6 +735,7 @@ class AgentChat:
         workdir: Path | None = None,
         reachable: Callable[[], bool] | None = None,
         memory: AgentMemory | None = None,
+        transcript: TranscriptRecorder | None = None,
     ) -> None:
         self.tools = tools
         self._nav_request = nav_request
@@ -753,6 +757,10 @@ class AgentChat:
         self._workdir = workdir or almond_path("agent")
         # Notes, attempts and skills kept between tasks (agent/memory.py).
         self.memory = memory or AgentMemory(self._workdir)
+        # The whole conversation, for either provider (agent/transcript.py).
+        self.transcript = transcript or TranscriptRecorder(
+            self._workdir / "transcripts"
+        )
         self._client: Any = None
         self._items: list[dict[str, Any]] = []
         self._subs: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -795,6 +803,8 @@ class AgentChat:
         item = {"id": len(self._items) + 1, "kind": kind, "at": time.time(), **fields}
         self._items.append(item)
         self._send({"type": "item", "item": item})
+        if kind in ("error", "note"):
+            self.transcript.note(kind, fields.get("text"))
         return item
 
     def _update(self, item: dict[str, Any], **fields: Any) -> None:
@@ -870,6 +880,7 @@ class AgentChat:
         self._set_busy(True)
         self.tools.resume()
         self._run = _Run(turn=f"{time.time():.3f}", request=text)
+        self.transcript.user(self._run.turn, text)
         self._run.task = asyncio.create_task(self._reply(text))
 
     async def stop(self) -> None:
@@ -905,12 +916,14 @@ class AgentChat:
         self._session_id = None
         self._openai_history = []
         self._openai_session = uuid.uuid4().hex
+        self.transcript.new_conversation()
         self._items = []
         self._send({"type": "items", "items": []})
 
     async def close(self) -> None:
         await self.stop()
         await self._drop_client()
+        await asyncio.to_thread(self.transcript.close)
 
     async def _drop_client(self) -> None:
         client, self._client = self._client, None
@@ -935,8 +948,15 @@ class AgentChat:
                 # conversation where it was.
                 await self._drop_client()
             if self._client is None:
-                self._client = await self._client_factory(self._options(settings))
+                options = self._options(settings)
+                self._client = await self._client_factory(options)
                 self._client_settings = settings
+                self.transcript.session(
+                    provider=provider_of(settings["model"]),
+                    model=settings["model"],
+                    effort=settings["effort"],
+                    system_prompt=getattr(options, "system_prompt", None) or "",
+                )
             client = self._client
             await client.query(text)
             async for message in client.receive_response():
@@ -945,6 +965,7 @@ class AgentChat:
                     watch = None
                 self._on_message(message)
         except asyncio.CancelledError:
+            self.transcript.cancelled()
             raise
         except Exception as exc:  # noqa: BLE001 - shown in the chat
             _logger.exception("agent: the reply failed")
@@ -967,6 +988,7 @@ class AgentChat:
             )
             if self._stopping:
                 self._add("note", text="Stopped.")
+            self.transcript.end(stopped=self._stopping)
             self._stopping = False
             self.tools.resume()
             self._set_busy(False)
@@ -989,6 +1011,7 @@ class AgentChat:
             UserMessage,
         )
 
+        self.transcript.message(message)
         if isinstance(message, AssistantMessage):
             if message.error:
                 # The CLI also says it as text: show it once, in our words.
@@ -3172,7 +3195,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
             if t.name not in routines.NOT_IN_ROUTINES
         }
 
-    return every
+    # Each tool's result also goes to the conversation's transcript.
+    return chat.transcript.wrap(every)
 
 
 def build_tool_server(chat: AgentChat) -> Any:

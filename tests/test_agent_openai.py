@@ -260,7 +260,8 @@ def test_an_openai_model_runs_the_robot_tools_and_sees_their_images(
 
     first, second = api.responses.requests
     assert first["model"] == "gpt-6.2-sol"
-    assert first["reasoning"] == {"effort": "medium"}
+    # The summary is for the conversation's transcript.
+    assert first["reasoning"] == {"effort": "medium", "summary": "auto"}
     assert first["parallel_tool_calls"] is False and first["store"] is False
     assert "reasoning.encrypted_content" in first["include"]
     names = [t["name"] for t in first["tools"]]

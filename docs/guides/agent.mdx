@@ -249,6 +249,38 @@ The agent records where each gripper closed and opened, how far apart the jaws s
 
 Press **New chat** to clear the chat and start again. The agent doesn't remember the earlier chat, but it keeps its notes, skills and poses.
 
+## Saved conversations
+
+The robot saves every conversation with the agent, on Claude and on OpenAI models. Use a saved conversation to review what the agent saw, said and did.
+
+Each conversation has a folder in `~/.almond/agent/transcripts/` on the robot. The folder name is the start time in UTC and a short ID. A conversation starts with your first message. It ends when you press **New chat** or the robot's service restarts.
+
+| In the folder | What it holds |
+|---|---|
+| `transcript.jsonl` | One line for each event, in the order they happened. |
+| `images/` | Each image a tool showed the model, saved one time. |
+
+The events are:
+
+- Your messages and the agent's replies.
+- The model's reasoning summaries, when the model returns them.
+- Each tool call with its inputs.
+- Each tool result with its full text, its images, how long it took and whether it failed.
+- The model, the effort, the software version, the robot model and the instructions the agent started with.
+- How each reply ended, and the tokens it used when the provider reports them.
+
+Each event has a time in UTC.
+
+The robot keeps the 200 most recent conversations, up to 2 GB in total, and deletes the oldest first. Only the account that runs the robot's service can read the files. The files hold camera images of the robot's surroundings, so share them with care.
+
+To read a conversation as a timeline, run this on the robot from the Axol source folder:
+
+```bash
+uv run python scripts/explain_agent_run.py ~/.almond/agent/transcripts/<folder>
+```
+
+Send the folder to Almond when you report a task that went wrong.
+
 ## Troubleshooting
 
 | Message | What to do |

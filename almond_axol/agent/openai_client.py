@@ -19,6 +19,12 @@ conversation lives in :attr:`OpenAIOptions.history`, which the chat keeps
 across clients (a new model or effort) and clears on **New chat**. The
 reasoning items come back encrypted and are replayed in order with the
 rest, as OpenAI's reasoning guide asks.
+
+For the conversation's transcript (:mod:`.transcript`) each request asks for
+a reasoning summary, which comes back as a ``ThinkingBlock`` before the
+model's text, and each ``AssistantMessage`` and the ``ResultMessage`` carry
+the token usage OpenAI reports. An account that may not have summaries gets
+the same request again without one (:func:`summary_refused`).
 """
 
 from __future__ import annotations
@@ -56,6 +62,9 @@ class OpenAIOptions:
     """Names the conversation for OpenAI's prompt cache."""
     client_factory: Callable[[str], Any] | None = None
     """Makes the ``AsyncOpenAI`` client from the key (tests pass a fake)."""
+    reasoning_summary: bool = True
+    """Ask for a summary of the model's reasoning with each response. Turned
+    off for the rest of the client when OpenAI refuses it."""
 
 
 def function_tools(tools: list[Any]) -> list[dict[str, Any]]:
@@ -122,6 +131,40 @@ def error_kind(exc: BaseException) -> str | None:
     return None
 
 
+def summary_refused(exc: BaseException) -> bool:
+    """Whether OpenAI refused the request for its reasoning summary (an
+    organization that isn't verified for them, or a model without them)."""
+    import openai  # noqa: PLC0415
+
+    if not isinstance(exc, openai.BadRequestError):
+        return False
+    # "... must be verified to generate reasoning summaries", or the
+    # parameter it names (reasoning.summary).
+    said = f"{exc} {getattr(exc, 'param', None)} {getattr(exc, 'body', None)}"
+    return "summar" in said.lower()
+
+
+def usage_of(response: Any) -> dict[str, int] | None:
+    """The token counts OpenAI reports for one response, or None."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None
+    if not isinstance(usage, dict):
+        usage = usage.model_dump(exclude_none=True)
+    out: dict[str, int] = {}
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        if isinstance(usage.get(key), int):
+            out[key] = usage[key]
+    for key, details, inner in (
+        ("cached_input_tokens", "input_tokens_details", "cached_tokens"),
+        ("reasoning_tokens", "output_tokens_details", "reasoning_tokens"),
+    ):
+        value = (usage.get(details) or {}).get(inner)
+        if isinstance(value, int):
+            out[key] = value
+    return out or None
+
+
 def _item(output: Any) -> dict[str, Any]:
     """An output item as an input item to replay."""
     if isinstance(output, dict):
@@ -134,6 +177,15 @@ def _texts(item: dict[str, Any]) -> list[str]:
         str(c.get("text", "")).strip()
         for c in item.get("content") or []
         if isinstance(c, dict) and c.get("type") == "output_text"
+    ]
+
+
+def _summaries(item: dict[str, Any]) -> list[str]:
+    """The summary texts of a reasoning item (none unless OpenAI wrote one)."""
+    return [
+        str(part.get("text", "")).strip()
+        for part in item.get("summary") or []
+        if isinstance(part, dict) and part.get("type") == "summary_text"
     ]
 
 
@@ -180,6 +232,7 @@ class OpenAIAgentClient:
             AssistantMessage,
             ResultMessage,
             TextBlock,
+            ThinkingBlock,
             ToolResultBlock,
             ToolUseBlock,
             UserMessage,
@@ -189,6 +242,7 @@ class OpenAIAgentClient:
         started = time.monotonic()
         api_ms = 0
         said = ""
+        used: dict[str, int] = {}
 
         def result(subtype: str, *, error: bool, turns: int) -> Any:
             return ResultMessage(
@@ -198,6 +252,7 @@ class OpenAIAgentClient:
                 is_error=error,
                 num_turns=turns,
                 session_id=opts.session,
+                usage=dict(used) or None,
                 result=said or None,
             )
 
@@ -205,36 +260,54 @@ class OpenAIAgentClient:
             if self._interrupted:
                 return
             sent = time.monotonic()
-            self._request = asyncio.ensure_future(
-                self._client.responses.create(
-                    model=opts.model,
-                    instructions=opts.system_prompt,
-                    input=opts.history,
-                    tools=self._tools,
-                    reasoning={"effort": opts.effort},
-                    # One robot action at a time, in order.
-                    parallel_tool_calls=False,
-                    store=False,
-                    include=["reasoning.encrypted_content"],
-                    prompt_cache_key=opts.session,
+            while True:
+                reasoning = {"effort": opts.effort}
+                if opts.reasoning_summary:
+                    reasoning["summary"] = "auto"
+                self._request = asyncio.ensure_future(
+                    self._client.responses.create(
+                        model=opts.model,
+                        instructions=opts.system_prompt,
+                        input=opts.history,
+                        tools=self._tools,
+                        reasoning=reasoning,
+                        # One robot action at a time, in order.
+                        parallel_tool_calls=False,
+                        store=False,
+                        include=["reasoning.encrypted_content"],
+                        prompt_cache_key=opts.session,
+                    )
                 )
-            )
-            try:
-                response = await self._request
-            except asyncio.CancelledError:
-                if self._interrupted:
-                    return
-                raise
-            except Exception as exc:
-                kind = error_kind(exc)
-                if kind is None:
+                try:
+                    response = await self._request
+                except asyncio.CancelledError:
+                    if self._interrupted:
+                        return
                     raise
-                _logger.warning("agent: OpenAI refused the request: %s", exc)
-                yield AssistantMessage(content=[], model=opts.model, error=kind)
-                return
-            finally:
-                self._request = None
+                except Exception as exc:
+                    if opts.reasoning_summary and summary_refused(exc):
+                        # The summary is only for the transcript: go on
+                        # without it.
+                        _logger.info(
+                            "agent: OpenAI gives no reasoning summary: %s", exc
+                        )
+                        opts.reasoning_summary = False
+                        if self._interrupted:
+                            return
+                        continue
+                    kind = error_kind(exc)
+                    if kind is None:
+                        raise
+                    _logger.warning("agent: OpenAI refused the request: %s", exc)
+                    yield AssistantMessage(content=[], model=opts.model, error=kind)
+                    return
+                finally:
+                    self._request = None
+                break
             api_ms += int((time.monotonic() - sent) * 1000)
+            usage = usage_of(response)
+            for key, value in (usage or {}).items():
+                used[key] = used.get(key, 0) + value
 
             blocks: list[Any] = []
             calls: list[dict[str, Any]] = []
@@ -242,7 +315,11 @@ class OpenAIAgentClient:
                 item = _item(output)
                 opts.history.append(item)
                 kind = item.get("type")
-                if kind == "message":
+                if kind == "reasoning":
+                    for text in _summaries(item):
+                        if text:
+                            blocks.append(ThinkingBlock(thinking=text, signature=""))
+                elif kind == "message":
                     for text in _texts(item):
                         if text:
                             blocks.append(TextBlock(text=text))
@@ -259,7 +336,7 @@ class OpenAIAgentClient:
                         ToolUseBlock(id=item["call_id"], name=item["name"], input=args)
                     )
             if blocks:
-                yield AssistantMessage(content=blocks, model=opts.model)
+                yield AssistantMessage(content=blocks, model=opts.model, usage=usage)
             if not calls:
                 yield result("success", error=False, turns=turn)
                 return

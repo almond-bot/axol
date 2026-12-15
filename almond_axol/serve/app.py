@@ -3622,6 +3622,12 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         map_snapshot=lidar_hub.map_snapshot,
         has_lidar=lidar_configured,
     )
+    # What each saved conversation says it ran on (agent/transcript.py).
+    agent_chat.transcript.about = lambda: {
+        "version": updater.version,
+        "commit": updater.commit,
+        "robot_model": robot_model(),
+    }
 
     @app.get("/api/agent/status")
     async def agent_status() -> dict[str, Any]:
@@ -3768,6 +3774,45 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         if not gone:
             return JSONResponse({"error": "That pose is gone."}, status_code=404)
         return {"deleted": name}
+
+    # The saved conversations (agent/transcript.py): what the agent saw, said
+    # and did, for an engineer who reviews a run.
+
+    @app.get("/api/agent/transcripts")
+    async def agent_transcripts() -> dict[str, Any]:
+        """The saved conversations, newest first."""
+        from ..agent.transcript import list_transcripts
+
+        root = agent_chat.transcript.root
+        return {"transcripts": await asyncio.to_thread(list_transcripts, root)}
+
+    @app.get("/api/agent/transcripts/{transcript_id}", response_model=None)
+    async def agent_transcript(transcript_id: str) -> dict[str, Any] | JSONResponse:
+        """One conversation's events, oldest first."""
+        from ..agent.transcript import conversation_folder, read_events
+
+        folder = conversation_folder(agent_chat.transcript.root, transcript_id)
+        if folder is None:
+            return JSONResponse(
+                {"error": "That conversation is gone."}, status_code=404
+            )
+        events = await asyncio.to_thread(read_events, folder)
+        return {"id": folder.name, "events": events}
+
+    @app.get(
+        "/api/agent/transcripts/{transcript_id}/images/{name}", response_model=None
+    )
+    async def agent_transcript_image(
+        transcript_id: str, name: str
+    ) -> FileResponse | JSONResponse:
+        """An image a tool showed the model in that conversation."""
+        from ..agent.transcript import MEDIA_TYPES, image_path
+
+        # Only a file inside that conversation's images folder is served.
+        path = image_path(agent_chat.transcript.root, transcript_id, name)
+        if path is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return FileResponse(path, media_type=MEDIA_TYPES.get(path.suffix))
 
     @app.websocket("/api/agent/ws")
     async def agent_ws(ws: WebSocket) -> None:
