@@ -18,6 +18,17 @@ again in the overhead camera's newest depth, near where it was:
 - **Hidden.** The overhead camera can't see the object while an arm is
   between them (the gripper over it, lined up). Those frames say nothing:
   the object neither moves nor goes.
+- **The surface, found again.** The agent may think for a minute between
+  its look and the move, and the lift may move in between or during the
+  move. The camera's place over the table then differs by a centimetre or
+  two from the look's (the lift's reading, the floor fit), which is as much
+  as a small part is tall. So each frame finds the surface again, within
+  :data:`SURFACE_DRIFT_M` of where it was, and takes the object's points
+  from that height up. A frame taken while the lift or the base moves says
+  nothing (the camera's pose in it is not the torso's pose now), and the
+  object is gone only after :data:`GONE_FRAMES` frames in a row without it.
+  An object that moved across the table still shows as moved, and one
+  taken away as gone.
 
 Only the overhead camera is used: a wrist camera's depth doesn't line up
 with the scene well enough yet (``fuses_into_scene`` in
@@ -50,6 +61,17 @@ ARM_CLEAR_M = 0.05
 HIDDEN_PAD_M = 0.04
 # How many points along that line are checked.
 _LINE_POINTS = 32
+# The surface under the object is looked for this far above and below where
+# the agent's look had it (m).
+SURFACE_DRIFT_M = 0.04
+# Fewest points that make the surface found again.
+SURFACE_MIN_POINTS = 40
+# The torso moving this far in the scene between two frames (m, rad) is a
+# lift or base move: such frames say nothing.
+STILL_M = 0.004
+STILL_RAD = 0.004
+# Frames in a row without the object before it is gone.
+GONE_FRAMES = 3
 
 
 @dataclass(frozen=True)
@@ -92,6 +114,8 @@ class ObjectTrack:
         self._epoch = epoch
         self._slot = slot
         self._seq: int | None = None
+        self._torso: np.ndarray | None = None
+        self._missing = 0
         self.applied = np.zeros(3)
         """How far the agent's moves were already moved after the object
         (torso frame, m)."""
@@ -182,6 +206,9 @@ class ObjectTrack:
             return None
         self._seq = info.seq
         T = np.asarray(to_torso, np.float64)
+        before, self._torso = self._torso, T
+        if before is not None and _moved(before, T):
+            return None
         R, t = T[:3, :3], T[:3, 3]
         point = R @ self.point_scene + t
         axis = R @ self.axis_scene
@@ -199,7 +226,9 @@ class ObjectTrack:
         points = _window_points(depth, info.K, T_torso_cam, rows, cols)
         seen = find_object(points, point, axis, self.surface_m, near=last, arms=arms)
         if seen is None:
-            return "gone", None
+            self._missing += 1
+            return ("gone", None) if self._missing >= GONE_FRAMES else None
+        self._missing = 0
         to_scene = np.linalg.inv(T)
         self.last_scene = to_scene[:3, :3] @ seen.centre + to_scene[:3, 3]
         reference = R @ self.reference_scene + t
@@ -229,11 +258,10 @@ def find_object(
     h = rel @ axis
     across = rel - np.outer(h, axis)
     off = across - ((near - point) - axis * float((near - point) @ axis))
-    keep = (
-        ((off * off).sum(1) <= SEARCH_M * SEARCH_M)
-        & (h >= -surface_m + ABOVE_SURFACE_M)
-        & (h <= ABOVE_TOP_M)
-    )
+    around = (off * off).sum(1) <= SEARCH_M * SEARCH_M
+    # Heights from the surface as this frame shows it.
+    h = h - surface_drift(h[around], surface_m)
+    keep = around & (h >= -surface_m + ABOVE_SURFACE_M) & (h <= ABOVE_TOP_M)
     if arms is not None and keep.any():
         a, b, radius = arms
         idx = np.flatnonzero(keep)
@@ -262,6 +290,32 @@ def find_object(
         return None
     middle_xy = flat[mine].mean(0)
     return Seen(point + e1 * middle_xy[0] + e2 * middle_xy[1], int(mine.sum()))
+
+
+def surface_drift(h: np.ndarray, surface_m: float) -> float:
+    """How far above where it was the surface under the object is in this
+    frame (m; negative: below). ``h`` are the heights of the points around
+    the object from its chosen top, and the surface was ``surface_m`` below
+    that top. The surface is the lowest height many points share within
+    :data:`SURFACE_DRIFT_M` of there (5 mm bins: the table, not a wide flat
+    object's top); 0 when too few do."""
+    d = np.asarray(h, np.float64) + surface_m
+    d = d[np.abs(d) <= SURFACE_DRIFT_M]
+    if len(d) < SURFACE_MIN_POINTS:
+        return 0.0
+    bins = np.floor(d / 0.005).astype(int)
+    values, counts = np.unique(bins, return_counts=True)
+    common = values[counts >= max(SURFACE_MIN_POINTS // 2, 0.3 * counts.max())]
+    if not len(common):
+        return 0.0
+    return float(np.median(d[np.abs(bins - common.min()) <= 1]))
+
+
+def _moved(before: np.ndarray, now: np.ndarray) -> bool:
+    """Whether the torso moved in the scene between two frames."""
+    step = np.linalg.inv(before) @ now
+    angle = math.acos(min(1.0, max(-1.0, (float(np.trace(step[:3, :3])) - 1.0) / 2.0)))
+    return float(np.linalg.norm(step[:3, 3])) > STILL_M or angle > STILL_RAD
 
 
 def _plane_axes(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

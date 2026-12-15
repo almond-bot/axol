@@ -173,16 +173,20 @@ Before an arm move starts, the robot checks the 3D scene it plans around. It ref
 
 - The overhead camera stopped sending depth, or the scene isn't running. The scene then no longer shows what is around the robot.
 - The robot lost its place on the map.
-- The scene doesn't show the table under the object yet, but the overhead camera's image does. This happens for a few seconds after the scene starts over, for example when the robot is found on the map.
+- The scene doesn't show the table under the object, and the overhead camera's depth image is more than 2 seconds old. The reason says how much of the table the scene shows and how long to wait.
 - The planned path passes too close to something in the scene anywhere on the way, or passes under the edge of a table.
 - The only way there is a long detour. The agent then says the object is out of reach from where the robot stands.
+
+For a few seconds after the scene starts over, it doesn't show the table yet. The robot then plans the pick with the table as the overhead camera sees it now.
+
+The scene keeps what an arm covers. A box the arm reaches into stays in the scene while the arm hides it from the overhead camera, and the way back to rest goes around it.
 
 The robot watches every arm move the agent makes while it runs. It stops the arm on its own, without waiting for the agent, when:
 
 - Something shows up in the 3D scene on the arm's path, within 1 cm of the arm, up to a second ahead.
 - The arm itself comes within 1.5 cm of something in the 3D scene. This catches an arm that lags or sags below its planned path, for example while it reaches over a desk.
 - The arm pushes against something.
-- The object moves more than 3 cm, or disappears, while the gripper comes to pick it. The robot finds the object in the overhead camera's depth.
+- The object moves more than 3 cm, or disappears, while the gripper comes to pick it. The robot finds the object in the overhead camera's depth. It doesn't look while the lift or Jelly moves.
 
 The arm stops smoothly and holds where it stopped. If the arm pushed against something, the arms go limp instead, as after a contact in a return to rest. Free them by hand, then press **Go to rest**. The arms hold where you left them, then go to rest around what the 3D scene shows. The chat shows the step with a warning sign and a reason that starts with **Stopped:**. The agent then looks again and tries another way, or asks you for help.
 
@@ -190,7 +194,7 @@ Some stops are part of the task:
 
 - If the object moves 1 to 3 cm, the gripper goes to its new place and the pick goes on.
 - Going down to pick or to put an object down runs at a third of the usual speed. It ends at the first touch, and the step finishes there.
-- Moves between surfaces, such as lining up and lifting, keep 4 cm from the table and the object.
+- Moves between surfaces, such as lining up, lifting and going to rest, keep 4 cm from the table and the object.
 
 The robot keeps the agent's last 50 arm moves, with the scene each one planned around, in `~/.almond/agent/moves`. Send that folder to Almond when you report a move that went wrong.
 
@@ -332,7 +336,7 @@ Send the folder to Almond when you report a task that went wrong.
 | **The overhead camera stopped sending depth, so the 3D scene is out of date.** | Check that the overhead camera shows a live image in Teleop. If it doesn't, press **Stop Teleop**, then **Start Teleop**, in the status menu. Then give the task again. |
 | **The 3D scene isn't up to date.** | Check that the cameras show a live image, and turn on **Scene** under **Layers**. |
 | **The robot lost its place on the map, so the 3D scene is out of date.** | On the **Navigate** tab, press **Find robot**. Then give the task again. |
-| **The 3D scene doesn't show the surface under that object yet.** | Wait a few seconds with the overhead camera on, then give the task again. |
+| **The 3D scene shows none of the surface around that object, and the overhead camera's newest depth image is 12 s old.** | Check that the overhead camera shows a live image in Teleop. Wait the seconds the message gives, then give the task again. |
 | **The way there passes too close to something the cameras see.** | Clear the way, or ask the agent to come from another side. |
 | **The way there passes under the edge of a table or shelf.** | Move the robot back from the table, or raise the lift, then give the task again. |
 | **Something in the scene is in the way of that move.** | Clear the way, or ask the agent to come from another side. |
