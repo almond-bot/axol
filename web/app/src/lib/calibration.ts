@@ -3,10 +3,13 @@
  * are, how each dialog is set up, and how a run's end reads. The commands,
  * their labels and their parameters come from the host (`/api/commands`).
  */
+import { useEffect, useState } from "react"
 import type { ActionMode, BusOption, RunOutcome } from "@/components/teleop/calibration-run"
 import { JOINTS, type JointName } from "@/lib/joints"
 import {
+  fetchCalibrationUse,
   flattenFields,
+  type CalibrationUse,
   type CommandSpec,
   type FormValue,
   type HardwareProfile,
@@ -142,4 +145,34 @@ export function runOutcome(session: SessionInfo, stoppedByOperator: boolean): Ru
   const code = session.exitCode ?? 0
   if (session.status === "exited" && code === 0) return "finished"
   return stoppedByOperator || code < 0 || code === 130 ? "stopped" : "failed"
+}
+
+/** How long after a change the host is asked again: Teleop picks its robot
+ * model a moment after it starts. */
+const USE_RETRY_MS = [0, 2500, 8000]
+
+/**
+ * Whether Teleop uses the camera calibration. Asked when the page connects
+ * and whenever `refresh` changes (Teleop starts or stops, a calibration ends).
+ */
+export function useCalibrationUse(online: boolean, refresh: string): CalibrationUse | null {
+  const [use, setUse] = useState<CalibrationUse | null>(null)
+  useEffect(() => {
+    if (!online) return
+    let cancelled = false
+    const timers = USE_RETRY_MS.map((delay) =>
+      setTimeout(() => {
+        fetchCalibrationUse()
+          .then((next) => {
+            if (!cancelled) setUse(next)
+          })
+          .catch(() => {})
+      }, delay)
+    )
+    return () => {
+      cancelled = true
+      timers.forEach(clearTimeout)
+    }
+  }, [online, refresh])
+  return use
 }

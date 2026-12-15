@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { CommandSpec, SessionInfo } from "@/lib/supervisor"
+import type { CalibrationUse, CommandSpec, SessionInfo } from "@/lib/supervisor"
 
 const api = vi.hoisted(() => ({
   calls: [] as string[],
@@ -74,6 +74,7 @@ import { CalibrationTab, useCalibration } from "./calibration"
 let container: HTMLDivElement
 let root: Root
 let teleopOnRobot = true
+let cameraUse: CalibrationUse | null = null
 const errors: string[] = []
 
 function Harness() {
@@ -94,7 +95,7 @@ function Harness() {
   return (
     <>
       <div data-testid="running">{calibration.running ?? "none"}</div>
-      <CalibrationTab calibration={calibration} disabled={false} />
+      <CalibrationTab calibration={calibration} disabled={false} cameraUse={cameraUse} />
       {calibration.overlays}
     </>
   )
@@ -112,6 +113,7 @@ beforeEach(() => {
   api.lines = []
   api.status = null
   teleopOnRobot = true
+  cameraUse = null
   errors.length = 0
 })
 
@@ -223,6 +225,37 @@ describe("calibration on the Teleop page", () => {
     await render()
     await settle(900)
     expect(document.body.textContent).toContain("Stopped")
+  })
+
+  it("says on the cameras' row whether Teleop uses the calibration", async () => {
+    cameraUse = { in_use: true, message: "In use by Teleop." }
+    await render()
+    expect(button("Calibrate cameras")!.textContent).toContain("In use by Teleop.")
+    expect(button("Factory calibration (all joints)")!.textContent).not.toContain("Teleop.")
+
+    cameraUse = {
+      in_use: false,
+      message: "Not in use by Teleop: the cameras are not calibrated.",
+      problems: [],
+    }
+    await render()
+    expect(button("Calibrate cameras")!.textContent).toContain(
+      "Not in use by Teleop: the cameras are not calibrated."
+    )
+
+    // Why a part is left out is on the line's tooltip.
+    cameraUse = {
+      in_use: true,
+      message: "In use by Teleop, except the right wrist camera, which is too far from CAD.",
+      problems: ["Right wrist camera: it is 31 mm and 0.2 degrees from CAD."],
+    }
+    await render()
+    const line = [...button("Calibrate cameras")!.querySelectorAll("span")].find((el) =>
+      el.textContent?.startsWith("In use by Teleop, except")
+    )
+    expect(line?.getAttribute("title")).toBe(
+      "Right wrist camera: it is 31 mm and 0.2 degrees from CAD."
+    )
   })
 
   it("shows a calibration another browser started", async () => {

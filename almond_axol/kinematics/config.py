@@ -205,6 +205,15 @@ class KinematicsConfig:
             passes on). Each has its own URDF (the mount IK keeps clear).
             ``None`` (the default) reads ``axol.wrist_camera`` from the
             shared settings.
+        use_calibration: Use this robot's camera calibration in Teleop: the
+            fitted camera mounts and arm joint offsets replace the model's
+            (see :mod:`almond_axol.kinematics.calibrated`). ``True`` (the
+            default) uses a valid calibration when there is one.
+        model_urdf: The URDF to solve with in place of the bundled one for
+            this version. Teleop sets it at start to the robot's calibrated
+            model (:func:`almond_axol.kinematics.calibrated.start_session`)
+            and every part of the session loads that file. ``None`` (the
+            default) is the bundled model.
     """
 
     pos_weight: float = 50.0
@@ -234,6 +243,8 @@ class KinematicsConfig:
     jelly_design: str | None = None
     wrist_camera: str | None = None
     backend: str = "jax"
+    use_calibration: bool = True
+    model_urdf: str | None = None
 
     def __post_init__(self) -> None:
         # Validate here, not in the IK subprocess, so a typo fails the CLI

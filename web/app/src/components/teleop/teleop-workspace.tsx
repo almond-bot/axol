@@ -670,6 +670,7 @@ export default function TeleopWorkspace({
   jellyStatus = null,
   sceneAvailable = false,
   cameraSlots = null,
+  modelId = "",
   toolbarStart = null,
   toolbarEnd = null,
   settings = null,
@@ -695,6 +696,8 @@ export default function TeleopWorkspace({
   /** The camera slots set up on the robot (`overhead`, `left_arm`, ...), for
    *  **View from**; null when unknown. A sim run offers every camera its model has. */
   cameraSlots?: readonly string[] | null
+  /** The calibrated robot model's id: the 3D view loads the robot again when it changes. */
+  modelId?: string
   /** The page's own toolbar items: the run, first on the left. */
   toolbarStart?: ReactNode
   /** The page's own toolbar items on the right: health and battery. */
@@ -1712,11 +1715,12 @@ export default function TeleopWorkspace({
                 }
               >
                 <TeleopViewer
-                  key={`${robotModel}:${gripper}:${jelly}:${camera}`}
+                  key={`${robotModel}:${gripper}:${jelly}:${camera}:${modelId}`}
                   robotModel={robotModel}
                   gripper={gripper}
                   jelly={jelly}
                   camera={camera}
+                  modelId={modelId}
                   state={viewerState}
                   plan={plan}
                   preview={shownPreviews}

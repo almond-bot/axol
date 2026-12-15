@@ -116,6 +116,8 @@ Each arm learns how far its jaws close on nothing the first time it closes empty
 
 When the agent has to move the gripper across at the line-up on several picks in a row, and each of those picks held, it starts later line-ups from that correction.
 
+The agent places the cameras and the arms from your robot's [camera calibration](/operations/camera-calibration#how-teleop-uses-the-calibration). Without one, it uses the positions from CAD, and the gripper can end up a few centimetres from where it aimed.
+
 ## Move several objects
 
 For a task with several objects, such as "Put the resistors in the white box", the agent finds everything once and then works from what it found.
@@ -354,6 +356,7 @@ Send the folder to Almond when you report a task that went wrong.
 | **Finding an object by name needs SAM 3, which isn't installed on this robot.** | See [Install visual servoing](#install-visual-servoing). Until then, the agent marks points on the image itself. |
 | **I can't find black box in the overhead camera.** | Make sure the camera sees the object, or ask with other words. |
 | **The image shows it, but the camera has no depth on it, so its size and place aren't known.** | Ask the agent to place the object from two camera views, or to go down until the gripper touches it. See [When the depth is wrong](#when-the-depth-is-wrong). |
+| The gripper ends up 1 to 4 cm beside what the agent aimed at, the same way each time. | Open **Settings**, then **Calibration**. If the line under **Calibrate cameras** doesn't read **In use by Teleop.**, follow [Calibrating the Cameras](/operations/camera-calibration). |
 | **The operator hasn't approved Box to tray yet.** | Open **Memory**, read the skill and press **Approve skill**. |
 | **Box to tray has no routine to run.** | Ask the agent to save the skill again with a routine, or let it follow the steps. |
 | **Joint 4 of the left arm goes from -120 to 120 degrees, not to 400.** | Ask for an angle inside the joint's range. |

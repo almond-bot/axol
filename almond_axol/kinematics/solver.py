@@ -37,7 +37,6 @@ from ..constants import (
     urdf_arm_joint_names,
     urdf_body_name,
     urdf_joint_name,
-    urdf_path,
 )
 from ..settings import (
     resolve_gripper,
@@ -54,6 +53,7 @@ from .model import (
     finger_slide,
     ik_urdf_xml,
     lift_link_shift,
+    model_path,
     shared_robot,
     shared_robot_collision,
     shared_urdf,
@@ -973,10 +973,13 @@ class KinematicsSolver:
             if self.robot_model is AxolModel.CLASSIC
             else resolve_wrist_camera(config.wrist_camera)
         )
+        # The session's calibrated model, when it has one (see .calibrated).
+        self.model_urdf = config.model_urdf or None
         variant = {
             "gripper": self.gripper,
             "jelly": self.jelly_design,
             "wrist_camera": self.wrist_camera,
+            "urdf": self.model_urdf,
         }
 
         enable_persistent_compilation_cache()
@@ -989,7 +992,7 @@ class KinematicsSolver:
         # What the exported programs were traced for (see .aot): the model
         # IK loads, beyond what its arrays' shapes say.
         self._export_fingerprint = hashlib.sha256(
-            ik_urdf_xml(urdf_path(self.robot_model, **variant)).encode()
+            ik_urdf_xml(model_path(self.robot_model, **variant)).encode()
         ).hexdigest()
         # Base collision detection is opt-in (config.self_collision): when
         # off, no collision model is built at all — the soft cost is left out
@@ -1210,6 +1213,7 @@ class KinematicsSolver:
             gripper=self.gripper,
             jelly=self.jelly_design,
             wrist_camera=self.wrist_camera,
+            urdf=self.model_urdf,
         )
         fk0_np = np.asarray(fk0, np.float64)
         self._swivel: dict[str, _ArmSwivel] = {}

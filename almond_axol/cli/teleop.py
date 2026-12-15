@@ -556,6 +556,7 @@ def _page_planner(cfg: TeleopCmdConfig) -> Callable[[], "JogPlanner"]:
                 mount=kinematics.mount,
                 collision=kinematics.self_collision,
                 collision_margin=kinematics.self_collision_margin,
+                urdf=kinematics.model_urdf,
             )
         )
 
@@ -639,7 +640,13 @@ def _install_vr_routes(server: Any) -> None:
 
 
 def _session_urdf(cfg: TeleopCmdConfig) -> str | None:
-    """This session's robot URDF, for the 3D scene (None when unknown)."""
+    """This session's robot URDF, for the 3D scene (None when unknown): the
+    calibrated model the session resolved at its start, else the bundled one."""
+    return cfg.kinematics.model_urdf or _bundled_urdf(cfg)
+
+
+def _bundled_urdf(cfg: TeleopCmdConfig) -> str | None:
+    """The bundled URDF of this session's robot model (None when unknown)."""
     from ..constants import AxolModel, urdf_path
 
     model = cfg.kinematics.robot_model
@@ -862,9 +869,6 @@ async def _run(cfg: TeleopCmdConfig) -> None:
 
 
 async def _run_session(cfg: TeleopCmdConfig) -> None:
-    from ..robot import Axol, Sim
-    from ..teleop import VRTeleop
-
     if cfg.mantis:
         # Grippers-only Mantis teleop: no VR server, tracker bridge, or
         # cameras — the rig triggers drive the grippers over CAN until Stop.
@@ -919,6 +923,50 @@ async def _run_session(cfg: TeleopCmdConfig) -> None:
         # The arms clip commands to the same version's joint limits the IK
         # solves against.
         cfg.axol.robot_model = cfg.kinematics.robot_model
+    # This robot's camera calibration: resolved once, here, and loaded by
+    # every part of the session (IK, the page's planner, the 3D scene).
+    calibrated_model = _resolve_calibrated_model(cfg)
+    try:
+        await _run_arms(cfg, jelly_cfg)
+    finally:
+        _release_calibrated_model(cfg, calibrated_model)
+
+
+def _resolve_calibrated_model(cfg: TeleopCmdConfig) -> Any | None:
+    """Put this session's calibrated model in ``cfg.kinematics.model_urdf``.
+
+    Returns the model, or None when the config already names a URDF (or the
+    robot model is unknown), which is then used as it is.
+    """
+    from ..kinematics import calibrated
+
+    bundled = _bundled_urdf(cfg)
+    if bundled is None or cfg.kinematics.model_urdf:
+        return None
+    model = calibrated.start_session(
+        bundled,
+        enabled=cfg.kinematics.use_calibration,
+        sim=cfg.sim,
+        camera_serials=calibrated.camera_frame_serials(cfg.cameras),
+    )
+    cfg.kinematics.model_urdf = model.urdf
+    return model
+
+
+def _release_calibrated_model(cfg: TeleopCmdConfig, model: Any | None) -> None:
+    if model is None:
+        return
+    from ..kinematics import calibrated
+
+    calibrated.end_session(model)
+    cfg.kinematics.model_urdf = None
+
+
+async def _run_arms(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig | None") -> None:
+    """Run a session that drives the arms (and Jelly, when attached)."""
+    from ..robot import Axol, Sim
+    from ..teleop import VRTeleop
+
     if cfg.sim:
         robot = Sim(
             robot_model=cfg.kinematics.robot_model,

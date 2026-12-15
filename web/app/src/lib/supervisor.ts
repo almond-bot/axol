@@ -1773,6 +1773,22 @@ export async function fetchSessions(): Promise<SessionInfo[]> {
   return json(await fetch(apiUrl("/api/sessions")))
 }
 
+/** Whether Teleop uses the camera calibration (`/api/calibration/status`). */
+export interface CalibrationUse {
+  /** Teleop places the cameras or the arms from the calibration. */
+  in_use: boolean
+  /** One sentence for the Calibration tab. */
+  message: string
+  /** One sentence per part of the calibration that is left out. */
+  problems?: string[]
+  /** Changes when the robot model Teleop uses changes. Empty without a calibration. */
+  model_id?: string
+}
+
+export async function fetchCalibrationUse(): Promise<CalibrationUse> {
+  return json(await fetch(apiUrl("/api/calibration/status")))
+}
+
 export async function runCommand(
   command: string,
   args: Record<string, FormValue>
@@ -2190,7 +2206,9 @@ export function urdfUrl(
   model: AxolModel = "classic",
   gripper: GripperType = "parallel",
   jelly: JellyDesign = "v1",
-  camera: WristCamera = "zed_x_one_s"
+  camera: WristCamera = "zed_x_one_s",
+  /** The calibrated model's id, so a changed calibration is fetched again. */
+  version = ""
 ): string {
   let file = URDF_FILES[model]
   const v2 = model === "mobile" && jelly === "v2"
@@ -2200,7 +2218,7 @@ export function urdfUrl(
     if (v2) file = "axol_jelly_v2.urdf"
     if (camera === "zed_x_nano") file = file.replace(/\.urdf$/, "_nano.urdf")
   }
-  return apiUrl(`/api/urdf/${file}`)
+  return apiUrl(`/api/urdf/${file}${version ? `?v=${encodeURIComponent(version)}` : ""}`)
 }
 
 export function cameraSerials(spec: CameraSpec, mantis?: boolean): Record<CameraSlot, string> {

@@ -1042,6 +1042,23 @@ def _usb_status_dict(status: adb.AdbStatus) -> dict[str, Any]:
     }
 
 
+def _calibration_status() -> dict[str, Any]:
+    """The camera calibration's status for the page; never raises."""
+    try:
+        from ..kinematics.calibrated import status
+
+        return status()
+    except Exception:  # noqa: BLE001 - a status must not fail the page
+        _logger.exception("calibration: the status can't be read")
+        return {
+            "in_use": False,
+            "session": False,
+            "message": "Not in use by Teleop: the calibration status can't be read.",
+            "reason": "error",
+            "problems": [],
+        }
+
+
 def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> FastAPI:
     """Build the ``axol serve`` application.
 
@@ -2344,8 +2361,16 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
 
     @app.get("/api/scene/status")
     async def scene_status() -> dict[str, Any]:
-        """The scene's state, cameras and size (the socket's status message)."""
-        return await asyncio.to_thread(scene_hub.status)
+        """The scene's state, cameras and size (the socket's status message),
+        with the camera calibration Teleop uses (``calibration``)."""
+        status = await asyncio.to_thread(scene_hub.status)
+        return {**status, "calibration": await asyncio.to_thread(_calibration_status)}
+
+    @app.get("/api/calibration/status")
+    async def calibration_status() -> dict[str, Any]:
+        """Whether Teleop uses the camera calibration, what is applied and
+        why anything isn't (see :mod:`almond_axol.kinematics.calibrated`)."""
+        return await asyncio.to_thread(_calibration_status)
 
     @app.websocket("/api/scene/ws")
     async def scene_ws(
@@ -3972,6 +3997,14 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         if not target.is_relative_to(base) or not target.is_file():
             return JSONResponse({"error": "not found"}, status_code=404)
         media = "model/stl" if target.suffix == ".stl" else "application/xml"
+        if target.suffix == ".urdf":
+            # The robot as Teleop models it: with its camera calibration.
+            from ..kinematics.calibrated import live_urdf
+
+            target = await asyncio.to_thread(live_urdf, target)
+            return FileResponse(
+                target, media_type=media, headers={"Cache-Control": "no-cache"}
+            )
         return FileResponse(target, media_type=media)
 
     # -- Quest-over-USB (adb reverse pose tunnel) ---------------------------

@@ -23,6 +23,7 @@ import {
   startCalibrationRun,
   stopSession,
   useSessionLogs,
+  type CalibrationUse,
   type CommandSpec,
   type FormValue,
   type RobotStatus,
@@ -323,9 +324,12 @@ export function useCalibration({
 export function CalibrationTab({
   calibration,
   disabled,
+  cameraUse = null,
 }: {
   calibration: Pick<Calibration, "entries" | "running" | "busy" | "open">
   disabled: boolean
+  /** Whether Teleop uses the camera calibration, shown on its row. */
+  cameraUse?: CalibrationUse | null
 }) {
   const { entries, running, busy, open } = calibration
   if (entries.length === 0)
@@ -358,6 +362,14 @@ export function CalibrationTab({
                   )}
                 </span>
                 <span className="line-clamp-2 leading-snug text-white/45">{spec.description}</span>
+                {spec.id === "calibration.cameras" && cameraUse && (
+                  <span
+                    title={cameraUse.problems?.join(" ") || undefined}
+                    className={`leading-snug ${cameraUse.in_use ? "text-emerald-300/90" : "text-amber-300/90"}`}
+                  >
+                    {cameraUse.message}
+                  </span>
+                )}
               </span>
               <ChevronRight className="size-4 shrink-0 text-white/35" />
             </button>

@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from ..constants import URDF_PATH
@@ -1527,6 +1527,22 @@ class VRServer:
         # web client fetches the URDF named by urdf_state's ``urdf`` (one per
         # Axol version) and resolves its mesh references (package://assembly/...
         # in the classic one, relative in the generated ones) against /urdf/.
+        @app.get("/urdf/{name}.urdf")
+        async def _urdf(name: str) -> Response:
+            """The robot model as Teleop models it: with its camera calibration."""
+            from ..kinematics.calibrated import live_urdf
+
+            base = URDF_PATH.parent.resolve()
+            target = (base / f"{name}.urdf").resolve()
+            if not target.is_relative_to(base) or not target.is_file():
+                return Response(status_code=404)
+            path = await asyncio.to_thread(live_urdf, target)
+            return FileResponse(
+                path,
+                media_type="application/xml",
+                headers={"Cache-Control": "no-cache"},
+            )
+
         app.mount("/urdf", StaticFiles(directory=str(URDF_PATH.parent)), name="urdf")
 
         @app.get("/__accept")

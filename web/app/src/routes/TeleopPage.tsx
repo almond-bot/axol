@@ -19,6 +19,7 @@ import { BatteryIndicator } from "@/components/jelly-status"
 import { SafetyControl } from "@/components/safety-control"
 import { StopArmsDialog, type StopArmsChoice } from "@/components/stop-arms-dialog"
 import { CalibrationTab, useCalibration } from "@/components/teleop/calibration"
+import { useCalibrationUse } from "@/lib/calibration"
 import { HealthMenu } from "@/components/teleop/health-menu"
 import { RunMenu } from "@/components/teleop/run-menu"
 import { TeleopSettings } from "@/components/teleop/teleop-settings"
@@ -368,6 +369,10 @@ export default function TeleopPage() {
     onError: toast.error,
   })
 
+  // Whether Teleop uses the camera calibration, asked again when Teleop
+  // starts or stops and when a calibration ends.
+  const cameraUse = useCalibrationUse(online, `${teleop?.id ?? ""}:${calibration.running ?? ""}`)
+
   const view = runView({
     online,
     session,
@@ -455,6 +460,7 @@ export default function TeleopPage() {
           jellyStatus={jelly}
           sceneAvailable={hasScene(info)}
           cameraSlots={cameraSlots}
+          modelId={cameraUse?.model_id ?? ""}
           idleHint={view.detail}
           onSolverReady={setSolverReady}
           toolbarStart={
@@ -498,6 +504,7 @@ export default function TeleopPage() {
                 <CalibrationTab
                   calibration={calibration}
                   disabled={!online || busy || op?.lockout === true || updating}
+                  cameraUse={cameraUse}
                 />
               }
               onSave={save}

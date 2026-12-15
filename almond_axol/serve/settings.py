@@ -1069,6 +1069,17 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 },
             ),
             SettingDef(
+                key="kinematics.use_calibration",
+                label="Use camera calibration",
+                type="boolean",
+                help=(
+                    "Teleop places the cameras and the arms from this robot's "
+                    "camera calibration. Turn it off to use the positions from "
+                    "CAD. It applies the next time Teleop starts."
+                ),
+                targets={"teleop": ("kinematics.use_calibration",)},
+            ),
+            SettingDef(
                 key="kinematics.pos_weight",
                 label="Position weight",
                 type="number",

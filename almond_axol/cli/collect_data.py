@@ -84,7 +84,11 @@ from ..lerobot.camera.configuration_zed import (
     ZedCameraConfig,
     resolution_for_dims,
 )
-from ..lerobot.robot.config_axol import AxolRobotConfig, require_matching_ik_backend
+from ..lerobot.robot.config_axol import (
+    AxolRobotConfig,
+    require_bundled_ik_model,
+    require_matching_ik_backend,
+)
 from ..lerobot.rollout import arms_reporting
 from ..lerobot.teleop.config_vr import AxolVRTeleopConfig
 from ..mantis.quality import EpisodeTrackingQuality, quality_ready
@@ -1959,6 +1963,8 @@ def _run_session(
         require_matching_ik_backend(
             cfg.robot_config, cfg.teleop_config.kinematics_config.backend
         )
+        # And the same arm model: the robot's side uses the bundled one.
+        require_bundled_ik_model(cfg.teleop_config.kinematics_config)
 
     # The teleop's action keys must match the robot's: propagate the SKU's
     # gripper capability so the gripperless SKU records no gripper channels.

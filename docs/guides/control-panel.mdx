@@ -382,6 +382,7 @@ The **Robot** tab holds the saved settings that describe your robot. They are sa
 | **Left arm stiffness**, **Right arm stiffness** | How stiff each arm is, from 0 to 1. Lower values make the arm softer. |
 | **Park to zero on stop** | When Teleop stops, the arms go to rest, then hang straight down before the motors turn off. When off, the arms stop at the rest pose. |
 | **IK solver** | **JAX** or **Mink**. See [Mink IK](/operations/mink). |
+| **Use camera calibration** | Teleop places the cameras and the arms from this robot's [camera calibration](/operations/camera-calibration#how-teleop-uses-the-calibration). Turn it off to use the positions from CAD. |
 
 When Jelly is attached, Axol uses **Axol on Jelly** by itself.
 
@@ -407,7 +408,7 @@ The **Calibration** tab lists the calibrations your robot offers. Each one needs
 | Calibration | What it does | More |
 |---|---|---|
 | **Factory calibration (all joints)** | Measures friction and gravity for all 14 joints of both arms. Plan for about 1.5 hours. | [Calibrating Axol](/guides/axol-calibration) |
-| **Calibrate cameras** | Measures where the head and wrist cameras sit. You need the calibration board and about 30 minutes. | [Camera calibration](/operations/camera-calibration) |
+| **Calibrate cameras** | Measures where the head and wrist cameras sit. You need the calibration board and about 30 minutes. The line under it says whether Teleop uses the result. | [Camera calibration](/operations/camera-calibration) |
 | **Set zero position** | Sets the zero of an arm's joints. **Guided** zeros each joint you select against an end stop. **One motor** sets one motor's zero to where it is. | [`motor.set-zero-pos`](/cli/motor-set-zero-pos) |
 | **Friction identification** | Measures one joint's friction. | [`tune.friction`](/cli/tune-friction) |
 | **Gravity CoM identification** | Measures where one link's center of mass is. | [`tune.gravity`](/cli/tune-gravity) |

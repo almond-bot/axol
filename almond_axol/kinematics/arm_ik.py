@@ -645,10 +645,12 @@ class ArmKinematics:
         collision: bool = True,
         collision_margin: float = 0.02,
         tool_offset: tuple[float, float, float] = GRIPPER_TIP_OFFSET,
+        urdf: str | None = None,
     ) -> None:
         """
         Args:
             robot_model:      Axol version (see :func:`~almond_axol.settings.resolve_robot_model`).
+            urdf:             The session's calibrated model (``KinematicsConfig.model_urdf``).
             gripper:          Fitted gripper on the mobile Axol (settings if None).
             jelly:            Jelly design on the mobile Axol (settings if None).
             wrist_camera:     Camera on the parallel grippers (settings if None).
@@ -682,6 +684,7 @@ class ArmKinematics:
             else resolve_wrist_camera(wrist_camera)
         )
         variant = {"gripper": gripper, "jelly": jelly, "wrist_camera": camera}
+        variant["urdf"] = self.urdf = urdf or None
         self.robot_model = model
         self.gripper = gripper
         self.jelly = jelly

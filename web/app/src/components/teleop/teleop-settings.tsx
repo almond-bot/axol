@@ -70,6 +70,7 @@ export const ROBOT_SETTING_KEYS = [
   "axol.right_stiffness",
   "teleop.park_to_zero",
   "kinematics.backend",
+  "kinematics.use_calibration",
 ] as const
 
 /** The settings of {@link ROBOT_SETTING_KEYS} this robot has: the mount

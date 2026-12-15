@@ -27,6 +27,8 @@ export const F = ({ children }) => <code style={{ whiteSpace: "nowrap" }}>{child
 | <F>--{prefix}wrist_camera</F> | `None` | Camera on each parallel gripper: `zed_x_one_s` or `zed_x_nano`. Teleop sets it from `--axol.wrist_camera`. Every version but `classic` uses it to pick a model. `None` reads `axol.wrist_camera` from the shared settings. |
 | <F>--{prefix}gripper</F> | `None` | Fitted gripper: `parallel`, `parcel_v1` or `parcel_v2`. Teleop sets it from `--axol.gripper`, and only Axol on Jelly uses it to pick a model. `None` reads `axol.gripper` from the shared settings. |
 | <F>--{prefix}jelly_design</F> | `None` | Which Jelly Axol rides on: `v1` or `v2`. Teleop sets it from `--jelly.design`, and only Axol on Jelly uses it to pick a model. `None` reads `jelly.design` from the shared settings. |
+| <F>--{prefix}use_calibration</F> | `True` | Teleop places the cameras and the arms from this robot's [camera calibration](/operations/camera-calibration#how-teleop-uses-the-calibration). `False` uses the positions from CAD. Only Teleop reads it. |
+| <F>--{prefix}model_urdf</F> | `None` | A URDF file to solve with in place of the bundled model. Teleop sets it to this robot's calibrated model when it starts. Leave it unset. |
 
 <Note>
   **Mantis mode** replaces any of these still at their default with `pos_weight 200`, `ori_weight 120`, `manipulability_weight 0`, `self_collision_margin 0.02`, `max_joint_delta 0.05`, `max_iterations 12`. A value you set explicitly still wins.

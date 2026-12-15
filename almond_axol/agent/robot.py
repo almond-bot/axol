@@ -2718,6 +2718,9 @@ class RobotTools:
             getattr(kin, "wrist_camera", None),
         ]
         named = "/".join("unknown" if p is None else str(p) for p in parts)
+        urdf = getattr(kin, "urdf", None)
+        if urdf:  # a calibrated model places the arms anew: its own corrections
+            named += "/" + str(urdf).rsplit(".cal-", 1)[-1].removesuffix(".urdf")
         return f"v{OFFSETS_SETUP_VERSION}/{named}"
 
     def measure(

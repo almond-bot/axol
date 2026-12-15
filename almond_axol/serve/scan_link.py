@@ -57,7 +57,8 @@ def tip_camera_mounts(kinematics: Any, lift: float | None) -> dict[str, np.ndarr
     model = getattr(kinematics, "robot_model", None)
     if model is None:
         return {}
-    path = urdf_path(
+    # The session's calibrated model, when the planner solves with one.
+    path = getattr(kinematics, "urdf", None) or urdf_path(
         model,
         gripper=getattr(kinematics, "gripper", "parallel"),
         jelly=getattr(kinematics, "jelly", "v1"),

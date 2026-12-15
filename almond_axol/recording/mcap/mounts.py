@@ -10,7 +10,9 @@ it, per episode:
   camera's left optical frame in ``root``). The tree keeps its shape: the
   measured pose becomes the frame's own fixed joint, solved through the CAD
   chain between the two frames, so a TF lookup between them returns the
-  file's value.
+  file's value. Reading the file and placing its frames are
+  :mod:`almond_axol.kinematics.calibrated`'s, shared with live Teleop's
+  model, so an episode's tree and the live scene agree.
 - **The ZED factory stereo calibration** places the right head eye from the
   left one (after the left eye's own measured or CAD placement).
 - **Frames the URDF lacks**: each gripper's tool centre (``<side>_tcp``) and
@@ -33,12 +35,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ...camera_calibration.file import (
-    CalibrationFileError,
-    CameraCalibration,
-    FrameTransform,
-)
-from ...camera_calibration.file import load as load_calibration_file
+from ...camera_calibration.file import CameraCalibration, FrameTransform
+from ...kinematics.calibrated import measured_edge, mount_edges, read_calibration
 from .scene import Scene, camera_frame_id
 
 _logger = logging.getLogger(__name__)
@@ -101,92 +99,13 @@ def joint_offsets(scene: Scene, frames: EpisodeFrames) -> dict[str, float]:
     }
 
 
-def read_calibration(
-    path: Path, robot_serial: str | None, allow_failed: bool = False
-) -> tuple[CameraCalibration | None, str]:
-    """The usable calibration file at ``path`` and ``""``, or ``None`` and why not.
-
-    ``allow_failed`` also uses a file whose calibration failed its checks; the
-    episode's ``calibration_result`` then says ``fail``.
-    """
-    try:
-        calibration = load_calibration_file(path)
-    except CalibrationFileError as exc:
-        return None, str(exc)
-    if calibration is None:
-        return None, f"there is no camera calibration file ({path})"
-    problem = calibration.problem_for(robot_serial, allow_failed=allow_failed)
-    if problem is not None:
-        return None, problem
-    return calibration, ""
-
-
-def _rigid_chain(scene: Scene, frame: str) -> list[str]:
-    """``frame`` and the links above it reached through fixed joints only."""
-    tree = scene.tree
-    out = [frame]
-    link = frame
-    while True:
-        joint = tree.parent_joint.get(link)
-        if joint is None or joint.moving:
-            return out
-        link = joint.parent
-        out.append(link)
-
-
-def _pose_in(
-    scene: Scene, edges: dict[str, np.ndarray], frame: str, ancestor: str
-) -> np.ndarray:
-    """``frame``'s pose in ``ancestor`` through fixed joints (``edges`` first)."""
-    tree = scene.tree
-    chain = []
-    link = frame
-    while link != ancestor:
-        joint = tree.parent_joint[link]
-        chain.append(joint)
-        link = joint.parent
-    out = np.eye(4)
-    for joint in reversed(chain):
-        out = out @ edges.get(joint.child, joint.origin)
-    return out
-
-
 def _measured_edge(
     scene: Scene, edges: dict[str, np.ndarray], entry: FrameTransform
 ) -> tuple[np.ndarray | None, str, set[str]]:
-    """The child's own joint transform that puts it where ``entry`` says.
-
-    Returns ``(transform, "", frames it depends on)``, or ``(None, reason, _)``.
-    """
-    tree = scene.tree
-    parent, child = entry.parent, entry.child
-    for name in (parent, child):
-        if not tree.has_link(name):
-            return None, f"{child}: there is no {name} frame on this robot", set()
-    joint = tree.parent_joint.get(child)
-    if joint is None or joint.moving:
-        return None, f"{child}: not a fixed frame", set()
-    child_chain = _rigid_chain(scene, joint.parent)
-    parent_chain = _rigid_chain(scene, parent)
-    if child in parent_chain:
-        return (
-            None,
-            f"{child}: placed relative to {parent}, which hangs below it",
-            set(),
-        )
-    common = next((link for link in parent_chain if link in child_chain), None)
-    if common is None:
-        return (
-            None,
-            f"{child}: {parent} moves relative to it (a moving joint is between them)",
-            set(),
-        )
-    depends = set(parent_chain[: parent_chain.index(common)]) | set(
-        child_chain[: child_chain.index(common)]
-    )
-    to_parent = _pose_in(scene, edges, parent, common)
-    to_mount = _pose_in(scene, edges, joint.parent, common)
-    return np.linalg.inv(to_mount) @ to_parent @ entry.matrix(), "", depends
+    """The child's own joint transform that puts it where ``entry`` says
+    (:func:`almond_axol.kinematics.calibrated.measured_edge`, which live
+    Teleop's model uses too)."""
+    return measured_edge(scene.tree, edges, entry)
 
 
 def _camera_serials(scene: Scene) -> dict[str, int]:
@@ -236,31 +155,8 @@ def _apply_file(
             )
             continue
         pending.append(entry)
-    placed: set[str] = set()
-    children = {e.child for e in pending}
-    # A frame placed relative to another measured frame waits for that one.
-    while pending:
-        progress = False
-        for entry in list(pending):
-            transform, reason, depends = _measured_edge(scene, edges, entry)
-            if transform is None:
-                skipped.append(reason)
-                pending.remove(entry)
-                children.discard(entry.child)
-                progress = True
-                continue
-            if (depends & children) - placed - {entry.child}:
-                continue
-            edges[entry.child] = transform
-            placed.add(entry.child)
-            pending.remove(entry)
-            progress = True
-        if not progress:
-            skipped += [
-                f"{e.child}: placed in a loop of measured frames" for e in pending
-            ]
-            break
-    return placed, skipped
+    _edges, placed, unplaced = mount_edges(scene.tree, pending, edges)
+    return placed, skipped + unplaced
 
 
 def resolve(

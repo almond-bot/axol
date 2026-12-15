@@ -222,7 +222,10 @@ class RobotPoser:
             if model is not AxolModel.CLASSIC
             else "zed_x_one_s",
         )
-        return cls.from_urdf(path)
+        from ..kinematics.calibrated import live_urdf  # noqa: PLC0415
+
+        # With this robot's camera calibration, as Teleop's model has it.
+        return cls.from_urdf(live_urdf(path))
 
     def has_link(self, link: str) -> bool:
         return link in self.chain.links

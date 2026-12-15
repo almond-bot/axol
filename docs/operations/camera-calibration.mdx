@@ -1,13 +1,16 @@
 ---
 title: "Calibrating the Cameras"
-description: "Measure where the cameras sit on your Axol so MCAP episodes place them from measurements, not CAD."
+description: "Measure where the cameras sit on your Axol so Teleop and MCAP episodes place them from measurements, not CAD."
 ---
 
-MCAP episodes place each camera in the transform tree. Without a camera calibration, those positions come from CAD. **Calibrate cameras** measures where the head camera and each wrist camera sit on your Axol, and how far some arm joints read from their true angle. It saves the result, and episodes use it from the next episode on.
+Teleop and MCAP episodes place each camera and each arm on the robot. Without a camera calibration, those positions come from CAD. **Calibrate cameras** measures where the head camera and each wrist camera sit on your Axol, and how far some arm joints read from their true angle. It saves the result. Teleop uses it the next time it starts, and episodes use it from the next episode on.
 
 Calibrate after you fit the Camera Kit, and after the arms are zeroed. Calibrate again after you move, remount or replace a camera, or after an arm is re-zeroed.
 
-Each calibration records which [joint zeroing](/cli/motor-set-zero-pos#zeroing-record) each arm was on. When an arm is re-zeroed later, its episodes still use the calibration, but their metadata and `axol mcap.check` say the arm was re-zeroed.
+Each calibration records which [joint zeroing](/cli/motor-set-zero-pos#zeroing-record) each arm was on. When an arm is re-zeroed later:
+
+- Teleop stops using that arm's joint offsets and wrist camera position. See [How Teleop uses the calibration](#how-teleop-uses-the-calibration).
+- The arm's episodes still use the calibration, but their metadata and `axol mcap.check` say the arm was re-zeroed.
 
 ## What you need
 
@@ -157,6 +160,7 @@ The tool saves every calibration to `~/.almond/camera_calibration.json`, replaci
 
 - Data collection uses it only with `--allow_failed_camera_calibration true`. See [Camera mounts](/operations/mcap#camera-mounts).
 - Without that flag, recordings place the cameras from CAD until a calibration passes, even if the one it replaced had passed.
+- Teleop doesn't use a failed calibration. It places the cameras and the arms from CAD until a calibration passes.
 
 To fix a failed check:
 
@@ -220,6 +224,36 @@ Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `
 
 Keep each package with the episodes recorded under that calibration.
 
+## How Teleop uses the calibration
+
+When Teleop starts, it reads `~/.almond/camera_calibration.json`. It uses the file only when it passed, names this robot and hasn't expired. The 3D scene, the arm planner, the IK solver and the [agent](/guides/agent) then place the cameras and the arms from it:
+
+- The head camera and each wrist camera sit where the file says.
+- Each joint offset is added to that joint's reading before the arm is placed. A place you pick in the 3D scene, or one the agent chooses, is reached with the offsets applied.
+- Joint angles keep their meaning. The rest pose, saved poses and joint limits are the angles the joints report.
+
+To check, open **Settings**, then **Calibration**. The line under **Calibrate cameras** reads **In use by Teleop.**, or says why not. Teleop logs the same when it starts, with each joint offset. The Host Computer also answers at `/api/calibration/status`.
+
+Teleop leaves part of a calibration out in these cases:
+
+| Case | What Teleop does | What to do |
+|---|---|---|
+| An arm was zeroed after the calibration | Leaves out that arm's joint offsets and wrist camera position. Keeps the head camera's position. | Calibrate the cameras again. |
+| A joint offset is over 5 degrees | Leaves out that arm's joint offsets and wrist camera position. | Zero that arm with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |
+| An arm's accuracy is over 10 mm or 5 degrees | Leaves out that arm's joint offsets and wrist camera position. | Check that the wrist camera mount and the gripper are tight, then calibrate again. |
+| A camera is more than 25 mm or 6 degrees from CAD | Leaves that camera at its CAD position. | Check the camera mount is tight, then calibrate again. |
+| A camera was swapped after calibrating | Leaves that camera at its CAD position. | Calibrate the cameras again. |
+
+Teleop doesn't use the file at all in these cases:
+
+- The calibration failed, expired or names another robot.
+- **Use camera calibration** is off. It is on the **Robot** tab of **Settings**, and saved as `kinematics.use_calibration`.
+- Teleop runs in the simulator (`axol teleop --sim`).
+
+Restart Teleop after you calibrate from the command line or change **Use camera calibration**. A calibration run from the Teleop page restarts Teleop for you.
+
+Data collection drives the arms with the CAD positions. Its episodes use the calibration as the next section describes.
+
 ## How episodes use the calibration
 
 At the start of every episode, `collect-data` reads `~/.almond/camera_calibration.json`. It uses the file only when it passed and names this robot. The robot is named by its Axol hub serial.
@@ -244,7 +278,7 @@ The sim run takes about 40 minutes on an 8-core computer, most of it rendering v
 
 ## Use your own calibration
 
-You can measure the cameras another way, for example with motion capture, and write the file yourself. `collect-data` reads any file in this form:
+You can measure the cameras another way, for example with motion capture, and write the file yourself. Teleop and `collect-data` read any file in this form:
 
 ```json
 {
@@ -266,7 +300,7 @@ You can measure the cameras another way, for example with motion capture, and wr
 - The parent must be fixed to the child, with no moving joint between them.
 - `camera_serial` is optional. When it is set, the transform applies only while that camera is fitted.
 - `due_at` is optional. When it is set, the file isn't used after that time.
-- `joint_offsets_rad` is optional. It gives a zero offset in radians for any arm joint, by its `/joint_states` name. Episodes add it to that joint's position. Each offset must be 10 degrees or less.
+- `joint_offsets_rad` is optional. It gives a zero offset in radians for any arm joint, by its `/joint_states` name. Episodes add it to that joint's position. Each offset must be 10 degrees or less. Teleop uses an arm's offsets only when each is 5 degrees or less.
 - Frame names can be the defaults below or the names you set with `--mcap_frames`.
 - List only the frames you measured. Every other frame comes from the URDF.
 

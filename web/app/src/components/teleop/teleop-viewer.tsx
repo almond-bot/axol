@@ -113,7 +113,8 @@ function loadRobot(
   model: AxolModel,
   gripper: GripperType,
   jelly: JellyDesign,
-  camera: WristCamera
+  camera: WristCamera,
+  modelId: string
 ): Promise<URDFRobot> {
   return new Promise((resolve, reject) => {
     const manager = new LoadingManager()
@@ -142,7 +143,7 @@ function loadRobot(
       check()
     }
     loader.load(
-      urdfUrl(model, gripper, jelly, camera),
+      urdfUrl(model, gripper, jelly, camera, modelId),
       (value) => {
         robot = value
       },
@@ -1667,6 +1668,7 @@ export default function JogViewer({
   gripper,
   jelly = "v1",
   camera = "zed_x_one_s",
+  modelId = "",
   state,
   plan,
   preview = null,
@@ -1690,6 +1692,8 @@ export default function JogViewer({
   jelly?: JellyDesign
   /** The camera on each parallel gripper (it has a URDF per camera). */
   camera?: WristCamera
+  /** The calibrated robot model's id (the host has a URDF per calibration). */
+  modelId?: string
   state: JogState | null
   plan: JogPlan | null
   /** The live IK preview of each moved target, shown as the ghost until there is a plan. */
@@ -1754,8 +1758,8 @@ export default function JogViewer({
     // starts from empty state.
     let cancelled = false
     Promise.all([
-      loadRobot(robotModel, gripper, jelly, camera),
-      loadRobot(robotModel, gripper, jelly, camera),
+      loadRobot(robotModel, gripper, jelly, camera, modelId),
+      loadRobot(robotModel, gripper, jelly, camera, modelId),
     ])
       .then(([robot, ghostRobot]) => {
         if (cancelled) return
@@ -1773,7 +1777,7 @@ export default function JogViewer({
     return () => {
       cancelled = true
     }
-  }, [robotModel, gripper, jelly, camera])
+  }, [robotModel, gripper, jelly, camera, modelId])
 
   if (error)
     return (

@@ -192,6 +192,8 @@ for q in plan_linear_segment(solver, q_a, q_b, speed=0.25, ang_speed=1.2, rate=2
 | `mount` | `None` | Mount without Jelly: `classic`, `standalone`, `ox_cart` or `owl`. `None` reads `kinematics.mount` from the shared settings. |
 | `gripper` | `None` | Fitted gripper: `parallel`, `parcel_v1` or `parcel_v2`. `None` reads `axol.gripper` from the shared settings. |
 | `backend` | `"jax"` | IK backend: `"jax"` (Pyroki, the default) or `"mink"`. The control panel sets it with **IK solver** under **Kinematics**. |
+| `use_calibration` | `True` | Teleop places the cameras and the arms from this robot's [camera calibration](/operations/camera-calibration#how-teleop-uses-the-calibration). `False` uses the positions from CAD. |
+| `model_urdf` | `None` | A URDF file to solve with in place of the bundled model. Teleop sets it to this robot's calibrated model when it starts. |
 
 When the headset elbow hint is on (`elbow_weight` above `0`), it is projected onto the elbow positions the robot can reach and fades out above shoulder height (see `elbow_fade_band`). In plain teleop with the hint off, the posture attractor sets the arm's swivel. Box mode can pass its own "elbows out" hint with a per-call weight, through `ik(elbow_weight=...)` and with no fade. It is set by `VRTeleopConfig.box_elbow_out` and `box_elbow_weight`, and is off by default.
 

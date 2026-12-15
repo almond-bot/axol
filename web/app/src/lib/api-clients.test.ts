@@ -160,6 +160,12 @@ describe("supervisor API client", () => {
     expect(api.urdfUrl("mobile", "parcel").endsWith("/api/urdf/axol_jelly_parcel.urdf")).toBe(true)
     expect(api.urdfUrl("classic", "parcel").endsWith("/api/urdf/axol.urdf")).toBe(true)
     expect(api.urdfUrl("ox_cart").endsWith("/api/urdf/axol_ox_cart.urdf")).toBe(true)
+    // A calibrated model has its own id, so the page fetches it again.
+    expect(
+      api
+        .urdfUrl("mobile", "parallel", "v2", "zed_x_nano", "9b17")
+        .endsWith("/api/urdf/axol_jelly_v2_nano.urdf?v=9b17")
+    ).toBe(true)
     expect(api.urdfUrl("owl", "parcel").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
     // Jelly v2 has a model per gripper.
     expect(api.urdfUrl("mobile", "parallel", "v2").endsWith("/api/urdf/axol_jelly_v2.urdf")).toBe(

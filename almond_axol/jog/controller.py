@@ -421,6 +421,8 @@ class JogController:
         model = getattr(kinematics, "robot_model", None)
         if model is None:
             return None
+        if getattr(kinematics, "urdf", None):
+            return Path(kinematics.urdf)  # the session's calibrated model
         return urdf_path(
             model,
             gripper=getattr(kinematics, "gripper", "parallel"),
