@@ -1045,7 +1045,8 @@ class JogController(TwoArmMoves):
     ) -> bool:
         """Whether ``arm`` gets to the first of ``poses`` by a clear path,
         its gripper open, and reaches each of the others from there (without
-        the scene: the last centimetres to an object). Nothing is planned to
+        the scene: the last centimetres to an object). A two-finger gripper
+        may be turned half a turn for all of them. Nothing is planned to
         run. Quick when it doesn't: whether the arm reaches them at all is
         asked first. For a caller choosing between ways to pick something;
         its searches share their time with the move's (:meth:`_budget_for`).
@@ -1074,10 +1075,17 @@ class JogController(TwoArmMoves):
         left = PLAN_BUDGET_S * CHOOSING_SHARE - before
         if left <= 0.0:
             return False  # no time left for another pose: the move decides
+        # The gripper turned half a turn is the same grasp, and often the only
+        # way round that leaves the arm room to go down and back up.
+        level = [
+            w
+            for w in self._ways(planner, side, targets[0], q_now)
+            if not (w.note or {}).get("lean_deg")
+        ]
         plan, way = planner.plan_ways(
             q_now,
             side,
-            [Way(targets[0])],
+            level or [Way(targets[0])],
             speed=self._arm_speed,
             rate=self._rate,
             min_duration=self._min_duration,
@@ -1087,12 +1095,19 @@ class JogController(TwoArmMoves):
             budget=budget.part(left),
         )
         there = plan.moves[side].solution.q
-        if way is not None and all(
-            planner.solve(there, side, target, lift, grip=(1.0, 1.0)).reached
-            for target in targets[1:]
-        ):
-            self._ahead = (side, targets[0], lift, time.monotonic(), plan)
-            return True
+        if way is not None:
+            # As the gripper is turned for the first, for the others too.
+            turn = np.asarray(targets[0][1]).T @ np.asarray(way.pose[1])
+            if all(
+                planner.solve(
+                    there, side, (p, (np.asarray(r) @ turn).astype(np.float32)),
+                    lift, grip=(1.0, 1.0),
+                ).reached
+                for p, r in targets[1:]
+            ):  # fmt: skip
+                if np.allclose(turn, np.eye(3), atol=1e-4):
+                    self._ahead = (side, targets[0], lift, time.monotonic(), plan)
+                return True
         self._refused = (
             side,
             np.asarray(q_now).copy(),

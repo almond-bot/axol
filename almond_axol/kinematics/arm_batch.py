@@ -145,6 +145,11 @@ class ArmBatch:
         self._table: dict[str, tuple[np.ndarray, Any]] = {}
         self._cuts: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
+    def limits(self, side: Any) -> tuple[np.ndarray, np.ndarray]:
+        """``side``'s lowest and highest joint positions (rad, ``(7,)``)."""
+        arm = self._kin._arms[side]
+        return np.asarray(arm.lower, np.float64), np.asarray(arm.upper, np.float64)
+
     # -- kinematics ----------------------------------------------------------
 
     def frames(

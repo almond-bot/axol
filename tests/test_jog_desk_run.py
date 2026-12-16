@@ -154,7 +154,7 @@ def test_a_refusal_names_the_arm_that_reaches_it(
     controller = _controller(planner, "pick", DATA["pick_q"])
     _, quaternion = _pick()["left"]
     plan = controller.plan_reaching(
-        {"left": ([0.3, -0.36, 0.5], quaternion)}, {"left": 0.4}, obstacles=_transit()
+        {"left": ([0.35, -0.3, 0.5], quaternion)}, {"left": 0.4}, obstacles=_transit()
     )
     assert plan["problem"] is not None and plan["otherArm"] == "right"
     assert plan["problem"].endswith("The right arm can reach it.")

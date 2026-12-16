@@ -47,12 +47,15 @@ _logger = logging.getLogger(__name__)
 # one, so a contact from before it may be in another scene's frame.
 _STARTED = time.time()
 
-# The push at the fingertips that counts as touching (N). No recorded run
-# has the arm's torques yet, so it is a choice: well over what friction
-# changes do to the estimate, a third of the guard's own threshold. Each
-# descent's readings are kept with its move (:attr:`Feel.log`) to set it
-# from data.
+# The push at the fingertips that counts as touching (N), and on the slow part
+# of the way down to a pick. From descents on a robot (left arm, parallel
+# fingers): in free air the estimate reaches 3.1 N at speed and 2.0 N on the
+# slow part. At 4 N the fingertips had stood on the table for a third of a
+# second while the arm went on pushing, and a descent that ended at 2.9 N hadn't
+# touched at all. Each descent's readings are kept with its move
+# (:attr:`Feel.log`).
 TOUCH_FORCE_N = 4.0
+SLOW_FORCE_N = 2.8
 # Set this in the environment of `axol serve` to try another (N).
 TOUCH_FORCE_ENV = "AXOL_TOUCH_FORCE_N"
 TOUCH_FORCE_MIN_N = 2.0
@@ -86,6 +89,12 @@ TOUCH_SPEED_M_S = 0.02
 # The slow part starts this far above where the surface should be (m): more
 # while this arm hasn't touched it yet (the arm's model was 2 to 4 cm off).
 SLOW_M = 0.03
+# From this close above where the surface should be (m) it is slower still,
+# so the fingers have hardly bent when the push is felt. More while this arm
+# hasn't touched it yet: it met one 1.2 to 1.5 cm above where it was seen.
+LAST_M = 0.012
+LAST_UNKNOWN_M = 0.025
+LAST_SPEED_M_S = 0.01
 SLOW_UNKNOWN_M = 0.045
 # Seconds for the fingers to relax after the arm stops pushing.
 RELAX_S = 0.3
@@ -116,14 +125,16 @@ SAME_PLACE_M = 0.35
 NEAR_PLACE_M = 0.03
 
 
-def touch_force() -> float:
-    """:data:`TOUCH_FORCE_N`, or what the environment asks for, in range."""
+def touch_force(usual: float | None = None) -> float:
+    """``usual`` (default :data:`TOUCH_FORCE_N`), or what the environment asks
+    for, in range."""
+    usual = TOUCH_FORCE_N if usual is None else usual
     try:
         value = float(os.environ.get(TOUCH_FORCE_ENV, ""))
     except ValueError:
-        return TOUCH_FORCE_N
+        return usual
     if not math.isfinite(value):
-        return TOUCH_FORCE_N
+        return usual
     return min(TOUCH_FORCE_MAX_N, max(TOUCH_FORCE_MIN_N, value))
 
 

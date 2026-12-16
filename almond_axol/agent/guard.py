@@ -65,7 +65,7 @@ from ..kinematics.arm_ik import (
     points_near_capsules,
 )
 from ..robot.control import ContactWatchdog
-from .feel import Feel
+from .feel import Feel, touch_force
 
 _logger = logging.getLogger(__name__)
 
@@ -143,6 +143,9 @@ class Watch:
     feel: np.ndarray | None = None
     """For a move meant to touch: the way back from the surface (torso
     frame, unit). A light push along it at the fingertips ends the move."""
+    feel_force: float | None = None
+    """The push that counts for :attr:`feel` (N); None: the usual one. One
+    set in the environment goes before both."""
     feel_after: Feel | None = None
     """The feel of the descent this one goes on from."""
     track: Any = None
@@ -242,8 +245,9 @@ class MoveGuard:
             and self._watchdog.threshold > 0  # 0: contact sensing is off
         ):
             self.feel = Feel(
-                self._kin, watch.arm, watch.feel, self._push, after=watch.feel_after
-            )
+                self._kin, watch.arm, watch.feel, self._push,
+                force_n=touch_force(watch.feel_force), after=watch.feel_after,
+            )  # fmt: skip
         self._behind_since: float | None = None
         self._scene_at = -math.inf
         self._prepared: Any = None

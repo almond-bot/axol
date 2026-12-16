@@ -139,6 +139,10 @@ PATH_UNDER = (
     "The way there passes under the edge of a table or shelf. Move the "
     "target, or clear the way."
 )
+NEEDS_POSTURE = (
+    "The {arm} arm can't get there in the posture it is in. It would have to "
+    "swing round into another one. Go to rest, then line up again."
+)
 PATH_WANDERS = (
     "The only way there is a long detour, so the target is out of reach from "
     "here. Move the target closer."
@@ -154,6 +158,31 @@ _WAY_POSTURES = 2
 _WAY_APART_RAD = 0.25
 # A pose this close to clear of the scene (m) is solved again from above.
 _WAY_NEAR_MISS_M = 0.012
+
+# A move turns no joint further than this (rad): so much for any move, and so
+# much more per metre the gripper goes and per radian it was asked to turn. A
+# gripper a few centimetres from its target gets there by small turns of the
+# joints, or the arm is in the wrong posture for it: going round by another
+# posture swings the whole arm through the workspace. On a robot, an 8 cm
+# move took 1040 degrees of joint travel, shoulder 2 to -180.
+_TURN_BASE_RAD = 0.5
+_TURN_PER_M = 4.0
+_TURN_PER_RAD = 1.2
+_TURN_MAX_RAD = 2.8
+# ... and the gripper goes no further than straight to its target by more
+# than this (m): so much, and so much per metre between the two.
+_SWING_BASE_M = 0.08
+_SWING_PER_M = 1.0
+# A move at least this long (m) may choose the arm's posture. It takes one
+# the arm can go on from: this far (m) down and back up along the way the
+# fingers point, in the same posture. A posture that can't costs this much
+# (rad of travel) for each; one with a joint within _ROOM_RAD of its limit
+# costs up to _ROOM_COST for each such joint.
+_POSTURE_M = 0.15
+_ROOM_M = 0.10
+_NO_ROOM_COST = 4.0
+_ROOM_RAD = 0.35
+_ROOM_COST = 1.0
 
 # Reaching further (JogPlanner.reach): the lift heights tried (fractions of
 # travel), the base moves tried (m, torso frame: +x forward, +y left), the
@@ -905,6 +934,17 @@ class JogPlanner:
         timing = {"speed": speed, "rate": rate, "min_duration": min_duration}
         place = {"lift_raised": lift_raised, "grip": grip}
         asked = ways[0]
+        # Each way its own: leaning the gripper takes turning its wrist.
+        most = {id(w): self._bounds(q_now, arm, w.pose)[0] for w in ways}
+        loose = self._bounds(q_now, arm, asked.pose)[1]
+        near = loose < SWING_M
+        own = self.indices(arm)
+
+        def turns(q: np.ndarray, way: Way) -> bool:
+            """Whether going to ``q`` for ``way`` turns no joint too far."""
+            far = np.max(np.abs(np.asarray(q)[own] - q_now[own]))
+            return bool(far <= most[id(way)])
+
         scene = self.obstacles_for(
             obstacles, q_now, [asked.pose], lift_raised, grip=grip
         )
@@ -921,11 +961,12 @@ class JogPlanner:
             first, _free = self.solve_clear(
                 q_now, arm, asked.pose, seed=seed, obstacles=scene, free=free, **place
             )
-            if first.reached and space.clear(first.q)[0]:
+            if first.reached and turns(first.q, asked) and space.clear(first.q)[0]:
                 here = [(first, asked)]
                 line = [np.asarray(q_now, np.float64), np.asarray(first.q, np.float64)]
                 if (
-                    swing(space, line, arm) <= SWING_M
+                    swing(space, line, arm) <= loose
+                    and (near or self._room(arm, asked.pose, first.q) < 1.0)
                     and space.goes_through(line)
                     and (
                         plan := self._finish(
@@ -946,6 +987,8 @@ class JogPlanner:
         found = here + [f for f in found if not any(f[0] is h[0] for h in here)]
         if nearest is not None and nearest.score < closest.score:
             closest = nearest
+        reached = bool(found)
+        found = [f for f in found if turns(f[0].q, f[1])]
         goals = [np.asarray(g.q, dtype=np.float64) for g, _way in found]
 
         def finish(
@@ -962,8 +1005,9 @@ class JogPlanner:
             straight = space.joins([(start, g) for g in goals])
             for k in np.flatnonzero(straight):
                 line = [start, goals[k]]
-                if swing(space, line, arm) > SWING_M:
-                    wide.append((int(k), line))
+                if swing(space, line, arm) > loose:
+                    if not near:
+                        wide.append((int(k), line))
                     continue
                 plan = finish(int(k), line)
                 if plan is not None:
@@ -975,8 +1019,9 @@ class JogPlanner:
         )
         if way_round is not None:
             points, k = way_round
-            if swing(space, points, arm) > SWING_M:
-                wide.append((k, points))
+            if swing(space, points, arm) > loose:
+                if not near:
+                    wide.append((k, points))
             else:
                 plan = finish(k, points)
                 if plan is not None:
@@ -987,7 +1032,9 @@ class JogPlanner:
                 return plan, found[k][1]
 
         # Refused. Say the one thing that stopped it.
-        if goals:
+        if reached and not goals:
+            problem = NEEDS_POSTURE.format(arm=arm)
+        elif goals:
             closest = found[0][0]
             line = np.linspace(0.0, 1.0, 41)[1:, None]
             fault = space.fault(start + (goals[0] - start) * line)
@@ -1018,6 +1065,57 @@ class JogPlanner:
             ),
             None,
         )
+
+    def _bounds(self, q_now: np.ndarray, arm: Arm, pose: Pose) -> tuple[float, float]:
+        """For a move of ``arm`` to ``pose``: how far a joint may turn (rad,
+        :data:`_TURN_BASE_RAD`), and how much further than straight there the
+        gripper may go (m, :data:`_SWING_BASE_M`)."""
+        tip, rotation = self._kin.tip(np.asarray(q_now, np.float64), arm)
+        away = float(np.linalg.norm(np.asarray(pose[0], np.float64) - tip))
+        turned = rotation_angle(
+            np.asarray(rotation, np.float64), np.asarray(pose[1], np.float64)
+        )
+        # The gripper turned half a turn is the same one for most moves.
+        half = np.asarray(pose[1], np.float64) @ np.diag([-1.0, -1.0, 1.0])
+        turned = min(turned, rotation_angle(np.asarray(rotation, np.float64), half))
+        most = _TURN_BASE_RAD + _TURN_PER_M * away + _TURN_PER_RAD * turned
+        loose = _SWING_BASE_M + _SWING_PER_M * away
+        if away >= _POSTURE_M:
+            loose = SWING_M
+        return min(most, _TURN_MAX_RAD), min(loose, SWING_M)
+
+    def _room(self, arm: Arm, pose: Pose, q: np.ndarray) -> float:
+        """What ``arm``'s posture ``q`` at ``pose`` costs for what comes
+        next (see :data:`_POSTURE_M`)."""
+        return float(
+            self._rooms(arm, [pose], np.asarray(q)[None, self.indices(arm)])[0]
+        )
+
+    def _rooms(self, arm: Arm, poses: list[Pose], q_arm: np.ndarray) -> np.ndarray:
+        """:meth:`_room` of each of ``q_arm`` (``(n, 7)``) at its pose."""
+        batch = self._kin.batch
+        low, high = batch.limits(arm)
+        cost = np.zeros(len(q_arm))
+        tight = np.zeros_like(q_arm)
+        position = np.array([p[0] for p in poses], np.float64)
+        rotation = np.array([p[1] for p in poses], np.float64)
+        for along in (0.0, -_ROOM_M, _ROOM_M):
+            q = q_arm
+            if along:
+                ik = batch.solve(
+                    q_arm, arm, position + along * rotation[:, :, 2], rotation
+                )
+                most = _TURN_BASE_RAD + _TURN_PER_M * _ROOM_M
+                fails = (
+                    (ik.position_error > REACH_POS_TOLERANCE_M)
+                    | (ik.orientation_error > REACH_ORI_TOLERANCE_RAD)
+                    | (np.abs(ik.q - q_arm).max(axis=1) > most)
+                )
+                cost += _NO_ROOM_COST * fails
+                q = np.where(fails[:, None], q_arm, ik.q)
+            left = np.minimum(q - low, high - q)
+            tight = np.maximum(tight, np.clip(1.0 - left / _ROOM_RAD, 0.0, 1.0))
+        return cost + _ROOM_COST * tight.sum(axis=1)
 
     def _finish(
         self,
@@ -1125,6 +1223,9 @@ class JogPlanner:
             + 0.15 * turn.sum(axis=1)
             + np.array([ways[k].cost for k in which[rows]])
         )
+        tip = np.asarray(kin.tip(start, arm)[0], np.float64)
+        if float(np.linalg.norm(tip - positions[0][0])) >= _POSTURE_M:
+            cost += self._rooms(arm, [ways[k].pose for k in which[rows]], ik.q[rows])
         rows = rows[np.argsort(cost, kind="stable")]
         full = np.tile(start, (len(rows), 1))
         full[:, own] = ik.q[rows]

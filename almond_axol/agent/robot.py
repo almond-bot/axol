@@ -93,6 +93,8 @@ ZOOM_MIN_PX = 32
 STANDOFF_M = 0.10
 # How far the gripper lifts after a pick, or backs off after a place (m).
 LIFT_M = 0.10
+# A pick lifts by the first of these the arm can plan (m).
+LIFTS_M = (LIFT_M, 0.06, 0.04)
 # How far past the picked surface a pick reaches (m), so the fingers go
 # round the object rather than stopping at its top. Used by the one-point
 # moves, and by a pick when the scene shows no surface under the object.
@@ -1218,6 +1220,7 @@ class RobotTools:
         track: Any = None,
         feel_along: np.ndarray | None = None,
         feel_after: feel.Feel | None = None,
+        feel_force: float | None = None,
         tip_speed: float | None = None,
         share: float = APPROACH_SPEED,
     ) -> dict[str, Any]:
@@ -1247,7 +1250,8 @@ class RobotTools:
                     session, arm, [float(v) for v in goal], quaternion,
                     grip=grip, reach=reach, touch=touch, track=track,
                     T_scene_torso=to_scene, feel_along=feel_along,
-                    feel_after=feel_after, tip_speed=tip_speed, share=share,
+                    feel_after=feel_after, feel_force=feel_force,
+                    tip_speed=tip_speed, share=share,
                 )  # fmt: skip
             except _Guarded as stop:
                 verdict = stop.verdict
@@ -1313,6 +1317,7 @@ class RobotTools:
         T_scene_torso: np.ndarray | None,
         feel_along: np.ndarray | None = None,
         feel_after: feel.Feel | None = None,
+        feel_force: float | None = None,
         tip_speed: float | None = None,
         share: float = APPROACH_SPEED,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1376,6 +1381,7 @@ class RobotTools:
                 touch=touch,
                 feel=feel_along,
                 feel_after=feel_after,
+                feel_force=feel_force,
                 track=track,
                 T_scene_torso=T_scene_torso,
             )
@@ -2739,15 +2745,24 @@ class RobotTools:
         across = max(width, also_width or 0.0)
         closed = self.grip(side, 0.0, width=across)
         steps.append("closed the gripper")
-        lift = (np.asarray(tip) + grasp.axis * LIFT_M).tolist()
         lifted = None
-        try:
-            self.move_to(side, lift, grasp.grasp[1], reach=False)
-            steps.append(f"lifted it {round(LIFT_M * 100)} cm")
+        for height in LIFTS_M:
+            lift = (np.asarray(tip) + grasp.axis * height).tolist()
+            before = self._guard
+            try:
+                self.move_to(side, lift, grasp.grasp[1], reach=False)
+            except AgentError as exc:
+                started = self._guard is not before
+                if started or str(exc) == STOPPED or height == LIFTS_M[-1]:
+                    steps.append(f"couldn't lift it: {exc}")
+                    break
+                # Nothing moved: out of the arm's reach that high. Less is
+                # enough to see whether it holds the object.
+                continue
+            steps.append(f"lifted it {round(height * 100)} cm")
             # An object held by a thin edge can slip out as it comes up.
             lifted = self._as_gap(session, self._measured(self._session(), side))
-        except AgentError as exc:
-            steps.append(f"couldn't lift it: {exc}")
+            break
         out = {
             "arm": side,
             "steps": steps,
@@ -2856,6 +2871,9 @@ class RobotTools:
         felt: list[np.ndarray | None] = [None]
         last: list[feel.Feel | None] = [None]
 
+        def tip_now() -> np.ndarray:
+            return np.asarray(self._tip(session, side)[0], np.float64)
+
         # As fast as a camera that follows the object keeps up with.
         pace = getattr(chosen.track, "pace", None)
 
@@ -2864,6 +2882,7 @@ class RobotTools:
                 side, [float(v) for v in at(height)], q, reach=False, touch=True,
                 track=chosen.track, feel_along=axis if feels else None,
                 feel_after=last[0],
+                feel_force=None if speed is None else feel.SLOW_FORCE_N,
                 tip_speed=pace() if speed is None and pace is not None else speed,
             )  # fmt: skip
             guard = self._guard
@@ -2886,10 +2905,15 @@ class RobotTools:
                 if along + at_goal > slow_at + 0.005:
                     went = go(slow_at, None)
                     last[0] = None  # the slow part takes its own baseline
+                near = feel.LAST_UNKNOWN_M if known is None else feel.LAST_M
+                last_at = max(surface, targets[0]) + near
+                if not went.get("touched") and slow_at > last_at + 0.003:
+                    if float((tip_now() - point) @ axis) - past > last_at + 0.003:
+                        went = go(last_at, feel.TOUCH_SPEED_M_S)
             for target in targets:
                 if went.get("touched"):
                     break
-                went = go(target, feel.TOUCH_SPEED_M_S if feels else None)
+                went = go(target, feel.LAST_SPEED_M_S if feels else None)
         except AgentError as exc:
             raise AgentError(
                 f"{exc} The gripper stopped on its way in, open, and holds nothing."

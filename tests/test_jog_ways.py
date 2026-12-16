@@ -13,6 +13,7 @@ Three refusals from a robot agent's run on a desk, on the sim robot:
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -270,3 +271,61 @@ def test_a_pose_in_reach_is_planned_as_asked(planner: Any) -> None:
     assert plan["reachable"] and "relaxed" not in plan
     asked = controller.plan_arms(target)
     np.testing.assert_allclose(plan["joints"], asked["joints"], atol=1e-5)
+
+
+# -- no swinging round for a small move ------------------------------------------------
+
+# The left arm's moves of a pick and place at a desk on a robot: where the arm
+# was and where its gripper was sent. Five of them had swung the arm round
+# into another posture: 434 to 1040 degrees of joint travel for 2 to 8 cm.
+SMALL = np.load(Path(__file__).parent / "data" / "planner_small_moves.npz")
+
+
+@pytest.mark.parametrize("row", range(len(SMALL["at"])), ids=SMALL["at"].tolist())
+def test_a_small_move_turns_the_joints_a_little_or_is_refused(
+    planner: Any, row: int
+) -> None:
+    q = SMALL["q"][row]
+    controller = _controller(planner, q, float(SMALL["lift"][row]))
+    position = SMALL["position"][row]
+    plan = controller.plan_reaching(
+        {"left": (position.tolist(), SMALL["quaternion"][row].tolist())}
+    )
+    if plan["problem"] is not None:
+        return
+    path = np.asarray(controller.planned_trajectory(plan["id"]), np.float64)
+    away = float(np.linalg.norm(position - planner.kinematics.tip(q, "left")[0]))
+    tips = np.array([planner.kinematics.tip(p, "left")[0] for p in path[::6]])
+    if away < 0.15:
+        assert np.abs(path[:, :7] - q[:7]).max() < math.radians(70)
+        went = np.linalg.norm(np.diff(tips, axis=0), axis=1).sum()
+        assert went < 2 * away + 0.1
+
+
+def test_an_arm_in_the_wrong_posture_says_what_to_do(planner: Any) -> None:
+    row = SMALL["at"].tolist().index("050443")
+    controller = _controller(planner, SMALL["q"][row], float(SMALL["lift"][row]))
+    target = (SMALL["position"][row].tolist(), SMALL["quaternion"][row].tolist())
+    plan = controller.plan_reaching({"left": target})
+    assert "Go to rest, then line up again." in plan["problem"]
+
+
+@pytest.mark.parametrize("yaw", [0, 45, 90, 180, 225, 270, 315])
+@pytest.mark.parametrize("at", [(0.428, 0.092), (0.404, 0.084), (0.424, 0.009)])
+def test_lining_up_leaves_room_to_go_down_and_back_up(
+    planner: Any, at: tuple[float, float], yaw: int
+) -> None:
+    """The gripper's way round given, as a pick asks: the arm gets there in a
+    posture that goes on down to the desk and up again."""
+    from scipy.spatial.transform import Rotation
+
+    q = SMALL["q"][0]
+    quaternion = Rotation.from_euler("z", yaw, degrees=True).as_quat().tolist()
+    for k, z in enumerate((0.424, 0.35, 0.32, 0.42)):
+        controller = _controller(planner, q, float(SMALL["lift"][0]))
+        plan = controller.plan_reaching({"left": ([*at, z], quaternion)}, turn=False)
+        assert plan["problem"] is None, (k, plan["problem"])
+        path = np.asarray(controller.planned_trajectory(plan["id"]), np.float64)
+        if k:
+            assert np.abs(path[-1] - path[0]).max() < math.radians(60)
+        q = path[-1]
