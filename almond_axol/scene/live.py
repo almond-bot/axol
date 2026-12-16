@@ -92,8 +92,8 @@ UV_SCALE = 65534
 UV_NONE = 0xFFFF
 ZLIB_LEVEL = 1
 """zlib level: 1 is three times faster than 6 for 15 % more bytes."""
-# Steadying (see LiveSteady): a camera whose pose changed less than this
-# (m, rad) since the frame before stands still, and its depth is steadied.
+# Steadying (see LiveSteady): a camera whose pose is within this (m, rad) of
+# where its held depth began stands still, and its depth is steadied.
 STILL_M = 0.003
 STILL_RAD = 0.0026
 # A grid depth within this of the held one (m) is averaged into it, with
@@ -101,8 +101,11 @@ STILL_RAD = 0.0026
 STEADY_DEPTH_M = 0.03
 STEADY_DEPTH_WEIGHT = 0.3
 # A grid cell that loses its depth (the depth map's own gaps, the floor
-# guard) keeps the held one for this many frames (about half a second).
+# guard) keeps the held one for this many frames (about half a second), unless
+# the camera moved more than STEADY_HOLD_M since the held depth began: beside
+# something's edge the held depth is then what is behind it.
 STEADY_HOLD_FRAMES = 8
+STEADY_HOLD_M = 0.0005
 # A cell without depth whose neighbours agree within this share of their
 # depth takes their median (hairline cracks on one surface), at least this
 # many of its 8 neighbours having depth.
@@ -604,20 +607,24 @@ class LiveSteady:
 
     The pose is shown as it comes: the base pose is already steadied
     (:mod:`almond_axol.scene.base_filter`). Each frame's depth has its own
-    noise, so while the camera stands still (its pose moved less than
-    ``still_m`` / ``still_rad`` since the frame before), grid depths that
+    noise, so while the camera stands still (its pose is within ``still_m`` /
+    ``still_rad`` of where it was when it last started over), grid depths that
     agree with the held ones within ``STEADY_DEPTH_M`` are averaged, and a
     cell that loses its depth keeps the held one for ``STEADY_HOLD_FRAMES``
     frames, so the surface doesn't blink where the depth map's gaps come and
     go (except where ``cut`` says the robot now is). Once the camera moves,
     each cell looks at another spot, so a moving camera's depth is shown as
-    it comes.
+    it comes. That is measured from where the held depth began, not from the
+    frame before: a wrist camera going down to a part at 2 cm/s moves 2 mm a
+    frame, and the held cells round the part put it 1.5 cm off.
     """
 
     def __init__(self, still_m: float = STILL_M, still_rad: float = STILL_RAD) -> None:
         self.still_m = float(still_m)
         self.still_rad = float(still_rad)
         self.T: np.ndarray | None = None
+        self.since: np.ndarray | None = None
+        """The pose the held depth began at."""
         self.depth: np.ndarray | None = None
         self.age: np.ndarray | None = None
 
@@ -625,6 +632,7 @@ class LiveSteady:
         self, T: np.ndarray, grid: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         self.T, self.depth = T.copy(), grid.astype(np.float32, copy=True)
+        self.since = self.T
         self.age = np.zeros(grid.shape, np.uint8)
         return self.T, self.depth
 
@@ -636,13 +644,13 @@ class LiveSteady:
     ) -> tuple[np.ndarray, np.ndarray]:
         T = np.asarray(T_scene_cam, float)
         if (
-            self.T is None
+            self.since is None
             or self.depth is None
             or self.age is None
             or self.depth.shape != grid.shape
         ):
             return self._restart(T, grid)
-        lin, ang = pose_distance(self.T, T)
+        lin, ang = pose_distance(self.since, T)
         if lin > self.still_m or ang > self.still_rad:
             return self._restart(T, grid)
         self.T = T.copy()
@@ -652,6 +660,8 @@ class LiveSteady:
         out = new.copy()
         out[near] = held[near] + STEADY_DEPTH_WEIGHT * (new[near] - held[near])
         keep = (new <= 0) & (held > 0) & (self.age < STEADY_HOLD_FRAMES)
+        if lin > STEADY_HOLD_M:
+            keep[:] = False
         if cut is not None:
             keep &= ~cut
         out[keep] = held[keep]

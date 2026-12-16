@@ -813,3 +813,47 @@ def test_cracks_fill_like_a_median_of_each_gaps_neighbours() -> None:
     keep = rng.random(g.shape) < 0.05
     for mask in (None, keep):
         np.testing.assert_array_equal(fill_cracks(g, mask), _cracks_reference(g, mask))
+
+
+def test_a_camera_going_down_slowly_keeps_a_part_s_outline_clean() -> None:
+    """A wrist camera comes down on a part at 1 to 3 mm a frame. Each frame by
+    itself hardly moves, but the part grows in the image: its cells must not
+    keep the desk's depth that was there before (it put a block 1.6 cm off)."""
+    from almond_axol.scene.live import LiveSteady
+
+    f, half = 300.0, 0.018
+    v, u = np.mgrid[0:200, 0:320]
+    across, down = np.abs(u - 160.0), np.abs(v - 100.0)
+
+    def pose(height: float) -> np.ndarray:
+        T = np.eye(4)
+        T[2, 3] = height
+        return T
+
+    for step in (0.001, 0.0028):
+        steady = LiveSteady()
+        for height in np.arange(0.20, 0.10, -step):
+            size = f * half / height
+            block = (across <= size) & (down <= size)
+            # The camera gives nothing on the outline itself.
+            outline = (across <= size + 2) & (down <= size + 2)
+            outline &= ~((across <= size - 2) & (down <= size - 2))
+            grid = np.where(block, height, height + 0.04).astype(np.float32)
+            grid[outline] = 0.0
+            _T, shown = steady.update(pose(height), grid)
+            inside = shown[block]
+            off = np.abs(inside[inside > 0] - height)
+            assert off.max() < 0.004, (step, height)
+
+
+def test_a_camera_at_rest_still_holds_its_gaps() -> None:
+    from almond_axol.scene.live import LiveSteady
+
+    steady = LiveSteady()
+    steady.update(np.eye(4), np.full((8, 8), 0.5, np.float32))
+    gap = np.full((8, 8), 0.5, np.float32)
+    gap[3, 3] = 0.0
+    moved = np.eye(4)
+    moved[0, 3] = 0.0002  # the encoders' own flicker
+    _T, shown = steady.update(moved, gap)
+    assert shown[3, 3] == 0.5
