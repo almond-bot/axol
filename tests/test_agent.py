@@ -10,6 +10,7 @@ request goes to Claude.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import math
 import os
@@ -23,6 +24,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from almond_axol.agent import feel
 from almond_axol.agent import grasp as g
 from almond_axol.agent.chat import (
     AgentChat,
@@ -2415,6 +2417,7 @@ class _Servo:
         self.outcome = outcome
         self.runs: list[dict[str, Any]] = []
         self.missing: str | None = None
+        self.followed = [0.0, 0.0, 0.0]
 
     def unavailable(self, *, sim: bool) -> str | None:
         return self.missing
@@ -2427,7 +2430,10 @@ class _Servo:
         )
         if self.outcome == "done" and target.pose is not None:
             self.session.tip = {
-                "position": [float(v) for v in target.pose[0]],
+                "position": [
+                    float(v) + by
+                    for v, by in zip(target.pose[0], self.followed, strict=True)
+                ],
                 "quaternion": [0.0, 0.0, 0.0, 1.0],
             }
         messages = {
@@ -2462,10 +2468,12 @@ def test_a_pick_goes_in_with_the_servo_watching_the_object() -> None:
 
     tools.servo_guards.append(guard)
     out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
-    # Lined up and lifted by plans; the servo went in between.
+    # The servo brings the gripper to just above the object. The way down from
+    # there is the guarded move that ends at a touch.
     zs = [m[1][2] for m in session.moves]
     tip_in = -PICK_CLEAR_M - (PARALLEL.reach_m - 0.145)
-    assert np.allclose(zs, [0.2 + STANDOFF_M, 0.2 - tip_in + LIFT_M], atol=2e-3)
+    down = 0.2 - tip_in
+    assert np.allclose(zs, [0.2 + STANDOFF_M, down, down + LIFT_M], atol=2e-3)
     (run,) = servo.runs
     assert run["arm"] == "left" and run["camera"] == "overhead"
     assert run["until"] == "aligned" and guard in run["guards"]
@@ -2473,12 +2481,48 @@ def test_a_pick_goes_in_with_the_servo_watching_the_object() -> None:
     # (the image is shown at its own size here).
     assert np.allclose(run["prompt"].point, (319.5, 199.5))
     assert np.allclose(run["target"].approach, [0, 0, 1], atol=1e-6)
-    assert np.allclose(run["target"].pose[0], [0.5, 0.25, 0.2 - tip_in], atol=2e-3)
+    above = down + feel.SLOW_UNKNOWN_M
+    assert np.allclose(run["target"].pose[0], [0.5, 0.25, above], atol=2e-3)
     assert np.allclose(run["target"].pose[1][:, 2], [0, 0, 1], atol=1e-6)
     steps = " ".join(out["steps"])
     assert "watching the overhead camera" in steps
     assert "following the object 1.2 cm" in steps
     assert out["servo"]["result"] == "done"
+
+
+@pytest.mark.parametrize("by", [(0.01, -0.02, 0.004), (0.05, 0.02, 0.0)])
+def test_a_pick_goes_down_where_the_servo_followed_the_object(by: Any) -> None:
+    tools, session, servo = _servo_tools()
+    servo.followed = list(by)
+    tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
+    # Across with the object; the height is the plan's, for the touch to settle.
+    _up, down, lift = (np.asarray(m[1]) for m in session.moves)
+    above = servo.runs[0]["target"].pose[0]
+    want = np.asarray(above) + [by[0], by[1], -feel.SLOW_UNKNOWN_M]
+    assert np.allclose(down, want, atol=1e-6)
+    assert np.allclose(lift[:2], want[:2], atol=1e-6)
+
+
+def test_what_the_servo_followed_is_counted_once() -> None:
+    tools, session, _servo = _servo_tools()
+    track = type("T", (), {"applied": np.array([0.002, 0.0, 0.0])})()
+    chosen = tools._finger_grasp("overhead", 299.5, 199.5, 339.5, 199.5, arm="left")  # noqa: SLF001
+    chosen = dataclasses.replace(chosen, track=track)
+    for by, kept in (([0.01, 0.0, 0.0], True), ([0.05, 0.0, 0.0], False)):
+        tools._servo.followed = by  # noqa: SLF001
+        session.tip = {
+            "position": list(chosen.grasp.approach[0]),
+            "quaternion": [0.0, 0.0, 0.0, 1.0],
+        }
+        was = track.applied.copy()
+        _did, after = tools._servo_in(  # noqa: SLF001
+            session, "left", "overhead", 319.5, 199.5, chosen, None, was
+        )
+        # Where the way down goes: the pick's place and what the track says
+        # was followed, together the one movement.
+        goes = np.asarray(after.grasp.grasp[0]) + (track.applied if kept else 0.0)
+        assert (after.track is track) is kept
+        assert np.allclose(goes, np.asarray(chosen.grasp.grasp[0]) + was + by)
 
 
 def test_a_pick_without_a_servo_moves_in_as_planned() -> None:

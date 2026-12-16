@@ -70,7 +70,7 @@ import math
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +79,7 @@ import numpy as np
 from ..constants import GRIPPER_TIP_OFFSET
 from . import feel, hold, jaws
 from .grasp import Approach, Grasp, axes_quat, closest_arm, grasp_from_hit, quat_axes
-from .guard import MoveGuard, Verdict, Watch
+from .guard import FOLLOW_M, MoveGuard, Verdict, Watch
 
 _logger = logging.getLogger(__name__)
 
@@ -210,6 +210,9 @@ APPROACH_SPEED = 0.3
 # already low over so short a way. Below 1, so it counts as a move that may
 # touch; the fingertips' own limit is feel.RISE_SPEED_M_S.
 RISE_SHARE = 0.9
+# An object a servo followed round by this much (degrees) is grasped turned as
+# the servo ended. Less is the servo's own tolerance.
+SERVO_TURNED_DEG = 2.0
 # Most times one move is planned again to follow an object that moved.
 MAX_FOLLOWS = 3
 # A keep-out point (RobotTools.keep_out) counts as shown by the 3D scene
@@ -2697,10 +2700,10 @@ class RobotTools:
         servo: tuple[str, float, float] | None,
         also_width: float | None = None,
     ) -> dict[str, Any]:
-        """A pick's second half, from where the gripper lined up: go in (a
-        servo watching the object at ``servo``'s pixel when one can run,
-        else the planned move, ending at the first touch), close, lift, and
-        say whether it holds the object."""
+        """A pick's second half, from where the gripper lined up: go in (with
+        a servo watching the object at ``servo``'s pixel most of the way when
+        one can run, then down gently, ending at the first touch), close,
+        lift, and say whether it holds the object."""
         side, grasp, width, track = (
             chosen.side,
             chosen.grasp,
@@ -2709,12 +2712,16 @@ class RobotTools:
         )
         session = self._session()
         shift = np.zeros(3) if track is None else np.asarray(track.applied)
-        # The last stage: a servo watching the object when one can run,
-        # else the planned move in, guarded, ending at the first touch.
-        servoed = None if servo is None else self._servo_in(side, *servo, grasp)
-        down = None
-        if servoed is None:
-            down = self._touch_down(session, chosen, to_scene, shift)
+        # A servo watching the object to just above it, when one can run.
+        servoed = None
+        if servo is not None:
+            servoed, chosen = self._servo_in(
+                session, side, *servo, chosen, to_scene, shift
+            )
+            grasp, track = chosen.grasp, chosen.track
+            shift = np.zeros(3) if track is None else np.asarray(track.applied)
+        # Then the guarded move in, ending at the first touch.
+        down = self._touch_down(session, chosen, to_scene, shift)
         shape = gripper_shape(
             getattr(getattr(session, "controller", None), "gripper_joints", None)
         )
@@ -2725,12 +2732,10 @@ class RobotTools:
         if servoed is not None:
             moved = servoed.get("target_moved_cm")
             steps.append(
-                f"went in watching the {servo[0] if servo else 'overhead'} camera, fingers "
-                f"{_cm(fingers_in)} cm below the top"
+                f"came in watching the {servo[0] if servo else 'overhead'} camera"
                 + (f", following the object {moved} cm" if moved else "")
             )
-        elif down is not None:
-            steps.append(f"{down.step}, fingers {_cm(fingers_in)} cm below the top")
+        steps.append(f"{down.step}, fingers {_cm(fingers_in)} cm below the top")
         across = max(width, also_width or 0.0)
         closed = self.grip(side, 0.0, width=across)
         steps.append("closed the gripper")
@@ -2751,14 +2756,13 @@ class RobotTools:
             "gripper_opening": closed["opening"],
             "point_cm": [_cm(v) for v in point],
         }
-        if down is not None and down.touched:
+        if down.touched:
             out["touched"] = True
         grip = self._grips[side]
         out.update(_holding(grip.gap, across, lifted, self._empty_at()))
         if out["holding"] == "no":
             grip.verdict = "no"
-        if down is not None:
-            self._learn_height(side, chosen, point, down, out["holding"], out)
+        self._learn_height(side, chosen, point, down, out["holding"], out)
         if servoed is not None:
             out["servo"] = servoed
         for key in ("lift_moved_to", "base_moved_cm", "object_moved_cm"):
@@ -3006,38 +3010,67 @@ class RobotTools:
         return result
 
     def _servo_in(
-        self, arm: str, camera: str, x: float, y: float, grasp: Grasp
-    ) -> dict[str, Any] | None:
-        """A pick's last stage as a servo: from where the gripper lined up
-        to ``grasp``, watching the object at pixel ``(x, y)`` of the last
-        image from ``camera``. None when no servo can run (the pick then
-        moves there as planned); raises when the servo ends short."""
+        self,
+        session: Any,
+        arm: str,
+        camera: str,
+        x: float,
+        y: float,
+        chosen: _Chosen,
+        to_scene: np.ndarray | None,
+        shift: np.ndarray,
+    ) -> tuple[dict[str, Any] | None, _Chosen]:
+        """Bring a lined-up gripper from where it is to just above ``chosen``'s
+        grasp (:data:`~.feel.SLOW_UNKNOWN_M`, where the way down is slow),
+        watching the object at pixel ``(x, y)`` of the last image from
+        ``camera``. Returns what the servo did and the pick moved and turned
+        as it followed the object. ``(None, chosen)`` when no servo can run
+        (the pick then goes in as planned); raises when the servo ends
+        short."""
         from ..servo.control import ServoTarget  # noqa: PLC0415
         from ..servo.types import Prompt  # noqa: PLC0415
 
         if self._servo_ready() is not None:
-            return None
+            return None, chosen
         self._check()
-        session = self._session()
+        grasp = chosen.grasp
+        axis = np.asarray(grasp.axis, np.float64)
+        goal = self._followed(grasp.grasp[0], to_scene, shift)
+        tip = np.asarray(self._tip(session, arm)[0], np.float64)
+        # Never up, when the gripper is that low already.
+        above = goal + axis * min(
+            feel.SLOW_UNKNOWN_M, max(0.0, float((tip - goal) @ axis))
+        )
         look = self.last_look(camera)
         prompt = Prompt(point=self._prompt_pixels(look, x, y))
         target = ServoTarget(
-            approach=np.asarray(grasp.axis, np.float64),
-            pose=(
-                np.asarray(grasp.grasp[0], np.float64),
-                np.column_stack(quat_axes(grasp.grasp[1])),
-            ),
+            approach=axis,
+            pose=(above, np.column_stack(quat_axes(grasp.grasp[1]))),
         )
         result = self._run_servo(session, arm, camera, prompt, target, "aligned")
         if result.outcome == "failed":
             _logger.warning("agent: no servo for the pick: %s", result.message)
-            return None
+            return None, chosen
         if not result.ok:
             raise AgentError(
                 "The gripper stopped on its way in, open, near the object: "
                 f"{result.message}"
             )
-        return result.summary()
+        # Down from where the object is now: across as the servo followed it.
+        # The height stays as planned, for the touch to settle.
+        tip, quaternion = self._tip(session, arm)
+        off = np.asarray(tip, np.float64) - above
+        moved = shift + off - axis * float(off @ axis)
+        track = chosen.track
+        if track is not None and float(np.linalg.norm(moved)) <= FOLLOW_M:
+            # The overhead track saw the object move too: count it once.
+            track.applied = moved
+        else:
+            chosen = replace(_shifted(chosen, moved), track=None)
+        if abs(result.turn_deg) >= SERVO_TURNED_DEG:
+            turned = (chosen.grasp.grasp[0], [float(v) for v in quaternion])
+            chosen = replace(chosen, grasp=replace(chosen.grasp, grasp=turned))
+        return result.summary(), chosen
 
     def servo_to(
         self,
