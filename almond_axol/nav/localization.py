@@ -91,6 +91,10 @@ def match_margin(score: float) -> float:
 _SEARCH_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map-search")
 
 
+# Iterations a search runs in one call to small_gicp (see Localizer._register).
+_SEARCH_STEP = 2
+
+
 @dataclass(frozen=True)
 class SearchPlan:
     """How hard one search looks (see :meth:`Localizer.search`)."""
@@ -445,7 +449,7 @@ class Localizer:
             for p in starts:
                 if stop():
                     break
-                t, _, _ = self.match(rough, p.matrix() @ level, max_corr=1.5, iters=10)
+                t = self._register(rough, p.matrix() @ level, 1.5, 10)
                 found.append((self.score(t, pts, distance=0.3), t))
             return sorted(found, key=lambda f: -f[0])
 
@@ -496,9 +500,23 @@ class Localizer:
     def _refine(
         self, source, t: np.ndarray, pts: np.ndarray
     ) -> tuple[np.ndarray, float]:
-        t, _, _ = self.match(source, t, max_corr=1.0, iters=20)
-        t, _, _ = self.match(source, t, iters=40)
+        t = self._register(source, t, 1.0, 20)
+        t = self._register(source, t, self.config.max_correspondence, 40)
         return t, self.score(t, pts)
+
+    def _register(
+        self, source, t: np.ndarray, max_corr: float, iters: int
+    ) -> np.ndarray:
+        """:meth:`match` in short steps. small_gicp holds Python's lock while
+        it runs, and a poor start takes every iteration: in one call that
+        stalled the server's other threads, the ones that drive Jelly too."""
+        for _ in range(0, iters, _SEARCH_STEP):
+            t, _, converged = self.match(
+                source, t, max_corr=max_corr, iters=_SEARCH_STEP
+            )
+            if converged:
+                break
+        return t
 
     def _wall_field(self) -> tuple[np.ndarray, np.ndarray, float, float]:
         """How close each cell is to a wall (1 on one), and where the robot fits.
