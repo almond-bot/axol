@@ -51,8 +51,20 @@ the key the upload is skipped and the local calibration still happens.
 
 About 1.5 h for both arms on the slow profile (~6 min per joint).
 
+A stopped run resumes. Every joint that finishes is written to a checkpoint
+beside the calibration file, so ``--resume`` picks the run up at the joint it
+stopped on instead of sweeping the finished ones again. Resuming is only
+sound when the joints already fitted were fitted under the same conditions --
+each arm runs distal to proximal so that a proximal joint's gravity fit sees
+the distal CoMs this run saved -- so ``--resume`` refuses, and says why,
+unless the robot, the arms, the profile, the sweep speeds, the Stribeck
+share, the gravity policy and the link masses and CoMs all match, the
+finished joints' fits are still in the calibration file, and the stop was
+recent. A run that finishes clears its checkpoint.
+
 Examples:
     axol tune.factory                       # both arms, slow profile
+    axol tune.factory --resume              # pick up a stopped run
     axol tune.factory --arms left           # one arm only
     axol tune.factory --profile standard --velocities 18 36   # the old, quick sweep
     axol tune.factory --mass wrist_3=1.1    # custom gripper on both arms
@@ -62,6 +74,7 @@ Examples:
 import argparse
 import asyncio
 import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -69,7 +82,11 @@ import numpy as np
 
 from ...constants import ARM_JOINTS, CAN_LEFT, CAN_RIGHT
 from ...motor import CanBus, Joint, Motor
-from ...robot.calibration import CALIBRATION_PATH, update_joint_calibration
+from ...robot.calibration import (
+    CALIBRATION_PATH,
+    load_calibration,
+    update_joint_calibration,
+)
 from ...robot.calibration_cloud import (
     fetch_calibration,
     push_calibration,
@@ -83,6 +100,7 @@ from ...tuning import (
     ramp_stages,
     sweep_safety,
 )
+from ...tuning import factory_checkpoint as checkpoints
 from ..can.setup import hub_serial
 from .friction import (
     _SWEEP_MARGIN,
@@ -400,6 +418,16 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         metavar="DIR",
         help="Write each joint's raw sweep samples to DIR/<side>-<joint>.csv "
         "(tune.friction --fit-csv re-fits them without moving anything)",
+    )
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Pick up a run that stopped, skipping the joints it finished. The "
+        "run must be the same one: same robot, same arms, same profile, same "
+        "sweep speeds, same link masses and centres of mass, and its fits must "
+        "still be in this robot's calibration. Anything else, or a stop more "
+        f"than {int(checkpoints.RESUME_MAX_AGE_H)} hours ago, and the run "
+        "refuses to resume and says why",
     )
     p.add_argument(
         "--hub-serial",
@@ -780,12 +808,19 @@ async def _calibrate_arm(
     hub_serial: str,
     args: argparse.Namespace | None = None,
     overrides: dict[str, LinkOverride] | None = None,
+    checkpoint: checkpoints.Checkpoint | None = None,
+    skip: Sequence[str] = (),
 ) -> None:
     """Home the arm, calibrate all 7 joints distal->proximal, park, disable.
 
     Populates ``results`` in place per completed joint so an interrupt
     mid-arm still leaves everything finished so far in the document (and
-    already saved to the local calibration file).
+    already saved to the local calibration file). Each one is noted in
+    ``checkpoint`` as it finishes, so ``--resume`` can carry on from there.
+
+    ``skip`` names the joints a stopped run already finished. They keep
+    their saved fits, which the joints proximal to them sweep against, as
+    they would have in one uninterrupted run.
     """
     side_str = "left" if is_left else "right"
     print(f"\n### {side_str.upper()} ARM ({channel}) ###")
@@ -800,6 +835,12 @@ async def _calibrate_arm(
             print("  Homing all joints to rest (distal to proximal) ...")
             await _home_all(motors)
             for joint in _CAL_ORDER:
+                if joint.value in skip:
+                    print(
+                        f"  {joint.value}: calibrated by the stopped run "
+                        "— skipping its sweep."
+                    )
+                    continue
                 entry = await _calibrate_joint(
                     motors,
                     joint,
@@ -811,6 +852,8 @@ async def _calibrate_arm(
                 )
                 if entry:
                     results[joint.value] = entry
+                if checkpoint is not None:
+                    checkpoints.record(checkpoint, side_str, joint.value, entry)
         finally:
             print("  Returning to rest and disabling ...")
             try:
@@ -885,15 +928,36 @@ async def _run(args: argparse.Namespace) -> None:
             "AXOL_SUPABASE_URL if not baked in) — results will be saved "
             "locally only."
         )
+    inputs = checkpoints.RunInputs(
+        hub_serial=serial,
+        arms=args.arms,
+        profile=args.profile,
+        velocities_deg=tuple(float(v) for v in args.velocities),
+        stribeck_gain=args.stribeck_gain,
+        keep_gravity=bool(args.keep_gravity),
+        overrides={s: dict(j) for s, j in overrides.items()},
+    )
+    checkpoint = (
+        _resumed_checkpoint(inputs, serial)
+        if getattr(args, "resume", False)
+        else _fresh_checkpoint(inputs)
+    )
+
     # Write the custom-link numbers first: every sweep's fit (proximal
-    # joints carry the end-effector too) reads them back from the file.
+    # joints carry the end-effector too) reads them back from the file. A
+    # resumed run leaves alone what a finished joint saved over them (its
+    # fitted CoM replaced the --com seed, as in one uninterrupted run).
     for side_str, joints in overrides.items():
         for joint_name, override in joints.items():
-            com = override.get("com")
+            fitted = checkpoint.entries_on(side_str).get(joint_name, {})
+            com = None if "com" in fitted else override.get("com")
+            mass = None if "mass" in fitted else override.get("mass")
+            if com is None and mass is None:
+                continue
             update_joint_calibration(
                 side_str,
                 joint_name,
-                mass=override.get("mass"),
+                mass=mass,
                 com=com,
                 hub_serial=serial,
             )
@@ -905,10 +969,21 @@ async def _run(args: argparse.Namespace) -> None:
             print(f"  Custom link: {side_str} {joint_name} {shown}")
 
     document: dict[str, Any] = {"version": 1, "hub_serial": serial}
+    carried = 0
     try:
         for side_str, channel in sides:
-            side_results: dict[str, dict[str, Any]] = {}
+            # A resumed run's finished fits go in the document as well, so
+            # the upload carries the whole run, not just the part after it.
+            side_results = checkpoint.entries_on(side_str)
+            carried += len(side_results)
             document[side_str] = side_results
+            skip = checkpoint.finished_on(side_str)
+            if all(j.value in skip for j in _CAL_ORDER):
+                print(
+                    f"\n### {side_str.upper()} ARM ({channel}) ###\n"
+                    "  Every joint calibrated by the stopped run — not moving it."
+                )
+                continue
             await _calibrate_arm(
                 channel,
                 side_str == "left",
@@ -917,13 +992,20 @@ async def _run(args: argparse.Namespace) -> None:
                 serial,
                 args,
                 overrides.get(side_str, {}),
+                checkpoint,
+                skip,
             )
     except KeyboardInterrupt:
         print("\n  Interrupted — keeping what completed.")
+        print("  Run `axol tune.factory --resume` with the same options to finish.")
+    else:
+        checkpoints.clear()
 
     n = sum(len(document.get(s, {})) for s in ("left", "right"))
     print(f"\n{'=' * 60}")
     print(f"  Calibrated {n} joints; saved to {CALIBRATION_PATH}")
+    if carried:
+        print(f"  ({carried} of them from the stopped run this one resumed)")
 
     if creds is None:
         print("  Skipped cloud upload (no Supabase credentials).")
@@ -941,3 +1023,53 @@ async def _run(args: argparse.Namespace) -> None:
     except RuntimeError as exc:
         print(f"  ! Cloud upload failed: {exc}")
         print("    The local calibration is saved; re-run the upload later.")
+
+
+def _fresh_checkpoint(inputs: checkpoints.RunInputs) -> checkpoints.Checkpoint:
+    """A new run's checkpoint; says so when it replaces a stopped run's."""
+    try:
+        stopped = checkpoints.read()
+    except checkpoints.CheckpointError:
+        stopped = None
+    if stopped is not None and stopped.total_finished():
+        print(
+            f"  A stopped run finished {stopped.total_finished()} joints; this "
+            "run starts over and replaces its checkpoint (--resume continues it)."
+        )
+    # Replace it now, not at the first finished joint: a stop before then
+    # must not leave the old run's checkpoint looking resumable.
+    checkpoint = checkpoints.start(inputs)
+    checkpoints.write(checkpoint)
+    return checkpoint
+
+
+def _resumed_checkpoint(
+    inputs: checkpoints.RunInputs, serial: str
+) -> checkpoints.Checkpoint:
+    """The stopped run's checkpoint, or exit naming why it cannot resume."""
+    try:
+        stopped = checkpoints.read()
+    except checkpoints.CheckpointError as exc:
+        raise SystemExit(
+            f"ERROR: --resume cannot read the stopped run's checkpoint: {exc}. "
+            "Run without --resume to start over."
+        )
+    if stopped is None or not stopped.total_finished():
+        raise SystemExit(
+            "ERROR: --resume found no stopped run to pick up "
+            f"({checkpoints.CHECKPOINT_PATH}). Run without --resume."
+        )
+    saved = load_calibration(expected_hub_serial=serial)
+    reasons = checkpoints.blockers(stopped, inputs, saved)
+    if reasons:
+        lines = "\n".join(f"  - {r}" for r in reasons)
+        raise SystemExit(
+            f"ERROR: --resume refuses to pick up the stopped run:\n{lines}\n"
+            "Run without --resume to calibrate every joint again."
+        )
+    print(f"  Resuming the run started {stopped.started_at}:")
+    for side in _SIDES:
+        done = stopped.finished_on(side)
+        if done:
+            print(f"    {side}: {', '.join(done)} already done")
+    return stopped

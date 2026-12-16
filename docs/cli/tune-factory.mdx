@@ -30,6 +30,23 @@ The upload merges with what is already stored, joint by joint:
 - A joint whose gravity fit is rejected keeps its earlier `com` and `mass`.
 - An interrupted run keeps and uploads every joint that finished.
 
+## Resuming a stopped run
+
+If a run stops partway, for example after you press Ctrl+C or the computer restarts, run it again with `--resume` and the same options. It skips the joints that finished and continues from the joint it stopped on. Each joint is recorded in `~/.almond/tune_factory_checkpoint.json` when it finishes.
+
+```bash
+axol tune.factory --arms left --mass wrist_3=1.1             # stops partway
+axol tune.factory --arms left --mass wrist_3=1.1 --resume    # finishes it
+```
+
+Each shoulder fit depends on the wrist and elbow fits before it. So `--resume` refuses and lists every reason when any of these is true:
+
+- The robot, arms, profile, sweep speeds, `--stribeck-gain`, `--keep-gravity`, or link masses and centers of mass differ from the stopped run's.
+- A finished joint's values in `~/.almond/calibration.json` were changed after the run saved them, for example by `tune.friction --save`.
+- The last joint finished more than 8 hours ago. Friction changes as the motors cool, so the remaining joints would not match the finished ones.
+
+When it refuses, nothing moves. Run without `--resume` to calibrate every joint again. A run without `--resume` replaces the checkpoint, and a run that finishes deletes it. The upload includes the joints from both runs.
+
 ## Custom end-effectors
 
 The gravity fit keeps each link's mass fixed and fits only its center of mass. The gripper and everything mounted on it count as the `wrist_3` link, including wrist cameras and their brackets. The stock mass, 0.75&nbsp;kg, includes the Camera Kit wrist camera and its mount. With the parcel gripper the default is 0.6&nbsp;kg. If you change the weight on the wrist, give the new `wrist_3` mass before you calibrate. Otherwise the extra weight is spread over the wrong links.
@@ -86,6 +103,7 @@ The saved calibration holds `friction`, `mass` (kg) and `com` for each joint:
 | `--velocities DEG_S …` | Sweep speeds in deg/s (default: `1 2 3 5 8 15 30` for slow, `7.2 18 36 54 72` for standard) |
 | `--stribeck-gain G` | Share of the extra low-speed friction to cancel, saved for every joint (default: 0.8 on `shoulder_1`, `shoulder_2` and `elbow`, 0 on the other joints and on RMD-X8-P20-150 shoulders) |
 | `--raw-dir DIR` | Save each joint's raw sweep samples to `DIR/<side>-<joint>.csv`. Refit them later with `tune.friction --fit-csv`. |
+| `--resume` | [Continue a stopped run](#resuming-a-stopped-run), skipping the joints it finished. Refuses if the run's options or saved fits changed, or if it stopped more than 8 hours ago. |
 | `--hub-serial SERIAL` | Robot identity for the upload (default: the attached hub's USB serial) |
 | `--keep-gravity` | Keep the [hand-tuned gravity model](#keeping-a-hand-tuned-gravity-model) from the panel settings. Saves friction only. |
 | `--mass [SIDE.]JOINT=KG` | Link mass for a [custom end-effector or wrist camera](#custom-end-effectors). Overrides the mass in the panel settings. Repeatable. |
