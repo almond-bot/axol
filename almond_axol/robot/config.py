@@ -796,9 +796,9 @@ class ArmConfig:
     # Folder with this arm's Joint Tracker models. Unset turns Joint Tracker off.
     joint_tracker_model_dir: str | None = None
     # Rate [Hz] that Joint Tracker assumes between commands, so its time step is
-    # 1 / joint_tracker_hz seconds. Controls how fast Joint Tracker sends out
-    # samples though samples can come in at any rate. Higher (a smaller time step)
-    # will result in faster computation time for Joint Tracker.
+    # 1 / joint_tracker_hz seconds. It is also the most often Joint Tracker solves
+    # and sends a command, whatever rate commands come in at. Each solve costs
+    # CPU time (about 6 ms per arm on an Orin NX), so a higher rate takes more.
     joint_tracker_hz: float = 30.0
     # Commands Joint Tracker solves and sends together. `1` solves one command at a
     # time. A larger batch solves less often, but waits for each batch to fill. Set

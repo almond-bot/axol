@@ -299,16 +299,15 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_with_no_new_target_the_worker_waits(self) -> None:
         """Solves each new target once, sends nothing between submits."""
-        shaper = self.make_shaper(LONG_SAMPLE_TIME_S)
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
         first = np.full(8, 0.5)
         shaper.submit(first)
         out = await self.next_output()
         np.testing.assert_allclose(out[:7], first[:7] + COMPENSATION_RAD)
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)
         self.assertTrue(self.outbox.empty())
         rows = self.tracker.streams[0].rows
         self.assertEqual(len(rows), 1)
-        # A new target is solved and sent right away, not on a sample period.
         second = np.full(8, 0.6)
         shaper.submit(second)
         out = await self.next_output()
@@ -319,9 +318,41 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertTrue(self.outbox.empty())
 
+    async def test_solves_at_most_once_per_sample_period_on_the_newest(
+        self,
+    ) -> None:
+        """Paces solves to the sample period and skips to the newest target."""
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
+        loop = asyncio.get_running_loop()
+        sent_at_s: list[float] = []
+        self.send_hook = lambda: sent_at_s.append(loop.time())
+        stop = asyncio.Event()
+        submitted: list[float] = []
+
+        async def feed() -> None:
+            """Submit a new target every millisecond, far above the solve rate."""
+            value = 0.0
+            while not stop.is_set():
+                value += 0.001
+                submitted.append(value)
+                shaper.submit(np.full(8, value))
+                await asyncio.sleep(0.001)
+
+        feeder = asyncio.create_task(feed())
+        outs = [await self.next_output() for _ in range(5)]
+        stop.set()
+        await feeder
+        gaps = np.diff(sent_at_s[:5])
+        self.assertTrue(all(gap >= BATCH_SAMPLE_TIME_S - EARLY_SLACK_S for gap in gaps))
+        # Far fewer solves than submits: the older targets were skipped.
+        self.assertLess(len(self.tracker.streams[0].rows), len(submitted) / 3)
+        # Each solve took the newest target at its slot, so outputs rise.
+        values = [out[0] for out in outs]
+        self.assertEqual(values, sorted(values))
+
     async def test_other_tasks_run_between_back_to_back_cycles(self) -> None:
         """Lets another task run between every two cycles of a busy stream."""
-        shaper = self.make_shaper(LONG_SAMPLE_TIME_S)
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
         ticks = 0
         ticks_at_send: list[int] = []
 

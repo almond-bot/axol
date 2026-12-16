@@ -62,15 +62,15 @@ class _Trace:
 class JointTrackerShaper:
     """Shape one arm's position targets with Joint Tracker in a worker.
 
-    With the default batch size of 1, the worker solves and sends one compensated
-    target per new submit. It solves the newest unread target, so a caller that
-    submits faster than Joint Tracker solves skips the older ones. With no new
-    target, the worker waits for the next submit and sends nothing. The realtime
-    core carries the last target forward meanwhile, so the arm needs no repeats,
-    and the worker leaves the event loop and the CPU to the caller. Re-solving a
-    held target on every cycle used both up and delayed teleop's VR input.
-    `sample_time_s` is only the fixed time step that Joint Tracker assumes
-    between commands.
+    With the default batch size of 1, the worker solves the newest unread target
+    at most once per `sample_time_s`, the time step Joint Tracker's model assumes
+    between commands, and sends the compensated target. A caller that submits
+    faster skips to its newest target. With no new target, the worker waits for
+    the next submit and sends nothing. The realtime core carries the last target
+    forward and smooths between points, so the arm needs no repeats. Pacing keeps
+    the model's time step true and leaves the CPU to the caller: a solve takes
+    about 6 ms per arm on an Orin NX, and solving at the caller's rate slowed
+    teleop's IK and VR input.
 
     With a batch size N above 1, the worker waits for N targets, solves them in
     one call and sends the N compensated points one `sample_time_s` apart. Only
@@ -294,27 +294,37 @@ class JointTrackerShaper:
             self._trace.close()
 
     async def _run(self) -> None:
-        """Run one cycle per new target until cancelled or a step fails.
+        """Solve the newest target at most once per sample period until stopped.
 
-        A cycle takes the newest unread target, solves it in a thread and sends
-        the result. With no unread target, the worker waits for the next submit.
-        A failure resets the stream, is logged and kept for the next submit, and
-        the worker returns.
+        Joint Tracker's model steps `sample_time_s` between commands, so the worker
+        solves on that schedule: at each slot it takes the newest unread target,
+        solves it in a thread and sends the result. Targets submitted between
+        slots are skipped, except the newest. With no unread target, the worker
+        waits for the next submit, and the first target after a pause is solved at
+        once. A failure resets the stream, is logged and kept for the next submit,
+        and the worker returns.
         """
         loop = asyncio.get_running_loop()
+        # Earliest time the next solve may start.
+        due_s = loop.time()
         while True:
-            # Take under reset()'s lock, so no reset() can split the take.
+            if self._latest is None:  # nothing new since the last slot
+                # submit() runs on this loop, so none can land between the check
+                # and this clear: a wake-up set before the check is stale.
+                self._wake.clear()
+                await self._wake.wait()
+                continue
+            await asyncio.sleep(max(0.0, due_s - loop.time()))
+            # Take under reset()'s lock, so no reset() can split the take. Take
+            # after the wait, so the newest target is solved.
             with self._lock:
                 hold, self._latest = self._latest, None
                 if hold is not None:
                     self._hold = hold
                 generation = self._generation
-            if hold is None:  # nothing new since the last cycle, the start or a reset
-                # submit() runs on this loop, so none can land between the take
-                # and this clear: a wake-up set before the take is stale.
-                self._wake.clear()
-                await self._wake.wait()
+            if hold is None:  # reset() ran during the wait
                 continue
+            due_s = max(due_s, loop.time()) + self._sample_time_s
             try:
                 compensated = await loop.run_in_executor(
                     None, self._solve, generation, hold
