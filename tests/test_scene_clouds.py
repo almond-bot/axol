@@ -15,7 +15,7 @@ import pytest
 
 from almond_axol.constants import AxolModel, urdf_path
 from almond_axol.nav.sim import TABLE_HEIGHT
-from almond_axol.scene import clouds, feed
+from almond_axol.scene import clouds, feed, live
 from almond_axol.scene import protocol as scn
 from almond_axol.scene.feed import BaseSample, FeedBatch, JointSample
 from almond_axol.scene.posing import RobotPoser
@@ -565,7 +565,9 @@ def test_a_wrist_cloud_shows_the_table_as_it_comes_near() -> None:
             pub.publish(slot, depth, rgb, (60.0, 60.0, 39.5, 29.5), T, k * 0.2, 1)
         last[slot] = float(np.median(clouds.decode_cloud(pub.take()[0]).depth))
     assert last["left_arm"] == pytest.approx(0.182, abs=1e-4)
-    assert last["overhead"] > 0.184
+    # The head camera's is steadied, but trails no more than the move it
+    # counts as standing still.
+    assert last["overhead"] == pytest.approx(0.182, abs=live.STILL_M)
 
 
 def test_a_wrist_cloud_keeps_the_table_right_by_the_fingers() -> None:

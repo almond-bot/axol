@@ -79,7 +79,9 @@ class StationTools:
         self.slips: dict[str, held_tool.Slip] = {}
         # Where each arm's tool works now, for its keep-out (torso frame).
         self._work: dict[str, np.ndarray] = {}
-        tools.equip = self._equip
+        # Tools without the hook (a chat started without a robot) do without.
+        with contextlib.suppress(AttributeError):
+            tools.equip = self._equip
 
     # -- what every move keeps clear of ----------------------------------------------
 

@@ -26,6 +26,12 @@ def test_the_physics() -> None:
     except runtime.RuntimeMissing as exc:
         pytest.skip(str(exc))
     env.setdefault("MUJOCO_GL", "egl")
+    probe = subprocess.run(
+        [sys.executable, "-c", "import mujoco"],
+        capture_output=True, text=True, env=env, check=False,
+    )  # fmt: skip
+    if probe.returncode != 0 and ("EGL" in probe.stderr or "OpenGL" in probe.stderr):
+        pytest.skip("This machine has no OpenGL for the simulator's cameras.")
     here = Path(__file__).parent
     done = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "--no-cov", "-p", "no:cacheprovider",
