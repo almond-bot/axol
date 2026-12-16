@@ -227,22 +227,22 @@ class CommandDef:
         # Dashboard grouping within the Diagnostics category — each command
         # renders in exactly one: "test" (pass/fail checks like the ROM
         # soak), "helper" (utility moves like the lift or the ROM cleanup),
-        # or "tuning" (the tuning workbench's suites). Meaningless outside
-        # that category; leave it None there.
+        # "calibration" (cards on the Calibration tab, like the cameras), or
+        # "tuning" (the tuning workbench's suites, on the same tab).
+        # Meaningless outside that category; leave it None there.
         self.section = section
         # Another command's id this one is an old name for: starting it starts
         # that command (the runner maps the id and the args, see
         # ``serve.runner``). ``hidden`` keeps it off the panel's tiles.
         self.alias_of = alias_of
         self.hidden = hidden
-        # A draccus command whose form shows only these config keys, each as
-        # a top-level field with the given overrides (label, help, required).
-        # Every other field keeps its default, or comes from the shared
-        # settings the command reads itself, and can't be set from the panel.
-        # For a config too deep to show whole (calibration.cameras embeds the
-        # arms' and the solver's configs).
-        if form_fields is not None and kind != "draccus":
-            raise ValueError(f"{id}: form_fields applies to draccus commands only")
+        # A command whose form shows only these keys, each as a top-level
+        # field with the given overrides (label, help, required). Every other
+        # field keeps its default, or comes from the shared settings the
+        # command reads itself, and can't be set from the panel. For a config
+        # too deep to show whole (calibration.cameras embeds the arms' and the
+        # solver's configs), or an argparse command with expert-only options
+        # (tune.factory).
         self.form_fields: dict[str, dict[str, Any]] | None = (
             None
             if form_fields is None
@@ -787,17 +787,32 @@ COMMANDS: dict[str, CommandDef] = {
     "tune.factory": CommandDef(
         "tune.factory",
         "tune.factory",
-        "Factory calibration (all joints)",
+        "Factory calibration",
         "Measure friction and gravity for all 14 joints of both arms, starting at the "
-        "wrists. Takes about 1.5 hours. The result is saved to this robot's "
-        "calibration, and uploaded to the cloud when an upload key is set.",
+        "wrists. Takes about 1.5 hours. Run it before Joint Tracker calibration. On "
+        "Axol on Jelly, Jelly's wheels are held in place. The result is saved to "
+        "this robot's calibration, and uploaded to the cloud when an upload key is "
+        "set.",
         "Diagnostics",
         "argparse",
         _argparse_loader("..cli.tune.factory"),
         requires_hardware=True,
         drives_motors=True,
         hardware_profiles=("axol",),
-        section="tuning",
+        section="calibration",
+        form_fields={
+            "arms": {"label": "Arms"},
+            "velocities": {
+                "label": "Velocities (°/s)",
+                "help": "Fewer velocities make the run faster and the friction "
+                "fit coarser. Leave empty for 1 2 3 5 8 15 30.",
+            },
+            "hub_serial": {
+                "label": "Hub serial",
+                "help": "Robot ID for the cloud upload. Leave empty to use the "
+                "attached hub's serial.",
+            },
+        },
     ),
     "calibration.pull": CommandDef(
         "calibration.pull",
@@ -907,7 +922,7 @@ COMMANDS: dict[str, CommandDef] = {
         requires_cameras=True,
         uses_cameras=True,
         hardware_profiles=("axol",),
-        section="test",
+        section="calibration",
         form_fields={
             "board.id": {
                 "label": "Board ID",
@@ -999,6 +1014,40 @@ COMMANDS: dict[str, CommandDef] = {
             },
             "web_prompts": {},
         },
+    ),
+    # Reforge's Joint Tracker: license setup, then the calibration that builds
+    # each arm's model. Both run Reforge's setup script (almond_axol/reforge).
+    "reforge.setup": CommandDef(
+        "reforge.setup",
+        "reforge.setup",
+        "Joint Tracker license",
+        "Install Reforge's tools on the robot's computer and register both arms "
+        "for a Joint Tracker license. The arms don't move. You need a Reforge API "
+        "key on the robot's computer.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.reforge"),
+        requires_hardware=True,
+        # Reads the hub's USB serial only; the motors stay idle and observable.
+        uses_can_bus=False,
+        hardware_profiles=("axol",),
+        section="calibration",
+    ),
+    "reforge.calibrate": CommandDef(
+        "reforge.calibrate",
+        "reforge.calibrate",
+        "Joint Tracker calibration",
+        "Move both arms to measure them, then save a Joint Tracker model and tuned "
+        "PD gains for each arm and turn Joint Tracker on. Run Joint Tracker license first. Keep the "
+        "space around both arms clear. On Axol on Jelly, Jelly's wheels are held "
+        "in place during the run.",
+        "Diagnostics",
+        "argparse",
+        _argparse_loader("..cli.reforge", "add_calibrate_parser"),
+        requires_hardware=True,
+        drives_motors=True,
+        hardware_profiles=("axol",),
+        section="calibration",
     ),
     "lift.home": CommandDef(
         "lift.home",
@@ -1261,11 +1310,11 @@ def get_schema(command_id: str) -> Schema:
         loaded = cmd.load()
         if cmd.kind == "draccus":
             schema = build_schema(loaded)
-            if cmd.form_fields is not None:
-                schema = restrict_schema(schema, cmd.form_fields)
-            _schema_cache[command_id] = schema
         else:
-            _schema_cache[command_id] = build_argparse_schema(loaded)
+            schema = build_argparse_schema(loaded)
+        if cmd.form_fields is not None:
+            schema = restrict_schema(schema, cmd.form_fields)
+        _schema_cache[command_id] = schema
     return _schema_cache[command_id]
 
 

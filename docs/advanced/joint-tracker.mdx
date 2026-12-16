@@ -1,0 +1,93 @@
+---
+title: "Joint Tracker"
+description: "Turn on Joint Tracker for each arm with its model folder, then check the arm's motion."
+---
+
+Joint Tracker changes the positions you command for each arm before they reach the motors. Each change comes from a model of that arm, so every arm needs its own model.
+
+## Install
+
+Joint Tracker needs Python 3.12 and a Reforge license. The one-command install uses Python 3.13, so add Joint Tracker to the `axol` tool with the same locations and extras as that install. Run this on the Host Computer:
+
+```bash
+sudo env UV_TOOL_DIR=/opt/axol/uv/tools UV_PYTHON_INSTALL_DIR=/opt/axol/uv/python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install --python 3.12 --force "almond-axol[lerobot,sim,joint-tracker]"
+sudo chmod -R a+rX /opt/axol/uv
+axol provision
+sudo systemctl restart axol
+```
+
+Updating Axol replaces this install with Python 3.13 and no Joint Tracker. Run these commands again after each update.
+
+## Models
+
+Each arm needs its own model folder. Calibrate both arms from the control panel to create them. See [Calibrate](#calibrate).
+
+## Calibrate
+
+Calibration needs a Reforge API key. Contact Almond to get it. Install Joint Tracker first (see [Install](#install)). Without it, the calibration stops before the arms move. Run **Factory calibration** before it, because Joint Tracker measures the arm as Factory calibration leaves it (see [Calibrating Axol](/guides/axol-calibration)).
+
+1. Add the key to the control panel's service on the Host Computer. Run `sudo systemctl edit axol` and add these lines:
+
+   ```ini
+   [Service]
+   Environment=REFORGE_API_KEY=<your key>
+   ```
+
+   Then run `sudo systemctl restart axol`.
+2. On the [Teleop page](/guides/control-panel#calibration), open **Settings**, then **Calibration**. Press **Joint Tracker license**, then **Run**. The arms don't move. The first run downloads Reforge's tools.
+3. Clear the space around both arms. Press **Joint Tracker calibration**, then **Run**. If Teleop is running, it stops and the arms go to rest before the run starts. Both arms move while Reforge measures them. On Axol on Jelly, the run holds Jelly's wheels in place until it ends. If the wheels don't start, the run stops before the arms move.
+4. When the run finishes, it saves two things in the settings for each arm:
+   - The model folder. This turns Joint Tracker on for that arm.
+   - The PD gains Reforge tuned for each joint, if Reforge accepted them. The arm's stiffness is set to 1.0 so the gains apply as tuned.
+
+   Restart any running operation, such as teleop, to use them.
+
+Reforge's tools and the models are stored in `~/reforge-interface` of the account you installed Axol from. To use another account, add `Environment=AXOL_RUN_USER=<account>` to the service in the same way.
+
+To calibrate from a terminal, put `REFORGE_API_KEY=<your key>` in a `.env` file in the folder you run `axol` from. Then run:
+
+```bash
+axol reforge.setup
+axol reforge.calibrate
+```
+
+Calibration works on any install. The arms use the models only when Joint Tracker is installed. See [Install](#install).
+
+## Turn it on
+
+Joint Tracker is off for an arm until it has a model folder. Calibration saves one for each arm. To turn Joint Tracker off, clear `joint_tracker_model_dir` for each arm under **General settings → Advanced** in the control panel.
+
+To use another model folder for one run, pass it on the command line. On `teleop`, pass the folder for each arm:
+
+```bash
+axol teleop --axol.left.joint_tracker_model_dir ~/joint-tracker/left --axol.right.joint_tracker_model_dir ~/joint-tracker/right
+```
+
+Other commands, such as `collect-data`, use the same setting under `robot_config.axol_config`, for example `--robot_config.axol_config.left.joint_tracker_model_dir`. See [Command configuration](/cli/configuration).
+
+## Batch size
+
+The batch size sets how many commands Joint Tracker solves and sends together. The default is `1`. To set it, pass the flag for each arm:
+
+```bash
+axol teleop --axol.left.joint_tracker_batch_size 2 --axol.right.joint_tracker_batch_size 2
+```
+
+With a batch size of 2 or more, Joint Tracker waits until it has that many commands. It solves them together, then sends the points at a steady rate (30 Hz by default). Joint Tracker solves less often, which helps a slower Host Computer keep up.
+
+A larger batch size has two costs:
+
+- The arm follows each command later, because each batch waits to fill.
+- If commands stop partway through a batch, that batch is not sent. The arm holds the last point it received.
+
+Set the batch size when you start Axol. To change it, restart Axol. The batch size cannot be larger than the arm's model allows. If it is, Axol stops at startup and names the largest batch size that arm allows.
+
+## What to expect
+
+- With the default batch size of 1, Joint Tracker solves your newest command up to `joint_tracker_hz` times a second (30 by default) and sends it. If your source sends faster, Joint Tracker skips to the newest command. After a pause, it solves the first new command at once. With a larger batch size, it sends a group of commands each time a solve finishes. See [Batch size](#batch-size).
+- Between commands, the arm holds its last command.
+- The arm holds its last command, even if the command source stops. This ends when you disable or disconnect the arm, or when another command takes control of it, such as gravity compensation.
+- The arm follows each command with a short delay.
+- Joint limits still apply to the compensated positions.
+
+Check the arm's motion on the robot before you run a task with it.

@@ -274,48 +274,30 @@ class StopRun(RuntimeError):
 
 
 def _jelly_wheels() -> Any:
-    """This robot's Jelly settings with the wheels attached and the lift left
-    alone, or ``None`` when there are no Jelly wheels."""
-    from dataclasses import replace
+    """This robot's Jelly wheels config, or ``None`` (see :mod:`jelly_hold`)."""
+    from ..robot.jelly_hold import wheels_config
 
-    from ..robot.jelly import JellyConfig, detect_jelly
-    from ..settings import shared_config
-
-    cfg = detect_jelly(shared_config(JellyConfig, "teleop", "jelly"))
-    if cfg is None or cfg.channel is None:
-        return None
-    return replace(cfg, lift=False)
+    return wheels_config()
 
 
 @contextlib.asynccontextmanager
 async def _parked_jelly(say: Callable[[str], None]):
     """Hold Jelly's wheels in place for the run, when this robot is on Jelly.
 
-    With no Jelly driver the wheel motors are off and the base can roll while
-    the arms swing, which moves the board relative to the cameras between
-    views. Started with no command, the wheel core anchors the wheels into its
-    park hold on its first tick and keeps them there. The lift isn't touched.
+    With no Jelly driver the base can roll while the arms swing, which moves
+    the board relative to the cameras between views.
     """
-    cfg = _jelly_wheels()
-    if cfg is None:
-        yield
-        return
-    from ..robot.jelly import Jelly
+    from ..robot.jelly_hold import WheelsNotStarted, held_wheels
 
-    jelly = Jelly(cfg)
     try:
-        await jelly.enable()
-    except Exception as exc:  # noqa: BLE001 - reported to the operator
+        async with held_wheels(say, _jelly_wheels()):
+            yield
+    except WheelsNotStarted as exc:
         raise StopRun(
             f"Jelly's wheels didn't start ({exc}). Nothing was saved.",
             "Jelly's wheels didn't start, so Jelly could roll during calibration. "
             "Check that Jelly is on, then run Calibrate cameras again.",
         ) from exc
-    say("Jelly's wheels are held in place until calibration ends.")
-    try:
-        yield
-    finally:
-        await jelly.disable()
 
 
 class BoardSizeError(StopRun):

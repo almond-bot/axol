@@ -185,9 +185,9 @@ class CommandTest(unittest.TestCase):
             ],
         )  # fmt: skip
 
-    def test_it_is_a_diagnostics_test_that_owns_the_arms_and_cameras(self) -> None:
+    def test_it_is_a_calibration_card_that_owns_the_arms_and_cameras(self) -> None:
         cmd = commands.COMMANDS["calibration.cameras"]
-        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "test"))
+        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "calibration"))
         self.assertFalse(cmd.is_operation)
         self.assertTrue(cmd.uses_can_bus and cmd.drives_motors)
         self.assertTrue(cmd.uses_cameras and cmd.requires_cameras)
@@ -202,12 +202,20 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             restrict_schema(schema, {"b": {}})
 
-    def test_form_fields_are_for_draccus_commands(self) -> None:
-        with self.assertRaises(ValueError):
-            commands.CommandDef(
-                "x", "x", "X", "", "Diagnostics", "argparse", lambda: None,
-                form_fields={"a": {}},
-            )  # fmt: skip
+    def test_factory_card_shows_three_fields(self) -> None:
+        cmd = commands.COMMANDS["tune.factory"]
+        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "calibration"))
+        schema = commands.get_schema("tune.factory")
+        self.assertEqual(
+            [node["key"] for node in schema.nodes], ["arms", "velocities", "hub_serial"]
+        )
+        self.assertEqual(
+            commands.build_argv(
+                "tune.factory",
+                {"arms": "left", "velocities": "1 5", "hub_serial": "HUB", "mass": "1"},
+            ),
+            ["--arms", "left", "--velocities", "1", "5", "--hub-serial", "HUB"],
+        )
 
 
 def _session(web: bool) -> Any:

@@ -9,6 +9,7 @@ from ..teleop import warm as ik_warm
 from ..utils.dotenv import load_local_env
 from . import battery as battery_cmd
 from . import calibration as calibration_cmd
+from . import reforge as reforge_cmd
 from . import hub as hub_cmd
 from . import (
     mantis_latency,
@@ -241,6 +242,8 @@ def build_parser() -> argparse.ArgumentParser:
     tune_gravity.add_parser(subparsers)
     tune_factory.add_parser(subparsers)
     calibration_cmd.add_parser(subparsers)
+    reforge_cmd.add_parser(subparsers)
+    reforge_cmd.add_calibrate_parser(subparsers)
     repeatability.add_parser(subparsers)
     tune_motion.add_parser(subparsers)
     tune_tf.add_parser(subparsers)
