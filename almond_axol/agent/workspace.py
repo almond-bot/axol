@@ -38,6 +38,7 @@ import math
 import os
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,26 @@ class Item:
     """``item`` or ``container``."""
     words: str = ""
     """The words that find it."""
+    what: str = ""
+    """What kind of thing it is, in words a vision model knows ("screw"):
+    without the place or number its name may have ("left screw 2")."""
+    looks: str = ""
+    """What it looks like: colour, material and shape ("black metal part").
+    A trade name often means nothing to a vision model, its look does."""
+    phrase: str = ""
+    """The phrase that found it last, asked for first the next time."""
+    look: list[float] | None = None
+    """How it differs from what is round it, as the survey's camera saw it
+    (``servo/things.py``'s ``look_of``)."""
+    middle: list[float] | None = None
+    """Its own middle in the scene frame, when ``scene`` is where the
+    agent's finger points were on it instead."""
+    sized: bool = False
+    """Whether ``width`` and ``length`` are the whole thing's, for an item
+    whose grasp line the agent chose."""
+    aim: list[float] | None = None
+    """The aim error in its position, when a wrist camera placed it (scene
+    frame, m; see :mod:`.sight`)."""
     scene: list[float] = field(default_factory=list)
     """The middle of its top (a container: of its opening, at the rim), in
     the scene frame."""
@@ -120,6 +141,59 @@ class Item:
     @property
     def is_container(self) -> bool:
         return self.kind == "container"
+
+
+# Words that say where or which one, not what: a name's, not a kind's.
+_PLACE_WORDS = frozenset(
+    "the a an this that one two three four five six first second third fourth "
+    "last other another left right upper lower top bottom middle center centre "
+    "central far near nearest farthest furthest closest front back rear inner "
+    "outer leftmost rightmost remaining loose single".split()
+)
+# Words that start a place ("black resistor on the desk").
+_PLACE_STARTS = frozenset(
+    "on in at to of by next under below above behind beside between from near "
+    "inside outside with without".split()
+)
+
+
+def kind_name(text: str) -> str:
+    """What ``text`` names, without its place or number: "right screw 2" is
+    a "screw", "black resistor on desk to the right" a "black resistor"."""
+    kept: list[str] = []
+    for word in str(text).replace(",", " ").split():
+        bare = word.strip(".;:()[]#").lower()
+        if kept and bare in _PLACE_STARTS:
+            break
+        if not bare or bare in _PLACE_WORDS or bare.strip("#").isdigit():
+            continue
+        kept.append(bare)
+    return " ".join(kept) or " ".join(str(text).split())
+
+
+def kind_of(item: Item) -> str:
+    """The words for ``item``'s kind: what the survey was told, else from
+    its words or name."""
+    return item.what or kind_name(item.words or item.name)
+
+
+# What finds most small parts when nothing more exact does.
+ANY_PART = "small object"
+
+
+def phrases(item: Item, others: Iterable[Item] = ()) -> tuple[str, ...]:
+    """What to ask a vision model for to find ``item``, in order: the
+    phrase that worked for it (or for one of ``others`` of its kind), its
+    kind, what it looks like, then :data:`ANY_PART`."""
+    kind = kind_of(item)
+    worked = [item.phrase, *(o.phrase for o in others if kind_of(o) == kind)]
+    order = [next((p for p in worked if p), ""), kind, item.looks, ANY_PART]
+    out: list[str] = []
+    for phrase in order:
+        phrase = " ".join(phrase.lower().split())
+        if phrase and phrase not in out:
+            out.append(phrase)
+    return tuple(out)
 
 
 def _key(name: str) -> str:
@@ -216,6 +290,16 @@ class Workspace:
             for key, value in changes.items():
                 setattr(item, key, value)
             return self.put(item)
+
+    def update_if(self, name: str, was: str, /, **changes: Any) -> Item | None:
+        """:meth:`update`, only while ``name``'s status still is ``was``: what a
+        camera showed a moment ago doesn't overwrite what a tool did since.
+        The item, or None when it has another status or is gone."""
+        with self._lock:
+            item = self.find(name)
+            if item is None or item.status != was:
+                return None
+            return self.update(item.name, **changes)
 
     def held_by(self, arm: str) -> Item | None:
         for item in self.items():

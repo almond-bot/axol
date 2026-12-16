@@ -1256,6 +1256,10 @@ class RobotTools:
                     goal = self._followed(position, to_scene, track.applied)
                     out["object_moved_cm"] = [_cm(v) for v in track.applied]
                     continue
+                if verdict.kind == "wait" and track is not None:
+                    # Raises when the object isn't there any more.
+                    track.wait(self._sleep, self._check)
+                    continue
                 raise AgentError(verdict.message) from None
             info = plan.get("reach")
             if info:
@@ -2790,11 +2794,15 @@ class RobotTools:
         felt: list[np.ndarray | None] = [None]
         last: list[feel.Feel | None] = [None]
 
+        # As fast as a camera that follows the object keeps up with.
+        pace = getattr(chosen.track, "pace", None)
+
         def go(height: float, speed: float | None) -> dict[str, Any]:
             out = self.move_to(
                 side, [float(v) for v in at(height)], q, reach=False, touch=True,
                 track=chosen.track, feel_along=axis if feels else None,
-                feel_after=last[0], tip_speed=speed,
+                feel_after=last[0],
+                tip_speed=pace() if speed is None and pace is not None else speed,
             )  # fmt: skip
             guard = self._guard
             if guard is not None:

@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
-from . import flow
+from . import flow, sight
 from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
@@ -219,8 +219,9 @@ is connected. When a skill matches the task, use it.
 2. Survey once. With the arms at rest, look through the head camera, then \
 call survey with every object and container of the task. It keeps each by \
 name with its position, so later steps don't need the head camera to see \
-the desk. For several objects of one kind, give a pixel on each, or words \
-with a count.
+the desk. Survey every object of the same kind on the desk, also the ones \
+you won't move: their layout tells them apart. For several objects of one \
+kind, give a pixel on each, or words with a count.
 3. For each item, call pick_and_place with the item and the container. One \
 call lines up, centres on the item with the wrist camera, grasps, lifts, \
 carries, lets go above the opening and goes back up. For another sequence \
@@ -228,8 +229,10 @@ use pick_item and place_in, or do_steps to run several tool calls in one \
 go when you are sure of them.
 4. Check each result on the image it returns. Every tool that moves an arm \
 returns that arm's wrist image afterwards, so don't call look after a \
-move. A tool that stops names the stage and what to do next. Do that. \
-Don't repeat the same call blindly.
+move. "seen now" in a result is what the cameras show of the surveyed \
+items, and by_sight is what they say of this one: trust them over the jaws, \
+and don't call survey or look to check the same thing. A tool that stops \
+names the stage and what to do next. Do that. Don't repeat the same call blindly.
 5. Don't go to rest between items. After a grasp or a place the gripper \
 goes straight up to a carry height that clears everything surveyed, and \
 the next move starts there. Call go_to_rest at the end of the task, before \
@@ -854,6 +857,8 @@ class AgentChat:
         # The task's surveyed items (agent/workspace.py). Their containers'
         # walls are keep-out points for every plan the tools make.
         self.workspace = Workspace(self.memory.root / "workspace.json")
+        # What the cameras show of them while a task runs (agent/sight.py).
+        self.sight = sight.of(tools, self.workspace)
         with contextlib.suppress(Exception):
             tools.keep_out = lambda: flow.keep_out(self.tools, self.workspace)
         self._client: Any = None
@@ -912,6 +917,9 @@ class AgentChat:
             "keys": {name: self.keys.status(name) for name in PROVIDERS},
             "settings": self.settings.get(),
             "choices": AgentSettings.choices(),
+            # The camera model: which one runs, and why when it isn't the
+            # chosen one.
+            "vision": self.sight.status(),
         }
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
@@ -1133,6 +1141,8 @@ class AgentChat:
             self.transcript.end(stopped=self._stopping)
             self._stopping = False
             self.tools.resume()
+            # The desk is watched only while a task runs.
+            self.sight.stop()
             self._set_busy(False)
 
     async def _waiting_note(self) -> None:
@@ -1361,7 +1371,7 @@ class AgentChat:
         except Exception as exc:  # noqa: BLE001 - the agent reads it
             _logger.exception("agent: %s failed", name)
             return _error(f"{name} failed: {exc}")
-        return _text(result)
+        return _text(self._seen(result))
 
     async def look(
         self, camera: str, zoom: tuple[float, float, float, float] | None = None
@@ -1462,7 +1472,7 @@ class AgentChat:
             }
             for jpeg in images
         ]
-        content.append({"type": "text", "text": json.dumps(info)})
+        content.append({"type": "text", "text": json.dumps(self._seen(info))})
         return {"content": content}
 
     async def run_skill(
@@ -1669,12 +1679,28 @@ class AgentChat:
         content = [*images, {"type": "text", "text": json.dumps(summary)}]
         return {"content": content} if ok else {"content": content, "is_error": True}
 
+    def _watch_desk(self) -> None:
+        """The task works with surveyed items: load the vision model and
+        watch the desk until the reply ends."""
+        if self._busy:
+            self.sight.start()
+
+    def _seen(self, info: Any) -> Any:
+        """``info`` with the workspace as the cameras show it now, in one
+        line (``sight.line``), for the model to read with any result."""
+        if isinstance(info, dict) and self.sight.unavailable() is None:
+            line = self.sight.line()
+            if line:
+                info["seen now"] = line
+        return info
+
     async def flow_tool(
         self, name: str, work: Callable[[], tuple[bytes | None, dict[str, Any]]]
     ) -> dict[str, Any]:
         """Run a compound tool (:mod:`.flow`): its image goes on the page
         and to the agent with its one result. A result that says it stopped
         (``ok`` false) is an error the agent reads, image and all."""
+        self._watch_desk()
         try:
             jpeg, info = await asyncio.to_thread(work)
         except AgentError as exc:
@@ -1693,7 +1719,7 @@ class AgentChat:
                 }
             )
         self._learn_pick(info)
-        content.append({"type": "text", "text": json.dumps(info)})
+        content.append({"type": "text", "text": json.dumps(self._seen(info))})
         if info.get("ok") is False:
             return {"content": content, "is_error": True}
         return {"content": content}
@@ -1741,7 +1767,7 @@ class AgentChat:
                     "mimeType": "image/jpeg",
                 }
             )
-        content.append({"type": "text", "text": json.dumps(info)})
+        content.append({"type": "text", "text": json.dumps(self._seen(info))})
         return {"content": content}
 
     async def image_tool(
@@ -1766,7 +1792,7 @@ class AgentChat:
                     "mimeType": "image/jpeg",
                 }
             )
-        content.append({"type": "text", "text": json.dumps(info)})
+        content.append({"type": "text", "text": json.dumps(self._seen(info))})
         return {"content": content}
 
     async def pick(self, work: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -1793,7 +1819,7 @@ class AgentChat:
             )
             if info.get("guides") is not None:
                 result["guides"] = info["guides"]
-        content.append({"type": "text", "text": json.dumps(result)})
+        content.append({"type": "text", "text": json.dumps(self._seen(result))})
         return {"content": content}
 
     async def steer(
@@ -1822,7 +1848,7 @@ class AgentChat:
             )
             if info.get("guides") is not None:
                 result["guides"] = info["guides"]
-        content.append({"type": "text", "text": json.dumps(result)})
+        content.append({"type": "text", "text": json.dumps(self._seen(result))})
         return {"content": content}
 
     async def _wrist_after(
@@ -2331,6 +2357,11 @@ def server_tools(chat: AgentChat) -> list[Any]:
         )
         if changed:
             result["workspace"] = changed
+            if closed:
+                name = changed.rsplit(":", 1)[0]
+                seen = flow.grip_seen(tools, space, str(arm), result, name)
+                if seen != "unsure":
+                    result["workspace"] = f"{name}: {space.get(name).status}"
         return result
 
     @tool(
@@ -3628,7 +3659,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "last image from that camera: x and y on it, a box round it, or "
         "fingers, the two pixels a pick's fingers close on. container true "
         "marks one to put things in: its opening and rim are measured. count "
-        "finds several objects of the same words. It keeps each one's "
+        "finds several objects of the same words. Give what and looks for "
+        "every item: the wrist cameras find it by them. It keeps each one's "
         "position, size, finger points and status, and returns the image "
         "with every item marked and the list. Nothing moves. Survey again "
         "only when something is missing or has moved.",
@@ -3648,6 +3680,14 @@ def server_tools(chat: AgentChat) -> list[Any]:
                             "words": {
                                 "type": "string",
                                 "description": 'The object in a few words ("black resistor").',
+                            },
+                            "what": {
+                                "type": "string",
+                                "description": 'What kind of thing it is in common words, without its place or number: "screw", "resistor".',
+                            },
+                            "looks": {
+                                "type": "string",
+                                "description": 'What it looks like, for a camera that doesn\'t know its name: colour, material and "part", "box" or another plain shape: "black metal part", "small metal screw". Not a trade name.',
                             },
                             "x": {
                                 "type": "number",
@@ -3700,6 +3740,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
     async def survey(args: dict[str, Any]) -> dict[str, Any]:
         things = args.get("things")
         camera = args.get("camera")
+        chat._watch_desk()  # noqa: SLF001
         return await chat.image_tool(
             "survey",
             lambda: flow.survey(

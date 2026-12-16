@@ -24,10 +24,15 @@ again by itself.
 
 **Seeing for itself.** Before a grasp, :func:`pick_item` finds the object in
 the wrist camera's own image and moves across until it is centred between
-the fingers (at most :data:`ALIGN_TRIES` moves). When the wrist camera
-doesn't show the object where it should be, the tool stops lined up and
-hands the wrist image to the agent, which aligns by hand. What the wrist
-camera measured becomes the item's kept position.
+the fingers (at most :data:`ALIGN_TRIES` moves). :mod:`.sight` tells it from
+the others like it by how they all lie, so the arm's aim may be several
+centimetres off. As the gripper goes in, the wrist camera follows the object
+until the fingers hide it. If it moves, the gripper comes back up and centres
+again (at most :data:`REAIM_TRIES` times). Only when the image doesn't show
+the object, or could show more than one, does the tool stop lined up and hand
+the wrist image to the agent, which aligns by hand. What the wrist camera
+measured becomes the item's kept position. After a close and after a drop
+the cameras check what the jaws say (:func:`grip_seen`).
 
 **Carrying.** After a grasp or a place the gripper goes straight up to a
 carry height that clears every kept item and container's rim, and the next
@@ -43,6 +48,7 @@ far as its walls leave room.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import time
@@ -51,7 +57,7 @@ from typing import Any
 import numpy as np
 
 from ..constants import GRIPPER_TIP_OFFSET
-from . import perceive
+from . import perceive, sight
 from . import workspace as ws
 from .grasp import axes_quat, orient_along, quat_axes
 from .robot import (
@@ -82,10 +88,9 @@ COUNT_MAX = 8
 CENTRED_M = 0.003
 # ... and pick_item moves across at most this many times to get there.
 ALIGN_TRIES = 3
-# What the wrist camera finds is the kept item when its size is within
-# these shares of the kept one (or this many metres of it).
-SIZE_SHARE = (0.5, 2.0)
-SIZE_SLACK_M = 0.012
+# How often it lines up and centres again when the object moved as the
+# gripper went in.
+REAIM_TRIES = 2
 # Carrying: the fingertips (and what hangs from them) clear every kept item
 # and rim by this (m).
 CARRY_CLEAR_M = 0.05
@@ -502,6 +507,9 @@ def survey(
             name=name,
             kind="container" if container else "item",
             words=str(thing.get("words") or "").strip() or name,
+            looks=str(thing.get("looks") or "").strip().lower(),
+            what=str(thing.get("what") or "").strip().lower()
+            or ws.kind_name(str(thing.get("words") or "").strip() or name),
             scene=[float(v) for v in ws.to_scene(T, top)],
             torso=[float(v) for v in top],
             width=float(width),
@@ -645,7 +653,9 @@ def survey(
                 raise AgentError("Give words, a pixel (x, y), a box or fingers.")
             perceive.finder(tools)
             found = 0
-            for i, prompt in enumerate(prompts):
+            failed = None
+            for i in range(len(prompts)):
+                prompt = prompts[i]
                 tools._check()  # noqa: SLF001
                 use = packet
                 if i > 0:
@@ -654,8 +664,21 @@ def survey(
                     finds += 1
                     use = _frame_packet(look, msg, T, painted, finds)
                 est = perceive.estimate(tools, use, prompt)
+                if i == 0 and prompt.text is not None and not est.found:
+                    # A name the model doesn't know: its kind, then its look.
+                    for key in ("what", "looks"):
+                        other = str(thing.get(key) or "").strip()
+                        if not other or other == prompt.text:
+                            continue
+                        again = perceive.estimate(tools, use, Prompt(text=other))
+                        if again.found:
+                            est = again
+                            prompts = [Prompt(text=other)] * len(prompts)
+                            break
                 one = label if len(prompts) == 1 else f"{label} {i + 1}"
                 if not from_estimate(thing, one, est):
+                    if est.note and est.note.startswith("error: "):
+                        failed = est.note.removeprefix("error: ")
                     break
                 found += 1
                 if len(prompts) > 1 and est.box is not None:
@@ -668,7 +691,7 @@ def survey(
                     if thing.get("container")
                     else "Not found in this image."
                 )
-                missed.append({"thing": label, "why": why})
+                missed.append({"thing": label, "why": failed or why})
             elif found < len(prompts):
                 missed.append(
                     {"thing": label, "why": f"Found {found} of {len(prompts)}."}
@@ -678,6 +701,9 @@ def survey(
                 raise
             missed.append({"thing": label, "why": str(exc)})
     tools._keep_look(look)  # noqa: SLF001
+    # What each looks like and its true size, to know it again in a wrist
+    # camera (sight.py).
+    sight.of(tools, space).surveyed(look, msg, T, [item for item, _row in kept])
     sw, sh = look.shown
     out: dict[str, Any] = {
         "camera": camera,
@@ -827,9 +853,12 @@ def line_up_item(
         )
     chosen = _chosen(tools, item, arm, T)
     tools._check_support(chosen)  # noqa: SLF001
-    # The kept correction is for overhead positions: a wrist camera's own
-    # measurement needs none.
-    learned = None if item.refined else tools.learned_offset(chosen.side)
+    # What this arm's aim is off by, for a position its own wrist camera
+    # didn't measure: as that camera last saw it, else as earlier picks
+    # needed it.
+    learned = sight.of(tools, space).correction(
+        item, chosen.side, tools.learned_offset(chosen.side)
+    )
     if learned is not None:
         chosen = _shifted(chosen, learned)
     jpeg, out = tools._line_up_to(  # noqa: SLF001
@@ -844,70 +873,16 @@ def line_up_item(
     return jpeg, out
 
 
-def _plausible(item: Item, est: Any, across: float) -> bool:
-    """Whether what the wrist camera found is the kept item: near where the
-    gripper lined up and about its size."""
-    if across > ALIGN_MAX_M:
-        return False
-    for seen, kept in (
-        (float(est.width_m), item.width),
-        (float(est.length_m), item.length),
-    ):
-        if kept <= 0:
-            continue
-        lo, hi = SIZE_SHARE[0] * kept, SIZE_SHARE[1] * kept
-        if not (min(lo, kept - SIZE_SLACK_M) <= seen <= max(hi, kept + SIZE_SLACK_M)):
-            return False
-    return True
-
-
-def _see_in_wrist(
-    tools: RobotTools, arm: str, item: Item, aim: np.ndarray, axis: np.ndarray
-) -> tuple[Any, np.ndarray] | None:
-    """The kept item as ``arm``'s wrist camera sees it now: the tracker's
-    estimate and how far across from ``aim`` (where the gripper lined up,
-    torso frame) its top is. None when the camera doesn't show it there."""
-    from ..servo.sources import packet_of  # noqa: PLC0415
-    from ..servo.types import Prompt  # noqa: PLC0415
-
-    wrist = f"{arm}_arm"
-    look, msg = tools._take_look(wrist)  # noqa: SLF001
-    packet = packet_of(msg, tools._torso_now())  # noqa: SLF001
-    if packet is None:
-        return None
-    prompts = []
-    at = tools.project(look, aim)
-    if at is not None:
-        prompts.append(Prompt(point=tools._prompt_pixels(look, *at)))  # noqa: SLF001
-    if item.words:
-        prompts.append(Prompt(text=item.words))
-    for prompt in prompts:
-        tools._check()  # noqa: SLF001
-        try:
-            est = perceive.estimate(tools, packet, prompt, axis)
-        except AgentError as exc:
-            if str(exc) == STOPPED:
-                raise
-            continue
-        top = est.array("top") if est.found else None
-        if top is None or est.array("grasp_axis") is None:
-            continue
-        off = top - aim
-        off = off - axis * float(off @ axis)
-        if _plausible(item, est, float(np.linalg.norm(off))):
-            return est, off
-    return None
-
-
 def _centre(
     tools: RobotTools, space: Workspace, item: Item, arm: str, steps: list[str]
 ) -> dict[str, Any]:
     """Centre ``arm``'s lined-up gripper on ``item`` from its wrist camera
-    (see the module docs). ``centred`` True, or False with ``why``."""
-    try:
-        perceive.finder(tools)
-    except AgentError as exc:
-        return {"centred": False, "why": str(exc), "seen": False}
+    (see the module docs). ``centred`` True, or False with ``why``. Once
+    centred, what goes in next follows the object in that camera."""
+    eyes = sight.of(tools, space)
+    why = eyes.unavailable()
+    if why is not None:
+        return {"centred": False, "why": why, "seen": False}
     moved = np.zeros(3)
     for move in range(ALIGN_TRIES + 1):
         lined = tools._lined.get(arm)  # noqa: SLF001
@@ -917,19 +892,30 @@ def _centre(
         aim = np.asarray(chosen.grasp.point, np.float64)
         axis = np.asarray(chosen.grasp.axis, np.float64)
         tools._wait_fresh(f"{arm}_arm")  # noqa: SLF001
-        seen = _see_in_wrist(tools, arm, item, aim, axis)
-        if seen is None:
+        found, why = eyes.find(arm, item)
+        if found is None:
             return {
                 "centred": False,
                 "seen": False,
-                "why": f"The wrist camera doesn't show {item.words} where it lined up.",
+                "why": f"The wrist camera doesn't show {item.name} for sure: {why}.",
             }
-        est, off = seen
+        off = found.point - aim
+        off = off - axis * float(off @ axis)
         far = float(np.linalg.norm(off))
-        top = est.array("top")
-        if far <= CENTRED_M:
-            _refine(tools, space, item, arm, est, top)
-            out: dict[str, Any] = {"centred": True, "off_cm": _cm(far), "moves": move}
+        if far <= CENTRED_M and not found.thing.cut:
+            _refine(tools, space, item, arm, found)
+            # Whatever was corrected on the way, this is the arm's aim error.
+            lined.learned = found.shift - lined.aligned
+            lined.chosen = dataclasses.replace(
+                chosen, track=eyes.follow(arm, item, found)
+            )
+            out: dict[str, Any] = {
+                "centred": True,
+                "off_cm": _cm(far),
+                "moves": move,
+                "aim_off_cm": [_cm(v) for v in found.shift],
+                "others_matched": found.others,
+            }
             if move:
                 out["moved_cm"] = [_cm(v) for v in moved]
             return out
@@ -940,20 +926,23 @@ def _centre(
                 "why": f"It is still {_cm(far)} cm off centre after "
                 f"{ALIGN_TRIES} moves.",
             }
-        # Line up again on what the wrist camera measured, as align does.
-        if item.grasp_by == "agent":
+        # Line up again on what the wrist camera measured, as align does, and
+        # no further at a time than align moves.
+        step = off * min(1.0, ALIGN_MAX_M / max(far, 1e-9))
+        point = aim + step + axis * float((found.point - aim) @ axis)
+        if item.grasp_by == "agent" or found.thing.cut:
             half = np.asarray(chosen.closing, np.float64) * (chosen.width / 2.0)
         else:
-            grasp_axis = est.array("grasp_axis")
+            grasp_axis = np.asarray(found.thing.grasp_axis, np.float64)
             grasp_axis = grasp_axis - axis * float(grasp_axis @ axis)
             norm = float(np.linalg.norm(grasp_axis))
             if norm < 1e-6:
                 grasp_axis, norm = np.asarray(chosen.closing, np.float64), 1.0
-            half = grasp_axis / norm * (float(est.width_m) / 2.0)
+            half = grasp_axis / norm * (found.thing.width_m / 2.0)
         again = tools.grasp_at(
-            top,
-            top - half,
-            top + half,
+            point,
+            point - half,
+            point + half,
             arm=arm,
             surface=item.height if item.height > 0 else None,
         )
@@ -964,42 +953,115 @@ def _centre(
             None,
             lined.approach,
             learned=lined.learned,
-            aligned=lined.aligned + off,
+            aligned=lined.aligned + step,
         )
-        moved = moved + off
-        steps.append(f"moved {_cm(far)} cm across to centre it in the wrist camera")
+        moved = moved + step
+        steps.append(
+            f"moved {_cm(np.linalg.norm(step))} cm across to centre it in the "
+            "wrist camera"
+        )
     return {"centred": False, "why": "It didn't centre."}
 
 
+def _grasp_watched(
+    tools: RobotTools, space: Workspace, item: Item, arm: str, steps: list[str]
+) -> dict[str, Any]:
+    """:meth:`~.robot.RobotTools.grasp` with the wrist camera on ``item``.
+    When it moved as the gripper went in, line up and centre on it again,
+    at most :data:`REAIM_TRIES` times."""
+    for again in range(REAIM_TRIES + 1):
+        lined = tools._lined.get(arm)  # noqa: SLF001
+        track = None if lined is None else lined.chosen.track
+        try:
+            return tools.grasp(arm, width=item.width or None)
+        except AgentError as exc:
+            guard = tools._guard  # noqa: SLF001
+            verdict = None if guard is None else guard.verdict
+            if (
+                again == REAIM_TRIES
+                or not isinstance(track, sight.WristTrack)
+                or verdict is None
+                or not (track.lost or verdict.kind == "moved")
+                or str(exc) == STOPPED
+            ):
+                raise
+        finally:
+            if isinstance(track, sight.WristTrack):
+                track.close()
+        steps.append("it moved as the gripper came in, so it lined up again")
+        kept = space.get(item.name)
+        line_up_item(tools, space, kept.name, arm=arm)
+        centred = _centre(tools, space, kept, arm, steps)
+        if not centred["centred"]:
+            raise AgentError(
+                f"The object moved as the gripper came in. {centred['why']}"
+            )
+    raise AgentError("The object kept moving.")
+
+
+def grip_seen(
+    tools: RobotTools,
+    space: Workspace,
+    arm: str,
+    result: dict[str, Any],
+    name: str | None = None,
+) -> str:
+    """Check with ``arm``'s wrist camera what its jaws say of the kept item
+    ``name`` (default: the one they closed on). ``result`` is the close's:
+    it gets the camera's answer (``by_sight``), and its ``holding`` becomes
+    what both say. The camera settles an unsure hold, and a hold of an item
+    it shows still on the desk is none. Returns ``holding``."""
+    holding = str(result.get("holding"))
+    grip = tools.gripped(arm)
+    if name is None and grip is not None:
+        name = grip.item
+    if name is None or holding not in ("yes", "unsure"):
+        return holding
+    check = sight.of(tools, space).between_fingers(arm, name)
+    result["by_sight"] = check.result()
+    if check.yes and holding == "unsure":
+        tools.seen_held(arm)
+        space.update(name, status=HELD, arm=arm)
+        holding = "yes"
+    elif check.no:
+        space.update_if(name, HELD, status=ON_DESK)
+        if grip is not None:
+            grip.item = None
+        result["check"] = f"The jaws stopped on something, but {check.why}"
+        holding = "no"
+    result["holding"] = holding
+    return holding
+
+
 def _refine(
-    tools: RobotTools, space: Workspace, item: Item, arm: str, est: Any, top: np.ndarray
+    tools: RobotTools, space: Workspace, item: Item, arm: str, found: sight.Found
 ) -> None:
     """Keep what the wrist camera measured as ``item``'s position."""
     T = tools._torso_now()  # noqa: SLF001
     if T is None:
         return
-    changes: dict[str, Any] = {
-        "scene": [float(v) for v in ws.to_scene(T, top)],
-        "torso": [float(v) for v in top],
-        "camera": f"{arm}_arm",
-        "seen": time.time(),
-        "refined": True,
-    }
-    if item.grasp_by != "agent":
-        axis = est.array("grasp_axis")
-        axis = axis - UP * float(axis @ UP)
-        norm = float(np.linalg.norm(axis))
-        if norm > 1e-6:
-            half = axis / norm * (float(est.width_m) / 2.0)
-            changes["grasp"] = [
-                [float(v) for v in ws.to_scene(T, p)] for p in (top - half, top + half)
-            ]
-            changes["width"] = float(est.width_m)
-            changes["length"] = float(est.length_m)
+    thing = found.thing
+    sight.of(tools, space).place(item.name, thing, f"{arm}_arm", T)
+    if item.grasp_by == "agent":
+        return
+    axis = np.asarray(thing.grasp_axis, np.float64)
+    axis = axis - UP * float(axis @ UP)
+    norm = float(np.linalg.norm(axis))
+    if norm < 1e-6:
+        return
+    top = np.asarray(thing.top, np.float64)
+    half = axis / norm * (thing.width_m / 2.0)
     try:
-        space.update(item.name, **changes)
+        space.update(
+            item.name,
+            grasp=[
+                [float(v) for v in ws.to_scene(T, p)] for p in (top - half, top + half)
+            ],
+            width=thing.width_m,
+            length=thing.length_m,
+        )
     except (AgentError, OSError):
-        _logger.warning("agent: keeping a refined position failed", exc_info=True)
+        _logger.warning("agent: keeping a refined grasp failed", exc_info=True)
 
 
 def pick_item(
@@ -1054,13 +1116,15 @@ def pick_item(
                 "survey again.",
             )  # fmt: skip
     try:
-        grasped = tools.grasp(side, width=item.width or None)
+        grasped = _grasp_watched(tools, space, item, side, steps)
     except AgentError as exc:
         return _stopped(
             tools, out, side, "grasp", str(exc),
             "Look at the image. Line up again with line_up and the item's "
             "name, or survey again if it moved.",
         )  # fmt: skip
+    # As the wrist camera measured it.
+    item = space.get(item.name)
     steps.extend(grasped.get("steps", [])[1:])
     for key in (
         "holding", "grip", "lost", "jaws_stopped_cm", "jaws_after_lift_cm", "check",
@@ -1072,13 +1136,16 @@ def pick_item(
     grip = tools.gripped(side)
     if grip is not None:
         grip.item = item.name
+    if holding in ("yes", "unsure"):
+        # What the jaws stopped on may not be the item: look.
+        holding = grip_seen(tools, space, side, out, item.name)
     if holding == "yes":
         space.update(item.name, status=HELD, arm=side)
     elif holding != "unsure":
         out["status"] = item.status
         return _stopped(
             tools, out, side, "grasp",
-            str(grasped.get("check") or "The jaws closed on nothing."),
+            str(out.get("check") or "The jaws closed on nothing."),
             "The item may have moved. Look at the image. Pick it again once, "
             "then go to rest and survey again.",
         )  # fmt: skip
@@ -1365,6 +1432,17 @@ def place_in(
         )
         if "guides" in extra:
             out["guides"] = extra["guides"]
+    if held is not None:
+        dropped = sight.of(tools, space).inside(box.name, held.name, arm=side)
+        out["by_sight"] = dropped.result()
+        if dropped.yes and still != "yes":
+            still = "yes"
+            space.update(held.name, status=ws.placed_in(box.name))
+            out["status"] = ws.placed_in(box.name)
+        elif dropped.no:
+            still = "no"
+            space.update(held.name, status=ON_DESK)
+            out["status"] = ON_DESK
     if pose_here is not None and memory is not None:
         _keep_drop_pose(
             tools, space, box, side, above, q, pose_here, memory, stamp, out
@@ -1706,8 +1784,12 @@ def _let_go(tools: RobotTools, space: Workspace, held: Item, arm: str) -> str:
         "scene": [float(v) for v in ws.to_scene(T, at)],
         "torso": [float(v) for v in at],
         "refined": False,
+        "aim": None,
         "seen": time.time(),
     }
+    if held.middle is not None:
+        middle = ws.to_torso(T, held.middle) + shift
+        changes["middle"] = [float(v) for v in ws.to_scene(T, middle)]
     if held.grasp is not None:
         changes["grasp"] = [
             [float(v) for v in ws.to_scene(T, ws.to_torso(T, p) + shift)]

@@ -104,7 +104,7 @@ FOLLOW_MIN_M = 0.01
 FOLLOW_M = 0.03
 TRACK_AGREE = 2
 
-Kind = Literal["obstacle", "contact", "follow", "moved", "gone"]
+Kind = Literal["obstacle", "contact", "follow", "moved", "gone", "wait"]
 
 
 @dataclass(frozen=True)
@@ -641,6 +641,10 @@ class MoveGuard:
             self.cost.track_reads += 1
             self.cost.track_s += time.perf_counter() - started
         if seen is None:
+            # A camera model slower than the arm: the move waits for it.
+            late = getattr(track, "late", None)
+            if late is not None and late():
+                return Verdict("wait", "Waiting for the camera to see the object.")
             return None
         self._track_votes.append(seen)
         self._track_votes = self._track_votes[-TRACK_AGREE:]

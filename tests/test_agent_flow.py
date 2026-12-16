@@ -1069,6 +1069,20 @@ def test_the_tools_keep_what_they_learn_during_the_task(
         "red block", scene=[0.48, 0.14, TABLE_Z + 0.02],
         grasp=[[0.47, 0.14, TABLE_Z + 0.02], [0.49, 0.14, TABLE_Z + 0.02]],
     )  # fmt: skip
+    # The arm's aim is known from the first pick, so this one lines up right
+    # and has nothing new to learn.
+    reply = asyncio.run(by_name["pick_item"].handler({"item": "red block"}))
+    assert _json(reply)["ok"] is True and _json(reply)["centred"]["moves"] == 0
+    assert [n["id"] for n in chat.memory.notes()] == [1]
+    # An arm that hasn't looked yet centres, and replaces the lesson.
+    asyncio.run(by_name["set_gripper"].handler({"arm": "left", "opening": 1}))
+    chat.sight._aims.clear()  # noqa: SLF001
+    desk.blocks["red"].update(where="desk", at=np.array([0.46, 0.14]))
+    chat.workspace.update(
+        "red block", status=ws.ON_DESK, refined=False, aim=None,
+        scene=[0.48, 0.14, TABLE_Z + 0.02],
+        grasp=[[0.47, 0.14, TABLE_Z + 0.02], [0.49, 0.14, TABLE_Z + 0.02]],
+    )  # fmt: skip
     reply = asyncio.run(by_name["pick_item"].handler({"item": "red block"}))
     assert _json(reply)["ok"] is True
     assert len(chat.memory.notes()) == 1 and chat.memory.notes()[0]["id"] == 2
