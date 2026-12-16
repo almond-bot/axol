@@ -751,7 +751,9 @@ def insert(tools: RobotTools, args: dict[str, Any]) -> dict[str, Any]:
             measure=args.get("measure", True) is not False,
         )  # fmt: skip
         result = report(arm, "insert", out, args=args)
-        if out.say == "no_surface":
+        if out.result.trouble:
+            result["touched_surface"] = "surface" in out.extra
+        elif out.say == "no_surface":
             result["why"] = (
                 "It met nothing on the way. Bring the tip closer to the opening, or "
                 "raise gap_cm."

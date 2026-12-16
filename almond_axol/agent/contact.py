@@ -546,29 +546,30 @@ class Feeler:
                     )
                 )  # fmt: skip
                 steps.append(down)
-                if down.ended != "contact":
-                    result = down
-                    if down.trouble:
-                        break
-                    continue
-            pitch = (
-                float(np.clip(clearance, 0.0004, 0.002))
-                * (0.8, 0.6, 0.5)[min(attempt, 2)]
-            )
-            result = self.run(
-                Motion(
-                    Spiral(a, pitch, far), speed=SEARCH_SPEED, force=self.most.force_n,
-                    press=Press(a, press_n, 0.01), side_n=15.0, going_on=True,
-                    until=[Until("deep", IN_HOLE_M), Until("caught", caught)],
-                    time_s=self.most.time_s,
+                result = down
+                if down.trouble:
+                    break
+            # Past where the surface is: it fell into the opening on the way.
+            fell = attempt > 0 and result.ended == "end"
+            if not fell:
+                pitch = (
+                    float(np.clip(clearance, 0.0004, 0.002))
+                    * (0.8, 0.6, 0.5)[min(attempt, 2)]
                 )
-            )  # fmt: skip
-            steps.append(result)
-            if result.trouble:
-                break
-            if result.ended not in ("seated", "caught"):
-                centre, far = start, reach
-                continue
+                result = self.run(
+                    Motion(
+                        Spiral(a, pitch, far), speed=SEARCH_SPEED, force=self.most.force_n,
+                        press=Press(a, press_n, 0.01), side_n=15.0, going_on=True,
+                        until=[Until("deep", IN_HOLE_M), Until("caught", caught)],
+                        time_s=self.most.time_s,
+                    )
+                )  # fmt: skip
+                steps.append(result)
+                if result.trouble:
+                    break
+                if result.ended not in ("seated", "caught"):
+                    centre, far = start, reach
+                    continue
             # The hole is near here, if it was the hole.
             off = self.pose()[0] - start
             off = off - a * float(off @ a)

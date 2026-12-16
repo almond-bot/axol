@@ -291,7 +291,8 @@ class Lab:
         self._grip[0 if arm == "left" else 1] = float(opening)
 
     def state(self) -> dict[str, Any]:
-        return {"grip": list(self._grip), "ready": True}
+        tips = self.controller._tips  # noqa: SLF001
+        return {"grip": list(self._grip), "ready": True, "tips": tips}
 
     # -- time ------------------------------------------------------------------------
 

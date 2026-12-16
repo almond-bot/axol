@@ -94,6 +94,7 @@ The agent can:
 - Turn a gripper about its fingers, or tilt it.
 - Turn single joints of an arm.
 - Open and close a gripper. After a close, it reads whether the jaws stopped on something. The jaws open only as far as there is room, so they don't push what is next to them.
+- Push, pull, twist, slide and insert things by feel, set an object down until it stands, and weigh it. See [Work by feel](#work-by-feel).
 - Move the lift to a height.
 - Move the arms to the rest pose.
 - Keep an arm pose under a name and go back to it.
@@ -267,6 +268,62 @@ Some stops are part of the task:
 - Moves between surfaces, such as lining up, lifting and going to rest, keep 4 cm from the table and the object.
 
 The robot keeps the agent's last 50 arm moves, with the scene each one planned around, in `~/.almond/agent/moves`. Send that folder to Almond when you report a move that went wrong.
+
+## Work by feel
+
+Some tasks need a push. The arms measure the torque in every joint, and from that the robot works out how hard something pushes on the gripper. The agent uses it for these actions:
+
+| Action | What it is for | Example request |
+|---|---|---|
+| **Push** | Press a button, flip a switch, close a door or a drawer, seat a plug, touch a point lightly. | "Press the green start button." |
+| **Pull** | Open a drawer or a door, unplug a cable, peel off a build plate. | "Open the printer's door." |
+| **Twist** | Turn a lid, a cap or a knob. The gripper takes it again as often as it needs to. | "Screw the cap on until it is tight." |
+| **Slide** | Wipe or scrape a surface, or feel for its edge. | "Wipe the stain off the table with the sponge." |
+| **Insert** | Put a plug, a pin or a wire into an opening. | "Push the wire into the guide hole until it stops." |
+| **Set down** | Lower an object until it stands, then let go. | "Put the box on the shelf, gently." |
+| **Weigh** | Say what an object weighs and where its middle is. | "How heavy is this part?" |
+| **Take hold** | Pinch or hook a handle, a tab or an edge from any side. The agent does this before it pulls or twists. | "Take the drawer by its handle." |
+
+The gripper moves at 5 cm per second or less. It stops when something happens:
+
+- It is pushed back as hard as the agent asked.
+- It clicks, or something comes loose.
+- It can't go further.
+- A camera image changes, for example when a lamp comes on.
+- It has gone the whole way.
+
+The agent then tells you which, how far the gripper went and how hard it pushed.
+
+### Limit how hard it pushes
+
+Open **Settings**, then **System**, and set **Most push by feel (N)**. The default is 10 N, about the weight of a 1 L bottle. You can set 2 to 25 N. The agent can't push harder than this, and it can't change the setting. Raise it for a stiff door or a tight plug, then lower it again.
+
+### What it can feel
+
+| | Smallest push it can tell |
+|---|---|
+| Sideways on the fingers | About 2 N |
+| Along the fingers | About 3 N |
+| Turning the gripper about its fingers | About 0.4 Nm |
+| Weight of a held object | About 100 g, or 50 g after it weighed the empty gripper at the same place |
+
+A light click, such as a keyboard key, can go unnoticed. For a button like that, ask the agent to push until a lamp or a display changes.
+
+### Find a place once
+
+A touch is more exact than a camera. When the agent finds a surface, a hole or a hinge by feel, it keeps the arm's joint angles there and says how sure it is. A hole is measured by touching its sides and is usually known to better than 0.5 mm. For a fixture that stays put, let the agent find each place once. It can go straight back the next time.
+
+Bring the part close first. Insert searches up to 6 mm around the tip unless you ask for more.
+
+### What stops it
+
+Keep your hands clear of the gripper while it works by feel, and keep the emergency stop in reach. Besides **Stop** and the emergency stop, the robot stops on its own when:
+
+- Something pushes the gripper sideways, or pushes it harder than the agent asked. The gripper then backs off about 1 cm, the way it came.
+- Something pushes on the arm itself. The arms go limp. Free them by hand, then press **Go to rest**.
+- The arm comes within 1.5 cm of something else in the 3D scene.
+- The object slips out of the jaws.
+- The arm's readings stop.
 
 ## Follow an object
 
@@ -454,6 +511,10 @@ Send the folder to Almond when you report a task that went wrong.
 | **Joint 4 of the left arm goes from -120 to 120 degrees, not to 400.** | Ask for an angle inside the joint's range. |
 | **Lost sight of the object.** | Make sure the head camera sees the object and nothing covers it, then ask again. |
 | **This robot can't feel contact through its arms.** | Ask the agent to stop lined up over the object instead. |
+| **This robot can't feel what its arms push against now.** | Turn on **Motors**. In **Settings**, set **Return-to-rest contact stop (Nm)** to more than 0, then ask again. |
+| **The robot's settings allow no harder push than that.** | If the task is safe, raise **Most push by feel (N)** in **Settings**. See [Limit how hard it pushes](#limit-how-hard-it-pushes). |
+| **The left arm can pull only 6 cm from here.** | Move the robot closer, or ask the agent to take hold from another side. |
+| **It touched the surface but found no opening within 6 mm.** | Ask the agent to look from close up, and to start nearer the opening. |
 | **No spot could be touched.** | Give the agent a larger bare area, closer to the arm. The message says why each spot failed. |
 | **The arm can't feel a touch now.** | In **Settings**, set **Return-to-rest contact stop (Nm)** to more than 0, then ask again. |
 | **I can't see the surface under that object.** | Make sure the overhead camera sees the table around the object, then ask again. |
