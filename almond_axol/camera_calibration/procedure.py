@@ -50,7 +50,7 @@ from .checks import (
 )
 from .file import VALID_DAYS, document, due_after, transform_entry, utc_text, write
 from .package import PACKAGE_FORMAT, next_id, store_recording, write_json
-from .recording import Recording, read
+from .recording import Frame, Recording, read
 from .solve import CameraSpec, JointFit, Limits, View, solve
 
 _logger = logging.getLogger(__name__)
@@ -91,6 +91,12 @@ OFFSET_JOINTS = (1, 2, 3, 4, 5)
 # stops the arms were 2.5 degrees apart, and fitting it took their error on
 # Recording B from 17 and 12 mm to 6.4 mm each.
 _SHOULDER_1 = 0
+# Head camera views of each board placement the fit uses. The board lies
+# still, but one view's noise (and the body's sway as an arm reaches) moves
+# the head camera by a centimetre, since it trades sideways shift against
+# tilt: on one robot's recordings the arms' error went from 6.8 to 9.2 mm on
+# the choice of a single view. Every view would outweigh the wrists' instead.
+_HEAD_VIEWS = 5
 # Each arm joint's name, by its place in the arm.
 _JOINT_LABELS = (
     "shoulder 1",
@@ -187,6 +193,19 @@ def offset_joints(
     )
 
 
+def _spread_views(frames: Sequence[Frame]) -> list[Frame]:
+    """:data:`_HEAD_VIEWS` of a fixed camera's views of each placement, spread
+    over the time the board lay there."""
+    by_placement: dict[int, list[Frame]] = {}
+    for frame in frames:
+        by_placement.setdefault(frame.placement, []).append(frame)
+    out: list[Frame] = []
+    for seen in by_placement.values():
+        count = min(_HEAD_VIEWS, len(seen))
+        out += [seen[i] for i in np.linspace(0, len(seen) - 1, count).astype(int)]
+    return out
+
+
 def _shoulder_1_sign(tree: Any, pair: Sequence[str]) -> float:
     """The second arm's shoulder 1 offset for each unit of the first's, so
     the two turn the arms apart by as much each: 1 when the joints' axes point
@@ -234,18 +253,12 @@ def fit(
         if key not in specs:
             continue
         mount = _MOUNTS[key]
-        seen: set[int] = set()
-        for frame in recording.frames.get(camera, []):
-            if frame.phase != "table":
-                continue
-            if mount == "root":
-                # The board lies still: one head view per placement is enough.
-                if frame.placement in seen:
-                    continue
-                seen.add(frame.placement)
-                pose = np.eye(4)
-                views.append(View(key, frame.placement, pose, frame.detection))
-                continue
+        table = [f for f in recording.frames.get(camera, []) if f.phase == "table"]
+        if mount == "root":
+            for frame in _spread_views(table):
+                views.append(View(key, frame.placement, np.eye(4), frame.detection))
+            continue
+        for frame in table:
             pose = tree.fk("root", mount, frame.joints)
             views.append(
                 View(key, frame.placement, pose, frame.detection, joints=frame.joints)
