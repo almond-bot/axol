@@ -265,10 +265,11 @@ def _T(rows: list[float]) -> np.ndarray:
 
 
 def test_a_body_higher_than_the_model_takes_the_arms_with_the_head_camera() -> None:
-    # The lift reads 9 cm low and the column leans 1.5 degrees: the torso
-    # and everything on it (the head camera, the arms, the wrist cameras)
-    # sit off the model by the same amount. The floor fit must move them
-    # together, not the head camera against the arms.
+    # The lift reads 9 cm low and the column leans 1.5 degrees from where it
+    # leaves the base: the torso and everything on it (the head camera, the
+    # arms, the wrist cameras) sit off the model by the same amount. The
+    # floor fit must move them together, not the head camera against the
+    # arms.
     wrist = "left_wrist_camera_optical"
     rig = Rig(
         [sim_spec("overhead", world="tabletop"), sim_spec("left_arm", world="tabletop")]
@@ -283,7 +284,8 @@ def test_a_body_higher_than_the_model_takes_the_arms_with_the_head_camera() -> N
     }
     tilt = math.radians(1.5)
     normal = np.array([math.sin(tilt), 0.0, math.cos(tilt)])
-    truth = correction(FloorFit(normal, -0.09, 0), model[HEAD][:2, 3])
+    assert poser.lean_pivot is not None
+    truth = correction(FloorFit(normal, -0.09, 0), model[HEAD][:2, 3], poser.lean_pivot)
     for cam in rig.engine.cams.values():
         cam.sim.frame = lambda t, T, render=cam.sim.frame: render(t, truth @ T)
     assert rig.run(4.0) >= 12

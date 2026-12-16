@@ -417,14 +417,23 @@ def _lean(height: float, tilt_deg: float, pivot_xy: np.ndarray) -> np.ndarray:
 
 
 def test_the_body_fix_moves_the_torso_and_everything_on_it() -> None:
-    """The floor fit's correction goes to the torso: the head camera, the
-    arms and the wrist cameras move together, the base stays."""
+    """The floor fit's correction goes to everything the lift carries: the
+    lift's sections, the head camera, the arms and the wrist cameras move
+    together, the base stays."""
     poser = RobotPoser.from_urdf(
         urdf_path(AxolModel.MOBILE, jelly="v2", wrist_camera="zed_x_nano")
     )
     head, wrist = "head_camera_left_optical", "right_wrist_nano_left_optical"
-    on_torso = ("root", head, "right_gripper", "left_gripper", wrist)
-    on_base = ("jelly", "lidar")
+    on_torso = (
+        "lift_stage",
+        "root",
+        "base",
+        head,
+        "right_gripper",
+        "left_gripper",
+        wrist,
+    )
+    on_base = ("jelly", "deck", "lidar")
     assert all(poser.on_body(link) for link in on_torso)
     assert not any(poser.on_body(link) for link in on_base)
     model = {link: poser.base_from(link) for link in on_torso + on_base}
@@ -449,6 +458,30 @@ def test_the_body_fix_moves_the_torso_and_everything_on_it() -> None:
         np.linalg.inv(fix @ model[head]) @ model["jelly"],
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize(
+    ("jelly", "top"), [("v2", 0.489), ("v1", 0.573)], ids=["jelly-v2", "jelly-v1"]
+)
+def test_the_lift_leans_about_the_top_of_the_base_column(
+    jelly: str, top: float
+) -> None:
+    """The floor fit tilts the lifted part about where the column leaves
+    the base: on the column's axis, at the top of the base's column."""
+    poser = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly=jelly))
+    assert poser.lean_link == "lift_stage"
+    pivot = poser.lean_pivot
+    assert pivot is not None
+    column = poser.base_from("lift_stage", lift_raised=1.0)
+    np.testing.assert_allclose(pivot[:2], column[:2, 3], atol=1e-4)
+    assert pivot[2] == pytest.approx(top, abs=0.002)
+
+
+def test_a_robot_without_a_lift_column_on_its_base_has_no_lean_pivot() -> None:
+    cart = RobotPoser.from_urdf(urdf_path(AxolModel.OX_CART))
+    assert cart.lean_link == "root" and cart.lean_pivot is None
+    classic = RobotPoser.from_urdf(urdf_path(AxolModel.CLASSIC))
+    assert classic.lean_link == "root" and classic.lean_pivot is None
 
 
 def test_the_robot_mask_follows_the_body_fix() -> None:

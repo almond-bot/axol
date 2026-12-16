@@ -10,34 +10,45 @@ The floor itself fixes this. The base frame's ``z = 0`` is the floor under the
 robot, so a large horizontal plane the camera sees near ``z = 0`` is the
 floor. :class:`FloorAnchor` fits that plane in the base frame each frame
 (RANSAC on a few thousand depth points), on the pose the URDF and the lift
-give, and keeps a small rigid correction ``C`` (a height offset plus a tilt
-about the floor point under the camera) that moves the plane onto ``z = 0``.
+give, and keeps a small rigid correction ``C`` (a tilt and a height offset)
+that moves the plane onto ``z = 0``.
 
-The correction belongs to the torso, not to the camera: the head camera and
-the arms hang off the same column, so what puts the camera 9 cm higher puts
-the arms 9 cm higher too. The scene applies ``C`` to every link on the torso
-(:attr:`almond_axol.scene.posing.RobotPoser.body_fix`):
+The correction belongs to the part that rides the lift, not to the camera:
+the head camera and the arms hang off the same column, so what puts the
+camera 9 cm higher puts the arms 9 cm higher too. The scene applies ``C`` to
+every link on the lift (the lift's sections, the torso, the head camera, the
+arms and the wrist cameras; :attr:`almond_axol.scene.posing.RobotPoser.body_fix`):
 
 ``T_base_link_corrected = C @ T_base_link``
 
-so the head camera, the arms and the wrist cameras keep the places the URDF
-gives them on one another. Moving the camera alone would put the floor right
-and shift everything the camera sees against the arms by the same ``C``: a
-table 5 cm too high for the gripper, and the arms outside their own mask.
-Where the camera really sits on the torso is a separate question, which the
-camera calibration answers (:mod:`almond_axol.camera_calibration`).
+so they keep the places the URDF gives them on one another. Moving the
+camera alone would put the floor right and shift everything the camera sees
+against the arms by the same ``C``: a table 5 cm too high for the gripper, and
+the arms outside their own mask. Where the camera really sits on the torso is
+a separate question, which the camera calibration answers
+(:mod:`almond_axol.camera_calibration`).
 
-The correction is the mean of the first ``SETTLE_FITS`` fits, then follows
-new fits slowly (``SMOOTHING``): the column doesn't move while the lift holds,
-so a fit that differs from the last is mostly noise, and a correction that
-followed it would tilt the whole view a little every frame. It is kept while
-the floor is out of view. It is only trusted inside ``MAX_OFFSET_M`` and
-``MAX_TILT_DEG``: past that the plane is something else (a low table, a
+A floor fixes the tilt and the height, but not a sideways shift: sliding the
+camera along the floor shows the same plane. ``C`` tilts about the pivot the
+poser gives (:attr:`~almond_axol.scene.posing.RobotPoser.lean_pivot`, where
+the lift column leaves the base), so the column stays on the base and the
+whole lifted part leans as one rigid piece, the way a leaning column would
+carry it. Without a pivot it tilts about the floor under the camera.
+
+The correction is the median of the first ``SETTLE_FITS`` fits, and then it
+holds: the column doesn't move while the lift holds, so a later fit that
+differs is noise (the floor's own unevenness, an arm or a person in view),
+and following it moved the torso, the arms and the planner's targets by up to
+a degree and a centimetre while the robot stood still. Until the first
+``SETTLE_FITS`` fits are in, it is the median of those so far. It is kept
+while the floor is out of view. It is only trusted inside ``MAX_OFFSET_M``
+and ``MAX_TILT_DEG``: past that the plane is something else (a low table, a
 ramp), and the frame is fused uncorrected. A lift move larger than
-``LIFT_RESET`` restarts the fit: the next fit replaces the correction instead
-of nudging it. Until that fit comes the correction stays as it was. Dropping
-it would move the camera by the whole correction for those frames, and they
-would fuse the table a few centimetres off and carve what was there.
+``LIFT_RESET`` (from the height the correction was fitted at) fits it again,
+and the new one replaces the old once it has settled. Until then the old one
+stays: dropping it would move the camera by the whole correction for those
+frames, and they would fuse the table a few centimetres off and carve what
+was there.
 """
 
 from __future__ import annotations
@@ -59,10 +70,8 @@ MIN_SHARE = 0.25
 INLIER_M = 0.015
 # Points farther than this from the camera (horizontally) aren't used (m).
 MAX_RANGE_M = 3.5
-# Fits averaged before the correction settles, and the weight of a new fit
-# after that.
-SETTLE_FITS = 20
-SMOOTHING = 0.03
+# Fits whose median is the correction (then held until the lift moves).
+SETTLE_FITS = 30
 # Lift change (fraction of travel) that restarts the fit.
 LIFT_RESET = 0.02
 SAMPLES = 6000
@@ -145,11 +154,16 @@ def fit_floor(
     return FloorFit(n, float(height), int(scaled))
 
 
-def correction(fit: FloorFit, cam_xy: np.ndarray) -> np.ndarray:
+def correction(
+    fit: FloorFit, cam_xy: np.ndarray, pivot: np.ndarray | None = None
+) -> np.ndarray:
     """The 4x4 base-frame correction that puts ``fit``'s plane on ``z = 0``.
 
-    It rotates the plane's normal onto ``+z`` about the plane's point under
-    the camera, then lowers that point to ``z = 0``.
+    It rotates the plane's normal onto ``+z`` about ``pivot`` (a base-frame
+    point; None: the plane's point under the camera), then moves straight
+    up or down until the plane is at ``z = 0``. Any pivot puts the plane in
+    the same place: the pivot only sets the sideways shift the floor can't
+    show.
     """
     n = fit.normal / np.linalg.norm(fit.normal)
     z = np.array([0.0, 0.0, 1.0])
@@ -161,41 +175,61 @@ def correction(fit: FloorFit, cam_xy: np.ndarray) -> np.ndarray:
         K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
         ang = math.atan2(s, c)
         R = np.eye(3) + math.sin(ang) * K + (1 - math.cos(ang)) * K @ K
-    pivot = np.array([cam_xy[0], cam_xy[1], fit.height])
+    under = np.array([cam_xy[0], cam_xy[1], fit.height])
+    about = under if pivot is None else np.asarray(pivot, np.float64)[:3]
     T = np.eye(4)
     T[:3, :3] = R
-    T[:3, 3] = pivot - R @ pivot - np.array([0.0, 0.0, fit.height])
+    T[:3, 3] = about - R @ about
+    # The plane's point under the camera lands on z = 0.
+    T[2, 3] -= float(R[2] @ under + T[2, 3])
     return T
 
 
 class FloorAnchor:
-    """The running floor correction from one head camera (see the module
-    docs): the torso's pose over the base."""
+    """The floor correction from one head camera (see the module docs): the
+    pose of the part that rides the lift, over the base.
 
-    def __init__(self) -> None:
+    ``pivot`` is the base-frame point it tilts about (None: the floor under
+    the camera).
+    """
+
+    def __init__(self, pivot: np.ndarray | None = None) -> None:
+        self.pivot = None if pivot is None else np.asarray(pivot, np.float64)
         self.offset = 0.0
-        """Running height correction (m): added to the torso's ``z``."""
+        """Height correction (m) at the camera's ``x, y``."""
         self.tilt = np.zeros(2)
-        """Running tilt correction: the plane normal's ``x, y`` (rad, small)."""
-        self.fits = 0
+        """Tilt correction: the plane normal's ``x, y`` over its ``z``."""
         self.lift: float | None = None
+        """The lift height the fits being gathered are for."""
+        self._fits: list[np.ndarray] = []
         self._held = False
 
     @property
+    def fits(self) -> int:
+        """Fits gathered toward the correction (at most ``SETTLE_FITS``)."""
+        return len(self._fits)
+
+    @property
+    def settled(self) -> bool:
+        """Whether the correction is fixed until the lift moves."""
+        return len(self._fits) >= SETTLE_FITS
+
+    @property
     def active(self) -> bool:
-        return self.fits > 0 or self._held
+        return self._held or bool(self._fits)
 
     def reset(self) -> None:
         self.offset = 0.0
         self.tilt = np.zeros(2)
-        self.fits = 0
+        self.lift = None
+        self._fits = []
         self._held = False
 
     def restart(self) -> None:
-        """Start the fit again, keeping the correction until the next fit
-        replaces it (the lift moved)."""
+        """Fit again, keeping the correction until the new one has settled
+        (the lift moved)."""
         self._held = self.active
-        self.fits = 0
+        self._fits = []
 
     def matrix(self, cam_xy: np.ndarray) -> np.ndarray:
         """The current correction as a 4x4 (identity before the first fit)."""
@@ -204,7 +238,7 @@ class FloorAnchor:
         nx, ny = self.tilt
         n = np.array([nx, ny, 1.0])
         n /= np.linalg.norm(n)
-        return correction(FloorFit(n, -self.offset, 0), cam_xy)
+        return correction(FloorFit(n, -self.offset, 0), cam_xy, self.pivot)
 
     def update(
         self,
@@ -212,15 +246,21 @@ class FloorAnchor:
         cam_xy: np.ndarray,
         lift: float | None = None,
     ) -> bool:
-        """Fit this frame's floor and fold it into the running correction.
+        """Fit this frame's floor and gather it toward the correction.
 
         ``points_base`` are the frame's depth points in the uncorrected base
-        frame. Returns whether the frame showed a usable floor.
+        frame. Returns whether the frame's floor was gathered: False without
+        a usable floor, and once the correction has settled (no fit is made
+        then).
         """
         if lift is not None:
-            if self.lift is not None and abs(lift - self.lift) > LIFT_RESET:
+            if self.lift is None:
+                self.lift = lift
+            elif abs(lift - self.lift) > LIFT_RESET:
                 self.restart()
-            self.lift = lift
+                self.lift = lift
+        if self.settled:
+            return False
         fit = fit_floor(points_base, cam_xy)
         if fit is None:
             return False
@@ -228,11 +268,13 @@ class FloorAnchor:
         if abs(fit.height) > MAX_OFFSET_M or tilt > MAX_TILT_DEG:
             return False
         nxy = fit.normal[:2] / fit.normal[2]
-        if not self.fits:
-            self.offset, self.tilt = -fit.height, nxy.copy()
-        else:
-            w = max(1.0 / (self.fits + 1), SMOOTHING)
-            self.offset += w * (-fit.height - self.offset)
-            self.tilt = self.tilt + w * (nxy - self.tilt)
-        self.fits += 1
+        self._fits.append(np.array([-fit.height, nxy[0], nxy[1]]))
+        if self._held and not self.settled:
+            # The correction from before the lift moved stays until this
+            # one settles.
+            return True
+        mid = np.median(np.asarray(self._fits), axis=0)
+        self.offset, self.tilt = float(mid[0]), mid[1:].copy()
+        if self.settled:
+            self._held = True
         return True

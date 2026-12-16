@@ -577,7 +577,7 @@ class SceneEngine:
             and spec.slot == HEAD_SLOT
             and self.poser.base == "floor"
         ):
-            cam.anchor = FloorAnchor()
+            cam.anchor = FloorAnchor(self.poser.lean_pivot)
         return cam
 
     def _close_cam(self, cam: _Cam) -> None:
