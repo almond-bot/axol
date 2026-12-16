@@ -579,7 +579,9 @@ class World:
                 for arm, before, now, ahead in plans:
                     if arm.limp:
                         d.ctrl[arm.act] = d.qpos[arm.qpos]
-                        d.qfrc_applied[arm.dof] = ahead
+                        # Only its weight is held: what follows the command
+                        # would push along with whatever moves the arm.
+                        d.qfrc_applied[arm.dof] = arm.held
                     else:
                         d.ctrl[arm.act] = before + (now - before) * f + arm.off
                         d.qfrc_applied[arm.dof] = ahead

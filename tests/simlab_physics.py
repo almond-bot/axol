@@ -158,6 +158,33 @@ def test_a_solder_joint_needs_the_tip_on_it_and_time() -> None:
     assert other not in s.soldered
 
 
+def test_the_arms_hardly_feel_the_base_drive() -> None:
+    w = world("stack", away=True)
+    run(w, 0.3)
+    a, b = w.held
+    arm, speed, at, most = w.arms["left"], 0.0, w.base.copy(), 0.0
+    for k in range(220):
+        speed = min(0.5, speed + 0.45 * DT) if k < 140 else max(0.0, speed - 0.8 * DT)
+        at = at - (0.0, speed * DT, 0.0)
+        w.step(a, b, at, w.raised, DT)
+        most = max(most, float(np.abs(arm.tau + arm.offset - arm.held).max()))
+    # 0.5 m/s^2 on the arm's 10 kg: a few Nm, under the 6 that count as contact.
+    assert most < 6.0
+    assert np.abs(w.measured("left")[:7] - a[:7]).max() < np.radians(1.0)
+
+
+def test_limp_arms_sag_and_settle() -> None:
+    w = world("stack", away=True)
+    run(w, 0.3)
+    w.set_limp(True)
+    at = w.tip("left")
+    for _ in range(125):  # as the session does: the command follows the arm
+        here = w.measured("left").astype(np.float32)
+        w.step(here, w.measured("right").astype(np.float32), w.base, w.raised, DT)
+        assert np.abs(w.data.qvel[w.arms["left"].dof]).max() < 1.0
+    assert np.linalg.norm(w.tip("left") - at) < 0.15
+
+
 def test_a_held_tool_stays_where_it_is_held() -> None:
     from almond_axol.simlab.repeat import OVER, Hand, take_iron
 

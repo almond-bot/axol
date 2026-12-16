@@ -251,6 +251,10 @@ def add_robot(
                     group=VISUAL_GROUPS.get(name, "2"), mass="0",
                 )  # fmt: skip
         contype, conaffinity = CONTACT[side]
+        if name.startswith("wheel_"):
+            # The base is moved by hand: the floor's friction on its wheels
+            # would only drag on everything it carries.
+            contype = conaffinity = 0
         if "_finger_" in name:
             _add_finger(body, link, joint, name, contype, conaffinity)
         else:
