@@ -145,6 +145,23 @@ class ScriptEnvTest(unittest.TestCase):
         self.assertEqual(env["UV_BIN"], "/usr/local/bin/uv")
         self.assertEqual(env["REFORGE_API_KEY"], "k")
 
+    def test_axol_uv_folders_are_dropped(self) -> None:
+        env = reforge.script_env(
+            serial="HUB",
+            run_user="op",
+            interface_dir=Path("/x"),
+            base={
+                "UV_BIN": "/opt/uv",
+                "UV_TOOL_DIR": "/opt/axol/uv/tools",
+                "UV_TOOL_BIN_DIR": "/usr/local/bin",
+                "UV_PYTHON_INSTALL_DIR": "/opt/axol/uv/python",
+                "HF_LEROBOT_HOME": "/home/op/lerobot",
+            },
+        )
+        for key in ("UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_PYTHON_INSTALL_DIR"):
+            self.assertNotIn(key, env)
+        self.assertEqual(env["HF_LEROBOT_HOME"], "/home/op/lerobot")
+
     def test_existing_uv_bin_is_kept(self) -> None:
         env = reforge.script_env(
             serial="HUB",

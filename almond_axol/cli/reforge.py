@@ -203,6 +203,10 @@ def axol_requirement() -> str | None:
     return None
 
 
+# Set by the axol service for `uv tool install` of Axol itself.
+AXOL_UV_ENV = frozenset({"UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_PYTHON_INSTALL_DIR"})
+
+
 def script_env(
     *,
     serial: str,
@@ -212,7 +216,9 @@ def script_env(
     requirement: str | None = None,
 ) -> dict[str, str]:
     """The script's environment: the caller's, plus what both sides must share."""
-    env = dict(base)
+    # Axol's own uv folders belong to root. Reforge's venv is the run
+    # account's, so its uv must use that account's defaults.
+    env = {k: v for k, v in base.items() if k not in AXOL_UV_ENV}
     if requirement:
         env["AXOL_REQUIREMENT"] = requirement
     env["AXOL_SERIAL"] = serial
