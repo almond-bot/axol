@@ -54,6 +54,10 @@ if [[ -e $REPO_DIR/.git ]]; then
       grep -Eq '^name[[:space:]]*=[[:space:]]*"reforge-interface"[[:space:]]*$' \
         "$REPO_DIR/src/robot/pyproject.toml" ||
       die "The existing checkout at $REPO_DIR does not contain Reforge Interface"
+    # Never discard someone's edits to Reforge's files. Untracked files
+    # (recordings, models) survive the checkout below.
+    git -C "$REPO_DIR" diff --quiet HEAD -- ||
+      die "$REPO_DIR has edited files. Rename that folder to keep them, then run this again."
   fi
 else
   mkdir -p "$REPO_DIR"
