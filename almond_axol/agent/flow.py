@@ -879,6 +879,10 @@ def line_up_item(
         )
     chosen = _chosen(tools, item, arm, T)
     tools._check_support(chosen)  # noqa: SLF001
+    if not item.refined:
+        # The overhead camera has it a centimetre or so too low or high for
+        # this arm; a wrist camera's own place is in the arm's frame.
+        chosen = tools._raised(chosen)  # noqa: SLF001
     # What this arm's aim is off by, for a position its own wrist camera
     # didn't measure: as that camera last saw it, else as earlier picks
     # needed it.
@@ -1154,10 +1158,14 @@ def pick_item(
     steps.extend(grasped.get("steps", [])[1:])
     for key in (
         "holding", "grip", "lost", "jaws_stopped_cm", "jaws_after_lift_cm", "check",
-        "touched", "surface_off_cm", "aligned_by_cm", "point_cm",
+        "touched", "surface_off_cm", "aligned_by_cm", "point_cm", "surface_by",
+        "clearance_mm", "surface_within_mm", "why_not_wrist", "thickness_cm",
     ):  # fmt: skip
         if key in grasped:
             out[key] = grasped[key]
+    if grasped.get("thickness_cm"):
+        # From 10 cm away, better than the survey's.
+        item = space.update(item.name, height=grasped["thickness_cm"] / 100.0)
     holding = grasped.get("holding")
     grip = tools.gripped(side)
     if grip is not None:
@@ -1808,6 +1816,8 @@ def place_on(
     T = _torso(tools, item)
     held = space.held_by(arm)
     top = ws.to_torso(T, item.scene)
+    if not item.refined:
+        top = top + UP * tools.head_offset(arm)
     session = tools._session()  # noqa: SLF001
     _, quaternion = tools._tip(session, arm)  # noqa: SLF001
     q = orient_along(UP, quaternion)
@@ -1815,6 +1825,9 @@ def place_on(
     steps: list[str] = []
     first = tools.move_to(arm, [float(v) for v in top + UP * (STANDOFF_M + up_by)], q)
     steps.append("lined up above it")
+    # Its top from the wrist camera, when that shows it there.
+    surface, height = tools.surface_under(arm, top)
+    top = top if surface is None else surface
     try:
         went = tools.move_to(
             arm, [float(v) for v in top + UP * up_by], q, reach=False, touch=True,
@@ -1839,7 +1852,7 @@ def place_on(
         steps.append(f"backed off {round(LIFT_M * 100)} cm")
     except AgentError as exc:
         steps.append(f"couldn't back off: {exc}")
-    out: dict[str, Any] = {"arm": arm, "on": item.name, "steps": steps}
+    out: dict[str, Any] = {"arm": arm, "on": item.name, "steps": steps, **height}
     if still != "yes":
         out["held_when_opened"] = still
         out["check"] = NOT_HELD[still]

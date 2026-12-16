@@ -36,6 +36,9 @@ def _isolated_agent_moves(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(agent_robot, "GRIP_CLOSED_PATH", tmp_path / "grip-closed.json")
     monkeypatch.setattr(agent_robot, "OFFSETS_PATH", tmp_path / "line-up-offsets.jsonl")
     monkeypatch.setattr(agent_robot, "HEIGHTS_PATH", tmp_path / "table-heights.json")
+    monkeypatch.setattr(
+        agent_robot, "CORRECTIONS_PATH", tmp_path / "height-corrections.json"
+    )
 
 
 @pytest.fixture(autouse=True)

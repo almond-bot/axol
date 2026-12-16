@@ -63,6 +63,7 @@ from .live import (
     fill_cracks,
     grid_depth,
 )
+from .types import HEAD_SLOT
 from .views import encode_jpeg
 
 MAGIC = b"LPC1"
@@ -76,6 +77,12 @@ IMAGE_WIDTH = 1280
 (``agent/robot.py``'s ``LOOK_WIDTH``), and the browser shows the image over
 each depth cell's patch, so the cloud reads finer than its depth."""
 JPEG_QUALITY = 80
+WRIST_STILL_M = 0.001
+WRIST_STILL_RAD = 0.0013
+"""A wrist camera that moved less than this since the frame before stands
+still, so its depth may be averaged with the frames before. On a gripper that
+comes down at 1 cm/s it moves 2 mm a frame: averaged, its depth would show the
+table where it was a second ago."""
 MAX_HZ = 10.0
 """Most frames a second one camera's cloud is made at."""
 TOTAL_HZ = 15.0
@@ -293,7 +300,14 @@ class CloudPublisher:
             self._last[slot] = t
             self._seq += 1
             seq = self._seq
-            steady = self._steady.setdefault(slot, LiveSteady())
+            steady = self._steady.get(slot)
+            if steady is None:
+                steady = (
+                    LiveSteady()
+                    if slot == HEAD_SLOT
+                    else LiveSteady(WRIST_STILL_M, WRIST_STILL_RAD)
+                )
+                self._steady[slot] = steady
         start = time.perf_counter()
         grid, Kg = grid_depth(depth, K, self.grid_width)
         cut_grid = None

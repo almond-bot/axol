@@ -605,7 +605,7 @@ class LiveSteady:
     The pose is shown as it comes: the base pose is already steadied
     (:mod:`almond_axol.scene.base_filter`). Each frame's depth has its own
     noise, so while the camera stands still (its pose moved less than
-    ``STILL_M`` / ``STILL_RAD`` since the frame before), grid depths that
+    ``still_m`` / ``still_rad`` since the frame before), grid depths that
     agree with the held ones within ``STEADY_DEPTH_M`` are averaged, and a
     cell that loses its depth keeps the held one for ``STEADY_HOLD_FRAMES``
     frames, so the surface doesn't blink where the depth map's gaps come and
@@ -614,7 +614,9 @@ class LiveSteady:
     it comes.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, still_m: float = STILL_M, still_rad: float = STILL_RAD) -> None:
+        self.still_m = float(still_m)
+        self.still_rad = float(still_rad)
         self.T: np.ndarray | None = None
         self.depth: np.ndarray | None = None
         self.age: np.ndarray | None = None
@@ -641,7 +643,7 @@ class LiveSteady:
         ):
             return self._restart(T, grid)
         lin, ang = pose_distance(self.T, T)
-        if lin > STILL_M or ang > STILL_RAD:
+        if lin > self.still_m or ang > self.still_rad:
             return self._restart(T, grid)
         self.T = T.copy()
         held = self.depth

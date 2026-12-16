@@ -99,6 +99,12 @@ def _grip(q: np.ndarray | None) -> float | None:
 # (m): covers the fingers, cables and the stereo edge noise around the arm,
 # which neural depth smears several centimetres out from its outline.
 MASK_MARGIN_M = 0.06
+# The same for a wrist camera's own point cloud, which only people and the
+# agent read (the fused scene keeps the band above). The gripper is rigid with
+# the camera and 10 cm from it, so its outline is known to a few millimetres.
+# The wide band took the table away as soon as the fingers were within 6 cm of
+# it, and the rim of the box they were over.
+WRIST_CLOUD_MARGIN_M = 0.015
 # A depth sample this far from the robot's shapes (m) shows a thing in the
 # room, not the robot: past the mask's band and the smear the depth leaves
 # around the arm's outline. Cells such samples fill count as proven

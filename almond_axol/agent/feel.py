@@ -123,6 +123,10 @@ HEIGHTS_KEPT = 12
 SAME_SURFACE_M = 0.025
 SAME_PLACE_M = 0.35
 NEAR_PLACE_M = 0.03
+# A contact this near across (m) says how low the table can be there: no
+# measured height takes the fingers below it. Further off, a desk that leans 2
+# to 4 degrees is several millimetres higher or lower.
+LOWEST_PLACE_M = 0.06
 
 
 def touch_force(usual: float | None = None) -> float:
@@ -372,3 +376,20 @@ class Heights:
         nearest = min(far for far, _ in found)
         close = [c for far, c in found if far <= max(nearest, NEAR_PLACE_M)]
         return max(close, key=lambda c: c.time)
+
+    def lowest(
+        self, arm: str, point: np.ndarray, seen: float, epoch: int | None, setup: str
+    ) -> float | None:
+        """The lowest height (scene frame, m) ``arm`` touched the surface the
+        cameras put at ``seen`` at, within :data:`LOWEST_PLACE_M` of scene
+        ``point``, in this scene."""
+        found = [
+            c.point[2]
+            for c in self._all()
+            if c.time >= _STARTED
+            and (c.arm, c.epoch, c.setup) == (arm, epoch, setup)
+            and math.hypot(c.point[0] - point[0], c.point[1] - point[1])
+            <= LOWEST_PLACE_M
+            and abs(c.seen - seen) <= SAME_SURFACE_M
+        ]
+        return min(found, default=None)

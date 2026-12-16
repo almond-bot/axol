@@ -184,6 +184,7 @@ from .posing import (
     HEAD_SLOT,
     MASK_MARGIN_M,
     ROBOT_AWAY_M,
+    WRIST_CLOUD_MARGIN_M,
     SIM_WRIST_LINKS,
     STALE_S,
     STEADY_MPS,
@@ -815,8 +816,41 @@ class SceneEngine:
             cam.live_t = frame.t
             cam.live.append((now, now - frame.t))
         if cloud_on:
+            depth, cut = self._cloud_cut(
+                cam, frame, depth, cut, T_base_cam, joints, fix
+            )
             self._publish_cloud(cam, frame, depth, T_world_cam, cut)
         return masked if exact else None
+
+    def _cloud_cut(
+        self,
+        cam: _Cam,
+        frame: DepthFrame,
+        depth: np.ndarray,
+        cut: np.ndarray,
+        T_base_cam: np.ndarray,
+        joints: JointState | None,
+        fix: Any,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The depth ``frame``'s point cloud shows, and where the robot is cut
+        out of it: ``depth`` and ``cut`` as they are, but for a wrist camera
+        with a narrower band round the robot
+        (:data:`~.posing.WRIST_CLOUD_MARGIN_M`)."""
+        if cam.slot == HEAD_SLOT or not self.poser.shapes or not cut.any():
+            return depth, cut
+        mask = self.poser.robot_mask(
+            frame.depth,
+            frame.K,
+            T_base_cam,
+            joints.q_left if joints is not None else None,
+            joints.q_right if joints is not None else None,
+            joints.lift_raised if joints is not None else None,
+            margin=WRIST_CLOUD_MARGIN_M,
+            step=max(1, frame.w // MASK_GRID_W),
+            fix=fix,
+        )
+        back = cut & ~mask
+        return np.where(back, frame.depth, depth), mask
 
     def _publish_cloud(
         self,
@@ -1079,7 +1113,10 @@ class SceneEngine:
             and self.clouds.due(cam.slot, frame.t)
         ):
             cut = (frame.depth > 0) & (depth <= 0)
-            self._publish_cloud(cam, frame, depth, T_world_cam, cut)
+            shown, cut = self._cloud_cut(
+                cam, frame, depth, cut, T_base_cam, joints, fix
+            )
+            self._publish_cloud(cam, frame, shown, T_world_cam, cut)
         if not fuses_into_scene(cam.spec):
             self._last_frame_ms = (time.perf_counter() - start) * 1e3
             cam.fused.append(now)

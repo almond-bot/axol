@@ -740,8 +740,8 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     names = [t.name for t in server_tools(chat)]
     assert names == [
         "robot_state", "workspace", "survey", "pick_and_place", "pick_item",
-        "place_in", "do_steps", "look", "find", "see_robot", "sensors", "measure",
-        "heights", "triangulate", "preview", "line_up", "align", "grasp",
+        "place_in", "do_steps", "look", "find", "see_robot", "sensors",
+        "check_heights", "surface", "measure", "heights", "triangulate", "preview", "line_up", "align", "grasp",
         "pick", "servo_to", "place", "reach_point", "move_gripper",
         "move_gripper_to", "move_joints", "set_gripper", "set_lift",
         "go_to_rest", "save_pose", "go_to_pose", "navigate", "move_base",
@@ -756,6 +756,9 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
     )
     assert tool_label("face_point", {}) == "Turning to face a point"
     assert tool_label("see_robot", {}) == "Checking the robot's pose"
+    assert tool_label("check_heights", {"arm": "left"}) == (
+        "Checking the left arm's height by touch"
+    )
     assert tool_label("see_map", {}) == "Looking at the map"
     assert (
         tool_label("line_up", {"arm": "right"})

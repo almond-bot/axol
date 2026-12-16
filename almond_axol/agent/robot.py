@@ -33,10 +33,15 @@ Moves between surfaces (lining up, lifting, backing off) keep
 last few centimetres of a pick or place may touch (``touch``), slowly
 (:data:`APPROACH_SPEED`).
 
-**Touching down.** A pick's fingers come down the last centimetres at most at
-:data:`~.feel.TOUCH_SPEED_M_S` and stop at a light push at the fingertips
-(:mod:`.feel`). They rise a little from what they touched before they close,
-and the arm remembers the height for its next picks there.
+**Going in.** How far the surface under an object is comes from the wrist
+camera's own depth, measured from the fingertips along the way they go
+(:mod:`.measure`): where the gripper lined up, and again on the way. A pick
+stops its planned clearance from it, without looking for contact, when that is
+sure enough. A touch is the backup: the last centimetres are slow (at most
+:data:`~.feel.TOUCH_SPEED_M_S`), any light push at the fingertips ends them
+(:mod:`.feel`), and when the distance isn't sure the fingers feel for the
+surface. Every touch also says what the cameras were off by
+(:mod:`.corrections`).
 
 **Holding.** Where the jaws stop says whether they hold something
 (:mod:`.hold`): ``yes``, ``no`` or ``unsure``, checked again after the lift
@@ -77,7 +82,7 @@ from typing import Any
 import numpy as np
 
 from ..constants import GRIPPER_TIP_OFFSET
-from . import feel, hold, jaws
+from . import corrections, feel, hold, jaws, measure
 from .grasp import Approach, Grasp, axes_quat, closest_arm, grasp_from_hit, quat_axes
 from .guard import FOLLOW_M, MoveGuard, Verdict, Watch
 
@@ -132,6 +137,15 @@ GRIP_CLOSED_KEPT = 10
 EMPTY_MAX_M = 0.008
 # Where each arm touched the table (feel.Heights).
 HEIGHTS_PATH = Path.home() / ".almond" / "agent" / "table-heights.json"
+# What each arm's camera heights are off by (corrections.Corrections).
+CORRECTIONS_PATH = Path.home() / ".almond" / "agent" / "height-corrections.json"
+# The wrist camera's height isn't used this far (m) above where the arm touched
+# the surface there: something is between them, or it is wrong.
+TOUCHED_AGREE_M = 0.008
+# A surface something is put down on is taken from the wrist camera when it is
+# within this of where the pixel or the survey had it (m): the cameras and the
+# arms were 1 to 2 cm apart.
+PLACE_AGREE_M = 0.025
 # After a grip command, the jaws count as stopped once their measured
 # opening moves less than this ...
 GRIP_STILL = 0.005
@@ -596,6 +610,9 @@ class _Chosen:
     track: Any
     surface: float = 0.0
     """How far below the grasp's point the object stands (m)."""
+    raised: float = 0.0
+    """How far up it was moved for what the overhead camera's heights are off
+    by for this arm (m)."""
 
 
 @dataclass
@@ -609,6 +626,24 @@ class _Down:
     """Where the fingertips touched (torso frame)."""
     known: feel.Contact | None = None
     """The earlier contact it aimed by."""
+    by: str | None = None
+    """What said where the surface is: ``wrist depth``, ``touch`` or ``head
+    camera``."""
+    surface: float = 0.0
+    """Where it is along the approach axis (torso-frame point times it, m)."""
+    clear: float = 0.0
+    """How far from that the fingers were to close (m)."""
+    sigma: float | None = None
+    """One standard deviation of it (m), when it is known."""
+    thick: float = 0.0
+    """How thick the part is (m)."""
+    why: str | None = None
+    """Why the wrist camera's measurement wasn't enough."""
+    under: measure.Under | None = None
+    """What the wrist camera read."""
+    seen: float | None = None
+    """The surface's height as the overhead camera has it now (torso, m); None
+    for an approach that isn't from above."""
 
 
 @dataclass
@@ -688,6 +723,8 @@ class RobotTools:
         self.released: dict[str, hold.Verdict] = {}
         # Where each arm's fingertips touched the table.
         self.touched = feel.Heights(lambda: HEIGHTS_PATH)
+        # What each arm's camera heights are off by.
+        self.corrections = corrections.Corrections(lambda: CORRECTIONS_PATH)
 
     # -- stopping --------------------------------------------------------------
 
@@ -2348,6 +2385,7 @@ class RobotTools:
                 closing=first.closing,
                 track=first.track,
                 surface=first.surface,
+                raised=first.raised,
             )
             if self._in_reach(session, chosen):
                 _logger.info("agent: a pick from above leans %.0f deg", degrees)
@@ -2672,6 +2710,7 @@ class RobotTools:
         says where the gripper is."""
         chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
         self._check_support(chosen)
+        chosen = self._raised(chosen)
         side, grasp, track = chosen.side, chosen.grasp, chosen.track
         session = self._session()
         T0 = self._torso_now()
@@ -2735,6 +2774,9 @@ class RobotTools:
         point = self._followed(list(grasp.point), to_scene, shift)
         tip_in = float((point - np.asarray(tip)) @ grasp.axis)
         fingers_in = tip_in + (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
+        if down.under is not None and down.under.part is not None:
+            # Its top as the wrist camera has it, from the same surface.
+            fingers_in += down.surface + down.thick - float(point @ grasp.axis)
         if servoed is not None:
             moved = servoed.get("target_moved_cm")
             steps.append(
@@ -2773,6 +2815,7 @@ class RobotTools:
         }
         if down.touched:
             out["touched"] = True
+        out.update(_height_out(down))
         grip = self._grips[side]
         out.update(_holding(grip.gap, across, lifted, self._empty_at()))
         if out["holding"] == "no":
@@ -2812,24 +2855,130 @@ class RobotTools:
         epoch = getattr(self._scene, "epoch", None)
         return self.touched.near(side, seen, float(seen[2]), epoch, self.camera_setup())
 
+    # -- where a surface is -----------------------------------------------------------
+
+    def correction(self, arm: str, kind: str) -> corrections.Correction:
+        """What ``arm``'s ``wrist`` or ``head`` camera heights are off by
+        (:mod:`.corrections`), on this camera setup."""
+        return self.corrections.get(arm, kind, self.camera_setup())
+
+    def head_offset(self, arm: str) -> float:
+        """How far above where the overhead camera has it ``arm`` finds a
+        surface (m); 0 until something measured it."""
+        found = self.correction(arm, "head")
+        if not found.samples or not found.agrees:
+            return 0.0
+        most = measure.HEAD_MOST_M
+        return min(most, max(-most, found.offset))
+
+    def _raised(self, chosen: _Chosen) -> _Chosen:
+        """``chosen``, placed by the overhead camera, at the height ``arm``
+        finds things at (:meth:`head_offset`)."""
+        axis = chosen.grasp.axis
+        up = self.head_offset(chosen.side)
+        if up == 0.0 or axis is None or axis[2] <= 0.9:
+            return chosen
+        return replace(
+            _shifted(chosen, np.array([0.0, 0.0, up])), raised=chosen.raised + up
+        )
+
+    def _head_height(self, point: np.ndarray, width: float) -> float | None:
+        """The height (torso frame, m) the overhead camera has the surface at
+        round ``point`` now, or None when it doesn't show there."""
+        try:
+            head = self._head_points()
+            if head is None or not len(head):
+                return None
+            found = self._support_in(head, point, np.array([0.0, 0.0, 1.0]), width)
+        except Exception:  # noqa: BLE001 - only to learn from
+            return None
+        return None if found is None else float(point[2] - found)
+
+    def _lowest_here(
+        self, side: str, point: np.ndarray, surface: float
+    ) -> float | None:
+        """The lowest (torso frame, m) ``side`` touched the surface
+        ``surface`` (m) under torso-frame ``point``, right there, in this
+        scene; or None."""
+        T = self._torso_now()
+        if T is None:
+            return None
+        to_scene = np.linalg.inv(T)
+        at = to_scene[:3, :3] @ (point - [0.0, 0.0, surface]) + to_scene[:3, 3]
+        epoch = getattr(self._scene, "epoch", None)
+        setup = self.camera_setup()
+        low = self.touched.lowest(side, at, float(at[2]), epoch, setup)
+        if low is None:
+            return None
+        return float((T[:3, :3] @ np.array([at[0], at[1], low]) + T[:3, 3])[2])
+
+    def surface_under(
+        self, arm: str, point: np.ndarray, axis: np.ndarray | None = None
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Where the surface at torso-frame ``point`` is, along ``axis`` (up
+        when None) from it, as ``arm``'s wrist camera has it from where it is
+        now, and what to tell the agent. It is the surface of whatever is
+        there: a table, a tray, another object. None when the camera doesn't
+        show it, or has it more than :data:`PLACE_AGREE_M` from ``point``."""
+        session = self._session()
+        axis = np.array([0.0, 0.0, 1.0]) if axis is None else np.asarray(axis)
+        at = float(np.asarray(point) @ axis)
+        under = measure.Under(self, session, arm, point, axis, expected=at)
+        why = ""
+        if not under.read() or under.surface is None:
+            why = under.why
+        elif abs(under.surface - at) > PLACE_AGREE_M:
+            why = "it shows another surface there"
+        if why:
+            return None, {"surface_by": "head camera", "why_not_wrist": why}
+        assert under.surface is not None
+        out = {
+            "surface_by": "wrist depth",
+            "surface_within_mm": _mm(measure.SURE_SIGMAS * under.sigma),
+        }
+        return np.asarray(point) + axis * (under.surface - at), out
+
+    def surface(
+        self,
+        camera: str,
+        pixel: tuple[float, float] | None = None,
+        *,
+        approach: str = "fingers",
+        part_m: float = 0.0,
+    ) -> dict[str, Any]:
+        """The surface at a pixel of the last image from ``camera``, or ahead
+        of a wrist camera's fingers (:func:`.measure.look_at`)."""
+        return measure.look_at(self, camera, pixel, approach=approach, part_m=part_m)
+
     def _touch_down(
         self,
         session: Any,
         chosen: _Chosen,
         to_scene: np.ndarray | None,
         shift: np.ndarray,
+        *,
+        check: bool = False,
     ) -> _Down:
-        """Bring a lined-up gripper's open fingers down to where they close.
+        """Bring a lined-up gripper's open fingers in to where they close.
 
         Heights are along the approach axis from the grasp's point, of the
-        fingertips. They should close :func:`~.feel.clearance` above the
-        surface: above where this arm touched it before, when it did, else
-        above where the cameras put it. A thin part needs the surface itself,
-        so with a feel for contact the fingers look for it: at the height it
-        was touched before, then down to :data:`~.feel.SEEK_M` below the
-        cameras' height. The last centimetres are slow, and any touch on the
-        way ends it: the arm stops pushing, rises by the clearance and the
-        fingers close there."""
+        fingertips, whichever way that is. They should close
+        :func:`~.feel.clearance` from the surface the object stands on (or
+        against). Where that is comes from the wrist camera
+        (:class:`~.measure.Under`), read here and again at each stop on the
+        way. When it is sure enough for that clearance, the fingers stop
+        there.
+
+        They feel for the surface instead when the part is thin and the
+        measurement isn't sure, when it would take them below where this arm
+        last touched it there, when the last pick by it missed, or with
+        ``check`` (a deliberate touch). They go to where it was touched
+        before, then on to :data:`~.feel.SEEK_M` past where the cameras have
+        it. A thick part is taken at the best height there is.
+
+        Either way the last centimetres are slow, from the nearest place the
+        surface may be at, and any touch ends it: the arm stops pushing, backs
+        off by the clearance and the fingers close there."""
         side, grasp, width = chosen.side, chosen.grasp, chosen.width
         shape = gripper_shape(
             getattr(getattr(session, "controller", None), "gripper_joints", None)
@@ -2841,25 +2990,84 @@ class RobotTools:
         point = self._followed(list(grasp.point), to_scene, shift)
         feels = self._can_feel(session)
         seen = -chosen.surface
-        clear = feel.clearance(chosen.surface, width)
-        seeks = feels and feel.is_thin(chosen.surface, width)
         at_goal = float((goal - point) @ axis) - past
-        targets = [at_goal - feel.SEEK_M if seeks else at_goal]
-        surface = seen
-        known = None
+        base = float(point @ axis)
+        known: feel.Contact | None = None
+        before: float | None = None  # where it touched it before
+        lowest: float | None = None
+        head: float | None = None
+        thick = chosen.surface
         if axis[2] > 0.9:
-            known = self._surface_here(side, point, chosen.surface)
+            head = self._head_height(point, width)
+            known = self._surface_here(side, point, chosen.surface + chosen.raised)
+            lowest = self._lowest_here(side, point, chosen.surface + chosen.raised)
+            if lowest is not None:
+                lowest -= float(point[2])
+        under = measure.Under(
+            self, session, side, point, axis, expected=base + seen,
+            width=0.0 if check else width,
+        )  # fmt: skip
+        under.read()
+        if check and under.things > measure.BARE_PX:
+            raise AgentError("Something small lies where the fingers would land.")
+        if under.part is not None:
+            thick = under.part.height
         if known is not None:
             T = self._torso_now()
             assert T is not None
             there = T[:3, :3] @ np.asarray(known.point) + T[:3, 3]
-            surface = float(there[2] - point[2])
-            if seeks:
-                # Never below the contact by its own word: on from there
-                # only as the cameras say.
-                targets = [surface, *(t for t in targets if t < surface - 0.001)]
+            before = float(there[2] - point[2])
+        clear = feel.clearance(thick, width)
+        doubted = side in self.corrections.doubted
+        seeks = feels and (check or doubted or feel.is_thin(thick, width))
+        # Where the fingers close, by the overhead camera.
+        planned = at_goal
+        if thick != chosen.surface:
+            planned = max(seen + clear, seen + thick - PICK_MAX_IN_M)
+        why: list[str | None] = [None]
+
+        def plan() -> tuple[list[float], float, str, bool]:
+            """Where to take the fingertips, one after the other, the surface
+            that comes from and what said so, and whether it is sure."""
+            deep = planned - feel.SEEK_M if seeks else planned
+            targets, surface, by = [deep], seen, "head camera"
+            if before is not None:
+                surface, by = before, "touch"
+                if seeks:
+                    # Never below the contact by its own word: on from there
+                    # only as the cameras say.
+                    targets = [before, *(t for t in targets if t < before - 0.001)]
+                else:
+                    targets = [max(before + clear, before + thick - PICK_MAX_IN_M)]
+            if under.surface is None:
+                why[0] = under.why
+                return targets, surface, by, False
+            z = under.surface - base
+            to = max(z + clear, z + thick - PICK_MAX_IN_M)
+            if lowest is not None and z + clear < lowest:
+                why[0] = "it is lower than where this arm touched it there"
+                return targets, surface, by, False
+            if lowest is not None and z > lowest + TOUCHED_AGREE_M:
+                why[0] = "it is higher than where this arm touched it there"
+                return targets, surface, by, False
+            if check:
+                why[0] = "a deliberate touch"
+            elif doubted:
+                why[0] = "the last pick by the wrist camera's measurement missed"
+            elif not under.sure(clear):
+                within = _mm(measure.SURE_SIGMAS * under.sigma)
+                why[0] = f"the wrist camera's measurement is only good to {within} mm"
             else:
-                targets = [max(surface + clear, surface - seen - PICK_MAX_IN_M)]
+                why[0] = None
+                return [to], z, "wrist depth", True
+            if seeks:
+                targets[-1] = min(targets[-1], z + clear - feel.SEEK_M)
+                if before is None:
+                    surface, by = z, "wrist depth"
+            elif before is None:
+                targets, surface, by = [to], z, "wrist depth"
+            return targets, surface, by, False
+
         start = np.asarray(self._tip(session, side)[0], np.float64)
         line = start - goal
         along = float(line @ axis)
@@ -2896,20 +3104,34 @@ class RobotTools:
                     out["touched"] = True
             return out
 
+        def highest() -> float:
+            """The nearest the surface, or the first stop, may be at: a
+            camera that has it too far still has the fingers slow when they
+            meet it."""
+            tops = [surface, targets[0], seen if before is None else before]
+            return max(tops)
+
         went: dict[str, Any] = {}
+        targets, surface, by, sure = plan()
         try:
             if feels:
                 # Without a feel for contact, going slower changes nothing.
-                before = feel.SLOW_UNKNOWN_M if known is None else feel.SLOW_M
-                slow_at = max(surface, targets[0]) + before
+                early = feel.SLOW_UNKNOWN_M if known is None else feel.SLOW_M
+                slow_at = highest() + early
                 if along + at_goal > slow_at + 0.005:
                     went = go(slow_at, None)
                     last[0] = None  # the slow part takes its own baseline
+                    if not went.get("touched"):
+                        under.read()
+                        targets, surface, by, sure = plan()
                 near = feel.LAST_UNKNOWN_M if known is None else feel.LAST_M
-                last_at = max(surface, targets[0]) + near
+                last_at = highest() + near
                 if not went.get("touched") and slow_at > last_at + 0.003:
                     if float((tip_now() - point) @ axis) - past > last_at + 0.003:
                         went = go(last_at, feel.TOUCH_SPEED_M_S)
+                        if not went.get("touched"):
+                            under.read()
+                            targets, surface, by, sure = plan()
             for target in targets:
                 if went.get("touched"):
                     break
@@ -2918,8 +3140,22 @@ class RobotTools:
             raise AgentError(
                 f"{exc} The gripper stopped on its way in, open, and holds nothing."
             ) from None
+        said: dict[str, Any] = {
+            "known": None if sure else known, "thick": thick, "why": why[0],
+            "under": under, "seen": head,
+        }  # fmt: skip
         if not went.get("touched"):
-            return _Down("went in", known=known)
+            if seeks and not sure:
+                return _Down("went in and felt no surface", **said)
+            step = "went in"
+            over = targets[-1] - surface
+            if sure:
+                step = f"went in to {_mm(over)} mm from the surface, as measured"
+            return _Down(
+                step, by=by, surface=base + surface, clear=over,
+                sigma=under.sigma if by == "wrist depth" else None,
+                **said,
+            )  # fmt: skip
         tip = np.asarray(self._tip(session, side)[0], np.float64)
         began = tip if felt[0] is None else felt[0]
         contact = began - axis * past
@@ -2942,7 +3178,10 @@ class RobotTools:
             "from it",
             touched=True,
             contact=contact,
-            known=known,
+            by="touch",
+            surface=float(contact @ axis),
+            clear=clear,
+            **said,
         )
 
     def _learn_height(
@@ -2956,22 +3195,36 @@ class RobotTools:
     ) -> None:
         """Keep where the fingers touched the surface under the object, and
         drop an earlier contact that led a pick to miss without touching.
+        What the cameras' heights were off by is kept too
+        (:mod:`.corrections`).
 
         A touch counts as the surface when the object was thin, when the jaws
         then held it (so the fingers were round it, not on top of it), or
         when it is where the arm touched it before. Never raises."""
         try:
+            axis = np.asarray(chosen.grasp.axis, np.float64)
+            if down.contact is not None and axis[2] <= 0.9:
+                # Not from above: heights don't say where it is again, but
+                # the camera's distance to it was right or wrong all the same.
+                if holding == "yes":
+                    self.corrections.doubted.discard(side)
+                    self.learn_touch(side, down)
+                return
             if down.contact is None:
                 if down.known is not None and holding == "no":
                     self.touched.forget(down.known)
+                if down.by == "wrist depth" and holding == "no":
+                    # It may be off now: the next pick feels for the surface.
+                    self.corrections.doubted.add(side)
+                elif down.under is not None and down.under.surface is not None:
+                    self._learn_head(side, down, down.under.surface, "wrist")
                 return
             T = self._torso_now()
-            axis = np.asarray(chosen.grasp.axis, np.float64)
-            if T is None or axis[2] <= 0.9:
+            if T is None:
                 return
             to_scene = np.linalg.inv(T)
             touched = to_scene[:3, :3] @ down.contact + to_scene[:3, 3]
-            below = np.asarray(point) - [0.0, 0.0, chosen.surface]
+            below = np.asarray(point) - [0.0, 0.0, chosen.surface + chosen.raised]
             seen = float((to_scene[:3, :3] @ below + to_scene[:3, 3])[2])
             known = down.known
             again = known is not None and abs(known.point[2] - touched[2]) < 0.01
@@ -2987,9 +3240,40 @@ class RobotTools:
                 setup=self.camera_setup(),
             )
             self.touched.add(kept)
+            self.corrections.doubted.discard(side)
             out["surface_off_cm"] = _cm(kept.error)
+            self.learn_touch(side, down)
         except Exception:  # noqa: BLE001 - the pick itself is done
             _logger.warning("agent: keeping a table height failed", exc_info=True)
+
+    def learn_touch(self, side: str, down: _Down) -> None:
+        """Keep where ``side``'s cameras had the surface before its fingers
+        touched it."""
+        assert down.contact is not None
+        z = down.surface
+        under = down.under
+        if under is not None and under.readings:
+            seen, off = under.samples(z)
+            self.corrections.add(
+                corrections.Sample(side, "wrist", self.camera_setup(), seen, off)
+            )
+            _logger.info(
+                "agent: the %s wrist camera's distance was %.1f mm off the touch",
+                side,
+                off[-1] * 1000.0,
+            )
+        self._learn_head(side, down, z, "touch")
+
+    def _learn_head(self, side: str, down: _Down, z: float, by: str) -> None:
+        """Keep how far above where the overhead camera has it ``side`` found
+        a surface, at ``z`` (torso frame, m)."""
+        if down.seen is None or abs(z - down.seen) > measure.HEAD_MOST_M:
+            return
+        self.corrections.add(
+            corrections.Sample(
+                side, "head", self.camera_setup(), [0.0], [z - down.seen], by=by
+            )
+        )
 
     # -- servoing ------------------------------------------------------------------
 
@@ -3178,6 +3462,7 @@ class RobotTools:
         pick from there."""
         chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
         self._check_support(chosen)
+        chosen = self._raised(chosen)
         learned = self.learned_offset(chosen.side)
         if learned is not None:
             chosen = _shifted(chosen, learned)
@@ -3485,6 +3770,19 @@ class RobotTools:
 
         return perceive.sensors(self)
 
+    def check_heights(
+        self,
+        space: Any,
+        arm: str,
+        box: tuple[float, float, float, float],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Touch a bare surface at a few spots to set what ``arm``'s cameras
+        are off by (:func:`.heightcheck.check_heights`)."""
+        from . import heightcheck  # noqa: PLC0415
+
+        return heightcheck.check_heights(self, space, arm, box, **kwargs)
+
     # -- direct control and watching (direct.py) -------------------------------------
 
     def move_gripper(self, arm: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -3782,6 +4080,14 @@ class RobotTools:
         first = self.move_to(arm, *grasp.approach)
         steps.append("lined up above the spot")
         down = self._followed(grasp.grasp[0], to_scene, np.zeros(3))
+        # How high it is there, from the wrist camera; else from the overhead
+        # one, with what that is off by for this arm.
+        spot = self._followed(list(grasp.point), to_scene, np.zeros(3))
+        spot[2] += self.head_offset(arm)
+        surface, height = self.surface_under(arm, spot)
+        down[2] += (spot[2] if surface is None else float(surface[2])) - float(
+            self._followed(list(grasp.point), to_scene, np.zeros(3))[2]
+        )
         try:
             went = self.move_to(
                 arm, list(down), grasp.grasp[1], reach=False, touch=True,
@@ -3805,7 +4111,7 @@ class RobotTools:
             steps.append(f"backed off {round(LIFT_M * 100)} cm")
         except AgentError as exc:
             steps.append(f"couldn't back off: {exc}")
-        out: dict[str, Any] = {"arm": arm, "steps": steps}
+        out: dict[str, Any] = {"arm": arm, "steps": steps, **height}
         if still != "yes":
             out["held_when_opened"] = still
             out["check"] = NOT_HELD[still]
@@ -3848,6 +4154,21 @@ def _short_message(
     return "The arm can't reach that, even moving the lift and base." + far
 
 
+def _height_out(down: _Down) -> dict[str, Any]:
+    """What a pick tells the agent about how far down it went."""
+    out: dict[str, Any] = {}
+    if down.by is not None:
+        out["surface_by"] = down.by
+        out["clearance_mm"] = _mm(down.clear)
+    if down.sigma is not None:
+        out["surface_within_mm"] = _mm(measure.SURE_SIGMAS * down.sigma)
+    if down.why is not None and down.by != "wrist depth":
+        out["why_not_wrist"] = down.why
+    if down.under is not None and down.under.part is not None:
+        out["thickness_cm"] = _cm(down.thick)
+    return out
+
+
 def _shifted(chosen: _Chosen, by: np.ndarray) -> _Chosen:
     """``chosen`` with its poses and point moved by ``by`` (torso frame, m)."""
     by = np.asarray(by, np.float64)
@@ -3868,6 +4189,7 @@ def _shifted(chosen: _Chosen, by: np.ndarray) -> _Chosen:
         closing=chosen.closing,
         track=chosen.track,
         surface=chosen.surface,
+        raised=chosen.raised,
     )
 
 

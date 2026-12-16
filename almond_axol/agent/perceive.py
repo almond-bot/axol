@@ -552,10 +552,17 @@ def sensors(tools: RobotTools) -> dict[str, Any]:
     base = st.get("base")
     if base:
         out["base"] = base
+    try:
+        out["height_corrections"] = tools.corrections.status(tools.camera_setup())
+    except Exception:  # noqa: BLE001 - the readings count without them
+        _logger.warning("agent: reading the height corrections failed", exc_info=True)
     out["note"] = (
         "Torso frame: x forward, y left, z up. fingers_point is the way the "
         "fingers point and fingers_close_along the line they close on. "
         "push_nm is each joint's torque beyond holding the arm up: near 0 "
-        "in free air, larger when the arm presses on something."
+        "in free air, larger when the arm presses on something. "
+        "height_corrections: what is added to each camera's distance to a "
+        "surface for that arm (add_mm), how close that is (within_mm), and "
+        "from how many touches and looks. check_heights sets them."
     )
     return out

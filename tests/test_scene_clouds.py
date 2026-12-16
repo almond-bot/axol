@@ -548,3 +548,59 @@ def test_a_viewer_that_acks_gets_clouds_as_fast_as_it_takes_them(
         )
 
     asyncio.run(main())
+
+
+def test_a_wrist_cloud_shows_the_table_as_it_comes_near() -> None:
+    """A gripper that comes down at 1 cm/s moves 2 mm a frame. The head
+    camera's jitter is steadied at that size; a wrist camera's depth must not
+    trail behind where the table is."""
+    pub = clouds.CloudPublisher(max_hz=0)
+    rgb = np.zeros((60, 80, 3), np.uint8)
+    last = {}
+    for slot in ("overhead", "left_arm"):
+        for k in range(10):
+            T = np.eye(4)
+            T[2, 3] = 0.2 - 0.002 * k
+            depth = np.full((60, 80), 0.2 - 0.002 * k, np.float32)
+            pub.publish(slot, depth, rgb, (60.0, 60.0, 39.5, 29.5), T, k * 0.2, 1)
+        last[slot] = float(np.median(clouds.decode_cloud(pub.take()[0]).depth))
+    assert last["left_arm"] == pytest.approx(0.182, abs=1e-4)
+    assert last["overhead"] > 0.184
+
+
+def test_a_wrist_cloud_keeps_the_table_right_by_the_fingers() -> None:
+    """The fused scene cuts 6 cm round the robot out of a wrist camera's
+    depth. Its own cloud keeps what is further than that from the fingers."""
+    from types import SimpleNamespace
+
+    from almond_axol.constants import AxolModel, urdf_path
+    from almond_axol.scene.posing import SLOT_LINKS, RobotPoser
+    from almond_axol.scene.worker import SceneEngine
+
+    poser = RobotPoser.from_urdf(
+        urdf_path(AxolModel.MOBILE, jelly="v2", wrist_camera="zed_x_nano")
+    )
+    q = np.zeros(8)
+    joints = SimpleNamespace(q_left=q, q_right=q, lift_raised=0.5)
+    link = SLOT_LINKS["left_arm"]
+    T_cam = poser.base_from(link, q, q, 0.5)
+    T_hand = poser.base_from("left_gripper", q, q, 0.5)
+    # A table square to the fingers, 4.5 cm past their tips.
+    K = (80.0, 80.0, 79.5, 49.5)
+    v, u = np.mgrid[0:100, 0:160]
+    ray = np.stack([(u - K[2]) / K[0], (v - K[3]) / K[1], np.ones(u.shape)], -1)
+    to_hand = np.linalg.inv(T_hand) @ T_cam
+    z = (-0.150 - 0.045 - to_hand[2, 3]) / (ray @ to_hand[:3, :3].T)[..., 2]
+    depth = np.where((z > 0) & (z < 1.0), z, 0.0).astype(np.float32)
+    frame = SimpleNamespace(depth=depth, K=K, w=160)
+    wide = poser.robot_mask(depth, K, T_cam, q, q, 0.5)
+    engine = SimpleNamespace(poser=poser)
+    fused = np.where(wide, 0.0, depth)
+    for slot, keeps in (("left_arm", True), ("overhead", False)):
+        shown, cut = SceneEngine._cloud_cut(  # noqa: SLF001
+            engine, SimpleNamespace(slot=slot), frame, fused,
+            (depth > 0) & (fused <= 0), T_cam, joints, None,
+        )  # fmt: skip
+        more = int((shown > 0).sum()) - int((fused > 0).sum())
+        assert (more > 500) is keeps, (slot, more)
+        assert not (shown[cut] > 0).any()

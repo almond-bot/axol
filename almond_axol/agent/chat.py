@@ -164,6 +164,7 @@ MOVE_TOOLS = frozenset(
         "pick_and_place",
         "servo_to",
         "reach_point",
+        "check_heights",
         "move_gripper",
         "move_gripper_to",
         "move_joints",
@@ -642,6 +643,10 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
         return "Placing a point from two views"
     if name == "sensors":
         return "Reading the robot's sensors"
+    if name == "check_heights":
+        return f"Checking the {side}arm's height by touch"
+    if name == "surface":
+        return f"Measuring the surface in the {camera} camera"
     if name == "move_gripper_to":
         return f"Moving the {side}gripper to a position"
     if name == "move_joints":
@@ -2918,6 +2923,93 @@ def server_tools(chat: AgentChat) -> list[Any]:
         return await chat.run_tool("sensors", tools.sensors)
 
     @tool(
+        "check_heights",
+        "Set how high one arm finds things. The arm touches a bare, firm "
+        "surface gently at 3 to 5 spots and keeps what its wrist camera and "
+        "the overhead camera were off by, for every later move. Give the area "
+        "as a box on the last overhead image, at least 10 cm across, with "
+        "nothing on it. Run it when sensors shows no samples for an arm, or "
+        "when moves stop short of a surface or touch it. It returns each "
+        "camera's error before and after (mm).",
+        schema(
+            {
+                "arm": {"type": "string", "enum": ["left", "right"]},
+                "x1": {"type": "number", "description": "Box: left pixel column."},
+                "y1": {"type": "number", "description": "Box: top pixel row."},
+                "x2": {"type": "number", "description": "Box: right pixel column."},
+                "y2": {"type": "number", "description": "Box: bottom pixel row."},
+                "spots": {
+                    "type": "integer",
+                    "description": "How many spots to touch (default 3, at most 5).",
+                },
+            },
+            ["arm", "x1", "y1", "x2", "y2"],
+        ),
+    )
+    async def check_heights(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            box = tuple(float(args[k]) for k in ("x1", "y1", "x2", "y2"))
+        except (KeyError, TypeError, ValueError):
+            return _error("Give the area as x1, y1, x2, y2 in pixels.")
+        spots = args.get("spots")
+        return await chat.run_tool(
+            "check_heights",
+            lambda: tools.check_heights(
+                chat.workspace,
+                str(args["arm"]),
+                box,
+                spots=int(spots) if isinstance(spots, (int, float)) else 3,
+            ),
+        )
+
+    @tool(
+        "surface",
+        "Measure the surface at a place, whatever it is: a desk, a shelf, a "
+        "tray's floor, the top of an object, a wall. Before you place, stack, "
+        "press, insert or wipe, use it to know where to stop. Give a pixel of "
+        "a camera's last image, or for a wrist camera no pixel: straight "
+        "ahead of its fingers. It returns the point (cm, torso frame), the "
+        "surface's own normal, how close that is (within_mm), the shape it "
+        "has there (flat, curved or uneven, and how far round that holds) and "
+        "how much it leans. From a wrist camera it also returns how far the "
+        "fingertips are from it (from_fingertips_cm), good to a millimetre or "
+        "two: prefer it once the gripper is within 30 cm. Nothing moves. "
+        "why_not says why a place can't be trusted.",
+        schema(
+            {
+                "camera": _POINT["camera"],
+                "x": {"type": "number", "description": "Pixel column."},
+                "y": {"type": "number", "description": "Pixel row."},
+                "approach": {
+                    "type": "string",
+                    "enum": ["fingers", "above", "normal"],
+                    "description": "The line it is measured along: the way "
+                    "the fingers point (default), straight down, or the "
+                    "surface's own normal.",
+                },
+                "under_object_cm": {
+                    "type": "number",
+                    "description": "Set it to measure what an object at the "
+                    "pixel stands on: how far across the object is.",
+                },
+            },
+            ["camera"],
+        ),
+    )
+    async def surface(args: dict[str, Any]) -> dict[str, Any]:
+        x, y = args.get("x"), args.get("y")
+        pixel = None if x is None or y is None else (float(x), float(y))
+        return await chat.run_tool(
+            "surface",
+            lambda: tools.surface(
+                str(args.get("camera", "")),
+                pixel,
+                approach=str(args.get("approach") or "fingers"),
+                part_m=float(args.get("under_object_cm") or 0.0) / 100.0,
+            ),
+        )
+
+    @tool(
         "set_gripper",
         "Open or close a gripper: opening 0 is closed, 1 is fully open. A "
         "close reports where the jaws stopped and whether they hold "
@@ -3952,6 +4044,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         find,
         see_robot,
         sensors,
+        check_heights,
+        surface,
         measure,
         heights,
         triangulate,
