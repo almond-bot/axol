@@ -969,6 +969,10 @@ class ArmKinematics:
             reach = links[arm.cap_joint] + ends + self._cap_radius[side]
             shoulder = self.frames(np.zeros(ARM_DOF), side).origins[0]
             self._reach[side] = (shoulder, float(reach.max()) if len(reach) else 0.0)
+        from .arm_batch import ArmBatch
+
+        self.batch = ArmBatch(self)
+        """The same questions for many configurations at once."""
         _logger.info(
             "Arm IK ready: %d clearance pairs (%d against the body).",
             self.num_pairs,
@@ -1470,38 +1474,27 @@ class ArmKinematics:
             return True
         span = float(np.max(np.abs(q_to - q_from)))
         count = 1 if step is None else max(1, math.ceil(span / step))
-        for k in range(1, count + 1):
-            q = q_from + (q_to - q_from) * (k / count)
-            for side in moving:
-                own = self.frames(q[self.indices(side)], side)
-                gaps = self._obstacle_gaps(side, own, scene.obstacles)
-                if np.any(gaps < scene.floors[side] - _FLOOR_SLACK_M):
-                    return False
-        return True
+        # The end first: it is where most lines that don't keep clear fail.
+        if count > 1 and not self._scene_clear(q_to[None], moving, scene):
+            return False
+        share = np.arange(1, count + (count == 1)) / count
+        return self._scene_clear(
+            q_from + (q_to - q_from) * share[:, None], moving, scene
+        )
 
-    def _obstacle_gaps(
-        self, side: Side, own: ArmFrames, obstacles: Obstacles
-    ) -> np.ndarray:
-        """Each of ``side``'s capsules' gap to its nearest obstacle, measured
-        from points along its axis (a millimetre or two more than the exact
-        gap, :meth:`_obstacle_min`): a quicker check."""
-        cap, t = self._samples[side]
-        a = own.cap_a
-        samples = a[cap] + (own.cap_b - a)[cap] * t[:, None]
-        radius = self._cap_radius[side]
-        out = np.full(len(radius), math.inf)
-        groups: list[tuple[np.ndarray | slice, Obstacles]] = [(slice(None), obstacles)]
-        if obstacles.hand is not None:
-            hand = self._hand[side][cap]
-            groups = [(~hand, obstacles), (hand, obstacles.hand)]
-        for which, points in groups:
-            if not len(points):
-                continue
-            sample_cap = cap[which]
-            bound = float(radius.max()) + points.radius + points.margin + 0.01
-            dist, _ = points.tree.query(samples[which], distance_upper_bound=bound)
-            np.minimum.at(out, sample_cap, dist - radius[sample_cap] - points.radius)
-        return out
+    def _scene_clear(
+        self, q: np.ndarray, moving: list[Side], scene: _SceneFloors
+    ) -> bool:
+        """Whether the ``moving`` arms keep their obstacle floors at every
+        configuration in ``q`` (``(n, 14)``)."""
+        for side in moving:
+            frames = self.batch.frames(q[:, self.indices(side)], side)
+            gaps = self.batch.obstacle_gaps(
+                side, frames, scene.obstacles, enough=float(scene.floors[side].max())
+            )
+            if np.any(gaps < scene.floors[side] - _FLOOR_SLACK_M):
+                return False
+        return True
 
     def _obstacle_near(
         self, side: Side, own: ArmFrames, obstacles: Obstacles
@@ -1836,10 +1829,16 @@ class ArmKinematics:
             changing[self._moving[side].pairs] = True
         nominal = float(np.max(np.abs(q_to - q_from))) * 1.5 / max(steps, 1)
         bound = max(2.0 * nominal, 2e-3)
-        out: list[np.ndarray] = []
-        q = q_from.copy()
+        # Most paths are clear as they are: check the smoothstep's waypoints
+        # together, and step along only from the first that isn't.
+        way = q_from + (q_to - q_from) * np.asarray(alphas)[:, None]
+        hops = np.abs(np.diff(np.vstack([q_from, way]), axis=0)).max(axis=1)
+        good = (hops <= bound + 1e-9) & self.batch.clear(way, floors, scene, changing)
+        ahead = len(way) if good.all() else int(np.argmin(good))
+        out: list[np.ndarray] = [w.astype(np.float32) for w in way[:ahead]]
+        q = way[ahead - 1].copy() if ahead else q_from.copy()
         extra = still = 0
-        for k in range(len(alphas) + max_extra):
+        for k in range(ahead, len(alphas) + max_extra):
             if k < len(alphas):
                 goal = q_from * (1 - alphas[k]) + q_to * alphas[k]
             elif float(np.max(np.abs(q - q_to))) > 1e-6:
@@ -1911,7 +1910,7 @@ class ArmKinematics:
         changing = np.zeros(self.num_pairs, dtype=bool)
         for side in moving:
             changing[self._moving[side].pairs] = True
-        return all(self._clear(q, floors, scene, changing) for q in qs)
+        return bool(np.all(self.batch.clear(qs, floors, scene, changing)))
 
     def _clear(
         self,

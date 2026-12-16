@@ -188,18 +188,30 @@ def _speed_plan(
     )
     x = np.minimum(x, cap)
     x[0] = x[-1] = 0.0
+    # The most the speed squared may build or drop along the way at a point,
+    # moving at ``x`` there, is the smallest over the joints of
+    # ``(acceleration - sign * lean * x) / |d1|``: worked out per joint
+    # first, then walked in plain Python (a point at a time, the arrays are
+    # too short for NumPy to help). Only joints that can be the smallest at
+    # some speed up to the limit there are walked.
     a1 = np.maximum(np.abs(d1), 1e-9)
-
-    def spare(i: int, xi: float, sign: float) -> float:
-        """The most the speed may build (``sign`` +1) or drop (-1) along
-        the way at point ``i`` moving at ``xi`` (speed squared)."""
-        room = acceleration - sign * np.sign(d1[i]) * d2[i] * xi
-        return float(np.min(np.maximum(room, 0.0) / a1[i]))
-
-    for i in range(len(x) - 1):
-        x[i + 1] = min(x[i + 1], x[i] + 2.0 * step * spare(i, x[i], 1.0))
-    for i in range(len(x) - 1, 0, -1):
-        x[i - 1] = min(x[i - 1], x[i] + 2.0 * step * spare(i, x[i], -1.0))
+    room = acceleration / a1
+    pull = np.sign(d1) * d2 / a1
+    off = np.abs(pull) * x[:, None]
+    able = room - off <= (room + off).min(axis=1, keepdims=True)
+    order = np.argsort(~able, axis=1, kind="stable")[:, : int(able.sum(1).max())]
+    room = np.take_along_axis(room, order, 1).tolist()
+    pull = np.take_along_axis(pull, order, 1).tolist()
+    speeds = x.tolist()
+    for i in range(len(speeds) - 1):
+        xi = speeds[i]
+        spare = min([r - p * xi for r, p in zip(room[i], pull[i])])
+        speeds[i + 1] = min(speeds[i + 1], xi + 2.0 * step * max(spare, 0.0))
+    for i in range(len(speeds) - 1, 0, -1):
+        xi = speeds[i]
+        spare = min([r + p * xi for r, p in zip(room[i], pull[i])])
+        speeds[i - 1] = min(speeds[i - 1], xi + 2.0 * step * max(spare, 0.0))
+    x = np.asarray(speeds)
     return np.sqrt(np.maximum(x, 0.0))
 
 
