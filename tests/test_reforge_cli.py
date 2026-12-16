@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import subprocess
 import tempfile
@@ -194,6 +195,12 @@ class RunTest(unittest.TestCase):
         )
         self.wheels_config = wheels.start()
         self.addCleanup(wheels.stop)
+        # reforge-core installed unless a test says otherwise.
+        installed = mock.patch.object(
+            reforge, "joint_tracker_installed", return_value=True
+        )
+        self.installed = installed.start()
+        self.addCleanup(installed.stop)
 
     def _jelly(self, *, fails: bool = False) -> mock.MagicMock:
         jelly = mock.MagicMock()
@@ -286,6 +293,31 @@ class RunTest(unittest.TestCase):
                 reforge.run(_args(calibrate=True))
         self.assertEqual(ctx.exception.code, 3)
         save.assert_not_called()
+
+    def test_calibrate_without_reforge_core_stops_before_moving(self) -> None:
+        self.installed.return_value = False
+        jelly = self._jelly()
+        with (
+            mock.patch("subprocess.call", return_value=0) as call,
+            mock.patch.object(reforge, "save_model_dirs") as save,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                reforge.run(_args(calibrate=True))
+        self.assertIn("Nothing moved", str(ctx.exception))
+        self.assertIn("#install", str(ctx.exception))
+        call.assert_not_called()
+        jelly.enable.assert_not_called()
+        save.assert_not_called()
+
+    def test_license_setup_without_reforge_core_says_to_install(self) -> None:
+        self.installed.return_value = False
+        with (
+            mock.patch("subprocess.call", return_value=0) as call,
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            reforge.run(_args(calibrate=False))
+        call.assert_called_once()
+        self.assertIn("install Joint Tracker", out.getvalue())
 
     def test_missing_bundle_is_refused(self) -> None:
         folders = reforge.model_dirs(self.root)

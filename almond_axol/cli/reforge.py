@@ -33,6 +33,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import asyncio
 import json
 import os
@@ -258,6 +259,14 @@ def run_script(argv: list[str], env: dict[str, str], *, hold_wheels: bool) -> in
         ) from exc
 
 
+INSTALL_DOCS = "https://docs.almond.bot/advanced/joint-tracker#install"
+
+
+def joint_tracker_installed() -> bool:
+    """Whether this Axol install can load Joint Tracker models (reforge-core)."""
+    return importlib.util.find_spec("reforge_core") is not None
+
+
 def run(args: argparse.Namespace) -> None:
     if not os.environ.get(API_KEY_ENV, "").strip():
         raise SystemExit(
@@ -265,6 +274,14 @@ def run(args: argparse.Namespace) -> None:
             f"{API_KEY_ENV} to the control panel's service (sudo systemctl edit "
             "axol), or to .env when you run axol in a terminal. Then run this "
             "again. See https://docs.almond.bot/advanced/joint-tracker#calibrate"
+        )
+    # Saved model folders turn Joint Tracker on for every arm operation, and an
+    # arm that can't load them fails to start. Check before the arms move.
+    if args.calibrate and not joint_tracker_installed():
+        raise SystemExit(
+            "Joint Tracker isn't installed in Axol, so teleop couldn't use the "
+            f"models. Nothing moved. Install it ({INSTALL_DOCS}), then run Joint "
+            "Tracker calibration again."
         )
     run_user, home = run_account()
     interface_dir = Path(
@@ -285,6 +302,11 @@ def run(args: argparse.Namespace) -> None:
     rc = run_script(argv, env, hold_wheels=args.calibrate)
     if rc != 0:
         raise SystemExit(rc)
+    if not args.calibrate and not joint_tracker_installed():
+        print(
+            f"Before you calibrate, install Joint Tracker in Axol: {INSTALL_DOCS}",
+            flush=True,
+        )
     if args.calibrate:
         folders = model_dirs(interface_dir)
         save_model_dirs(folders)
