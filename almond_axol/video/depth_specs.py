@@ -75,6 +75,11 @@ _THOR_WRIST_MODES = ("NEURAL_PLUS", SDK_DEPTH_MODE)
 _HEAD_CAMERA = "ZED X Mini"
 _HEAD_SLOT = "overhead"
 
+WRIST_NEAR_MM = 100
+"""The nearest depth a wrist camera gives (mm), the least zedsrc takes. Its
+default is 300, and a gripper lined up over a desk has its camera 190 above
+it: the image showed what lay there and the depth had a hole instead."""
+
 ZED_RESOURCES = Path("/usr/local/zed/resources")
 """Where the ZED SDK keeps its depth models and their optimized copies."""
 
@@ -265,7 +270,8 @@ def apply_depth_specs(
     slot in ``depth_slots`` that is in ``specs`` and is a stereo camera
     (``spec["stereo"]``), sets ``spec["depth"] = {"fps": fps, "modes":
     [...]}``, with this host's rate (:func:`depth_fps`) and the camera's
-    modes, best first (:func:`depth_modes`). ``choices`` maps a camera role
+    modes, best first (:func:`depth_modes`). A wrist camera's also has
+    ``"near_mm"`` (:data:`WRIST_NEAR_MM`). ``choices`` maps a camera role
     (:func:`depth_role`) to the operator's model for it. The relay picks one
     when it opens the camera (:func:`pick_depth_mode`). Other slots
     are left alone; unknown or mono slots are skipped. A spec whose
@@ -288,6 +294,8 @@ def apply_depth_specs(
             "fps": fps,
             "modes": list(depth_modes(slot, name, choice=choice)),
         }
+        if depth_role(slot, name) == "wrist":
+            spec["depth"]["near_mm"] = WRIST_NEAR_MM
 
 
 def depth_sources_from_meta(

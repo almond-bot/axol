@@ -179,15 +179,32 @@ def kind_of(item: Item) -> str:
 
 # What finds most small parts when nothing more exact does.
 ANY_PART = "small object"
+# The most words a look is asked for in.
+LOOKS_WORDS = 4
+
+
+def _short(looks: str) -> str:
+    """``looks`` in at most :data:`LOOKS_WORDS` words (:func:`phrases`)."""
+    words = looks.lower().replace(",", " ").split()
+    if len(words) <= LOOKS_WORDS:
+        return " ".join(words)
+    # What follows "with" or "and" are its details.
+    ends = [words.index(w) for w in ("with", "and", "on", "in", "of") if w in words]
+    head = words[: min(ends)] if ends and min(ends) > 0 else words
+    return " ".join([head[0], *head[1:][-2:]])
 
 
 def phrases(item: Item, others: Iterable[Item] = ()) -> tuple[str, ...]:
     """What to ask a vision model for to find ``item``, in order: the
     phrase that worked for it (or for one of ``others`` of its kind), its
-    kind, what it looks like, then :data:`ANY_PART`."""
+    kind, what it looks like, then :data:`ANY_PART`. A long description
+    finds nothing ("black ribbed rectangular metal part with wire ends"), so
+    one over :data:`LOOKS_WORDS` words is cut to its first word and the
+    thing it says it is ("black metal part")."""
     kind = kind_of(item)
     worked = [item.phrase, *(o.phrase for o in others if kind_of(o) == kind)]
-    order = [next((p for p in worked if p), ""), kind, item.looks, ANY_PART]
+    looks = _short(item.looks)
+    order = [next((p for p in worked if p), ""), kind, looks, ANY_PART]
     out: list[str] = []
     for phrase in order:
         phrase = " ".join(phrase.lower().split())

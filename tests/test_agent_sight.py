@@ -652,3 +652,15 @@ def test_what_to_ask_for_in_order() -> None:
     assert ws.phrases(item) == ("resistor", "black metal part", "small object")
     item.phrase = "black metal part"
     assert ws.phrases(item) == ("black metal part", "resistor", "small object")
+
+
+def test_a_long_look_is_asked_for_in_a_few_words() -> None:
+    """Recorded on a robot: the long one found nothing, the short one every
+    resistor."""
+    for looks, short in (
+        ("black ribbed rectangular metal part with wire ends", "black metal part"),
+        ("small silver metal screw", "small silver metal screw"),
+        ("Open, rectangular white cardboard box", "open cardboard box"),
+        ("", ""),
+    ):
+        assert ws._short(looks) == short  # noqa: SLF001

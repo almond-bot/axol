@@ -3687,7 +3687,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
                             },
                             "looks": {
                                 "type": "string",
-                                "description": 'What it looks like, for a camera that doesn\'t know its name: colour, material and "part", "box" or another plain shape: "black metal part", "small metal screw". Not a trade name.',
+                                "description": 'What it looks like, in at most four words, for a camera that doesn\'t know its name: colour, material and "part", "box" or another plain shape: "black metal part", "small metal screw". Not a trade name.',
                             },
                             "x": {
                                 "type": "number",

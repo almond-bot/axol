@@ -1063,6 +1063,7 @@ class _GstPipelineBase:
         self._sdk_depth: Any = None
         self.sdk_depth_fps = 0
         self.sdk_depth_mode = ""
+        self.sdk_depth_near_mm: int | None = None
         # Whether the preview valve should be open (kept through a reopen).
         self._preview_on = False
         # Frame health, written by the source pad probe (the streaming
@@ -1186,14 +1187,20 @@ class _GstPipelineBase:
     # -- the ZED SDK's depth ----------------------------------------------------
 
     def _init_sdk_depth(
-        self, writer: Any, fps: int, mode: str, capture_fps: int
+        self,
+        writer: Any,
+        fps: int,
+        mode: str,
+        capture_fps: int,
+        near_mm: int | None = None,
     ) -> None:
         """Have ``zedsrc`` write the SDK's depth into ``writer``'s block.
 
         ``writer`` is a :class:`~almond_axol.video.depth_frames.DepthMapWriter`
         (None: off). The camera opens with ``depth-mode=mode`` and computes
         depth for at most ``fps`` frames a second, only while a reader reads
-        (``zed-gstreamer-depth-shm.patch``).
+        (``zed-gstreamer-depth-shm.patch``). ``near_mm`` is the nearest depth
+        it gives; None leaves zedsrc's default, 300.
         """
         if writer is None:
             return
@@ -1204,6 +1211,7 @@ class _GstPipelineBase:
         self._sdk_depth = writer
         self.sdk_depth_fps = int(fps)
         self.sdk_depth_mode = mode
+        self.sdk_depth_near_mm = None if near_mm is None else int(near_mm)
 
     @property
     def has_sdk_depth(self) -> bool:
@@ -1213,9 +1221,11 @@ class _GstPipelineBase:
         """``zedsrc`` properties for the SDK's depth ("depth-mode=0" when off)."""
         if self._sdk_depth is None:
             return "depth-mode=0 "
+        near = self.sdk_depth_near_mm
         return (
             f"depth-mode={self.sdk_depth_mode} depth-stabilization=0 "
-            f"depth-shm={self._sdk_depth.name} depth-fps={self.sdk_depth_fps} "
+            + ("" if near is None else f"depth-minimum-distance={near} ")
+            + f"depth-shm={self._sdk_depth.name} depth-fps={self.sdk_depth_fps} "
         )
 
     def _check_sdk_depth(self, timeout: float = _SDK_DEPTH_READY_TIMEOUT_S) -> None:
@@ -2423,6 +2433,7 @@ class ZedGstStereoCamera(_GstPipelineBase):
         sdk_depth: Any = None,
         sdk_depth_fps: int = 10,
         sdk_depth_mode: str = "NEURAL_LIGHT",
+        sdk_depth_near_mm: int | None = None,
         imu_socket: str | None = None,
         stream_dims: tuple[int, int] | None = None,
         dataset_keyframe_interval: int = _DATASET_GOP_FRAMES,
@@ -2516,7 +2527,9 @@ class ZedGstStereoCamera(_GstPipelineBase):
         self._init_preview(preview_sink, preview_dims, preview_fps, fps)
         # The ZED SDK's depth for the scene, written by zedsrc (see
         # _init_sdk_depth).
-        self._init_sdk_depth(sdk_depth, sdk_depth_fps, sdk_depth_mode, fps)
+        self._init_sdk_depth(
+            sdk_depth, sdk_depth_fps, sdk_depth_mode, fps, sdk_depth_near_mm
+        )
         # Per-eye downscale target for the raw (dataset) branch. See
         # ZedGstCamera for the rationale.
         self.raw_width, self.raw_height = raw_dims or (self.width, self.height)

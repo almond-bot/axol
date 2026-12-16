@@ -236,6 +236,8 @@ _logger = logging.getLogger(__name__)
 # Depth ranges by camera (metres): (min, max).
 HEAD_RANGE = (0.3, 4.0)
 NANO_RANGE = (0.1, 1.2)
+# The fused scene takes nothing nearer to a real camera than this (m).
+SCENE_NEAR_M = 0.3
 DEFAULT_FPS = 3.0
 # A camera moving faster than STEADY_MPS / STEADY_RADPS fuses only this far
 # (m): at 1 rad/s, 5 ms of timing error moves a point 1 cm at 2 m.
@@ -1086,6 +1088,10 @@ class SceneEngine:
             cam.dims = (frame.w, frame.h)
             return 1
         carves = carves_scene(cam.spec)
+        if cam.spec.kind != "sim":
+            # What is right in front of a wrist camera is for the clouds: in
+            # the gripper or about to be, not something to plan round.
+            depth = np.where(depth < SCENE_NEAR_M, np.float32(0.0), depth)
         keep = self._keeper(T_world_cam, T_base_cam, joints) if carves else None
         self.scene.integrate(
             depth,

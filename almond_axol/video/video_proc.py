@@ -665,6 +665,7 @@ def _depth_kwargs(depth: dict) -> dict:
         "sdk_depth": depth["writer"],
         "sdk_depth_fps": depth["fps"],
         "sdk_depth_mode": depth["mode"],
+        "sdk_depth_near_mm": depth.get("near_mm"),
     }
 
 
@@ -826,7 +827,10 @@ def _depth_writer_for(name: str, spec: dict) -> tuple[object, dict] | None:
     fps = int(request.get("fps") or DEPTH_FPS)
     maps = DepthMapWriter(name, w, h)
     mode = str(request.get("mode") or SDK_DEPTH_MODE)
-    return maps, {"writer": maps, "fps": fps, "mode": mode}
+    out = {"writer": maps, "fps": fps, "mode": mode}
+    if request.get("near_mm"):
+        out["near_mm"] = int(request["near_mm"])
+    return maps, out
 
 
 def _choose_depth_mode(name: str, spec: dict) -> None:

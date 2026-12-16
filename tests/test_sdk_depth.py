@@ -270,7 +270,11 @@ def test_every_stereo_depth_camera_asks_for_neural_depth() -> None:
     ):
         depth_specs.apply_depth_specs(specs, ["overhead", "left_arm", "right_arm"])
     assert specs["overhead"]["depth"] == {"fps": 10, "modes": ["NEURAL_LIGHT"]}
-    assert specs["right_arm"]["depth"] == {"fps": 10, "modes": ["NEURAL_LIGHT"]}
+    assert specs["right_arm"]["depth"] == {
+        "fps": 10,
+        "modes": ["NEURAL_LIGHT"],
+        "near_mm": 100,
+    }
     assert "depth" not in specs["left_arm"]
     specs = {"overhead": {"stereo": True}, "right_arm": {"stereo": True}}
     with (
@@ -368,6 +372,10 @@ def test_the_camera_opens_with_the_sdk_depth(writer: DepthMapWriter) -> None:
         "depth-stabilization=0 "
         f"depth-shm={writer.name} depth-fps=10 do-timestamp=false"
     ) in pipeline
+    # A wrist camera works closer than zedsrc gives depth by default.
+    near = _stereo(sdk_depth=writer, sdk_depth_near_mm=depth_specs.WRIST_NEAR_MM)
+    assert " depth-minimum-distance=100 " in near._pipeline_str()
+    assert "depth-minimum-distance" not in pipeline
     # No stereo-pair branch: the camera writes the depth itself, and the
     # headset branches are unchanged.
     assert "depthvalve" not in pipeline
@@ -465,6 +473,7 @@ def test_relay_opens_the_camera_with_the_sdk_depth() -> None:
             "sdk_depth": request["writer"],
             "sdk_depth_fps": 10,
             "sdk_depth_mode": "NEURAL_LIGHT",
+            "sdk_depth_near_mm": None,
         }
         meta = opened.depth_meta
         assert meta["format"] == "depth" and meta["rectified"] is True
