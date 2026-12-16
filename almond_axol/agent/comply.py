@@ -85,6 +85,9 @@ GUARD_S = 0.1
 # On top of the force asked for, a joint's torque may be off its baseline by
 # this much before the control loop itself lets the arms go limp (Nm).
 LOOP_MARGIN_NM = 6.0
+# ... and by what it is off already before the move, up to this (Nm): the weight
+# the gripper holds.
+HELD_NM = 12.0
 # Readings older than this (s) hold the gripper still, and end the move.
 STALE_S = 0.15
 LOST_S = 0.4
@@ -116,6 +119,11 @@ DROP_N = 1.8
 DROP_NM = 0.25
 DROP_SHARE = 0.35
 DROP_S = 0.35
+# ... or the gripper jumped ahead this far (m, rad) further than it was sent,
+# within this long (s).
+JUMP_M = 0.0016
+JUMP_RAD = math.radians(5.0)
+JUMP_S = 0.12
 # At the end of the path (m, rad).
 END_M = 0.0005
 END_RAD = math.radians(1.0)
@@ -145,6 +153,8 @@ TRUE_GAIN = 4.0
 TRUE_M = 0.008
 # The arm is taken to hang off where it is sent by at most this (m).
 SAG_M = 0.015
+# A hinge found from an arc of one radian is this sure (m).
+HINGE_SD_M = 0.003
 # The gripper goes to where it is sent at this rate (1/s).
 FOLLOW_GAIN = 8.0
 # How far from where it is sent the jog may fall behind (m) and for how long
@@ -552,7 +562,10 @@ class Swing(Path):
         centre = mean + cx * u + cy * v
         if float(np.cross(pts[0] - centre, pts[-1] - centre) @ n) < 0.0:
             n = -n
-        return {"centre": centre, "axis": n, "radius": radius}
+        arc = self._s[-1] / radius
+        # From doors in the contact lab: the shorter the arc, the less sure.
+        sd = HINGE_SD_M / min(max(arc, 0.1), math.pi / 2.0)
+        return {"centre": centre, "axis": n, "radius": radius, "sd": sd}
 
 
 # -- the rest of a motion -------------------------------------------------------
@@ -1083,8 +1096,8 @@ class Comply:
         else:
             torque = float(np.linalg.norm(J[:3], axis=0).max()) * self.force
         torque += float(np.linalg.norm(J[:3], axis=0).max()) * self._press_n
-        if self.motion.load is not None:
-            torque += float(np.max(np.abs(self.motion.load.torques(frames))))
+        # What it holds, weighed or not, is there before it starts.
+        torque += min(float(np.nanmax(np.abs(self._r))), HELD_NM)
         self._allowed = torque + LOOP_MARGIN_NM
         self.arm.allow(self._allowed)
 
@@ -1261,6 +1274,12 @@ class Comply:
                     now,
                     0.02,
                 ):
+                    return "gives_way", ""
+                # The arm is a spring: what lets go of it lets it jump ahead.
+                past = [a for t, a in self._went if now - t <= JUMP_S]
+                jump = there - past[0] - self.speed * JUMP_S
+                held = self.motion.gripped or self._touching
+                if held and jump > (JUMP_RAD if self._turns else JUMP_M):
                     return "gives_way", ""
             elif kind == "free":
                 # Steady drag counts as pushing back before a touch is sure.

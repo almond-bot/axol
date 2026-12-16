@@ -61,6 +61,10 @@ SEARCH_REACH_M = 0.006
 SEARCH_SPEED = 0.01
 # In the hole: this much deeper than the surface around it (m).
 IN_HOLE_M = 0.0015
+# A surface further than it was said to be at most by this (m) isn't one.
+PAST_M = 0.002
+# Deeper than it can be by this (m): the part slid back in the jaws.
+TOO_DEEP_M = 0.005
 # Caught on its rim: the surface holds the part sideways by more than this (N)
 # and this share of the push on it. Friction alone does not.
 CAUGHT_N = 4.0
@@ -76,6 +80,8 @@ CENTRE_REACH_M = 0.007
 ONSET_M = 0.012
 # An arm sent back to the same joints is this close to where it was (m).
 REPEAT_M = 0.0002
+# Where a grip on a handle is, along the way the fingers don't centre it (m).
+GRIP_SD_M = 0.001
 # Weighing: up and down by this far (m), this fast (m/s).
 WEIGH_M = 0.015
 WEIGH_SPEED = 0.015
@@ -387,7 +393,12 @@ class Feeler:
         )  # fmt: skip
         wanted = {u.kind for u in until}
         ok = result.ended in wanted or (not wanted and result.ended == "end")
-        return Outcome(ok, "", result, [result])
+        # Where it was held at the start, before anything pulled on it.
+        held = None
+        if self.last is not None and self.last.joints:
+            sd = np.full(3, GRIP_SD_M)
+            held = self.found("grip", self.last.joints[0], None, sd)
+        return Outcome(ok, "", result, [result], held)
 
     def slide(
         self,
@@ -534,6 +545,15 @@ class Feeler:
         result = first
         centre, far = start, reach
         found, straight = None, False
+        if first.moved > gap + PAST_M:
+            # Past where the surface can be: it went straight in.
+            level = float(aimed @ a) + gap
+            result = self._press_in(
+                a, max(gap + depth - first.moved, 0.0) + 0.003, force
+            )
+            steps.append(result)
+            straight = in_hole = not result.trouble
+            tries = 0
         caught = max(CAUGHT_N, CAUGHT_SHARE * press_n)
         for attempt in range(tries):
             if self.stopped():
@@ -596,6 +616,7 @@ class Feeler:
                     break
         went = float(self.pose()[0] @ a) - level
         extra: dict[str, Any] = {"surface": surface, "straight_in": straight}
+        extra["too_deep"] = went > depth + TOO_DEEP_M
         if not straight:
             extra["depth"] = went
         if not in_hole:

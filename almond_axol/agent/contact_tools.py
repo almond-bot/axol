@@ -471,6 +471,7 @@ def report(
             "point_cm": [_cm(v) for v in r.hinge["centre"]],
             "axis": _unit(r.hinge["axis"]),
             "radius_cm": _cm(r.hinge["radius"]),
+            "sigma_mm": round(1000.0 * r.hinge["sd"], 1),
         }
     if out.found is not None:
         result["found"] = found_dict(out.found)
@@ -769,6 +770,11 @@ def insert(tools: RobotTools, args: dict[str, Any]) -> dict[str, Any]:
             else:
                 result["depth_cm"] = round(out.extra["depth"] * 100.0, 2)
                 result["why"] = "It went in and is seated."
+            if out.extra.get("too_deep"):
+                result["slid"] = (
+                    "The gripper went deeper than the part can go: it may have slid "
+                    "back in the jaws. Look, and grip it nearer its end."
+                )
             off = out.extra.get("off")
             if off is not None:
                 result["opening_was_off_mm"] = round(
@@ -1147,7 +1153,10 @@ TOOLS: tuple[tuple[str, str, dict[str, Any], list[str]], ...] = (
             "depth_cm": _n("How deep it goes in."),
             "tip_cm": _TIP,
             "direction": _WAY,
-            "gap_cm": _n("The surface is at most this far ahead (default 3)."),
+            "gap_cm": _n(
+                "The surface is at most this far ahead of the tip (default 3). "
+                "Touching later means it went straight in."
+            ),
             "search_mm": _n("How far round to search (default 6)."),
             "clearance_mm": _n("How much wider the opening is (default 1)."),
             "force_n": _n("The hardest it pushes in (N, default 8)."),
