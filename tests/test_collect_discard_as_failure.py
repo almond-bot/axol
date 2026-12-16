@@ -19,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from almond_axol.cli import collect_data
+from almond_axol.vr.models import VRState
 
 
 def _session_ast() -> ast.FunctionDef:
@@ -42,6 +43,49 @@ def _if(tree: ast.AST, test: str) -> ast.If:
     )
 
 
+# -- the session setup -------------------------------------------------------
+
+
+def _setup_steps(session: ast.FunctionDef) -> list[ast.stmt]:
+    """The setup lines that decide whether discards can be kept, and warn."""
+    keep = _assign(session, "keep_discards")
+    index = session.body.index(keep)
+    warning = session.body[index + 1]
+    assert isinstance(warning, ast.If) and "mcap_mode" in ast.unparse(warning.test)
+    return [keep, warning]
+
+
+def _setup(*, mcap: bool, keep: bool) -> tuple[bool, Mock]:
+    logger = Mock()
+    namespace = {
+        "cfg": SimpleNamespace(save_discards_as_failure=keep),
+        "mcap_mode": mcap,
+        "_logger": logger,
+    }
+    module = ast.Module(body=_setup_steps(_session_ast()), type_ignores=[])
+    exec(compile(module, "<discard-setup>", "exec"), namespace)
+    return namespace["keep_discards"], logger
+
+
+@pytest.mark.parametrize(
+    ("mcap", "keep", "expected"),
+    [(True, True, True), (True, False, False), (False, False, False)],
+)
+def test_discards_are_kept_only_for_mcap_with_the_switch_on(mcap, keep, expected):
+    keep_discards, logger = _setup(mcap=mcap, keep=keep)
+    assert keep_discards is expected
+    logger.warning.assert_not_called()
+
+
+def test_the_switch_with_a_lerobot_dataset_warns_and_deletes():
+    keep_discards, logger = _setup(mcap=False, keep=True)
+    assert keep_discards is False
+    logger.warning.assert_called_once()
+    message = logger.warning.call_args.args[0]
+    assert "MCAP episodes only" in message
+    assert "discarded takes are deleted" in message
+
+
 # -- the main loop's decision ----------------------------------------------
 
 
@@ -58,7 +102,9 @@ def _main_loop_steps() -> list[ast.stmt]:
     empty_take = loop.body[loop.body.index(quality_gate) - 1]
     assert "captured_rows == 0" in ast.unparse(empty_take)
     decision = _assign(loop, "save_as_failure")
-    steps = [operator_discard, empty_take, quality_gate, decision]
+    fallback = loop.body[loop.body.index(decision) + 1]
+    assert "not save_as_failure" in ast.unparse(fallback.test)
+    steps = [operator_discard, empty_take, quality_gate, decision, fallback]
     # The discard is recorded before any automatic rejection can set rerecord.
     order = [loop.body.index(step) for step in steps]
     assert order == sorted(order), order
@@ -75,10 +121,13 @@ def _decide(
     mantis: bool = False,
     qa: collect_data.EpisodeQAStats | None = None,
 ) -> tuple[bool, bool]:
-    """Run the loop's steps; returns (save_as_failure, rerecord)."""
+    """Run the setup and loop steps; returns (save_as_failure, rerecord)."""
     with tempfile.TemporaryDirectory() as root:
         namespace = {
             **vars(collect_data),
+            "_logger": Mock(),
+            "teleop": Mock(),
+            "VRState": VRState,
             "_reject_take": Mock(),
             "cfg": SimpleNamespace(qa_gate=True, save_discards_as_failure=keep),
             "recording": True,
@@ -91,13 +140,30 @@ def _decide(
             "episode_idx": 0,
             "dataset_root": Path(root),
         }
-        module = ast.Module(body=_main_loop_steps(), type_ignores=[])
+        steps = _setup_steps(_session_ast()) + _main_loop_steps()
+        module = ast.Module(body=steps, type_ignores=[])
         exec(compile(module, "<discard-decision>", "exec"), namespace)
+    _decide.headset = [
+        c.args[0] for c in namespace["teleop"].send_feedback_state.call_args_list
+    ]
     return namespace["save_as_failure"], namespace["rerecord"]
 
 
 def test_an_operator_discard_with_frames_is_kept():
     assert _decide(rerecord=True) == (True, True)
+    # The headset stays in SAVING (sent at the discard) until the write ends.
+    assert _decide.headset == []
+
+
+@pytest.mark.parametrize("options", [{"rows": 0}, {"capture_failure": "camera lost"}])
+def test_a_discard_with_nothing_to_keep_lets_the_headset_go_back_to_ready(options):
+    assert _decide(rerecord=True, **options) == (False, True)
+    assert _decide.headset == [VRState.DATA_COLLECTION]
+
+
+def test_a_deleted_discard_with_the_switch_off_sends_nothing_more():
+    assert _decide(rerecord=True, keep=False) == (False, True)
+    assert _decide.headset == []
 
 
 def test_discards_are_deleted_unless_the_switch_is_on():

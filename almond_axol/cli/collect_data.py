@@ -1920,6 +1920,16 @@ def _run_session(
     mcap_mode = getattr(cfg, "format", "lerobot") == "mcap"
     from ..recording.mcap.rings import pack_tick
 
+    # Discards kept as ``outcome: failure`` episodes need MCAP's outcome
+    # field (see CollectDataConfig.save_discards_as_failure). The panel hides
+    # the switch for LeRobot runs; a CLI run gets told it does nothing.
+    keep_discards = mcap_mode and bool(getattr(cfg, "save_discards_as_failure", False))
+    if getattr(cfg, "save_discards_as_failure", False) and not mcap_mode:
+        _logger.warning(
+            "Save discarded takes works with MCAP episodes only; discarded takes "
+            "are deleted."
+        )
+
     if mcap_mode:
         problem = mcap_setup_problem(
             cfg, dataset_root=dataset_root, dataset_resolution=cfg.dataset_resolution
@@ -3350,8 +3360,13 @@ def _run_session(
             # — the states the equivalent A→A / X→X presses leave it in.
             if recording and panel_cmd in ("s", "r"):
                 rerecord = panel_cmd == "r"
+                # A discard that may be kept as a failure episode blocks the
+                # headset like a save; the main loop sends it back to ready if
+                # there turns out to be nothing to keep.
                 teleop.send_feedback_state(
-                    VRState.DATA_COLLECTION if rerecord else VRState.SAVING
+                    VRState.DATA_COLLECTION
+                    if rerecord and not keep_discards
+                    else VRState.SAVING
                 )
                 break
             if events[TeleopEvents.TERMINATE_EPISODE]:
@@ -3367,6 +3382,10 @@ def _run_session(
                 break
             if events[TeleopEvents.RERECORD_EPISODE]:
                 rerecord = True
+                if keep_discards:
+                    # The headset went back to ready on its own; block it
+                    # until the take is saved, as for the panel's Discard.
+                    teleop.send_feedback_state(VRState.SAVING)
                 break
 
             await asyncio.sleep(max(0.0, deadline - time.perf_counter()))
@@ -3900,15 +3919,14 @@ def _run_session(
             # have no outcome field).
             save_as_failure = (
                 operator_discard
-                and mcap_mode
-                and getattr(cfg, "save_discards_as_failure", False)
+                and keep_discards
                 and captured_rows > 0
                 and capture_failure is None
             )
-            if save_as_failure:
-                # The discard left the headset idle; block its controls until
-                # the write completes, as a save does.
-                teleop.send_feedback_state(VRState.SAVING)
+            if operator_discard and keep_discards and not save_as_failure:
+                # The discard put the headset in SAVING, but there is nothing
+                # to keep: let it go back to ready, as a deleted discard does.
+                teleop.send_feedback_state(VRState.DATA_COLLECTION)
             if (
                 recording and not rerecord and capture_failure is None
             ) or save_as_failure:

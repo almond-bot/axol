@@ -34,6 +34,8 @@ def _run_take(
     tcp_available=True,
     policy="strict",
     held_since=None,
+    discard_by=None,
+    keep_discards=False,
 ):
     quality = {
         "status": "ready",
@@ -111,7 +113,7 @@ def _run_take(
         get_teleop_events=lambda: {
             "start_recording": not capture_started,
             TeleopEvents.TERMINATE_EPISODE: False,
-            TeleopEvents.RERECORD_EPISODE: False,
+            TeleopEvents.RERECORD_EPISODE: capture_started and discard_by == "headset",
         },
     )
     recorder = SimpleNamespace(
@@ -124,7 +126,8 @@ def _run_take(
         discard_episode=Mock(),
     )
     control = collect_data._QueueCollectControl(threading.Event())
-    control.poll_command = lambda: "s" if capture_started else None
+    end_command = {"panel": "r", "headset": None}.get(discard_by, "s")
+    control.poll_command = lambda: end_command if capture_started else None
     namespace = {
         **vars(collect_data),
         "np": np,
@@ -136,6 +139,7 @@ def _run_take(
         "cfg": SimpleNamespace(mantis_source="lighthouse", _lighthouse_quality=policy),
         "mantis_mode": True,
         "mcap_mode": False,
+        "keep_discards": keep_discards,
         "jelly_state": None,
         "teleop": teleop,
         "robot": robot,
@@ -349,3 +353,32 @@ def test_a_held_pose_is_restamped_only_under_the_standard_policy(policy):
         assert min(stamps) > held_since + 0.9
     else:
         assert set(stamps) == {held_since}
+
+
+@pytest.mark.parametrize("discard_by", ["panel", "headset"])
+@pytest.mark.parametrize("keep_discards", [False, True])
+def test_a_discard_that_may_be_kept_blocks_the_headset_at_once(
+    discard_by, keep_discards
+):
+    # With Save discarded takes on (MCAP), a discard is saved like a save, so
+    # the headset must go to SAVING at the press rather than look ready until
+    # the capture closes. The loop is shared, so this Mantis harness covers it.
+    observed: dict = {}
+    result, _control, _robot = _run_take(
+        fault_during="none",
+        observed=observed,
+        discard_by=discard_by,
+        keep_discards=keep_discards,
+    )
+    recording, rerecord, *_rest = result
+    assert recording and rerecord
+    states = [c.args[0] for c in observed["teleop"].send_feedback_state.call_args_list]
+    # What the headset was sent once the take had started.
+    states = states[states.index(VRState.RECORDING) + 1 :]
+    if keep_discards:
+        assert states == [VRState.SAVING]
+    elif discard_by == "panel":
+        assert states == [VRState.DATA_COLLECTION]
+    else:
+        # The headset left RECORDING on its own.
+        assert states == []
