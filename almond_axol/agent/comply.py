@@ -74,6 +74,8 @@ OVER_SHARE = 1.4
 OVER_N = 3.0
 # A push from the side that isn't part of the task (N).
 SIDE_N = 8.0
+# All the push on the gripper, whichever way, on top of what the move makes (N).
+WHOLE_N = 12.0
 # A moment on the gripper that isn't part of the task (Nm).
 SIDE_NM = 2.5
 # A joint torque no push on the gripper explains (Nm).
@@ -1135,7 +1137,7 @@ class Comply:
         if n is not None:
             free.append(n)
         if isinstance(self.motion.path, Swing):
-            return 0.0 if not self._turns else 0.0
+            return 0.0  # it gives way to all of them
         for a in free:
             a = held @ a
             size = float(np.linalg.norm(a))
@@ -1184,6 +1186,14 @@ class Comply:
             return "side", (
                 f"Something pushed the gripper sideways with {side:.0f} N, which "
                 "isn't part of the move."
+            )
+        # All of it together, the ways that give way too: those only go so far.
+        whole = float(np.linalg.norm(reading.force)) - sd
+        asked = math.hypot(0.0 if self._turns else self.force, self._press_n)
+        if self._lasting("whole", whole > asked * OVER_SHARE + WHOLE_N, now, GUARD_S):
+            return "side", (
+                f"Something pushed the gripper with {whole:.0f} N, more than the "
+                "move makes."
             )
         limit = -(1.0 if self._turns else SIDE_N) - sd
         if not isinstance(self.motion.path, Spiral) and self._lasting(
@@ -1331,7 +1341,8 @@ class Comply:
         path = self.motion.path
         if isinstance(path, Swing):
             return true
-        if side > 1.5 * TOUCH_N:
+        touching = self._touching or self._going_on or self.motion.gripped
+        if side > (1.5 if touching else 2.5) * TOUCH_N:
             return self._true_sum
         off = want - m
         free = [] if self._turns or isinstance(path, Spiral) else [t]
@@ -1538,6 +1549,8 @@ class JogArm:
         self.kp = joint_stiffness(arm)
         self._robot = getattr(getattr(controller, "_robot", None), "mode", None)
         self._allowed: float | None = None
+        self._last: np.ndarray | None = None
+        self._last_at = 0.0
 
     @property
     def on_robot(self) -> bool:
@@ -1584,7 +1597,15 @@ class JogArm:
             both = None if read is None else read()
         except Exception:  # noqa: BLE001 - no reading this tick
             return None
-        return None if both is None else both[0 if self.side == "left" else 1]
+        mine = None if both is None else both[0 if self.side == "left" else 1]
+        if mine is None or not self.on_robot:
+            return mine
+        # A motor that stopped reporting leaves the same numbers standing.
+        now = time.monotonic()
+        mine = np.array(mine, np.float64)
+        if self._last is None or not np.array_equal(mine, self._last, equal_nan=True):
+            self._last, self._last_at = mine, now
+        return mine if now - self._last_at <= STALE_S else None
 
     def opening(self) -> float | None:
         read = getattr(self.session, "measured_grip", None)

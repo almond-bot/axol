@@ -167,7 +167,9 @@ def test_a_swing_learns_the_way_and_the_hinge() -> None:
 def test_it_pushes_as_hard_as_asked_and_no_harder() -> None:
     lab = Lab(DESK, world=desk(0.03), seed=1)
     hardest = [0.0]
-    lab.forces.append(lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool"))))
+    lab.forces.append(
+        lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool")))
+    )
     r = lab.comply(Motion(Line(-Z, 0.08), force=6.0, until=[Until("force")]))
     assert r.ended == "force" and not r.trouble
     assert r.moved == pytest.approx(0.03, abs=0.004)
@@ -215,7 +217,9 @@ def test_going_back_ends_where_it_began() -> None:
 def test_resistance_that_ends_and_a_thing_that_is_stuck() -> None:
     def block(spec: Any, lab: Lab) -> None:
         body = spec.worldbody.add_body(name="block", pos=lab.p0 + X * 0.03)
-        body.add_joint(type=cases.SLIDE, axis=X, name="block", frictionloss=4.0, damping=2)
+        body.add_joint(
+            type=cases.SLIDE, axis=X, name="block", frictionloss=4.0, damping=2
+        )
         body.add_geom(type=BOX, size=(0.005, 0.03, 0.03), mass=0.2)
 
     lab = Lab(DESK, world=block, seed=5)
@@ -271,7 +275,9 @@ def test_nothing_raises_the_limits(monkeypatch: Any) -> None:
         assert comply.limits().force_n == want
     lab = Lab(DESK, world=desk(0.02), seed=8)
     hardest = [0.0]
-    lab.forces.append(lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool"))))
+    lab.forces.append(
+        lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool")))
+    )
     r = lab.comply(
         Motion(Line(-Z, 0.08), force=90.0, speed=1.0, until=[Until("force")]),
         most=Limits(force_n=8.0),
@@ -313,7 +319,9 @@ def test_the_control_loop_goes_limp_by_what_the_move_may_cause() -> None:
 def test_lost_readings_stop_it_without_a_push() -> None:
     lab = Lab(DESK, world=desk(0.02), seed=10)
     lab.at.append((lab.time + 2.4, lambda: setattr(lab, "readings", False)))
-    r = lab.comply(Motion(Line(-Z, 0.08), force=10.0, speed=0.01, until=[Until("force")]))
+    r = lab.comply(
+        Motion(Line(-Z, 0.08), force=10.0, speed=0.01, until=[Until("force")])
+    )
     assert r.ended == "lost" and r.trouble
     assert "readings stopped" in r.message
     lab = Lab(DESK, seed=10)
@@ -321,6 +329,25 @@ def test_lost_readings_stop_it_without_a_push() -> None:
     r = lab.comply(Motion(Line(-Z, 0.08)))
     assert r.ended == "lost" and r.moved == 0.0
     assert float(np.linalg.norm(lab.tip - lab.p0)) < 0.003
+
+
+def test_torques_that_stand_still_are_no_readings(monkeypatch: Any) -> None:
+    from almond_axol.servo import contact as servo_contact
+
+    lab = Lab(DESK)
+    arm = lab.arm()
+    arm._robot = "hardware"  # noqa: SLF001
+    clock = [10.0]
+    monkeypatch.setattr(comply, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    said = np.ones(7)
+    monkeypatch.setattr(servo_contact, "_residuals", lambda: (said, said))
+    assert arm.residual() is not None
+    clock[0] += 0.1
+    assert arm.residual() is not None
+    clock[0] += 0.1
+    assert arm.residual() is None
+    said[3] = 1.01
+    assert arm.residual() is not None
 
 
 def test_a_person_pushing_the_gripper_aside_stops_it() -> None:
@@ -332,9 +359,24 @@ def test_a_person_pushing_the_gripper_aside_stops_it() -> None:
             lab.push("tool", Y * 14.0)
 
     lab.forces.append(person)
-    r = lab.comply(Motion(Line(-Z, 0.15), speed=0.01, force=5.0, until=[Until("force")]))
+    r = lab.comply(
+        Motion(Line(-Z, 0.15), speed=0.01, force=5.0, until=[Until("force")])
+    )
     assert r.ended == "side" and r.backed
     assert "sideways" in r.message
+
+
+def test_a_hard_push_on_a_way_that_gives_way_stops_it_too() -> None:
+    for path, soft in ((Swing(X, 0.15), []), (Line(X, 0.15), [Soft(Y), Soft(Z)])):
+        lab = Lab(DESK, seed=11)
+        start = lab.time
+        lab.forces.append(
+            lambda lab, start=start: lab.push("tool", Y * 30.0)
+            if lab.time > start + 1.5
+            else None
+        )
+        r = lab.comply(Motion(path, speed=0.01, soft=soft, gripped=True))
+        assert r.ended == "side", r
 
 
 def test_a_person_pushing_along_the_way_stops_it() -> None:

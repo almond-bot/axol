@@ -516,6 +516,7 @@ class Feeler:
         tries: int,
     ) -> Outcome:
         steps: list[Result] = []
+        aimed = self.pose()[0]
         first = self.run(
             Motion(
                 Line(a, gap + depth), speed=0.015, force=max(press_n, SEARCH_N),
@@ -526,7 +527,8 @@ class Feeler:
         surface = self._touched("surface", a)
         if first.trouble or first.ended != "contact" or surface is None:
             return Outcome(False, "no_surface", first, steps)
-        start = surface.position
+        # The search is round where the part was aimed at.
+        start = aimed + a * float((surface.position - aimed) @ a)
         level = float(start @ a)
         in_hole = False
         result = first

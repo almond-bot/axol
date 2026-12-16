@@ -1217,9 +1217,9 @@ an edge), insert (a plug, a pin or a wire into an opening) and set_down. They \
 push no harder than you ask and stop when something happens. Get within a few \
 cm of the thing first, and take a handle with take_hold. Start with a light \
 force and raise it only when it ends with stuck. Read ended and why, then \
-look at the wrist image. A push can be told to about 2 N: a smaller one reads \
-as nothing. found in a result is where a touch was, as the arm's own joints: \
-for a fixture, find it once and keep it.
+look at the wrist image. A push is told from about 2 N sideways and 4 N along \
+the fingers: less reads as nothing. found in a result is where a touch was, \
+as the arm's own joints: for a fixture, find it once and keep it.
 """
 
 
