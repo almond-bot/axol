@@ -348,13 +348,18 @@ class SimSession(JogSession):
         out: list[float | None] = []
         for arm in ("left", "right"):
             touch = self.controller.move_may_touch(arm)
-            out.append(
+            limit = (
                 None
                 if touch is None
                 else CONTACT_NM * TOUCH_LIMP_FACTOR
                 if touch
                 else CONTACT_NM
             )
+            # As the robot's page: an arm in contact on purpose says how hard.
+            allowed = self.controller.contact_allowed(arm)
+            if limit is not None and allowed is not None:
+                limit = max(limit, allowed)
+            out.append(limit)
         return out[0], out[1]
 
     def _collision(self) -> None:

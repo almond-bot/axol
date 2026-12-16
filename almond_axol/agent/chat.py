@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
-from . import contact_tools, flow, servoing, sight, station_tools
+from . import both_arms, contact_tools, flow, servoing, sight, station_tools
 from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
@@ -176,6 +176,7 @@ MOVE_TOOLS = frozenset(
         "move_base",
         "do_steps",
         *contact_tools.TOOL_NAMES,
+        *both_arms.TOOL_NAMES,
         "teach_point",
         "find_station",
         "go_to_point",
@@ -439,7 +440,7 @@ markdown headings.
 """
 SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
     "- Every wrist image has guides.",
-    contact_tools.PROMPT + "- Every wrist image has guides.",
+    contact_tools.PROMPT + both_arms.PROMPT + "- Every wrist image has guides.",
     1,
 )
 
@@ -798,7 +799,11 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
     if name == "preview":
         what = str(args.get("action") or "move").replace("_", " ")
         return f"Planning a {what} without moving"
-    line = contact_tools.label(name, args) or _memory_label(name, args)
+    line = (
+        contact_tools.label(name, args)
+        or both_arms.label(name, args)
+        or _memory_label(name, args)
+    )
     if line is not None:
         return line
     return name.replace("_", " ").capitalize()
@@ -4227,6 +4232,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         move_joints,
         set_gripper,
         *contact_tools.chat_tools(chat, tool, schema, gripped),
+        *both_arms.chat_tools(chat, tool, schema),
         set_lift,
         go_to_rest,
         save_pose,

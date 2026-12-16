@@ -80,6 +80,10 @@ _TIPS_HZ = 15.0
 _HEADSET_STALE_S = 1.0
 
 
+def _higher(limit: float, allowed: float | None) -> float:
+    return limit if allowed is None else max(limit, allowed)
+
+
 @dataclass
 class PagePlanConfig:
     """How the Teleop page plans and jogs the arms."""
@@ -743,9 +747,13 @@ class TeleopArbiter:
         assert least is not None
         touch = [self.controller.move_may_touch(arm) for arm in ("left", "right")]
         if limit > least or not any(touch):
-            return limit, limit
-        left, right = (least * TOUCH_LIMP_FACTOR if t else least for t in touch)
-        return left, right
+            left, right = limit, limit
+        else:
+            left, right = (least * TOUCH_LIMP_FACTOR if t else least for t in touch)
+        # An arm working in contact on purpose (holding something between
+        # both grippers, agent/both_arms.py) may push as hard as it says.
+        allowed = self.controller.contact_allowed
+        return _higher(left, allowed("left")), _higher(right, allowed("right"))
 
     def request_limp(self, reason: str) -> None:
         """Stop the page's move and let the arms go limp, as after a

@@ -1347,9 +1347,12 @@ class JogController(TwoArmMoves):
 
     def _check_path(self, arm: str, trajectory: Any) -> None:
         """Refuse a move :attr:`path_check` doesn't let start."""
-        why = None if self.path_check is None else self.path_check(arm, trajectory)
-        if why:
-            raise JogError(why)
+        if self.path_check is None:
+            return
+        for side in SIDES if arm == "both" else (arm,):
+            why = self.path_check(side, trajectory)
+            if why:
+                raise JogError(why)
 
     def play_joints(
         self,
@@ -1361,7 +1364,8 @@ class JogController(TwoArmMoves):
         obstacles: Obstacles | None = None,
     ) -> dict[str, Any]:
         """Run ``arm`` along ``way``: legs of joint configurations (``(n, 7)``
-        radians each), straight from each configuration to the next and at
+        radians each; ``(n, 14)`` with ``arm`` ``"both"``: the left arm's
+        joints, then the right's, the two moving as one), straight from each configuration to the next and at
         rest at the end of each leg, the leg at its average speed in
         ``speeds`` (rad/s of the joint that moves most). The same ``way``
         gives the same commands every time, so friction and backlash leave
@@ -1372,14 +1376,15 @@ class JogController(TwoArmMoves):
         pass. ``touch``: the last leg may end on something (see
         :meth:`execute`).
         """
-        if arm not in SIDES:
+        if arm not in (*SIDES, "both"):
             raise JogError("Choose the left or right arm.")
         if not self._robot.has_arms:
             raise JogError("The arms are not connected.")
         planner = self._require_planner()
         kin = planner.kinematics
-        own = planner.indices(arm)
-        rows = [np.asarray(leg, dtype=np.float64).reshape(-1, ARM_DOF) for leg in way]
+        arms = list(SIDES) if arm == "both" else [arm]
+        own = [i for side in arms for i in planner.indices(side)]
+        rows = [np.asarray(leg, dtype=np.float64).reshape(-1, len(own)) for leg in way]
         pace = np.broadcast_to(np.asarray(speeds, dtype=np.float64), (len(rows),))
         if (
             not rows
@@ -1389,7 +1394,11 @@ class JogController(TwoArmMoves):
             raise JogError("A joint path needs seven angles and a speed for each leg.")
         low, high = np.asarray(kin.lower)[own], np.asarray(kin.upper)[own]
         if any(np.any(r < low - 1e-6) or np.any(r > high + 1e-6) for r in rows):
-            raise JogError(f"The {arm} arm's joints don't turn that far.")
+            raise JogError(
+                "The arms' joints don't turn that far."
+                if arm == "both"
+                else f"The {arm} arm's joints don't turn that far."
+            )
         q_now = np.asarray(self.current_q(), dtype=np.float64)
         legs, at = [], q_now
         for row, speed in zip(rows, pace, strict=True):
@@ -1409,11 +1418,13 @@ class JogController(TwoArmMoves):
         kin.set_gripper(*self._grip)
         if not kin.keeps_floors(q_now, trajectory):
             raise JogError(
-                f"That way takes the {arm} arm too close to the robot's body or "
+                "That way takes the arms too close to the robot's body or each other."
+                if arm == "both"
+                else f"That way takes the {arm} arm too close to the robot's body or "
                 "the other arm."
             )
         why = planner.path_problem(
-            trajectory, [arm], obstacles, lift_raised=lift, grip=self._grip
+            trajectory, arms, obstacles, lift_raised=lift, grip=self._grip
         )
         if why is not None:
             raise JogError(why)
