@@ -15,7 +15,7 @@ The full documentation is hosted at [docs.almond.bot](https://docs.almond.bot). 
 ## Requirements
 
 - **Linux**
-- **Python 3.12+** (the hosted installer bundles 3.13)
+- **Python 3.12+** (the hosted installer bundles 3.12, the Python [Joint Tracker](https://docs.almond.bot/advanced/joint-tracker) needs)
 - **(Optional) NVIDIA Jetson** (e.g. a ZED Box) — required for the GMSL-attached ZED cameras (data collection / policy inference).
 
 ## Installation

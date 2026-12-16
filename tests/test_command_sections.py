@@ -68,7 +68,12 @@ class DiagnosticsSectionsTest(unittest.TestCase):
         )
         self.assertEqual(
             by_section["calibration"],
-            {"tune.factory", "calibration.cameras", "reforge.setup", "reforge.calibrate"},
+            {
+                "tune.factory",
+                "calibration.cameras",
+                "reforge.setup",
+                "reforge.calibrate",
+            },
         )
         self.assertEqual(
             by_section["helper"],

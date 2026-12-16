@@ -41,7 +41,7 @@ curl https://axol.almond.bot/install -fsS | bash
 The command:
 
 - Installs [`uv`](https://docs.astral.sh/uv/) if it is missing.
-- Installs the latest release of the `axol` command line, with Python 3.13 included.
+- Installs the latest release of the `axol` command line, with Python 3.12 and [Joint Tracker](/advanced/joint-tracker) included.
 - Installs the camera streaming software, `adb` for the [Quest-over-USB](/guides/quest-over-usb) link, and Lighthouse tracking for [Mantis](/mantis/tracking) (see [`axol provision`](/cli/provision)). Steps that need the ZED SDK are skipped when it is not installed.
 - On a **ZED Box** (Duo or Mini), upgrades an outdated GMSL camera driver (see [`zed.driver`](/cli/zed-driver)). If it upgrades the driver, the computer **restarts** at the end of the install and your SSH session closes. Reconnect after a minute or two.
 - On a Jetson, tunes the system for real-time robot control (see [`jetson.setup`](/cli/jetson-setup)). The tuning is applied again at every boot.

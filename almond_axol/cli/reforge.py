@@ -384,8 +384,8 @@ def run(args: argparse.Namespace) -> None:
     if args.calibrate and not joint_tracker_installed():
         raise SystemExit(
             "Joint Tracker isn't installed in Axol, so teleop couldn't use the "
-            f"models. Nothing moved. Install it ({INSTALL_DOCS}), then run Joint "
-            "Tracker calibration again."
+            "models. Nothing moved. Press Update in the control panel to install "
+            f"it ({INSTALL_DOCS}), then run Joint Tracker calibration again."
         )
     run_user, home = run_account()
     interface_dir = Path(
@@ -409,7 +409,8 @@ def run(args: argparse.Namespace) -> None:
         raise SystemExit(rc)
     if not args.calibrate and not joint_tracker_installed():
         print(
-            f"Before you calibrate, install Joint Tracker in Axol: {INSTALL_DOCS}",
+            "Before you calibrate, press Update in the control panel to install "
+            f"Joint Tracker in Axol: {INSTALL_DOCS}",
             flush=True,
         )
     if args.calibrate:

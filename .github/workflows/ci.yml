@@ -28,9 +28,9 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - name: Install Python 3.13 and locked dependencies
+      - name: Install Python 3.12 and locked dependencies
         run: |
-          uv python install 3.13
+          uv python install 3.12
           uv sync --locked --extra sim --extra lerobot --dev
       - name: Lint and format check
         run: |
