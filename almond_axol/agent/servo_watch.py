@@ -11,7 +11,11 @@ leaves out what is within 5 cm of the arm as its own trace in the scene, more
 than the servo moves in a second.
 
 **Two zones.** The fingertips count as near the object from :data:`NEAR_M`
-above its top.
+above its top, while the servo takes them within :data:`REACH_M` of it. A
+servo that stops higher (a pick's, which ends where the fingertips begin to
+hide the object) never comes near: on a robot, the push the arm feels as it
+steers sideways and down over a few centimetres had reached 4.7 N there, over
+the light push that ends a servo near the object.
 
 - *Near it* they may touch. A light push along the approach at the fingertips
   ends the servo (:class:`~.feel.Feel`, with a baseline that moves along), and
@@ -46,6 +50,8 @@ _logger = logging.getLogger(__name__)
 # The fingertips may touch something from this far above the object's top (m).
 # The feel for a light push needs about 2 cm of travel for its baseline.
 NEAR_M = 0.06
+# ... while the servo's goal takes them this close to it (m) or closer.
+REACH_M = 0.025
 # The scene is checked this far ahead of the gripper (m) at least, and as far
 # as it gets in LOOKAHEAD_S when that is more, in this many steps: fewer than
 # the guard reads of a plan (LOOKAHEAD_S of it), so it reads all of them.
@@ -154,14 +160,18 @@ class ServoWatch(MoveGuard):
         seen = status.estimate
         if seen is not None and seen.found and seen.top is not None:
             self._top = np.asarray(seen.top, np.float64)
-        self.near = self._top is not None and self._height(tip) <= NEAR_M
+        goal = status.goal
+        point = None if goal is None else np.asarray(goal[0], np.float64)
+        self.near = (
+            self._top is not None
+            and self._height(tip) <= NEAR_M
+            and (point is None or self._height(point) <= REACH_M)
+        )
         self.watch.touch = self.near
         self._ahead_s = 0.0
-        goal = status.goal
-        if goal is None:
+        if point is None:
             self.watch.target = None
             return
-        point = np.asarray(goal[0], np.float64)
         self.watch.target = point
         low = self._top is not None and self._height(point) <= NEAR_M
         self.watch.target_m = (

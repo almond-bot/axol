@@ -762,3 +762,26 @@ def test_the_guard_looks_as_far_ahead_at_any_speed(speed: float) -> None:
         if poses:
             ahead.append(float(poses[-1][0] - q[0]))
     assert ahead[-1] == pytest.approx(AHEAD_M, rel=0.02)
+
+
+def test_a_servo_that_stops_high_above_the_object_feels_for_no_push() -> None:
+    """A pick's wrist servo ends where the fingertips begin to hide the
+    object, about 4 cm above it. On the robot the push the arm felt as it
+    steered there reached 4.7 N and stopped two picks of screws as touches.
+    Only a servo that takes the fingertips near the object feels for one."""
+    from almond_axol.agent.servo_watch import NEAR_M, REACH_M, ServoWatch
+
+    controller = SimpleNamespace(
+        rate=120.0, current_q=lambda: np.zeros(14), two_moves=False, planner=None
+    )
+    watch = ServoWatch(
+        SimpleNamespace(controller=controller), None, "right", UP,
+        top=np.array([0.4, -0.1, 0.3]), clock=lambda: 0.0,
+    )  # fmt: skip
+    tip = (np.array([0.4, -0.1, 0.3 + NEAR_M - 0.01]), np.eye(3))
+    high = (np.array([0.4, -0.1, 0.34]), np.eye(3))
+    watch._aim(SimpleNamespace(tip=tip, goal=high, estimate=None))  # noqa: SLF001
+    assert not watch.near and not watch.watch.touch
+    low = (np.array([0.4, -0.1, 0.3 + REACH_M - 0.005]), np.eye(3))
+    watch._aim(SimpleNamespace(tip=tip, goal=low, estimate=None))  # noqa: SLF001
+    assert watch.near and watch.watch.touch

@@ -74,6 +74,12 @@ SERVO_LEAN_DEG = 5.0
 # comes down only while the gripper is within FUNNEL_M of it across.
 CENTRED_M = 0.003
 FUNNEL_M = 0.008
+# A wrist camera's pick servo goes at the page jog's full speed (m/s) with
+# this gain (1/s): it stops well above the object, and the arm's own model
+# places the gripper between looks. Against a 0.1 s late arm and a look every
+# 0.33 s, a 5 cm way down took 3.9 s at 4 cm/s and 1.5/s, 2.7 s at these.
+WRIST_SPEED_M_S = 0.06
+WRIST_GAIN = 2.5
 # How far above an object's top the fingertips begin to hide it from the wrist
 # camera (m). There the servo ends and the touch-down goes on.
 HIDES_M = 0.04

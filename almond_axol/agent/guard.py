@@ -617,9 +617,15 @@ class MoveGuard:
                     found = found[capsule_gaps(found, here_a, here_b, here_r) > ghost]
                     if not len(found):
                         continue
-                    gap = float(
-                        capsule_gaps(found, a[which], b[which], radius[which]).min()
-                        - points.radius
+                    gaps = capsule_gaps(found, a[which], b[which], radius[which])
+                    gap = float(gaps.min() - points.radius)
+                    # Where it is, to tell the arm's own trace from a thing.
+                    _logger.info(
+                        "agent guard: scene point at %s cm (torso) is %.1f cm "
+                        "from the %s arm's path",
+                        np.round(found[int(np.argmin(gaps))] * 100.0, 1).tolist(),
+                        gap * 100.0,
+                        side,
                     )
                     return self._blocked(side, max(0.0, gap))
         return None

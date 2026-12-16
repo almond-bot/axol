@@ -456,6 +456,12 @@ class ServoRunner:
             None if result.perception_ms is None else round(result.perception_ms),
             result.message,
         )
+        if not result.ok:
+            # How far off it was as it went, to tell a stall from a wobble.
+            _logger.info(
+                "servo: (s, mm off, degrees off, mm moved): %s",
+                result.extra.get("trace"),
+            )
         return result
 
 

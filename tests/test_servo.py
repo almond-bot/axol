@@ -631,3 +631,85 @@ def test_noise_free_target_heights_match() -> None:
     top = camera.box_top(RED)
     table = camera.box_top(4)
     assert math.isclose(top[2] - table[2], 0.08, abs_tol=1e-6)
+
+
+# -- small targets: wobbling estimates, a stall that isn't one ----------------------
+
+
+class _Scripted:
+    """A tracker that answers each frame with the next of ``estimates``,
+    one look every ``period`` seconds of the fake clock."""
+
+    def __init__(self, clock: FakeClock, estimates, period: float = 0.33) -> None:
+        self.clock = clock
+        self.estimates = list(estimates)
+        self.period = period
+        self.busy = False
+        self.error = None
+        self._due: float | None = None
+        self._n = 0
+
+    def begin(self, packet, prompt, axis=None) -> None:
+        self._due = self.clock.t + self.period
+
+    def push(self, packet) -> None:
+        self._due = self.clock.t + self.period
+        self.busy = True
+
+    def poll(self):
+        if self._due is None or self.clock.t < self._due:
+            return None
+        self._due = None
+        self.busy = False
+        est = self.estimates[min(self._n, len(self.estimates) - 1)]
+        self._n += 1
+        return est
+
+
+class _Frames:
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+
+    def latest(self) -> FramePacket:
+        return FramePacket(key=(0, int(self.clock.t / 0.033)))
+
+
+def _screw(top, angle_deg: float, seq: int) -> TargetEstimate:
+    a = math.radians(angle_deg)
+    return TargetEstimate(
+        seq=seq, t=0.0, found=True, confidence=0.9, area_px=400,
+        top=[float(v) for v in top], grasp_axis=[math.cos(a), math.sin(a), 0.0],
+        width_m=0.006, length_m=0.012,
+    )  # fmt: skip
+
+
+def test_a_wobbling_small_target_is_not_taken_for_a_stall() -> None:
+    # A screw 6 by 12 mm seen from 10 cm: the middle of its mask moves a few
+    # millimetres from one look to the next, and its grasp axis turns a few
+    # degrees. The gripper keeps going after it: nothing holds it back.
+    clock = FakeClock()
+    top = np.array([0.4, -0.1, 0.3])
+    looks = [
+        _screw(top + [0.0, 0.004 * (-1) ** k, 0.0], 2.5 * (-1) ** k, k)
+        for k in range(400)
+    ]
+    tracker = _Scripted(clock, looks)
+    arm = PointArm(top + UP * 0.05)
+    target = ServoTarget(approach=UP, pose=(top + UP * 0.05, DOWN))
+    config = ServoConfig(aligned_m=0.003, timeout_s=12.0)
+    servo = Servo(arm, tracker, _Frames(clock), Prompt(point=(1.0, 1.0)), target,
+                  config=config, clock=clock)  # fmt: skip
+    result = _run(servo, arm, clock)
+    assert result.outcome != "blocked", result.message
+
+
+def test_an_arm_held_short_of_the_goal_is_still_blocked() -> None:
+    clock = FakeClock()
+    top = np.array([0.4, -0.1, 0.3])
+    tracker = _Scripted(clock, [_screw(top, 0.0, k) for k in range(400)])
+    arm = PointArm(top + UP * 0.05 + [0.02, 0.0, 0.0], moves=False)
+    target = ServoTarget(approach=UP, pose=(top + UP * 0.05, DOWN))
+    servo = Servo(arm, tracker, _Frames(clock), Prompt(point=(1.0, 1.0)), target,
+                  clock=clock)  # fmt: skip
+    result = _run(servo, arm, clock)
+    assert result.outcome == "blocked"

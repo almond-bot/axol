@@ -50,7 +50,8 @@ It ends with one :class:`ServoResult`:
                 ``lost_max_s`` (or no estimate at all within
                 ``first_estimate_s``), or the target moved more than
                 ``max_shift_m`` from where it was first seen.
-``blocked``     The gripper stopped getting closer for ``stall_s``.
+``blocked``     The gripper went nowhere for ``stall_s`` though it was
+                asked to (``stall_m``, ``stall_rad``, :data:`STALL_ASKED`).
 ``guard``       A guard stopped it (the arm refused the command, contact
                 while lining up, a plugged-in guard).
 ``timeout``     Not lined up within ``timeout_s``.
@@ -80,6 +81,13 @@ from .types import FramePacket, Pose, Prompt, TargetEstimate
 
 Until = Literal["aligned", "contact", "follow"]
 OK_OUTCOMES = ("done", "contact")
+# A stall: the gripper moved less than ``stall_m`` (and turned less than
+# ``stall_rad``) for ``stall_s`` while it was asked to go this many times
+# ``stall_m``. A turn counts as the gripper's way at this lever (m).
+STALL_ASKED = 3.0
+STALL_LEVER_M = 0.05
+# How often the servo notes how far off it is, for its log (s).
+TRACE_S = 0.25
 
 
 @dataclass(frozen=True)
@@ -118,6 +126,12 @@ class ServoConfig:
     press_m: float = 0.04
     stall_s: float = 3.0
     stall_m: float = 0.002
+    stall_rad: float = math.radians(1.0)
+    """Progress also counts as the gripper turning this much closer (rad)."""
+    turn_deadband_rad: float = math.radians(2.0)
+    """A grasp axis seen turned less than this from the one followed is noise
+    (a small or round target's axis wobbles from look to look): the goal
+    stays as it is."""
 
 
 class ArmPort(Protocol):
@@ -311,8 +325,15 @@ class Servo:
         self._seg_ms: list[float] = []
         self._first_found: float | None = None
         self._last_found: float | None = None
-        self._best_error = math.inf
-        self._best_at: float | None = None
+        # Where the gripper was when it last moved, since when, and how far
+        # it was asked to move since (m).
+        self._still_tip: Pose | None = None
+        self._still_since = 0.0
+        self._asked = 0.0
+        # (s, mm off, degrees off, mm the gripper moved) every TRACE_S.
+        self._trace: list[tuple[float, float, float, float]] = []
+        self._traced_at = -math.inf
+        self._traced_tip: np.ndarray | None = None
         self._error: tuple[float, float] | None = None
         self._goal_moved = -math.inf
 
@@ -392,17 +413,17 @@ class Servo:
         step = alpha * (moved - self._shift)
         self._shift = self._shift + step
         if float(np.linalg.norm(step)) > cfg.stall_m:
-            self._best_error = math.inf  # the goal moved: progress counts afresh
             self._goal_moved = now
         grasp = est.array("grasp_axis")
         long_now = est.width_m > 0 and est.length_m / est.width_m >= cfg.min_elongation
         long_ref = ref.width_m > 0 and ref.length_m / ref.width_m >= cfg.min_elongation
         if grasp is not None and self._ref_grasp is not None and long_now and long_ref:
             turn = turn_about(a, self._ref_grasp, grasp)
-            step_turn = alpha * (turn - self._turn)
-            self._turn = self._turn + step_turn
-            if abs(step_turn) > math.radians(1.0):
-                self._goal_moved = now
+            if abs(turn - self._turn) >= cfg.turn_deadband_rad:
+                step_turn = alpha * (turn - self._turn)
+                self._turn = self._turn + step_turn
+                if abs(step_turn) > math.radians(1.0):
+                    self._goal_moved = now
         shift = float(np.linalg.norm(moved))
         if shift > cfg.max_shift_m:
             return self._end(
@@ -506,7 +527,7 @@ class Servo:
         if unseen > min(cfg.lost_s, max(cfg.blind_s, 2.0 * self._cycle)):
             # Not on blind: wait for the next look.
             self._hold()
-            self._best_at = now
+            self._still_tip = None
             self._aligned_since = None
             return None
         # The command.
@@ -515,6 +536,7 @@ class Servo:
         ang_err = float(np.linalg.norm(turn))
         self._error = (err_m or 0.0, ang_err)
         aligned = (err_m or 0.0) <= cfg.aligned_m and ang_err <= cfg.aligned_rad
+        self._note(now, elapsed, err_m or 0.0, ang_err, tip)
         if aligned:
             if self._aligned_since is None:
                 self._aligned_since = now
@@ -542,24 +564,16 @@ class Servo:
                 self._pressed = min(cfg.press_m, self._pressed + cfg.creep_mps * dt)
                 goal = self.goal()
                 assert goal is not None
-        # No progress for a while: something holds the arm back.
-        if err_m is not None:
-            if err_m < self._best_error - cfg.stall_m:
-                self._best_error = err_m
-                self._best_at = now
-            elif (
-                self._best_at is not None
-                and now - self._best_at > cfg.stall_s
-                and not aligned
-                and self._phase == "align"
-                and self.until != "follow"
-            ):
-                return self._end(
-                    "blocked",
-                    "The gripper stopped getting closer: something holds the arm "
-                    "back (a joint limit, the robot's body or the other arm).",
-                    halt=True,
-                )
+        # Asked to move and not moving: something holds the arm back. A goal
+        # that wobbles from look to look (a small target's middle) keeps the
+        # gripper moving after it, so that is no stall: the time limit ends
+        # a servo that never settles.
+        if self._phase == "align" and self.until != "follow":
+            stuck = self._stuck(tip, now, aligned)
+            if stuck is not None:
+                return stuck
+        else:
+            self._still_tip = None
         linear = _clamp(
             cfg.k_lin * (goal[0] - np.asarray(tip[0], np.float64)), cfg.max_lin
         )
@@ -571,10 +585,58 @@ class Servo:
         if self.target.funnel_m is not None:
             linear = self._funnelled(linear, goal, tip)
         angular = _clamp(cfg.k_ang * turn, cfg.max_ang)
+        self._asked += (
+            float(np.linalg.norm(linear))
+            + STALL_LEVER_M * float(np.linalg.norm(angular))
+        ) * dt
         try:
             self.arm.drive(linear, angular)
         except ArmBlocked as exc:
             return self._end("guard", str(exc), halt=True)
+        return None
+
+    def _note(
+        self, now: float, elapsed: float, err_m: float, ang: float, tip: Pose
+    ) -> None:
+        if now - self._traced_at < TRACE_S:
+            return
+        p = np.asarray(tip[0], np.float64)
+        went = 0.0 if self._traced_tip is None else np.linalg.norm(p - self._traced_tip)
+        self._traced_at, self._traced_tip = now, p
+        self._trace.append(
+            (
+                round(elapsed, 2),
+                round(err_m * 1000.0, 1),
+                round(math.degrees(ang), 1),
+                round(float(went) * 1000.0, 1),
+            )
+        )
+
+    def _stuck(self, tip: Pose, now: float, aligned: bool) -> ServoResult | None:
+        """``blocked`` when the gripper has gone nowhere for ``stall_s``
+        though it was asked to (:data:`STALL_ASKED`), else None."""
+        cfg = self.config
+        p, R = np.asarray(tip[0], np.float64), np.asarray(tip[1], np.float64)
+        if self._still_tip is None:
+            self._still_tip, self._still_since, self._asked = (p, R), now, 0.0
+            return None
+        was_p, was_R = self._still_tip
+        moved = float(np.linalg.norm(p - was_p))
+        turned = float(np.linalg.norm(rotvec(R @ was_R.T)))
+        if moved > cfg.stall_m or turned > cfg.stall_rad:
+            self._still_tip, self._still_since, self._asked = (p, R), now, 0.0
+            return None
+        if (
+            now - self._still_since > cfg.stall_s
+            and self._asked > STALL_ASKED * cfg.stall_m
+            and not aligned
+        ):
+            return self._end(
+                "blocked",
+                "The gripper stopped moving: something holds the arm back (a "
+                "joint limit, the robot's body or the other arm).",
+                halt=True,
+            )
         return None
 
     def _funnelled(self, linear: np.ndarray, goal: Pose, tip: Pose) -> np.ndarray:
@@ -647,4 +709,5 @@ class Servo:
             backend=info.get("backend"),
             goal=self.goal(),
             target=self._last_estimate,
+            extra={"trace": list(self._trace)},
         )

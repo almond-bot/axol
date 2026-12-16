@@ -31,7 +31,7 @@ target, and run to the end. :meth:`RobotTools.interrupt` stops what runs.
 Moves between surfaces (lining up, lifting, backing off) keep
 :data:`TRANSIT_MARGIN_M` from the scene, near the target too; only the
 last few centimetres of a pick or place may touch (``touch``), slowly
-(:data:`APPROACH_SPEED`).
+(:data:`APPROACH_TIP_M_S`).
 
 **Going in.** How far the surface under an object is comes from the wrist
 camera's own depth, measured from the fingertips along the way they go
@@ -224,9 +224,13 @@ LIFT_TIMEOUT_S = 60.0
 # hand), so the hand doesn't skim a table on its way.
 TRANSIT_MARGIN_M = 0.04
 TRANSIT_TARGET_M = (0.03, 0.06)
-# The last few centimetres to an object (going in, putting down) run at
-# this share of the planned speed, so a contact is felt before the arm
-# pushes far.
+# The last few centimetres to an object (going in, putting down) go with
+# the fingertips at most this fast (m/s), so a contact is felt before the
+# arm pushes far: what 0.3 of the planned speed was on a long move. A short
+# move is planned slow already (a second at least), and a share of its speed
+# had the last 1.2 cm of a pick take 4.4 s. When a move's speed can't be
+# read, it runs at APPROACH_SPEED of the planned speed.
+APPROACH_TIP_M_S = 0.035
 APPROACH_SPEED = 0.3
 # Rising a few millimetres from a surface: the planned speed is per joint and
 # already low over so short a way. Below 1, so it counts as a move that may
@@ -1284,7 +1288,7 @@ class RobotTools:
         feel_after: feel.Feel | None = None,
         feel_force: float | None = None,
         tip_speed: float | None = None,
-        share: float = APPROACH_SPEED,
+        share: float = 1.0,
     ) -> dict[str, Any]:
         """Plan ``arm``'s gripper to a torso-frame pose and run the move to
         the end, guarded (see the module docs). ``reach`` lets the lift and
@@ -1295,7 +1299,8 @@ class RobotTools:
         the surface a move that may touch goes to; a light push along it
         ends the move (:class:`~.feel.Feel`), ``feel_after`` the descent it
         goes on from. ``tip_speed``: how fast (m/s) the fingertips of a move
-        that may touch go at most, within ``share`` of the planned speed. With ``grip`` the jaws open on the
+        that may touch go at most (default :data:`APPROACH_TIP_M_S`), within
+        ``share`` of the planned speed. With ``grip`` the jaws open on the
         way, or only there when there is no room here, and never wider than
         is clear at either."""
         session = self._session()
@@ -1381,7 +1386,7 @@ class RobotTools:
         feel_after: feel.Feel | None = None,
         feel_force: float | None = None,
         tip_speed: float | None = None,
-        share: float = APPROACH_SPEED,
+        share: float = 1.0,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Plan and run one move under its guard. Raises :class:`_Guarded`
         when the guard stops it."""
@@ -1465,11 +1470,12 @@ class RobotTools:
                     )
                     if started is None:
                         if touch:
-                            speed = share
-                            if tip_speed is not None:
-                                speed = self._share_for(
-                                    session, arm, int(reached["id"]), tip_speed, share
-                                )
+                            speed = self._share_for(
+                                session, arm, int(reached["id"]),
+                                APPROACH_TIP_M_S if tip_speed is None else tip_speed,
+                                share,
+                                unread=None if tip_speed is not None else APPROACH_SPEED,
+                            )  # fmt: skip
                             session.execute(int(reached["id"]), speed=speed)
                         else:
                             session.execute(int(reached["id"]))
@@ -1494,13 +1500,21 @@ class RobotTools:
 
     @staticmethod
     def _share_for(
-        session: Any, arm: str, plan_id: int, tip_speed: float, most: float
+        session: Any,
+        arm: str,
+        plan_id: int,
+        tip_speed: float,
+        most: float,
+        *,
+        unread: float | None = None,
     ) -> float:
         """The share of the planned speed at which plan ``plan_id``'s
-        fingertips go at most ``tip_speed`` (m/s), and never over ``most``."""
+        fingertips go at most ``tip_speed`` (m/s), and never over ``most``.
+        ``unread``: the share when the plan's speed can't be read (default:
+        half of :data:`APPROACH_SPEED`)."""
         controller = getattr(session, "controller", None)
         kin = getattr(getattr(controller, "planner", None), "kinematics", None)
-        half = min(most, APPROACH_SPEED) / 2.0
+        half = min(most, APPROACH_SPEED) / 2.0 if unread is None else min(most, unread)
         try:
             path = controller.planned_trajectory(plan_id)
             rate = float(controller.rate)
@@ -3403,7 +3417,13 @@ class RobotTools:
         pick then goes in as planned); raises :class:`ServoStopped` when the
         servo ends short."""
         from ..servo.control import ServoTarget  # noqa: PLC0415
-        from .servoing import CENTRED_M, FUNNEL_M, HIDES_M  # noqa: PLC0415
+        from .servoing import (  # noqa: PLC0415
+            CENTRED_M,
+            FUNNEL_M,
+            HIDES_M,
+            WRIST_GAIN,
+            WRIST_SPEED_M_S,
+        )
 
         if self._servo_ready() is not None:
             return None, chosen
@@ -3433,7 +3453,11 @@ class RobotTools:
             pose=(above, np.column_stack(quat_axes(grasp.grasp[1]))),
             funnel_m=FUNNEL_M if wrist else None,
         )
-        limits = {"aligned_m": CENTRED_M} if wrist else {}
+        limits = (
+            {"aligned_m": CENTRED_M, "k_lin": WRIST_GAIN, "max_lin": WRIST_SPEED_M_S}
+            if wrist
+            else {}
+        )
         result = self._run_servo(
             session, arm, camera, prompt, target, top=point, **limits
         )
