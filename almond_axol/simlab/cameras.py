@@ -26,10 +26,11 @@ import multiprocessing as mp
 import os
 import time
 from dataclasses import dataclass
-from multiprocessing import shared_memory
 from typing import Any
 
 import numpy as np
+
+from ..utils.shm import open_shared_memory
 
 _logger = logging.getLogger(__name__)
 
@@ -104,9 +105,7 @@ class Masks:
         for slot, (h, w) in self.sizes.items():
             self._offsets[slot] = at
             at += TIMES_KEPT * 16 + MASKS_KEPT * h * w * 2
-        self._shm = shared_memory.SharedMemory(
-            name=name, create=create, size=at, track=create
-        )
+        self._shm = open_shared_memory(name=name, create=create, size=at, track=create)
         self._own = create
         self.name = self._shm.name
         self._frame = dict.fromkeys(self.sizes, -1)
@@ -170,7 +169,7 @@ class StateBlock:
     HEAD = 5 + len(CAMERAS)
 
     def __init__(self, size: int, name: str | None = None) -> None:
-        self._shm = shared_memory.SharedMemory(
+        self._shm = open_shared_memory(
             name=name, create=name is None, size=(size + self.HEAD) * 8,
             track=name is None,
         )  # fmt: skip
@@ -492,7 +491,7 @@ class _Attached:
         writer.slot = slot
         writer.width, writer.height = cam.width, cam.height
         writer._slot_size = frames._sdm_slot_bytes(cam.width, cam.height)  # noqa: SLF001
-        writer._shm = shared_memory.SharedMemory(name=name, track=False)  # noqa: SLF001
+        writer._shm = open_shared_memory(name=name, track=False)  # noqa: SLF001
         writer._seq = 0  # noqa: SLF001
         self._writer = writer
 

@@ -38,6 +38,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ..utils.shm import open_shared_memory
+
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
@@ -262,7 +264,7 @@ class DepthMapReader:
     """Worker side: reads the newest map from a :class:`DepthMapWriter` block."""
 
     def __init__(self, meta: dict[str, Any]) -> None:
-        self._shm: shared_memory.SharedMemory | None = shared_memory.SharedMemory(
+        self._shm: shared_memory.SharedMemory | None = open_shared_memory(
             name=str(meta["shm_name"]), track=False
         )
         magic, version, width, height, *_ = _SDM_HEADER.unpack_from(self._shm.buf, 0)

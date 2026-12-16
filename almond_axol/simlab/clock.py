@@ -19,10 +19,11 @@ from __future__ import annotations
 import contextlib
 import importlib
 import time
-from multiprocessing import shared_memory
 from typing import Any
 
 import numpy as np
+
+from ..utils.shm import open_shared_memory
 
 _monotonic, _sleep = time.monotonic, time.sleep
 wall = _monotonic
@@ -36,7 +37,7 @@ class SimClock:
     """The time, shared by the simulator's processes. One of them moves it."""
 
     def __init__(self, name: str | None = None) -> None:
-        self._shm = shared_memory.SharedMemory(
+        self._shm = open_shared_memory(
             name=name, create=name is None, size=40, track=name is None
         )
         self._own = name is None
