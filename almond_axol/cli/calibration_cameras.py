@@ -42,7 +42,7 @@ from typing import Any
 
 from ..camera_calibration.board import BoardConfig
 from ..camera_calibration.checks import ProcedureLimits
-from ..camera_calibration.robot import RECORD_RESOLUTION, RECORD_RESOLUTIONS
+from ..camera_calibration.robot import RECORD_RESOLUTION, RecordResolution
 from ..camera_calibration.file import DEFAULT_PATH, REPORTS_DIR, VALID_DAYS
 from ..camera_calibration.session import CaptureRules, SessionOptions
 from ..camera_calibration.solve import Limits
@@ -104,7 +104,7 @@ class CameraCalibrationCmdConfig:
     kd: float = 0.5
     """Gravity compensation damping (Nm·s/rad)."""
     fps: int = 30
-    record_resolution: str = RECORD_RESOLUTION
+    record_resolution: RecordResolution = RECORD_RESOLUTION
     """Image size the run records at: HD1200 (the full image), HD1080 or SVGA.
     Episodes' own recording resolution doesn't change it."""
     log_level: LogLevel = "INFO"
@@ -276,11 +276,6 @@ def _run_procedure(cfg: CameraCalibrationCmdConfig) -> None:
     from ..camera_calibration.procedure import report
     from ..camera_calibration.robot import StopRun, run_robot_session
 
-    if cfg.record_resolution not in RECORD_RESOLUTIONS:
-        raise SystemExit(
-            f"{cfg.record_resolution} isn't a recording resolution. Use one of "
-            f"{', '.join(RECORD_RESOLUTIONS)}."
-        )
     if not cfg.board.id:
         raise SystemExit(
             "Give the board's ID with --board.id (the ID printed on it, or one "

@@ -581,13 +581,14 @@ class StereoWristTest(unittest.TestCase):
         from almond_axol.camera_calibration.robot import RECORD_RESOLUTIONS
         from almond_axol.cli.calibration_cameras import CameraCalibrationCmdConfig
         from almond_axol.cli.config import parse
-        from almond_axol.serve.commands import COMMANDS, build_argv
+        from almond_axol.serve.commands import build_argv, get_schema
 
-        fields = COMMANDS["calibration.cameras"].form_fields
-        assert fields is not None
-        self.assertEqual(
-            tuple(fields["record_resolution"]["options"]), RECORD_RESOLUTIONS
-        )
+        # A dropdown, not a text box.
+        nodes = {n["key"]: n for n in get_schema("calibration.cameras").nodes}
+        field = nodes["record_resolution"]
+        self.assertEqual(field["type"], "select")
+        self.assertEqual(tuple(field["options"]), RECORD_RESOLUTIONS)
+        self.assertEqual(field["default"], "HD1200")
         for chosen, size in (("HD1080", (1920, 1080)), ("SVGA", (960, 600))):
             argv = build_argv(
                 "calibration.cameras", {"board.id": "CB-1", "record_resolution": chosen}

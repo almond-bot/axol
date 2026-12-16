@@ -56,7 +56,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal, get_args
 
 import numpy as np
 
@@ -81,8 +81,9 @@ _SIDES = ("left", "right")
 # a camera sits doesn't depend on it, and at SVGA the head camera stops
 # reading the board's 22 mm markers past about 60 cm (it is held 40 to 80 cm
 # away, and the table is about that far).
-RECORD_RESOLUTIONS = ("HD1200", "HD1080", "SVGA")
-RECORD_RESOLUTION = RECORD_RESOLUTIONS[0]
+RecordResolution = Literal["HD1200", "HD1080", "SVGA"]
+RECORD_RESOLUTIONS = get_args(RecordResolution)
+RECORD_RESOLUTION: RecordResolution = "HD1200"
 # How far the board's size measured by the head camera's two eyes may be from
 # its settings. A board of another size puts the board, and the table under
 # it, at the wrong distance, so the arms would aim at the wrong place.
