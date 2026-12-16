@@ -255,7 +255,8 @@ describe("AgentPanel", () => {
     await act(async () =>
       box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
     )
-    expect(fake.sent).toEqual([{ type: "send", text: "Pick up the glasses" }])
+    // Opening the chat said so first: the robot loads its vision model then.
+    expect(fake.sent).toEqual([{ type: "open" }, { type: "send", text: "Pick up the glasses" }])
 
     await act(async () =>
       fake.onState?.({

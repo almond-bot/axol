@@ -3634,8 +3634,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
     from ..agent.robot import RobotTools
     from ..servo.runner import ServoRunner
 
-    # Visual servoing for the agent: its tracker process (SAM 3)
-    # starts at the first survey or servo, never with Teleop.
+    # Visual servoing for the agent: its tracker process (SAM 3) starts when
+    # the chat opens or gets a message, never with Teleop.
     servo_runner = ServoRunner(scene_hub)
     agent_chat = AgentChat(
         RobotTools(
@@ -3653,6 +3653,11 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         "commit": updater.commit,
         "robot_model": robot_model(),
     }
+
+    # A note about a tool that failed holds only for the software it failed on.
+    agent_chat.memory.version = lambda: (
+        f"{updater.version} ({str(updater.commit or '?')[:8]})"
+    )
 
     @app.get("/api/agent/status")
     async def agent_status() -> dict[str, Any]:
@@ -3842,7 +3847,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
     @app.websocket("/api/agent/ws")
     async def agent_ws(ws: WebSocket) -> None:
         """The agent's conversation out, the operator's messages in
-        (``{"type": "send", "text"}``, ``"stop"``, ``"reset"``)."""
+        (``{"type": "send", "text"}``, ``"stop"``, ``"reset"``, and ``"open"``
+        when the operator opens the chat window)."""
         await ws.accept()
         queue = agent_chat.subscribe()
 

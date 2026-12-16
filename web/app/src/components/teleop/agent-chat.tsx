@@ -499,6 +499,11 @@ function ChatWindow({
     if (el) el.scrollTop = el.scrollHeight
   }, [count, last])
 
+  // The robot loads its vision model while the operator types.
+  useEffect(() => {
+    if (state.connected) socket.current?.send({ type: "open" })
+  }, [state.connected, socket])
+
   const send = () => {
     const message = text.trim()
     if (!message || state.busy) return
