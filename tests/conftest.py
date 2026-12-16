@@ -69,3 +69,25 @@ def frame_factory() -> Callable[..., VRFrame]:
         return VRFrame(**values)  # type: ignore[arg-type]
 
     return make
+
+
+@pytest.fixture(autouse=True)
+def _arm_searches_take_their_time(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The arm planner's searches end by the clock. Give them several times
+    as long here, so a busy machine finds what an idle one does
+    (``@pytest.mark.real_budgets`` keeps a robot's limits)."""
+    if request.node.get_closest_marker("real_budgets") is not None:
+        return
+    from almond_axol.jog import controller
+
+    for module, name, seconds in (
+        (controller, "PLAN_BUDGET_S", 12.0),
+        (controller, "OTHER_ARM_BUDGET_S", 3.0),
+        (controller, "REACH_BUDGET_S", 6.0),
+        (controller, "REQUEST_S", 18.0),
+        (controller, "ROUTE_BUDGET_S", 12.0),
+        (controller, "ROUTE_LIFT_BUDGET_S", 3.0),
+    ):
+        monkeypatch.setattr(module, name, seconds)

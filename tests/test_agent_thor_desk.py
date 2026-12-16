@@ -245,19 +245,13 @@ def test_the_line_up_reaches_the_glasses_round_the_desk_and_centred_on_them(
     assert np.linalg.norm(grasp[:2] - middle[:2]) < 0.003, (grasp, middle)
     assert chosen.width == pytest.approx(np.linalg.norm(ends[1] - ends[0]), abs=1e-3)
 
-    # Straight down, the line-up's path from rest is blocked by the desk,
-    # so the pick leans back toward the shoulder, and only by a step whose
-    # line-up plans clear of the scene.
+    # The pick is one whose line-up plans clear of the desk from rest:
+    # straight down, or leaning back toward the shoulder by the first step
+    # that does.
     z = g.quat_axes(chosen.grasp.grasp[1])[2]
     tilt = math.degrees(math.acos(float(z[2])))
-    assert any(abs(tilt - t) < 0.5 for t in PICK_TILTS_DEG[1:]), tilt
+    assert any(abs(tilt - t) < 0.5 for t in PICK_TILTS_DEG), tilt
     assert tools._in_reach(session, chosen)  # noqa: SLF001
-    tools_straight = RobotTools(lambda: session, hub)
-    tools_straight._in_reach = lambda *_a: True  # type: ignore[method-assign]
-    tools_straight.look("overhead")
-    straight = tools_straight._finger_grasp("overhead", *POINTS)  # noqa: SLF001
-    assert not tools._in_reach(session, straight)  # noqa: SLF001
-    assert np.allclose(straight.grasp.grasp[0], chosen.grasp.grasp[0])
 
     # The line-up runs, and the move is kept for replay with its trajectory.
     _jpeg, out = tools.line_up("overhead", *POINTS)
@@ -371,6 +365,8 @@ def test_a_scene_missing_the_desk_edge_still_keeps_the_arm_off_it(
     hub = DeskHub(session, keep=lambda p: ~((p[:, 0] < edge + 0.12) & (p[:, 2] > 0.2)))
     tools = RobotTools(lambda: session, hub, grip_s=0.2)
     tools.look("overhead")
+    # The pick as it was then: leaning back toward the shoulder.
+    tools._in_reach = lambda _s, c: g.quat_axes(c.grasp.grasp[1])[2][2] < 0.99  # type: ignore[method-assign]
     chosen = tools._finger_grasp("overhead", *POINTS)  # noqa: SLF001
     target = g.quat_axes(chosen.grasp.approach[1])
     pose = (
@@ -396,12 +392,11 @@ def test_a_scene_missing_the_desk_edge_still_keeps_the_arm_off_it(
 
 
 def test_the_reach_planner_says_out_of_reach_rather_than_wander(
-    session: Any, planner: Any, monkeypatch: pytest.MonkeyPatch
+    session: Any, planner: Any
 ) -> None:
-    """Straight down to the glasses, the reach search found only a route
-    that lowered the lift to 70% and swung the arm up to 0.75 m and out to
-    the side for 17 s. It is refused now."""
-    from almond_axol.jog import planner as planner_module
+    """Straight down to the glasses, the reach search once found only a
+    route that lowered the lift to 70% and swung the arm up to 0.75 m and out
+    to the side for 17 s. It takes a direct one or none."""
     from almond_axol.jog.controller import base_box
 
     hub = DeskHub(session)
@@ -424,12 +419,6 @@ def test_the_reach_planner_says_out_of_reach_rather_than_wander(
             grip=(1.0, 0.0), obstacles=_transit(hub), base_box=base_box(kin, LIFT),
         )  # fmt: skip
 
-    with monkeypatch.context() as patch:
-        patch.setattr(planner_module, "_WANDER_RATIO", math.inf)
-        wandering = reach()
-    assert wandering is not None and wandering.lift_raised is not None
-    assert wandering.lift_raised < LIFT and wandering.plan.duration > 12.0
-    assert planner.wanders(wandering.plan.trajectory, ["left"]) is not None
     found = reach()
     if found is not None:
         assert planner.wanders(found.plan.trajectory, ["left"]) is None

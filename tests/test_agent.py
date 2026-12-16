@@ -345,6 +345,82 @@ def test_a_move_that_falls_short_is_refused_and_stop_stops() -> None:
         RobotTools(lambda: None, hub).rest()
 
 
+def test_rest_says_when_it_stopped_short_and_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Short of rest isn't done. The answer names what is in the way. When a
+    higher lift opens the way, the lift goes up and the arms go on. Every
+    move to rest is kept, as the other moves are."""
+    import pickle
+
+    from almond_axol.agent import robot as agent_robot
+
+    monkeypatch.setattr(agent_robot, "MOVES_DIR", tmp_path)
+    hub = _TableHub(_camera_cloud(_looking_down(np.zeros(3), 1.0), 1.0), z=0.2)
+    session = _FakeSession()
+    session.controller = None  # nothing of the arms to keep with the move
+    tools = _tools(session, hub)
+    why = "The right arm found no clear way there: something is at (1, 2, 3) cm."
+    answers = [{"reached": False, "problem": why}]
+
+    def go_to_rest(*, obstacles: Any = None) -> dict[str, Any]:
+        out = _FakeSession.go_to_rest(session, obstacles=obstacles)
+        return {**out, **answers.pop(0)}
+
+    monkeypatch.setattr(session, "go_to_rest", go_to_rest)
+    out = tools.rest()
+    assert out["done"] is False and why in out["note"]
+    kept = sorted(tmp_path.glob("*-rest.pkl"))
+    assert len(kept) == 1
+    with kept[0].open("rb") as f:
+        move = pickle.load(f)
+    assert move["rest"] and move["outcome"].startswith("short of rest")
+
+    lifts: list[float] = []
+    monkeypatch.setattr(
+        tools, "set_lift", lambda percent: lifts.append(percent) or {"lift_percent": 95}
+    )
+    answers = [{"reached": False, "problem": why, "lift": 0.95}, {"reached": True}]
+    out = tools.rest()
+    assert out == {"done": True, "lift_percent": 95}
+    assert lifts == [pytest.approx(95.0)]
+    # A search that ran out of time is made once more.
+    answers = [{"reached": False, "problem": why, "timedOut": True}, {"reached": True}]
+    assert tools.rest() == {"done": True}
+    # The lift is tried once.
+    answers = [{"reached": False, "problem": why, "lift": 0.95}] * 2
+    assert tools.rest()["done"] is False
+
+
+def test_the_guard_leaves_out_what_the_plan_did() -> None:
+    """The arms' own trace where they hang at rest doesn't stop the move to
+    rest. Anything else near it does."""
+    from almond_axol.agent.guard import MoveGuard, Watch
+    from almond_axol.kinematics.arm_ik import Obstacles
+
+    trace = np.array([[0.1, -0.2, 0.1], [0.12, -0.2, 0.1]])
+    real = np.array([[0.1, -0.2, 0.14]])
+    seen: list[np.ndarray] = []
+
+    class _Kin:
+        def scene_obstacles(self, raw: Any, *_a: Any, **_k: Any) -> Any:
+            seen.append(raw.points)
+            return raw
+
+    class _Scene:
+        def obstacles(self) -> Any:
+            return Obstacles(np.vstack([trace, real]))
+
+        def torso_from_scene(self) -> None:
+            return None
+
+    for ignore, count in ((None, 3), (trace.tolist(), 1)):
+        guard = MoveGuard(None, _Scene(), Watch(arm="both", ignore=ignore))
+        guard._kin = _Kin()  # noqa: SLF001
+        guard._refresh(np.zeros(14))  # noqa: SLF001
+        assert len(seen[-1]) == count
+
+
 # -- the whole pick on the sim robot -------------------------------------------------
 
 

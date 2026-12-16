@@ -153,6 +153,9 @@ addopts = [
     "--cov-report=term-missing:skip-covered",
 ]
 testpaths = ["tests"]
+markers = [
+    "real_budgets: keep the arm planner's time limits (tests lift them otherwise)",
+]
 
 [tool.coverage.run]
 branch = true

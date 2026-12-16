@@ -270,8 +270,11 @@ class JogSession:
         grips: dict[str, float] | None = None,
         *,
         obstacles: Obstacles | None = None,
+        turn: bool = True,
     ) -> dict[str, Any]:
-        return self.controller.plan_reaching(targets, grips, obstacles=obstacles)
+        return self.controller.plan_reaching(
+            targets, grips, obstacles=obstacles, turn=turn
+        )
 
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
         return self.controller.set_grip(arm, opening)

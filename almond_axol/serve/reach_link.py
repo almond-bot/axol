@@ -101,9 +101,13 @@ class PageReachHost:
         T = np.asarray(T_torso_target, np.float64)
         position = [float(v) for v in T[:3, 3]]
         quaternion = [float(v) for v in Rotation.from_matrix(T[:3, :3]).as_quat()]
-        return self._page.plan_arms(
-            {arm: (position, quaternion)}, grips, obstacles=self._obstacles()
-        )
+        targets = {arm: (position, quaternion)}
+        obstacles = self._obstacles()
+        reaching = getattr(self._page, "plan_reaching", None)
+        if reaching is None:
+            return self._page.plan_arms(targets, grips, obstacles=obstacles)
+        # In whichever posture the search found the arm gets there.
+        return reaching(targets, grips, obstacles=obstacles, turn=False)
 
     def execute(self, plan_id: int) -> dict[str, Any]:
         return self._page.execute(plan_id)

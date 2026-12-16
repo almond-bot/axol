@@ -1332,7 +1332,9 @@ class RobotTools:
                 {arm: (position, quaternion)}, grips, obstacles=obstacles
             )
             reached = plan
-            searched = reach and falls_short(plan)
+            # A pick the other arm reaches says so: no lift or base move.
+            switch = bool(grip) and plan.get("otherArm") is not None
+            searched = reach and falls_short(plan) and not switch
             if searched:
                 further = plan_reach(
                     session, self._scene, arm, position, quaternion, grips, obstacles
@@ -2061,8 +2063,12 @@ class RobotTools:
                 break
         return last
 
-    def rest(self) -> dict[str, Any]:
-        """Both arms to the rest pose, round the scene."""
+    def rest(self, *, again: bool = True) -> dict[str, Any]:
+        """Both arms to the rest pose, round the scene. When they end short
+        of it and would get there with the lift higher, the lift goes up and
+        they go on; when the planner ran out of time, it looks once more
+        (``again``). ``done`` is False when they end short of rest, and
+        ``note`` says what is in the way."""
         from ..jog.session import JogError  # noqa: PLC0415
 
         self._check()
@@ -2079,19 +2085,65 @@ class RobotTools:
             raise AgentError(str(exc)) from exc
         if move.get("id") is None:
             return {"done": True, "note": "The arms were already at rest."}
-        guard = MoveGuard(session, self._scene, Watch(arm="both"))
+        # The arms' own trace the plan left out doesn't stop the move either.
+        watch = Watch(arm="both", ignore=move.get("ignored"))
+        guard = MoveGuard(session, self._scene, watch)
         self._guard = guard
+        kept = None
+        outcome = "failed"
         try:
             with guard:
+                # The arms move already: the guard comes first.
+                kept = self._keep_rest(session, scene, move)
                 self._wait(session, int(move["id"]), reach=False, guard=guard)
+            short = move.get("reached") is False
+            outcome = f"short of rest: {move.get('problem')}" if short else "done"
         except _Guarded as stop:
+            outcome = f"{stop.verdict.kind}: {stop.verdict.message}"
             raise AgentError(stop.verdict.message) from None
-        out: dict[str, Any] = {"done": True}
-        if move.get("reached") is False:
-            out["note"] = (
-                "The scene blocked the way, so the arms stopped short of rest."
-            )
-        return out
+        except AgentError as exc:
+            outcome = str(exc)
+            raise
+        finally:
+            self._end_move(kept, outcome)
+        if move.get("reached") is not False:
+            return {"done": True}
+        if again and move.get("lift") is not None:
+            raised = self.set_lift(float(move["lift"]) * 100.0)
+            return {**self.rest(again=False), **raised}
+        if again and move.get("timedOut"):
+            return self.rest(again=False)
+        why = move.get("problem") or "Something the cameras see is in the way."
+        return {"done": False, "note": f"The arms stopped short of rest. {why}"}
+
+    def _keep_rest(
+        self, session: Any, scene: Any, move: dict[str, Any]
+    ) -> tuple[Path, dict[str, Any]] | None:
+        """Keep a move to rest about to run, as :meth:`_keep_move` keeps a
+        move to a pose: the scene, where the arms start and the trajectory.
+        Never raises."""
+        controller = getattr(session, "controller", None)
+        running = getattr(controller, "running_move", None)
+        try:
+            now = None if running is None else running()
+            trajectory = None if now is None else np.asarray(now[2], np.float32)
+        except Exception:  # noqa: BLE001 - kept without it
+            trajectory = None
+        snapshot = self._snapshot(
+            session, "both", [], [], None, scene, plan=dict(move), further=None,
+            reach=False,
+        )  # fmt: skip
+        if snapshot is None:
+            return None
+        snapshot.update(
+            rest=True,
+            touch=False,
+            trajectory=trajectory,
+            rate=getattr(controller, "rate", None),
+            outcome="running",
+        )
+        path = _keep(MOVES_DIR, MOVES_KEPT, "rest", snapshot)
+        return None if path is None else (path, snapshot)
 
     def move_by(self, arm: str, dx: float, dy: float, dz: float) -> dict[str, Any]:
         """Move ``arm``'s gripper by (dx, dy, dz) m in the torso frame
@@ -2321,6 +2373,12 @@ class RobotTools:
         planner = getattr(controller, "planner", None)
         if planner is None or not hasattr(planner, "solve"):
             return True
+        if hasattr(planner, "plan_ways") and hasattr(controller, "reaches_clear"):
+            return controller.reaches_clear(
+                chosen.side,
+                [chosen.grasp.approach, chosen.grasp.grasp],
+                obstacles=self._obstacles(touch=False),
+            )
 
         def pose(target: Any) -> Any:
             xa, ya, za = quat_axes(target[1])
@@ -3718,7 +3776,9 @@ def _short_message(
     about the path; ``searched``: a lift and base move was looked for and
     none gave a short, clear way round what blocks the arm."""
     if problem:
-        return problem
+        # With a lift and base move looked for too, and none found.
+        more = " Moving the lift and base doesn't help." if searched else ""
+        return problem + more
     error = result.get("positionError")
     far = "" if error is None else f" It gets within {_cm(error)} cm."
     if searched and result.get("blocked"):

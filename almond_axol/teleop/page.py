@@ -776,11 +776,14 @@ class TeleopArbiter:
         grips: dict[str, float] | None = None,
         *,
         obstacles: Obstacles | None = None,
+        turn: bool = True,
     ) -> dict[str, Any]:
         """:meth:`plan_arms` that may take the gripper another way round
         (see :meth:`JogController.plan_reaching`)."""
         self._require_arms()
-        return self.controller.plan_reaching(targets, grips, obstacles=obstacles)
+        return self.controller.plan_reaching(
+            targets, grips, obstacles=obstacles, turn=turn
+        )
 
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
         self._require_arms()

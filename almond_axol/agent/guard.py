@@ -83,6 +83,8 @@ ARM_GAP_M = 0.015
 LOOKAHEAD_S = 1.0
 CHECK_STEP_RAD = 0.04
 MAX_POSES = 12
+# Live scene points this close (m) to one the plan left out are the same.
+IGNORE_M = 0.015
 # How often the scene is read again (s).
 SCENE_REFRESH_S = 0.2
 # The push (Nm) that counts as contact when the session doesn't say.
@@ -145,6 +147,9 @@ class Watch:
     """The feel of the descent this one goes on from."""
     track: Any = None
     """The object to follow (:class:`~almond_axol.agent.track.ObjectTrack`)."""
+    ignore: Any = None
+    """Scene points (torso frame, ``(n, 3)``) the plan left out as the
+    arms' own trace (``go_to_rest``'s ``ignored``), or None."""
     T_scene_torso: np.ndarray | None = None
     """Where the torso was in the scene at plan time, so the target stays
     put in the scene when the lift or base moves."""
@@ -497,6 +502,10 @@ class MoveGuard:
         except Exception:  # noqa: BLE001 - checked without the scene
             _logger.debug("agent guard: reading the scene failed", exc_info=True)
             raw = None
+        if raw is not None and len(raw) and self.watch.ignore is not None:
+            ignore = np.asarray(self.watch.ignore, np.float64).reshape(-1, 3)
+            if len(ignore) and hasattr(raw, "without_near"):
+                raw = raw.without_near(ignore, IGNORE_M)
         if raw is None or not len(raw):
             self._prepared = None
         else:
