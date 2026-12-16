@@ -12,15 +12,21 @@
  * The correction goes into a group between the torso link (`root`) and the
  * joint that carries it. The base and the lift keep their URDF pose, and
  * every joint value applies as before.
+ *
+ * Only the lift's middle section is drawn differently, so the column stays
+ * in one piece: its lower end stays in the base's column, its upper end goes
+ * with the torso's, and it leans and stretches in between. That is on its
+ * visuals alone. Its link, like every other frame, stays where it is.
  */
 
-import { Group, Matrix4, Vector3, type Object3D, type Quaternion } from "three"
+import { Box3, Group, Matrix4, Vector3, type Mesh, type Object3D, type Quaternion } from "three"
 import type { URDFRobot } from "urdf-loader"
 import type { ScenePose12 } from "@/lib/scene-protocol"
 
 const HOLDER = "torso_fix"
 const TORSO = "root"
 const FLOOR = "floor"
+const LIFT_STAGE = "lift_stage"
 // The joints that drive the base across the floor. The URDF's `floor` link
 // stays at the origin, so the frame the correction is given in is `floor`
 // with these at zero, carried along with the base.
@@ -36,6 +42,10 @@ const s = {
   inFloor: new Matrix4(),
   back: new Matrix4(),
   next: new Matrix4(),
+  lean: new Matrix4(),
+  drawn: new Matrix4(),
+  top: new Vector3(),
+  moved: new Vector3(),
 }
 
 /** `node`'s pose in the robot's frame, with the base joints at zero. */
@@ -56,6 +66,77 @@ function poseOnBase(robot: Object3D, node: Object3D, out: Matrix4): Matrix4 {
     out.premultiply(s.step)
   }
   return out
+}
+
+/** The lift's middle section as drawn, in its link's frame (z along the lift). */
+interface Stage {
+  visuals: Object3D[]
+  /** The middle of its upper end. */
+  top: Vector3
+  length: number
+}
+
+const stages = new WeakMap<Object3D, Stage>()
+
+/** `link`'s drawn section, or null while its meshes are still loading. */
+function stageOf(link: Object3D): Stage | null {
+  const known = stages.get(link)
+  if (known) return known
+  const visuals = link.children.filter((c) => (c as { isURDFVisual?: boolean }).isURDFVisual)
+  if (!visuals.length || visuals.some((v) => !v.children.length)) return null
+  const box = new Box3()
+  const part = new Box3()
+  for (const visual of visuals) {
+    visual.traverse((o) => {
+      const geometry = (o as Mesh).isMesh ? (o as Mesh).geometry : null
+      if (!geometry) return
+      if (!geometry.boundingBox) geometry.computeBoundingBox()
+      const toLink = new Matrix4()
+      for (let n: Object3D | null = o; n && n !== link; n = n.parent) {
+        toLink.premultiply(new Matrix4().compose(n.position, n.quaternion, n.scale))
+      }
+      if (geometry.boundingBox) box.union(part.copy(geometry.boundingBox).applyMatrix4(toLink))
+    })
+  }
+  const length = box.max.z - box.min.z
+  if (!(length > 0)) return null
+  const top = box.getCenter(new Vector3()).setZ(box.max.z)
+  const stage = { visuals, top, length }
+  stages.set(link, stage)
+  return stage
+}
+
+/**
+ * Draw the lift's middle section from the base's column to the torso's, with
+ * the torso moved by `fix` in `carrier`'s frame (the joint on the section
+ * that carries the torso). Each slice of it shifts by its share of the way
+ * the torso's column moved at its upper end: none at the lower end, all of
+ * it at the upper. Returns true when that changed.
+ */
+function leanStage(robot: URDFRobot, carrier: Object3D, fix: Matrix4): boolean {
+  const link = robot.links[LIFT_STAGE] as unknown as Object3D | undefined
+  if (!link || carrier.parent !== link) return false
+  const stage = stageOf(link)
+  if (!stage) return false
+  if (carrier.matrixAutoUpdate) carrier.updateMatrix()
+  s.back.copy(carrier.matrix).invert()
+  s.moved.copy(stage.top).applyMatrix4(s.back).applyMatrix4(fix).applyMatrix4(carrier.matrix)
+  s.moved.sub(stage.top).divideScalar(stage.length)
+  const { x, y, z } = s.moved
+  const bottom = stage.top.z - stage.length
+  s.lean.set(1, 0, x, -x * bottom, 0, 1, y, -y * bottom, 0, 0, 1 + z, -z * bottom, 0, 0, 0, 1)
+  let changed = false
+  for (const visual of stage.visuals) {
+    // Its own pose stays in `position` and `quaternion`.
+    s.drawn.compose(visual.position, visual.quaternion, visual.scale).premultiply(s.lean)
+    if (visual.matrixAutoUpdate) visual.updateMatrix()
+    visual.matrixAutoUpdate = false
+    if (visual.matrix.equals(s.drawn)) continue
+    visual.matrix.copy(s.drawn)
+    visual.matrixWorldNeedsUpdate = true
+    changed = true
+  }
+  return changed
 }
 
 function valid(fix: ScenePose12 | null | undefined): fix is ScenePose12 {
@@ -113,7 +194,8 @@ export function applyTorsoFix(robot: URDFRobot, fix: ScenePose12 | null | undefi
   } else {
     s.next.identity()
   }
-  if (holder.matrix.equals(s.next)) return false
+  const leaned = carrier ? leanStage(robot, carrier, s.next) : false
+  if (holder.matrix.equals(s.next)) return leaned
   holder.matrix.copy(s.next)
   holder.matrixWorldNeedsUpdate = true
   return true
