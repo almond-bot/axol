@@ -80,10 +80,55 @@ def test_a_box_is_measured_wherever_it_was_thought_to_be(
     assert rim.centre[2] == pytest.approx(DESK + 0.05, abs=0.003)
     assert rim.height == pytest.approx(0.05, abs=0.003)
     assert np.allclose(rim.size, size, atol=0.006)
-    assert rim.sides >= 3 and not rim.cut
+    assert rim.seen > 0.55 and not rim.cut
+    assert rim.room == pytest.approx(size[0] / 2, abs=0.006)
     # The long side runs the box's way.
     way = math.degrees(math.atan2(rim.v[1], rim.v[0])) % 180
     assert min(abs(way - (turn + 90) % 180), 180 - abs(way - (turn + 90) % 180)) < 4
+
+
+def _wall(points: list[tuple[float, float]], at: tuple[float, float], high: float):
+    """A wall along a closed line of points round ``at``: any shape."""
+    out = []
+    for (x1, y1), (x2, y2) in zip(points, points[1:] + points[:1], strict=True):
+        a = math.atan2(y2 - y1, x2 - x1)
+        R = np.array(
+            [[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]]
+        )
+        mid = np.array([at[0] + (x1 + x2) / 2, at[1] + (y1 + y2) / 2, DESK + high / 2])
+        half = np.array([math.hypot(x2 - x1, y2 - y1) / 2, 0.0015, high / 2])
+        out.append((mid, half, R))
+    return out
+
+
+def _round(radius: float, sides: int = 24) -> list[tuple[float, float]]:
+    steps = [2 * math.pi * k / sides for k in range(sides)]
+    return [(radius * math.cos(a), radius * math.sin(a)) for a in steps]
+
+
+@pytest.mark.parametrize(
+    ("shape", "high", "room"),
+    [
+        (_round(0.04), 0.08, 0.04),  # a cup
+        (_round(0.08), 0.05, 0.08),  # a bowl
+        (_round(0.06, 6), 0.06, 0.052),  # six sides
+        ([(-0.09, -0.06), (0.09, -0.06), (0.09, 0.06), (-0.09, 0.06)], 0.02, 0.06),  # a tray
+        ([(-0.06, -0.05), (0.06, -0.05), (0.0, 0.07)], 0.05, 0.042),  # three sides
+    ],
+)  # fmt: skip
+def test_an_opening_of_any_shape_is_found(
+    shape: list, high: float, room: float
+) -> None:
+    at = (0.47, 0.0)
+    rim, why = _measure(_wall(shape, at, high), (0.45, 0.02), (0.36, 0.0, 0.56))
+    assert rim is not None, why
+    assert rim.height == pytest.approx(high, abs=0.005)
+    assert rim.room == pytest.approx(room, abs=0.008)
+    # The place to let go has that much room in the real thing.
+    x, y = rim.centre[0] - at[0], rim.centre[1] - at[1]
+    for (x1, y1), (x2, y2) in zip(shape, shape[1:] + shape[:1], strict=True):
+        n = np.array([y2 - y1, x1 - x2]) / math.hypot(x2 - x1, y2 - y1)
+        assert abs(float(n @ [x - x1, y - y1])) > room - 0.008
 
 
 def test_what_lies_in_the_box_or_beside_it_is_not_its_rim() -> None:
@@ -106,9 +151,9 @@ def test_what_lies_in_the_box_or_beside_it_is_not_its_rim() -> None:
 def test_a_box_the_view_cuts_off_is_said_to_be() -> None:
     """Its middle is then only the way to go: the gripper moves and looks
     again."""
-    at = (0.46, 0.17)
+    at = (0.46, 0.21)
     rim, why = _measure(_blocks(at, (0.085, 0.112), 0.05, 0), at)
-    assert rim is None or rim.cut or rim.sides < 4, why
+    assert rim is None or rim.cut, why
     if rim is not None:
         assert rim.centre[1] > 0.08
 
@@ -183,7 +228,7 @@ def _over(arm: _Arm, kept_at: tuple[float, float], tmp_path, monkeypatch):  # no
         far = float(np.linalg.norm(off)) > 0.05
         centre = np.array([*(arm.tip[:2] + off * (0.8 if far else 1.0)), arm.at[2]])
         half = np.array([0.0425, 0.0, 0.0]), np.array([0.0, 0.056, 0.0])
-        return c.Rim(centre, *half, 0.05, 3 if far else 4, far), ""
+        return c.Rim(centre, *half, 0.05, 0.0425, 0.9, far), ""
 
     monkeypatch.setattr(flow, "_see_rim", see)
 

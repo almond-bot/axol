@@ -1,17 +1,18 @@
-"""A box's rim, measured from a wrist camera held above it.
+"""Where something opens upward: a box, a bowl, a cup, a tray, a bin.
 
-The survey's overhead camera looks at a box from a metre away and low: on a
-robot it had found the far half of an 8 x 11 cm box, then a 2 cm strip of its
-rim, with the rim 2.2 cm high instead of 5, and a part was dropped outside.
-From above the box a wrist camera's depth shows the whole rim, to a
-millimetre. :func:`measure` finds it there, before anything is let go:
+A survey's camera looks at a container from a metre away and low. On a robot
+it had taken a strip of a box's rim for the whole opening, and a part was
+dropped beside it. From above, a wrist camera's depth shows the whole rim, to
+a millimetre. :func:`measure` finds it there, before anything is let go, and
+assumes nothing about its shape:
 
-1. The surface the box stands on is the plane most of the depth lies on
+1. The surface it stands on is the plane most of the depth lies on
    (:func:`support`).
-2. What stands highest near where the box was kept is its rim: a thin closed
-   ring at one height.
-3. The smallest rectangle round the ring is the box from above. It counts
-   when enough of its sides is rim, and what is inside is lower.
+2. What stands highest near where it was kept is its rim: something that goes
+   round and is lower inside.
+3. The outline round the rim (its convex hull) is the container from above. It
+   counts when rim shows along enough of the way round.
+4. The place to let go is where there is most room all round, inside.
 
 Lengths are in metres, in the frame the points come in (z up).
 """
@@ -26,7 +27,7 @@ import numpy as np
 
 # The height map's cell (m).
 CELL_M = 0.002
-# A box's rim is at least and at most this high above the surface.
+# A rim is at least and at most this high above the surface.
 RIM_MIN_M = 0.012
 RIM_MAX_M = 0.30
 # What stands at least this high (m, each in turn) is looked at as one thing:
@@ -35,14 +36,19 @@ LEVELS_M = (RIM_MIN_M, 0.025, 0.04, 0.06, 0.10)
 # A cell is rim from this share of the rim's height: a thin wall seen at a
 # slant measures lower than one seen from above.
 RIM_SHARE = 0.6
-# A box's sides are between these.
-SIDE_MIN_M = 0.03
-SIDE_MAX_M = 0.60
-# A side is seen when rim shows along this share of it. All four make the
-# whole box; with three the fourth is where the ring's ends reach.
-SIDE_SEEN = 0.35
-# How far from the fitted side rim still counts as on it (m).
-ON_SIDE_M = 0.008
+# An opening is between these across.
+ACROSS_MIN_M = 0.03
+ACROSS_MAX_M = 0.60
+# Rim must show along this share of the way round (what the gripper's own
+# fingers hide is missing), and no one stretch longer than this share may be
+# missing: past that the outline could be anything.
+ROUND_SEEN = 0.55
+ROUND_GAP = 0.35
+# Rim is on the outline within this of it (m).
+ON_ROUND_M = 0.008
+# Of two places with about as much room (within this, m), the one nearer the
+# middle of the opening is taken.
+ROOM_TIE_M = 0.004
 # Of the cells seen inside the rim, at most this share is as high as it: a
 # block or a lid has no opening.
 FILLED_MAX = 0.25
@@ -56,24 +62,23 @@ TILT_MAX_DEG = 8.0
 
 @dataclass
 class Rim:
-    """A box's opening as seen from above."""
+    """A container's opening as seen from above."""
 
     centre: np.ndarray
-    """Its middle, at the rim."""
+    """Where there is most room in it, at the rim."""
     u: np.ndarray
     v: np.ndarray
-    """Half of each side, level, the shorter first."""
+    """Half of it across and along, level, the shorter first: of the smallest
+    rectangle round it."""
     height: float
-    """The rim above the surface the box stands on."""
-    sides: int
-    """How many of its four sides show."""
+    """The rim above the surface the container stands on."""
+    room: float
+    """How far the rim is from :attr:`centre` at the nearest."""
+    seen: float
+    """The share of the way round that shows as rim."""
     cut: bool
-    """Whether the edge of what the camera sees cuts it off: its middle is
-    then further that way."""
-
-    @property
-    def whole(self) -> bool:
-        return self.sides == 4 and not self.cut
+    """Whether the edge of what the camera sees cuts it off: there is more
+    of it that way."""
 
     @property
     def size(self) -> tuple[float, float]:
@@ -122,7 +127,7 @@ def support(points: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
 def measure(
     points: np.ndarray, near: np.ndarray, reach: float = 0.15
 ) -> tuple[Rim | None, str]:
-    """The rim of the box nearest ``near`` (its middle as kept), from
+    """The opening nearest ``near`` (its middle as kept), from
     ``points`` (``(h, w, 3)``, :func:`points_of`), or None and why not.
     ``reach``: how far from there any of it may be."""
     import cv2  # noqa: PLC0415
@@ -136,7 +141,7 @@ def measure(
     x = flat[seen]
     up = (x - middle) @ normal
     near = np.asarray(near, np.float64)
-    side = reach + SIDE_MAX_M / 2
+    side = reach + ACROSS_MAX_M / 2
     inside = (np.abs(x[:, :2] - near[:2]) < side).all(axis=1) & (up < RIM_MAX_M)
     x, up = x[inside], up[inside]
     if len(x) < 500:
@@ -166,10 +171,8 @@ def measure(
                 why = told or why
                 continue
             away = float(np.linalg.norm(rim.centre[:2] - near[:2]))
-            if best is None or (4 - rim.sides, away) < (4 - best[1].sides, best[0]):
+            if best is None or _rank(rim, away) < _rank(best[1], best[0]):
                 best = (away, rim)
-        if best is not None and best[1].sides == 4:
-            break
     if best is None:
         return None, why
     return best[1], ""
@@ -185,60 +188,72 @@ def _ring(
     near: np.ndarray,
     plane: tuple[np.ndarray, np.ndarray],
 ) -> tuple[Rim | None, str]:
-    """The rim one thing of the height map has (its cells ``here``), or None
-    and why it has none ("" when it is only something else)."""
+    """The opening one thing of the height map has (its cells ``here``), or
+    None and why it has none ("" when it is only something else)."""
     import cv2  # noqa: PLC0415
 
     normal, middle = plane
-    n = len(high)
     rim_at = float(np.percentile(high[here], 97))
     ring = here & (high > RIM_SHARE * rim_at)
-    rows, cols = np.nonzero(ring)
-    if len(rows) < 30:
+    if int(ring.sum()) < 30:
         return None, ""
-    # A few cells off it (what lies in the box and reaches its height) don't
-    # stretch the rectangle: the rim is its largest piece.
+    # A few cells off it (what lies inside and reaches its height) don't
+    # stretch the outline: the rim is its largest piece.
     joined = cv2.dilate(ring.astype(np.uint8), np.ones((5, 5), np.uint8))
     _, pieces, sizes, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
     largest = 1 + int(np.argmax(sizes[1:, cv2.CC_STAT_AREA]))
-    rows, cols = np.nonzero(ring & (pieces == largest))
-    (cx, cy), (a, b), angle = cv2.minAreaRect(np.c_[cols, rows].astype(np.float32))
+    ring &= pieces == largest
+    rows, cols = np.nonzero(ring)
+    hull = cv2.convexHull(np.c_[cols, rows].astype(np.int32))
+    (_, _), (a, b), angle = cv2.minAreaRect(hull.astype(np.float32))
     a, b = (a + 1) * CELL_M, (b + 1) * CELL_M
-    turn = math.radians(angle)
-    ax = np.array([math.cos(turn), math.sin(turn)])
-    ay = np.array([-ax[1], ax[0]])
-    centre = np.array([cx + 0.5, cy + 0.5]) * CELL_M - side
-    if float(np.linalg.norm(centre)) > reach + math.hypot(a, b) / 2:
-        return None, ""
-    if min(a, b) < SIDE_MIN_M or max(a, b) > SIDE_MAX_M:
-        return None, ""
-    at = (np.c_[cols, rows] + 0.5) * CELL_M - side - centre
-    along, across = at @ ax, at @ ay
-    shown = 0
-    for off, run, length in (
-        (np.abs(along - a / 2), across, b),
-        (np.abs(along + a / 2), across, b),
-        (np.abs(across - b / 2), along, a),
-        (np.abs(across + b / 2), along, a),
+    outline = np.zeros(high.shape, np.uint8)
+    cv2.fillConvexPoly(outline, hull, 1)
+    ys, xs = np.nonzero(outline)
+    if math.hypot(xs.mean() * CELL_M - side, ys.mean() * CELL_M - side) > (
+        reach + math.hypot(a, b) / 2
     ):
-        steps = np.unique(
-            ((run[off < ON_SIDE_M] + length / 2) / (2 * CELL_M)).astype(int)
-        )
-        shown += len(steps) >= SIDE_SEEN * length / (2 * CELL_M)
-    if shown < 3:
-        return None, "its rim shows on too few sides"
-    r, c = np.mgrid[0:n, 0:n]
-    rel = np.stack([c + 0.5, r + 0.5], -1) * CELL_M - side - centre
-    within = (np.abs(rel @ ax) < a / 2 - 0.012) & (np.abs(rel @ ay) < b / 2 - 0.012)
-    floor = high[within & known]
+        return None, ""
+    if min(a, b) < ACROSS_MIN_M or max(a, b) > ACROSS_MAX_M:
+        return None, ""
+
+    # How much of the way round is rim.
+    edge = np.zeros_like(outline)
+    cv2.polylines(edge, [hull], True, 1)
+    way = np.argwhere(edge > 0)
+    off = cv2.distanceTransform((~ring).astype(np.uint8), cv2.DIST_L2, 5) * CELL_M
+    middle_px = np.array([ys.mean(), xs.mean()])
+    turn = np.arctan2(way[:, 0] - middle_px[0], way[:, 1] - middle_px[1])
+    order = np.argsort(turn)
+    on = (off[way[:, 0], way[:, 1]] <= ON_ROUND_M)[order]
+    share = float(on.mean())
+    if share < ROUND_SEEN or _longest_gap(on) > ROUND_GAP:
+        return None, "its rim shows on too little of the way round"
+    thick = np.ones((3, 3), np.uint8)
+    inner = cv2.erode(outline, thick, iterations=int(round(0.010 / CELL_M))) > 0
+    floor = high[inner & known]
     if len(floor) and float((floor > RIM_SHARE * rim_at).mean()) > FILLED_MAX:
         return None, "what stands there has no opening"
-    # Cut off: part of the rim is where the camera's view ends, so it may go on.
-    outer = cv2.morphologyEx(
-        view, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8)
-    )  # holes the box itself hides don't end the view
-    edge = cv2.dilate((outer == 0).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
-    cut = float(edge[rows, cols].mean()) > 0.05
+
+    # Most room all round: from the outline, and from what stands as high
+    # inside it.
+    free = (outline > 0) & ~(inner & known & (high > RIM_SHARE * rim_at))
+    room = cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, 5) * CELL_M
+    most = float(room.max())
+    best = np.argwhere(room >= most - ROOM_TIE_M)
+    row, col = best[np.argmin(np.linalg.norm(best - middle_px, axis=1))]
+    centre = np.array([col + 0.5, row + 0.5]) * CELL_M - side
+
+    # Cut off: part of the rim is where the camera's view ends, so it may go
+    # on. Holes the container itself hides don't end the view.
+    outer = cv2.morphologyEx(view, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+    ends = cv2.dilate((outer == 0).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    lost = ends[way[order][:, 0], way[order][:, 1]] & ~on
+    cut = float(ends[rows, cols].mean()) > 0.05 or float(lost.mean()) > 0.03
+
+    tilt = math.radians(angle)
+    ax = np.array([math.cos(tilt), math.sin(tilt)])
+    ay = np.array([-ax[1], ax[0]])
     half = sorted(((a / 2 - WALL_M, ax), (b / 2 - WALL_M, ay)), key=lambda e: e[0])
     mid = near[:2] + centre
     z = middle[2] - float((mid - middle[:2]) @ normal[:2]) / normal[2] + rim_at
@@ -248,8 +263,28 @@ def _ring(
             u=np.array([*(half[0][1] * half[0][0]), 0.0]),
             v=np.array([*(half[1][1] * half[1][0]), 0.0]),
             height=rim_at,
-            sides=int(shown),
+            room=max(0.0, most - WALL_M),
+            seen=share,
             cut=bool(cut),
         ),
         "",
     )
+
+
+def _rank(rim: Rim, away: float) -> tuple[bool, float, float]:
+    """Which of two readings is better: whole, more of the rim seen, nearer."""
+    return rim.cut, -round(rim.seen, 1), away
+
+
+def _longest_gap(on: np.ndarray) -> float:
+    """The longest stretch of False round the loop ``on``, as a share of it."""
+    if on.all():
+        return 0.0
+    if not on.any():
+        return 1.0
+    start = int(np.argmax(on))
+    longest = run = 0
+    for seen in np.roll(on, -start):
+        run = 0 if seen else run + 1
+        longest = max(longest, run)
+    return longest / len(on)

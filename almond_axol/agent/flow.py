@@ -1586,7 +1586,7 @@ def _centre_over(
         _drop, above = poses(ws.opening(box, T), float(rim.centre[2]))
         tip, _ = tools._tip(tools._session(), arm)  # noqa: SLF001
         off = float(np.linalg.norm(np.asarray(tip)[:2] - above[:2]))
-        if off <= RIM_OFF_M and rim.sides >= 3 and not rim.cut:
+        if off <= RIM_OFF_M and not rim.cut:
             out["over_middle_cm"] = _cm(off)
             return box, None
         if look == RIM_LOOKS - 1:
