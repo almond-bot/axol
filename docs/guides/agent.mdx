@@ -268,7 +268,7 @@ Then give the robot access to SAM 3:
 
 To choose another model, change **Vision model** on the **System** tab of **Settings**. `sam3` is the most careful. `sam2-small` and `sam2-tiny` answer faster and miss more.
 
-SAM 3 looks at about three to four images a second on Thor. On the way down to an object, the gripper moves only as fast as the camera model keeps up, and waits when the model hasn't seen the object for a moment.
+SAM 3 looks at up to six or seven images a second on Thor. The robot's update prepares it for Thor's GPU. That adds about two minutes the first time, and again after a JetPack update. On the way down to an object, the gripper moves only as fast as the camera model keeps up, and waits when the model hasn't seen the object for a moment.
 
 ## Memory and skills
 

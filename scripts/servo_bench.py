@@ -288,6 +288,7 @@ def main() -> int:
         "random_weights": bool(args.random_weights),
         "device": device,
         "size": [width, height],
+        "encoder": getattr(seg, "encoder", None),
         "load_s": None if load_s is None else round(load_s, 1),
         "first_frame_ms": round(first_ms, 1),
         "frames": len(total_ms),

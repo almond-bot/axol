@@ -18,6 +18,10 @@ environment).
 * The weights that run when SAM 3 can't load (SAM 2.1 small, 184 MB, Apache
   2.0, not gated) download here too, so the robot has them when it needs
   them. A failed download is only a warning.
+* SAM 3's image encoder is then built for TensorRT (:mod:`almond_axol.servo.trt`),
+  which makes it about twice as fast: two minutes the first time and whenever
+  JetPack or the weights changed. Without it SAM 3 runs in PyTorch, so a build
+  that fails is only a warning.
 * Skipped for an offline bundle: the wheels come from the internet.
 """
 
@@ -35,7 +39,7 @@ from importlib.metadata import version as _pkg_version
 from pathlib import Path
 
 from ..offline_bundle import ENV as OFFLINE_ENV
-from ..servo import gpu_env
+from ..servo import gpu_env, trt
 from ..servo.sam3 import Sam3Segmenter
 from ..utils.shared_install import share_tree
 
@@ -52,6 +56,9 @@ _OWN = re.compile(r"^(torch|torchvision|triton|nvidia-.*|cuda-.*|almond-axol)$")
 _INSTALL_TIMEOUT_S = 30 * 60.0
 _CHECK_TIMEOUT_S = 120.0
 _FETCH_TIMEOUT_S = 5 * 60.0
+_ENGINE_TIMEOUT_S = 30 * 60.0
+# What exports the encoder. TensorRT's bindings come at JetPack's version.
+_EXPORT = ("onnx", "onnxscript")
 FALLBACK = str(Sam3Segmenter.fallback)
 
 
@@ -187,6 +194,34 @@ def fetch_weights(env: Path) -> None:
         )
 
 
+def build_engine(env: Path) -> None:
+    """Build SAM 3's image encoder for TensorRT, unless it is current. A
+    process of its own, so a crash in there ends neither this nor the
+    update. Never raises."""
+    found = trt.version()
+    if found is None:
+        return
+    bindings = f"tensorrt-cu13-bindings=={'.'.join(found.split('.')[:2])}.*"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = Path(tmp) / "constraints.txt"
+            pins.write_text(constraints())
+            # Nothing to do when they are there.
+            subprocess.run(
+                ["uv", "pip", "install", "-q", "--python", str(_python(env)),
+                 "-c", str(pins), *_EXPORT, bindings],
+                timeout=_INSTALL_TIMEOUT_S, check=True,
+            )  # fmt: skip
+        subprocess.run(
+            [sys.executable, "-m", "almond_axol.servo.trt"],
+            timeout=_ENGINE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"SAM 3 on TensorRT: not built, so it runs slower. {exc}")
+    share_tree(env)
+
+
 def run() -> None:
     """Build or check the servo's GPU environment (see the module docs)."""
     why = supported()
@@ -203,6 +238,7 @@ def run() -> None:
         # Readable by every login, so `axol` run by hand uses it too.
         share_tree(env)
         fetch_weights(env)
+        build_engine(env)
         print(f"Servo GPU environment: current (torch {torch}) at {env}.")
         return
     if shutil.which("uv") is None:
@@ -222,4 +258,5 @@ def run() -> None:
             "can't use the GPU there"
         )
     fetch_weights(env)
+    build_engine(env)
     print(f"Servo GPU environment: ready (torch {torch}).")

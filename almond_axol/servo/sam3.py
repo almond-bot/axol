@@ -18,7 +18,8 @@ its GPU free, 187 ms an image, against 42 ms for each phrase asked of an
 encoded image. So it is loaded once and shared, and one image is encoded
 once however many pixels and phrases are asked about it. Following one
 object takes 242 ms a frame there, and eight at once 635 ms, so only what a
-gripper goes for is followed.
+gripper goes for is followed. On TensorRT (:mod:`.trt`) the encoder takes 87
+ms and following one object 146 ms a frame.
 
 **Words.** A phrase that says what a thing looks like finds it ("screw",
 "black metal part"), a trade name often finds nothing ("resistor", "heat
@@ -119,6 +120,8 @@ class Sam3Segmenter:
         self._session: Any = None
         self._index = 0
         self.load_s: float | None = None
+        self.encoder = "PyTorch"
+        """What runs the image encoder: PyTorch or TensorRT."""
 
     # -- loading -----------------------------------------------------------------
 
@@ -189,12 +192,21 @@ class Sam3Segmenter:
 
     def _share_encoder(self) -> None:
         """Make the three networks use one image encoder, and encode an
-        image once. Weights that aren't the same stay apart."""
+        image once. Weights that aren't the same stay apart. The shared one
+        runs on TensorRT where the robot has built it (:mod:`.trt`)."""
         import torch  # noqa: PLC0415
+
+        from . import trt  # noqa: PLC0415
 
         first = self._model.vision_encoder.backbone
         own = next(iter(first.parameters()))
-        shared = _once(first)
+        faster = None
+        # The engine is made from SAM 3's own weights.
+        if self.model_id == MODEL_ID and not self.random_weights:
+            if str(self._device).startswith("cuda"):
+                faster = trt.load(first, self.model_id, self.input_size)
+        self.encoder = "PyTorch" if faster is None else "TensorRT"
+        shared = _once(first if faster is None else faster)
         self._model.vision_encoder.backbone = shared
         for model in (self._image_model, self._detector):
             theirs = next(iter(model.vision_encoder.backbone.parameters()))

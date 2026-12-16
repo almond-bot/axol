@@ -422,6 +422,7 @@ def test_servo_gpu_builds_the_environment_at_the_tool_environments_versions(
     monkeypatch.setattr(servo_gpu.shutil, "which", lambda name: "/usr/bin/uv")
     fetched: list[Path] = []
     monkeypatch.setattr(servo_gpu, "fetch_weights", fetched.append)
+    monkeypatch.setattr(servo_gpu, "build_engine", lambda env: None)
     servo_gpu.run()
     venv, install = ran[1], ran[2]
     assert venv[:3] == ["uv", "venv", "--clear"] and venv[-1] == str(tmp_path / "env")
