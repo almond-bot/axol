@@ -1973,7 +1973,9 @@ class SessionTest(_TempHome):
         st = _run(session, base, lidar, 250, on_step=watch)
         # It waits in front of the crate, as for anything else in its way,
         # instead of giving up because the remembered crate blocks the plan.
-        self.assertEqual(st.state, BLOCKED, st.message)
+        # (Or it is turning on the spot to look all around, once.)
+        self.assertIn(st.state, (BLOCKED, "driving"), st.message)
+        self.assertNotIn("Can't reach", st.message)
         # The crate's face is at x=4.6. The full stop zone (base half-length
         # plus the 0.2 m margin) applies, not the remembered margin.
         self.assertGreater(closest[0], session.config.safety.half_length + 0.1)
@@ -2354,8 +2356,14 @@ class NavPanelSessionTest(_TempHome):
         world.add_box(3.6, 3.5, 0.5, 0.5, 1.0)
         lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=5)
         base = SimBase(Pose2D(1.5, 3.5, 0.0))
+        # Without the turn to look all around (LookAroundTest has it).
         session, _ = _truth_session(
-            NavConfig(remember_obstacles=False, replan_after=60.0, give_up_after=3.0)
+            NavConfig(
+                remember_obstacles=False,
+                replan_after=60.0,
+                give_up_after=3.0,
+                look_around=False,
+            )
         )
         seen: list = []
 
