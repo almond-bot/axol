@@ -11,12 +11,11 @@ host's ``perf_counter`` clock:
 * ``T_world_base`` is the interpolated base pose (lidar, odometry or fixed).
 
 The part that rides the lift (the lift's sections, the torso, the head camera,
-the arms, the wrist cameras) can sit a little off where the URDF and the
-lift's reading put it over the base. :attr:`RobotPoser.body_fix` carries that
-correction (the head camera's floor fit, :mod:`almond_axol.scene.floor`): it
-moves every link on the lift together, so the cameras stay where the URDF
-mounts them on the arms' frame, and it tilts about
-:attr:`RobotPoser.lean_pivot`, where the column leaves the base.
+the arms, the wrist cameras) can sit a little higher or lower than the URDF
+and the lift's reading put it over the base. :attr:`RobotPoser.body_fix`
+carries that correction (the head camera's floor fit,
+:mod:`almond_axol.scene.floor`): it moves every link on the lift together,
+so the cameras stay where the URDF mounts them on the arms' frame.
 
 :func:`pose_frame` also decides whether a frame is usable: the camera must
 not move faster than ``MAX_SPEED_MPS`` / ``MAX_SPEED_RADPS`` over +-``WINDOW_S``
@@ -187,14 +186,11 @@ class RobotPoser:
         """The link the lift carries (the torso without a lift): it and
         every link on it take :attr:`body_fix`."""
         self._body = self._links_on(self.lean_link)
-        self.lean_pivot = self._column_top()
-        """Where the lift column leaves the base (base frame, or None): the
-        floor fit tilts the lifted part about it, so the drawn column stays
-        on the base."""
         self.body_fix: np.ndarray | None = None
         """Where the lifted part really is over the base: a 4x4 in the base
         frame applied to the pose of every link on the lift (None: as the
-        URDF and the lift put it). Set by the scene's floor fit."""
+        URDF and the lift put it). Set by the scene's floor fit: a height
+        only."""
         # The shapes' poses at the last few joint states (shape_poses).
         self._shape_poses: dict[tuple, list[np.ndarray]] = {}
         self._shape_lock = threading.Lock()
@@ -300,28 +296,6 @@ class RobotPoser:
         if fix is None or link not in self._body:
             return T_base_link
         return fix @ T_base_link
-
-    def _column_top(self) -> np.ndarray | None:
-        """The top middle of the highest box on the link the lift stands on
-        (the base's column), in the base frame. None without a lift or a
-        box there: the floor fit then tilts about the floor under the
-        camera."""
-        lift = self.chain.joints.get(LIFT_JOINT)
-        if lift is None or lift.parent not in self.chain.links:
-            return None
-        T_base_parent = self.chain.relative(lift.parent, self.base, {})
-        corners = np.array(
-            [[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float
-        )
-        best: np.ndarray | None = None
-        for shape in self.shapes:
-            if shape.link != lift.parent or shape.kind != "box":
-                continue
-            T = T_base_parent @ shape.T_link_shape
-            top = float(((corners * shape.half) @ T[:3, :3].T + T[:3, 3])[:, 2].max())
-            if best is None or top > best[2]:
-                best = np.array([T[0, 3], T[1, 3], top])
-        return best
 
     def _links_on(self, torso: str) -> frozenset[str]:
         """``torso`` and every link below it in the tree. A URDF without

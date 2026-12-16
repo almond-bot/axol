@@ -461,27 +461,20 @@ def test_the_body_fix_moves_the_torso_and_everything_on_it() -> None:
 
 
 @pytest.mark.parametrize(
-    ("jelly", "top"), [("v2", 0.489), ("v1", 0.573)], ids=["jelly-v2", "jelly-v1"]
+    ("model", "jelly", "lifted"),
+    [
+        (AxolModel.MOBILE, "v2", "lift_stage"),
+        (AxolModel.MOBILE, "v1", "lift_stage"),
+        (AxolModel.OX_CART, "v1", "root"),
+        (AxolModel.CLASSIC, "v1", "root"),
+    ],
 )
-def test_the_lift_leans_about_the_top_of_the_base_column(
-    jelly: str, top: float
+def test_the_body_fix_moves_what_the_lift_carries(
+    model: AxolModel, jelly: str, lifted: str
 ) -> None:
-    """The floor fit tilts the lifted part about where the column leaves
-    the base: on the column's axis, at the top of the base's column."""
-    poser = RobotPoser.from_urdf(urdf_path(AxolModel.MOBILE, jelly=jelly))
-    assert poser.lean_link == "lift_stage"
-    pivot = poser.lean_pivot
-    assert pivot is not None
-    column = poser.base_from("lift_stage", lift_raised=1.0)
-    np.testing.assert_allclose(pivot[:2], column[:2, 3], atol=1e-4)
-    assert pivot[2] == pytest.approx(top, abs=0.002)
-
-
-def test_a_robot_without_a_lift_column_on_its_base_has_no_lean_pivot() -> None:
-    cart = RobotPoser.from_urdf(urdf_path(AxolModel.OX_CART))
-    assert cart.lean_link == "root" and cart.lean_pivot is None
-    classic = RobotPoser.from_urdf(urdf_path(AxolModel.CLASSIC))
-    assert classic.lean_link == "root" and classic.lean_pivot is None
+    poser = RobotPoser.from_urdf(urdf_path(model, jelly=jelly))
+    assert poser.lean_link == lifted
+    assert poser.on_body(lifted) and poser.on_body("root")
 
 
 def test_the_robot_mask_follows_the_body_fix() -> None:

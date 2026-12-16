@@ -2,19 +2,18 @@
  * The scene's floor fit, on the drawn robot.
  *
  * On Axol on Jelly the scene fits the floor the head camera sees and works
- * out where the part that rides the lift really is over the base
- * (`scene/floor.py` on the Host Computer): a 4x4 in the base's `floor` frame
- * that moves the lift's sections, the torso and everything on it (the head
- * camera, the arms, the wrist cameras). The scene's points and the picks on
- * them are placed with it, so the drawn robot takes it too. Without it the
- * arms are drawn a few centimetres off the things they touch.
+ * out how much higher or lower the part that rides the lift really is
+ * (`scene/floor.py` on the Host Computer): a 4x4 in the base's `floor` frame,
+ * straight up or down, that moves the lift's sections, the torso and
+ * everything on it (the head camera, the arms, the wrist cameras). The
+ * scene's points and the picks on them are placed with it, so the drawn
+ * robot takes it too. Without it the arms are drawn a few centimetres above
+ * or below the things they touch.
  *
  * The correction goes into a group between the base and the lift joint, so
  * the column, the torso and the arms move as one rigid piece and the base
- * keeps its URDF pose. The Host Computer tilts it about where the column
- * leaves the base, so the column stays on the base. A robot without a lift
- * joint takes it on the torso link (`root`). Every joint value applies as
- * before, and the lift slides along the column as it leans.
+ * keeps its URDF pose. A robot without a lift joint takes it on the torso
+ * link (`root`). Every joint value applies as before.
  */
 
 import { Group, Matrix4, Vector3, type Object3D, type Quaternion } from "three"

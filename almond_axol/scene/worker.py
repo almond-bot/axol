@@ -577,7 +577,7 @@ class SceneEngine:
             and spec.slot == HEAD_SLOT
             and self.poser.base == "floor"
         ):
-            cam.anchor = FloorAnchor(self.poser.lean_pivot)
+            cam.anchor = FloorAnchor()
         return cam
 
     def _close_cam(self, cam: _Cam) -> None:
@@ -895,13 +895,13 @@ class SceneEngine:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
         """``(T_world_cam, T_base_cam, fix, guard)`` for a frame posed by the
         URDF and the lift (``T_world_raw``): its pose with the floor fit's
-        correction of the torso, the correction used, and the pixels to drop
-        as below the floor (None: no guard).
+        height correction, the correction used, and the pixels to drop as
+        below the floor (None: no guard).
 
         See :mod:`almond_axol.scene.floor`. The head camera's frame is folded
         into the fit first, on its raw pose, and the correction goes to the
-        poser (:attr:`RobotPoser.body_fix`): it moves the torso, so the head
-        camera, the arms and the wrist cameras all move together. The guard
+        poser (:attr:`RobotPoser.body_fix`): it moves everything on the lift,
+        so the head camera, the arms and the wrist cameras all move together. The guard
         only runs for the camera with the fit, once the floor has been
         fitted, so a camera that never sees the floor loses nothing.
         """
@@ -919,7 +919,7 @@ class SceneEngine:
             sub = np.where(sub <= cam.max_range, sub, np.float32(0.0))
             pts, _idx = _depth_points(sub, _sub_K(frame.K, step), T_base_raw)
             anchor.update(pts, cam_xy, lift)
-            self.poser.body_fix = anchor.matrix(cam_xy) if anchor.active else None
+            self.poser.body_fix = anchor.matrix() if anchor.active else None
         fix = self.poser.body_fix
         assert cam.link is not None
         T_base_cam = self.poser.fixed(cam.link, T_base_raw, fix)
@@ -1492,15 +1492,21 @@ class SceneEngine:
         }
 
     def _floor_status(self) -> dict[str, Any] | None:
-        """The floor fit's correction: ``{"offsetM", "tiltDeg", "fix"}``
-        (``fix``: the torso's correction in the base frame, 12 numbers)."""
+        """The floor fit: ``{"offsetM", "tiltDeg", "tiltXYDeg", "fix"}``.
+
+        ``offsetM`` is the height correction, ``fix`` the same as a 4x4 in
+        the base frame (12 numbers). ``tiltDeg`` is how far the floor looks
+        tilted to the head camera, and ``tiltXYDeg`` its slope along the
+        base's ``x`` and ``y``: measured, not applied (see
+        :mod:`almond_axol.scene.floor`).
+        """
         for cam in self.cams.values():
             a = cam.anchor
             if a is not None and a.active:
-                tilt = math.degrees(math.atan(float(np.hypot(*a.tilt))))
                 out: dict[str, Any] = {
                     "offsetM": round(a.offset, 3),
-                    "tiltDeg": round(tilt, 2),
+                    "tiltDeg": round(a.tilt_deg, 2),
+                    "tiltXYDeg": [round(math.degrees(math.atan(v)), 2) for v in a.tilt],
                 }
                 fix = self.poser.body_fix
                 if fix is not None:

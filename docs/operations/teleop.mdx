@@ -95,7 +95,7 @@ On Axol on Jelly with a lidar, the scene lines up with the lidar map, so it stay
 
 How often the head camera updates the scene depends on the [Compute](https://almond.bot/compute) module: up to 10 times a second on Thor, 6 on AGX Orin and 3 on Orin NX.
 
-Axol also uses the floor the head camera sees to place the lift column and the torso, with the cameras and arms on them, so the floor and the objects on it sit at their real height for the arms. It measures this in the first few seconds of Teleop and each time the lift moves. In between, the 3D view draws the column, torso and arms in a fixed place.
+Axol also uses the floor the head camera sees to set the height of the lift column and the torso, with the cameras and arms on them, so the floor and the objects on it sit at their real height for the arms. It measures this in the first few seconds of Teleop and each time the lift moves. In between, the 3D view draws the column, torso and arms in a fixed place.
 
 ### Live view
 

@@ -206,9 +206,11 @@ function leanAbout(pivot: Vector3, deg: number, up: number): number[] {
   return Array.from(new Matrix4().copy(m).transpose().elements.slice(0, 12))
 }
 
-// Where the lift column leaves the base (scene/posing.py, RobotPoser.lean_pivot).
+// Where the lift column leaves the base (the top of the base's column).
 const COLUMN_TOP = new Vector3(0, 0, 0.48897419)
-// The fit on the robot this was made for: 2.84 degrees and 3.4 cm.
+// The Host Computer's fit on Axol on Jelly: the lifted part 3.4 cm higher, straight up.
+const RAISE = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.034]
+// Any rigid fit is drawn as one piece: one that also leans, for the tests below.
 const LEAN = leanAbout(COLUMN_TOP, 2.84, 0.034)
 
 describe("the drawn lift column", () => {
@@ -244,21 +246,20 @@ describe("the drawn lift column", () => {
     expect(furthest(drawn(robot, "deck"), drawn(plain, "deck"))).toBe(0)
   })
 
-  it.each([0, 0.1, TRAVEL])("keeps the column on the base with the lift at %f", (q) => {
-    place(q, LEAN)
+  it.each([0, 0.1, TRAVEL])("keeps the column straight on the base with the lift at %f", (q) => {
+    place(q, RAISE)
     // The lift's section, along its axis (its ends' middles, as moved).
     const move = liftedMove()
     const stage = drawn(plain, "lift_stage")
     const low = endOf(stage, "bottom").applyMatrix4(move)
     const high = endOf(stage, "top").applyMatrix4(move)
-    // Where the base's column ends, it is still centred on it ...
+    // Centred on the base's column, and upright ...
     const top = endOf(drawn(robot, "jelly"), "top")
-    const at = low.clone().lerp(high, (top.z - low.z) / (high.z - low.z))
-    expect(Math.abs(at.x - top.x)).toBeLessThan(0.002)
-    expect(Math.abs(at.y - top.y)).toBeLessThan(0.002)
-    // ... and it leans by the tilt alone.
-    const lean = (Math.atan2(high.x - low.x, high.z - low.z) * 180) / Math.PI
-    expect(lean).toBeCloseTo(2.84, 3)
+    expect(Math.abs(high.x - top.x)).toBeLessThan(0.002)
+    expect(Math.abs(high.y - top.y)).toBeLessThan(0.002)
+    expect(Math.hypot(high.x - low.x, high.y - low.y)).toBeLessThan(1e-9)
+    // ... and 3.4 cm higher.
+    expect(high.z - endOf(stage, "top").z).toBeCloseTo(0.034, 9)
   })
 
   it("agrees with a bare model frame by frame", () => {

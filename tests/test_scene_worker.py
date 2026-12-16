@@ -265,9 +265,8 @@ def _T(rows: list[float]) -> np.ndarray:
 
 
 def test_a_body_higher_than_the_model_takes_the_arms_with_the_head_camera() -> None:
-    # The lift reads 9 cm low and the column leans 1.5 degrees from where it
-    # leaves the base: the torso and everything on it (the head camera, the
-    # arms, the wrist cameras) sit off the model by the same amount. The
+    # The lift reads 9 cm low: the torso and everything on it (the head
+    # camera, the arms, the wrist cameras) sit 9 cm above the model. The
     # floor fit must move them together, not the head camera against the
     # arms.
     wrist = "left_wrist_camera_optical"
@@ -282,19 +281,17 @@ def test_a_body_higher_than_the_model_takes_the_arms_with_the_head_camera() -> N
         link: poser.base_from(link, rig.q_left, np.zeros(8), 1.0)
         for link in (HEAD, "root", "left_gripper", wrist)
     }
-    tilt = math.radians(1.5)
-    normal = np.array([math.sin(tilt), 0.0, math.cos(tilt)])
-    assert poser.lean_pivot is not None
-    truth = correction(FloorFit(normal, -0.09, 0), model[HEAD][:2, 3], poser.lean_pivot)
+    truth = np.eye(4)
+    truth[2, 3] = 0.09
     for cam in rig.engine.cams.values():
         cam.sim.frame = lambda t, T, render=cam.sim.frame: render(t, truth @ T)
     assert rig.run(4.0) >= 12
     status = rig.engine.status()
     assert status["floor"]["offsetM"] == pytest.approx(0.09, abs=0.02)
-    assert status["floor"]["tiltDeg"] == pytest.approx(1.5, abs=0.3)
+    assert status["floor"]["tiltDeg"] < 0.3
     fix = _T(status["floor"]["fix"])
     lin, ang = pose_distance(fix, truth)
-    assert lin < 0.02 and ang < math.radians(0.4)
+    assert lin < 0.02 and ang == 0.0
     # The floor is on zero, where only the wrist camera sees it too: no
     # second floor 9 cm below.
     pts = rig.points()
@@ -341,6 +338,34 @@ def test_a_body_higher_than_the_model_takes_the_arms_with_the_head_camera() -> N
     # Closing the head camera drops the correction.
     engine.set_sources([])
     assert poser.body_fix is None
+
+
+def test_a_tilted_floor_is_measured_but_the_torso_stays_straight() -> None:
+    # The head camera looks 1.5 degrees further down than the model says (its
+    # calibration is off): the floor looks tilted. The base, the column and
+    # the torso stand straight, so the fit corrects the height alone and
+    # reports the tilt.
+    rig = Rig([sim_spec("overhead", world="tabletop")])
+    cam = rig.engine.cams["overhead"]
+    poser = rig.poser
+    head = poser.base_from(HEAD, None, None, 1.0, raw=True)
+    tilt = math.radians(1.5)
+    normal = np.array([math.sin(tilt), 0.0, math.cos(tilt)])
+    off = correction(FloorFit(normal, 0.0, 0), head[:2, 3])
+    render = cam.sim.frame
+    cam.sim.frame = lambda t, T: render(t, off @ T)
+    assert rig.run(4.0) >= 6
+    floor = rig.engine.status()["floor"]
+    assert floor["tiltDeg"] == pytest.approx(1.5, abs=0.3)
+    assert abs(floor["tiltXYDeg"][0]) == pytest.approx(1.5, abs=0.3)
+    assert abs(floor["offsetM"]) < 0.02
+    fix = _T(floor["fix"])
+    np.testing.assert_allclose(fix[:3, :3], np.eye(3))
+    np.testing.assert_allclose(fix[:2, 3], 0.0)
+    T_scene_torso = np.linalg.inv(_T(rig.engine.torso_from_scene()))
+    np.testing.assert_allclose(
+        T_scene_torso[:3, :3], poser.base_from("root")[:3, :3], atol=1e-9
+    )
 
 
 def test_an_item_taken_off_the_table_fades_from_the_scene() -> None:
