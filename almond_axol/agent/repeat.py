@@ -430,8 +430,6 @@ class Arrival:
             "first_try_off_mm": round(self.first_mm, 2),
             "tries": self.tries,
         }
-        if self.felt is not None:
-            out["felt"] = self.felt
         if self.touched:
             out["touched"] = True
             out["touched_before_mm"] = round(self.short_mm, 2)
