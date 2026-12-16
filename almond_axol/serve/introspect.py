@@ -78,6 +78,7 @@ _PRODUCT_LABELS = {
     "mantis_source": "Mantis tracking",
     "mantis_smooth_hz": "Mantis smoothing Hz",
     "payload_kg": "Payload kg per gripper",
+    "save_discards_as_failure": "Save discarded takes",
 }
 
 

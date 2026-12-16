@@ -1487,6 +1487,34 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(results["/head/imu"].status, "PASS")
         self.assertIn("200 Hz", results["/head/imu"].detail)
 
+    def test_failures_number_like_saves(self) -> None:
+        """A discard kept as a failure takes the next number; a deleted one doesn't."""
+
+        def take(outcome: str | None, keep: bool = True) -> None:
+            self.session.start("task")
+            self._record(time.perf_counter())
+            time.sleep(0.05)
+            self.session.stop_capture()
+            if keep:
+                self.session.save(outcome, {})
+            else:
+                self.session.cancel()
+
+        take(None)  # a save: the collector leaves the outcome unset
+        take("failure")  # an operator discard, kept
+        take(None, keep=False)  # an automatic rejection
+        take("success")
+        self.assertEqual(episode_indices(self.root), [0, 1, 2])
+        self.assertEqual(self.session.episode_count, 3)
+        self.assertEqual(list(self.root.glob("*.partial")), [])
+        outcomes = []
+        for index in range(3):
+            with (self.root / f"episode_{index:06d}.mcap").open("rb") as f:
+                metadata = {r.name: r.metadata for r in make_reader(f).iter_metadata()}
+            self.assertEqual(metadata["episode"]["index"], str(index))
+            outcomes.append(metadata["episode"]["outcome"])
+        self.assertEqual(outcomes, ["success", "failure", "success"])
+
     def test_episode_metadata_adds_to_the_session_pairs(self) -> None:
         self.session.config["episode_metadata"] = {"site": "lab-2", "object": "cup"}
         self.session.start("task")
@@ -1887,6 +1915,28 @@ class CollectDataSetupTest(unittest.TestCase):
         )
         self.assertEqual(
             CollectDataConfig(repo_id="a/b", task="t").mcap_keyframe_interval, 1
+        )
+
+    def test_save_discarded_takes_is_an_off_by_default_run_switch(self) -> None:
+        from almond_axol.cli.collect_data import CollectDataConfig
+        from almond_axol.serve.commands import COMMANDS
+        from almond_axol.serve.introspect import build_schema
+
+        self.assertIn(
+            "save_discards_as_failure", COMMANDS["collect-data"].per_run_fields
+        )
+        schema = build_schema(CollectDataConfig)
+        (node,) = [n for n in schema.nodes if n["key"] == "save_discards_as_failure"]
+        self.assertEqual(node["label"], "Save discarded takes")
+        self.assertEqual(node["type"], "boolean")
+        self.assertIs(node["default"], False)
+        self.assertEqual(
+            node["help"],
+            "Save each take you discard as an MCAP episode marked as a failure.",
+        )
+        self.assertEqual(
+            schema.emit["save_discards_as_failure"]["flag"],
+            "--save_discards_as_failure",
         )
 
 

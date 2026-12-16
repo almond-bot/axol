@@ -2561,8 +2561,8 @@ export function applyPolicyTypeRules(fields: SchemaField[], custom: boolean): Sc
 /** The shared setting that picks LeRobot or MCAP episodes. */
 export const RECORDING_FORMAT_SETTING = "recording.format"
 
-/** Collect data's per-run fields that only an MCAP episode saves. */
-const MCAP_ONLY_RUN_FIELDS = new Set(["operator", "episode_metadata"])
+/** Collect data's per-run fields that only apply to MCAP episodes. */
+const MCAP_ONLY_RUN_FIELDS = new Set(["operator", "episode_metadata", "save_discards_as_failure"])
 
 /**
  * Whether this run records MCAP episodes: the run's own `format` arg, else the

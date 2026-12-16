@@ -1058,6 +1058,16 @@ class CollectDataConfig:
     format: RecordingFormat = "lerobot"
     operator: str = ""
     """Who is recording. Saved in each MCAP episode."""
+    # MCAP only, off by default: an operator's discard (panel Discard,
+    # headset reset+record) saves the take as an episode with
+    # ``outcome: failure`` instead of deleting it, so failed attempts are
+    # recorded too. The take is not trimmed: it keeps the frames up to the
+    # discard. Automatic rejections (empty take, capture failure, contact, a
+    # stop mid-take) still leave nothing behind. LeRobot datasets have no
+    # outcome field and always delete discards. A per-run switch on the
+    # panel's Collect data card.
+    save_discards_as_failure: bool = False
+    """Save each take you discard as an MCAP episode marked as a failure."""
     episode_metadata: str = ""
     """Extra key=value pairs saved in each MCAP episode, separated by commas."""
     mcap_topics: str = ""
@@ -1353,7 +1363,7 @@ class _NullCollectControl:
     def note_saving(self) -> None:
         pass
 
-    def note_saved(self) -> None:
+    def note_saved(self, clear_notes: bool = True) -> None:
         pass
 
     def note_contact(self) -> None:
@@ -1567,12 +1577,15 @@ class _QueueCollectControl:
     def note_saving(self) -> None:
         self._set("saving", "Saving episode…")
 
-    def note_saved(self) -> None:
+    def note_saved(self, clear_notes: bool = True) -> None:
+        """An episode was saved. ``clear_notes=False`` keeps the episode
+        notes for a retake (a discard kept as a failure episode)."""
         with self._lock:
             self._episodes_recorded += 1
             self._rejection = None
-            # Each episode gets its own: the next one starts empty.
-            self._episode_meta = ""
+            if clear_notes:
+                # Each episode gets its own: the next one starts empty.
+                self._episode_meta = ""
 
     def note_contact(self) -> None:
         self._set(
@@ -3585,15 +3598,58 @@ def _run_session(
         _logger.warning(reason)
         control.note_rejected(reason)
 
+    def _save_take(*, failure: bool = False) -> bool:
+        """Write the just-ended take as an episode; False if it was refused.
+
+        ``failure`` marks an operator discard kept as an ``outcome: failure``
+        episode (MCAP only): the operator's episode notes stay in the panel
+        for the retake, as they do for a deleted discard.
+        """
+        nonlocal episodes_recorded
+        # The panel's per-episode metadata (MCAP episodes only).
+        give = getattr(recorder, "set_episode_metadata", None)
+        take = getattr(control, "episode_metadata", None)
+        if give is not None and take is not None:
+            give(take())
+        try:
+            recorder.save_episode()
+        except RecorderDatasetSaveError:
+            # The commit phase began and the writer state is uncertain:
+            # nothing per-episode can recover this, unwind the session.
+            raise
+        except RuntimeError as exc:
+            # A per-episode refusal (capture fault, encoder frame drops,
+            # a video segment that would not mux): the recorder has
+            # discarded the take and is still usable, so keep the session
+            # up like collect-dagger does instead of tearing everything
+            # down over one lost episode. Durability failures are a
+            # different type (EpisodeDurabilityError) and still unwind.
+            _reject_take(f"Episode {episode_idx + 1} was NOT saved: {exc}")
+            return False
+        # The serve unit records as root into the operator's home; hand the
+        # tree back after every save so a crash never leaves a root-owned
+        # dataset behind (no-op off the root service).
+        restore_dataset_ownership(dataset_root)
+        episodes_recorded += 1
+        control.note_saved(clear_notes=not failure)
+        return True
+
     def _wrap_up_episode(
         recording: bool,
         rerecord: bool,
         captured_rows: int,
         capture_failure: str | None,
         tracking_reason: str | None = None,
+        *,
+        save_as_failure: bool = False,
     ) -> None:
-        """Save or discard the just-ended episode and announce the result."""
-        nonlocal episodes_recorded
+        """Save or discard the just-ended episode and announce the result.
+
+        ``save_as_failure``: the operator discarded this take and it is kept
+        as an ``outcome: failure`` episode instead (see
+        ``CollectDataConfig.save_discards_as_failure``). The caller decides
+        it, since the panel's saving state depends on it too.
+        """
         if capture_failure is not None and tracking_reason is not None:
             _reject_take(
                 f"Episode {episode_idx + 1} was not saved: {tracking_reason}; "
@@ -3611,6 +3667,16 @@ def _run_session(
             # covers a future recorder implementation that reports the live
             # poll before its finish reply carries the same rejection.
             _discard_episode()
+        elif rerecord and save_as_failure:
+            # Reached only with a clean capture (the branches above) and
+            # recorded rows (the caller's condition).
+            _logger.info("Saving the discarded episode as a failure…")
+            recorder.set_outcome("failure")
+            if _save_take(failure=True):
+                _logger.info(
+                    f"Saved discarded episode {recorder.episode_count()} as a "
+                    f"failure ({episodes_recorded} this session)."
+                )
         elif rerecord:
             _logger.info("Re-recording episode.")
             if recording:
@@ -3624,36 +3690,11 @@ def _run_session(
             _discard_episode()
         elif recording:
             _logger.info("Saving episode…")
-            # The panel's per-episode metadata (MCAP episodes only).
-            give = getattr(recorder, "set_episode_metadata", None)
-            take = getattr(control, "episode_metadata", None)
-            if give is not None and take is not None:
-                give(take())
-            try:
-                recorder.save_episode()
-            except RecorderDatasetSaveError:
-                # The commit phase began and the writer state is uncertain:
-                # nothing per-episode can recover this, unwind the session.
-                raise
-            except RuntimeError as exc:
-                # A per-episode refusal (capture fault, encoder frame drops,
-                # a video segment that would not mux): the recorder has
-                # discarded the take and is still usable, so keep the session
-                # up like collect-dagger does instead of tearing everything
-                # down over one lost episode. Durability failures are a
-                # different type (EpisodeDurabilityError) and still unwind.
-                _reject_take(f"Episode {episode_idx + 1} was NOT saved: {exc}")
-                return
-            # The serve unit records as root into the operator's home; hand the
-            # tree back after every save so a crash never leaves a root-owned
-            # dataset behind (no-op off the root service).
-            restore_dataset_ownership(dataset_root)
-            episodes_recorded += 1
-            control.note_saved()
-            _logger.info(
-                f"Saved episode {recorder.episode_count()} "
-                f"({episodes_recorded} this session)."
-            )
+            if _save_take():
+                _logger.info(
+                    f"Saved episode {recorder.episode_count()} "
+                    f"({episodes_recorded} this session)."
+                )
         else:
             _logger.info("Episode ended before recording started, skipping.")
 
@@ -3746,6 +3787,12 @@ def _run_session(
                 teleop.get_teleop_events()
                 teleop.send_feedback_state(VRState.DATA_COLLECTION)
                 continue
+
+            # Only the operator's own discard sets rerecord in the episode
+            # loop (Stop and contact are handled above). The checks below
+            # also set it for automatic rejections (empty take, quality
+            # gate), which are never kept, so record the discard first.
+            operator_discard = recording and rerecord
 
             # LeRobot refuses ``save_episode`` when the capture thread did not
             # manage to append even one row. This can happen when an episode is
@@ -3848,7 +3895,23 @@ def _run_session(
                             "; ".join(qa_reasons),
                         )
 
-            if recording and not rerecord and capture_failure is None:
+            # An operator discard is kept as an ``outcome: failure`` episode
+            # when there is something to keep (MCAP only: LeRobot datasets
+            # have no outcome field).
+            save_as_failure = (
+                operator_discard
+                and mcap_mode
+                and getattr(cfg, "save_discards_as_failure", False)
+                and captured_rows > 0
+                and capture_failure is None
+            )
+            if save_as_failure:
+                # The discard left the headset idle; block its controls until
+                # the write completes, as a save does.
+                teleop.send_feedback_state(VRState.SAVING)
+            if (
+                recording and not rerecord and capture_failure is None
+            ) or save_as_failure:
                 # Mirror the headset's SAVING state in the panel for the whole
                 # rest-pose + save stretch (recording controls are blocked).
                 control.note_saving()
@@ -3880,6 +3943,7 @@ def _run_session(
                     _tracking_capture_reason(qa, capture_failure)
                     if recording and mantis_mode
                     else None,
+                    save_as_failure=save_as_failure,
                 )
                 home_future.result()
             except BaseException:

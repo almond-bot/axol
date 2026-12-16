@@ -309,7 +309,7 @@ describe("supervisor pure helpers", () => {
     expect(isCustomPolicyRun({ policy_type: "act" })).toBe(false)
   })
 
-  it("shows Operator and Episode metadata only for an MCAP recording", () => {
+  it("shows the MCAP-only fields only for an MCAP recording", () => {
     const field = (key: string): SchemaField => ({
       kind: "field",
       key,
@@ -318,7 +318,13 @@ describe("supervisor pure helpers", () => {
       default: null,
       required: false,
     })
-    const fields = ["repo_id", "task", "operator", "episode_metadata"].map(field)
+    const fields = [
+      "repo_id",
+      "task",
+      "operator",
+      "episode_metadata",
+      "save_discards_as_failure",
+    ].map(field)
     expect(applyRecordingFormatRules(fields, true)).toBe(fields)
     expect(applyRecordingFormatRules(fields, false).map((f) => f.key)).toEqual(["repo_id", "task"])
     // The run's own format wins; otherwise the saved Recording format decides.
