@@ -109,6 +109,10 @@ EARLY_MM = 1.5
 # Sent past a point to touch it, and this much short of that (mm) at the end:
 # something holds it up. Three standard deviations of where it ends in free air.
 HELD_UP_MM = 1.2
+# A push at the fingertips of at least this much (N) when it is there, about
+# four times the reading's noise over its last few checks: it pressed on
+# something.
+PRESSED_N = 0.6
 
 
 def span(arm: str) -> slice:
@@ -221,6 +225,9 @@ class Goal:
     that isn't a touch."""
     force: float | None = None
     """The push (N) that counts as that touch; None: the usual one."""
+    press: bool = False
+    """The point is where it touches: ``beyond`` is how far past it the gripper
+    is sent, to push there, and nothing has to be felt."""
 
 
 @dataclass
@@ -354,7 +361,19 @@ def run(
     return {
         "touched": False,
         "contact": contact,
-        "felt_n": max((float(v[2]) for v in feel.log), default=0.0) if feel else None,
+        "felt_n": (
+            float(np.median([v[2] for v in feel.log[-8:]]))
+            if feel and feel.log
+            else None
+        ),
+        "felt": None
+        if feel is None
+        else [
+            len(feel.log),
+            round(max((v[2] for v in feel.log), default=0.0), 2),
+            round(feel.threshold, 2),
+            guard.watched,
+        ],
     }
 
 
@@ -402,6 +421,7 @@ class Arrival:
     short_mm: float = 0.0
     """With a touch: how far before the point it was (negative: past it)."""
     good: bool = True
+    felt: Any = None
 
     def summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -410,6 +430,8 @@ class Arrival:
             "first_try_off_mm": round(self.first_mm, 2),
             "tries": self.tries,
         }
+        if self.felt is not None:
+            out["felt"] = self.felt
         if self.touched:
             out["touched"] = True
             out["touched_before_mm"] = round(self.short_mm, 2)
@@ -440,7 +462,10 @@ def arrive(
     for n in range(1, max(1, tries) + 1):
         way = program(
             session, arm,
-            Goal(goal.q, away, offset, goal.standoff, goal.speed, goal.beyond, goal.force),
+            Goal(
+                goal.q, away, offset, goal.standoff, goal.speed, goal.beyond,
+                goal.force, goal.press,
+            ),
         )  # fmt: skip
         if n == 1:
             go_before(tools, session, arm, way)
@@ -456,8 +481,15 @@ def arrive(
         mm, deg = apart(have, want)
         first = mm if result is None else result.first_mm
         result = Arrival(way, q, offset.copy(), first, mm, deg, n)
+        result.felt = felt.get("felt")
         error = np.asarray(goal.q) - q
-        if felt["touched"]:
+        if goal.press and not felt["touched"]:
+            # Pushing where it was taught: how far aside it is is what counts.
+            error, result.off_mm = _aside(session, arm, q, have, want, away)
+            mm = result.off_mm
+            if result.tries == 1:
+                result.first_mm = mm
+        elif felt["touched"]:
             result.touched = True
             tip = felt["contact"]
             at = have[:3, 3] if tip is None else np.asarray(tip, np.float64)
@@ -470,8 +502,11 @@ def arrive(
             result.off_mm = mm = aside
             if result.tries == 1:
                 result.first_mm = mm
-        elif goal.beyond > 0.0 and _held_up(result, have, want, away, goal.beyond):
-            # Too light a push to feel on the way, but it went no further.
+        elif goal.beyond > 0.0 and (
+            _held_up(result, have, want, away, goal.beyond)
+            or (felt.get("felt_n") or 0.0) >= PRESSED_N
+        ):
+            # Too light a push to stop the way in, but it pressed on something.
             result.touched = True
             error, result.off_mm = _aside(session, arm, q, have, want, away)
             mm = result.off_mm

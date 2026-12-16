@@ -63,9 +63,11 @@ PIVOT_GOOD_MM = 2.5
 SEEN_MM = 1.5
 # The furthest an end may be from the fingertips (m).
 REACH_MOST_M = 0.35
-# A slip under this (mm) is none. Over SLIP_MOST_MM or SLIP_MOST_DEG the tool
+# A slip under this (mm, degrees) is none: the camera's own noise. Over SLIP_MOST_MM or SLIP_MOST_DEG the tool
 # is measured again instead of corrected.
-SLIP_MM = 0.25
+SLIP_MM, SLIP_DEG = 0.5, 1.0
+# The fewest pixels with the tool's depth for the comparison to keep to them.
+TOOL_PX = 150
 SLIP_MOST_MM = 4.0
 SLIP_MOST_DEG = 8.0
 # What a slip along the line of sight may be, as a share of the one seen.
@@ -257,7 +259,7 @@ class Slip:
 
     @property
     def none(self) -> bool:
-        return self.mm < SLIP_MM and self.deg < 0.3
+        return self.mm < SLIP_MM and self.deg < SLIP_DEG
 
 
 def slip(tool: HeldTool, was: Look, now: Look) -> Slip:
@@ -291,9 +293,10 @@ def slip(tool: HeldTool, was: Look, now: Look) -> Slip:
     z = cv2.resize(
         was.depth.astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST
     )
-    near = ~np.isfinite(z) | (np.abs(z - float(np.mean(depth))) < DEEP_M)
+    near = np.isfinite(z) & (np.abs(z - float(np.mean(depth))) < DEEP_M)
     near = cv2.dilate(near.astype(np.uint8), np.ones((5, 5), np.uint8))
-    strip[near == 0] = 0
+    if int(((near > 0) & (strip > 0)).sum()) >= TOOL_PX:
+        strip[near == 0] = 0
     blur = lambda g: cv2.GaussianBlur(g, (0, 0), 1.2).astype(np.float32)  # noqa: E731
     ref, cur = blur(was.gray), blur(now.gray)
     patch = ref[y0:y1, x0:x1]
@@ -402,8 +405,9 @@ def keep_out_check(
         ):
             if found and tool.arm in work:
                 there = scene.points[found]
-                far = np.linalg.norm(there - work[tool.arm], axis=1) > WORK_M
-                near[k] = bool(far.any())
+                spots = np.asarray(work[tool.arm], np.float64).reshape(-1, 3)
+                gap = np.linalg.norm(there[:, None] - spots[None], axis=2).min(1)
+                near[k] = bool((gap > WORK_M).any())
             else:
                 near[k] = bool(found)
         if _comes_near(near):

@@ -137,17 +137,17 @@ class StationTools:
         return session, station
 
     def step_back(self, session: Any, arm: str) -> None:
-        """Back out of the point ``arm`` stands at, the way it came in."""
+        """Back out of the point ``arm`` stands at, the way it came in. Where
+        it works stays where its hot or sharp tool may come near, until it
+        works somewhere else."""
         at = self.at.pop(arm, None)
         self.aim.pop(arm, None)
         if at is None:
-            self._work.pop(arm, None)
             return
         way = at[3]
         here = np.asarray(session.current_q(), np.float64)[repeat.span(arm)]
         if float(np.abs(way.inward - here).max(axis=1).min()) < math.radians(3.0):
             repeat.leave(self.tools, session, arm, way)
-        self._work.pop(arm, None)
 
     def _tool_of(self, name: str | None, arm: str) -> HeldTool | None:
         if not name:
@@ -284,9 +284,7 @@ class StationTools:
         station.put(kept)
         self.stations.save(station)
         self.at[arm] = (station.name, label, None, way)
-        self._work[arm] = T[:3, 3] + T[:3, :3] @ np.asarray(
-            held.end if held is not None else (0.0, 0.0, 0.0)
-        )
+        self._work[arm] = st.ends_of(station, arm)
         out: dict[str, Any] = {
             "taught": label, "station": station.name, "arm": arm,
             "gripper_cm": [round(float(v) * 100.0, 2) for v in T[:3, 3]],
@@ -476,7 +474,12 @@ class StationTools:
         tool = None if not entry.get("tool") else self.held.find(entry["tool"])
         reach = 0.0 if tool is None else tool.reach
         self.step_back(session, arm)
-        self._work[arm] = (M @ was.T_tip)[:3, 3]
+        # Where it looks from is where it works, the station moved by M.
+        frame = np.asarray(station.now) @ np.linalg.inv(np.asarray(station.frame))
+        ends = st.ends_of(station, arm)
+        if len(ends):
+            ends = (M @ np.linalg.inv(frame) @ np.c_[ends, np.ones(len(ends))].T).T
+        self._work[arm] = np.vstack([ends[:, :3], (M @ was.T_tip)[:3, 3]])
         motion = None
         for _ in range(2):
             q = np.asarray(session.current_q(), np.float64).copy()
@@ -536,20 +539,12 @@ class StationTools:
             )
         self.step_back(session, p.arm)
         goal = st.goal_of(session, station, p, slip=slip)
-        T = repeat.tip_of(session, p.arm, goal.q)
-        self._work[p.arm] = T[:3, 3] + T[:3, :3] @ np.asarray(
-            tool.end if tool is not None else (0.0, 0.0, 0.0)
-        )
+        self._work[p.arm] = st.ends_of(station, p.arm)
         if p.via is not None:
             self._through(session, p.arm, np.asarray(p.via))
-        try:
-            got = repeat.arrive(
-                self.tools, session, p.arm, goal,
-                within_mm=within_mm or st.within_mm(p),
-            )  # fmt: skip
-        except AgentError:
-            self._work.pop(p.arm, None)
-            raise
+        got = repeat.arrive(
+            self.tools, session, p.arm, goal, within_mm=within_mm or st.within_mm(p)
+        )
         self.at[p.arm] = (station.name, p.name, p.part, got.way)
         out: dict[str, Any] = {
             "station": station.name, "point": p.name, "arm": p.arm, "ok": got.good,
@@ -919,7 +914,6 @@ class StationTools:
             self.tools, session, p.arm, goal,
             times=int(_within(times, 3, 20, "times", 8)), look=look if camera else None,
         )  # fmt: skip
-        self._work.pop(p.arm, None)
         got.update(station=station.name, point=p.name, arm=p.arm, at=held_tool.now())
         with contextlib.suppress(OSError):
             with (self.stations.root / "repeat.jsonl").open("a") as f:

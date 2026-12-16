@@ -60,7 +60,9 @@ NAME_CHARS = 60
 HISTORY_KEPT = 2000
 HISTORY_USED = 20
 # A point's own error when it was taught (mm, one standard deviation), by how.
-TAUGHT_MM = {"hand": 0.3, "camera": 0.8, "contact": 0.5, "nudge": 0.3, "pattern": 0.5}
+TAUGHT_MM = {"hand": 0.3, "camera": 0.8, "contact": 0.5, "nudge": 0.3, "pattern": 0.2}
+# The furthest a point is pushed into by going past it (m).
+PRESS_MOST_M = 0.003
 # What is asked of a point when nothing is said (mm).
 TOLERANCE_MM = 2.0
 # A point is refused when this many standard deviations don't fit into its
@@ -120,6 +122,7 @@ DO = {
     "dwell_s": "how long to stay (s)",
     "push_n": "press on it until this push (N), up to beyond_mm past the point",
     "beyond_mm": "how far past the point to go for the touch (mm)",
+    "press_mm": "the point is a touch: push there by going this far past it (mm)",
     "opening": "open or close the gripper to this there (0 to 1)",
     "expect_held": "whether the gripper must hold something after that",
 }
@@ -396,6 +399,18 @@ def shift_at(cov: Any, about: Any, where: Any) -> float:
     return float(np.sqrt(np.trace(J @ np.asarray(cov, np.float64) @ J.T)))
 
 
+def ends_of(station: Station, arm: str) -> np.ndarray:
+    """Where the station's points of ``arm`` are now: the tool's end, else the
+    gripper's tip (torso frame, ``(n, 3)``)."""
+    now = np.asarray(station.now)
+    out = [
+        (now @ np.asarray(p.end if p.end is not None else p.tip))[:3, 3]
+        for p in station.points
+        if p.arm == arm
+    ]
+    return np.array(out).reshape(-1, 3)
+
+
 def target_of(station: Station, point: Point) -> np.ndarray:
     """The gripper tip's pose for ``point`` now (torso frame)."""
     return np.asarray(station.now) @ np.asarray(point.tip)
@@ -483,6 +498,9 @@ def goal_of(
     force = point.do.get("push_n")
     if force is not None and beyond <= 0.0:
         beyond = 0.004
+    press = float(point.do.get("press_mm") or 0.0) / 1000.0
+    if press > 0.0:
+        beyond = min(press, PRESS_MOST_M)
     return repeat.Goal(
         q,
         away,
@@ -491,6 +509,7 @@ def goal_of(
         float(point.speed),
         beyond,
         None if force is None else float(force),
+        press > 0.0,
     )
 
 
