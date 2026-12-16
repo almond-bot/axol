@@ -323,10 +323,10 @@ function BaseEase({
 }
 
 /**
- * Draws each robot's torso where the scene's floor fit puts it (see
- * `lib/torso-fix.ts`), so the arms line up with the scene they reach into.
- * Mounted after `BaseEase` and before the overlays, which read the torso's
- * pose in the same frame.
+ * Draws each robot's lift column, torso and arms where the scene's floor fit
+ * puts them (see `lib/torso-fix.ts`), so the arms line up with the scene they
+ * reach into. Mounted after `BaseEase` and before the overlays, which read
+ * the torso's pose in the same frame.
  */
 function TorsoFix({ robots, stream }: { robots: URDFRobot[]; stream: SceneStream }) {
   const { status } = useSyncExternalStore(stream.subscribe, stream.getSnapshot)
@@ -336,7 +336,7 @@ function TorsoFix({ robots, stream }: { robots: URDFRobot[]; stream: SceneStream
     latest.current = fix
     invalidate()
   }, [fix])
-  // The lift moves the torso along a leaning column, so place it every frame.
+  // Checked every frame, so a robot that is swapped in takes it at once.
   useFrame(() => {
     for (const robot of robots) {
       if (applyTorsoFix(robot, latest.current)) robot.updateMatrixWorld(true)

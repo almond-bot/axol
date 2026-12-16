@@ -20,8 +20,8 @@ const URDFS = resolve(process.cwd(), "../almond_axol/kinematics/urdf")
 
 // The Host Computer's own numbers (scene/posing.py, a RobotPoser with
 // body_fix set): the left arm bent, the lift partly lowered, and a floor fit
-// that lifts the torso 4 cm and leans it 2 degrees. Each link's pose is in
-// the base's floor frame.
+// that lifts the column and the torso 4 cm and leans them 2 degrees. Each
+// link's pose is in the base's floor frame.
 const JOINTS: Record<string, number> = {
   left_s1_0: 0.3,
   left_s2_0: -0.5,
@@ -47,7 +47,10 @@ const POSED: Record<string, number[]> = {
     -0.622406947, -0.224064635, -0.749936418, 0.479957028, 0.583454967, 0.505847804, -0.635372569,
     0.53562286, 0.521718213, -0.833014429, -0.184111563, 0.613449139,
   ],
-  lift_stage: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -0.173126],
+  lift_stage: [
+    0.999610129, -0.000292403, -0.027919597, 0.00361300715, -0.000292403, 0.999780698, -0.020939698,
+    0.00270975616, 0.027919597, 0.020939698, 0.999390827, -0.132610338,
+  ],
   jelly: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -0.010026],
 }
 
@@ -114,24 +117,27 @@ describe("applyTorsoFix", () => {
     applyTorsoFix(robot, FIX)
     const before = inFloor(robot, "root")
     pose(robot, { lift: JOINTS.lift - 0.05 })
-    expect(applyTorsoFix(robot, FIX)).toBe(true)
+    // The correction sits above the lift: moving the lift leaves it be.
+    expect(applyTorsoFix(robot, FIX)).toBe(false)
     const after = inFloor(robot, "root")
-    const moved = [after[3] - before[3], after[7] - before[7], after[11] - before[11]]
-    expect(Math.hypot(...moved)).toBeGreaterThan(0.04)
-    // The fit pivots on the floor, so a torso that moved keeps its lean.
+    const moved = new Vector3(after[3] - before[3], after[7] - before[7], after[11] - before[11])
+    // Twice the lift (both stages), along the leaning column.
+    expect(moved.length()).toBeCloseTo(0.1, 6)
+    expect(moved.normalize().dot(new Vector3(FIX[2], FIX[6], FIX[10]))).toBeCloseTo(1, 6)
+    // ... and the torso keeps its lean.
     expectPose(
       after.filter((_, i) => i % 4 !== 3),
       before.filter((_, i) => i % 4 !== 3)
     )
   })
 
-  it("leaves the base and the lift where the model has them", () => {
+  it("leaves the base where the model has it", () => {
     const plain = robotOf()
     pose(plain, JOINTS)
     const robot = robotOf()
     pose(robot, JOINTS)
     applyTorsoFix(robot, FIX)
-    for (const name of ["jelly", "lift_stage"]) {
+    for (const name of ["jelly", "deck", "lidar", "wheel_1_link"]) {
       expectPose(inFloor(robot, name), inFloor(plain, name))
     }
   })
@@ -191,6 +197,20 @@ function endOf(points: Vector3[], end: "top" | "bottom"): Vector3 {
   return new Vector3(mid("x"), mid("y"), at)
 }
 
+/** A floor fit that leans `deg` forward about `pivot` (floor frame) and lifts `up`. */
+function leanAbout(pivot: Vector3, deg: number, up: number): number[] {
+  const a = (deg * Math.PI) / 180
+  const m = new Matrix4().makeRotationY(a)
+  const p = pivot.clone().sub(pivot.clone().applyMatrix4(m))
+  m.setPosition(p.x, p.y, p.z + up)
+  return Array.from(new Matrix4().copy(m).transpose().elements.slice(0, 12))
+}
+
+// Where the lift column leaves the base (scene/posing.py, RobotPoser.lean_pivot).
+const COLUMN_TOP = new Vector3(0, 0, 0.48897419)
+// The fit on the robot this was made for: 2.84 degrees and 3.4 cm.
+const LEAN = leanAbout(COLUMN_TOP, 2.84, 0.034)
+
 describe("the drawn lift column", () => {
   const plain = robotWithMeshes()
   const robot = robotWithMeshes()
@@ -202,8 +222,8 @@ describe("the drawn lift column", () => {
     return applyTorsoFix(robot, fix)
   }
 
-  /** The torso's move, for a point in the `jelly` link's frame. */
-  function torsoMove(): Matrix4 {
+  /** The lifted part's move, for a point in the `jelly` link's frame. */
+  function liftedMove(): Matrix4 {
     const at = (r: URDFRobot) => {
       ;(r as unknown as Object3D).updateMatrixWorld(true)
       return link(r, "jelly").matrixWorld.clone().invert().multiply(link(r, "root").matrixWorld)
@@ -211,60 +231,57 @@ describe("the drawn lift column", () => {
     return at(robot).multiply(at(plain).invert())
   }
 
-  it.each([0, 0.05, 0.1, 0.2, TRAVEL])("joins the base to the torso with the lift at %f", (q) => {
-    place(q, FIX)
-    const was = drawn(plain, "lift_stage")
-    const now = drawn(robot, "lift_stage")
-    // The lower end stays in the base's column.
-    expect(endOf(now, "bottom").distanceTo(endOf(was, "bottom"))).toBeLessThan(1e-6)
-    // The upper end is where the torso's column went.
-    const top = endOf(was, "top").applyMatrix4(torsoMove())
-    expect(endOf(now, "top").distanceTo(top)).toBeLessThan(1e-6)
-    expect(top.distanceTo(endOf(was, "top"))).toBeGreaterThan(0.03)
-    // The torso's column still reaches into it.
-    expect(endOf(drawn(robot, "base"), "bottom").z).toBeLessThan(top.z - 0.02)
-    // The base is drawn where it was.
+  it.each([0, 0.05, 0.1, 0.2, TRAVEL])("leans as one rigid piece with the lift at %f", (q) => {
+    place(q, LEAN)
+    const move = liftedMove()
+    // The column's sections, the torso and the arm all take the same move ...
+    for (const name of ["lift_stage", "base", "s1", "head", "left_e1", "left_gripper"]) {
+      const want = drawn(plain, name).map((v) => v.applyMatrix4(move))
+      expect(furthest(drawn(robot, name), want)).toBeLessThan(1e-9)
+    }
+    // ... and the base none.
     expect(furthest(drawn(robot, "jelly"), drawn(plain, "jelly"))).toBe(0)
+    expect(furthest(drawn(robot, "deck"), drawn(plain, "deck"))).toBe(0)
   })
 
-  it("moves no frame but the torso's", () => {
-    place(0.1, FIX)
+  it.each([0, 0.1, TRAVEL])("keeps the column on the base with the lift at %f", (q) => {
+    place(q, LEAN)
+    // The lift's section, along its axis (its ends' middles, as moved).
+    const move = liftedMove()
+    const stage = drawn(plain, "lift_stage")
+    const low = endOf(stage, "bottom").applyMatrix4(move)
+    const high = endOf(stage, "top").applyMatrix4(move)
+    // Where the base's column ends, it is still centred on it ...
+    const top = endOf(drawn(robot, "jelly"), "top")
+    const at = low.clone().lerp(high, (top.z - low.z) / (high.z - low.z))
+    expect(Math.abs(at.x - top.x)).toBeLessThan(0.002)
+    expect(Math.abs(at.y - top.y)).toBeLessThan(0.002)
+    // ... and it leans by the tilt alone.
+    const lean = (Math.atan2(high.x - low.x, high.z - low.z) * 180) / Math.PI
+    expect(lean).toBeCloseTo(2.84, 3)
+  })
+
+  it("agrees with a bare model frame by frame", () => {
+    place(0.1, LEAN)
     const bare = robotOf()
     pose(bare, { ...JOINTS, lift: 0.1 })
-    applyTorsoFix(bare, FIX)
+    applyTorsoFix(bare, LEAN)
     for (const name of Object.keys(robot.links)) {
       expectPose(inFloor(robot, name), inFloor(bare, name))
     }
   })
 
   it("follows a fit that changes, and goes straight again without one", () => {
-    place(0.1, FIX)
+    place(0.1, LEAN)
     const first = drawn(robot, "lift_stage")
-    expect(applyTorsoFix(robot, FIX)).toBe(false)
-    const other = [...FIX]
+    expect(applyTorsoFix(robot, LEAN)).toBe(false)
+    const other = [...LEAN]
     other[3] += 0.02
     expect(applyTorsoFix(robot, other)).toBe(true)
     const second = drawn(robot, "lift_stage")
-    expect(endOf(second, "top").x - endOf(first, "top").x).toBeCloseTo(0.02, 6)
-    expect(endOf(second, "bottom").distanceTo(endOf(first, "bottom"))).toBeLessThan(1e-6)
+    expect(second[0].x - first[0].x).toBeCloseTo(0.02, 6)
     expect(applyTorsoFix(robot, null)).toBe(true)
     expect(furthest(drawn(robot, "lift_stage"), drawn(plain, "lift_stage"))).toBeLessThan(1e-9)
     expect(applyTorsoFix(robot, null)).toBe(false)
-  })
-
-  it("leans once the meshes are there", () => {
-    const late = robotWithMeshes()
-    const visuals = link(late, "lift_stage").children.filter(
-      (c) => (c as { isURDFVisual?: boolean }).isURDFVisual
-    )
-    const meshes = visuals.map((v) => v.children[0])
-    visuals.forEach((v) => v.clear())
-    pose(late, JOINTS)
-    expect(applyTorsoFix(late, FIX)).toBe(true)
-    expect(applyTorsoFix(late, FIX)).toBe(false)
-    visuals.forEach((v, i) => v.add(meshes[i]))
-    expect(applyTorsoFix(late, FIX)).toBe(true)
-    place(JOINTS.lift, FIX)
-    expect(furthest(drawn(late, "lift_stage"), drawn(robot, "lift_stage"))).toBeLessThan(1e-9)
   })
 })
