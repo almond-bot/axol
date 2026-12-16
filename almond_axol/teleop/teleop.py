@@ -1293,7 +1293,7 @@ class VRTeleop:
         # Planned moves from the page or the robot agent: the same trip as
         # a return to rest (hardware only). A collision stops the move and
         # the arms go limp until Go to rest. See TeleopArbiter.request_limp.
-        move_watchdog: ContactWatchdog | None = None
+        move_watchdogs: dict[int, ContactWatchdog] = {}
 
         # enable() has already received PyRoKi's first solution before run()
         # can be entered. Publish this exact boundary for the independently
@@ -1405,25 +1405,36 @@ class VRTeleop:
                         prev_iter = 0.0
                 if guard and self._arbiter is not None and left is not None:
                     reason = self._arbiter.take_limp()
-                    limit = self._arbiter.move_contact_limit()
-                    if limit is None:
-                        move_watchdog = None
+                    # Each arm has its own limit: one may be going in on an
+                    # object while the other is on its way.
+                    limits = self._arbiter.move_contact_limits()
+                    if limits == (None, None):
+                        move_watchdogs = {}
                     else:
-                        if move_watchdog is None or move_watchdog.threshold != limit:
-                            move_watchdog = ContactWatchdog(limit)
-                        tripped = move_watchdog.update(
-                            self._robot.torque_residuals()  # type: ignore[attr-defined]
-                        )
-                        if tripped is not None and reason is None:
-                            joint, residual = tripped
-                            reason = (
-                                f"{joint} torque residual {residual:.1f} exceeds "
-                                f"{limit:.1f}"
+                        residuals = self._robot.torque_residuals()  # type: ignore[attr-defined]
+                        for side, limit in enumerate(limits):
+                            if limit is None:
+                                move_watchdogs.pop(side, None)
+                                continue
+                            dog = move_watchdogs.get(side)
+                            if dog is None or dog.threshold != limit:
+                                dog = move_watchdogs[side] = ContactWatchdog(limit)
+                            tripped = dog.update(
+                                tuple(
+                                    r if k == side else None
+                                    for k, r in enumerate(residuals)
+                                )
                             )
+                            if tripped is not None and reason is None:
+                                joint, residual = tripped
+                                reason = (
+                                    f"{joint} torque residual {residual:.1f} "
+                                    f"exceeds {limit:.1f}"
+                                )
                     if reason is not None:
                         _logger.warning("page move contact: %s — going limp", reason)
                         self._arbiter.cancel()
-                        move_watchdog = None
+                        move_watchdogs = {}
                         self._arbiter.note_limp(True)
                         try:
                             await self._core.contact_hold(

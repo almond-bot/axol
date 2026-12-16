@@ -222,6 +222,10 @@ class MoveGuard:
         self.cost = Cost()
         controller = getattr(session, "controller", None)
         self._controller = controller
+        # The arm whose own move this watches, when each arm may have one
+        # (jog/two_arms.py).
+        own = hasattr(controller, "cancel_arm") and watch.arm in ("left", "right")
+        self._own: str | None = watch.arm if own else None
         planner = getattr(controller, "planner", None)
         self._kin = getattr(planner, "kinematics", None)
         threshold = getattr(session, "contact_threshold", None)
@@ -300,7 +304,15 @@ class MoveGuard:
             "agent guard: stopped the move (%s): %s", verdict.kind, verdict.message
         )
         try:
-            self._session.cancel()
+            if self._beside() and (
+                verdict.kind in ("follow", "moved")
+                or (verdict.kind == "contact" and self.watch.touch)
+            ):
+                # This arm's own business: the other arm's move goes on.
+                # Anything else in the way stops both.
+                self._controller.cancel_arm(self._own)
+            else:
+                self._session.cancel()
         except Exception:  # noqa: BLE001 - the agent still sees the verdict
             _logger.exception("agent guard: stopping the move failed")
         if verdict.kind == "contact":
@@ -316,7 +328,7 @@ class MoveGuard:
 
     def tick(self) -> Verdict | None:
         """Check the running move once; the verdict when it must stop."""
-        move = self._controller.running_move()
+        move = self._running()
         if move is None:
             return None
         self.watched += 1
@@ -324,9 +336,9 @@ class MoveGuard:
         sides = ("left", "right") if arm == "both" else (arm,)
         now = self._clock()
         index = min(max(sent - 1, 0), len(trajectory) - 1)
-        q_now = np.asarray(trajectory[index], np.float64)
+        q_now = self._both_arms(trajectory[index])
         if self._start_q is None:
-            self._start_q = np.asarray(trajectory[0], np.float64)
+            self._start_q = self._both_arms(trajectory[0])
         verdict = self._contact(sides, now)
         if verdict is None:
             verdict = self._scene_check(trajectory, index, q_now, sides, now)
@@ -335,6 +347,28 @@ class MoveGuard:
         if verdict is None and self.watch.track is not None:
             verdict = self._follow(q_now, now)
         return verdict
+
+    def _running(self) -> Any:
+        """The move this watches, while it runs."""
+        if self._own is not None and self._controller.two_moves:
+            return self._controller.running_move(self._own)
+        return self._controller.running_move()
+
+    def _beside(self) -> bool:
+        """Whether the other arm has a move of its own now."""
+        if self._own is None or not self._controller.two_moves:
+            return False
+        other = "right" if self._own == "left" else "left"
+        return self._controller.running_move(other) is not None
+
+    def _both_arms(self, q: Any) -> np.ndarray:
+        """``q`` from the watched move's trajectory, with the other arm
+        where it is now: it may have a move of its own."""
+        q = np.asarray(q, np.float64).copy()
+        if self._own is not None:
+            other = slice(*_span("right" if self._own == "left" else "left"))
+            q[other] = np.asarray(self._controller.current_q(), np.float64)[other]
+        return q
 
     def _push(self) -> np.ndarray | None:
         """The moving arm's torque residuals now (Nm). On the robot, the raw
@@ -467,12 +501,16 @@ class MoveGuard:
         if measured is None:
             return
         end = time.monotonic() + 0.2
-        while self._controller.running_move() is not None and time.monotonic() < end:
+        while self._running() is not None and time.monotonic() < end:
             time.sleep(0.005)
         command = np.asarray(self._controller.current_q(), np.float64)
         sides = ("left", "right") if self.watch.arm == "both" else (self.watch.arm,)
         idx = [i for side in sides for i in range(*_span(side))]
         if float(np.max(np.abs(measured[idx] - command[idx]))) > RELIEVE_RAD:
+            return
+        if self._own is not None:
+            # Only this arm: the other one may be moving.
+            self._controller.hold_arm(self._own, measured[idx])
             return
         q = command.copy()
         q[idx] = measured[idx]

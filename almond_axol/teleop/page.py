@@ -49,6 +49,7 @@ import numpy as np
 if TYPE_CHECKING:
     from ..jog.controller import BaseAutopilot, JogController
     from ..jog.planner import Arm, JogPlanner
+    from ..jog.two_arms import Reservation
     from ..kinematics.arm_ik import Obstacles
     from ..vr.server import VRServer
     from .core import VRTeleopCore
@@ -727,6 +728,21 @@ class TeleopArbiter:
             return None
         return limit * TOUCH_LIMP_FACTOR if touch else limit
 
+    def move_contact_limits(self) -> tuple[float | None, float | None]:
+        """:meth:`move_contact_limit` for each arm, ``(left, right)``: with
+        a move per arm, only the arm whose move is meant to touch gets the
+        higher one."""
+        limit = self.move_contact_limit()
+        if limit is None:
+            return None, None
+        least = self.contact_threshold()
+        assert least is not None
+        touch = [self.controller.move_may_touch(arm) for arm in ("left", "right")]
+        if limit > least or not any(touch):
+            return limit, limit
+        left, right = (least * TOUCH_LIMP_FACTOR if t else least for t in touch)
+        return left, right
+
     def request_limp(self, reason: str) -> None:
         """Stop the page's move and let the arms go limp, as after a
         contact in a return to rest (the control loop takes it on its next
@@ -784,6 +800,71 @@ class TeleopArbiter:
         return self.controller.plan_reaching(
             targets, grips, obstacles=obstacles, turn=turn
         )
+
+    # -- both arms at once (almond_axol.jog.two_arms) -------------------------
+
+    def plan_beside(
+        self,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
+        turn: bool = True,
+    ) -> dict[str, Any]:
+        """Plan ``arm``'s move whatever the other arm is doing (see
+        :meth:`~almond_axol.jog.two_arms.TwoArmMoves.plan_beside`)."""
+        self._require_arms()
+        return self.controller.plan_beside(
+            arm, position, quaternion, grips, obstacles=obstacles, turn=turn
+        )
+
+    def execute_beside(self, plan_id: int, *, speed: float = 1.0) -> dict[str, Any]:
+        """Start :meth:`plan_beside`'s plan beside the other arm's move."""
+        self._require_arms()
+        return self.controller.execute_beside(plan_id, speed=speed)
+
+    def plan_both(
+        self,
+        targets: dict[str, tuple[list[float], list[float]]],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
+        turn: bool = True,
+    ) -> dict[str, Any]:
+        """Plan both arms to their own targets, each on its own clock (see
+        :meth:`~almond_axol.jog.two_arms.TwoArmMoves.plan_both`)."""
+        self._require_arms()
+        return self.controller.plan_both(targets, grips, obstacles=obstacles, turn=turn)
+
+    def execute_both(
+        self, plan_id: int, *, speed: dict[str, float] | None = None
+    ) -> dict[str, Any]:
+        """Start both arms on :meth:`plan_both`'s plan."""
+        self._require_arms()
+        return self.controller.execute_both(plan_id, speed=speed)
+
+    def reserve(
+        self, arm: str, centre: list[float], radius: float, **kw: Any
+    ) -> Reservation:
+        """Space for ``arm``'s gripper alone (see
+        :meth:`~almond_axol.jog.two_arms.TwoArmMoves.reserve`)."""
+        return self.controller.reserve(arm, centre, radius, **kw)
+
+    def cancel_arm(self, arm: str) -> bool:
+        """Stop ``arm``'s move; the other arm goes on."""
+        return self.controller.cancel_arm(arm)
+
+    def move_result(self, move_id: int) -> dict[str, Any] | None:
+        """How a move ended, by its id; None while it runs."""
+        return self.controller.move_result(move_id)
+
+    def wait_move(
+        self, move_id: int, timeout: float = 120.0, **kw: Any
+    ) -> dict[str, Any]:
+        """Wait for a move to end and say how."""
+        return self.controller.wait_move(move_id, timeout, **kw)
 
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
         self._require_arms()

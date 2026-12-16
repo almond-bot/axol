@@ -541,3 +541,77 @@ def test_a_connected_headset_with_its_map_open_keeps_navigation_going() -> None:
         assert pilot.navigating
 
     _run_with_jelly(body)
+
+
+# -- a move per arm (jog/two_arms.py) ----------------------------------------------
+
+
+def _start_both(arbiter: TeleopArbiter, touch: tuple[bool, bool] = (False, False)):
+    """A second of motion on each arm, each its own move."""
+    from almond_axol.jog.lanes import Lane
+
+    q = arbiter.current_q()
+    lanes = {}
+    for k, arm in enumerate(("left", "right")):
+        goal = q.copy()
+        goal[7 * k] += 0.2
+        share = np.linspace(0.0, 1.0, int(RATE))[:, None]
+        rows = list((q + (goal - q) * share).astype(np.float32))
+        lanes[arm] = Lane(500 + k, arm, rows, RATE, 0.6, touch=touch[k])
+    with arbiter.controller._lock:  # noqa: SLF001
+        arbiter.controller._lanes = lanes  # noqa: SLF001
+    return lanes
+
+
+def test_the_headset_taking_over_stops_both_arms_moves() -> None:
+    arbiter, core = _arbiter()
+    _start_both(arbiter)
+    _tick(arbiter, 5)
+    assert arbiter.owner() == "page"
+    assert set(arbiter.state()["moves"]) == {"left", "right"}
+    core.teleop_enabled = core.left_enabled = True
+    _tick(arbiter, 3)
+    assert arbiter.state()["moves"] == {}
+    for move in (500, 501):
+        assert arbiter.move_result(move)["status"] == "stopped"
+    for ask in (
+        lambda: arbiter.plan_beside("left", [0.3, 0.2, 0.3], QUAT),
+        lambda: arbiter.execute_beside(1),
+        lambda: arbiter.plan_both({}),
+        lambda: arbiter.execute_both(1),
+    ):
+        with pytest.raises(JogError, match=HEADSET_DRIVING):
+            ask()
+
+
+def test_the_pages_stop_stops_both_arms_and_one_arm_can_stop_alone() -> None:
+    arbiter, _core = _arbiter()
+    _start_both(arbiter)
+    _tick(arbiter, 5)
+    assert arbiter.cancel_arm("left")
+    _tick(arbiter, 3)
+    assert arbiter.move_result(500)["status"] == "stopped"
+    assert arbiter.move_result(501) is None
+    assert arbiter.cancel()
+    _tick(arbiter, 3)
+    assert arbiter.move_result(501)["status"] == "stopped"
+
+
+def test_each_arm_has_its_own_contact_limit() -> None:
+    """An arm going in on an object may push harder. The arm on its way
+    past may not, whatever the other one does."""
+    arbiter, core = _arbiter()
+    core.config = SimpleNamespace(reset_torque_threshold=6.0)  # type: ignore[attr-defined]
+    assert arbiter.move_contact_limits() == (None, None)
+    _start_move(arbiter)
+    _tick(arbiter)
+    assert arbiter.move_contact_limits() == (6.0, 6.0)
+    arbiter.cancel()
+    _tick(arbiter, 2)
+    _start_both(arbiter, touch=(True, False))
+    _tick(arbiter)
+    assert arbiter.move_contact_limits() == (
+        pytest.approx(6.0 * TOUCH_LIMP_FACTOR),
+        6.0,
+    )
+    assert arbiter.move_contact_limit() == 6.0

@@ -80,7 +80,7 @@ def _arm_searches_take_their_time(
     (``@pytest.mark.real_budgets`` keeps a robot's limits)."""
     if request.node.get_closest_marker("real_budgets") is not None:
         return
-    from almond_axol.jog import controller
+    from almond_axol.jog import controller, two_arms
 
     for module, name, seconds in (
         (controller, "PLAN_BUDGET_S", 12.0),
@@ -89,5 +89,6 @@ def _arm_searches_take_their_time(
         (controller, "REQUEST_S", 18.0),
         (controller, "ROUTE_BUDGET_S", 12.0),
         (controller, "ROUTE_LIFT_BUDGET_S", 3.0),
+        (two_arms, "BOTH_BUDGET_S", 30.0),
     ):
         monkeypatch.setattr(module, name, seconds)

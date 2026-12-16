@@ -54,6 +54,7 @@ from .controller import (
 )
 from .planner import Arm
 from .servo import JogLimits
+from .two_arms import Reservation
 
 __all__ = [
     "_IDLE",
@@ -275,6 +276,67 @@ class JogSession:
         return self.controller.plan_reaching(
             targets, grips, obstacles=obstacles, turn=turn
         )
+
+    # -- both arms at once (almond_axol.jog.two_arms) -------------------------
+
+    def plan_beside(
+        self,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
+        turn: bool = True,
+    ) -> dict[str, Any]:
+        """Plan ``arm``'s move whatever the other arm is doing (see
+        :meth:`~almond_axol.jog.two_arms.TwoArmMoves.plan_beside`)."""
+        return self.controller.plan_beside(
+            arm, position, quaternion, grips, obstacles=obstacles, turn=turn
+        )
+
+    def execute_beside(self, plan_id: int, *, speed: float = 1.0) -> dict[str, Any]:
+        """Start :meth:`plan_beside`'s plan beside the other arm's move."""
+        return self.controller.execute_beside(plan_id, speed=speed)
+
+    def plan_both(
+        self,
+        targets: dict[str, tuple[list[float], list[float]]],
+        grips: dict[str, float] | None = None,
+        *,
+        obstacles: Obstacles | None = None,
+        turn: bool = True,
+    ) -> dict[str, Any]:
+        """Plan both arms to their own targets, each on its own clock (see
+        :meth:`~almond_axol.jog.two_arms.TwoArmMoves.plan_both`)."""
+        return self.controller.plan_both(targets, grips, obstacles=obstacles, turn=turn)
+
+    def execute_both(
+        self, plan_id: int, *, speed: dict[str, float] | None = None
+    ) -> dict[str, Any]:
+        """Start both arms on :meth:`plan_both`'s plan."""
+        return self.controller.execute_both(plan_id, speed=speed)
+
+    def reserve(
+        self, arm: str, centre: list[float], radius: float, **kw: Any
+    ) -> Reservation:
+        """Space for ``arm``'s gripper alone (see
+        :meth:`~almond_axol.jog.two_arms.TwoArmMoves.reserve`)."""
+        return self.controller.reserve(arm, centre, radius, **kw)
+
+    def cancel_arm(self, arm: str) -> bool:
+        """Stop ``arm``'s move; the other arm goes on."""
+        return self.controller.cancel_arm(arm)
+
+    def move_result(self, move_id: int) -> dict[str, Any] | None:
+        """How a move ended, by its id; None while it runs."""
+        return self.controller.move_result(move_id)
+
+    def wait_move(
+        self, move_id: int, timeout: float = 120.0, **kw: Any
+    ) -> dict[str, Any]:
+        """Wait for a move to end and say how."""
+        return self.controller.wait_move(move_id, timeout, **kw)
 
     def set_grip(self, arm: str, opening: float) -> dict[str, Any]:
         return self.controller.set_grip(arm, opening)

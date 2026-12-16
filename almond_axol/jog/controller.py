@@ -32,6 +32,8 @@ the body.
 - **Execution** (:meth:`JogController.execute` / :meth:`JogController.cancel`):
   stream a plan's trajectory to the arms. It is refused when the arms have
   moved since planning.
+- **Both arms at once** (:mod:`almond_axol.jog.two_arms`): a move per arm,
+  each on its own clock, that keep clear of each other.
 - **Reaching further** (:meth:`JogController.plan_reach`): when the arm
   can't reach a target from here, a plan that moves the lift and the base
   first (see :mod:`almond_axol.jog.reach`). Its Execute runs a
@@ -74,6 +76,7 @@ from ..kinematics.timing import resample
 from .planner import Arm, JogPlan, JogPlanner, Pose, Way, base_box, next_move_id
 from .reach import ReachGoal
 from .servo import FRAMES, ArmJog, Frame, JogLimits
+from .two_arms import TwoArmMoves
 from .ways import Budget
 
 _logger = logging.getLogger(__name__)
@@ -268,6 +271,27 @@ class _Execution:
     """Played slower because it may touch something (see execute)."""
 
 
+def _execution_dict(
+    execution: _Execution | None, moves: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The running move for the page: the one move, or the arms' own moves
+    as one."""
+    if execution is not None:
+        return {
+            "id": execution.id,
+            "arm": execution.arm,
+            "progress": execution.step / max(1, len(execution.trajectory)),
+        }
+    if not moves:
+        return None
+    arm, first = next(iter(moves.items()))
+    return {
+        "id": first["id"],
+        "arm": arm if len(moves) == 1 else "both",
+        "progress": min(move["progress"] for move in moves.values()),
+    }
+
+
 def _slowed(trajectory: list[np.ndarray], speed: float) -> list[np.ndarray]:
     """``trajectory`` resampled to play at ``speed`` (below 1: slower) at
     the same rate, along a smooth curve through its samples: every
@@ -337,8 +361,11 @@ def _rest_settings() -> tuple[float, float]:
     return config.reset_speed, config.reset_min_duration
 
 
-class JogController:
-    """Page holds, plans and gripper jogs for one robot, ticked by its owner."""
+class JogController(TwoArmMoves):
+    """Page holds, plans and gripper jogs for one robot, ticked by its owner.
+
+    It plays one planned move at a time (:meth:`execute`), or one per arm
+    (:class:`~almond_axol.jog.two_arms.TwoArmMoves`)."""
 
     def __init__(
         self,
@@ -418,6 +445,10 @@ class JogController:
         self._autopilot: BaseAutopilot | None = None
         # When every source went quiet while navigating (None while one is there).
         self._nav_gap_since: float | None = None
+        # One plan for two arms at once is made at a time: they share where
+        # the model's fingers are.
+        self._planning = threading.Lock()
+        self._init_two_arms()
 
     @property
     def rate(self) -> float:
@@ -509,7 +540,7 @@ class JogController:
         the arms over to it on this tick.
         """
         with self._lock:
-            if self._execution is None:
+            if self._execution is None and not self._lanes:
                 self._set_command(left, right)
 
     def yield_arms(self, left: np.ndarray, right: np.ndarray) -> None:
@@ -528,12 +559,9 @@ class JogController:
         self._grip_goal = {}
         execution = self._execution
         if execution is not None:
-            self._last_result = {
-                "id": execution.id,
-                "arm": execution.arm,
-                "status": "stopped",
-            }
+            self._record_locked(execution.id, execution.arm, "stopped")
             self._execution = None
+        self._stop_lanes_locked()
         if self._jogs is not None:
             for jog in self._jogs.values():
                 jog.stop()
@@ -559,13 +587,13 @@ class JogController:
     @property
     def executing(self) -> bool:
         with self._lock:
-            return self._execution is not None
+            return self._execution is not None or bool(self._lanes)
 
     def wants_arms(self, hold: HoldCommand | None) -> bool:
         """Whether a move runs, a gripper is opening or closing, or a held
         jog would move a gripper this tick."""
         with self._lock:
-            if self._execution is not None or self._grip_goal:
+            if self._execution is not None or self._lanes or self._grip_goal:
                 return True
         jogs = self._jogs
         if jogs is not None and any(jog.moving for jog in jogs.values()):
@@ -749,6 +777,7 @@ class JogController:
         with self._lock:
             return (
                 self._execution is None
+                and not self._lanes
                 and self._autopilot is None
                 and not any(s.command.engaged for s in self._sources.values())
             )
@@ -903,10 +932,14 @@ class JogController:
         *,
         turn: bool,
         picking: bool,
+        other_too: bool = True,
+        seconds: float | None = None,
     ) -> tuple[JogPlan, dict[str, Any] | None, Arm | None]:
         """The plan for ``arm``'s tip at ``pose``, or that pose another way
         (see ``relax`` in :meth:`plan_arms`); how it differs; and, when it is
-        refused, the other arm if that one reaches it."""
+        refused, the other arm if that one reaches it (asked only with
+        ``other_too``). ``seconds``: the search's time, instead of
+        :data:`PLAN_BUDGET_S`."""
         kw: dict[str, Any] = {
             "speed": self._arm_speed,
             "rate": self._rate,
@@ -937,7 +970,8 @@ class JogController:
             # clear of the scene as it is now.
             return ahead[4], None, None
         position = np.asarray(pose[0], dtype=np.float64)
-        budget, before = self._budget_for(arm, q_now, position, PLAN_BUDGET_S)
+        seconds = PLAN_BUDGET_S if seconds is None else min(seconds, PLAN_BUDGET_S)
+        budget, before = self._budget_for(arm, q_now, position, seconds)
         ways = self._ways(planner, arm, pose, q_now) if turn else [Way(pose)]
         plan, way = planner.plan_ways(
             q_now, arm, ways, seed=self._seed(arm, q_now), budget=budget, **kw
@@ -949,6 +983,8 @@ class JogController:
                     "jog: the %s arm reaches it another way: %s", arm, way.note
                 )
             return plan, way.note, None
+        if not other_too:
+            return plan, None if way is None else way.note, None
         other: Arm = "right" if arm == "left" else "left"
         across, works = planner.plan_ways(
             q_now,
@@ -1251,7 +1287,7 @@ class JogController:
             plan = self._plans.get(plan_id)
             if plan is None:
                 raise JogError("That plan is out of date. Plan the move again.")
-            if self._execution is not None:
+            if self._execution is not None or self._lanes:
                 raise JogError("A move is already running. Stop it first.")
             if self._command is None:
                 raise JogError("The arms are still starting.")
@@ -1284,21 +1320,43 @@ class JogController:
             return None
         return np.asarray(plan.trajectory, dtype=np.float32)
 
-    def running_move(self) -> tuple[int, str, list[np.ndarray], int] | None:
+    def running_move(
+        self, arm: str | None = None
+    ) -> tuple[int, str, list[np.ndarray], int] | None:
         """The move streaming now: its id, arm (``"left"``, ``"right"`` or
         ``"both"``), trajectory and how many samples have been sent. None
         when none runs or it was just stopped. For watching a move from
-        another thread (the trajectory is never changed in place)."""
+        another thread (the trajectory is never changed in place).
+
+        ``arm`` (``"left"`` or ``"right"``): that arm's move, while each has
+        its own. Its trajectory says nothing of the other arm then
+        (:meth:`current_q` does). Without it, with a move per arm, the left
+        arm's if it has one."""
         with self._lock:
+            if self._lanes:
+                sides = SIDES if arm is None else (arm,)
+                lane = next((self._lanes[s] for s in sides if s in self._lanes), None)
+                if lane is None or lane.cancelled:
+                    return None
+                return lane.id, lane.arm, lane.trajectory, lane.index + 1
             execution = self._execution
             if execution is None or execution.cancelled:
                 return None
+            if arm is not None and execution.arm not in (arm, "both"):
+                return None
             return execution.id, execution.arm, execution.trajectory, execution.step
 
-    def move_may_touch(self) -> bool | None:
+    def move_may_touch(self, arm: str | None = None) -> bool | None:
         """Whether the move streaming now may touch something (played
-        slower, see :meth:`execute`); None when no move runs."""
+        slower, see :meth:`execute`); None when no move runs. ``arm``: that
+        arm's move, while each has its own. Without it, only when every arm
+        that moves may."""
         with self._lock:
+            if self._lanes:
+                if arm is not None:
+                    lane = self._lanes.get(arm)
+                    return None if lane is None or lane.cancelled else lane.touch
+                return all(lane.touch for lane in self._lanes.values())
             execution = self._execution
             if execution is None or execution.cancelled:
                 return None
@@ -1385,7 +1443,7 @@ class JogController:
             raise JogError("The arms are not connected.")
         planner = self._require_planner()
         with self._lock:
-            if self._execution is not None:
+            if self._execution is not None or self._lanes:
                 raise JogError("A move is already running. Stop it first.")
         q_now = self.current_q()
         goal = np.asarray(goal, dtype=q_now.dtype).copy()
@@ -1447,7 +1505,7 @@ class JogController:
             if late:
                 why["timedOut"] = True
         with self._lock:
-            if self._execution is not None:
+            if self._execution is not None or self._lanes:
                 raise JogError("A move is already running. Stop it first.")
             if (
                 self._command is None
@@ -1665,6 +1723,7 @@ class JogController:
         planner = self._planner
         with self._lock:
             self._execution = None
+            self._stop_lanes_locked()
             command = None if self._command is None else self._command.copy()
         if planner is None or command is None or not self._robot.has_arms:
             return None
@@ -1685,8 +1744,9 @@ class JogController:
         return out
 
     def cancel(self) -> bool:
-        """Stop a running move (and a running scan, and what :meth:`on_cancel`
-        hooks run) where it is. False when nothing was running."""
+        """Stop a running move, of either arm or both (and a running scan,
+        and what :meth:`on_cancel` hooks run) where it is. False when nothing
+        was running. :meth:`cancel_arm` stops one arm only."""
         stopped_scan = False
         for job in (self._scan, self._reach):
             if job is not None and job.running and not job.stopping:
@@ -1698,6 +1758,9 @@ class JogController:
             except Exception:  # noqa: BLE001 - Stop must reach the rest
                 _logger.exception("jog: a stop hook failed")
         with self._lock:
+            for lane in self._lanes.values():
+                lane.cancelled = True
+                stopped_scan = True
             if self._execution is None:
                 return stopped_scan
             self._execution.cancelled = True
@@ -1719,8 +1782,10 @@ class JogController:
         return remove
 
     def _job_running(self) -> bool:
-        return self._execution is not None or any(
-            job is not None and job.running for job in (self._scan, self._reach)
+        return (
+            bool(self._lanes)
+            or self._execution is not None
+            or any(job is not None and job.running for job in (self._scan, self._reach))
         )
 
     def attach_scan(self, job: Any) -> None:
@@ -1849,6 +1914,14 @@ class JogController:
             hold = self._effective_hold_locked(time.monotonic())
             tips = self._tips
             last = self._last_result
+            moves = {
+                side: {
+                    "id": lane.id,
+                    "progress": 1.0 if lane.end <= 0.0 else lane.t / lane.end,
+                    "waiting": lane.phase == "held",
+                }
+                for side, lane in self._lanes.items()
+            }
         jogs = self._jogs
         robot = self._robot
         arms = None
@@ -1889,13 +1962,9 @@ class JogController:
                 side: {"moving": jog.moving, "limited": jog.limited}
                 for side, jog in jogs.items()
             },
-            "execution": None
-            if execution is None
-            else {
-                "id": execution.id,
-                "arm": execution.arm,
-                "progress": execution.step / max(1, len(execution.trajectory)),
-            },
+            "execution": _execution_dict(execution, moves),
+            # Each arm's own move, while they have one each.
+            "moves": moves,
             "lastExecution": last,
             "scan": None if self._scan is None else self._scan.status(),
             "reach": None if self._reach is None else self._reach.status(),
@@ -1922,12 +1991,11 @@ class JogController:
             if execution is not None:
                 trajectory = execution.trajectory
                 if execution.cancelled or execution.step >= len(trajectory):
-                    finished = not execution.cancelled
-                    self._last_result = {
-                        "id": execution.id,
-                        "arm": execution.arm,
-                        "status": "done" if finished else "stopped",
-                    }
+                    self._record_locked(
+                        execution.id,
+                        execution.arm,
+                        "stopped" if execution.cancelled else "done",
+                    )
                     self._execution = None
                 else:
                     at = execution.elapsed * execution.rate
@@ -1940,8 +2008,10 @@ class JogController:
                     execution.step = index + 1
                     execution.played = execution.elapsed
                     execution.elapsed += min(max(dt, 0.0), 2.0 / execution.rate)
+            elif self._lanes:
+                self._step_lanes_locked(dt)
             self._step_grips_locked(dt)
-            executing = self._execution is not None
+            executing = self._execution is not None or bool(self._lanes)
             command = None if self._command is None else self._command.copy()
         if command is None:
             return None
@@ -2005,7 +2075,7 @@ class JogController:
         if jogged:
             with self._lock:
                 # A plan that started meanwhile wins the arms.
-                if self._execution is None:
+                if self._execution is None and not self._lanes:
                     self._command = command.copy()
 
     def refresh_tips(self) -> None:
