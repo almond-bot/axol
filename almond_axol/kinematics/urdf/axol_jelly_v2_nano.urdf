@@ -22,40 +22,42 @@
      and the deck with the housing and the lidar dome on it (deck). It
      freezes the base and lift at zero, the lift fully raised, and moves the
      parts the lift leaves behind (the deck, its housing and dome, and the
-     lower column) up to the arms by the live lift height. Each body part is
-     a box or capsule fitted to it, against a capsule fitted to each arm
-     part (ik_collision cylinders are capsules: the radius, and the straight
-     section's length along the origin's z). IK freezes the finger joints at
-     zero and moves the fingers by the live gripper opening. Physics: arm
-     joints carry AxolConfig's measured friction as <dynamics friction>
-     (Coulomb, N·m) and damping (viscous, N·m·s/rad), per arm, and the
-     motors' impedance gains as <drive stiffness> (kp, N·m/rad) and damping
-     (kd, N·m·s/rad): a custom element no importer reads, so set them as
-     each joint's position-drive gains after import. Arm masses and CoMs are
-     AxolConfig's tuned gravity-comp values (the wrist-3 body is split so
-     the gripper, fingers and wrist camera carry their share while the
-     assembly's total mass and CoM stay as tuned); every other mass is an
-     ESTIMATE (Body.masses in the generator) - replace with measured values.
-     Inertia tensors assume uniform density over each part's convex hull.
-     Effort/velocity: arm joints keep axol.urdf's values; the rest are
-     estimates. The x-drive's omni rollers are not modelled: plain wheels
-     cannot strafe, so drive the base through base_x / base_y / base_yaw (or
-     kinematically). Camera frames (*_optical) use the ROS optical
-     convention (+z forward, +x right, +y down); an Isaac Sim camera
-     attached with ROS camera axes needs no extra rotation. Mesh paths are
-     relative to this file. Wrist camera frames (*_wrist_camera_optical, ZED
-     X Nano on its 35 degree wrist mount): the left lens, placed from the
-     mount's CAD (the Nano on the mount's shelf, NANO_SHELF, which pitches
-     it 10 degrees further toward the fingers than the ZED X One S; the left
-     lens half the 18 mm baseline to the left of the optical centre), the
-     same frame as *_wrist_nano_left_optical. The mount and camera meshes
-     and the wrist_camera links' hulls are the mount's; the links' masses
-     are still the One S's. Head camera frames (head_camera_*_optical, ZED X
-     Mini Wide): each lens's projection centre from Stereolabs' model, 7.2
-     mm behind its front cover. Lidar frame (lidar, Livox Mid-360): its
-     optical origin, where its point cloud is measured from, turned 90
-     degrees right (+x right, +y forward, +z up), tilted 8 degrees front
-     down.
+     lower column) up to the arms by the live lift height. The *_hidden.stl
+     visuals are the ends of the lift's sections that stay inside the
+     section below, which the export leaves out: they are only drawn, and no
+     collision shape or mass counts them. Each body part is a box or capsule
+     fitted to it, against a capsule fitted to each arm part (ik_collision
+     cylinders are capsules: the radius, and the straight section's length
+     along the origin's z). IK freezes the finger joints at zero and moves
+     the fingers by the live gripper opening. Physics: arm joints carry
+     AxolConfig's measured friction as <dynamics friction> (Coulomb, N·m)
+     and damping (viscous, N·m·s/rad), per arm, and the motors' impedance
+     gains as <drive stiffness> (kp, N·m/rad) and damping (kd, N·m·s/rad): a
+     custom element no importer reads, so set them as each joint's position-
+     drive gains after import. Arm masses and CoMs are AxolConfig's tuned
+     gravity-comp values (the wrist-3 body is split so the gripper, fingers
+     and wrist camera carry their share while the assembly's total mass and
+     CoM stay as tuned); every other mass is an ESTIMATE (Body.masses in the
+     generator) - replace with measured values. Inertia tensors assume
+     uniform density over each part's convex hull. Effort/velocity: arm
+     joints keep axol.urdf's values; the rest are estimates. The x-drive's
+     omni rollers are not modelled: plain wheels cannot strafe, so drive the
+     base through base_x / base_y / base_yaw (or kinematically). Camera
+     frames (*_optical) use the ROS optical convention (+z forward, +x
+     right, +y down); an Isaac Sim camera attached with ROS camera axes
+     needs no extra rotation. Mesh paths are relative to this file. Wrist
+     camera frames (*_wrist_camera_optical, ZED X Nano on its 35 degree
+     wrist mount): the left lens, placed from the mount's CAD (the Nano on
+     the mount's shelf, NANO_SHELF, which pitches it 10 degrees further
+     toward the fingers than the ZED X One S; the left lens half the 18 mm
+     baseline to the left of the optical centre), the same frame as
+     *_wrist_nano_left_optical. The mount and camera meshes and the
+     wrist_camera links' hulls are the mount's; the links' masses are still
+     the One S's. Head camera frames (head_camera_*_optical, ZED X Mini
+     Wide): each lens's projection centre from Stereolabs' model, 7.2 mm
+     behind its front cover. Lidar frame (lidar, Livox Mid-360): its optical
+     origin, where its point cloud is measured from, turned 90 degrees right
+     (+x right, +y forward, +z up), tilted 8 degrees front down.
 -->
 <robot name="assembly">
     <link name="base">
@@ -68,6 +70,15 @@
             <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
                 <mesh filename="meshes/parcel_jelly/base_0.stl" scale="1 1 1" />
+            </geometry>
+            <material name="c_0.2314_0.3804_0.7059_1">
+                <color rgba="0.2314 0.3804 0.7059 1" />
+            </material>
+        </visual>
+        <visual>
+            <origin xyz="0 0 0" rpy="0 0 0" />
+            <geometry>
+                <mesh filename="meshes/parcel_jelly/base_hidden.stl" scale="1 1 1" />
             </geometry>
             <material name="c_0.2314_0.3804_0.7059_1">
                 <color rgba="0.2314 0.3804 0.7059 1" />
@@ -887,6 +898,15 @@
             <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
                 <mesh filename="meshes/parcel_jelly/lift_stage_0.stl" scale="1 1 1" />
+            </geometry>
+            <material name="c_0.6471_0.6471_0.6471_1">
+                <color rgba="0.6471 0.6471 0.6471 1" />
+            </material>
+        </visual>
+        <visual>
+            <origin xyz="0 0 0" rpy="0 0 0" />
+            <geometry>
+                <mesh filename="meshes/parcel_jelly/lift_stage_hidden.stl" scale="1 1 1" />
             </geometry>
             <material name="c_0.6471_0.6471_0.6471_1">
                 <color rgba="0.6471 0.6471 0.6471 1" />

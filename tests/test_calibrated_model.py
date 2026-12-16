@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from xml.etree import ElementTree
 
 import numpy as np
 import pytest
@@ -113,6 +114,15 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     calibrated.end_session()
     yield tmp_path
     calibrated.end_session()
+
+
+def _visual_meshes(path: Path) -> list[tuple[str, str]]:
+    root = ElementTree.parse(path).getroot()
+    return [
+        (link.get("name", ""), mesh.get("filename", ""))
+        for link in root.findall("link")
+        for mesh in link.findall("visual/geometry/mesh")
+    ]
 
 
 def _resolve(home: Path, nominal: Path = NANO, **options):
@@ -265,6 +275,8 @@ def test_every_model_takes_the_calibration(home: Path, nominal: Path) -> None:
     assert ("left_wrist_camera" in model.applied) == wrist
     assert "left_joint_offsets" in model.applied
     assert model.skipped == ()
+    # It draws what the nominal model draws.
+    assert _visual_meshes(model.path) == _visual_meshes(nominal)
 
 
 def test_a_frame_the_model_lacks_is_left_out(home: Path) -> None:

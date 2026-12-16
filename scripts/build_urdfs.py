@@ -59,6 +59,13 @@ meshes, see :func:`refit_classic_ik`)::
 
     uv run python scripts/build_urdfs.py --refit-ik \\
         almond_axol/kinematics/urdf/axol*.urdf
+
+``--hidden-lift`` does the same for the part of Jelly v2's lift sections that
+stays inside the section below (see :func:`draw_hidden_lift`; a build from
+the export runs it)::
+
+    uv run python scripts/build_urdfs.py --hidden-lift \\
+        almond_axol/kinematics/urdf/axol_jelly_v2*.urdf
 """
 
 from __future__ import annotations
@@ -227,6 +234,11 @@ class Body:
     # and the base and floor move down by it, so the torso root stays the
     # world origin with every body joint at zero.
     lift_rise: float = 0.0
+    # The links whose lift section slides inside the one below it, for an
+    # export that models the sections without the part that stays inside.
+    # Raised by lift_rise, they would be drawn apart: draw_hidden_lift adds
+    # that part to what is drawn.
+    lift_sections: tuple[str, ...] = ()
     # A planar base whose export root is not on the floor: build() drops the
     # base's frame (and the lift's) to the floor under its wheels.
     base_on_floor: bool = False
@@ -286,6 +298,9 @@ PARCEL_JELLY_LIFT_SPEC = (0.667, 0.04)
 # them at 1311 mm. With the rise its model agrees with Jelly's export 18
 # within 10 mm (there the lenses sit 1395 mm above the floor fully raised).
 PARCEL_JELLY_LIFT_RISE = 0.074
+# How far (m) a drawn lift section still reaches into the one below it with
+# the lift fully raised (see draw_hidden_lift).
+LIFT_OVERLAP = 0.03
 
 JELLY = Body(
     key="mobile",
@@ -425,13 +440,17 @@ JELLY_V2 = replace(
         "and the lidar dome on it (deck). It freezes the base and lift at "
         "zero, the lift fully raised, and moves the parts the lift leaves "
         "behind (the deck, its housing and dome, and the lower column) up to "
-        "the arms by the live lift height."
+        "the arms by the live lift height. The *_hidden.stl visuals are the "
+        "ends of the lift's sections that stay inside the section below, "
+        "which the export leaves out: they are only drawn, and no collision "
+        "shape or mass counts them."
     ),
     wheel_offset=0.1835,
     # The export leaves the stages unbounded; they are Jelly's.
     lift_travel=PARCEL_JELLY_LIFT_SPEC[0] / 2,
     lift_spec=PARCEL_JELLY_LIFT_SPEC,
     lift_rise=PARCEL_JELLY_LIFT_RISE,
+    lift_sections=("lift_stage", "base"),
     # Its export root is the jelly link, 10 mm below the floor under the
     # wheels; the lidar's pose is in that frame.
     base_on_floor=False,
@@ -2630,6 +2649,68 @@ def build(args: argparse.Namespace, export_dir: Path) -> None:
         sim_inertials(col, sim_plan),
         sim_dynamics(),
     )
+    if body.lift_sections:
+        draw_hidden_lift(variant.output)
+
+
+# -- the lift's hidden sections ---------------------------------------------------
+
+
+def _lengthened(section: trimesh.Trimesh, length: float) -> trimesh.Trimesh:
+    """The ``length`` (m) of a lift section that follows on below its bottom
+    end: each post's end face, carried straight down."""
+    bottom = float(section.vertices[:, 2].min())
+    on_end = np.abs(section.vertices[:, 2] - bottom) < 1e-5
+    end = section.submesh([np.all(on_end[section.faces], axis=1)], append=True)
+    posts = []
+    for face in end.split(only_watertight=False):
+        post = trimesh.convex.convex_hull(
+            np.vstack([face.vertices, face.vertices - [0.0, 0.0, length]])
+        )
+        if not np.isclose(post.volume, face.area * length, rtol=1e-3):
+            raise SystemExit("a lift section's end is not convex")
+        posts.append(post)
+    if not posts:
+        raise SystemExit("a lift section has no flat end")
+    return trimesh.util.concatenate(posts)
+
+
+def draw_hidden_lift(path: Path) -> None:
+    """Draw the part of each lift section that stays inside the section below
+    (``Body.lift_sections``), in a generated URDF.
+
+    The export's sections end where they meet with the lift fully raised in
+    CAD, so a lift that rises further (``Body.lift_rise``) would be drawn in
+    separate pieces. Each section gets a second visual,
+    ``<link>_hidden.stl``: its own posts carried on down, in its own colour,
+    to :data:`LIFT_OVERLAP` inside the section below at the top of the
+    travel. Only drawn: collision, masses and joints stay as they are.
+    Running it again replaces what it added."""
+    variant = next(
+        (v for v in (*VARIANTS, *DERIVED) if v.output == path.resolve()), None
+    )
+    if variant is None or not variant.body.lift_sections:
+        raise SystemExit(f"{path}: not a generated URDF with hidden lift sections")
+    body = variant.body
+    length = body.lift_rise / len(body.lift_joints) + LIFT_OVERLAP
+    root = _parse_generated(variant.output)
+    links = {ln.get("name"): ln for ln in root.findall("link")}
+    for name in body.lift_sections:
+        link = links[name]
+        ref = f"{variant.mesh_subdir}/{name}_hidden.stl"
+        for vis in link.findall("visual"):
+            if vis.find("geometry/mesh").get("filename") == ref:
+                link.remove(vis)
+        (section,) = link.findall("visual")  # one colour, so one mesh
+        mesh = trimesh.load(
+            URDF_DIR / section.find("geometry/mesh").get("filename"), force="mesh"
+        )
+        _lengthened(mesh, length).export(URDF_DIR / ref)
+        hidden = copy.deepcopy(section)
+        hidden.find("geometry/mesh").set("filename", ref)
+        link.insert(list(link).index(section) + 1, hidden)
+    print(f"lift: drew {length * 1e3:.0f} mm more of {', '.join(body.lift_sections)}")
+    _write_generated(variant, root)
 
 
 # -- refit ----------------------------------------------------------------------
@@ -3103,6 +3184,15 @@ def main() -> None:
         "instead of building from exports (see refit_ik)",
     )
     ap.add_argument(
+        "--hidden-lift",
+        type=Path,
+        nargs="+",
+        default=[],
+        metavar="URDF",
+        help="redraw the hidden part of these URDFs' lift sections instead of "
+        "building from exports (see draw_hidden_lift)",
+    )
+    ap.add_argument(
         "--derive",
         action="store_true",
         help="make the models in DERIVED from the generated ones: the parallel "
@@ -3116,12 +3206,14 @@ def main() -> None:
         f"refs/), to refresh {NANO_SUBDIR} from",
     )
     args = ap.parse_args()
-    if not args.export_dirs and not args.refit_ik and not args.derive:
-        ap.error("give Onshape exports, --refit-ik URDFs or --derive")
+    if not (args.export_dirs or args.refit_ik or args.hidden_lift or args.derive):
+        ap.error("give Onshape exports, --refit-ik or --hidden-lift URDFs, or --derive")
     for export_dir in args.export_dirs:
         build(args, export_dir)
     for path in args.refit_ik:
         refit_ik(path)
+    for path in args.hidden_lift:
+        draw_hidden_lift(path)
     if args.derive:
         derive(args.nano_mount)
 
