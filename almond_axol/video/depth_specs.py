@@ -75,10 +75,12 @@ _THOR_WRIST_MODES = ("NEURAL_PLUS", SDK_DEPTH_MODE)
 _HEAD_CAMERA = "ZED X Mini"
 _HEAD_SLOT = "overhead"
 
-WRIST_NEAR_MM = 100
-"""The nearest depth a wrist camera gives (mm), the least zedsrc takes. Its
-default is 300, and a gripper lined up over a desk has its camera 190 above
-it: the image showed what lay there and the depth had a hole instead."""
+WRIST_NEAR_MM = 30
+"""The nearest depth asked of a wrist camera (mm): the ZED X Nano's range is 30
+mm to 2 m. zedsrc's default is 300, and a gripper lined up over a desk has its
+camera 190 above it: the image showed what lay there and the depth had a hole
+instead. A zedsrc without ``zed-gstreamer-depth-near.patch`` gives 100 at the
+least (:func:`~almond_axol.video.gst_zed.zedsrc_nearest_mm`)."""
 
 ZED_RESOURCES = Path("/usr/local/zed/resources")
 """Where the ZED SDK keeps its depth models and their optimized copies."""

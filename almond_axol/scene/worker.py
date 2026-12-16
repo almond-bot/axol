@@ -235,7 +235,7 @@ _logger = logging.getLogger(__name__)
 
 # Depth ranges by camera (metres): (min, max).
 HEAD_RANGE = (0.3, 4.0)
-NANO_RANGE = (0.1, 1.2)
+NANO_RANGE = (0.03, 1.2)
 # The fused scene takes nothing nearer to a real camera than this (m).
 SCENE_NEAR_M = 0.3
 DEFAULT_FPS = 3.0

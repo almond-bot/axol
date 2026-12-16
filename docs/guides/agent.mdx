@@ -143,7 +143,7 @@ These steps show in the chat:
 | **Finding the task's objects** | The survey. Nothing moves. |
 | **Reading the workspace** | The agent reads the list of surveyed items. Each one is on the desk, held, placed in a container or missing. |
 | **Picking up** an item | The gripper lines up 10 cm above the item. The vision model finds the item in the wrist camera and tells it from others like it by how they lie on the desk. The gripper moves across until the item is centered between the fingers, at most 3 times. Then it goes in, closes, lifts and goes straight up, clear of everything surveyed. |
-| **Putting it in** a container | The gripper goes above the opening and turns so the jaws open along its long side. It comes down until the object is 2 cm above the rim, opens just enough to let go and goes straight back up. It never goes below the rim. |
+| **Putting it in** a container | The gripper goes above the opening and turns so the jaws open along its long side. The wrist camera measures the rim from there, and the gripper moves over the middle of the opening. If the camera doesn't show the rim, the gripper keeps the object and the step stops. It comes down until the object is 2 cm above the rim, opens just enough to let go and goes straight back up. It never goes below the rim. |
 | **Moving** an item **in** a container | Both steps in one. The object goes in only when the jaws hold it well. |
 | **Running** steps | A short list of steps the agent is sure of, run one after the other. Each shows as a line with its number. |
 

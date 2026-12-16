@@ -87,6 +87,10 @@ _PATCHES = tuple(
         # frame, which faulted the GPU (Xid 31) once depth was running and
         # took every camera's depth down with it.
         "zed-gstreamer-sbs-pool.patch",
+        # zedsrc's depth-minimum-distance down to 30 mm, the ZED X Nano's own
+        # nearest depth, not 100: a gripper's fingertips reach a table with
+        # the wrist camera 7 cm above it.
+        "zed-gstreamer-depth-near.patch",
     )
 )
 

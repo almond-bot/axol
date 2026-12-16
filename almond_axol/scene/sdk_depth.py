@@ -26,7 +26,7 @@ from .types import DepthFrame
 BACKEND_NAME = "zed-sdk"
 
 # Depth outside this range is dropped (metres).
-MIN_DEPTH_M = 0.08
+MIN_DEPTH_M = 0.03
 MAX_DEPTH_M = 6.0
 # A pixel whose 3x3 neighbourhood spans more than this fraction of its depth
 # sits on a depth edge: depth there falls between the two surfaces.

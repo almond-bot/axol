@@ -57,6 +57,7 @@ from typing import Any
 import numpy as np
 
 from ..constants import GRIPPER_TIP_OFFSET
+from . import container as boxes
 from . import perceive, sight
 from . import workspace as ws
 from .grasp import axes_quat, orient_along, quat_axes
@@ -118,6 +119,18 @@ NEAR_ITEM_M = 0.04
 # fingertips are this far above the rim (m): the arm can be a few
 # centimetres lower than its model says.
 RIM_CLEAR_M = 0.06
+# Before anything is let go the wrist camera looks at the container from this
+# far above its rim (m, the fingertips): nearer, the rim is too close for it.
+LOOK_ABOVE_M = 0.10
+# It looks, moves over the middle of the opening it measured, and looks again,
+# at most this many times, until the gripper is within this of it (m).
+RIM_LOOKS = 4
+RIM_OFF_M = 0.008
+# A container's rim is looked for up to this far from where it was kept (m).
+RIM_REACH_M = 0.15
+# A survey from the overhead camera doesn't change the size of a container a
+# wrist camera measured when it is still within this of its place (m).
+SAME_CONTAINER_M = 0.06
 # An object hanging across a container's short side needs this much room in
 # all (m). Without it, the jaws close along that side instead.
 HANG_ROOM_M = 0.01
@@ -530,6 +543,19 @@ def survey(
         if shape is not None:
             R = np.linalg.inv(T)[:3, :3]
             item.axes = [[float(v) for v in R @ shape[k]] for k in ("u", "v")]
+            if (
+                known is not None
+                and known.is_container
+                and known.refined
+                and known.epoch == epoch
+            ):
+                away = np.asarray(known.scene[:2]) - np.asarray(item.scene[:2])
+                if float(np.linalg.norm(away)) <= SAME_CONTAINER_M:
+                    # A wrist camera measured it here. From a metre away the
+                    # overhead one may see a corner of it.
+                    for key in ("scene", "torso", "axes", "width", "length",
+                                "height", "camera", "refined"):  # fmt: skip
+                        setattr(item, key, getattr(known, key))
         space.put(item, task=task or None)
         row: dict[str, Any] = {
             "name": name,
@@ -1344,11 +1370,21 @@ def place_in(
                 q = [float(v) for v in kept["quaternion"]]
         clear = DROP_CLEAR_M if drop_cm is None else max(0.005, float(drop_cm) / 100.0)
         tip = _fingertip_drop(tools)
-        centre = opening["centre"]
-        drop = centre + UP * (clear + _hang(held) + tip)
-        carry = carry_z(tools, space, held, T)
-        above = centre.copy()
-        above[2] = max(drop[2] + ABOVE_DROP_M, carry or 0.0)
+        rim_z = _rim_at_least(tools, opening)
+
+        def poses(opening: dict[str, Any], rim_z: float) -> tuple[Any, Any]:
+            """Where the gripper opens, and where it looks from above that."""
+            centre = np.array([*opening["centre"][:2], rim_z])
+            drop = centre + UP * (clear + _hang(held) + tip)
+            above = centre.copy()
+            above[2] = max(
+                drop[2] + ABOVE_DROP_M,
+                carry_z(tools, space, held, T) or 0.0,
+                rim_z + max(LOOK_ABOVE_M, _hang(held) + CARRY_CLEAR_M) + tip,
+            )
+            return drop, above
+
+        drop, above = poses(opening, rim_z)
     except AgentError as exc:
         return _stopped(
             tools, out, side, "plan", str(exc),
@@ -1381,6 +1417,29 @@ def place_in(
             still_holds + " Look at the image, then try place_in once more or "
             "steer with move_gripper_to.",
         )  # fmt: skip
+    # The overhead camera only says about where it is. The wrist camera sees
+    # the whole rim from here: over its middle, or nothing is let go.
+    try:
+        box, why = _centre_over(tools, space, box, side, q, T, poses, steps, out)
+    except AgentError as exc:
+        return _stopped(tools, out, side, "centre over it", str(exc), still_holds)
+    if why is not None:
+        return _stopped(
+            tools, out, side, "centre over it", why,
+            still_holds + " Look at the image. If the opening is in view, move "
+            "the gripper over its middle with move_gripper and call place_in "
+            "again. If it isn't, go to rest and survey the container again.",
+        )  # fmt: skip
+    opening = ws.opening(box, T)
+    if held is not None and held.width > 2 * float(np.linalg.norm(opening["u"])):
+        return _stopped(
+            tools, out, side, "centre over it",
+            f"{held.name} is {_cm(held.width)} cm across and the opening of "
+            f"{box.name} is {_cm(2 * float(np.linalg.norm(opening['u'])))} cm. "
+            "It doesn't fit.", still_holds,
+        )  # fmt: skip
+    measured = out.get("rim_by") is not None
+    drop, above = poses(opening, float(opening["centre"][2]) if measured else rim_z)
     pose_here = None
     # Keep the pose above the opening when it came here by the position,
     # unless a kept pose only was refused this once.
@@ -1458,6 +1517,106 @@ def place_in(
     if still != "yes":
         out.update(stage="open", stopped=NOT_HELD[still], next=LOST_NEXT)
     return jpeg, out
+
+
+def _rim_at_least(tools: RobotTools, opening: dict[str, Any]) -> float:
+    """How high the rim is taken to be (torso frame z) until a wrist camera
+    measures it: as kept, or as high as the scene has anything there. An
+    overhead camera reads it centimetres low."""
+    z = float(opening["centre"][2])
+    scene = tools._obstacles()  # noqa: SLF001
+    points = getattr(scene, "points", None)
+    if points is None or not len(points):
+        return z
+    points = np.asarray(points, np.float64)
+    wide = math.hypot(*(float(np.linalg.norm(opening[k])) for k in ("u", "v"))) + 0.03
+    off = np.linalg.norm(points[:, :2] - opening["centre"][:2], axis=1)
+    there = points[(off < wide) & (np.abs(points[:, 2] - z) < 0.08), 2]
+    return max(z, float(np.percentile(there, 98))) if len(there) >= 8 else z
+
+
+def _see_rim(
+    tools: RobotTools, box: Item, arm: str, T: np.ndarray
+) -> tuple[boxes.Rim | None, str]:
+    """``box``'s rim as ``arm``'s wrist camera sees it now (torso frame),
+    or None and why not."""
+    camera = f"{arm}_arm"
+    tools._wait_fresh(camera)  # noqa: SLF001
+    look, _msg = tools._take_look(camera)  # noqa: SLF001
+    points = boxes.points_of(look.depth, look.K, np.asarray(T) @ look.T_scene_cam)
+    return boxes.measure(points, ws.opening(box, T)["centre"], RIM_REACH_M)
+
+
+def _centre_over(
+    tools: RobotTools,
+    space: Workspace,
+    box: Item,
+    arm: str,
+    q: list[float],
+    T: np.ndarray,
+    poses: Any,
+    steps: list[str],
+    out: dict[str, Any],
+) -> tuple[Item, str | None]:
+    """Bring ``arm``'s gripper over the middle of ``box``'s opening as its
+    wrist camera measures it, and keep the box as measured. Returns the box,
+    and why nothing may be let go (None when the gripper is over it).
+
+    Only on the robot does it have to be seen: a simulated or test robot
+    without such a camera goes by the place kept."""
+    must = tools._on_hardware()  # noqa: SLF001
+    for look in range(RIM_LOOKS):
+        tools._check()  # noqa: SLF001
+        try:
+            rim, why = _see_rim(tools, box, arm, T)
+        except AgentError as exc:
+            if str(exc) == STOPPED:
+                raise
+            rim, why = None, str(exc).rstrip(".")
+        if rim is None:
+            if must:
+                return box, (
+                    f"The wrist camera doesn't show the rim of {box.name}: {why}."
+                )
+            return box, None
+        box = _keep_rim(space, box, rim, arm, T)
+        out["rim_by"] = f"{arm}_arm camera"
+        out["opening_cm"] = [_cm(v) for v in rim.size]
+        out["rim_cm"] = _cm(rim.height)
+        _drop, above = poses(ws.opening(box, T), float(rim.centre[2]))
+        tip, _ = tools._tip(tools._session(), arm)  # noqa: SLF001
+        off = float(np.linalg.norm(np.asarray(tip)[:2] - above[:2]))
+        if off <= RIM_OFF_M and rim.sides >= 3 and not rim.cut:
+            out["over_middle_cm"] = _cm(off)
+            return box, None
+        if look == RIM_LOOKS - 1:
+            break
+        tools.move_to(arm, [float(v) for v in above], q, reach=False)
+        steps.append(
+            f"moved {_cm(off)} cm to be over the middle of the opening the wrist "
+            "camera measured"
+        )
+    return box, (f"The gripper isn't over the middle of {box.name}'s opening for sure.")
+
+
+def _keep_rim(
+    space: Workspace, box: Item, rim: boxes.Rim, arm: str, T: np.ndarray
+) -> Item:
+    """Keep ``box`` as a wrist camera measured it."""
+    R = np.asarray(T, np.float64)[:3, :3].T
+    short, long = rim.size
+    return space.update(
+        box.name,
+        scene=[float(v) for v in ws.to_scene(T, rim.centre)],
+        torso=[float(v) for v in rim.centre],
+        axes=[[float(v) for v in R @ rim.u], [float(v) for v in R @ rim.v]],
+        width=float(short),
+        length=float(long),
+        height=float(rim.height),
+        camera=f"{arm}_arm",
+        seen=time.time(),
+        refined=True,
+    )
 
 
 def _open_over(

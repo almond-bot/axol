@@ -250,6 +250,22 @@ def zedsrc_exports_depth() -> bool:
 
 
 @functools.cache
+def zedsrc_nearest_mm() -> int:
+    """The least the installed ``zedsrc`` takes as ``depth-minimum-distance``
+    (mm). It ignores a smaller one and goes back to its default, 300."""
+    least = 100
+    if not _element_available("zedsrc"):
+        return least
+    try:
+        Gst, _ = _require_gst()
+        element = Gst.ElementFactory.make("zedsrc", None)
+        spec = element.find_property("depth-minimum-distance")
+        return max(1, int(math.ceil(float(spec.minimum))))
+    except Exception:  # noqa: BLE001 - no usable plugin: what every one takes
+        return least
+
+
+@functools.cache
 def zedsrc_depth_modes() -> frozenset[str]:
     """The :data:`SDK_DEPTH_MODES` the installed ``zedsrc`` accepts.
 
@@ -1222,6 +1238,8 @@ class _GstPipelineBase:
         if self._sdk_depth is None:
             return "depth-mode=0 "
         near = self.sdk_depth_near_mm
+        if near is not None:
+            near = max(near, zedsrc_nearest_mm())
         return (
             f"depth-mode={self.sdk_depth_mode} depth-stabilization=0 "
             + ("" if near is None else f"depth-minimum-distance={near} ")

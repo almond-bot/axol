@@ -152,10 +152,11 @@ def test_the_layout_matches_the_zedsrc_patch() -> None:
 
 def test_the_build_applies_the_depth_patches_last() -> None:
     names = [patch_file.name for patch_file in build_zed._PATCHES]
-    assert names[-3:] == [
+    assert names[-4:] == [
         PATCH.name,
         "zed-gstreamer-neural-max.patch",
         "zed-gstreamer-sbs-pool.patch",
+        "zed-gstreamer-depth-near.patch",
     ]
     assert all(patch_file.exists() for patch_file in build_zed._PATCHES)
 
@@ -273,7 +274,7 @@ def test_every_stereo_depth_camera_asks_for_neural_depth() -> None:
     assert specs["right_arm"]["depth"] == {
         "fps": 10,
         "modes": ["NEURAL_LIGHT"],
-        "near_mm": 100,
+        "near_mm": depth_specs.WRIST_NEAR_MM,
     }
     assert "depth" not in specs["left_arm"]
     specs = {"overhead": {"stereo": True}, "right_arm": {"stereo": True}}
@@ -374,7 +375,11 @@ def test_the_camera_opens_with_the_sdk_depth(writer: DepthMapWriter) -> None:
     ) in pipeline
     # A wrist camera works closer than zedsrc gives depth by default.
     near = _stereo(sdk_depth=writer, sdk_depth_near_mm=depth_specs.WRIST_NEAR_MM)
-    assert " depth-minimum-distance=100 " in near._pipeline_str()
+    with patch("almond_axol.video.gst_zed.zedsrc_nearest_mm", return_value=30):
+        assert " depth-minimum-distance=30 " in near._pipeline_str()
+    # A zedsrc without our patch goes back to 300 when asked for less than 100.
+    with patch("almond_axol.video.gst_zed.zedsrc_nearest_mm", return_value=100):
+        assert " depth-minimum-distance=100 " in near._pipeline_str()
     assert "depth-minimum-distance" not in pipeline
     # No stereo-pair branch: the camera writes the depth itself, and the
     # headset branches are unchanged.

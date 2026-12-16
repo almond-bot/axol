@@ -332,7 +332,8 @@ def test_a_part_that_drops_on_the_way_is_not_placed(
     space = _surveyed(tools, tmp_path)
     for name, when, where in (
         ("red block", 2, "on the way to bin"),
-        ("green block", 3, "above bin, before the jaws opened"),
+        # Up, across, down: the first goes up to where the rim shows.
+        ("green block", 4, "above bin, before the jaws opened"),
     ):
         assert flow.pick_item(tools, space, name)[1]["ok"]
         grips, done = len(session.grips), len(session.moves)
@@ -467,6 +468,7 @@ def test_the_jaws_open_along_the_box_and_within_its_walls() -> None:
 def test_a_place_opens_only_to_let_go_and_rises_first_without_room(
     finder: Any,  # noqa: F811
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tools, session, desk = _world(finder)
     space = _surveyed(tools, tmp_path)
@@ -483,6 +485,8 @@ def test_a_place_opens_only_to_let_go_and_rises_first_without_room(
     other = v if short is u else u
     slot = [(np.asarray(short) * 0.5).tolist(), other]
     space.update("bin", axes=slot)
+    # The wrist camera would measure the bin as it is.
+    monkeypatch.setattr(flow, "_see_rim", lambda *a: (None, "not looked"))
     assert flow.pick_item(tools, space, "green block")[1]["ok"]
     session.moves.clear()
     _, out = flow.place_in(tools, space, "bin")
