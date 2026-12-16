@@ -435,8 +435,24 @@ def solve(
             rms.append(float(np.sqrt(np.mean(np.sum(r * r, axis=1)))))
         for view, value in zip(used, rms, strict=True):
             view_rms[id(view)] = value
-        cutoff = max(_OUTLIER_FACTOR * float(np.median(rms)), _OUTLIER_FLOOR_PX)
-        bad = [v for v, value in zip(used, rms, strict=True) if value > cutoff]
+        # Each camera's views against its own: the head camera's fit to a pixel
+        # while an arm's play leaves a wrist camera's at ten, and one cutoff
+        # for all would throw the wrist views out.
+        cutoff = {
+            key: max(
+                _OUTLIER_FACTOR
+                * float(
+                    np.median(
+                        [r for v, r in zip(used, rms, strict=True) if v.camera == key]
+                    )
+                ),
+                _OUTLIER_FLOOR_PX,
+            )
+            for key in {v.camera for v in used}
+        }
+        bad = [
+            v for v, value in zip(used, rms, strict=True) if value > cutoff[v.camera]
+        ]
         if not bad or _round == 1:
             break
         rejected += bad
