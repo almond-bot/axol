@@ -68,8 +68,10 @@ git -C "$REPO_DIR" checkout --quiet --detach FETCH_HEAD
 cd "$REPO_DIR"
 
 "$UV" venv --allow-existing --python 3.12 .venv
-"$UV" pip install --python .venv/bin/python \
-  "reforge-core[all]==3.1.3" -e src/robot
+# Upgrade reforge-core on a rerun so a robot that installed it before gets
+# Reforge's fixes.
+"$UV" pip install --python .venv/bin/python --upgrade-package reforge-core \
+  "reforge-core[all]" -e src/robot
 # reforge-interface pins its own almond-axol. Replace it with the build this
 # robot runs, so it speaks the same protocol as the installed axol-rt.
 if [[ -n ${AXOL_REQUIREMENT:-} ]]; then
