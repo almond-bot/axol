@@ -208,7 +208,7 @@ class SimSegmenter:
         if m.ragged_px:
             k = m.ragged_px
             size = np.ones((2 * k + 1, 2 * k + 1), np.uint8)
-            grow = self._chance("edge", thing, slot, t) < 0.5
+            grow = self._chance("edge", thing, slot, t) < 0.15
             if grow:
                 mask = cv2.dilate(mask.astype(np.uint8), size) > 0
             elif area > 400:
