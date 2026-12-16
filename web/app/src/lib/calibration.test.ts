@@ -59,7 +59,11 @@ const ended = (patch: Partial<SessionInfo>): SessionInfo => ({
 
 describe("calibrationTools", () => {
   const commands = [
+    // Offered by the host, and left to the terminal.
     spec("calibration.push"),
+    spec("calibration.pull"),
+    spec("tune.friction"),
+    spec("tune.gravity"),
     spec("lift.home"),
     spec("teleop"),
     spec("calibration.cameras"),
@@ -71,7 +75,6 @@ describe("calibrationTools", () => {
       "tune.factory",
       "calibration.cameras",
       "lift.home",
-      "calibration.push",
     ])
   })
 
@@ -79,7 +82,6 @@ describe("calibrationTools", () => {
     expect(calibrationTools(commands, { onJelly: false }).map((e) => e.spec.id)).toEqual([
       "tune.factory",
       "calibration.cameras",
-      "calibration.push",
     ])
   })
 })

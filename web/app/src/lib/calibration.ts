@@ -30,7 +30,12 @@ export interface CalibrationTool {
   pickerJoints?: readonly JointName[]
 }
 
-/** In the order the page lists them: the whole robot first, then the parts. */
+/**
+ * In the order the page lists them: the whole robot first, then the parts.
+ * Left to the terminal: one joint's friction or gravity (`tune.friction`,
+ * `tune.gravity`, which the factory calibration runs for every joint) and
+ * copying the factory calibration (`calibration.pull`, `calibration.push`).
+ */
 export const CALIBRATION_TOOLS: CalibrationTool[] = [
   { command: "tune.factory" },
   { command: "calibration.cameras" },
@@ -58,11 +63,7 @@ export const CALIBRATION_TOOLS: CalibrationTool[] = [
       },
     ],
   },
-  { command: "tune.friction" },
-  { command: "tune.gravity" },
   { command: "lift.home", jellyOnly: true },
-  { command: "calibration.pull" },
-  { command: "calibration.push" },
 ]
 
 export interface CalibrationEntry {
