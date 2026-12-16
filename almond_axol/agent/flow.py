@@ -33,6 +33,12 @@ camera measured becomes the item's kept position.
 carry height that clears every kept item and container's rim, and the next
 move starts from there. The kept containers' walls are also keep-out points
 for every plan (:func:`keep_out`).
+
+**Placed means placed.** What an arm holds can slip out on the way, so
+:func:`place_in` reads the jaws before it carries, above the opening and
+again as they are about to open. An item is marked placed only when they
+still held it then. The jaws open along the opening's long side, and only as
+far as its walls leave room.
 """
 
 from __future__ import annotations
@@ -47,11 +53,11 @@ import numpy as np
 from ..constants import GRIPPER_TIP_OFFSET
 from . import perceive
 from . import workspace as ws
-from .grasp import orient_along
+from .grasp import axes_quat, orient_along, quat_axes
 from .robot import (
     ALIGN_MAX_M,
     LIFT_M,
-    OPEN_MARGIN_M,
+    NOT_HELD,
     PICK_WRIST_SLOTS,
     STANDOFF_M,
     STOPPED,
@@ -59,13 +65,11 @@ from .robot import (
     Look,
     RobotTools,
     _cm,
-    _empty_gap,
     _shifted,
     encode_jpeg,
     gripper_shape,
     mark_pair,
 )
-from .robot import EMPTY_MARGIN_M as _EMPTY_MARGIN_M
 from .workspace import HELD, MISSING, ON_DESK, Item, Workspace
 
 _logger = logging.getLogger(__name__)
@@ -105,8 +109,27 @@ POSE_LOW_M = 0.01
 # the fingertips (m, across).
 NEAR_ITEM_M = 0.04
 
+# Above a container, its walls limit how far the jaws open until the
+# fingertips are this far above the rim (m): the arm can be a few
+# centimetres lower than its model says.
+RIM_CLEAR_M = 0.06
+# An object hanging across a container's short side needs this much room in
+# all (m). Without it, the jaws close along that side instead.
+HANG_ROOM_M = 0.01
+# A kept drop pose counts as turned the right way within this (degrees).
+TURN_OFF_DEG = 15.0
+
 UP = np.array([0.0, 0.0, 1.0])
 NO_SCENE = "The 3D scene isn't running. Ask the operator to show it in Teleop."
+UNSURE_NEXT = (
+    "Look at the image: is the object between the fingers? If it is, call "
+    "place_in with seen_held true. If it isn't, open the gripper and pick it "
+    "again. Survey again if it moved."
+)
+LOST_NEXT = (
+    "Don't count it as placed. Look for the object on the way between the "
+    "pick and the container, survey it again, then pick it across its middle."
+)
 SCENE_STARTED_OVER = (
     "The 3D scene started over since the survey, so the kept positions no "
     "longer hold. Go to rest and survey again."
@@ -1031,7 +1054,7 @@ def pick_item(
                 "survey again.",
             )  # fmt: skip
     try:
-        grasped = tools.grasp(side)
+        grasped = tools.grasp(side, width=item.width or None)
     except AgentError as exc:
         return _stopped(
             tools, out, side, "grasp", str(exc),
@@ -1040,15 +1063,18 @@ def pick_item(
         )  # fmt: skip
     steps.extend(grasped.get("steps", [])[1:])
     for key in (
-        "holding", "jaws_stopped_cm", "jaws_after_lift_cm", "check", "touched",
-        "aligned_by_cm", "point_cm",
+        "holding", "grip", "lost", "jaws_stopped_cm", "jaws_after_lift_cm", "check",
+        "touched", "surface_off_cm", "aligned_by_cm", "point_cm",
     ):  # fmt: skip
         if key in grasped:
             out[key] = grasped[key]
     holding = grasped.get("holding")
-    if holding in (True, "unsure", "unknown"):
+    grip = tools.gripped(side)
+    if grip is not None:
+        grip.item = item.name
+    if holding == "yes":
         space.update(item.name, status=HELD, arm=side)
-    else:
+    elif holding != "unsure":
         out["status"] = item.status
         return _stopped(
             tools, out, side, "grasp",
@@ -1071,11 +1097,23 @@ def pick_item(
         )
         if "guides" in extra:
             out["guides"] = extra["guides"]
-    out.update(ok=holding is True, stage="lifted", status=HELD)
-    if holding is not True:
+    if holding == "unsure":
+        out.update(ok=False, stage="lifted", status=item.status, next=UNSURE_NEXT)
+        return jpeg, out
+    # What the close said holds only if it still does after the way up.
+    if tools.holds(side)[0] == "no":
+        lost = _lost(tools, space, item.name, side, "on the way up to carry height")
+        out.update(
+            ok=False, stage="lift", holding="no", status=MISSING,
+            lost="on the way up", stopped=lost, next=LOST_NEXT,
+        )  # fmt: skip
+        return jpeg, out
+    out.update(ok=True, stage="lifted", status=HELD)
+    if grasped.get("grip") == "poor":
         out["next"] = (
-            "The jaws can't tell whether they hold it. Check the image before "
-            "you place."
+            "It is a poor grip and can slip on the way. Put the item down "
+            "with place, survey it again and pick it across its middle. Or "
+            "carry on with place_in, which says if it slips."
         )
     return jpeg, out
 
@@ -1103,18 +1141,50 @@ def reach_item(
 # -- putting down ---------------------------------------------------------------------------
 
 
-def _holds_nothing(tools: RobotTools, arm: str) -> bool:
-    """Whether ``arm``'s jaws read as closed on nothing (False when the
-    robot doesn't say, or the arm hasn't learned its empty reading)."""
-    session = tools._session()  # noqa: SLF001
-    measured = tools._measured(session, arm)  # noqa: SLF001
-    empty = _empty_gap(arm)
-    if measured is None or empty is None:
-        return False
-    shape = gripper_shape(
-        getattr(getattr(session, "controller", None), "gripper_joints", None)
+def _lost(
+    tools: RobotTools, space: Workspace, name: str | None, arm: str, where: str
+) -> str:
+    """Mark the item ``arm`` carried as missing, and say where it was lost."""
+    _, gap = tools.holds(arm)
+    grip = tools.gripped(arm)
+    if grip is not None:
+        grip.verdict = "no"
+    if name is not None:
+        space.update(name, status=MISSING)
+    now = "" if gap is None else f" to {_cm(gap)} cm"
+    was = "" if grip is None or grip.gap is None else f" from {_cm(grip.gap)} cm"
+    return (
+        f"The {arm} gripper lost {name or 'the object'} {where}: its jaws "
+        f"closed{was}{now}."
     )
-    return max(0.0, measured) * shape.gap_m < empty + _EMPTY_MARGIN_M
+
+
+def _turn_over(
+    box: dict[str, Any], held: Item | None, quaternion: list[float]
+) -> list[float]:
+    """The gripper pointing down over a container's opening ``box``
+    (:func:`.workspace.opening`), its jaws opening along the long side. Along
+    the short side instead when what hangs across the jaws is too long for
+    it. Of the two ways round, the nearer to ``quaternion``."""
+    sides = sorted((box["u"], box["v"]), key=lambda h: float(np.linalg.norm(h)))
+    short, along = sides[0], sides[1]
+    if held is not None and held.length > held.width:
+        if held.length + HANG_ROOM_M > 2 * float(np.linalg.norm(short)):
+            along = short
+    x = np.array([along[0], along[1], 0.0])
+    norm = float(np.linalg.norm(x))
+    if norm < 1e-6:
+        return orient_along(UP, quaternion)
+    x = x / norm
+    if float(x @ quat_axes(orient_along(UP, quaternion))[0]) < 0:
+        x = -x
+    return axes_quat(x, np.cross(UP, x), UP)
+
+
+def _turned_off(a: list[float], b: list[float]) -> float:
+    """How far (degrees) two grippers' closing lines are turned apart."""
+    c = abs(float(quat_axes(a)[0] @ quat_axes(b)[0]))
+    return math.degrees(math.acos(min(1.0, c)))
 
 
 def place_in(
@@ -1126,11 +1196,16 @@ def place_in(
     memory: Any = None,
     stamp: dict[str, Any] | None = None,
     drop_cm: float | None = None,
+    seen_held: bool = False,
 ) -> tuple[bytes | None, dict[str, Any]]:
     """Drop what ``arm`` holds into the kept container ``name``: go above
     its opening at carry height, come down until the held object is
     ``drop_cm`` (default :data:`DROP_CLEAR_M`) above the rim, open, and go
     straight back up. The gripper never goes below the rim.
+
+    It goes on only while the jaws hold the object (module docs). Jaws that
+    can't tell stop it, unless ``seen_held``: the agent saw the object
+    between the fingers.
 
     The first place that works keeps the pose above the opening in
     ``memory`` (the agent's poses). Later places go there joint for joint
@@ -1161,15 +1236,30 @@ def place_in(
                 raise AgentError("Say which arm holds the object: left or right.")
         assert side is not None
         out["arm"] = side
+        grip = tools.gripped(side)
+        if held is None and grip is not None and grip.item is not None:
+            held = space.find(grip.item)
         if held is not None:
             out["item"] = held.name
-        if _holds_nothing(tools, side):
+        holding, gap = tools.holds(side)
+        if holding == "no":
             if held is not None:
                 space.update(held.name, status=MISSING)
             raise AgentError(
-                f"The {side} gripper holds nothing: its jaws are closed all "
-                "the way. The object may have dropped."
+                f"The {side} gripper holds nothing: its jaws are closed"
+                + ("" if gap is None else f" to {_cm(gap)} cm")
+                + ". The object may have dropped."
             )
+        if holding == "unsure" and not seen_held:
+            out["holding"] = "unsure"
+            return _stopped(
+                tools, out, side, "check the hold",
+                "The jaws can't tell whether they hold the object.", UNSURE_NEXT,
+            )  # fmt: skip
+        if holding == "unsure":
+            tools.seen_held(side)
+        if held is not None and held.status != HELD:
+            held = space.update(held.name, status=HELD, arm=side)
         opening = ws.opening(box, T)
         short = 2 * min(float(np.linalg.norm(opening[k])) for k in ("u", "v"))
         if held is not None and held.width > short:
@@ -1179,7 +1269,12 @@ def place_in(
             )
         session = tools._session()  # noqa: SLF001
         _, quaternion = tools._tip(session, side)  # noqa: SLF001
-        q = orient_along(UP, quaternion)
+        q = _turn_over(opening, held, quaternion)
+        kept = box.drop or {}
+        if kept.get("arm") == side and kept.get("quaternion"):
+            if _turned_off(kept["quaternion"], q) <= TURN_OFF_DEG:
+                # The way round of the kept pose, so it isn't turned back.
+                q = [float(v) for v in kept["quaternion"]]
         clear = DROP_CLEAR_M if drop_cm is None else max(0.005, float(drop_cm) / 100.0)
         tip = _fingertip_drop(tools)
         centre = opening["centre"]
@@ -1201,6 +1296,19 @@ def place_in(
         return _stopped(tools, out, side, "go up", str(exc), still_holds)
     went = _go_above(tools, space, box, side, above, q, memory, stamp, steps, out, T)
     if went is not None:
+        # Out of reach turned that way: as the gripper is turned now.
+        as_it_is = orient_along(UP, quaternion)
+        if _turned_off(q, as_it_is) > TURN_OFF_DEG:
+            q = as_it_is
+            went = _go_above(
+                tools, space, box, side, above, q, None, stamp, steps, out, T
+            )
+    name = None if held is None else held.name
+    if tools.holds(side)[0] == "no":
+        lost = _lost(tools, space, name, side, f"on the way to {box.name}")
+        out.update(holding="no", lost=f"on the way to {box.name}", status=MISSING)
+        return _stopped(tools, out, side, "go above", lost, LOST_NEXT)
+    if went is not None:
         return _stopped(
             tools, out, side, "go above", went,
             still_holds + " Look at the image, then try place_in once more or "
@@ -1216,7 +1324,9 @@ def place_in(
         except Exception:  # noqa: BLE001 - placed without keeping the pose
             pose_here = None
     try:
-        down = tools.move_to(side, [float(v) for v in drop], q, reach=False, touch=True)
+        down = tools.move_to(
+            side, [float(v) for v in drop], q, reach=False, touch=True, feel_along=UP
+        )
     except AgentError as exc:
         return _stopped(
             tools, out, side, "lower", str(exc),
@@ -1234,19 +1344,18 @@ def place_in(
         f"came down to {_cm(clear + _hang(held))} cm above the rim, over the opening"
     )
     try:
-        stroke = tools.max_width(session, side)
-        wide = 1.0
-        if stroke and held is not None and held.width > 0:
-            wide = min(1.0, (held.width + 2 * OPEN_MARGIN_M) / stroke)
-        opened = tools.grip(side, wide)
+        opened = _open_over(tools, box, side, q, drop, opening, name, space, steps, out)
     except AgentError as exc:
         return _stopped(tools, out, side, "open", str(exc), still_holds)
-    steps.append("opened the gripper")
+    if opened is None:
+        return _stopped(tools, out, side, "open", str(out.pop("why")), LOST_NEXT)
     if "measured_opening" in opened:
         out["jaws_opened_to"] = opened["measured_opening"]
+    still = out["held_when_opened"] = tools.released[side]
     if held is not None:
-        space.update(held.name, status=ws.placed_in(box.name), arm=side)
-        out["status"] = ws.placed_in(box.name)
+        status = ws.placed_in(box.name) if still == "yes" else MISSING
+        space.update(held.name, status=status, arm=side)
+        out["status"] = status
     # The view from the drop height shows what is in the container.
     jpeg, extra = _wrist(tools, side)
     if jpeg is not None:
@@ -1267,8 +1376,57 @@ def place_in(
         if str(exc) == STOPPED:
             raise
         steps.append(f"couldn't go back up: {exc}")
-    out.update(ok=True, stage="placed")
+    out.update(ok=still == "yes", stage="placed")
+    if still != "yes":
+        out.update(stage="open", stopped=NOT_HELD[still], next=LOST_NEXT)
     return jpeg, out
+
+
+def _open_over(
+    tools: RobotTools,
+    box: Item,
+    arm: str,
+    q: list[float],
+    drop: np.ndarray,
+    opening: dict[str, Any],
+    name: str | None,
+    space: Workspace,
+    steps: list[str],
+    out: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Let go over ``box``'s opening, from ``drop``: as wide as the walls
+    leave room for, or from higher when that isn't enough. None when the jaws
+    no longer held the object as they were about to open (``out["why"]``)."""
+
+    def still() -> bool:
+        if tools.holds(arm)[0] != "no":
+            return True
+        where = f"above {box.name}, before the jaws opened"
+        out["why"] = _lost(tools, space, name, arm, where)
+        out.update(holding="no", lost=where, status=MISSING, held_when_opened="no")
+        return False
+
+    if not still():
+        return None
+    try:
+        opened = tools.release(arm, wall_below=RIM_CLEAR_M)
+    except AgentError as exc:
+        if str(exc) == STOPPED:
+            raise
+        tip = _fingertip_drop(tools)
+        high = float(opening["centre"][2]) + RIM_CLEAR_M + 0.005 + tip
+        up = [float(drop[0]), float(drop[1]), max(high, float(drop[2]) + 0.01)]
+        tools.move_to(arm, up, q, reach=False)
+        steps.append("rose, for room to open the jaws above the rim")
+        if not still():
+            return None
+        opened = tools.release(arm)
+    steps.append(
+        "opened the gripper as far as the walls leave room"
+        if "limited" in opened
+        else "opened the gripper"
+    )
+    return opened
 
 
 def _go_above(
@@ -1307,6 +1465,11 @@ def _go_above(
                 why_not = "the container isn't where the pose was kept for"
             elif float(off[2]) < -POSE_LOW_M:
                 why_not = "it is too low for what the gripper holds"
+            elif (
+                drop.get("quaternion")
+                and _turned_off(drop["quaternion"], q) > TURN_OFF_DEG
+            ):
+                why_not = "it turns the jaws across the opening"
         if why_not is not None:
             pose = None
             out["saved_pose"] = (
@@ -1417,8 +1580,9 @@ def place_on(
     steps.append("lined up above it")
     try:
         went = tools.move_to(
-            arm, [float(v) for v in top + UP * up_by], q, reach=False, touch=True
-        )
+            arm, [float(v) for v in top + UP * up_by], q, reach=False, touch=True,
+            feel_along=UP,
+        )  # fmt: skip
     except AgentError as exc:
         raise AgentError(
             f"{exc} The gripper stopped on its way down and still holds the object."
@@ -1428,8 +1592,8 @@ def place_on(
         if went.get("touched")
         else "went down"
     )
-    tools.grip(arm, 1.0)
-    steps.append("opened the gripper")
+    tools.let_go(arm, steps)
+    still = tools.released[arm]
     if held is not None:
         _let_go(tools, space, held, arm)
     tip, _ = tools._tip(session, arm)  # noqa: SLF001
@@ -1439,6 +1603,9 @@ def place_on(
     except AgentError as exc:
         steps.append(f"couldn't back off: {exc}")
     out: dict[str, Any] = {"arm": arm, "on": item.name, "steps": steps}
+    if still != "yes":
+        out["held_when_opened"] = still
+        out["check"] = NOT_HELD[still]
     for key in ("lift_moved_to", "base_moved_cm"):
         if key in first:
             out[key] = first[key]
@@ -1456,7 +1623,7 @@ def pick_and_place(
     stamp: dict[str, Any] | None = None,
 ) -> tuple[bytes | None, dict[str, Any]]:
     """:func:`pick_item` then :func:`place_in`, one result. It goes on to
-    the place only when the jaws say they hold the item."""
+    the place only when the jaws say they hold the item, and well."""
     box = space.get(container)
     if not box.is_container:
         raise AgentError(
@@ -1468,12 +1635,13 @@ def pick_and_place(
         "container": box.name,
         "pick": picked,
     }
-    if not picked.get("ok"):
+    poor = picked.get("grip") == "poor"
+    if not picked.get("ok") or poor:
+        why = picked.get("stopped") or picked.get("check")
         out.update(
             ok=False,
             stage=f"pick: {picked.get('stage')}",
-            stopped=picked.get("stopped")
-            or "The jaws can't tell whether they hold the item.",
+            stopped=why or "The jaws can't tell whether they hold the item.",
             next=picked.get("next"),
         )
         return jpeg, out
@@ -1515,7 +1683,11 @@ def _fingertips(tools: RobotTools, arm: str) -> np.ndarray | None:
 
 def _let_go(tools: RobotTools, space: Workspace, held: Item, arm: str) -> str:
     """Set ``held``'s status after ``arm`` opened: in the container it is
-    over, else on the desk where the gripper is."""
+    over, else on the desk where the gripper is. Missing unless the jaws
+    still held it when they opened."""
+    if tools.released.get(arm, "yes") != "yes":
+        space.update(held.name, status=MISSING)
+        return MISSING
     T = tools._torso_now()  # noqa: SLF001
     tip = _fingertips(tools, arm)
     if T is None or tip is None:
@@ -1560,7 +1732,7 @@ def note_grip(
             if held is None:
                 return None
             return f"{held.name}: {_let_go(tools, space, held, arm)}"
-        if held is not None or holding not in (True, "unsure"):
+        if held is not None or holding not in ("yes", "unsure"):
             return None
         T = tools._torso_now()  # noqa: SLF001
         tip = _fingertips(tools, arm)
@@ -1578,6 +1750,11 @@ def note_grip(
                 best = (far, item)
         if best is None:
             return None
+        grip = tools.gripped(arm)
+        if grip is not None:
+            grip.item, grip.width = best[1].name, best[1].width or None
+        if holding == "unsure":
+            return f"{best[1].name}: maybe held. Look at the image to tell."
         space.update(best[1].name, status=HELD, arm=arm)
         return f"{best[1].name}: {HELD}"
     except Exception:  # noqa: BLE001 - a status never stops a tool

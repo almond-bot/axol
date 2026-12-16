@@ -108,7 +108,7 @@ def test_grasp_goes_in_from_the_line_up_and_keeps_a_correction_that_held() -> No
         aligned, going_in, lifted = (np.asarray(m[1]) for m in session.moves[1:])
         assert np.allclose(going_in[:2], aligned[:2], atol=1e-6)
         assert going_in[2] < aligned[2] and lifted[2] > going_in[2]
-        assert out["holding"] is True
+        assert out["holding"] == "yes"
         assert out["aligned_by_cm"][0] == pytest.approx(6.7, abs=0.2)
         assert session.grips[-1] == ("left", 0.0)
     # Three aligned picks that held agree: the next line-up starts there.
@@ -126,7 +126,7 @@ def test_a_correction_that_missed_or_disagrees_is_not_kept(tmp_path: Path) -> No
     _held(session, opening=0.0)
     tools.line_up("overhead", 319.5, 179.5, 319.5, 219.5)
     tools.align("left", 359.5, 179.5, 359.5, 219.5)
-    assert tools.grasp("left")["holding"] is False
+    assert tools.grasp("left")["holding"] == "no"
     assert not agent_robot.OFFSETS_PATH.exists()
     # Jaws that stopped on the object, which then slipped out on the lift,
     # had the fingers round it: that correction is kept.
@@ -137,7 +137,7 @@ def test_a_correction_that_missed_or_disagrees_is_not_kept(tmp_path: Path) -> No
     tools.line_up("overhead", 319.5, 179.5, 319.5, 219.5)
     tools.align("left", 359.5, 179.5, 359.5, 219.5)
     out = tools.grasp("left")
-    assert out["holding"] is False and "slipped out" in out["check"]
+    assert out["holding"] == "no" and "slipped out" in out["check"]
     assert len(agent_robot.OFFSETS_PATH.read_text().splitlines()) == 1
     agent_robot.OFFSETS_PATH.unlink()
     # Corrections that point different ways keep nothing.
@@ -276,25 +276,22 @@ def test_without_depth_on_the_line_the_marks_sit_at_the_fingertips() -> None:
     assert "guides" not in bare.look("left_arm")[1]
 
 
-def test_each_arm_learns_where_its_jaws_stop_on_nothing() -> None:
+def test_both_arms_learn_where_the_jaws_stop_on_nothing() -> None:
     tools, session = _setup(wrist=False)
-    # Closing on nothing, the Thor's parallel jaws stop 0.3 cm apart.
-    _held(session, opening=0.003 / 0.095)
-    tools.grip("left", 0.0)
-    assert tools.empty_gap("left") == pytest.approx(0.003, abs=1e-4)
-    assert tools.empty_gap("right") is None
-    out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
-    assert out["holding"] is False and "missed" in out["check"]
-    # 7 mm: a thin wall, held.
+    # Closing on nothing, this gripper's jaws stop 0.2 cm apart.
+    _held(session, opening=0.002 / 0.095)
+    for _ in range(5):
+        tools.grip("left", 0.0)
+    assert tools.empty_gap() == pytest.approx(0.002, abs=1e-4)
+    # Both arms carry the same gripper: the right arm knows it too.
+    out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5, arm="right")
+    assert out["holding"] == "no" and "missed" in out["check"]
+    # 7 mm on something 6.7 cm wide: an edge, if anything. It isn't kept as
+    # an empty close.
     _held(session, opening=0.007 / 0.095)
     out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
-    assert out["holding"] is True and "thin edge" in out["check"]
-    # The lowest of the kept closes is the empty one.
-    assert tools.empty_gap("left") == pytest.approx(0.003, abs=1e-4)
-    # The right arm hasn't closed on nothing yet: it can't tell.
-    _held(session, opening=0.003 / 0.095)
-    out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5, arm="right")
-    assert out["holding"] == "unsure"
+    assert out["holding"] == "unsure" and "thin edge" in out["check"]
+    assert tools.empty_gap() == pytest.approx(0.002, abs=1e-4)
 
 
 # -- measure and preview ------------------------------------------------------------

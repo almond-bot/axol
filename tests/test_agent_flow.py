@@ -220,7 +220,9 @@ class _Desk:
             near = float(np.linalg.norm(tip[:2] - block["at"])) <= 0.008
             if near and tip[2] <= self.table_z + block["h"] + 0.01:
                 block["where"] = "held"
-                return block["size"][0] / GRIP_M
+                # As wide as this coarse picture shows the block (1.3 cm of
+                # its 2), or the grip would look like one on a corner.
+                return 0.0145 / GRIP_M
         return 0.0
 
     def open(self) -> None:
@@ -475,8 +477,8 @@ def test_an_item_is_picked_with_the_arm_away_from_rest_and_the_camera_blocked(
         tools.find("overhead", text="green block")
     jpeg, out = flow.pick_item(tools, space, "green block")
     assert out["ok"] is True and out["stage"] == "lifted", out
-    assert out["holding"] is True and out["arm"] == "left"
-    assert out["jaws_stopped_cm"] == pytest.approx(2.0, abs=0.1)
+    assert out["holding"] == "yes" and out["arm"] == "left"
+    assert out["jaws_stopped_cm"] == pytest.approx(1.45, abs=0.1)
     assert out["centred"]["centred"] is True
     assert jpeg is not None and "guides" in out
     assert desk.where()["green"] == "held"
@@ -505,7 +507,7 @@ def test_the_wrist_camera_centres_a_pick_and_refines_the_kept_position(
     kept = np.asarray(space.get("red block").torso)
     assert kept[:2] == pytest.approx([0.485, 0.13], abs=0.006)
     _, out = flow.pick_item(tools, space, "red block")
-    assert out["ok"] is True and out["holding"] is True, out
+    assert out["ok"] is True and out["holding"] == "yes", out
     centred = out["centred"]
     assert centred["centred"] is True and centred["moves"] >= 1
     assert centred["moved_cm"][:2] == pytest.approx([-2.5, 1.0], abs=0.5)
@@ -736,7 +738,7 @@ def test_three_items_go_in_the_bin_in_a_few_calls_without_going_to_rest(
     for reply in replies[3:6]:
         out = _json(reply)
         assert out["ok"] is True and out["stage"] == "placed"
-        assert out["pick"]["holding"] is True and out["place"]["ok"] is True
+        assert out["pick"]["holding"] == "yes" and out["place"]["ok"] is True
         assert reply["content"][0]["type"] == "image"
     # The arms rested once, at the end.
     assert session.calls.count("rest") == 1 and session.calls[-1] == "rest"
@@ -863,7 +865,7 @@ def test_the_single_tools_take_an_item_and_keep_the_statuses(
     assert lined["marks"] is not None and "guides" in lined
     # grasp finishes it, and the workspace follows the jaws.
     held = _json(asyncio.run(by_name["grasp"].handler({"arm": "left"})))
-    assert held["holding"] is True and held["workspace"] == "red block: held"
+    assert held["holding"] == "yes" and held["workspace"] == "red block: held"
     # reach_point and place by name need no camera or pixel.
     reply = asyncio.run(by_name["reach_point"].handler({"item": "bin", "arm": "left"}))
     assert not reply.get("is_error") and reply["content"][0]["type"] == "image"
@@ -1198,4 +1200,4 @@ def test_a_place_and_a_close_return_the_wrist_image(
     assert "left_arm camera after the move" in out["wrist_camera"] and "guides" in out
     reply = asyncio.run(by_name["set_gripper"].handler({"arm": "left", "opening": 0}))
     assert [c["type"] for c in reply["content"]] == ["image", "text"]
-    assert _json(reply)["holding"] is False
+    assert _json(reply)["holding"] == "no"

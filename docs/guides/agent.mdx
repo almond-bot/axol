@@ -82,7 +82,7 @@ The agent can:
 - Look through any camera in the 3D scene.
 - Look closer at a part of a camera image, enlarged up to 4 times.
 - Find an object by a few words, such as "black box". It marks the object on the image and reads its size. See [Find an object by name](#find-an-object-by-name).
-- Pick up an object, then lift it 10 cm. The agent marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. The fingers still close on the same two points. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
+- Pick up an object, then lift it 10 cm. The agent marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. The fingers still close on the same two points. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. The last few centimeters are slow. If the fingers touch something, the arm stops at a light push, rises a few millimeters and closes there. It finds the table in the overhead camera's depth. If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
 - Follow an object with a gripper, watching it through a camera. See [Follow an object](#follow-an-object).
 - Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera. Yellow marks on the wrist image show where the fingers will close. If they miss the object's edges, the agent moves the gripper across to points it marks on the wrist image, up to 8 cm, then goes in from there.
 - Measure the size of an object or a gap, or how far something is from a gripper's fingers. Nothing moves.
@@ -93,7 +93,7 @@ The agent can:
 - Move a gripper to a point or a position, or by a few centimeters. It can steer by what the wrist camera shows.
 - Turn a gripper about its fingers, or tilt it.
 - Turn single joints of an arm.
-- Open and close a gripper. After a close, it reads whether the jaws stopped on something.
+- Open and close a gripper. After a close, it reads whether the jaws stopped on something. The jaws open only as far as there is room, so they don't push what is next to them.
 - Move the lift to a height.
 - Move the arms to the rest pose.
 - Keep an arm pose under a name and go back to it.
@@ -111,9 +111,18 @@ On Axol on Jelly with a lidar, the agent can also move the base:
 
 The base moves only on a saved map, after the robot is found on it. It steers around obstacles as it does for **Go here**. On a robot without a lidar, the agent never moves the base. Pick and place can still move the lift on their own to reach.
 
-After a pick, the agent checks how far apart the jaws stopped, as they closed and again after the lift. If they closed all the way, the pick missed or the object slipped out. If they stopped on something, the agent checks the picking arm's wrist camera, which sees between the fingers. It tries again at most twice.
+After a pick, the agent checks how far apart the jaws stopped, as they closed and again after the lift. It compares that with the object's width and with where the jaws stop on nothing:
 
-Each arm learns how far its jaws close on nothing the first time it closes empty. Until then, a close that is almost all the way is reported as unsure, and the agent checks the wrist camera.
+| What the jaws say | What it means | What the agent does |
+|---|---|---|
+| **Yes** | They stopped on something. | It checks the wrist camera, which sees between the fingers. |
+| **Yes**, a poor grip | They are wider apart than the object, so they are on a tab or a corner. | It can put the object down and pick it again across its middle. |
+| **Unsure** | They are almost closed, as on a thin screw, or much narrower than the object. | It looks at the wrist camera image before it goes on. |
+| **No** | They closed on nothing, or the object slipped out. | It tries again, at most twice. |
+
+The gripper learns where its jaws stop on nothing from its recent empty closes.
+
+When the fingers touch the table, the arm remembers the height. Its next picks nearby aim just above it. The agent forgets these heights when the 3D scene starts over.
 
 When the agent has to move the gripper across at the line-up on several picks in a row, and each of those picks held, it starts later line-ups from that correction.
 
@@ -134,14 +143,15 @@ These steps show in the chat:
 | **Finding the task's objects** | The survey. Nothing moves. |
 | **Reading the workspace** | The agent reads the list of surveyed items. Each one is on the desk, held, placed in a container or missing. |
 | **Picking up** an item | The gripper lines up 10 cm above the item and finds it in the wrist camera. It moves across until the item is centered between the fingers, at most 3 times. Then it goes in, closes, lifts and goes straight up, clear of everything surveyed. |
-| **Putting it in** a container | The gripper goes above the opening and comes down until the object is 2 cm above the rim. It opens and goes straight back up. It never goes below the rim. |
-| **Moving** an item **in** a container | Both steps in one. The object goes in only when the jaws hold it. |
+| **Putting it in** a container | The gripper goes above the opening and turns so the jaws open along its long side. It comes down until the object is 2 cm above the rim, opens just enough to let go and goes straight back up. It never goes below the rim. |
+| **Moving** an item **in** a container | Both steps in one. The object goes in only when the jaws hold it well. |
 | **Running** steps | A short list of steps the agent is sure of, run one after the other. Each shows as a line with its number. |
 
 What to expect:
 
 - The kept positions stay right after the lift or the base moves, and while an arm hides the desk from the head camera.
 - If the wrist camera doesn't show the item where the survey put it, the pick stops 10 cm above it with the gripper open. The agent then lines up on the wrist image itself, or surveys again.
+- The agent checks the jaws again on the way to the container and before they open. If the object slipped out, the step stops and says where. An item counts as placed only when the jaws still held it as they opened.
 - A step that is refused or fails stops there. The chat shows the stage it reached and the reason. The agent doesn't repeat the same step blindly.
 - The robot guards each move in these steps like any other. See [How the robot guards each move](#how-the-robot-guards-each-move).
 - The arm plans around a surveyed container's walls, also while the 3D scene doesn't show them.

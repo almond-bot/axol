@@ -6,7 +6,9 @@ what gravity explains
 has no forces, so :class:`SimTouch` makes them up from solid boxes (the
 simulated room's table and the items on it): a finger point inside a box
 pushes back on every joint of its arm, in proportion to how deep it is
-(:data:`STIFFNESS_NM_PER_M`). What acts on contact (the robot agent's
+(:data:`STIFFNESS_NM_PER_M`). With ``levers`` each joint gets its share of an
+upward push, as on the robot, so a touch can be felt at the fingertips
+(:mod:`almond_axol.agent.feel`). What acts on contact (the robot agent's
 guarded moves, :mod:`almond_axol.agent.guard`) then works in sim as on the
 robot.
 
@@ -71,6 +73,11 @@ class SimTouch:
         jaws:   Where each jaw is across the tip frame's X (m) for an arm
                 and an opening (0 closed, 1 open).
         drop_m: How far past the tip frame the fingers end (m).
+        levers: What an upward push of 1 N at a gripper's tip costs each
+                joint of its arm (Nm, ``(7,)``), for a ``(14,)`` joint vector
+                and an arm. The joint it loads most then reads
+                :data:`STIFFNESS_NM_PER_M`, the others in proportion. None:
+                every joint reads that.
     """
 
     def __init__(
@@ -80,11 +87,13 @@ class SimTouch:
         *,
         jaws: Callable[[str, float], tuple[float, float]] = parallel_jaws,
         drop_m: float = PARALLEL_DROP_M,
+        levers: Callable[[np.ndarray, str], np.ndarray] | None = None,
     ) -> None:
         self._tips = tips
         self._solids = solids
         self._jaws = jaws
         self._drop = float(drop_m)
+        self._levers = levers
 
     def finger_points(self, side: str, tip: Pose, opening: float) -> np.ndarray:
         """Points along both jaws (torso frame), from their ends back."""
@@ -117,5 +126,9 @@ class SimTouch:
         ):
             points = self.finger_points(side, tip, float(command[_ARM_JOINTS]))
             depth = max((s.depth(points) for s in solids), default=0.0)
-            out.append(np.full(_ARM_JOINTS, STIFFNESS_NM_PER_M * depth))
+            share = np.ones(_ARM_JOINTS)
+            if self._levers is not None and depth > 0.0:
+                lever = np.asarray(self._levers(q, side), np.float64)
+                share = -lever / max(float(np.abs(lever).max()), 1e-6)
+            out.append(share * STIFFNESS_NM_PER_M * depth)
         return out[0], out[1]

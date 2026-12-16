@@ -321,7 +321,8 @@ def test_pick_lines_up_goes_in_closes_and_lifts() -> None:
     session.moves.clear()
     tools.place("overhead", 319.5, 199.5, arm="left")
     assert np.allclose([m[1][2] for m in session.moves], [0.32, 0.22, 0.32])
-    assert session.grips[-1] == ("left", 1.0)
+    # It opens 2 cm wider than the jaws were (half of 9.5 cm), not all the way.
+    assert session.grips[-1] == ("left", pytest.approx(0.5 + 0.02 / 0.095))
 
 
 def test_a_move_that_falls_short_is_refused_and_stop_stops() -> None:
@@ -387,7 +388,7 @@ def test_a_pick_at_a_pixel_runs_on_the_sim_robot_and_ends_over_the_spot() -> Non
         assert out["steps"][-1].startswith("lifted"), out
         assert abs(out["width_cm"] - 100 * _width(299.5, 339.5, 1.0)) < 0.1
         # The sim has nothing between the fingers: they close all the way.
-        assert out["holding"] is False and out["jaws_stopped_cm"] < 0.2, out
+        assert out["holding"] == "no" and out["jaws_stopped_cm"] < 0.2, out
         (tip, R), _ = planner.tips(session.current_q())
         in_scene = (np.linalg.inv(torso.torso_from_scene()) @ [*tip, 1.0])[:3]
         tip_in = -PICK_CLEAR_M - (PARALLEL.reach_m - 0.145)
@@ -1602,42 +1603,24 @@ def test_a_pick_from_above_leans_back_when_straight_down_is_out_of_reach() -> No
 
 
 def test_a_pick_says_whether_the_jaws_stopped_on_something() -> None:
-    from almond_axol.agent.robot import MISSED_GAP_M, _holding
+    from almond_axol.agent import hold
+    from almond_axol.agent.robot import _holding
 
-    unknown = _holding(None, PARCEL, 0.02)
-    assert unknown["holding"] == "unknown" and "Look again" in unknown["check"]
-    missed = _holding(0.0, PARALLEL, 0.03)
-    assert missed["holding"] is False and "missed" in missed["check"]
-    assert (
-        _holding(MISSED_GAP_M / PARALLEL.gap_m / 2, PARALLEL, 0.03)["holding"] is False
-    )
-    held = _holding(0.2, PARALLEL, 0.03)
-    assert held["holding"] is True
-    assert held["jaws_stopped_cm"] == pytest.approx(0.2 * 9.5, abs=0.1)
-    # The parcel plate's tip swings on a 96 mm radius: 0.02 of its half
-    # turn leaves about 6 mm.
-    assert _holding(0.02, PARCEL, 0.006)["jaws_stopped_cm"] == pytest.approx(
-        0.6, abs=0.05
-    )
-    # On the Thor the parallel jaws stop 0.3 cm apart on nothing. Before an
-    # arm has learned that, a close that narrow may be empty: unsure.
-    empty = 0.003
-    closed = empty / PARALLEL.gap_m
-    near = _holding(closed, PARALLEL, 0.077, closed)
-    assert near["holding"] == "unsure" and "wrist camera" in near["check"]
-    # Once learned, the same close is a miss ...
-    missed = _holding(closed, PARALLEL, 0.077, None, empty)
-    assert missed["holding"] is False and "missed" in missed["check"]
-    # ... and a rim 7 mm thick held, then slipped out as the arm lifted.
-    rim = 0.007 / PARALLEL.gap_m
-    thin = _holding(rim, PARALLEL, 0.077, rim, empty)
-    assert thin["holding"] is True and "thin edge" in thin["check"]
-    slipped = _holding(rim, PARALLEL, 0.077, closed, empty)
-    assert slipped["holding"] is False and "slipped out" in slipped["check"]
-    assert slipped["jaws_after_lift_cm"] == 0.3
-    # A firm grip says to check the wrist camera, not the head camera.
-    firm = _holding(0.2, PARALLEL, 0.03, 0.2)
-    assert firm["holding"] is True and "wrist camera" in firm["check"]
+    at = hold.empty([])
+    unread = _holding(None, 0.02, None, at)
+    assert unread["holding"] == "unsure" and "wrist camera" in unread["check"]
+    missed = _holding(0.0, 0.03, None, at)
+    assert missed["holding"] == "no" and "missed" in missed["check"]
+    firm = _holding(0.019, 0.02, 0.019, at)
+    assert firm["holding"] == "yes" and "wrist camera" in firm["check"]
+    assert firm["jaws_stopped_cm"] == 1.9 and "grip" not in firm
+    # A rim 7 mm thick on glasses 7.7 cm wide: look before trusting it ...
+    thin = _holding(0.007, 0.077, 0.007, at)
+    assert thin["holding"] == "unsure" and "thin edge" in thin["check"]
+    # ... and gone once the jaws close on the lift.
+    slipped = _holding(0.007, 0.077, 0.003, at)
+    assert slipped["holding"] == "no" and "slipped out" in slipped["check"]
+    assert slipped["jaws_after_lift_cm"] == 0.3 and "lift" in slipped["lost"]
 
 
 def test_a_pick_shows_the_wrist_camera_after_the_lift(tmp_path: Path) -> None:

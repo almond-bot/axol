@@ -330,15 +330,19 @@ it to hover over something, or with until "contact" to come down until \
 the gripper touches it. Relay its result in plain words.
 - pick reports where the jaws stopped, as they closed and again after the \
 lift, and shows the picking arm's wrist camera after the lift. holding \
-false means they missed or the object slipped out. holding true means they \
+"no" means they missed or the object slipped out. holding "yes" means they \
 stopped on something: check the wrist camera image shows the object between \
 the fingers before you say it is picked up. holding "unsure" means the \
-jaws closed almost all the way: look at the wrist camera image to tell \
-whether anything is between the fingers. Don't check with the head \
-camera: the arm hides the gripper from it. If the jaws stopped much \
-narrower than the object, they may hold only a thin edge. If a pick missed, \
-try again with line_up, align and grasp, at most twice, then tell the \
-operator.
+jaws can't tell, as with a thin screw: it does not count as held. Look at \
+the wrist camera image. If the object is between the fingers, go on and \
+give place_in seen_held true. If it isn't, open and pick again. Don't check \
+with the head camera: the arm hides the gripper from it. grip "poor" means \
+the jaws are on a tab or a corner: put it down and pick it across its \
+middle. If a pick missed, try again with line_up, align and grasp, at most \
+twice, then tell the operator.
+- place_in says an item is placed only when the jaws still held it as they \
+opened. lost says where it slipped out: look for it there. limited means \
+the jaws opened less than asked, because something is next to them.
 - To put something down, look, then call place with the pixel of a clear \
 spot on a surface.
 - If a table is too high or too low to reach, set_lift moves the lift \
@@ -1277,7 +1281,7 @@ class AgentChat:
             pick = info.get("pick") if isinstance(info.get("pick"), dict) else info
             centred = pick.get("centred") or {}
             moved = centred.get("moved_cm")
-            if not moved or pick.get("holding") is not True:
+            if not moved or pick.get("holding") != "yes":
                 return
             name = str(pick.get("item") or "")
             self.memory.learn(
@@ -2442,7 +2446,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "arm can't reach from here, and the base too on a robot with a lidar. "
         "It runs as one checked sequence: it stops and says why if something "
         "is in the way, the arm pushes on something or the object moves. "
-        "It reports where the jaws stopped: holding false means they missed. "
+        'It reports where the jaws stopped: holding "no" means they missed. '
         "Instead of the pixels you can name the object in a few words: it is "
         "found in a new image and picked across its narrow side. With item, "
         "the name of a surveyed item, it picks from the kept position as "
@@ -2886,7 +2890,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "set_gripper",
         "Open or close a gripper: opening 0 is closed, 1 is fully open. A "
         "close reports where the jaws stopped and whether they hold "
-        "something. It returns that arm's wrist image.",
+        "something (holding: yes, no or unsure). An opening stops short of "
+        "what is next to the fingers (limited). It returns that arm's wrist "
+        "image.",
         schema(
             {
                 "arm": {"type": "string", "enum": ["left", "right"]},
@@ -3157,7 +3163,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "way, also give a routine: the steps as tool calls, which run_skill "
         'runs in order. A routine is {"inputs": {"object": "what to pick '
         'up"}, "steps": [{"tool": "pick", "args": {"camera": "overhead", '
-        '"object": "{object}"}, "expect": {"holding": [true, "unsure"]}}, '
+        '"object": "{object}"}, "expect": {"holding": "yes"}}, '
         '{"tool": "place", "args": {"camera": "overhead", "object": "tray", '
         '"arm": "$1.arm"}}]}. {name} stands for an input, $N.key for a value '
         "in step N's result, and expect lists what a step's result must be "
@@ -3761,7 +3767,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "of on the way. The first place that works keeps the pose above the "
         "opening, and later ones go straight there. It returns the wrist "
         "image from above the opening right after it let go, and one "
-        "result: the stage it reached, ok, and what to do if it stopped.",
+        "result: the stage it reached, ok, held_when_opened, and what to do "
+        "if it stopped. It stops when the jaws lost the object on the way.",
         schema(
             {
                 "container": {
@@ -3776,6 +3783,10 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 "drop_cm": {
                     "type": "number",
                     "description": "How far above the rim the object is let go (cm, default 2).",
+                },
+                "seen_held": {
+                    "type": "boolean",
+                    "description": "True when holding was unsure and you saw the object between the fingers on the wrist image.",
                 },
             },
             ["container"],
@@ -3793,13 +3804,14 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 memory=chat.memory,
                 stamp=chat.setup_now(),
                 drop_cm=drop,
+                seen_held=args.get("seen_held") is True,
             ),
         )
 
     @tool(
         "pick_and_place",
         "Move one surveyed item into a surveyed container in one call: "
-        "pick_item, then place_in when the jaws hold the item. Use it once "
+        "pick_item, then place_in when the jaws hold the item well. Use it once "
         "per item, one after the other, with no look and no go_to_rest "
         "between. It returns one result with the stage it reached, both "
         "parts' results and the last wrist image. When it stops, it says "
@@ -3840,7 +3852,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "guard. $N.key in an argument stands for a value in step N's result "
         '(counting from 1), such as "$1.arm". expect lists what a step\'s '
         'result must be for the next step to run, such as {"holding": '
-        "true}. It stops at the first step that fails, is refused, or whose "
+        '"yes"}. It stops at the first step that fails, is refused, or whose '
         "result isn't the expected one, and returns every step's result and "
         "the last image a step returned. Use it for a sequence that needs no "
         "decision in between, at most "

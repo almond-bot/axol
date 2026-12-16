@@ -15,7 +15,7 @@ The format, as the agent writes it and as it is kept (JSON)::
         {"tool": "go_to_pose", "args": {"name": "over the table"}},
         {"tool": "pick",
          "args": {"camera": "overhead", "object": "{object}"},
-         "expect": {"holding": [true, "unsure"]},
+         "expect": {"holding": "yes"},
          "note": "the fingers close across its narrow side"},
         {"tool": "place",
          "args": {"camera": "overhead", "object": "tray", "arm": "$2.arm"}}
@@ -366,6 +366,11 @@ def unmet(expect: dict[str, Any], result: Any) -> str | None:
         except KeyError:
             return f"The result has no {path} (expected {json.dumps(wanted)})."
         allowed = wanted if isinstance(wanted, list) else [wanted]
+        if str(path).rsplit(".", 1)[-1] == "holding":
+            # Skills saved when holding was true or false.
+            words = {True: "yes", False: "no"}
+            allowed = [words[w] if isinstance(w, bool) else w for w in allowed]
+            got = words[got] if isinstance(got, bool) else got
         if not any(_same(got, w) for w in allowed):
             want = " or ".join(json.dumps(w) for w in allowed)
             return f"{path} is {json.dumps(got)}, expected {want}."

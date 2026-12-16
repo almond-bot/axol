@@ -30,7 +30,9 @@ own at :data:`GUARD_HZ`, and stops it the way **Stop move** does
   :data:`TRACKING_RAD` behind its command for :data:`TRACKING_S`. A move
   that is meant to touch (:attr:`Watch.touch`, going down onto an object)
   then ends there as done, and the guard eases the arm's command back to
-  where the arm is, so it stops pushing.
+  where the arm is, so it stops pushing. A pick's way in also feels the push
+  at the fingertips (:attr:`Watch.feel`, :class:`~.feel.Feel`), which ends it
+  at a fraction of that threshold.
 - **The object moved.** With a :class:`~almond_axol.agent.track.ObjectTrack`
   (a pick or line-up), the overhead camera's depth is checked at
   :data:`TRACK_HZ`. A move of :data:`FOLLOW_MIN_M` to :data:`FOLLOW_M`, seen
@@ -63,6 +65,7 @@ from ..kinematics.arm_ik import (
     points_near_capsules,
 )
 from ..robot.control import ContactWatchdog
+from .feel import Feel
 
 _logger = logging.getLogger(__name__)
 
@@ -116,6 +119,9 @@ class Verdict:
     (torso frame, m)."""
     gap_m: float | None = None
     """``obstacle``: how close the point came to the path (m)."""
+    tip: np.ndarray | None = None
+    """``contact``: the gripper's tip where the contact began (torso frame),
+    as the arm was sent when it was felt lightly, else as measured."""
 
 
 @dataclass
@@ -132,6 +138,11 @@ class Watch:
     hand), see ``ArmKinematics.scene_obstacles``."""
     touch: bool = False
     """The move is meant to touch: contact ends it as done."""
+    feel: np.ndarray | None = None
+    """For a move meant to touch: the way back from the surface (torso
+    frame, unit). A light push along it at the fingertips ends the move."""
+    feel_after: Feel | None = None
+    """The feel of the descent this one goes on from."""
     track: Any = None
     """The object to follow (:class:`~almond_axol.agent.track.ObjectTrack`)."""
     T_scene_torso: np.ndarray | None = None
@@ -213,6 +224,17 @@ class MoveGuard:
         self._watchdog = ContactWatchdog(
             CONTACT_TORQUE_NM if value is None else float(value)
         )
+        self.feel: Feel | None = None
+        if (
+            watch.touch
+            and watch.feel is not None
+            and watch.arm in ("left", "right")
+            and self._kin is not None
+            and self._watchdog.threshold > 0  # 0: contact sensing is off
+        ):
+            self.feel = Feel(
+                self._kin, watch.arm, watch.feel, self._push, after=watch.feel_after
+            )
         self._behind_since: float | None = None
         self._scene_at = -math.inf
         self._prepared: Any = None
@@ -309,7 +331,58 @@ class MoveGuard:
             verdict = self._follow(q_now, now)
         return verdict
 
+    def _push(self) -> np.ndarray | None:
+        """The moving arm's torque residuals now (Nm). On the robot, the raw
+        ones the servo reads: the session's are smoothed for the headset's
+        rumble, and take a light upward push on a half-closed gripper for a
+        lighter load."""
+        read = None
+        if self._on_robot():
+            from ..servo.contact import residuals_reader  # noqa: PLC0415
+
+            read = residuals_reader()
+        if read is None:
+            read = getattr(self._session, "contact_torques", None)
+        try:
+            both = None if read is None else read()
+        except Exception:  # noqa: BLE001 - no reading this tick
+            return None
+        return None if both is None else both[0 if self.watch.arm == "left" else 1]
+
+    def _arm_q(self, side: str) -> np.ndarray:
+        """``side``'s joints: measured when fresh, else as commanded."""
+        q = self._measured()
+        if q is None:
+            q = np.asarray(self._controller.current_q(), np.float64)
+        return np.asarray(q, np.float64)[slice(*_span(side))]
+
+    def _tip_at(self, side: str, q_arm: np.ndarray | None = None) -> np.ndarray | None:
+        if self._kin is None or not hasattr(self._kin, "frames"):
+            return None
+        q = self._arm_q(side) if q_arm is None else q_arm
+        return np.asarray(self._kin.frames(q, side).tip[0], np.float64)
+
+    def felt_tip(self) -> np.ndarray | None:
+        """For a move that ended by itself: the gripper's tip where a light
+        push began that was still there at the end, or None."""
+        feel = self.feel
+        if feel is None or not feel.pressing or feel.began_q is None:
+            return None
+        return self._tip_at(self.watch.arm, feel.began_q)
+
     def _contact(self, sides: tuple[str, ...], now: float) -> Verdict | None:
+        feel = self.feel
+        if feel is not None and feel.update(
+            self._arm_q(sides[0]),
+            now,
+            np.asarray(self._controller.current_q(), np.float64)[
+                slice(*_span(sides[0]))
+            ],
+        ):
+            return self._touched(
+                f"{feel.force:.1f} N at the fingertips, over {feel.threshold:.1f}",
+                self._tip_at(sides[0], feel.contact_q),
+            )
         read = getattr(self._session, "contact_torques", None)
         reading = read() if read is not None else None
         if reading is not None:
@@ -333,11 +406,16 @@ class MoveGuard:
             return self._touched(f"the arm stayed {behind:.2f} rad behind its command")
         return None
 
-    def _touched(self, detail: str) -> Verdict:
+    def _touched(self, detail: str, tip: np.ndarray | None = None) -> Verdict:
         arm = self.watch.arm
         who = "The arms" if arm == "both" else f"The {arm} arm"
         if self.watch.touch:
-            return Verdict("contact", f"{who} touched something and stopped there.")
+            _logger.info("agent guard: touched (%s)", detail)
+            return Verdict(
+                "contact",
+                f"{who} touched something and stopped there.",
+                tip=self._tip_at(arm) if tip is None and arm != "both" else tip,
+            )
         _logger.info("agent guard: contact (%s)", detail)
         if self._on_robot() and hasattr(self._session, "request_limp"):
             return Verdict(

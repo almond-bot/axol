@@ -33,6 +33,20 @@ Moves between surfaces (lining up, lifting, backing off) keep
 last few centimetres of a pick or place may touch (``touch``), slowly
 (:data:`APPROACH_SPEED`).
 
+**Touching down.** A pick's fingers come down the last centimetres at most at
+:data:`~.feel.TOUCH_SPEED_M_S` and stop at a light push at the fingertips
+(:mod:`.feel`). They rise a little from what they touched before they close,
+and the arm remembers the height for its next picks there.
+
+**Holding.** Where the jaws stop says whether they hold something
+(:mod:`.hold`): ``yes``, ``no`` or ``unsure``, checked again after the lift
+and on the way to a container. An unsure hold is never taken as held: the
+agent looks first.
+
+**Opening.** Before the jaws open, and for each planned pose they open at,
+the fingers' sweep is checked against the scene and the surveyed containers'
+walls (:mod:`.jaws`). They open only as far as is clear.
+
 **Guarded.** While a move runs, a :class:`~.guard.MoveGuard` watches it on
 the robot: the live scene along the path ahead, the arm's push, and (for a
 pick or line-up) the object in the overhead camera's depth
@@ -63,6 +77,7 @@ from typing import Any
 import numpy as np
 
 from ..constants import GRIPPER_TIP_OFFSET
+from . import feel, hold, jaws
 from .grasp import Approach, Grasp, axes_quat, closest_arm, grasp_from_hit, quat_axes
 from .guard import MoveGuard, Verdict, Watch
 
@@ -83,8 +98,9 @@ LIFT_M = 0.10
 # moves, and by a pick when the scene shows no surface under the object.
 PICK_DEPTH_M = 0.01
 # A pick goes down until the lowest part of the gripper is this far above
-# the surface the object stands on (m) ...
-PICK_CLEAR_M = 0.006
+# the surface the object stands on (m), closer for a thin part
+# (feel.clearance) ...
+PICK_CLEAR_M = feel.CLEAR_TALL_M
 # A pick from above leans back toward the arm's shoulder by the first of
 # these (degrees) that puts both its poses in reach: straight down first.
 # Only the gripper turns, about the fingers' line: the grasp point, its
@@ -106,29 +122,26 @@ HEAD_POINTS = 150_000
 PICK_WRIST_SLOTS = ("left_arm", "right_arm")
 # A pick leaves this gap between a fixed jaw and the object's side (m).
 JAW_GAP_M = 0.005
-# Jaws that close to less than this apart (m) held nothing.
-MISSED_GAP_M = 0.002
 # An empty gripper doesn't read fully closed: the jaws stop a few millimetres
-# short of the calibrated stop (0.3 cm on the Thor's parallel fingers). Each
-# arm's empty reading is learned from its own closes, kept here: the lowest
-# of the last GRIP_CLOSED_KEPT closes that stopped under EMPTY_MAX_M.
+# short of the calibrated stop. The closes on nothing are kept here, the last
+# GRIP_CLOSED_KEPT per arm, for hold.empty; none over EMPTY_MAX_M counts.
 GRIP_CLOSED_PATH = Path.home() / ".almond" / "agent" / "grip-closed.json"
 GRIP_CLOSED_KEPT = 10
 EMPTY_MAX_M = 0.008
-# A close that stops within this of the arm's empty reading held nothing (m).
-EMPTY_MARGIN_M = 0.0015
-# Before an arm has an empty reading, jaws that stop narrower than this (m)
-# may have closed on nothing: the pick says it can't tell.
-UNSURE_GAP_M = 0.006
-# Jaws that stop narrower than this share of the width between the pick's
-# points may hold only a thin edge of the object (m / m).
-THIN_GRIP_SHARE = 0.25
+# Where each arm touched the table (feel.Heights).
+HEIGHTS_PATH = Path.home() / ".almond" / "agent" / "table-heights.json"
 # After a grip command, the jaws count as stopped once their measured
 # opening moves less than this ...
 GRIP_STILL = 0.005
 # ... for this long (s), or once this much longer than GRIP_S has passed.
 GRIP_STILL_S = 0.3
 GRIP_SETTLE_S = 2.0
+# Letting go with no room to open: rise this far and open there (m).
+RELEASE_RISE_M = 0.04
+# An opening at most this is a close.
+CLOSED = 0.05
+# Open jaws this close to where they were sent (m) hold nothing.
+OPEN_FREE_M = 0.002
 # Longest to wait for a camera frame taken after a move ended (s).
 FRESH_FRAME_S = 4.0
 # Where a refused move leaves what the planner saw, to replay it off the
@@ -193,6 +206,10 @@ TRANSIT_TARGET_M = (0.03, 0.06)
 # this share of the planned speed, so a contact is felt before the arm
 # pushes far.
 APPROACH_SPEED = 0.3
+# Rising a few millimetres from a surface: the planned speed is per joint and
+# already low over so short a way. Below 1, so it counts as a move that may
+# touch; the fingertips' own limit is feel.RISE_SPEED_M_S.
+RISE_SHARE = 0.9
 # Most times one move is planned again to follow an object that moved.
 MAX_FOLLOWS = 3
 # A keep-out point (RobotTools.keep_out) counts as shown by the 3D scene
@@ -205,6 +222,15 @@ NOT_RUNNING = (
     "Teleop isn't running. Ask the operator to press Start Teleop on the Teleop page."
 )
 STOPPED = "Stopped by the operator."
+NOT_HELD = {
+    "no": "The jaws no longer held the object when they opened. Look for it.",
+    "unsure": "The jaws couldn't tell whether they held the object when they "
+    "opened. Look whether it is there.",
+}
+LIMITED = (
+    "The jaws opened only to {gap} cm: a finger would have pushed against "
+    "something next to it."
+)
 NO_SUPPORT_IN_SCENE = (
     "The 3D scene doesn't show the surface under that object yet, so the arm "
     "can't keep clear of it. Wait a few seconds with the overhead camera on, "
@@ -251,71 +277,66 @@ def gripper_shape(joints: Any) -> GripperShape:
 
 
 def _holding(
-    measured: float | None,
-    shape: GripperShape,
-    width: float,
-    lifted: float | None = None,
-    empty: float | None = None,
-) -> dict:
-    """What a pick tells the agent about its grasp, from where the jaws
-    stopped as they closed (``measured`` opening) and after the lift
-    (``lifted``); None when the robot doesn't report it. ``empty`` is how
-    far apart (m) this arm's jaws stop when they close on nothing, when
-    known (:data:`GRIP_CLOSED_PATH`)."""
-    if measured is None:
-        return {
-            "holding": "unknown",
-            "check": "Look again to see whether the gripper holds the object.",
-        }
-    gap = max(0.0, measured) * shape.gap_m
-    missed = MISSED_GAP_M if empty is None else empty + EMPTY_MARGIN_M
-    if gap < missed:
-        return {
-            "holding": False,
-            "jaws_stopped_cm": _cm(gap),
-            "check": (
-                "The gripper closed as far as it closes on nothing: it missed. "
-                "Look again and try with better points."
-            ),
-        }
-    after = None if lifted is None else max(0.0, lifted) * shape.gap_m
-    if empty is None and gap < UNSURE_GAP_M:
-        out = {
-            "holding": "unsure",
-            "jaws_stopped_cm": _cm(gap),
-            "check": (
-                f"The jaws closed to {_cm(gap)} cm. This arm doesn't know yet "
-                "how far it closes on nothing, so it may have missed. Check the "
-                "wrist camera image: the object must be between the fingers."
-            ),
-        }
-        if after is not None:
-            out["jaws_after_lift_cm"] = _cm(after)
+    gap: float | None,
+    width: float | None,
+    lifted: float | None,
+    at: tuple[float, float],
+) -> dict[str, Any]:
+    """What a pick tells the agent about its grasp: how far apart the jaws
+    stopped as they closed (``gap``, m) and after the lift (``lifted``);
+    None when the robot doesn't report it. ``width`` is the object's width
+    between the jaws, ``at`` the empty reading (:func:`.hold.empty`)."""
+    verdict, why = hold.judge(gap, width, at)
+    out: dict[str, Any] = {"holding": verdict}
+    if gap is None:
+        out["check"] = (
+            "The robot doesn't report how far apart the jaws are. Look at the "
+            "wrist camera image to see whether the object is between the fingers."
+        )
         return out
-    if after is not None and after < missed:
-        return {
-            "holding": False,
-            "jaws_stopped_cm": _cm(gap),
-            "jaws_after_lift_cm": _cm(after),
-            "check": (
-                f"The jaws stopped {_cm(gap)} cm apart on something, then closed "
-                "all the way as the arm lifted: it slipped out. Look again, and "
-                "pick across a thicker, solid part of the object."
-            ),
-        }
-    out = {"holding": True, "jaws_stopped_cm": _cm(gap)}
-    if after is not None:
-        out["jaws_after_lift_cm"] = _cm(after)
-    if gap < THIN_GRIP_SHARE * width:
+    out["jaws_stopped_cm"] = _cm(gap)
+    if lifted is not None:
+        out["jaws_after_lift_cm"] = _cm(lifted)
+    wide = "" if width is None else f" The object is {_cm(width)} cm wide there."
+    if verdict != "no" and hold.lost(hold.Grip(gap, width, verdict), lifted, at):
+        assert lifted is not None
+        out["holding"] = "no"
+        out["lost"] = "during the lift"
+        out["check"] = (
+            f"The jaws stopped {_cm(gap)} cm apart on something, then closed to "
+            f"{_cm(lifted)} cm as the arm lifted: it slipped out. Look again, "
+            "and pick across a thicker, solid part of the object."
+        )
+    elif verdict == "no":
+        out["check"] = (
+            "The gripper closed as far as it closes on nothing: it missed. "
+            "Look again and try with better points."
+        )
+    elif why == "thin":
+        out["check"] = (
+            f"The jaws stopped {_cm(gap)} cm apart, close to the "
+            f"{_cm(at[0])} cm they stop at on nothing.{wide} They may be "
+            "empty. Look at the wrist camera image: is the object between the "
+            "fingers?"
+        )
+    elif why == "edge":
         out["check"] = (
             f"The jaws stopped {_cm(gap)} cm apart, much narrower than the "
-            f"{_cm(width)} cm between the points: they may hold only a thin "
-            "edge, such as a rim or a lens. Check the wrist camera image."
+            "object. They may hold only a thin edge, such as a rim or a lens, "
+            f"or something else.{wide} Look at the wrist camera image: is the "
+            "object between the fingers?"
+        )
+    elif why == "poor":
+        out["grip"] = "poor"
+        out["check"] = (
+            f"The jaws stopped {_cm(gap)} cm apart, wider than the object."
+            f"{wide} They are probably on a tab, a lead or a corner, and it can "
+            "slip. Put it down and pick it again across its solid middle."
         )
     else:
         out["check"] = (
-            f"The jaws stopped {_cm(gap)} cm apart on something (the points "
-            f"were {_cm(width)} cm apart). Check the wrist camera image."
+            f"The jaws stopped {_cm(gap)} cm apart on something.{wide} Check "
+            "the wrist camera image."
         )
     return out
 
@@ -548,6 +569,10 @@ def _cm(v: float) -> float:
     return round(float(v) * 100.0, 1)
 
 
+def _mm(v: float) -> float:
+    return round(float(v) * 1000.0, 1)
+
+
 def _unit(v: Any) -> list[float]:
     """A direction for the agent to read: two decimals, never ``-0.0``."""
     return [round(float(x), 2) + 0.0 for x in v]
@@ -564,6 +589,21 @@ class _Chosen:
     width: float
     closing: np.ndarray
     track: Any
+    surface: float = 0.0
+    """How far below the grasp's point the object stands (m)."""
+
+
+@dataclass
+class _Down:
+    """How a pick's fingers came down (:meth:`RobotTools._touch_down`)."""
+
+    step: str
+    """For the agent."""
+    touched: bool = False
+    contact: np.ndarray | None = None
+    """Where the fingertips touched (torso frame)."""
+    known: feel.Contact | None = None
+    """The earlier contact it aimed by."""
 
 
 @dataclass
@@ -637,6 +677,12 @@ class RobotTools:
         # the 3D scene may not show while an arm hides them.
         self.keep_out: Callable[[], np.ndarray | None] | None = None
         self._kept_out: tuple[Any, Any, Any] | None = None
+        # What each arm's jaws closed on, until they open.
+        self._grips: dict[str, hold.Grip] = {}
+        # Whether each arm's jaws still held it when they last opened.
+        self.released: dict[str, hold.Verdict] = {}
+        # Where each arm's fingertips touched the table.
+        self.touched = feel.Heights(lambda: HEIGHTS_PATH)
 
     # -- stopping --------------------------------------------------------------
 
@@ -1167,14 +1213,27 @@ class RobotTools:
         reach: bool = True,
         touch: bool = False,
         track: Any = None,
+        feel_along: np.ndarray | None = None,
+        feel_after: feel.Feel | None = None,
+        tip_speed: float | None = None,
+        share: float = APPROACH_SPEED,
     ) -> dict[str, Any]:
         """Plan ``arm``'s gripper to a torso-frame pose and run the move to
         the end, guarded (see the module docs). ``reach`` lets the lift and
         base move first. ``touch``: the move may touch (the last few
         centimetres to an object); contact ends it as done (``touched``).
         ``track`` follows the object the move goes to
-        (:class:`~.track.ObjectTrack`)."""
+        (:class:`~.track.ObjectTrack`). ``feel_along``: the way back from
+        the surface a move that may touch goes to; a light push along it
+        ends the move (:class:`~.feel.Feel`), ``feel_after`` the descent it
+        goes on from. ``tip_speed``: how fast (m/s) the fingertips of a move
+        that may touch go at most, within ``share`` of the planned speed. With ``grip`` the jaws open on the
+        way, or only there when there is no room here, and never wider than
+        is clear at either."""
         session = self._session()
+        after = None
+        if grip is not None:
+            grip, after = self._grip_for(session, arm, position, quaternion, grip)
         T0 = self._torso_now()
         to_scene = None if T0 is None else np.linalg.inv(T0)
         out: dict[str, Any] = {"arm": arm, "done": True}
@@ -1184,7 +1243,8 @@ class RobotTools:
                 moved, plan = self._move_once(
                     session, arm, [float(v) for v in goal], quaternion,
                     grip=grip, reach=reach, touch=touch, track=track,
-                    T_scene_torso=to_scene,
+                    T_scene_torso=to_scene, feel_along=feel_along,
+                    feel_after=feel_after, tip_speed=tip_speed, share=share,
                 )  # fmt: skip
             except _Guarded as stop:
                 verdict = stop.verdict
@@ -1209,6 +1269,8 @@ class RobotTools:
                 "The object kept moving. Look again, and ask the operator to "
                 "keep it still."
             )
+        if after is not None:
+            self.grip(arm, after)
         return out
 
     def _torso_now(self) -> np.ndarray | None:
@@ -1242,6 +1304,10 @@ class RobotTools:
         touch: bool,
         track: Any,
         T_scene_torso: np.ndarray | None,
+        feel_along: np.ndarray | None = None,
+        feel_after: feel.Feel | None = None,
+        tip_speed: float | None = None,
+        share: float = APPROACH_SPEED,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Plan and run one move under its guard. Raises :class:`_Guarded`
         when the guard stops it."""
@@ -1299,6 +1365,8 @@ class RobotTools:
                 target=np.asarray(position, np.float64),
                 target_m=_zone(obstacles),
                 touch=touch,
+                feel=feel_along,
+                feel_after=feel_after,
                 track=track,
                 T_scene_torso=T_scene_torso,
             )
@@ -1320,7 +1388,12 @@ class RobotTools:
                     )
                     if started is None:
                         if touch:
-                            session.execute(int(reached["id"]), speed=APPROACH_SPEED)
+                            speed = share
+                            if tip_speed is not None:
+                                speed = self._share_for(
+                                    session, arm, int(reached["id"]), tip_speed, share
+                                )
+                            session.execute(int(reached["id"]), speed=speed)
                         else:
                             session.execute(int(reached["id"]))
                     moved = self._wait(
@@ -1337,10 +1410,32 @@ class RobotTools:
                 outcome = str(exc)
                 raise
             finally:
-                self._end_move(kept, outcome)
+                self._end_move(kept, outcome, guard)
         except JogError as exc:
             raise AgentError(str(exc)) from exc
         return moved, reached
+
+    @staticmethod
+    def _share_for(
+        session: Any, arm: str, plan_id: int, tip_speed: float, most: float
+    ) -> float:
+        """The share of the planned speed at which plan ``plan_id``'s
+        fingertips go at most ``tip_speed`` (m/s), and never over ``most``."""
+        controller = getattr(session, "controller", None)
+        kin = getattr(getattr(controller, "planner", None), "kinematics", None)
+        half = min(most, APPROACH_SPEED) / 2.0
+        try:
+            path = controller.planned_trajectory(plan_id)
+            rate = float(controller.rate)
+            assert kin is not None and path is not None
+            tips = np.array([kin.tip(q, arm)[0] for q in path[::4]])
+        except Exception:  # noqa: BLE001 - slower than before, unmeasured
+            return half
+        if len(tips) < 2:
+            return half
+        steps = np.linalg.norm(np.diff(tips, axis=0), axis=1)
+        fastest = float(steps.max()) * rate / 4.0
+        return most if fastest <= 0.0 else min(most, tip_speed / fastest)
 
     def _check_scene(self) -> None:
         """Refuse an arm move the scene can't keep clear: the scene hub says
@@ -1465,11 +1560,19 @@ class RobotTools:
         return None if path is None else (path, snapshot)
 
     @staticmethod
-    def _end_move(kept: tuple[Path, dict[str, Any]] | None, outcome: str) -> None:
-        """Write how a kept move ended (``done``, or why it stopped)."""
+    def _end_move(
+        kept: tuple[Path, dict[str, Any]] | None,
+        outcome: str,
+        guard: MoveGuard | None = None,
+    ) -> None:
+        """Write how a kept move ended (``done``, or why it stopped), and
+        what its guard felt on the way (:attr:`.feel.Feel.log`)."""
         if kept is None:
             return
         path, snapshot = kept
+        felt = getattr(guard, "feel", None)
+        if felt is not None:
+            snapshot["felt"] = np.asarray(felt.log, np.float32)
         snapshot["outcome"] = outcome
         snapshot["ended"] = time.time()
         _write_pickle(path, snapshot)
@@ -1634,14 +1737,46 @@ class RobotTools:
                 raise AgentError("The move took too long and was stopped.")
             self._sleep(0.05)
 
-    def grip(self, arm: str, opening: float) -> dict[str, Any]:
-        """Open (1) or close (0) ``arm``'s gripper, and wait for it."""
+    def grip(
+        self,
+        arm: str,
+        opening: float,
+        *,
+        width: float | None = None,
+        wall_below: float = jaws.WALL_BELOW_M,
+    ) -> dict[str, Any]:
+        """Open (1) or close (0) ``arm``'s gripper, and wait for it.
+
+        An opening stops where a finger would reach something
+        (:meth:`_room`): ``limited`` then says so, and no room at all is
+        refused. A close says whether the jaws hold something
+        (:mod:`.hold`); ``width`` is how wide the object should be between
+        them (m), when known. ``wall_below``: see :meth:`_room`."""
         from ..jog.session import JogError  # noqa: PLC0415
 
         self._check()
         session = self._session()
+        opening = max(0.0, min(1.0, float(opening)))
+        closing = opening <= CLOSED
+        limited = None
+        if not closing:
+            full = self._stroke(session)
+            room = None
+            if full is not None:
+                room = self._room(session, arm, opening * full, below=wall_below)
+            if full is not None and room is not None and room < opening * full - 1e-3:
+                now = self._gap_now(session, arm, full)
+                if room - now < 0.002:
+                    raise AgentError(
+                        f"The {arm} jaws can't open here: a finger would push "
+                        "against something next to it. Raise the gripper, then "
+                        "open it."
+                    )
+                limited = LIMITED.format(gap=_cm(room))
+                opening = room / full
+            self.released[arm] = self.holds(arm)[0]
         try:
-            session.set_grip(arm, max(0.0, min(1.0, float(opening))))
+            session.set_grip(arm, opening)
         except JogError as exc:
             raise AgentError(str(exc)) from exc
         end = self._clock() + self._grip_s
@@ -1654,33 +1789,245 @@ class RobotTools:
             "arm": arm,
             "opening": None if now is None else round(float(now), 2),
         }
+        if limited is not None:
+            out["limited"] = limited
         measured = self._settled_grip(session, arm)
         if measured is not None:
             out["measured_opening"] = round(measured, 3)
-            if opening <= 0.0:
-                shape = gripper_shape(
-                    getattr(
-                        getattr(session, "controller", None), "gripper_joints", None
-                    )
-                )
-                gap = max(0.0, measured) * shape.gap_m
-                empty = _empty_gap(arm)
-                missed = MISSED_GAP_M if empty is None else empty + EMPTY_MARGIN_M
-                out["jaws_stopped_cm"] = _cm(gap)
-                if gap < missed:
-                    out["holding"] = False
-                elif empty is None and gap < UNSURE_GAP_M:
-                    out["holding"] = "unsure"
-                else:
-                    out["holding"] = True
-                _record_closed(arm, gap)
+        if not closing:
+            self._grips.pop(arm, None)
+            return out
+        gap = self._as_gap(session, measured)
+        verdict, _ = hold.judge(gap, width, self._empty_at())
+        self._grips[arm] = hold.Grip(gap, width, verdict)
+        if gap is None:
+            return out
+        out["jaws_stopped_cm"] = _cm(gap)
+        out["holding"] = verdict
+        if verdict == "unsure":
+            out["check"] = (
+                "The jaws stopped close to where they stop on nothing. Look at "
+                "the wrist camera image: is something between the fingers?"
+            )
+        if verdict == "no" or (verdict == "unsure" and width is None):
+            # A part that may be held isn't an empty reading.
+            _record_closed(arm, gap)
         return out
 
+    def _empty_at(self) -> tuple[float, float]:
+        """Where the jaws stop on nothing (m) and the margin over it."""
+        return hold.empty(_closed_readings())
+
+    def empty_gap(self) -> float:
+        """How far apart (m) the jaws stop when they close on nothing, from
+        both arms' recent closes (:func:`.hold.empty`)."""
+        return self._empty_at()[0]
+
     @staticmethod
-    def empty_gap(arm: str) -> float | None:
-        """How far apart (m) ``arm``'s jaws stop when they close on nothing,
-        as learned from its closes, or None before it has one."""
-        return _empty_gap(arm)
+    def _as_gap(session: Any, measured: float | None) -> float | None:
+        """A measured opening as how far apart the jaws are (m)."""
+        if measured is None:
+            return None
+        shape = gripper_shape(
+            getattr(getattr(session, "controller", None), "gripper_joints", None)
+        )
+        return max(0.0, measured) * shape.gap_m
+
+    def holds(self, arm: str) -> tuple[hold.Verdict, float | None]:
+        """Whether ``arm``'s jaws hold what they closed on, read now, and how
+        far apart they are (m). ``unsure`` stays so until :meth:`seen_held`."""
+        gap = self._as_gap(self._session(), self._measured(self._session(), arm))
+        at = self._empty_at()
+        grip = self._grips.get(arm)
+        if grip is None:
+            # Closed before this ran, or never: jaws standing where they
+            # were sent, open, hold nothing.
+            sent = (self._session().state().get("grip") or [None, None])[
+                0 if arm == "left" else 1
+            ]
+            full = self._as_gap(self._session(), sent)
+            if sent is not None and sent > CLOSED and gap is not None:
+                if abs(gap - full) < OPEN_FREE_M:
+                    return "no", gap
+            verdict = hold.judge(gap, None, at)[0]
+            if verdict == "yes":
+                self._grips[arm] = hold.Grip(gap, None, verdict)
+            return verdict, gap
+        if grip.verdict == "no" or hold.lost(grip, gap, at):
+            return "no", gap
+        if gap is None and grip.gap is not None:
+            return "unsure", gap  # the reading stopped coming
+        return ("yes" if grip.held else "unsure"), gap
+
+    def gripped(self, arm: str) -> hold.Grip | None:
+        """What ``arm``'s jaws closed on last, None once they opened."""
+        return self._grips.get(arm)
+
+    def seen_held(self, arm: str) -> None:
+        """The agent saw the object between ``arm``'s fingers."""
+        grip = self._grips.get(arm)
+        if grip is None:
+            session = self._session()
+            gap = self._as_gap(session, self._measured(session, arm))
+            grip = self._grips[arm] = hold.Grip(gap, None, "unsure")
+        grip.looked = True
+
+    # -- room to open ----------------------------------------------------------------
+
+    def _stroke(self, session: Any) -> float | None:
+        """The jaws' full gap (m) on a gripper whose opening can be checked
+        (:mod:`.jaws`): None for any but the parallel one."""
+        shape = gripper_shape(
+            getattr(getattr(session, "controller", None), "gripper_joints", None)
+        )
+        return shape.gap_m if shape is PARALLEL else None
+
+    def _gap_now(self, session: Any, arm: str, stroke: float) -> float:
+        """How far apart ``arm``'s jaws are (m), measured or as commanded."""
+        value = self._measured(session, arm)
+        if value is None:
+            grip = session.state().get("grip") or [None, None]
+            value = grip[0 if arm == "left" else 1]
+        return 0.0 if value is None else max(0.0, float(value)) * stroke
+
+    def _walls(self) -> np.ndarray | None:
+        """The surveyed containers' walls (torso frame), or None."""
+        if self.keep_out is None:
+            return None
+        try:
+            points = self.keep_out()
+        except Exception:  # noqa: BLE001 - checked against the scene alone
+            _logger.warning("agent: reading the walls failed", exc_info=True)
+            return None
+        return None if points is None or not len(points) else np.asarray(points)
+
+    def _things(self) -> np.ndarray | None:
+        """The scene's points that are there for certain (torso frame). The
+        others can be the gripper's own outline, smeared: a finger's sweep
+        runs through it."""
+        try:
+            scene = self._scene.obstacles()
+        except Exception:  # noqa: BLE001 - checked against the walls alone
+            return None
+        solid = getattr(scene, "solid", None)
+        return None if solid is None else np.asarray(scene.points)[solid]
+
+    def _room(
+        self,
+        session: Any,
+        arm: str,
+        want: float,
+        pose: tuple[Any, Any] | None = None,
+        *,
+        now: float | None = None,
+        below: float = jaws.WALL_BELOW_M,
+    ) -> float:
+        """The widest gap (m) up to ``want`` the jaws can open to with the
+        gripper at ``pose`` (torso frame; None: where it is), from ``now``
+        (None: as they are). ``below``: how far under the fingertips a
+        container's wall still counts (m)."""
+        stroke = self._stroke(session)
+        if stroke is None:
+            return want
+        position, quaternion = self._tip(session, arm) if pose is None else pose
+        R = np.column_stack(quat_axes(quaternion))
+        p = np.asarray(position, np.float64)
+        start = self._gap_now(session, arm, stroke) if now is None else now
+        if want <= start:
+            return want
+        to_walls = jaws.room(
+            p, R, stroke, start, want, self._walls(),
+            clear=jaws.WALL_CLEAR_M, below=below,
+        )  # fmt: skip
+        return jaws.room(
+            p, R, stroke, start, to_walls, self._things(),
+            clear=jaws.SCENE_CLEAR_M, below=-jaws.SCENE_ABOVE_M,
+        )  # fmt: skip
+
+    def _grip_for(
+        self,
+        session: Any,
+        arm: str,
+        position: list[float],
+        quaternion: list[float],
+        grip: float,
+    ) -> tuple[float | None, float | None]:
+        """The opening a move to a pose takes on its way, and the one to make
+        after it (None: none), for a wanted ``grip``: no wider than is clear
+        where the move ends, and made there when it isn't clear here."""
+        stroke = self._stroke(session)
+        if stroke is None or grip * stroke <= self._gap_now(session, arm, stroke):
+            return grip, None
+        there = self._room(session, arm, grip * stroke, (position, quaternion))
+        here = self._room(session, arm, there)
+        if here < there - 1e-3:
+            return None, there / stroke
+        return min(grip, there / stroke), None
+
+    def _pick_opening(self, session: Any, chosen: _Chosen) -> float:
+        """How far to open for ``chosen``: :data:`OPEN_MARGIN_M` wider than
+        the object, less where a finger would come down on something next to
+        it. Refused when one would land on a container's wall."""
+        stroke = self.max_width(session, chosen.side)
+        if stroke is None:
+            return 1.0
+        want = min(stroke, chosen.width + OPEN_MARGIN_M)
+        if self._stroke(session) is None:
+            return want / stroke
+        least = min(want, chosen.width + jaws.PICK_MIN_M)
+        position, quaternion = chosen.grasp.grasp
+        if jaws.blocked(
+            np.asarray(position), np.column_stack(quat_axes(quaternion)), least,
+            self._walls(), below=0.0,
+        ):  # fmt: skip
+            raise AgentError(
+                "A finger would come down on the wall of a container next to the "
+                "object. Choose finger points on its other two sides, so the "
+                "gripper turns, or move the object away first."
+            )
+        pose = chosen.grasp.grasp
+        return self._room(session, chosen.side, want, pose, now=least) / stroke
+
+    def let_go(self, arm: str, steps: list[str]) -> dict[str, Any]:
+        """:meth:`release`, from :data:`RELEASE_RISE_M` higher when there is
+        no room to open here. Says what it did in ``steps``."""
+        try:
+            opened = self.release(arm)
+        except AgentError as exc:
+            if str(exc) == STOPPED:
+                raise
+            tip, quaternion = self._tip(self._session(), arm)
+            up = [tip[0], tip[1], tip[2] + RELEASE_RISE_M]
+            self.move_to(arm, up, quaternion, reach=False)
+            steps.append(
+                f"rose {round(RELEASE_RISE_M * 100)} cm, for room to open the jaws"
+            )
+            opened = self.release(arm)
+        steps.append("opened the gripper")
+        return opened
+
+    def release(self, arm: str, *, wall_below: float = jaws.WALL_BELOW_M) -> dict:
+        """Let go of what ``arm`` holds: open :data:`~.jaws.RELEASE_M` wider
+        than the jaws are now, less when something is next to them. Raises
+        :class:`AgentError` when even :data:`~.jaws.RELEASE_MIN_M` doesn't
+        fit: rise first."""
+        session = self._session()
+        stroke = self._stroke(session)
+        if stroke is None:
+            return self.grip(arm, 1.0)
+        gap = self._gap_now(session, arm, stroke)
+        want = min(stroke, gap + jaws.RELEASE_M)
+        room = self._room(session, arm, want, below=wall_below)
+        if room < min(want, gap + jaws.RELEASE_MIN_M) - 1e-4:
+            raise AgentError(
+                f"The {arm} jaws can't open wide enough here to let go: a finger "
+                "would push against something next to it. Raise the gripper, "
+                "then open it."
+            )
+        out = self.grip(arm, room / stroke, wall_below=wall_below)
+        if room < want - 1e-3:
+            out["limited"] = LIMITED.format(gap=_cm(room))
+        return out
 
     def _measured(self, session: Any, arm: str) -> float | None:
         read = getattr(session, "measured_grip", None)
@@ -1745,11 +2092,16 @@ class RobotTools:
     def move_by(self, arm: str, dx: float, dy: float, dz: float) -> dict[str, Any]:
         """Move ``arm``'s gripper by (dx, dy, dz) m in the torso frame
         (+x forward, +y left, +z up), keeping its orientation. It may touch
-        what is there: a contact ends it (``touched``)."""
+        what is there: a contact ends it (``touched``), a light one when it
+        goes mostly down."""
         session = self._session()
         position, quaternion = self._tip(session, arm)
         target = [position[0] + dx, position[1] + dy, position[2] + dz]
-        return self.move_to(arm, target, quaternion, reach=False, touch=True)
+        down = -dz > 0.8 * math.sqrt(dx * dx + dy * dy + dz * dz)
+        return self.move_to(
+            arm, target, quaternion, reach=False, touch=True,
+            feel_along=np.array([0.0, 0.0, 1.0]) if down else None,
+        )  # fmt: skip
 
     # -- picking and placing -------------------------------------------------------
 
@@ -1930,6 +2282,7 @@ class RobotTools:
                 width=first.width,
                 closing=first.closing,
                 track=first.track,
+                surface=first.surface,
             )
             if self._in_reach(session, chosen):
                 _logger.info("agent: a pick from above leans %.0f deg", degrees)
@@ -2078,7 +2431,8 @@ class RobotTools:
         # fingers' lowest part just above the surface under the object.
         if surface is None:
             surface = self._surface(p, axis, width)
-        fingers_in = float(min(surface - PICK_CLEAR_M, PICK_MAX_IN_M))
+        clear = feel.clearance(surface, width)
+        fingers_in = float(min(surface - clear, PICK_MAX_IN_M))
         # The fingers end that much past the tip frame, so it stays higher.
         tip_in = fingers_in - (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
         # Across: the object goes against a fixed jaw, or in the middle.
@@ -2101,6 +2455,7 @@ class RobotTools:
             track=None
             if look is None or T is None
             else self._track(look, p, axis, width, surface, T),
+            surface=float(surface),
         )
 
     def _track(
@@ -2126,7 +2481,7 @@ class RobotTools:
 
     def fingers_in(self, top: np.ndarray, axis: np.ndarray, width: float) -> float:
         """How far below the object's top ``top`` (torso frame, along the
-        approach ``axis``) the fingers should go: to :data:`PICK_CLEAR_M`
+        approach ``axis``) the fingers should go: to :func:`~.feel.clearance`
         above the surface the object stands on, at most :data:`PICK_MAX_IN_M`
         below its top. Negative when the top found is the surface itself
         (a thin or clear object): the fingers then stop above the surface.
@@ -2135,7 +2490,7 @@ class RobotTools:
         rather than guess a depth that could drive the fingers into it.
         """
         surface = self._surface(top, axis, width)
-        return float(min(surface - PICK_CLEAR_M, PICK_MAX_IN_M))
+        return float(min(surface - feel.clearance(surface, width), PICK_MAX_IN_M))
 
     def _surface(self, top: np.ndarray, axis: np.ndarray, width: float) -> float:
         """:meth:`support_below`, or :class:`AgentError` when none shows."""
@@ -2246,17 +2601,11 @@ class RobotTools:
         says where the gripper is."""
         chosen = self._finger_grasp(camera, x1, y1, x2, y2, arm=arm, approach=approach)
         self._check_support(chosen)
-        side, grasp, width, track = (
-            chosen.side,
-            chosen.grasp,
-            chosen.width,
-            chosen.track,
-        )
+        side, grasp, track = chosen.side, chosen.grasp, chosen.track
         session = self._session()
         T0 = self._torso_now()
         to_scene = None if T0 is None else np.linalg.inv(T0)
-        stroke = self.max_width(session, side)
-        opening = 1.0 if stroke is None else min(1.0, (width + OPEN_MARGIN_M) / stroke)
+        opening = self._pick_opening(session, chosen)
         steps: list[str] = []
         first = self.move_to(side, *grasp.approach, grip=opening, track=track)
         steps.append(
@@ -2284,6 +2633,7 @@ class RobotTools:
         to_scene: np.ndarray | None,
         *,
         servo: tuple[str, float, float] | None,
+        also_width: float | None = None,
     ) -> dict[str, Any]:
         """A pick's second half, from where the gripper lined up: go in (a
         servo watching the object at ``servo``'s pixel when one can run,
@@ -2300,18 +2650,9 @@ class RobotTools:
         # The last stage: a servo watching the object when one can run,
         # else the planned move in, guarded, ending at the first touch.
         servoed = None if servo is None else self._servo_in(side, *servo, grasp)
-        went: dict[str, Any] = {}
+        down = None
         if servoed is None:
-            going_in = self._followed(grasp.grasp[0], to_scene, shift)
-            try:
-                went = self.move_to(
-                    side, list(going_in), grasp.grasp[1], reach=False, touch=True,
-                    track=track,
-                )  # fmt: skip
-            except AgentError as exc:
-                raise AgentError(
-                    f"{exc} The gripper stopped on its way in, open, and holds nothing."
-                ) from None
+            down = self._touch_down(session, chosen, to_scene, shift)
         shape = gripper_shape(
             getattr(getattr(session, "controller", None), "gripper_joints", None)
         )
@@ -2326,17 +2667,10 @@ class RobotTools:
                 f"{_cm(fingers_in)} cm below the top"
                 + (f", following the object {moved} cm" if moved else "")
             )
-        elif went.get("touched"):
-            steps.append(
-                f"went in until the fingers touched something, {_cm(fingers_in)} "
-                "cm below the top"
-            )
-        else:
-            steps.append(f"went in, fingers {_cm(fingers_in)} cm below the top")
-        # What an empty close reads, before this close joins the kept ones.
-        empty = _empty_gap(side)
-        closed = self.grip(side, 0.0)
-        measured = closed.get("measured_opening")
+        elif down is not None:
+            steps.append(f"{down.step}, fingers {_cm(fingers_in)} cm below the top")
+        across = max(width, also_width or 0.0)
+        closed = self.grip(side, 0.0, width=across)
         steps.append("closed the gripper")
         lift = (np.asarray(tip) + grasp.axis * LIFT_M).tolist()
         lifted = None
@@ -2344,7 +2678,7 @@ class RobotTools:
             self.move_to(side, lift, grasp.grasp[1], reach=False)
             steps.append(f"lifted it {round(LIFT_M * 100)} cm")
             # An object held by a thin edge can slip out as it comes up.
-            lifted = self._measured(self._session(), side)
+            lifted = self._as_gap(session, self._measured(self._session(), side))
         except AgentError as exc:
             steps.append(f"couldn't lift it: {exc}")
         out = {
@@ -2355,15 +2689,213 @@ class RobotTools:
             "gripper_opening": closed["opening"],
             "point_cm": [_cm(v) for v in point],
         }
-        if went.get("touched"):
+        if down is not None and down.touched:
             out["touched"] = True
-        out.update(_holding(measured, shape, width, lifted, empty))
+        grip = self._grips[side]
+        out.update(_holding(grip.gap, across, lifted, self._empty_at()))
+        if out["holding"] == "no":
+            grip.verdict = "no"
+        if down is not None:
+            self._learn_height(side, chosen, point, down, out["holding"], out)
         if servoed is not None:
             out["servo"] = servoed
         for key in ("lift_moved_to", "base_moved_cm", "object_moved_cm"):
             if key in first:
                 out[key] = first[key]
         return out
+
+    def _can_feel(self, session: Any) -> bool:
+        """Whether a light touch can be felt: the arm's push is reported, its
+        model is loaded, and the operator hasn't turned contact sensing off."""
+        controller = getattr(session, "controller", None)
+        kin = getattr(getattr(controller, "planner", None), "kinematics", None)
+        read = getattr(session, "contact_torques", None)
+        limit = getattr(session, "contact_threshold", None)
+        if kin is None or read is None or not hasattr(controller, "running_move"):
+            return False
+        value = None if limit is None else limit()
+        if value is not None and value <= 0:
+            return False
+        return read() is not None
+
+    def _surface_here(
+        self, side: str, point: np.ndarray, surface: float
+    ) -> feel.Contact | None:
+        """Where ``side`` last touched the surface ``surface`` (m) under
+        torso-frame ``point``, or None."""
+        T = self._torso_now()
+        if T is None:
+            return None
+        to_scene = np.linalg.inv(T)
+        seen = to_scene[:3, :3] @ (point - [0.0, 0.0, surface]) + to_scene[:3, 3]
+        epoch = getattr(self._scene, "epoch", None)
+        return self.touched.near(side, seen, float(seen[2]), epoch, self.camera_setup())
+
+    def _touch_down(
+        self,
+        session: Any,
+        chosen: _Chosen,
+        to_scene: np.ndarray | None,
+        shift: np.ndarray,
+    ) -> _Down:
+        """Bring a lined-up gripper's open fingers down to where they close.
+
+        Heights are along the approach axis from the grasp's point, of the
+        fingertips. They should close :func:`~.feel.clearance` above the
+        surface: above where this arm touched it before, when it did, else
+        above where the cameras put it. A thin part needs the surface itself,
+        so with a feel for contact the fingers look for it: at the height it
+        was touched before, then down to :data:`~.feel.SEEK_M` below the
+        cameras' height. The last centimetres are slow, and any touch on the
+        way ends it: the arm stops pushing, rises by the clearance and the
+        fingers close there."""
+        side, grasp, width = chosen.side, chosen.grasp, chosen.width
+        shape = gripper_shape(
+            getattr(getattr(session, "controller", None), "gripper_joints", None)
+        )
+        past = shape.reach_m - abs(GRIPPER_TIP_OFFSET[2])
+        axis = np.asarray(grasp.axis, np.float64)
+        q = grasp.grasp[1]
+        goal = self._followed(grasp.grasp[0], to_scene, shift)
+        point = self._followed(list(grasp.point), to_scene, shift)
+        feels = self._can_feel(session)
+        seen = -chosen.surface
+        clear = feel.clearance(chosen.surface, width)
+        seeks = feels and feel.is_thin(chosen.surface, width)
+        at_goal = float((goal - point) @ axis) - past
+        targets = [at_goal - feel.SEEK_M if seeks else at_goal]
+        surface = seen
+        known = None
+        if axis[2] > 0.9:
+            known = self._surface_here(side, point, chosen.surface)
+        if known is not None:
+            T = self._torso_now()
+            assert T is not None
+            there = T[:3, :3] @ np.asarray(known.point) + T[:3, 3]
+            surface = float(there[2] - point[2])
+            if seeks:
+                # Never below the contact by its own word: on from there
+                # only as the cameras say.
+                targets = [surface, *(t for t in targets if t < surface - 0.001)]
+            else:
+                targets = [max(surface + clear, surface - seen - PICK_MAX_IN_M)]
+        start = np.asarray(self._tip(session, side)[0], np.float64)
+        line = start - goal
+        along = float(line @ axis)
+        line = axis if along < 0.005 else line / along
+
+        def at(height: float) -> np.ndarray:
+            return goal + line * (height - at_goal)
+
+        felt: list[np.ndarray | None] = [None]
+        last: list[feel.Feel | None] = [None]
+
+        def go(height: float, speed: float | None) -> dict[str, Any]:
+            out = self.move_to(
+                side, [float(v) for v in at(height)], q, reach=False, touch=True,
+                track=chosen.track, feel_along=axis if feels else None,
+                feel_after=last[0], tip_speed=speed,
+            )  # fmt: skip
+            guard = self._guard
+            if guard is not None:
+                last[0] = guard.feel
+                verdict = guard.verdict
+                felt[0] = None if verdict is None else verdict.tip
+                if verdict is None and speed is not None:
+                    felt[0] = guard.felt_tip()
+                if felt[0] is not None:
+                    out["touched"] = True
+            return out
+
+        went: dict[str, Any] = {}
+        try:
+            if feels:
+                # Without a feel for contact, going slower changes nothing.
+                before = feel.SLOW_UNKNOWN_M if known is None else feel.SLOW_M
+                slow_at = max(surface, targets[0]) + before
+                if along + at_goal > slow_at + 0.005:
+                    went = go(slow_at, None)
+                    last[0] = None  # the slow part takes its own baseline
+            for target in targets:
+                if went.get("touched"):
+                    break
+                went = go(target, feel.TOUCH_SPEED_M_S if feels else None)
+        except AgentError as exc:
+            raise AgentError(
+                f"{exc} The gripper stopped on its way in, open, and holds nothing."
+            ) from None
+        if not went.get("touched"):
+            return _Down("went in", known=known)
+        tip = np.asarray(self._tip(session, side)[0], np.float64)
+        began = tip if felt[0] is None else felt[0]
+        contact = began - axis * past
+        # The arm has stopped pushing: let the fingers straighten, then rise
+        # clear of the surface so they can close square.
+        self._sleep(feel.RELAX_S)
+        up = float((began - tip) @ axis) + clear
+        try:
+            self.move_to(
+                side, [float(v) for v in tip + axis * up], q, reach=False, touch=True,
+                tip_speed=feel.RISE_SPEED_M_S, share=RISE_SHARE,
+            )  # fmt: skip
+        except AgentError as exc:
+            raise AgentError(
+                f"{exc} The fingers touched something and couldn't rise from it. "
+                "The gripper is open and holds nothing."
+            ) from None
+        return _Down(
+            f"went in until the fingers touched something and rose {_mm(clear)} mm "
+            "from it",
+            touched=True,
+            contact=contact,
+            known=known,
+        )
+
+    def _learn_height(
+        self,
+        side: str,
+        chosen: _Chosen,
+        point: np.ndarray,
+        down: _Down,
+        holding: hold.Verdict,
+        out: dict[str, Any],
+    ) -> None:
+        """Keep where the fingers touched the surface under the object, and
+        drop an earlier contact that led a pick to miss without touching.
+
+        A touch counts as the surface when the object was thin, when the jaws
+        then held it (so the fingers were round it, not on top of it), or
+        when it is where the arm touched it before. Never raises."""
+        try:
+            if down.contact is None:
+                if down.known is not None and holding == "no":
+                    self.touched.forget(down.known)
+                return
+            T = self._torso_now()
+            axis = np.asarray(chosen.grasp.axis, np.float64)
+            if T is None or axis[2] <= 0.9:
+                return
+            to_scene = np.linalg.inv(T)
+            touched = to_scene[:3, :3] @ down.contact + to_scene[:3, 3]
+            below = np.asarray(point) - [0.0, 0.0, chosen.surface]
+            seen = float((to_scene[:3, :3] @ below + to_scene[:3, 3])[2])
+            known = down.known
+            again = known is not None and abs(known.point[2] - touched[2]) < 0.01
+            if not (
+                again or holding == "yes" or feel.is_thin(chosen.surface, chosen.width)
+            ):
+                return
+            kept = feel.Contact(
+                arm=side,
+                point=[float(v) for v in touched],
+                seen=seen,
+                epoch=getattr(self._scene, "epoch", None),
+                setup=self.camera_setup(),
+            )
+            self.touched.add(kept)
+            out["surface_off_cm"] = _cm(kept.error)
+        except Exception:  # noqa: BLE001 - the pick itself is done
+            _logger.warning("agent: keeping a table height failed", exc_info=True)
 
     # -- servoing ------------------------------------------------------------------
 
@@ -2549,8 +3081,7 @@ class RobotTools:
         return the wrist camera's view from there with the fingers marked."""
         side, grasp, width = chosen.side, chosen.grasp, chosen.width
         session = self._session()
-        stroke = self.max_width(session, side)
-        opening = 1.0 if stroke is None else min(1.0, (width + OPEN_MARGIN_M) / stroke)
+        opening = self._pick_opening(session, chosen)
         self._lined.pop(side, None)
         moved = self.move_to(side, *grasp.approach, grip=opening, track=chosen.track)
         self._lined[side] = _LinedUp(
@@ -2670,13 +3201,15 @@ class RobotTools:
                 f"The {arm} gripper moved since it lined up. Call line_up again."
             )
 
-    def grasp(self, arm: str) -> dict[str, Any]:
+    def grasp(self, arm: str, *, width: float | None = None) -> dict[str, Any]:
         """Finish a pick from where :meth:`line_up` or :meth:`align` left
         ``arm``'s gripper: go in, close, lift and check, as :meth:`pick`
         does. An aligned pick keeps its whole correction (the kept one it
         started from plus every align) for later line-ups when its jaws
         closed on the object, even if it slipped out on the lift
-        (:func:`_closed_on_something`, :meth:`learned_offset`)."""
+        (:func:`_closed_on_something`, :meth:`learned_offset`). ``width``:
+        what else says how wide the object is there (m), such as the survey:
+        the wider counts when the jaws' gap is judged."""
         lined = self._lined.get(arm)
         if lined is None:
             raise AgentError(f"The {arm} gripper isn't lined up. Call line_up first.")
@@ -2691,7 +3224,9 @@ class RobotTools:
             # A servo watches the overhead pixel, which a correction moved off.
             x1, y1, x2, y2 = lined.pixels
             servo = (lined.camera, (x1 + x2) / 2, (y1 + y2) / 2)
-        out = self._go_in(lined.chosen, {}, steps, to_scene, servo=servo)
+        out = self._go_in(
+            lined.chosen, {}, steps, to_scene, servo=servo, also_width=width
+        )
         if float(np.linalg.norm(lined.aligned)) > 0.0:
             out["aligned_by_cm"] = [_cm(v) for v in lined.aligned]
         if float(np.linalg.norm(corrected)) > 0.0 and _closed_on_something(out):
@@ -2899,6 +3434,8 @@ class RobotTools:
             ("line up", chosen.grasp.approach, False),
             ("go in", chosen.grasp.grasp, True),
         ]
+        # Refused when a finger would come down on a container's wall.
+        self._pick_opening(self._session(), chosen)
         info = {"width_cm": _cm(chosen.width)}
         if learned is not None:
             info["kept_correction_cm"] = [_cm(v) for v in learned]
@@ -3124,8 +3661,9 @@ class RobotTools:
         down = self._followed(grasp.grasp[0], to_scene, np.zeros(3))
         try:
             went = self.move_to(
-                arm, list(down), grasp.grasp[1], reach=False, touch=True
-            )
+                arm, list(down), grasp.grasp[1], reach=False, touch=True,
+                feel_along=np.array([0.0, 0.0, 1.0]),
+            )  # fmt: skip
         except AgentError as exc:
             raise AgentError(
                 f"{exc} The gripper stopped on its way down and still holds the object."
@@ -3135,8 +3673,8 @@ class RobotTools:
             if went.get("touched")
             else "went down"
         )
-        self.grip(arm, 1.0)
-        steps.append("opened the gripper")
+        self.let_go(arm, steps)
+        still = self.released[arm]
         tip, _ = self._tip(session, arm)
         up = [tip[0], tip[1], tip[2] + LIFT_M]
         try:
@@ -3145,6 +3683,9 @@ class RobotTools:
         except AgentError as exc:
             steps.append(f"couldn't back off: {exc}")
         out: dict[str, Any] = {"arm": arm, "steps": steps}
+        if still != "yes":
+            out["held_when_opened"] = still
+            out["check"] = NOT_HELD[still]
         for key in ("lift_moved_to", "base_moved_cm"):
             if key in first:
                 out[key] = first[key]
@@ -3201,6 +3742,7 @@ def _shifted(chosen: _Chosen, by: np.ndarray) -> _Chosen:
         width=chosen.width,
         closing=chosen.closing,
         track=chosen.track,
+        surface=chosen.surface,
     )
 
 
@@ -3209,9 +3751,7 @@ def _closed_on_something(out: dict[str, Any]) -> bool:
     verdict): it holds it, or they stopped on it and it slipped out on the
     lift. A miss or an "unsure" close doesn't say the fingers were round
     the object."""
-    if out.get("holding") is True:
-        return True
-    return out.get("holding") is False and "jaws_after_lift_cm" in out
+    return out.get("holding") == "yes" or "lost" in out
 
 
 def _record_offset(arm: str, camera: str, offset: np.ndarray, setup: str) -> None:
@@ -3305,13 +3845,16 @@ def _record_closed(arm: str, gap: float) -> None:
     _write_json(GRIP_CLOSED_PATH, data)
 
 
-def _empty_gap(arm: str) -> float | None:
-    """The lowest kept close of ``arm``'s jaws (m): where they stop on
-    nothing. None before any."""
+def _closed_readings() -> list[float]:
+    """Both arms' kept closes on nothing (m)."""
     data = _read_json(GRIP_CLOSED_PATH)
-    kept = data.get(arm) if isinstance(data, dict) else None
-    values = [float(v) for v in kept or [] if isinstance(v, (int, float))]
-    return min(values) if values else None
+    kept = data if isinstance(data, dict) else {}
+    return [
+        float(v)
+        for arm in ("left", "right")
+        for v in kept.get(arm) or []
+        if isinstance(v, (int, float))
+    ]
 
 
 def _write_pickle(path: Path, snapshot: dict[str, Any]) -> bool:

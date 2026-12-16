@@ -267,7 +267,9 @@ def test_pick_and_place_take_an_object_in_words(tmp_path: Path) -> None:
         assert not reply.get("is_error"), reply
         down = min((m[1] for m in session.moves[len(over) :]), key=lambda p: p[2])
         assert down[:2] == pytest.approx(TRAY, abs=0.015)
-        assert session.grips[-1] == ("left", 1.0)
+        # It let go: 2 cm wider than the jaws were, not all the way.
+        arm, opened = session.grips[-1]
+        assert arm == "left" and opened == pytest.approx(0.4 + 0.02 / 0.095)
 
         # Neither pixels nor words is a mistake the agent reads.
         reply = asyncio.run(by_name["pick"].handler({"camera": "overhead"}))

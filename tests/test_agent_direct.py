@@ -257,10 +257,10 @@ def test_closing_the_gripper_says_whether_it_holds_something() -> None:
     tools, session = _setup()
     session.measured_grip = lambda: (0.4, 0.4)  # type: ignore[attr-defined]
     out = tools.grip("left", 0.0)
-    assert out["holding"] is True and out["jaws_stopped_cm"] > 1.0
+    assert out["holding"] == "yes" and out["jaws_stopped_cm"] > 1.0
     session.measured_grip = lambda: (0.0, 0.0)  # type: ignore[attr-defined]
     out = tools.grip("left", 0.0)
-    assert out["holding"] is False and out["jaws_stopped_cm"] == 0.0
+    assert out["holding"] == "no" and out["jaws_stopped_cm"] == 0.0
     # Opening reports nothing about a hold.
     assert "holding" not in tools.grip("left", 1.0)
 
@@ -548,7 +548,7 @@ def test_the_agent_reaches_each_tool_through_the_chat(tmp_path: Path) -> None:
     assert "numbers 1 to 7" in error("move_joints", {"arm": "left", "joints": {}})
 
     closed = _json(call("set_gripper", {"arm": "left", "opening": 0}))
-    assert closed["holding"] is True and closed["jaws_stopped_cm"] > 1.0
+    assert closed["holding"] == "yes" and closed["jaws_stopped_cm"] > 1.0
     assert "name of a few words" in error("save_pose", {"name": ""})
     # Finding by name needs a vision model, which this robot doesn't have.
     assert "no vision model" in error("find", {"camera": "overhead", "text": "block"})

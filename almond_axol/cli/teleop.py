@@ -799,7 +799,12 @@ def _sim_touch(cfg: TeleopCmdConfig, arbiter: "TeleopArbiter") -> Any:
         planner = arbiter.controller.planner
         return None if planner is None else planner.tips(q)
 
-    return SimTouch(tips, solids)
+    def levers(q: np.ndarray, side: str) -> np.ndarray:
+        kin = arbiter.controller.planner.kinematics
+        frames = kin.frames(q[kin.indices(side)], side)
+        return frames.jacobian(frames.tip[0])[2]
+
+    return SimTouch(tips, solids, levers=levers)
 
 
 def _stop_sim_scene(owner: object, arbiter: "TeleopArbiter | None" = None) -> None:

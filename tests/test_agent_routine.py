@@ -152,7 +152,11 @@ def test_a_steps_arguments_take_the_inputs_and_earlier_results() -> None:
 def test_a_steps_result_is_checked_against_what_it_expects() -> None:
     assert r.unmet({"holding": [True, "unsure"]}, {"holding": True}) is None
     assert r.unmet({"holding": [True, "unsure"]}, {"holding": "unsure"}) is None
-    assert "holding is false" in (r.unmet({"holding": True}, {"holding": False}) or "")
+    why = r.unmet({"holding": True}, {"holding": False}) or ""
+    assert 'holding is "no"' in why
+    # A skill saved when holding was true or false reads today's words.
+    assert r.unmet({"holding": [True, "unsure"]}, {"holding": "yes"}) is None
+    assert r.unmet({"pick.holding": True}, {"pick": {"holding": "no"}}) is not None
     # true is not 1, and a missing value is not met.
     assert r.unmet({"holding": True}, {"holding": 1}) is not None
     assert "no touched" in (r.unmet({"touched": True}, {"done": True}) or "")
@@ -394,12 +398,12 @@ def test_run_skill_stops_at_the_step_that_fails_and_goes_on_from_a_step(
     reply = asyncio.run(by_name["run_skill"].handler({"name": "close and lift"}))
     out = _json(reply)
     assert reply["is_error"] and out["finished"] is False
-    assert out["stopped_at"] == 1 and "holding is false" in out["why"]
+    assert out["stopped_at"] == 1 and 'holding is "no"' in out["why"]
     assert "from_step 2" in out["next"]
     assert session.moves == []  # the lift never ran
     skill = chat.memory.skill("close and lift")
     assert (skill.runs, skill.worked) == (1, 0)
-    assert skill.last_failure.startswith("step 1: holding is false")
+    assert skill.last_failure.startswith('step 1: holding is "no"')
 
     # After doing the first step by hand, the rest runs from step 2.
     reply = asyncio.run(
