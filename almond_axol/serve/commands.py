@@ -947,6 +947,14 @@ COMMANDS: dict[str, CommandDef] = {
                 "help": "One marker's side, measured on the board.",
                 "showWhen": _OTHER_BOARD,
             },
+            "record_resolution": {
+                "label": "Recording resolution",
+                "help": "HD1200 is the full image and reads the board at every "
+                "distance. At SVGA the head camera can't read the board past "
+                "about 60 cm.",
+                "options": ["HD1200", "HD1080", "SVGA"],
+                "default": "HD1200",
+            },
             # Form-only: shows the limits below. The command never sees it.
             "pass_limits": {
                 "formOnly": True,

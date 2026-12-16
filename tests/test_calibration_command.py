@@ -144,6 +144,7 @@ class CommandTest(unittest.TestCase):
                 "board.squares_y",
                 "board.square_mm",
                 "board.marker_mm",
+                "record_resolution",
                 *_LIMIT_FIELDS,
                 "web_prompts",
             ],
@@ -523,6 +524,92 @@ class CollectConfigTest(unittest.TestCase):
         self.assertEqual(cfg.format, "mcap")
         # Every frame a keyframe, whatever the recording settings say.
         self.assertEqual(cfg.mcap_keyframe_interval, 1)
+
+
+class StereoWristTest(unittest.TestCase):
+    """A robot with ZED X Nano (stereo) wrist cameras on Jelly v2."""
+
+    def _config(self, record: object, **options: str) -> object:
+        import tempfile
+
+        from almond_axol.camera_calibration import robot as robot_mod
+        from almond_axol.serve import runner
+        from almond_axol.serve.settings import SettingsStore
+
+        serials = {"overhead": 51000001, "left_arm": 97000002, "right_arm": 91000003}
+        saved = {
+            "values": {},
+            "cameras": {
+                "serials": {slot: str(sn) for slot, sn in serials.items()},
+                "stream_resolution": "HD1200",
+                # Episodes at the small size; the calibration needs the full one.
+                "record_resolution": "SVGA",
+                "stream": {slot: "both" for slot in serials},
+                "record": {
+                    "overhead": "both",
+                    "left_arm": record,
+                    "right_arm": record,
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps(saved))
+            detected = set(serials.values())
+            with mock.patch.object(runner, "stereo_serials", return_value=detected):
+                config = robot_mod.collect_config(
+                    SettingsStore(path, strict=True), **options
+                )
+        config.robot_config.apply_detected_stereo(detected)
+        return config
+
+    def test_each_wrist_records_its_left_eye_under_its_plain_name(self) -> None:
+        # With both eyes of the wrists saved for recording, episodes get
+        # left_arm_left and left_arm_right; the calibration looks for left_arm.
+        for record in ("both", "left", "right", True):
+            with self.subTest(record=record):
+                config = self._config(record)
+                self.assertEqual(config.dataset_resolution, "HD1200")
+                for cam in config.robot_config.cameras.values():
+                    self.assertEqual((cam.width, cam.height), (1920, 1200))
+                cams = config.robot_config.observation_cameras()
+                self.assertTrue({"left_arm", "right_arm", "overhead_left"} <= set(cams))
+                self.assertEqual(cams["left_arm"][1], "left")
+                self.assertEqual(cams["right_arm"][1], "left")
+
+    def test_the_run_takes_the_recording_resolution_from_its_form(self) -> None:
+        from almond_axol.camera_calibration.robot import RECORD_RESOLUTIONS
+        from almond_axol.cli.calibration_cameras import CameraCalibrationCmdConfig
+        from almond_axol.cli.config import parse
+        from almond_axol.serve.commands import COMMANDS, build_argv
+
+        fields = COMMANDS["calibration.cameras"].form_fields
+        assert fields is not None
+        self.assertEqual(
+            tuple(fields["record_resolution"]["options"]), RECORD_RESOLUTIONS
+        )
+        for chosen, size in (("HD1080", (1920, 1080)), ("SVGA", (960, 600))):
+            argv = build_argv(
+                "calibration.cameras", {"board.id": "CB-1", "record_resolution": chosen}
+            )
+            cfg = parse(CameraCalibrationCmdConfig, argv)
+            self.assertEqual(cfg.record_resolution, chosen)
+            config = self._config("both", resolution=cfg.record_resolution)
+            self.assertEqual(config.dataset_resolution, chosen)
+            cam = config.robot_config.cameras["left_arm"]
+            self.assertEqual((cam.width, cam.height), size)
+        self.assertEqual(CameraCalibrationCmdConfig().record_resolution, "HD1200")
+
+    def test_the_camera_tools_load_the_jelly_the_robot_rides_on(self) -> None:
+        from almond_axol.constants import camera_urdf_path
+
+        def name(**options: str) -> str:
+            return camera_urdf_path("mobile", gripper="parallel", **options).name
+
+        self.assertEqual(
+            name(jelly="v2", wrist_camera="zed_x_nano"), "axol_jelly_v2_nano.urdf"
+        )
+        self.assertEqual(name(wrist_camera="zed_x_nano"), "axol_jelly_nano.urdf")
 
 
 class SavedRecordingsTest(unittest.TestCase):

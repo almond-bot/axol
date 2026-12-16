@@ -334,10 +334,12 @@ def camera_urdf_path(
     model: AxolModel | str,
     *,
     gripper: str = "parallel",
+    jelly: str = "v1",
     wrist_camera: str = "zed_x_one_s",
 ) -> Path:
     """The URDF the camera tools (MCAP recording, camera calibration) use
-    for ``model``: its own, except the classic model, which has no camera
+    for ``model``: its own (``jelly`` picks the Jelly it rides on, as in
+    :func:`urdf_path`), except the classic model, which has no camera
     frames. The standalone model has the same arms, with the head and wrist
     cameras."""
     model = AxolModel(model)
@@ -346,6 +348,7 @@ def camera_urdf_path(
     return urdf_path(
         model,
         gripper=gripper if model is AxolModel.MOBILE else "parallel",
+        jelly=jelly,
         wrist_camera=wrist_camera,
     )
 

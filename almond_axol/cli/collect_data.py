@@ -882,7 +882,7 @@ def _start_mcap_recorder(
     from ..recording.mcap.topics import parse_frame_names, parse_topic_names
     from ..robot.identity import hub_serial
     from ..robot.jelly import WHEEL_SIGNS, drive_settings
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..zed.calibration import SETTINGS_DIR
 
     axol = getattr(robot, "axol", None)
@@ -931,7 +931,10 @@ def _start_mcap_recorder(
             "dataset_root": str(dataset_root),
             "urdf_path": str(
                 camera_urdf_path(
-                    model, gripper=gripper, wrist_camera=axol_cfg.wrist_camera
+                    model,
+                    gripper=gripper,
+                    jelly=resolve_jelly_design(),
+                    wrist_camera=axol_cfg.wrist_camera,
                 )
             ),
             "calibration_dir": str(SETTINGS_DIR),

@@ -76,6 +76,13 @@ from .recording import Phase, phases_json
 
 _logger = logging.getLogger(__name__)
 _SIDES = ("left", "right")
+# The image sizes a calibration can record at, and the one it uses unless
+# asked: the cameras' full image, whatever size episodes are saved at. Where
+# a camera sits doesn't depend on it, and at SVGA the head camera stops
+# reading the board's 22 mm markers past about 60 cm (it is held 40 to 80 cm
+# away, and the table is about that far).
+RECORD_RESOLUTIONS = ("HD1200", "HD1080", "SVGA")
+RECORD_RESOLUTION = RECORD_RESOLUTIONS[0]
 # How far the board's size measured by the head camera's two eyes may be from
 # its settings. A board of another size puts the board, and the table under
 # it, at the wrong distance, so the arms would aim at the wrong place.
@@ -1432,10 +1439,12 @@ def _lens(intrinsics: Any) -> Lens:
     return Lens.from_intrinsics(intrinsics)
 
 
-def collect_config(store: Any | None = None) -> Any:
+def collect_config(
+    store: Any | None = None, resolution: str = RECORD_RESOLUTION
+) -> Any:
     """Collect data's config as the control panel starts it: its settings,
-    then the saved cameras (serials, eyes, capture size, recording
-    resolution), so the calibration records the images episodes get.
+    then the saved cameras (serials, eyes), recorded at ``resolution`` (one
+    of :data:`RECORD_RESOLUTIONS`).
 
     The cameras record only: nothing streams to a headset.
     """
@@ -1457,8 +1466,19 @@ def collect_config(store: Any | None = None) -> Any:
             "mcap_keyframe_interval": 1,
         },
     )
-    args = fold_camera_args(args, store.cameras(), streams_video=False)
-    return parse(CollectDataConfig, build_argv("collect-data", args))
+    cameras = store.cameras()
+    if cameras:
+        cameras = {**cameras, "record_resolution": resolution}
+    args = fold_camera_args(args, cameras, streams_video=False)
+    config = parse(CollectDataConfig, build_argv("collect-data", args))
+    # A stereo wrist camera (ZED X Nano) is calibrated by its left eye, under
+    # the plain slot name, also where episodes record both of its eyes: the
+    # run finds each wrist's images as ``left_arm`` / ``right_arm``.
+    for side in _SIDES:
+        wrist = config.robot_config.cameras.get(f"{side}_arm")
+        if wrist is not None and getattr(wrist, "stereo", False):
+            wrist.eyes = "left"
+    return config
 
 
 def _pin_to_control_core() -> Callable[[], None]:
@@ -1510,14 +1530,14 @@ async def run_robot_session(
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..synthetic.motion import ArmKinematics
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
 
     plan = plan or RobotPlan()
     # Production mode: Collect data's own cameras, resolution, rate and codec.
-    collect = collect_config()
+    collect = collect_config(resolution=cfg.record_resolution)
     collect.mcap_topics = ""
     collect.mcap_frames = ""
     collect.operator = "calibration"
@@ -1545,7 +1565,12 @@ async def run_robot_session(
     expected = set(collect.robot_config.observation_cameras().keys())
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    urdf = camera_urdf_path(model, gripper=gripper, wrist_camera=cfg.axol.wrist_camera)
+    urdf = camera_urdf_path(
+        model,
+        gripper=gripper,
+        jelly=resolve_jelly_design(cfg.kinematics.jelly_design),
+        wrist_camera=cfg.axol.wrist_camera,
+    )
     tree = UrdfTree.load(urdf)
     kin = ArmKinematics(tree)
     sources = {
@@ -1700,7 +1725,7 @@ def solve_recordings(
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot.identity import hub_serial
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from .procedure import run
 
     folder = Path(folder).expanduser()
@@ -1718,9 +1743,14 @@ def solve_recordings(
         model = resolve_robot_model()
         gripper = resolve_gripper(cfg.axol.gripper)
         tree = UrdfTree.load(
-            camera_urdf_path(model, gripper=gripper, wrist_camera=cfg.axol.wrist_camera)
+            camera_urdf_path(
+                model,
+                gripper=gripper,
+                jelly=resolve_jelly_design(cfg.kinematics.jelly_design),
+                wrist_camera=cfg.axol.wrist_camera,
+            )
         )
-    collect = collect or collect_config()
+    collect = collect or collect_config(resolution=cfg.record_resolution)
     codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}
     return run(

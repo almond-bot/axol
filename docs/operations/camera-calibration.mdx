@@ -48,7 +48,7 @@ To print a board of another size, run `axol calibration.cameras --print_board ~/
 
 ## Calibrate
 
-The session makes two separate recordings, both recorded like `collect-data`, with the same cameras, image mode and encoder:
+The session makes two separate recordings, both recorded like `collect-data`, with the same cameras and encoder. It has its own image size, whatever size your episodes record at:
 
 - **Recording A** is for fitting.
 - **Recording B** is for testing. It repeats the same kinds of motion with different poses and a different board placement.
@@ -58,7 +58,7 @@ Each recording has two parts. First you move the board in front of the head came
 The arms only move on their own above the table. You lift them above it by hand at the start and lower them at the end. In between, every part of each arm keeps at least 10 cm from the table and from the robot's head. Between views, an arm goes up, across and down. The run doesn't know about other objects, so keep people and objects clear of the arms, and keep a hand near the E-Stop.
 
 1. Park the base, and leave the lift or the Ox Cart's height where it is for the whole session. On Jelly, the run holds the wheels in place from start to finish. If Jelly's wheels don't start, the run stops before the arms move.
-2. On the [Teleop page](/guides/control-panel#calibration), open **Settings**, then **Calibration**, and press **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**. If Teleop is running, it stops and the arms go to rest before the run starts.
+2. On the [Teleop page](/guides/control-panel#calibration), open **Settings**, then **Calibration**, and press **Calibrate cameras**. Type the board's ID in **Board ID**, pick the board in **Board** and press **Run**. Leave **Recording resolution** at **HD1200** unless the run says the robot can't save the camera video fast enough. At **SVGA**, hold the board within 60 cm of the head camera. If Teleop is running, it stops and the arms go to rest before the run starts.
 3. Lay the board flat on the table, about 40 cm in front of the robot, with nothing else near it. Leave the arms where they are and press **Continue**. The head camera measures the table and checks the board's size.
    - If the board measures a little off its size, the run asks you to measure it. Measure across the long side with a ruler. If it matches the board picked in **Board**, press **Keep 30 mm** (the button shows the square size you picked). If it doesn't, press **Stop** and pick the right board. The result notes the size the head camera measured.
    - If the board measures far off its size, the run stops before the arms move.
