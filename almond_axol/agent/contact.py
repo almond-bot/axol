@@ -56,9 +56,15 @@ UP = np.array([0.0, 0.0, 1.0])
 PRESS_N = 5.0
 PULL_N = 8.0
 SEARCH_N = 3.0
+# A search presses harder than the joints' friction holds (3 to 4 N), or the arm
+# hangs over the opening instead of sinking in.
+FIND_N = 5.0
 SEAT_N = 8.0
 SEARCH_REACH_M = 0.006
-SEARCH_SPEED = 0.01
+# Over the opening, the part has this long to sink into it (s), at a speed
+# between these (m/s).
+SINK_S = 0.15
+SEARCH_SPEED = (0.004, 0.01)
 # In the hole: this much deeper than the surface around it (m).
 IN_HOLE_M = 0.0015
 # A surface further than it was said to be at most by this (m) isn't one.
@@ -498,7 +504,7 @@ class Feeler:
         reach: float = SEARCH_REACH_M,
         clearance: float = 0.001,
         force: float = SEAT_N,
-        press_n: float = SEARCH_N,
+        press_n: float = FIND_N,
         measure: bool = True,
         tries: int = 6,
     ) -> Outcome:
@@ -530,8 +536,8 @@ class Feeler:
         aimed = self.pose()[0]
         first = self.run(
             Motion(
-                Line(a, gap + depth), speed=0.015, force=max(press_n, SEARCH_N),
-                until=[Until("contact")],
+                Line(a, gap + depth), speed=0.015, force=SEARCH_N,
+                until=[Until("contact")], over=aimed,
             )
         )  # fmt: skip
         steps.append(first)
@@ -546,14 +552,19 @@ class Feeler:
         centre, far = start, reach
         found, straight = None, False
         if first.moved > gap + PAST_M:
-            # Past where the surface can be: it went straight in.
-            level = float(aimed @ a) + gap
+            # Past where the surface can be: straight in, if it has walls
+            # round it.
             result = self._press_in(
                 a, max(gap + depth - first.moved, 0.0) + 0.003, force
             )
             steps.append(result)
-            straight = in_hole = not result.trouble
-            tries = 0
+            if not result.trouble:
+                found = self.centre(a, steps)
+            if found is not None:
+                level = float(aimed @ a) + gap
+                straight = in_hole = True
+            if found is not None or result.trouble:
+                tries = 0
         caught = max(CAUGHT_N, CAUGHT_SHARE * press_n)
         for attempt in range(tries):
             if self.stopped():
@@ -563,8 +574,8 @@ class Feeler:
                 self._go_to(centre - a * 0.006, steps)
                 down = self.run(
                     Motion(
-                        Line(a, 0.012), speed=0.012, force=max(press_n, SEARCH_N),
-                        until=[Until("contact")],
+                        Line(a, 0.012), speed=0.012, force=SEARCH_N,
+                        until=[Until("contact")], over=centre,
                     )
                 )  # fmt: skip
                 steps.append(down)
@@ -578,11 +589,13 @@ class Feeler:
                     float(np.clip(clearance, 0.0004, 0.002))
                     * (0.8, 0.6, 0.5)[min(attempt, 2)]
                 )
+                pace = float(np.clip(clearance / SINK_S, *SEARCH_SPEED))
                 result = self.run(
                     Motion(
-                        Spiral(a, pitch, far), speed=SEARCH_SPEED, force=self.most.force_n,
+                        Spiral(a, pitch, far), speed=pace, force=self.most.force_n,
                         press=Press(a, press_n, 0.01), side_n=15.0, going_on=True,
                         until=[Until("deep", IN_HOLE_M), Until("caught", caught)],
+                        over=centre,
                         time_s=self.most.time_s,
                     )
                 )  # fmt: skip

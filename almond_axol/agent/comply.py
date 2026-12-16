@@ -110,6 +110,11 @@ UNSETTLED = 2.5
 TOUCH_SIGMAS = 3.0
 # Free again: less than this share of what counts as touching.
 FREE_SHARE = 0.5
+# A press is on the surface once it has pushed as asked for this long (s).
+FIRM_S = 0.2
+# Pushed back by less than this share of what it presses with, the surface has
+# gone from under it.
+LIFTED_SHARE = 0.35
 # A condition must last this long (s).
 HOLD_S = 0.05
 FREE_S = 0.2
@@ -151,6 +156,8 @@ SLACK_RAD = math.radians(4.0)
 TRUE_SHARE = 0.4
 TRUE_GAIN = 4.0
 TRUE_M = 0.008
+# ... and while a search drags a part over a surface (m).
+TRUE_DRAG_M = 0.015
 # The arm is taken to hang off where it is sent by at most this (m).
 SAG_M = 0.015
 # A hinge found from an arc of one radian is this sure (m).
@@ -656,6 +663,9 @@ class Motion:
     facing: np.ndarray | None = None
     """How the gripper should be turned (tip's axes, torso frame): it turns
     back to that on the way. None: as it is sent now."""
+    over: np.ndarray | None = None
+    """The path goes through here, across the way it goes (the fingertips,
+    torso frame): the gripper comes to it on the way. None: from where it is."""
     side_n: float = SIDE_N
     moment_sd: float | None = None
     time_s: float = 45.0
@@ -927,7 +937,14 @@ class Comply:
         if self.sag is None:
             self.sag = _clip(m0 - c0, SAG_M)
         sag = self.sag
-        path.begin(m0, R0 if motion.facing is None else motion.facing)
+        facing = R0 if motion.facing is None else motion.facing
+        begin = m0
+        if motion.over is not None:
+            keep = path.tangent(0.0) if motion.press is None else motion.press.axis
+            keep = _unit(keep)
+            begin = np.asarray(motion.over, np.float64) + facing @ self.wrench.offset
+            begin = begin + keep * float((m0 - begin) @ keep)
+        path.begin(begin, facing)
         if self._turns:
             self.wrench.turning = R0.T @ path.tangent(0.0)
         farthest = self.most.turn_rad if self._turns else self.most.travel_m
@@ -977,7 +994,11 @@ class Comply:
             self._known = sd <= (1.2 if self._turns else 5.0)
             press_at = 0.0 if n is None else float((m - m0) @ n)
             firm = max(TOUCH_N, 0.8 * self._press_n)
-            if n is not None and press_from is None and on_press >= firm:
+            if (
+                n is not None
+                and press_from is None
+                and self._lasting("firm", on_press >= firm, now, FIRM_S)
+            ):
                 press_from = press_at
             pressed_by = 0.0 if press_from is None else press_at - press_from
             self._pressed = pressed_by
@@ -1022,6 +1043,8 @@ class Comply:
             along = (cap - max(push, 0.0)) / give
             if n is not None and press_from is None:
                 along = 0.0  # not before it presses on the surface
+            elif n is not None and on_press < LIFTED_SHARE * self._press_n:
+                along = min(along, 0.0)  # over a hole or a step: let it sink
             v = float(np.clip(along, -self.speed, self.speed))
             if motion.force <= 0.0:
                 v = 0.0
@@ -1361,7 +1384,8 @@ class Comply:
         if isinstance(path, Swing):
             return true
         touching = self._touching or self._going_on or self.motion.gripped
-        if side > (1.5 if touching else 2.5) * TOUCH_N:
+        searching = isinstance(path, Spiral)  # drag, not something in its way
+        if side > (1.5 if touching else 2.5) * TOUCH_N and not searching:
             return self._true_sum
         off = want - m
         free = [] if self._turns or isinstance(path, Spiral) else [t]
@@ -1372,8 +1396,9 @@ class Comply:
         total = self._true_sum + _clip(off, 0.004) * TRUE_GAIN * dt
         for a in free:
             total = total - a * float(total @ a)
-        self._true_sum = _clip(total, TRUE_M)
-        return _clip(self._true_sum + TRUE_SHARE * off, TRUE_M)
+        most = TRUE_DRAG_M if searching else TRUE_M
+        self._true_sum = _clip(total, most)
+        return _clip(self._true_sum + TRUE_SHARE * off, most)
 
     def _mark(self) -> None:
         """Keep where the gripper was sent, for the way back."""
