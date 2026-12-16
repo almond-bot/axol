@@ -172,7 +172,7 @@ To fix a failed check:
 
 ### Joint offsets
 
-A joint can read a degree or so away from its true angle, even right after it is zeroed. At the wrist, that moves the camera by millimetres, and by a different amount in every arm pose. So the calibration also measures a zero offset for shoulder 2, shoulder 3, the elbow, wrist 1 and wrist 2 of each arm. Shoulder 1 and wrist 3 get no offset, because the board views can't tell their offsets apart from where the board or the camera sits.
+A joint can read a degree or so away from its true angle, even right after it is zeroed. At the wrist, that moves the camera by millimetres, and by a different amount in every arm pose. So the calibration also measures a zero offset for shoulder 1, shoulder 2, shoulder 3, the elbow, wrist 1 and wrist 2 of each arm. For shoulder 1 it measures how far the two arms are from each other, and splits that between them. Wrist 3 gets no offset, because the board views can't tell it apart from where the wrist camera sits.
 
 The offsets are fitted on Recording A together with the camera positions, then checked on Recording B the same way. The result lists each one as **joint offset**, with the value Recording B gives on its own. An offset over 5 degrees fails the calibration, because it means the joint was zeroed in the wrong place.
 
