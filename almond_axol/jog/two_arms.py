@@ -345,6 +345,8 @@ class TwoArmMoves:
             both = self._both_plans.get(plan_id)
         if both is None:
             raise JogError("That plan is out of date. Plan the move again.")
+        for arm, plan in both["plans"].items():
+            self._check_path(arm, plan.trajectory)
         speeds = speed or {}
         if any(value < 1.0 for value in speeds.values()):
             # Another clock for one of them: settle who waits again.
@@ -413,6 +415,7 @@ class TwoArmMoves:
         arm, plan, openings = found
         if plan.problem is not None:
             raise JogError(plan.problem)
+        self._check_path(arm, plan.trajectory)
         speed = min(1.0, max(0.05, float(speed)))
         if speed < 1.0:
             plan = replace(plan, trajectory=_slowed(plan.trajectory, speed))

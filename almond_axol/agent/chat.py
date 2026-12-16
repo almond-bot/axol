@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
-from . import contact_tools, flow, servoing, sight
+from . import contact_tools, flow, servoing, sight, station_tools
 from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
@@ -125,6 +125,8 @@ def no_internet(provider: str = "anthropic") -> str:
     return f"The robot can't reach {name}. Check the robot's internet connection."
 
 
+# A run's steps the model reads the results of: the first and the newest.
+RAN_KEPT = 40
 # Images kept in the conversation for the page are at most this wide.
 THUMB_WIDTH = 480
 # The most one move_base call drives (m) and turns (degrees).
@@ -174,6 +176,11 @@ MOVE_TOOLS = frozenset(
         "move_base",
         "do_steps",
         *contact_tools.TOOL_NAMES,
+        "teach_point",
+        "find_station",
+        "go_to_point",
+        "nudge",
+        "run_station",
     }
 )
 LESSON_WITHIN = 6
@@ -413,6 +420,16 @@ back to it joint for joint: use them for the pose a task starts from, one \
 a wrist camera sees the work from, or a place you come back to. A pose \
 kept on another setup, or with the base somewhere else, is a hint: check \
 the wrist image after you go there.
+- For exact work at something that stays put (soldering on a fixture, a \
+machine's hole, a door handle, a button, a shelf slot), don't aim by camera \
+every time. Bring the gripper there once, by camera, by touch or by the \
+operator's hand, nudge it until the wrist image is right, and call \
+teach_point. go_to_point then comes back there within about a millimetre, \
+and run_station goes over all the points again and again without you. A row, \
+a grid or identical parts need only their corners (teach_pattern). After \
+the base or the lift moved, call find_station before you use a station. When \
+a tool's or a wire's end has to be at the point, call measure_tool first, and \
+declare a hot or sharp one. stations lists what is taught.
 - When the operator would rather show you a task than describe it, ask \
 them to do it by hand and call watch_operator. You get where each gripper \
 closed and opened, marked on images from before and after. Say back what \
@@ -649,6 +666,9 @@ def _thumb(jpeg: bytes) -> str:
 def tool_label(name: str, args: dict[str, Any]) -> str:
     """A short line for the page about one tool call."""
     name = name.rsplit("__", 1)[-1]
+    taught = station_tools.label(name, args)
+    if taught is not None:
+        return taught
     camera = args.get("camera")
     arm = args.get("arm")
     side = f"{arm} " if arm in ("left", "right") else ""
@@ -891,6 +911,10 @@ class AgentChat:
         self.sight = sight.of(tools, self.workspace)
         with contextlib.suppress(Exception):
             tools.keep_out = lambda: flow.keep_out(self.tools, self.workspace)
+        # Taught stations and held tools (agent/station_tools.py).
+        self.stations = station_tools.StationTools(
+            tools, self.memory.root, base=lambda: self._pose()
+        )
         self._client: Any = None
         self._items: list[dict[str, Any]] = []
         self._subs: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -1537,15 +1561,16 @@ class AgentChat:
             inputs = routines.check_inputs(
                 routine, given if isinstance(given, dict) else None
             )
+            steps = routines.expand(routine, inputs)
             first = args.get("from_step", 1)
             first = int(first) if isinstance(first, (int, float)) else 1
-            if not 1 <= first <= len(routine.steps):
+            if not 1 <= first <= len(steps):
                 raise routines.RoutineProblem(
-                    f"from_step is 1 to {len(routine.steps)} for this skill."
+                    f"from_step is 1 to {len(steps)} for this skill."
                 )
         except (MemoryProblem, routines.RoutineProblem) as exc:
             return _error(str(exc))
-        total = len(routine.steps)
+        total = len(steps)
         # The steps before from_step didn't run: a later step that reads one
         # of their results gets it from the agent, which did them by hand.
         results: list[Any] = [None] * (first - 1)
@@ -1554,7 +1579,7 @@ class AgentChat:
             if str(key).isdigit() and 1 <= int(key) < first:
                 results[int(key) - 1] = value
         ran, images, stopped_at, why = await self._run_steps(
-            routine.steps, handlers, inputs, results, first=first, skill=name
+            steps, handlers, inputs, results, first=first, skill=name
         )
         ok = stopped_at is None
         await asyncio.to_thread(
@@ -1616,12 +1641,14 @@ class AgentChat:
         first: int = 1,
         skill: str | None = None,
         limit: int = 700,
+        on_step: Callable[[int, Any], None] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None, str]:
         """Run ``steps`` from step ``first``, each through its tool's own
         handler (so each is planned, guarded and refused as when the agent
         calls it), shown on the page as its own line. It ends at the last
         step, a step that fails, a result that isn't the expected one, or
-        Stop. ``results`` takes every step's result. Returns what ran, the
+        Stop. ``results`` takes every step's result (a loop's step: its newest),
+        ``on_step`` each finished step's place and result. Returns what ran, the
         last images a step returned, and the step it stopped at with why
         (None and "" when it ran to the end)."""
         total = len(steps)
@@ -1678,13 +1705,22 @@ class AgentChat:
                 result: Any = json.loads(text)
             except ValueError:
                 result = text
-            results.append(result)
+            place = step.number or n
+            results.extend([None] * (place - len(results)))
+            results[place - 1] = result
             ran.append({"step": n, "tool": step.tool, "result": _brief(result, limit)})
+            if len(ran) > RAN_KEPT:
+                del ran[RAN_KEPT // 2]
             if failed:
                 return ran, images, n, text or f"{step.tool} failed."
-            unmet = routines.unmet(step.expect, result)
+            paused = isinstance(result, dict) and bool(result.get("paused"))
+            unmet = None if paused else routines.unmet(step.expect, result)
             if unmet is not None:
                 return ran, images, n, unmet
+            if on_step is not None:
+                on_step(n, result)
+            if paused:
+                return ran, images, n, str(result.get("ask") or "Waiting.")
         return ran, images, None, ""
 
     async def do_steps(
@@ -4209,6 +4245,12 @@ def server_tools(chat: AgentChat) -> list[Any]:
         use_skill,
         run_skill,
     ]
+
+    def station_steps() -> tuple[dict[str, Any], dict[str, Any]]:
+        specs = routine_specs()
+        return {name: by_name[name].handler for name in specs}, specs
+
+    every += station_tools.make_tools(chat, chat.stations, station_steps)
     by_name = {t.name: t for t in every}
 
     def routine_specs() -> dict[str, dict[str, Any]]:

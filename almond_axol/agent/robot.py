@@ -735,6 +735,9 @@ class RobotTools:
         # the 3D scene may not show while an arm hides them.
         self.keep_out: Callable[[], np.ndarray | None] | None = None
         self._kept_out: tuple[Any, Any, Any] | None = None
+        # Called with the session before anything uses it: the keep-out round a
+        # hot or sharp tool (station_tools.py).
+        self.equip: Callable[[Any], None] | None = None
         # What each arm's jaws closed on, until they open.
         self._grips: dict[str, hold.Grip] = {}
         # Whether each arm's jaws still held it when they last opened.
@@ -770,6 +773,8 @@ class RobotTools:
         session = self._session_fn()
         if session is None:
             raise AgentError(NOT_RUNNING)
+        if self.equip is not None:
+            self.equip(session)
         return session
 
     # -- what the robot knows ----------------------------------------------------

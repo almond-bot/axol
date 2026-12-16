@@ -33,6 +33,25 @@ The format, as the agent writes it and as it is kept (JSON)::
   may be. A step that fails, or whose result isn't the expected one, ends
   the run there.
 
+A step may also be a **loop**, for a task that is done over and over::
+
+    {"repeat": "{count}", "as": "n", "steps": [
+      {"tool": "wait_for", "args": {"camera": "overhead", "see": "bare wire"}},
+      {"tool": "go_to_point", "args": {"station": "jig", "point": "joint {n}"}},
+      {"tool": "find_station", "args": {"station": "jig", "check": true},
+       "every": 10}
+    ]}
+
+- ``repeat`` is how many times: a number or an input. ``as`` names the round
+  (from 1), used like an input in the loop's steps. Loops go into each other.
+- ``every`` runs a step in every so-many-th round only.
+- ``$N`` still counts the steps as they are written; inside a loop it is that
+  step's newest result.
+
+:func:`expand` makes the plain list of steps a run goes through, and
+``from_step`` counts those. A step whose result has ``paused`` ends the run
+there without failing: it waits for the operator.
+
 Nothing here touches the robot: :func:`parse` checks a routine against the
 tools it may call, :func:`fill` makes one step's arguments, and
 :func:`unmet` checks a result. ``chat.py`` runs the steps.
@@ -47,7 +66,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 # Most steps a routine has, and inputs it takes.
@@ -55,6 +74,9 @@ MAX_STEPS = 40
 MAX_INPUTS = 8
 # Most steps one do_steps chunk has.
 MAX_CHUNK_STEPS = 12
+# Most steps a routine's loops come to, and loops into each other.
+MAX_EXPANDED = 3000
+MAX_DEPTH = 3
 # The longest routine as JSON (characters).
 MAX_ROUTINE_CHARS = 12_000
 # Tools a routine never calls: what the agent keeps and reads between
@@ -72,6 +94,11 @@ NOT_IN_ROUTINES = frozenset(
         "watch_operator",
         "save_pose",
         "do_steps",
+        "teach_point",
+        "teach_pattern",
+        "run_station",
+        "stations",
+        "check_repeat",
     }
 )
 # Tools a do_steps chunk never calls: running or recording a task itself,
@@ -87,6 +114,8 @@ NOT_IN_CHUNKS = frozenset(
         "recall",
         "forget",
         "past_attempts",
+        "run_station",
+        "check_repeat",
     }
 )
 
@@ -106,6 +135,9 @@ class Step:
     args: dict[str, Any] = field(default_factory=dict)
     expect: dict[str, Any] = field(default_factory=dict)
     note: str = ""
+    number: int = 0
+    """Which written step it is, from 1."""
+    every: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"tool": self.tool, "args": self.args}
@@ -113,12 +145,30 @@ class Step:
             out["expect"] = self.expect
         if self.note:
             out["note"] = self.note
+        if self.every > 1:
+            out["every"] = self.every
+        return out
+
+
+@dataclass(frozen=True)
+class Loop:
+    """Steps run over and over (see the module docs)."""
+
+    times: int | str
+    steps: tuple[Step | Loop, ...]
+    name: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"repeat": self.times}
+        if self.name:
+            out["as"] = self.name
+        out["steps"] = [s.to_dict() for s in self.steps]
         return out
 
 
 @dataclass(frozen=True)
 class Routine:
-    steps: tuple[Step, ...]
+    steps: tuple[Step | Loop, ...]
     inputs: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -189,17 +239,124 @@ def parse(
     steps_raw = raw.get("steps")
     if not isinstance(steps_raw, list) or not steps_raw:
         raise RoutineProblem(f"{what} needs at least one step.")
-    if len(steps_raw) > most:
+    if _count(steps_raw) > most:
         raise RoutineProblem(f"{what} has at most {most} steps.")
-    steps: list[Step] = []
-    for n, item in enumerate(steps_raw, 1):
-        steps.append(_step(n, item, inputs, tools, chunk=chunk))
-    routine = Routine(tuple(steps), inputs)
+    steps, _ = _steps(steps_raw, inputs, tools, chunk=chunk)
+    routine = Routine(steps, inputs)
     if len(routine.to_json()) > MAX_ROUTINE_CHARS:
         raise RoutineProblem(
             f"Keep the routine under {MAX_ROUTINE_CHARS} characters of JSON."
         )
     return routine
+
+
+def _count(items: list[Any]) -> int:
+    return sum(
+        _count(i["steps"])
+        if isinstance(i, dict) and isinstance(i.get("steps"), list)
+        else 1
+        for i in items
+    )
+
+
+def _steps(
+    items: list[Any],
+    names: dict[str, str],
+    tools: dict[str, dict[str, Any]] | None,
+    *,
+    chunk: bool = False,
+    done: int = 0,
+    depth: int = 0,
+) -> tuple[tuple[Step | Loop, ...], int]:
+    """``items`` checked, the first being written step ``done + 1``; and how
+    many steps are written so far."""
+    out: list[Step | Loop] = []
+    for item in items:
+        if not (isinstance(item, dict) and "repeat" in item):
+            done += 1
+            out.append(_step(done, item, names, tools, chunk=chunk))
+            continue
+        where = f"The loop before step {done + 1}"
+        if chunk or depth >= MAX_DEPTH:
+            raise RoutineProblem(
+                "do_steps takes no loops. Save a skill with a routine instead."
+                if chunk
+                else f"{where}: at most {MAX_DEPTH} loops go into each other."
+            )
+        unknown = set(item) - {"repeat", "as", "steps"}
+        if unknown:
+            raise RoutineProblem(
+                f"{where} has repeat, as and steps, not {', '.join(sorted(unknown))}."
+            )
+        times = item.get("repeat")
+        whole = _WHOLE_INPUT.match(times) if isinstance(times, str) else None
+        if whole is not None and whole.group(1) not in names:
+            raise RoutineProblem(f"{where} repeats {times}, which isn't an input.")
+        if whole is None and (
+            isinstance(times, bool) or not isinstance(times, int) or times < 1
+        ):
+            raise RoutineProblem(f"{where}: repeat is a whole number or an input.")
+        name = item.get("as") or ""
+        if name and (not isinstance(name, str) or not _NAME.match(name)):
+            raise RoutineProblem(f"{where}: as is a name in lower case letters.")
+        if name in names:
+            raise RoutineProblem(f"{where}: {name} is used already. Name it anew.")
+        body = item.get("steps")
+        if not isinstance(body, list) or not body:
+            raise RoutineProblem(f"{where} needs at least one step.")
+        inner = {**names, name: "the round"} if name else names
+        steps, done = _steps(body, inner, tools, done=done, depth=depth + 1)
+        out.append(Loop(times, steps, name))
+    return tuple(out), done
+
+
+def expand(routine: Routine, inputs: dict[str, Any] | None = None) -> tuple[Step, ...]:
+    """The steps a run goes through, loops written out. A step's ``{name}`` of
+    a loop is put in; inputs stay for :func:`fill`."""
+    out: list[Step] = []
+
+    def walk(items: tuple[Step | Loop, ...], names: dict[str, Any], turn: int) -> None:
+        for item in items:
+            if isinstance(item, Step):
+                if turn % item.every == 0:
+                    args = _bind(item.args, names) if names else item.args
+                    expect = _bind(item.expect, names) if names else item.expect
+                    out.append(replace(item, args=args, expect=expect))
+                    if len(out) > MAX_EXPANDED:
+                        raise RoutineProblem(
+                            f"The loops come to over {MAX_EXPANDED} steps. Run "
+                            "fewer rounds at a time."
+                        )
+                continue
+            times = item.times
+            if isinstance(times, str):
+                name = _WHOLE_INPUT.match(times)
+                assert name is not None
+                times = (inputs or {}).get(name.group(1))
+                if isinstance(times, float) and times.is_integer():
+                    times = int(times)
+                if isinstance(times, bool) or not isinstance(times, int) or times < 1:
+                    raise RoutineProblem(
+                        f"{name.group(1)} must be a whole number of rounds."
+                    )
+            for k in range(1, times + 1):
+                walk(item.steps, {**names, item.name: k} if item.name else names, k)
+
+    walk(routine.steps, {}, 0)
+    return tuple(out)
+
+
+def _bind(value: Any, names: dict[str, Any]) -> Any:
+    if isinstance(value, dict):
+        return {k: _bind(v, names) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_bind(v, names) for v in value]
+    if not isinstance(value, str):
+        return value
+    whole = _WHOLE_INPUT.match(value)
+    if whole is not None and whole.group(1) in names:
+        return names[whole.group(1)]
+    return _INPUT.sub(lambda m: str(names.get(m.group(1), m.group(0))), value)
 
 
 def _step(
@@ -212,7 +369,10 @@ def _step(
 ) -> Step:
     if not isinstance(item, dict):
         raise RoutineProblem(f'Step {n} must be {{"tool": ..., "args": {{...}}}}.')
-    unknown = set(item) - {"tool", "args", "expect", "note"}
+    every = item.get("every", 1)
+    if isinstance(every, bool) or not isinstance(every, int) or every < 1:
+        raise RoutineProblem(f"Step {n}: every is a whole number of rounds.")
+    unknown = set(item) - {"tool", "args", "expect", "note", "every"}
     if unknown:
         raise RoutineProblem(
             f"Step {n} has tool, args, expect and note, not "
@@ -278,7 +438,7 @@ def _step(
                     "earlier step ($N.fingers.0.0)."
                 )
     note = " ".join(str(item.get("note") or "").split())[:300]
-    return Step(tool=tool, args=args, expect=expect, note=note)
+    return Step(tool=tool, args=args, expect=expect, note=note, number=n, every=every)
 
 
 def _is_pixel(key: str) -> bool:

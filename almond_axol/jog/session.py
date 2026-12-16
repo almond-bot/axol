@@ -362,6 +362,11 @@ class JogSession:
     ) -> dict[str, Any]:
         return self.controller.go_to_joints(goal, obstacles=obstacles)
 
+    def play_joints(self, arm: str, way: Any, **kw: Any) -> dict[str, Any]:
+        """Run one arm through joint configurations as given (see
+        :meth:`~almond_axol.jog.controller.JogController.play_joints`)."""
+        return self.controller.play_joints(arm, way, **kw)
+
     def cancel(self) -> bool:
         return self.controller.cancel()
 

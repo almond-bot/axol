@@ -28,6 +28,7 @@ from . import provision as provision_cmd
 from . import safety as safety_cmd
 from . import safety_update as safety_update_cmd
 from . import serve as serve_cmd
+from . import station_marker as station_marker_cmd
 from . import web_install as web_install_cmd
 from .can import driver as can_driver
 from .can import enable as can_enable
@@ -208,6 +209,7 @@ def build_parser() -> argparse.ArgumentParser:
     nav_history.add_parser(subparsers)
     nav_run.add_parser(subparsers)
     nav_waypoint.add_parser(subparsers)
+    station_marker_cmd.add_parser(subparsers)
     safety_cmd.add_parser(subparsers)
     battery_cmd.add_parser(subparsers)
     safety_update_cmd.add_parser(subparsers)

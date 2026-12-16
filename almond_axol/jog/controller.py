@@ -72,7 +72,7 @@ from scipy.spatial.transform import Rotation
 from ..constants import urdf_path
 from ..kinematics.arm_ik import OBSTACLE_MARGIN_M, Obstacles, rotation_angle
 from ..kinematics.gripper_joints import GripperJoints, gripper_joints
-from ..kinematics.timing import resample
+from ..kinematics.timing import limits_for, resample, retime
 from .planner import Arm, JogPlan, JogPlanner, Pose, Way, base_box, next_move_id
 from .reach import ReachGoal
 from .servo import FRAMES, ArmJog, Frame, JogLimits
@@ -170,6 +170,11 @@ LEAST_BUDGET_S = 0.4
 CHOOSING_SHARE = 0.6
 # Number of joints per arm (the gripper is the 8th entry of a motion command).
 ARM_DOF = 7
+
+# The shortest leg of a joint path played as given (s, play_joints).
+LEG_MIN_S = 0.4
+# How far its corners are rounded (rad).
+LEG_BLEND_RAD = 0.01
 # A preview seeded from the last one is kept only while the arms hold the
 # pose it was solved from.
 PREVIEW_SEED_TOLERANCE_RAD = 1e-4
@@ -432,6 +437,10 @@ class JogController(TwoArmMoves):
         # A gripper working in contact (agent/comply.py), by arm: how far its
         # joints' torques may be off gravity (Nm), and until when that holds.
         self._contact: dict[str, tuple[float, float]] = {}
+        # A last look at every planned move before it starts: the arm, its
+        # trajectory, and why it must not run, or None (the agent's keep-out
+        # round a hot or sharp tool an arm holds, agent/held_tool.py).
+        self.path_check: Callable[[str, Any], str | None] | None = None
         # The openings a plan's grippers move to when it runs, by plan id.
         self._plan_grips: dict[int, dict[Arm, float]] = {}
         self._execution: _Execution | None = None
@@ -1306,6 +1315,10 @@ class JogController(TwoArmMoves):
         speed = min(1.0, max(0.05, float(speed))) if _finite(speed) else 1.0
         with self._lock:
             plan = self._plans.get(plan_id)
+        if plan is not None and plan.problem is None:
+            self._check_path(plan.arm, plan.trajectory)
+        with self._lock:
+            plan = self._plans.get(plan_id)
             if plan is None:
                 raise JogError("That plan is out of date. Plan the move again.")
             if self._execution is not None or self._lanes:
@@ -1331,6 +1344,96 @@ class JogController(TwoArmMoves):
             self._grip_goal.update(self._plan_grips.pop(plan_id, {}))
             self._last_result = None
         return {"id": plan.id, "duration": len(trajectory) / float(plan.rate)}
+
+    def _check_path(self, arm: str, trajectory: Any) -> None:
+        """Refuse a move :attr:`path_check` doesn't let start."""
+        why = None if self.path_check is None else self.path_check(arm, trajectory)
+        if why:
+            raise JogError(why)
+
+    def play_joints(
+        self,
+        arm: Arm,
+        way: Any,
+        *,
+        speeds: Any,
+        touch: bool = False,
+        obstacles: Obstacles | None = None,
+    ) -> dict[str, Any]:
+        """Run ``arm`` along ``way``: legs of joint configurations (``(n, 7)``
+        radians each), straight from each configuration to the next and at
+        rest at the end of each leg, the leg at its average speed in
+        ``speeds`` (rad/s of the joint that moves most). The same ``way``
+        gives the same commands every time, so friction and backlash leave
+        the arm in the same place (``agent/repeat.py``).
+
+        Nothing is planned round: a way that doesn't keep clear of the body,
+        the other arm or ``obstacles`` is refused, by the checks a plan has to
+        pass. ``touch``: the last leg may end on something (see
+        :meth:`execute`).
+        """
+        if arm not in SIDES:
+            raise JogError("Choose the left or right arm.")
+        if not self._robot.has_arms:
+            raise JogError("The arms are not connected.")
+        planner = self._require_planner()
+        kin = planner.kinematics
+        own = planner.indices(arm)
+        rows = [np.asarray(leg, dtype=np.float64).reshape(-1, ARM_DOF) for leg in way]
+        pace = np.broadcast_to(np.asarray(speeds, dtype=np.float64), (len(rows),))
+        if (
+            not rows
+            or not all(len(r) and np.all(np.isfinite(r)) for r in rows)
+            or not np.all(pace > 0.0)
+        ):
+            raise JogError("A joint path needs seven angles and a speed for each leg.")
+        low, high = np.asarray(kin.lower)[own], np.asarray(kin.upper)[own]
+        if any(np.any(r < low - 1e-6) or np.any(r > high + 1e-6) for r in rows):
+            raise JogError(f"The {arm} arm's joints don't turn that far.")
+        q_now = np.asarray(self.current_q(), dtype=np.float64)
+        legs, at = [], q_now
+        for row, speed in zip(rows, pace, strict=True):
+            leg = np.repeat(at[None], len(row) + 1, axis=0)
+            leg[1:, own] = row
+            at = leg[-1]
+            if float(np.max(np.abs(leg - leg[0]))) > 1e-6:
+                limits = limits_for(min(float(speed), self._arm_speed), LEG_MIN_S)
+                legs.append(
+                    retime(leg, rate=self._rate, limits=limits, blend=LEG_BLEND_RAD)
+                )
+        if not legs:
+            return {"id": None, "duration": 0.0}
+        trajectory = [q.astype(np.float32) for q in np.concatenate(legs)]
+        lift = self.lift_raised()
+        kin.set_lift(lift)
+        kin.set_gripper(*self._grip)
+        if not kin.keeps_floors(q_now, trajectory):
+            raise JogError(
+                f"That way takes the {arm} arm too close to the robot's body or "
+                "the other arm."
+            )
+        why = planner.path_problem(
+            trajectory, [arm], obstacles, lift_raised=lift, grip=self._grip
+        )
+        if why is not None:
+            raise JogError(why)
+        self._check_path(arm, trajectory)
+        with self._lock:
+            if self._execution is not None or self._lanes:
+                raise JogError("A move is already running. Stop it first.")
+            if (
+                self._command is None
+                or float(np.max(np.abs(self._command - q_now)))
+                > PLAN_START_TOLERANCE_RAD
+            ):
+                raise JogError("The arms moved while the path was checked. Try again.")
+            move = _Execution(
+                next_move_id(), arm, trajectory, self._rate, touch=bool(touch)
+            )
+            self._execution = move
+            self._plans = {}
+            self._last_result = None
+        return {"id": move.id, "duration": len(trajectory) / self._rate}
 
     def planned_trajectory(self, plan_id: int) -> np.ndarray | None:
         """Plan ``plan_id``'s joint trajectory (an array, one row per step
@@ -1525,6 +1628,7 @@ class JogController(TwoArmMoves):
             )
             if late:
                 why["timedOut"] = True
+        self._check_path(arms[0] if len(arms) == 1 else "both", trajectory)
         with self._lock:
             if self._execution is not None or self._lanes:
                 raise JogError("A move is already running. Stop it first.")

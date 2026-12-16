@@ -226,6 +226,12 @@
                 ]
               },
               {
+                "group": "Taught stations",
+                "pages": [
+                  "cli/station-marker"
+                ]
+              },
+              {
                 "group": "Mantis",
                 "pages": [
                   "cli/mantis-update"

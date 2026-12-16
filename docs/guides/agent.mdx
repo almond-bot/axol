@@ -419,6 +419,77 @@ The agent tries a draft's routine once before it asks you to approve the skill. 
 
 The **Memory** view shows how many times each routine ran and how many runs finished. When the last run stopped, it shows the step and the reason.
 
+## Taught stations
+
+A station is something that stays put and has exact places the robot comes back to: a soldering fixture, a wire machine, a printer, a shelf. You show Axol each place once. From then on it returns to it as often as needed, without working it out again.
+
+### Teach a place
+
+1. Fix the station so it can't slide, and park the robot in front of it.
+2. Bring the gripper to the place. Ask the agent to find it, or move the arm yourself in VR or with the page's controls and tell the agent when it is there. For the last tenths of a millimeter, ask for a nudge, such as "0.5 mm to the left".
+3. Name the place and say how exact it has to be: "This is joint 1 of the solder jig. It needs 1.5 mm."
+
+The gripper then backs out, looks at the station with its wrist camera and comes in once to show that it lands. The agent tells you how far off it was.
+
+Tell the agent what to do at the place, if anything:
+
+| At the place | Example |
+|---|---|
+| Stay for a time | "Hold the iron there for 3 seconds." |
+| Press until it pushes back | "Press the button with 8 N." |
+| Open or close the gripper | "Let go there." |
+
+For a row or grid of places, teach the corners and say how many there are. For several identical parts, teach one part, then the same place on the last part.
+
+### How exact it is
+
+| When | Expect the gripper within |
+|---|---|
+| The robot and the station haven't moved | 1.5 mm |
+| The station was found again by its shape | 2 mm |
+| The station was found again by a printed marker | 2 mm |
+
+These are for 19 arrivals out of 20, 10 cm or less from what the camera saw. The agent refuses a place that needs more than it can give, and says why. To see what your robot does, ask the agent to check how well the arm repeats at a place. It takes about ten minutes and touches nothing.
+
+For a hole or a slot with less room than that, put a funnel or a chamfer on the fixture, so the part slides in.
+
+### After the robot moved
+
+Park the robot within about 3 cm and 2 degrees of where it stood. Then ask the agent to find the station. It looks at it with the wrist camera and moves all its places along.
+
+The agent asks for this by itself after the base or the lift moved, and after a restart. It also looks at the station between rounds, and stops if the station moved more than 8 mm.
+
+A flat, plain station doesn't show the camera where it is. Neither does a long row of the same thing. Put a printed marker on these:
+
+1. Run [`axol station.marker`](/cli/station-marker) to make a page of markers, and print it at 100% on matte paper.
+2. Stick one flat on the station, within 10 cm of the places, where the wrist camera sees it.
+3. Ask the agent to teach the station's look again.
+
+### Tools in the gripper
+
+For a soldering iron, a probe or a wire, the tool's end has to be at the place, not the fingertips. Measure it once:
+
+1. Put the tool in the gripper.
+2. Bring the tool's end to one small fixed spot, such as a screw head, and tell the agent.
+3. Turn the gripper at least 30 degrees another way, touch the same spot again, and tell the agent. Do this for three or four directions.
+
+Before each round, the agent checks with the wrist camera whether the tool slipped, and corrects for a small slip. After a slip of more than 4 mm it stops and asks for a new measurement.
+
+<Warning>
+Tell the agent when a tool is hot or sharp. Planned moves then keep its end 4 cm (hot) or 3 cm (sharp) away from the robot, the other arm and everything in the 3D scene, except the place it works at. The page's jog buttons, the headset and visual servoing don't keep that distance. Switch a hot tool off before you use them.
+</Warning>
+
+### Run over a station
+
+Ask for a run: "Solder all joints of the jig, 20 parts. Wait for a tap on the left arm before each one." The robot goes from place to place without the agent thinking in between. Before each round it can wait:
+
+- for a time;
+- until a camera sees something, or no longer sees it;
+- for a tap on an arm;
+- for your answer in the chat.
+
+A run stops at the first place that doesn't land, and the chat says why. Press **Stop** to stop it yourself. Put right what stopped it, then say "go on". The run goes on with the step it stopped at.
+
 ## Show a task
 
 You can show the agent a task instead of describing it.
