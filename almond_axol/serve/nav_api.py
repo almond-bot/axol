@@ -32,9 +32,10 @@ way the robot travels to it):
   robot is.
 - ``{"type": "nav-clear-obstacles"}``: forget the remembered obstacles.
 - ``{"type": "nav-find"}``: find the robot on the map again, turning in
-  place to see all around if that doesn't find it soon
-  (:meth:`~almond_axol.nav.session.NavSession.find`). The status's
-  ``finding`` is true until it ends.
+  place to see all around and then making a few short moves if that doesn't
+  find it soon (:meth:`~almond_axol.nav.session.NavSession.find`). The
+  status's ``finding`` is true until it ends. It doesn't start while the
+  arms move, and stops if they start.
 - ``{"type": "nav-undo-map-change"}``: put back the version of the saved map
   from before its newest automatic change (see :mod:`almond_axol.nav.upkeep`).
 - ``{"type": "nav-stop"}`` and ``{"type": "nav-retry"}`` (look for a way
@@ -122,6 +123,8 @@ NOT_ON_MAP = (
 )
 # Why a tour of the map didn't start. The panel adds what to do instead.
 TOUR_NO_SESSION = "Start Teleop so the robot can drive."
+ARMS_MOVING = "Wait for the arms to stop, then find the robot again."
+ARMS_MOVED = "Stopped looking for the robot: the arms moved."
 TOUR_NOT_ON_MAP = "The robot isn't on the map yet."
 TOUR_NOT_FOUND = "The robot wasn't found on the map."
 TOUR_NOT_UPDATING = "Press Update map to tour the map."
@@ -254,13 +257,20 @@ class _MapAutopilot:
 
     Taking over also ends a tour of the map (``tour``), even one still
     planning, so it never starts driving under the operator's hands.
+    ``arms_moving`` says whether the arms are moving: finding the robot
+    (which moves the base on its own) stops when they start.
     """
 
-    def __init__(self, nav: Any) -> None:
+    def __init__(self, nav: Any, arms_moving: Callable[[], bool] | None = None) -> None:
         self.nav = nav
         self.tour: Any = None
+        self.arms_moving = arms_moving
 
     def base_command(self, now: float) -> tuple[float, float, float] | None:
+        arms = self.arms_moving
+        if arms is not None and getattr(self.nav, "finding", False) and arms():
+            self.nav.cancel(ARMS_MOVED)
+            return None
         return self.nav.drive_command(now)
 
     def take_over(self, message: str) -> None:
@@ -429,6 +439,7 @@ class NavApi:
         autopilot = self.autopilot
         if autopilot is None or autopilot.nav is not nav:
             autopilot = _MapAutopilot(nav)
+        autopilot.arms_moving = getattr(session, "arms_moving", None)
         try:
             session.set_autopilot(autopilot)
         except JogError as exc:
@@ -484,7 +495,11 @@ class NavApi:
         """Find the robot on the map, turning in place if it must."""
         if self._on_map(nav):
             return None
-        # It turns only through the drive session, like a drive to a goal.
+        session = self._session()
+        arms = getattr(session, "arms_moving", None)
+        if arms is not None and arms():
+            return ARMS_MOVING
+        # It moves only through the drive session, like a drive to a goal.
         error = self._arm(nav)
         if error is not None:
             return error

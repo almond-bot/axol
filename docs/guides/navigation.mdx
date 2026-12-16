@@ -290,7 +290,21 @@ The robot searches the whole map for itself. This takes a few seconds, so keep i
 
 Until it finds such a match, the Teleop page says **Finding the robot on the map** and the robot won't drive to a goal. It searches again by itself, at most 15 seconds after the last search, and stops when it is found. If it loses its place later, the page says **Lost the robot on the map** and it looks again the same way.
 
-When the agent moves the base while the robot isn't found, it searches right away, as **Find robot** does. If that doesn't find the robot within 6 seconds, the robot turns once on the spot to see all around, then searches again for up to 20 seconds. It turns only when nothing is within reach of its corners. Touching a drive control stops the turn. A match still needs 80%.
+When the agent moves the base while the robot isn't found, the robot finds itself first:
+
+1. It searches right away, as **Find robot** does.
+2. If that doesn't find it within 6 seconds, it turns once on the spot to see all around, then searches again.
+3. If it still isn't found, it makes up to 4 short moves of 30 to 50 cm and searches again after each one. All of them stay within 1.5 m of where it started.
+
+While it looks:
+
+- It steers only by what the lidar sees. It keeps at least 20 cm between the base and anything the lidar has seen, and stops for anything that appears in its way.
+- It prefers open floor and spots it hasn't searched from.
+- A match still needs 80%. A match found after a move counts only once it holds again from another spot.
+- It turns only when nothing is within reach of its corners.
+- Touching a drive control stops it at once. It doesn't start while the arms move, and stops if they start.
+
+The Teleop page shows how far it got, for example "Still looking: moved 2 times, 0.8 m in all, best match 74%, needs 80%." If it gives up, the message says why.
 
 To help it find itself:
 

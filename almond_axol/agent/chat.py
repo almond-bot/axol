@@ -113,8 +113,9 @@ MAX_TURNS = 80
 NAV_POLL_S = 0.25
 NAV_TIMEOUT_S = 600.0
 # The most finding the robot on the map again takes before a base move (s):
-# a search, a turn in place to look all around, and the searches after it.
-FIND_TIMEOUT_S = 90.0
+# a search, a turn in place to look all around, a few short moves and the
+# searches after each (NavSession.find gives up on its own before this).
+FIND_TIMEOUT_S = 300.0
 # Seconds to open a TLS connection to the API before a message is refused.
 REACH_TIMEOUT_S = 5.0
 # Seconds without a first reply to a message before the chat says it waits.
@@ -398,9 +399,9 @@ when the arm can't reach, and the base too on a robot with a lidar.
 before a survey and before driving, not between picks.
 - Moving the base needs a lidar and a saved map. When the robot isn't \
 found on the map, navigate, move_base and face_point find it first, \
-turning it in place if they must. To go somewhere on the map, use navigate \
-with a waypoint name. For a short \
-move, use move_base (at most 1 m and 180 degrees per call), and to turn \
+turning it in place and moving it a little if they must. To go somewhere \
+on the map, use navigate with a waypoint name. For a short move, use \
+move_base (at most 1 m and 180 degrees per call), and to turn \
 toward something you see, use face_point with its pixel. Use see_map to \
 see the map from above: where the robot is and which way it faces, the \
 waypoints, and what the lidar sees now. Look before you act once you get \
@@ -2086,7 +2087,8 @@ class AgentChat:
 
     async def _find_robot(self) -> str | None:
         """Find the robot on the map when it is lost or not found yet, as
-        Find robot does, turning in place if that doesn't find it soon.
+        Find robot does, turning in place and then moving a little if that
+        doesn't find it soon.
         None once it is on the map, else why not."""
         nav = self._nav_now() or {}
         found = (nav.get("localization") or {}).get("state") == "ok"
@@ -3283,8 +3285,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "back), left_cm (negative is right), then turn_deg (positive turns "
         "left). At most 100 cm and 180 degrees per call. Needs a lidar and a "
         "saved map. When the robot isn't found on the map, it finds it first, "
-        "turning in place if it must. Returns when it arrives, can't get "
-        "there or is stopped.",
+        "turning in place and moving a little if it must. Returns when it "
+        "arrives, can't get there or is stopped.",
         schema(
             {
                 "forward_cm": {"type": "number"},

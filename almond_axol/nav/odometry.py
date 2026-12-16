@@ -127,6 +127,12 @@ class OdometryResult:
                    (float32, ``(n, 3)``), for mapping and obstacle checks.
         inlier_ratio: Share of thinned points matched to the local map.
         converged: Whether the registration converged.
+        tracked:   Whether the scan was registered. A scan that wasn't (too
+                   little in view, or not in the local map) has a predicted
+                   pose only.
+        epoch:     Counts the times the odometry started over
+                   (:meth:`LidarOdometry.reset`). Poses of two epochs don't
+                   line up: each starts a new local map from a coasted pose.
     """
 
     stamp: float
@@ -135,6 +141,8 @@ class OdometryResult:
     inlier_ratio: float = 1.0
     converged: bool = True
     extras: dict = field(default_factory=dict)
+    tracked: bool = True
+    epoch: int = 0
 
 
 def crop_box(pts: np.ndarray, box: tuple[float, ...]) -> np.ndarray:
@@ -173,10 +181,13 @@ class LidarOdometry:
             np.eye(4) if t_base_lidar is None else np.asarray(t_base_lidar, float)
         )
         self.config = config or OdometryConfig()
+        # Ticks on every reset, so scans of one run aren't mixed with another's.
+        self.epoch = -1
         self.reset()
 
     def reset(self, initial: np.ndarray | None = None) -> None:
         cfg = self.config
+        self.epoch += 1
         self.voxelmap = self.sg.GaussianVoxelMap(cfg.map_voxel)
         self.voxelmap.set_lru(horizon=cfg.lru_horizon, clear_cycle=10)
         self.pose = np.eye(4) if initial is None else np.asarray(initial, float).copy()
@@ -301,7 +312,13 @@ class LidarOdometry:
             # Too little to register (lidar blocked, packets lost).
             self._coast(stamp, delta)
             return OdometryResult(
-                stamp, self.pose.copy(), pts.astype(np.float32), 0.0, False
+                stamp,
+                self.pose.copy(),
+                pts.astype(np.float32),
+                0.0,
+                False,
+                tracked=False,
+                epoch=self.epoch,
             )
         cloud, _tree = self.sg.preprocess_points(
             pts,
@@ -339,6 +356,8 @@ class LidarOdometry:
                     pts.astype(np.float32),
                     inlier_ratio,
                     False,
+                    tracked=False,
+                    epoch=self.epoch,
                 )
             self._doubted = 0
         if self.last_stamp is not None and self.frames:
@@ -351,5 +370,10 @@ class LidarOdometry:
         self.last_stamp = stamp
         self.frames += 1
         return OdometryResult(
-            stamp, self.pose.copy(), pts.astype(np.float32), inlier_ratio, converged
+            stamp,
+            self.pose.copy(),
+            pts.astype(np.float32),
+            inlier_ratio,
+            converged,
+            epoch=self.epoch,
         )

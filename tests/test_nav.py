@@ -31,6 +31,7 @@ from almond_axol.nav.localization import (
     save_last_pose,
     wall_scores,
 )
+from almond_axol.nav.explore import ExploreConfig, LocalView, choose_move, clear_along
 from almond_axol.nav.loops import close_loops
 from almond_axol.nav.mapping import (
     FREE,
@@ -192,6 +193,20 @@ class OdometryTest(unittest.TestCase):
         self.assertLess(math.hypot(est.x - truth.x, est.y - truth.y), 0.05)
         self.assertLess(abs(wrap_angle(est.yaw - truth.yaw)), math.radians(1.0))
         self.assertGreater(r.inlier_ratio, 0.8)
+
+    def test_a_restart_starts_a_new_epoch(self) -> None:
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=2)
+        odo = LidarOdometry(MOUNT)
+        first = odo.update(lidar.scan(START, 0.0))
+        self.assertTrue(first.tracked)
+        odo.restart()
+        again = odo.update(lidar.scan(START, 0.1))
+        self.assertEqual(again.epoch, first.epoch + 1)
+        # A scan with too little in view isn't registered: its pose is a guess.
+        frame = lidar.scan(START, 0.2)
+        frame.xyz = frame.xyz[:50]
+        blind = odo.update(frame)
+        self.assertFalse(blind.tracked)
 
 
 class MappingTest(_TempHome):
@@ -464,6 +479,68 @@ class LocalizationTest(_TempHome):
         fix = loc.update(lidar.scan(Pose2D(2.3, 2.6, yaw), 6.0))
         self.assertEqual(fix.state, OK)
         self.assertGreaterEqual(fix.match_ratio, 0.8)
+
+    def test_a_restart_of_odometry_drops_the_stacked_scans(self) -> None:
+        # Scans of two odometry runs don't line up, so they aren't searched
+        # together; scans odometry didn't register aren't kept either.
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=9)
+        loc = Localizer(office_map(), MOUNT)
+        for k in range(5):
+            loc.update(lidar.scan(Pose2D(2.3, 2.6, 0.0), k * 0.1))
+        self.assertEqual(loc.scans, 5)
+        loc.odometry.restart()
+        with self.assertLogs("almond_axol.nav.localization", "INFO") as logs:
+            loc.update(lidar.scan(Pose2D(2.3, 2.6, 0.0), 0.5))
+        self.assertEqual(loc.scans, 1)
+        self.assertIn("dropped 5 stacked scans", logs.output[0])
+        frame = lidar.scan(Pose2D(2.3, 2.6, 0.0), 0.6)
+        frame.xyz = frame.xyz[:50]
+        loc.update(frame)
+        self.assertEqual(loc.scans, 1)
+
+    def test_a_match_found_while_gathering_counts_once_it_holds_elsewhere(
+        self,
+    ) -> None:
+        m = office_map()
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=10)
+        loc = Localizer(m, MOUNT, LocalizerConfig(background=False))
+        loc.gather(math.radians(9.0), confirm=True)
+        x, yaw, t = 2.3, 0.0, 0.0
+
+        def scan() -> Fix:
+            nonlocal t
+            t += 0.1
+            return loc.update(lidar.scan(Pose2D(x, 2.6, yaw), t))
+
+        for _ in range(40):
+            scan()
+            yaw += math.radians(9.0)
+        # Gathering: no search until asked.
+        self.assertEqual(loc.searches, 0)
+        loc.search_now()
+        fix = scan()
+        # A match at the bar, but from one spot only: not taken yet.
+        self.assertFalse(fix.localized)
+        self.assertGreaterEqual(loc.candidate, 0.8)
+        # Asked again from the same spot, it still waits.
+        loc.search_now()
+        self.assertFalse(scan().localized)
+        self.assertIsNotNone(loc.candidate)
+        # From 40 cm away and turned a little, the same place holds: found.
+        with self.assertLogs("almond_axol.nav.localization", "INFO") as logs:
+            for _ in range(8):
+                x += 0.05
+                fix = scan()
+            for _ in range(5):
+                yaw += math.radians(10.0)
+                fix = scan()
+            loc.search_now()
+            fix = scan()
+        self.assertEqual(fix.state, OK)
+        self.assertIn("from another spot", logs.output[-1])
+        est = map_to_world(fix.pose2d)
+        self.assertLess(math.hypot(est.x - x, est.y - 2.6), 0.05)
+        self.assertLess(abs(wrap_angle(est.yaw - yaw)), math.radians(2))
 
     def test_searches_the_whole_map_when_the_guess_is_wrong(self) -> None:
         # In the other room, 6.5 m from the guess.
@@ -1583,19 +1660,31 @@ class BlockedLookAroundTest(_TempHome):
 
 
 class _FindLocalizer:
-    """The live map's localizer for NavSession.find: records what it is asked."""
+    """The live map's localizer for NavSession.find: records what it is
+    asked. With ``instant``, each search it is asked for ends at once."""
 
-    def __init__(self) -> None:
+    def __init__(self, instant: bool = False) -> None:
         self.poses: list[Pose2D] = []
         self.looks = 0
         self.gathers: list[float | None] = []
+        self.confirms: list[bool] = []
         self.searches = 1
+        self.asked = 0
+        self.finished = 0
+        self.searching = False
+        self.instant = instant
 
     def look(self, guess: Pose2D | None = None, *, told: bool = False) -> None:
         self.looks += 1
 
-    def gather(self, spread: float | None) -> None:
+    def gather(self, spread: float | None, *, confirm: bool = False) -> None:
         self.gathers.append(spread)
+        self.confirms.append(confirm)
+
+    def search_now(self) -> None:
+        self.asked += 1
+        if self.instant:
+            self.finished += 1
 
     def set_pose(self, pose: Pose2D) -> None:
         self.poses.append(pose)
@@ -1604,9 +1693,9 @@ class _FindLocalizer:
 class FindRobotTest(_TempHome):
     """Finding a lost robot on the map: search, turn in place, search."""
 
-    def _session(self):  # noqa: ANN202
-        loc = _FindLocalizer()
-        session = NavSession(truth_map(), MOUNT, localizer=loc)
+    def _session(self, config: NavConfig | None = None, instant: bool = False):  # noqa: ANN202
+        loc = _FindLocalizer(instant)
+        session = NavSession(truth_map(), MOUNT, localizer=loc, config=config)
         return session, loc
 
     def _lost(self, lidar: SimLidar, pose: Pose2D, t: float, match: float) -> Fix:
@@ -1645,22 +1734,26 @@ class FindRobotTest(_TempHome):
         self.assertEqual(loc.looks, 1)
         self.assertGreaterEqual(turned, 2 * math.pi - 0.2)
         self.assertLess(turned, 2 * math.pi + 0.6)
-        self.assertAlmostEqual(loc.gathers[0], math.radians(9.0))
-        self.assertIsNone(loc.gathers[-1])
+        self.assertEqual(loc.gathers, [math.radians(9.0)])
+        self.assertEqual(loc.asked, 1)
         self.assertIn("Turning in place to look all around for the robot.", messages)
         self.assertTrue(session.finding)
         self.assertEqual(session._cmd, (0.0, 0.0, 0.0))
         # A match at the usual bar: found.
         session.follow(_truth_fix(lidar, base.pose, 30.0), now=30.0)
         self.assertFalse(session.finding)
+        self.assertIsNone(loc.gathers[-1])
         self.assertEqual(session.drive_command(30.0), None)
 
     def test_says_how_close_it_came_when_it_isnt_found(self) -> None:
-        session, _ = self._session()
+        # Without moves, it gives up after the search that follows the turn.
+        session, _ = self._session(
+            NavConfig(explore=ExploreConfig(moves=0)), instant=True
+        )
         lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=52)
         base = SimBase(Pose2D(2.5, 3.5, 0.0))
         session.find()
-        messages, _ = self._run(session, base, lidar, 60.0)
+        messages, _ = self._run(session, base, lidar, 30.0)
         self.assertFalse(session.finding)
         self.assertTrue(
             messages[-1].startswith(
@@ -1676,15 +1769,18 @@ class FindRobotTest(_TempHome):
     ) -> None:
         world = office_world()
         world.add_box(2.5, 3.95, 0.4, 0.2, 1.0)  # 0.35 m from the centre
-        session, loc = self._session()
+        session, loc = self._session(NavConfig(explore=ExploreConfig(moves=0)))
         lidar = SimLidar(world, MOUNT, points_per_frame=3000, seed=53)
         base = SimBase(Pose2D(2.5, 3.5, 0.0))
         session.find()
         _, turned = self._run(session, base, lidar, 10.0)
         self.assertLess(turned, 0.05)
-        self.assertEqual(loc.gathers, [])
+        # It searched what it sees from here, without turning.
+        self.assertEqual(loc.asked, 1)
+        self.assertTrue(session.finding)
         session.cancel("Stopped: you took over the controls.")
         self.assertFalse(session.finding)
+        self.assertIsNone(loc.gathers[-1])
 
     def test_says_how_close_the_search_came_while_it_looks(self) -> None:
         session, _ = self._session()
@@ -1706,6 +1802,309 @@ class FindRobotTest(_TempHome):
         session.find()
         self.assertFalse(session.finding)
         self.assertEqual(loc.looks, 0)
+
+
+def clearance(world, pose: Pose2D, safety: SafetyConfig) -> float:  # noqa: ANN001
+    """The least distance (m) from the base's footprint at ``pose`` to the
+    world's walls and boxes, sampled 1 cm apart (0 inside it)."""
+    pts = []
+    for w in world.walls:
+        n = max(2, int(math.hypot(w.x2 - w.x1, w.y2 - w.y1) / 0.01) + 1)
+        t = np.linspace(0.0, 1.0, n)
+        pts.append(np.stack([w.x1 + t * (w.x2 - w.x1), w.y1 + t * (w.y2 - w.y1)], 1))
+    xy = np.concatenate(pts) - (pose.x, pose.y)
+    c, s = math.cos(pose.yaw), math.sin(pose.yaw)
+    bx = np.abs(c * xy[:, 0] + s * xy[:, 1]) - safety.half_length
+    by = np.abs(-s * xy[:, 0] + c * xy[:, 1]) - safety.half_width
+    return float(np.hypot(np.maximum(bx, 0.0), np.maximum(by, 0.0)).min())
+
+
+ALCOVE_START = Pose2D(0.9, 3.5, 0.0)
+
+
+def alcove_world(clutter: bool = True):  # noqa: ANN201
+    """The office with a 1.6 m wide, 2.8 m deep alcove in its west wall.
+    With ``clutter``, shelves the map doesn't have line both sides of it."""
+    w = office_world()
+    w.walls.append(Wall(0, 2.7, 2.8, 2.7, 3.0))
+    w.walls.append(Wall(0, 4.3, 2.8, 4.3, 3.0))
+    if clutter:
+        w.add_box(0.95, 2.8, 1.3, 0.2, 1.8)
+        w.add_box(0.95, 4.2, 1.3, 0.2, 1.8)
+    return w
+
+
+_ALCOVE: Map | None = None
+
+
+def alcove_map() -> Map:
+    """A map of the alcove office without its shelves, from the true poses
+    (world frame = map frame), built once for the module."""
+    global _ALCOVE
+    if _ALCOVE is None:
+        from almond_axol.nav.mapping import MapConfig
+
+        route = [Pose2D(0.7 + i * 0.04, 3.5, 0.0) for i in range(60)]
+        route += [Pose2D(3.1 - i * 0.04, 3.5, math.pi) for i in range(60)]
+        route += [Pose2D(0.7 + i * 0.04, 3.5, 0.0) for i in range(60)]
+        route += office_route(step=0.08)
+        lidar = SimLidar(alcove_world(False), MOUNT, points_per_frame=4000, seed=3)
+        builder = MapBuilder(MapConfig(loop_closure=False))
+        for k, p in enumerate(route):
+            builder.add(p.matrix(), _base_scan(lidar, p, k * 0.1))
+        _ALCOVE = builder.build("")
+    return _ALCOVE
+
+
+def _find_run(
+    session: NavSession, base: SimBase, lidar: SimLidar, seconds: float, on_step=None
+):  # noqa: ANN001, ANN202
+    """Run :meth:`NavSession.find` on scans until it ends: the messages,
+    and every pose the base went through."""
+    t, messages, poses = 0.0, [], [base.pose]
+    session.find()
+    while t < seconds and session.finding:
+        session.step(lidar.scan(base.pose, t), now=t)
+        messages.append(session.status().message)
+        if on_step is not None:
+            on_step(t, session)
+        base.set_command(*session._cmd)
+        for _ in range(4):
+            base.step(0.025)
+        poses.append(base.pose)
+        t += 0.1
+    return messages, poses
+
+
+class FindByMovingTest(_TempHome):
+    """A lost robot that a search and a turn don't find moves a little."""
+
+    BLIND = (math.pi, math.radians(60.0))  # the robot's body hides its back
+
+    def _session(self, config: NavConfig | None = None) -> NavSession:
+        config = config or NavConfig()
+        # Searches run in step, so the run doesn't depend on the machine.
+        config.localizer = LocalizerConfig(background=False)
+        return NavSession(alcove_map(), MOUNT, config=config)
+
+    def test_moves_out_of_a_poor_view_and_finds_itself(self) -> None:
+        # Deep in the alcove it sees little but the shelves the map doesn't
+        # have, so no search reaches the bar there.
+        world = alcove_world()
+        session = self._session()
+        lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=7, blind=self.BLIND)
+        base = SimBase(ALCOVE_START)
+        messages, poses = _find_run(session, base, lidar, 150.0)
+        fix = session.fix
+        self.assertTrue(fix is not None and fix.localized, messages[-1])
+        est = fix.pose2d
+        self.assertLess(math.hypot(est.x - base.pose.x, est.y - base.pose.y), 0.05)
+        self.assertLess(abs(wrap_angle(est.yaw - base.pose.yaw)), math.radians(2))
+        self.assertTrue(
+            any(m.startswith("Still looking: moved 1 time,") for m in messages)
+        )
+        # The match was checked from another spot before it counted.
+        self.assertTrue(any(m.startswith("Found a likely match") for m in messages))
+        # Short moves, near where it started, never closer to anything than
+        # the obstacle monitor's stop zone allows.
+        reach = max(
+            math.hypot(p.x - ALCOVE_START.x, p.y - ALCOVE_START.y) for p in poses
+        )
+        self.assertLess(reach, 1.6)
+        self.assertGreater(reach, 0.3)
+        safety = SafetyConfig()
+        least = min(clearance(world, p, safety) for p in poses[::5])
+        self.assertGreater(least, 0.15)
+
+    def test_stops_for_something_that_steps_into_its_way(self) -> None:
+        world = alcove_world()
+        session = self._session()
+        lidar = SimLidar(world, MOUNT, points_per_frame=6000, seed=8, blind=self.BLIND)
+        base = SimBase(ALCOVE_START)
+        put: list[Pose2D] = []
+        began: list[Pose2D] = []
+
+        def step_in(t: float, s: NavSession) -> None:
+            f = s._find
+            if put or f is None or f.phase != "move" or f.move is None:
+                return
+            began.append(base.pose)
+            if math.hypot(base.pose.x - began[0].x, base.pose.y - began[0].y) < 0.2:
+                return
+            # Halfway through the move, someone steps in 0.6 m ahead of it.
+            h = f.move.heading
+            x, y = base.pose.x + 0.9 * math.cos(h), base.pose.y + 0.9 * math.sin(h)
+            world.add_box(x, y, 0.3, 0.6, 1.7)
+            put.append(base.pose)
+
+        messages, poses = _find_run(session, base, lidar, 150.0, on_step=step_in)
+        self.assertTrue(put)
+        self.assertFalse(session.finding)
+        # It stopped short of them, and nothing came closer than the stop zone.
+        least = min(clearance(world, p, SafetyConfig()) for p in poses)
+        self.assertGreater(least, 0.15)
+        # The person blocks the only way out: it says so.
+        self.assertIn("There's no clear floor to move to.", messages[-1])
+
+    def test_says_how_far_it_got_when_moving_doesnt_find_it(self) -> None:
+        loc = _FindLocalizer(instant=True)
+        session = NavSession(
+            truth_map(),
+            MOUNT,
+            localizer=loc,
+            config=NavConfig(explore=ExploreConfig(moves=3)),
+        )
+        world = office_world()
+        lidar = SimLidar(world, MOUNT, points_per_frame=3000, seed=56)
+        base = SimBase(Pose2D(2.5, 3.5, 0.0))
+        session.find()
+        messages, poses = FindRobotTest()._run(session, base, lidar, 70.0)
+        self.assertFalse(session.finding)
+        self.assertRegex(
+            messages[-1],
+            r"^Couldn't find the robot on the map: moved 3 times, 1\.[2-5] m in "
+            r"all, best match 54%, needs 80%\. Drive the robot to a spot with "
+            r"walls in view, or press Find robot\.$",
+        )
+        self.assertTrue(
+            any(m.startswith("Still looking: moved 2 times,") for m in messages)
+        )
+        # After the turn, gathering went on across the moves, and a match
+        # found while moving must hold from another spot.
+        self.assertEqual(loc.gathers[:2], [math.radians(9.0)] * 2)
+        self.assertEqual(loc.confirms[:2], [False, True])
+        self.assertEqual(loc.asked, 4)
+        self.assertIsNone(loc.gathers[-1])
+        self.assertIsNone(session.drive_command(150.0))
+
+    def test_says_so_when_it_has_no_room_to_move(self) -> None:
+        world = office_world()
+        # Boxed in: 0.5 m from the centre on every side, room to turn only.
+        for dx, dy, sx, sy in ((0.55, 0, 0.1, 1.2), (-0.55, 0, 0.1, 1.2)):
+            world.add_box(2.5 + dx, 3.5 + dy, sx, sy, 1.0)
+        for dy in (0.55, -0.55):
+            world.add_box(2.5, 3.5 + dy, 1.2, 0.1, 1.0)
+        loc = _FindLocalizer(instant=True)
+        session = NavSession(truth_map(), MOUNT, localizer=loc)
+        lidar = SimLidar(world, MOUNT, points_per_frame=3000, seed=57)
+        base = SimBase(Pose2D(2.5, 3.5, 0.0))
+        session.find()
+        messages, _ = FindRobotTest()._run(session, base, lidar, 60.0)
+        self.assertFalse(session.finding)
+        self.assertEqual(
+            messages[-1],
+            "Couldn't find the robot on the map: moved 0 times, 0.0 m in all, best "
+            "match 54%, needs 80%. There's no clear floor to move to. Drive the "
+            "robot to a spot with walls in view, or press Find robot.",
+        )
+        self.assertLess(math.hypot(base.pose.x - 2.5, base.pose.y - 3.5), 0.03)
+
+    def test_the_controls_stop_it_at_once(self) -> None:
+        loc = _FindLocalizer(instant=True)
+        session = NavSession(truth_map(), MOUNT, localizer=loc)
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=3000, seed=58)
+        base = SimBase(Pose2D(2.5, 3.5, 0.0))
+        session.find()
+        t = 0.0
+        while t < 60.0:
+            fix = _truth_fix(lidar, base.pose, t, state=LOST)
+            fix.match_ratio = 0.54
+            session.follow(fix, now=t)
+            base.set_command(*session._cmd)
+            for _ in range(4):
+                base.step(0.025)
+            t += 0.1
+            f = session._find
+            if f is not None and f.phase == "move" and any(session._cmd):
+                break
+        self.assertTrue(any(session._cmd), "it never moved")
+        self.assertIsNotNone(session.drive_command(t))
+        # What the drive session does when the operator touches a control.
+        session.cancel("Stopped: you took over the controls.")
+        self.assertFalse(session.finding)
+        self.assertEqual(session._cmd, (0.0, 0.0, 0.0))
+        self.assertIsNone(session.drive_command(t))
+        self.assertIsNone(loc.gathers[-1])
+        self.assertEqual(
+            session.status().message, "Stopped: you took over the controls."
+        )
+
+
+class ChooseMoveTest(unittest.TestCase):
+    """Picking a move from what the lidar showed lately."""
+
+    def _view(self, world, pose: Pose2D) -> LocalView:  # noqa: ANN001
+        lidar = SimLidar(world, MOUNT, points_per_frame=8000, seed=60)
+        view = LocalView()
+        for k in range(36):
+            p = Pose2D(pose.x, pose.y, pose.yaw + k * math.radians(10.0))
+            pts = _base_scan(lidar, p, k * 0.1).astype(np.float64)
+            view.add(p.matrix(), pts, 0)
+        return view
+
+    def test_prefers_the_open_way_and_keeps_clear(self) -> None:
+        world = office_world()
+        # A cart 0.8 m east: the way to the doorway is blocked.
+        world.add_box(3.3, 3.5, 0.3, 1.2, 1.0)
+        here = Pose2D(2.5, 3.5, 0.0)
+        view = self._view(world, here)
+        move = choose_move(
+            view,
+            here,
+            start=(here.x, here.y),
+            visited=[(here.x, here.y)],
+            can_turn=True,
+        )
+        self.assertIsNotNone(move)
+        self.assertGreaterEqual(move.distance, 0.3)
+        self.assertLessEqual(move.distance, 0.5)
+        # Not into the cart.
+        safety = SafetyConfig()
+        clear, _ = clear_along(view, here, move.heading, 0.0, safety, 0.15)
+        self.assertGreaterEqual(clear, move.distance)
+        east = abs(wrap_angle(move.heading))
+        self.assertGreater(east, math.radians(40))
+        end = Pose2D(
+            here.x + move.distance * math.cos(move.heading),
+            here.y + move.distance * math.sin(move.heading),
+            move.heading,
+        )
+        self.assertGreater(clearance(world, end, safety), 0.3)
+
+    def test_stays_within_reach_and_goes_somewhere_new(self) -> None:
+        world = office_world()
+        start = Pose2D(2.5, 3.5, 0.0)
+        here = Pose2D(3.7, 3.5, 0.0)
+        view = self._view(world, here)
+        visited = [(start.x, start.y), (3.2, 3.5), (here.x, here.y)]
+        move = choose_move(
+            view, here, start=(start.x, start.y), visited=visited, can_turn=True
+        )
+        self.assertIsNotNone(move)
+        ex = here.x + move.distance * math.cos(move.heading)
+        ey = here.y + move.distance * math.sin(move.heading)
+        self.assertLessEqual(math.hypot(ex - start.x, ey - start.y), 1.5 + 1e-6)
+        # Not back to a spot it searched from.
+        for vx, vy in visited:
+            self.assertGreater(math.hypot(ex - vx, ey - vy), 0.3)
+
+    def test_without_room_to_turn_only_about_ahead(self) -> None:
+        world = office_world()
+        here = Pose2D(2.5, 3.5, 0.0)
+        view = self._view(world, here)
+        move = choose_move(
+            view, here, start=(here.x, here.y), visited=[], can_turn=False
+        )
+        self.assertIsNotNone(move)
+        self.assertFalse(move.face)
+        self.assertLessEqual(abs(wrap_angle(move.heading)), math.radians(45) + 1e-6)
+
+    def test_nothing_seen_is_no_way(self) -> None:
+        # Floor it never saw (no returns that way) is not open floor.
+        move = choose_move(
+            LocalView(), Pose2D(0, 0, 0), start=(0, 0), visited=[], can_turn=True
+        )
+        self.assertIsNone(move)
 
 
 class WaypointsTest(_TempHome):

@@ -24,7 +24,10 @@ blocks the way and where (:meth:`~.planner.Planner.blockers`).
 :meth:`NavSession.find` finds a lost robot on the map again on request (the
 agent asks before it moves the base): a search at once, as Find robot does,
 then a turn in place that keeps a scan every few degrees, so the next search
-sees all around, at the usual bar.
+sees all around, at the usual bar. If that doesn't find it, a few short moves
+steered by what the lidar sees (:mod:`.explore`), each followed by a search
+of every scan gathered so far. A match found after a move counts once it
+holds again from another spot.
 
 For the control panel it also answers without driving: :meth:`NavSession.preview`
 plans a path and estimates the time, and :meth:`NavSession.status` reports
@@ -64,7 +67,8 @@ from scipy import ndimage
 
 from ..lidar.stream import ImuSample, LidarFrame
 from .controller import DriveCommand, DriveConfig, PathFollower
-from .geometry import Pose2D, transform_points
+from .explore import ExploreConfig, LocalView, Move, choose_move
+from .geometry import Pose2D, pose2d, transform_points
 from .localization import (
     LOST,
     MATCH_RATIO,
@@ -176,6 +180,9 @@ class NavConfig:
     find_turn_after: float = 6.0
     find_spread_deg: float = 9.0
     find_wait: float = 20.0
+    # Then a few short moves, searching again after each (see .explore).
+    # moves=0 turns them off.
+    explore: ExploreConfig = field(default_factory=ExploreConfig)
     # A scan point this close (m) to a mapped thing, in the last seen_for
     # s, counts as the lidar seeing it now.
     seen_tolerance: float = 0.15
@@ -239,10 +246,36 @@ class Preview:
 class _Find:
     """Finding the robot on the map on request (see NavSession.find)."""
 
-    phase: str  # "search", "turn" or "wait"
+    # "search", "turn", "check" (a search of what was gathered), "pick",
+    # "move", "look" (a turn after a move) or "face" (a turn before one).
+    phase: str
     at: float  # when the phase began
     yaw: float = 0.0  # heading at the last frame while turning (rad)
     turned: float = 0.0
+    # When the moves began, from where, and the spots it searched from
+    # (odometry frame).
+    since: float | None = None
+    start: tuple[float, float] | None = None
+    visited: list[tuple[float, float]] = field(default_factory=list)
+    # Moves made and how far they went in all (m); the best match so far.
+    moves: int = 0
+    distance: float = 0.0
+    best: float = 0.0
+    # The move under way, where it began, and headings tried from here that
+    # were stopped.
+    move: Move | None = None
+    origin: tuple[float, float] = (0.0, 0.0)
+    avoid: list[float] = field(default_factory=list)
+    picks: int = 0
+    # The localizer's finished searches when a check began.
+    finished: int = 0
+    # How far a look turns (rad, signed), and the side the next turns.
+    goal: float = 0.0
+    side: float = 1.0
+    # Why no move was found, for the message.
+    stuck: bool = False
+    # The score the best match needed (see Localizer.best_bar).
+    bar: float = MATCH_RATIO
 
 
 @dataclass
@@ -378,6 +411,8 @@ class NavSession:
         # Finding the robot on the map on request, and a request not taken yet.
         self._find: _Find | None = None
         self._find_request = False
+        # What the lidar showed lately while finding the robot (see .explore).
+        self._view = LocalView(self.config.safety)
         # How the last find ended without finding the robot, shown until it
         # is found or asked to find it again.
         self._find_failed: str | None = None
@@ -462,13 +497,15 @@ class NavSession:
 
     def find(self) -> None:
         """Find the robot on the map again, as Find robot does, and turn in
-        place to see all around if that doesn't find it soon.
+        place to see all around if that doesn't find it soon. Then a few
+        short moves, a search after each (see :mod:`.explore`).
 
         For a robot that is lost or not found yet (pushed by hand, or after
         the power or the lidar came back). A match counts only at the usual
-        bar (:data:`~.localization.MATCH_RATIO`). Nothing happens when the
+        bar (:data:`~.localization.MATCH_RATIO`), and one found after a move
+        only once it holds again from another spot. Nothing happens when the
         robot is on the map. :attr:`finding` says whether it is still at it;
-        the status message says how it ended.
+        the status message says how far it got and how it ended.
         """
         with self._lock:
             fix = self.fix
@@ -486,6 +523,7 @@ class NavSession:
         if self._find is None:
             return
         self._find = None
+        self._view.clear()
         self.localizer.gather(None)
         self._set_command(0.0, 0.0, 0.0, now)
 
@@ -819,16 +857,26 @@ class NavSession:
         plane = floor_plane(points, cfg.safety)
         level_base = points.copy()
         level_base[:, 2] = floor_heights(points, plane, cfg.safety)
-        yaw = fix.pose2d.yaw
+        odo = getattr(fix.odometry, "pose", None)
+        t_odom_base = fix.pose if odo is None else np.asarray(odo, np.float64)
+        here = pose2d(t_odom_base)
+        best = float(getattr(self.localizer, "best_match", fix.match_ratio))
+        if best > f.best:
+            f.best = best
+            f.bar = float(getattr(self.localizer, "best_bar", MATCH_RATIO))
+        restarted = self._view.add(
+            t_odom_base, level_base, int(getattr(fix.odometry, "epoch", 0))
+        )
+        yaw = here.yaw
         if f.phase == "search":
             self.message = LOOKING
             if now - f.at < cfg.find_turn_after:
                 return
+            self.localizer.gather(math.radians(cfg.find_spread_deg))
             if self._room_to_turn(level_base):
                 f.phase, f.at, f.yaw = "turn", now, yaw
-                self.localizer.gather(math.radians(cfg.find_spread_deg))
             else:
-                f.phase, f.at = "wait", now
+                self._find_check(now)
         if f.phase == "turn":
             f.turned += abs(math.remainder(yaw - f.yaw, 2 * math.pi))
             f.yaw = yaw
@@ -841,19 +889,269 @@ class NavSession:
                 self.message = "Turning in place to look all around for the robot."
                 self._set_command(0.0, 0.0, cfg.look_speed, now)
                 return
-            self.localizer.gather(None)
             self._set_command(0.0, 0.0, 0.0, now)
-            f.phase, f.at = "wait", now
-        self.message = LOOKING
-        if now - f.at < cfg.find_wait:
+            self._find_check(now)
+        if f.since is not None:
+            if now - f.since > cfg.explore.timeout:
+                self._find_give_up(now)
+                return
+            if restarted and f.phase in ("move", "face", "look"):
+                # The odometry started over: what it saw no longer lines up.
+                # Stop, and look around again from here.
+                _logger.info("finding the robot: lidar odometry started over")
+                self._set_command(0.0, 0.0, 0.0, now)
+                if f.phase == "move":
+                    moved = math.hypot(here.x - f.origin[0], here.y - f.origin[1])
+                    if moved >= 0.1:
+                        f.moves += 1
+                        f.distance += moved
+                f.move = None
+                self._find_look(now, yaw, level_base, here)
+                return
+            if not getattr(fix.odometry, "tracked", True) and f.phase in (
+                "move",
+                "face",
+                "look",
+            ):
+                # Odometry didn't place this scan: hold still until it does.
+                self._set_command(0.0, 0.0, 0.0, now)
+                return
+        if f.phase == "check":
+            loc = self.localizer
+            done = getattr(loc, "finished", f.finished + 1) > f.finished and not (
+                getattr(loc, "searching", False)
+            )
+            if not done and now - f.at < cfg.find_wait:
+                self.message = self._find_progress("Searching the map.")
+                return
+            self._find_after_check(now, here, level_base)
+            if self._find is None or f.phase != "pick":
+                return
+        if f.phase == "pick":
+            self._find_pick(now, here, level_base)
+        if f.phase == "face":
+            self._find_face(now, here, level_base)
+        if f.phase == "move":
+            self._find_move(now, here, level_base)
+        if f.phase == "look":
+            self._find_turn(now, here, level_base)
+
+    # -- finding the robot: moves ----------------------------------------------
+
+    def _find_check(self, now: float) -> None:
+        """Search what was gathered so far."""
+        f = self._find
+        assert f is not None
+        loc = self.localizer
+        f.phase, f.at = "check", now
+        f.finished = int(getattr(loc, "finished", 0))
+        self.message = self._find_progress("Searching the map.")
+        search_now = getattr(loc, "search_now", None)
+        if search_now is not None:
+            search_now()
+
+    def _find_after_check(
+        self, now: float, here: Pose2D, level_base: np.ndarray
+    ) -> None:
+        """A search came back without finding the robot: move, or give up."""
+        cfg = self.config
+        f = self._find
+        assert f is not None
+        if cfg.explore.moves <= 0:
+            self._find_give_up(now)
             return
-        self._end_find(now)
-        best = round(fix.match_ratio * 100)
-        self._find_failed = self.message = (
-            f"Couldn't find the robot on the map: the best match is {best}%, and "
-            f"it needs {round(MATCH_RATIO * 100)}%. Drive it where the lidar "
-            "sees walls the map has, then try again."
+        if f.since is None:
+            # The moves begin: a match found from now on must hold again
+            # from another spot.
+            f.since, f.start = now, (here.x, here.y)
+            f.visited = [(here.x, here.y)]
+            self.localizer.gather(math.radians(cfg.find_spread_deg), confirm=True)
+        else:
+            f.visited.append((here.x, here.y))
+        pending = getattr(self.localizer, "candidate", None) is not None
+        # One more move to check a match found on the last one.
+        if f.moves >= cfg.explore.moves + (1 if pending else 0):
+            self._find_give_up(now)
+            return
+        f.phase, f.at, f.avoid = "pick", now, []
+
+    def _find_pick(self, now: float, here: Pose2D, level_base: np.ndarray) -> None:
+        cfg = self.config
+        f = self._find
+        assert f is not None
+        f.picks += 1
+        seen = np.vstack([level_base, self._view.obstacles_base(here)])
+        can_turn = self._room_to_turn(seen)
+        move = None
+        if f.picks <= 3 * cfg.explore.moves + 3 and f.start is not None:
+            move = choose_move(
+                self._view,
+                here,
+                start=f.start,
+                visited=f.visited,
+                can_turn=can_turn,
+                config=cfg.explore,
+                safety=cfg.safety,
+                avoid=f.avoid,
+            )
+        if move is None:
+            f.stuck = True
+            self._find_give_up(now)
+            return
+        _logger.info(
+            "finding the robot: moving %.2f m toward %.0f deg (%.2f m clear)",
+            move.distance,
+            math.degrees(move.heading),
+            move.clear,
         )
+        f.move, f.origin, f.at = move, (here.x, here.y), now
+        f.phase = "face" if move.face else "move"
+
+    def _find_face(self, now: float, here: Pose2D, level_base: np.ndarray) -> None:
+        """Turn to face the move."""
+        cfg = self.config
+        f = self._find
+        assert f is not None and f.move is not None
+        error = math.remainder(f.move.heading - here.yaw, 2 * math.pi)
+        if abs(error) < math.radians(4.0):
+            self._set_command(0.0, 0.0, 0.0, now)
+            f.phase, f.at = "move", now
+            return
+        seen = np.vstack([level_base, self._view.obstacles_base(here)])
+        if self.monitor.check(seen, 0.0, 0.0).stop or now - f.at > cfg.look_timeout:
+            self._set_command(0.0, 0.0, 0.0, now)
+            f.avoid.append(f.move.heading)
+            f.phase = "pick"
+            self._find_pick(now, here, level_base)
+            return
+        self.message = self._find_progress("Turning to face the next move.")
+        wz = math.copysign(min(cfg.look_speed, max(0.1, 1.5 * abs(error))), error)
+        self._set_command(0.0, 0.0, wz, now)
+
+    def _find_move(self, now: float, here: Pose2D, level_base: np.ndarray) -> None:
+        """Drive the move, stopping for anything in the way."""
+        cfg = self.config
+        ex = cfg.explore
+        f = self._find
+        assert f is not None and f.move is not None and f.start is not None
+        move = f.move
+        moved = math.hypot(here.x - f.origin[0], here.y - f.origin[1])
+        left = move.distance - moved
+        speed = min(ex.speed, max(0.05, left))
+        rel = math.remainder(move.heading - here.yaw, 2 * math.pi)
+        vx, vy = speed * math.cos(rel), speed * math.sin(rel)
+        seen = np.vstack([level_base, self._view.obstacles_base(here)])
+        verdict = self.monitor.check(seen, vx, vy)
+        self._nearest = verdict.nearest
+        out = math.hypot(here.x - f.start[0], here.y - f.start[1]) > ex.reach + 0.05
+        late = now - f.at > move.distance / ex.speed * 2.0 + 5.0
+        if left > 0.02 and not verdict.stop and not out and not late:
+            self.message = self._find_progress("Moving a little to see more.")
+            self._set_command(vx, vy, 0.0, now)
+            return
+        self._set_command(0.0, 0.0, 0.0, now)
+        f.move = None
+        if moved < 0.1:
+            # Stopped before it got anywhere: try another way from here.
+            f.avoid.append(move.heading)
+            f.phase = "pick"
+            self._find_pick(now, here, level_base)
+            return
+        f.moves += 1
+        f.distance += moved
+        _logger.info(
+            "finding the robot: moved %.2f m (%d moves, %.2f m in all)%s",
+            moved,
+            f.moves,
+            f.distance,
+            ", stopped for something in the way" if verdict.stop else "",
+        )
+        self._find_look(now, here.yaw, level_base, here)
+
+    def _find_look(
+        self, now: float, yaw: float, level_base: np.ndarray, here: Pose2D
+    ) -> None:
+        """Turn a little to see more from here, then search; or search now
+        where it has no room to turn."""
+        cfg = self.config
+        f = self._find
+        assert f is not None
+        seen = np.vstack([level_base, self._view.obstacles_base(here)])
+        if cfg.explore.look_turn <= 0.0 or not self._room_to_turn(seen):
+            self._find_check(now)
+            return
+        f.phase, f.at, f.yaw, f.turned = "look", now, yaw, 0.0
+        f.goal = f.side * cfg.explore.look_turn
+        f.side = -f.side
+
+    def _find_turn(self, now: float, here: Pose2D, level_base: np.ndarray) -> None:
+        """Keep turning to look around, then search."""
+        cfg = self.config
+        f = self._find
+        assert f is not None
+        f.turned += abs(math.remainder(here.yaw - f.yaw, 2 * math.pi))
+        f.yaw = here.yaw
+        seen = np.vstack([level_base, self._view.obstacles_base(here)])
+        if (
+            f.turned < abs(f.goal)
+            and not self.monitor.check(seen, 0.0, 0.0).stop
+            and now - f.at < cfg.look_timeout
+        ):
+            self.message = self._find_progress("Turning to look around.")
+            self._set_command(0.0, 0.0, math.copysign(cfg.look_speed, f.goal), now)
+            return
+        self._set_command(0.0, 0.0, 0.0, now)
+        self._find_check(now)
+
+    def _find_tally(self) -> str:
+        """How far the moves got: "moved 3 times, 1.2 m in all, best match
+        74%, needs 80%"."""
+        f = self._find
+        assert f is not None
+        times = "time" if f.moves == 1 else "times"
+        moved = f"moved {f.moves} {times}, {f.distance:.1f} m in all"
+        best = round(f.best * 100)
+        if f.best >= f.bar:
+            # A match at the bar from one spot only.
+            return f"{moved}, a {best}% match didn't hold from another spot"
+        return f"{moved}, best match {best}%, needs {round(f.bar * 100)}%"
+
+    def _find_progress(self, doing: str) -> str:
+        f = self._find
+        assert f is not None
+        if f.since is None:
+            return LOOKING
+        cand = getattr(self.localizer, "candidate", None)
+        if cand is not None:
+            return (
+                f"Found a likely match ({round(cand * 100)}%). Checking it from "
+                f"another spot. {doing}"
+            )
+        return f"Still looking: {self._find_tally()}. {doing}"
+
+    def _find_give_up(self, now: float) -> None:
+        f = self._find
+        assert f is not None
+        if f.since is None:
+            best = round(f.best * 100)
+            text = (
+                f"Couldn't find the robot on the map: the best match is {best}%, "
+                f"and it needs {round(f.bar * 100)}%. Drive it where the "
+                "lidar sees walls the map has, then try again."
+            )
+        else:
+            room = (
+                " There's no clear floor to move to."
+                if f.stuck and f.moves < self.config.explore.moves
+                else ""
+            )
+            text = (
+                f"Couldn't find the robot on the map: {self._find_tally()}.{room} "
+                "Drive the robot to a spot with walls in view, or press Find robot."
+            )
+        _logger.info("finding the robot: gave up. %s", text)
+        self._end_find(now)
+        self._find_failed = self.message = text
 
     def _room_to_turn(self, level_base: np.ndarray) -> bool:
         """Whether the scan shows the circle the base's corners sweep clear,

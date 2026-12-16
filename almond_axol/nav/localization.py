@@ -148,6 +148,9 @@ class LocalizerConfig:
                        takes :data:`MATCH_RATIO_NEAR`.
         init_frames:   Scans to gather before the first search.
         stack_frames:  Most recent scans a search stacks together.
+        gather_frames: The same while gathering a view all around (see
+                       :meth:`Localizer.gather`), which keeps a scan only
+                       every few degrees of turn or every 20 cm.
         search_radius: How far from the guess (m) a search also looks for the
                        best pose near it.
         global_resolution: Cell size of the whole-map search (m).
@@ -187,6 +190,7 @@ class LocalizerConfig:
     threads: int = 4
     init_frames: int = 10
     stack_frames: int = 40
+    gather_frames: int = 120
     search_radius: float = 1.5
     global_resolution: float = 0.1
     global_range: float = 12.0
@@ -223,6 +227,25 @@ class Match:
         if self.score < (MATCH_RATIO_NEAR if self.near_only else MATCH_RATIO):
             return False
         return self.confirmed or self.score - self.rival >= match_margin(self.score)
+
+
+@dataclass
+class _Candidate:
+    """A match found while gathering, to check from another spot (see
+    :meth:`Localizer.gather`)."""
+
+    t_map_odom: np.ndarray
+    score: float
+    at: np.ndarray  # T_odom_base when the scans were taken
+    stamp: float  # the newest scan's stamp
+    epoch: int  # the odometry's epoch (see OdometryResult.epoch)
+
+
+# How far (m) and how much (rad) the base must move or turn, and the fewest
+# scans it must take since, before a match is checked again.
+_CHECK_MOVE = 0.2
+_CHECK_TURN = math.radians(45.0)
+_CHECK_SCANS = 3
 
 
 @dataclass
@@ -273,10 +296,12 @@ class Localizer:
         self._poor = 0
         self._frames = 0
         self.last: Fix | None = None
-        # (T_odom_base, points in the base frame) of the latest scans.
-        self._recent: deque[tuple[np.ndarray, np.ndarray]] = deque(
-            maxlen=max(self.config.stack_frames, self.config.init_frames, 1)
+        # (T_odom_base, points in the base frame, stamp) of the latest scans,
+        # all of one odometry epoch (see OdometryResult.epoch).
+        self._recent: deque[tuple[np.ndarray, np.ndarray, float]] = deque(
+            maxlen=self._keep(gathering=False)
         )
+        self._epoch: int | None = None
         # Whether the guess to look at first (``t_map_odom``'s pose until the
         # robot is found) is known to be about right.
         self._told = False
@@ -299,10 +324,19 @@ class Localizer:
         # While the base turns to look all around (see gather): the least
         # turn (rad) between two scans kept for a search.
         self._spread: float | None = None
+        # While gathering with confirm (see gather): a match to check from
+        # another spot, and whether search_now asked for that.
+        self._confirm = False
+        self._candidate: _Candidate | None = None
+        self._check_due = False
+        self._search_stamp = 0.0
+        #: Searches (and checks) that ended, found or not.
+        self.finished = 0
         # When a search that fell short was last logged at INFO (s, the
         # scans' stamps), and the best match since then.
         self._miss_logged = -math.inf
         self._best_miss = 0.0
+        self._best_bar = MATCH_RATIO
         self._place(self.guess())
 
     # -- the map -------------------------------------------------------
@@ -352,8 +386,28 @@ class Localizer:
         self._remember(odo)
         return odo
 
+    def _keep(self, *, gathering: bool) -> int:
+        """How many recent scans to keep."""
+        cfg = self.config
+        most = cfg.gather_frames if gathering else cfg.stack_frames
+        return max(most, cfg.init_frames, 1)
+
     def _remember(self, odo: OdometryResult) -> None:
-        if not len(odo.points):
+        epoch = getattr(odo, "epoch", 0)
+        if epoch != self._epoch:
+            if self._epoch is not None and self._recent:
+                # The odometry started over: its poses don't line up with
+                # the scans kept so far, so a search of both would be wrong.
+                _logger.info(
+                    "lidar odometry started over: dropped %d stacked scans",
+                    len(self._recent),
+                )
+            self._epoch = epoch
+            self._recent.clear()
+            self._searched_from = None
+            self._candidate = None
+        if not len(odo.points) or not getattr(odo, "tracked", True):
+            # A scan odometry didn't register has a guessed pose only.
             return
         if self._spread is not None and self._recent:
             last = self._recent[-1][0]
@@ -363,24 +417,78 @@ class Localizer:
             moved = float(np.linalg.norm(odo.pose[:2, 3] - last[:2, 3]))
             if turn < self._spread and moved < 0.2:
                 return
-        self._recent.append((odo.pose.copy(), np.asarray(odo.points, np.float32)))
+        pts = np.asarray(odo.points, np.float32)
+        if self._spread is not None:
+            # Many scans are kept while gathering: thin each one as the
+            # stack is thinned (see _stacked).
+            pts = voxel_downsample(pts, 0.05).astype(np.float32)
+        self._recent.append((odo.pose.copy(), pts, float(odo.stamp)))
 
-    def gather(self, spread: float | None) -> None:
+    def gather(self, spread: float | None, *, confirm: bool = False) -> None:
         """Gather a view all around for the next search while the base turns
-        in place, or end that with None.
+        in place or moves, or end that with None.
 
         With ``spread`` (rad), a scan is kept only once the base has turned
-        that far since the last one kept, so the stacked scans cover the
-        whole turn, and no search starts: a search that falls short starts
-        the scans over. ``gather(None)`` searches at once with them, at the
-        usual bar.
+        that far, or moved 20 cm, since the last one kept, so the stacked
+        scans (up to :attr:`LocalizerConfig.gather_frames`) cover the whole
+        turn and the moves, and no search starts until :meth:`search_now`.
+        ``gather(None)`` searches at once with them, at the usual bar, and
+        goes back to searching by itself.
+
+        With ``confirm``, a match at the bar found while gathering isn't
+        taken at once: it must hold again once the base has moved or turned
+        (see :meth:`search_now`).
         """
         self._spread = spread
+        keep = self._keep(gathering=spread is not None)
+        if self._recent.maxlen != keep:
+            self._recent = deque(self._recent, maxlen=keep)
+        self._confirm = confirm and spread is not None
+        if not self._confirm:
+            self._candidate = None
+        self._check_due = False
         if self.localized:
             return
         self._search_at = math.inf if spread is not None else -math.inf
         if spread is None:
             self._searched_from = None
+
+    def search_now(self) -> None:
+        """While gathering, search the scans gathered so far on the next
+        frame, or check a match found earlier from where the base is now."""
+        if self.localized:
+            return
+        self._search_at = -math.inf
+        self._searched_from = None
+        self._check_due = self._candidate is not None
+
+    @property
+    def candidate(self) -> float | None:
+        """The score of a match waiting to be checked from another spot."""
+        cand = self._candidate
+        return None if cand is None else cand.score
+
+    @property
+    def best_match(self) -> float:
+        """The best score a search reached since the robot was last found."""
+        return self._best_miss
+
+    @property
+    def best_bar(self) -> float:
+        """The score :attr:`best_match` needed: :data:`MATCH_RATIO`, or
+        :data:`MATCH_RATIO_NEAR` when only what was near the robot was in
+        view."""
+        return self._best_bar
+
+    def _note_best(self, score: float, near_only: bool) -> None:
+        if score > self._best_miss:
+            self._best_miss = score
+            self._best_bar = MATCH_RATIO_NEAR if near_only else MATCH_RATIO
+
+    @property
+    def searching(self) -> bool:
+        """Whether a search is running, or due on the next frame."""
+        return self._busy or self._answer is not None
 
     @property
     def localized(self) -> bool:
@@ -391,7 +499,10 @@ class Localizer:
         """The recent scans in the current base frame, and the base's
         orientation with roll and pitch from the IMU."""
         to_base = inverse(odo.pose)
-        clouds = [transform_points(to_base @ pose, pts) for pose, pts in self._recent]
+        recent = list(self._recent)
+        if self._spread is None:
+            recent = recent[-max(self.config.stack_frames, 1) :]
+        clouds = [transform_points(to_base @ pose, pts) for pose, pts, _ in recent]
         level = odo.pose.copy()
         level[:3, 3] = 0.0
         if len(clouds) <= 1:
@@ -690,6 +801,9 @@ class Localizer:
         if self.state != INITIALIZING:
             _logger.info("looking for the robot on the map (was %s)", self.state)
         self._miss_logged = -math.inf
+        self._best_miss = 0.0
+        self._best_bar = MATCH_RATIO
+        self._candidate = None
         self.state = INITIALIZING
         self.searches = 0
         self._search_at = -math.inf
@@ -734,6 +848,7 @@ class Localizer:
         job, pose = self._job, odo.pose.copy()
         self.searches += 1
         self._searched_from = pose
+        self._search_stamp = float(odo.stamp)
 
         def run() -> None:
             try:
@@ -786,12 +901,16 @@ class Localizer:
                 held * 100,
             )
         else:
+            self.finished += 1
             self._last_match = match.score
+            self._note_best(match.score, match.near_only)
             if not match.accepted:
                 cfg = self.config
                 wait = cfg.search_wait * 2 ** min(self.searches - 1, 10)
                 self._search_at = odo.stamp + min(wait, cfg.search_wait_max)
-                self._best_miss = max(self._best_miss, match.score)
+                if self._spread is not None:
+                    # Gathering: the next search waits for search_now.
+                    self._search_at = math.inf
                 loud = (
                     self.searches <= 5
                     or odo.stamp - self._miss_logged >= _MISS_LOG_EVERY
@@ -813,14 +932,24 @@ class Localizer:
                     self._miss_logged = odo.stamp
                 self._missed = True
                 return None
+            if self._confirm and not self._confirmed_by(match, at):
+                return None
             _logger.info(
                 "localized at %s (match %.0f%%) after %d searches",
                 where,
                 match.score * 100,
                 self.searches,
             )
-            self._best_miss = 0.0
-        self.t_map_odom = match.pose @ inverse(at)
+        return self._take(match.pose @ inverse(at), match.score, odo, moved=localized)
+
+    def _take(
+        self, t_map_odom: np.ndarray, score: float, odo: OdometryResult, moved: bool
+    ) -> Fix:
+        """The robot is found: track it from ``t_map_odom``."""
+        self._best_miss = 0.0
+        self._candidate = None
+        self._check_due = False
+        self.t_map_odom = t_map_odom
         self.state = OK
         self.searches = 0
         self._told = False
@@ -830,12 +959,100 @@ class Localizer:
             odo.stamp,
             self.t_map_odom @ odo.pose,
             OK,
-            match.score,
+            score,
             odo,
-            moved=localized,
+            moved=moved,
         )
         self.last = fix
         return fix
+
+    # -- checking a match from another spot ------------------------------
+
+    def _moved_since(self, cand: _Candidate, pose: np.ndarray) -> bool:
+        """Whether the base moved or turned enough since ``cand`` was found
+        to look at the map from another spot."""
+        moved = float(np.linalg.norm(pose[:2, 3] - cand.at[:2, 3]))
+        turned = abs(
+            math.remainder(pose2d(pose).yaw - pose2d(cand.at).yaw, 2 * math.pi)
+        )
+        return moved >= _CHECK_MOVE or turned >= _CHECK_TURN
+
+    def _confirmed_by(self, match: Match, at: np.ndarray) -> bool:
+        """While gathering with confirm: whether ``match`` (of scans whose
+        newest was taken at odometry pose ``at``) puts the robot where a
+        match found from another spot did. If not, it becomes the match to
+        check next."""
+        cand = self._candidate
+        if (
+            cand is not None
+            and cand.epoch == self._epoch
+            and self._moved_since(cand, at)
+            and _same_place(cand.t_map_odom @ at, match.pose, 0.3, 10.0)
+        ):
+            _logger.info(
+                "the match at %s held from another spot (%.0f%%, then %.0f%%)",
+                pose2d(match.pose),
+                cand.score * 100,
+                match.score * 100,
+            )
+            return True
+        _logger.info(
+            "a match of %.0f%% at %s: checking it from another spot",
+            match.score * 100,
+            pose2d(match.pose),
+        )
+        self._candidate = _Candidate(
+            match.pose @ inverse(at),
+            match.score,
+            at.copy(),
+            self._search_stamp,
+            self._epoch if self._epoch is not None else 0,
+        )
+        self._search_at = math.inf
+        return False
+
+    def _check_candidate(self, odo: OdometryResult) -> Fix | None:
+        """Check the match waiting from another spot: register the scans
+        taken since it was found, starting where it puts the robot now. The
+        fix when it holds at the usual bar."""
+        cand = self._candidate
+        assert cand is not None
+        since = [(p, pts) for p, pts, t in self._recent if t > cand.stamp]
+        if len(since) < _CHECK_SCANS or not self._moved_since(cand, odo.pose):
+            # Not from another spot yet: search_now searches as usual.
+            return None
+        self._check_due = False
+        to_base = inverse(odo.pose)
+        pts = np.concatenate([transform_points(to_base @ p, q) for p, q in since])
+        pts = voxel_downsample(pts, 0.05).astype(np.float64)
+        predicted = cand.t_map_odom @ odo.pose
+        far, near_only = self._past_clutter(pts)
+        score = 0.0
+        t = predicted
+        if len(far) >= 50:
+            t, score = self._refine(self._source(far), predicted, pts)
+        held = (
+            _same_place(t, predicted, 0.3, 10.0)
+            and Match(t, score, near_only=near_only).accepted
+        )
+        self._last_match = score
+        self._note_best(score, near_only)
+        if not held:
+            _logger.info(
+                "the match at %s didn't hold from another spot (%.0f%%)",
+                pose2d(predicted),
+                score * 100,
+            )
+            self._candidate = None
+            return None
+        _logger.info(
+            "localized at %s (match %.0f%%, then %.0f%% from another spot)",
+            pose2d(t),
+            cand.score * 100,
+            score * 100,
+        )
+        self.finished += 1
+        return self._take(t @ inverse(odo.pose), score, odo, moved=False)
 
     def _unfound(self, odo: OdometryResult) -> Fix:
         """A fix that says the robot isn't localized."""
@@ -851,7 +1068,7 @@ class Localizer:
         if self._busy or self.scans < cfg.init_frames:
             return self._unfound(odo)
         due = odo.stamp >= self._search_at
-        if not due and self._searched_from is not None:
+        if not due and self._searched_from is not None and self._spread is None:
             # Somewhere new: the last search's wait doesn't apply.
             moved = np.linalg.norm(odo.pose[:2, 3] - self._searched_from[:2, 3])
             due = moved > 1.0
@@ -889,6 +1106,15 @@ class Localizer:
                 # they were put together may be what is wrong. Not while
                 # gathering a view all around (see gather).
                 self._start_over()
+        if (
+            self._candidate is not None
+            and self._check_due
+            and not self.localized
+            and not self._busy
+        ):
+            found = self._check_candidate(odo)
+            if found is not None:
+                return found
         if self.state == INITIALIZING:
             return self._look(odo)
         predicted = self.t_map_odom @ odo.pose

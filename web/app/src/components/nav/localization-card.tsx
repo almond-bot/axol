@@ -27,12 +27,17 @@ export function LocalizationCard({ ctl }: { ctl: NavController }) {
           {view.text}
         </span>
       </div>
-      {view.looking && (
-        <p className="text-xs text-white/45">
-          Keep people and carts away from the robot. If this takes more than a minute, drive it to
-          another spot on the map.
-        </p>
-      )}
+      {view.looking &&
+        (view.detail ? (
+          <p className="text-xs text-white/60" data-testid="nav-localization-detail">
+            {view.detail}
+          </p>
+        ) : (
+          <p className="text-xs text-white/45">
+            Keep people and carts away from the robot. If this takes more than a minute, drive it to
+            another spot on the map.
+          </p>
+        ))}
     </div>
   )
 }

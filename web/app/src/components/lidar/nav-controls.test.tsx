@@ -297,6 +297,17 @@ describe("NavControls", () => {
     expect(container.textContent).not.toContain("Keep people and carts away")
   })
 
+  it("shows how far the robot got while it moves to find itself", async () => {
+    const moving =
+      "Still looking: moved 1 time, 0.5 m in all, best match 74%, needs 80%. " +
+      "Moving a little to see more."
+    await render(
+      nav({ localization: { state: "searching", match: null }, finding: true, message: moving })
+    )
+    expect(container.textContent).toContain(moving)
+    expect(container.textContent).not.toContain("Keep people and carts away")
+  })
+
   it("Esc drops the tool and the spot being placed", async () => {
     await render(nav())
     await click("Add waypoint")

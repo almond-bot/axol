@@ -80,14 +80,22 @@ export type Tone = "ok" | "wait" | "bad"
  * Where the robot is on the map, in plain words. `looking`: it isn't found, and
  * the robot keeps looking by itself.
  */
-export function localizationView(nav: NavStatus): { text: string; tone: Tone; looking: boolean } {
+export function localizationView(nav: NavStatus): {
+  text: string
+  tone: Tone
+  looking: boolean
+  detail: string | null
+} {
   const { state, match } = nav.localization
+  // While the robot moves to find itself, how far it got; after, why it stopped.
+  const detail =
+    nav.finding || nav.message.startsWith("Couldn't find the robot") ? nav.message || null : null
   if (state === "lost")
-    return { text: "Lost the robot on the map. Still looking…", tone: "bad", looking: true }
+    return { text: "Lost the robot on the map. Still looking…", tone: "bad", looking: true, detail }
   if (state === "searching")
-    return { text: "Finding the robot on the map…", tone: "wait", looking: true }
+    return { text: "Finding the robot on the map…", tone: "wait", looking: true, detail }
   const quality = match === null ? "" : `, ${Math.round(match * 100)}% match`
-  return { text: `On the map${quality}`, tone: "ok", looking: false }
+  return { text: `On the map${quality}`, tone: "ok", looking: false, detail: null }
 }
 
 /** The name of a route stop, for the operator. */

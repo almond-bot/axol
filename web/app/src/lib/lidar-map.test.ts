@@ -183,6 +183,7 @@ describe("lidar map", () => {
       blockedAt: null,
       waited: null,
       localization: { state: "ok", match: null },
+      finding: false,
       tour: null,
       finding: false,
     })

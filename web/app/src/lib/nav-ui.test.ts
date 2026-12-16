@@ -52,6 +52,7 @@ describe("nav-ui", () => {
       text: "On the map, 81% match",
       tone: "ok",
       looking: false,
+      detail: null,
     })
     expect(localizationView(nav({ localization: { state: "ok", match: null } })).text).toBe(
       "On the map"
@@ -61,6 +62,24 @@ describe("nav-ui", () => {
       looking: true,
       tone: "bad",
     })
+  })
+
+  it("says how far finding the robot got, and why it stopped", () => {
+    const moving =
+      "Still looking: moved 2 times, 0.8 m in all, best match 74%, needs 80%. " +
+      "Moving a little to see more."
+    expect(localizationView(nav({ finding: true, message: moving }))).toMatchObject({
+      looking: true,
+      detail: moving,
+    })
+    const gaveUp =
+      "Couldn't find the robot on the map: moved 4 times, 1.6 m in all, best match 74%, " +
+      "needs 80%. Drive the robot to a spot with walls in view, or press Find robot."
+    expect(localizationView(nav({ message: gaveUp })).detail).toBe(gaveUp)
+    expect(localizationView(nav({ message: "Finding the robot on the map..." })).detail).toBeNull()
+    expect(
+      localizationView(nav({ localization: { state: "ok", match: 0.9 }, message: gaveUp })).detail
+    ).toBeNull()
   })
 
   it("describes the drive in progress", () => {

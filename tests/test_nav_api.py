@@ -15,6 +15,8 @@ from almond_axol.nav.waypoints import NavWaypoints
 from almond_axol.serve import lidar_link, nav_api
 from almond_axol.serve.lidar_link import LidarHub
 from almond_axol.serve.nav_api import (
+    ARMS_MOVED,
+    ARMS_MOVING,
     MAX_TARGETS,
     NO_MAP,
     NO_SESSION,
@@ -502,6 +504,32 @@ def test_find_arms_the_drive_only_while_the_robot_is_off_the_map() -> None:
     on_map.nav.find = lambda: found.append(2)  # type: ignore[attr-defined]
     on_map.send({"type": "nav-find"})
     assert found == [1] and on_map.session.autopilot is None
+
+
+def test_finding_the_robot_keeps_off_while_the_arms_move() -> None:
+    nav = FakeNav("not localized", None)
+    found: list[int] = []
+    nav.find = lambda: found.append(1)  # type: ignore[attr-defined]
+    nav.finding = False  # type: ignore[attr-defined]
+    session = FakeSession()
+    moving = [True]
+    session.arms_moving = lambda: moving[0]  # type: ignore[attr-defined]
+    h = Harness(nav, session)
+    # It doesn't start while an arm move runs.
+    h.send({"type": "nav-find"})
+    assert h.errors() == [ARMS_MOVING]
+    assert found == [] and session.autopilot is None
+    moving[0] = False
+    h.send({"type": "nav-find"})
+    assert found == [1]
+    pilot = session.autopilot
+    nav.finding = True  # type: ignore[attr-defined]
+    nav.goals = [1]
+    assert pilot.base_command(0.0) == (0.1, 0.0, 0.0)
+    # An arm move starts: it stops at once.
+    moving[0] = True
+    assert pilot.base_command(0.1) is None
+    assert nav.cancelled == [ARMS_MOVED]
 
 
 def test_unknown_requests_get_an_error_but_leave_the_status() -> None:

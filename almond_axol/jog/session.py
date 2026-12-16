@@ -214,6 +214,10 @@ class JogSession:
     def set_autopilot(self, autopilot: BaseAutopilot) -> None:
         self.controller.set_autopilot(autopilot)
 
+    def arms_moving(self) -> bool:
+        """Whether a planned arm move is running."""
+        return self.controller.executing
+
     def clear_autopilot(self, autopilot: BaseAutopilot) -> None:
         self.controller.clear_autopilot(autopilot)
 
