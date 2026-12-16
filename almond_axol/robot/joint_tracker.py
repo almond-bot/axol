@@ -60,14 +60,16 @@ class _Trace:
 
 
 class JointTrackerShaper:
-    """Shape one arm's position targets with Joint Tracker in a back-to-back worker.
+    """Shape one arm's position targets with Joint Tracker in a worker.
 
-    With the default batch size of 1, the worker sends one compensated target per
-    cycle, whatever rate the caller submits at. After the first `submit`, each
-    cycle solves the newest unread target. With none new, it solves the last
-    target again, so the arm keeps getting commands. A cycle starts as soon as the
-    previous send returns, so the send rate is set by how fast Joint Tracker
-    solves. `sample_time_s` is only the fixed time step that Joint Tracker assumes
+    With the default batch size of 1, the worker solves and sends one compensated
+    target per new submit. It solves the newest unread target, so a caller that
+    submits faster than Joint Tracker solves skips the older ones. With no new
+    target, the worker waits for the next submit and sends nothing. The realtime
+    core carries the last target forward meanwhile, so the arm needs no repeats,
+    and the worker leaves the event loop and the CPU to the caller. Re-solving a
+    held target on every cycle used both up and delayed teleop's VR input.
+    `sample_time_s` is only the fixed time step that Joint Tracker assumes
     between commands.
 
     With a batch size N above 1, the worker waits for N targets, solves them in
@@ -292,24 +294,25 @@ class JointTrackerShaper:
             self._trace.close()
 
     async def _run(self) -> None:
-        """Run cycles back to back until cancelled or a step fails.
+        """Run one cycle per new target until cancelled or a step fails.
 
-        A cycle takes the newest unread target, or else repeats the held one. It
-        solves in a thread and sends the result. The next cycle starts as soon as
-        that send returns. Before the first submit and after `reset`, the worker
-        waits for the next submit. A failure resets the stream, is logged and kept
-        for the next submit, and the worker returns.
+        A cycle takes the newest unread target, solves it in a thread and sends
+        the result. With no unread target, the worker waits for the next submit.
+        A failure resets the stream, is logged and kept for the next submit, and
+        the worker returns.
         """
         loop = asyncio.get_running_loop()
         while True:
             # Take under reset()'s lock, so no reset() can split the take.
             with self._lock:
-                if self._latest is not None:
-                    self._hold, self._latest = self._latest, None
+                hold, self._latest = self._latest, None
+                if hold is not None:
+                    self._hold = hold
                 generation = self._generation
-                hold = self._hold
-            if hold is None:  # no target since the start or the last reset
-                self._wake.clear()  # drop a wake-up left by an earlier submit
+            if hold is None:  # nothing new since the last cycle, the start or a reset
+                # submit() runs on this loop, so none can land between the take
+                # and this clear: a wake-up set before the take is stale.
+                self._wake.clear()
                 await self._wake.wait()
                 continue
             try:

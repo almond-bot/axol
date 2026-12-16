@@ -84,8 +84,8 @@ Set the batch size when you start Axol. To change it, restart Axol. The batch si
 
 ## What to expect
 
-- With the default batch size of 1, Joint Tracker sends a command each time a solve finishes. With a larger batch size, it sends a group of commands each time a solve finishes. See [Batch size](#batch-size). The rate depends on the Host Computer. It can be faster or slower than your command source.
-- If your command source is slower, the arm holds its last command until Joint Tracker sends the next one.
+- With the default batch size of 1, Joint Tracker sends one command for each new command from your source, as soon as it is solved. If your source sends faster than the Host Computer can solve, Joint Tracker skips to the newest command. With a larger batch size, it sends a group of commands each time a solve finishes. See [Batch size](#batch-size).
+- Between commands, the arm holds its last command.
 - The arm holds its last command, even if the command source stops. This ends when you disable or disconnect the arm, or when another command takes control of it, such as gravity compensation.
 - The arm follows each command with a short delay.
 - Joint limits still apply to the compensated positions.

@@ -297,40 +297,40 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(solve_threads)
         self.assertNotIn(threading.get_ident(), solve_threads)
 
-    async def test_with_no_new_target_the_last_one_repeats_back_to_back(self) -> None:
-        """Re-solves the last target in back-to-back cycles until reset stops them."""
+    async def test_with_no_new_target_the_worker_waits(self) -> None:
+        """Solves each new target once, sends nothing between submits."""
         shaper = self.make_shaper(LONG_SAMPLE_TIME_S)
-        loop = asyncio.get_running_loop()
-        sent_at_s: list[float] = []
-        self.send_hook = lambda: sent_at_s.append(loop.time())
-        target = np.full(8, 0.5)
-        shaper.submit(target)
-        for _ in range(5):
-            await self.next_output()
-        # Five sends would take 20 s at this period. They take far less.
-        self.assertLess(sent_at_s[4] - sent_at_s[0], LONG_SAMPLE_TIME_S)
+        first = np.full(8, 0.5)
+        shaper.submit(first)
+        out = await self.next_output()
+        np.testing.assert_allclose(out[:7], first[:7] + COMPENSATION_RAD)
+        await asyncio.sleep(0.05)
+        self.assertTrue(self.outbox.empty())
         rows = self.tracker.streams[0].rows
-        self.assertGreaterEqual(len(rows), 5)
-        for row in rows:
-            np.testing.assert_array_equal(row, target[:7])
+        self.assertEqual(len(rows), 1)
+        # A new target is solved and sent right away, not on a sample period.
+        second = np.full(8, 0.6)
+        shaper.submit(second)
+        out = await self.next_output()
+        np.testing.assert_allclose(out[:7], second[:7] + COMPENSATION_RAD)
+        self.assertEqual(len(rows), 2)
         # After reset, the worker waits for a submit, so nothing more is sent.
-        while not self.outbox.empty():
-            self.outbox.get_nowait()
         shaper.reset()
         await asyncio.sleep(0.05)
         self.assertTrue(self.outbox.empty())
 
     async def test_other_tasks_run_between_back_to_back_cycles(self) -> None:
-        """Lets another task run between every two back-to-back cycles."""
+        """Lets another task run between every two cycles of a busy stream."""
         shaper = self.make_shaper(LONG_SAMPLE_TIME_S)
         ticks = 0
         ticks_at_send: list[int] = []
 
         async def tick() -> None:
-            """Count turns of the event loop, yielding after each one."""
+            """Submit a new target on every turn of the event loop, and count them."""
             nonlocal ticks
             while True:
                 ticks += 1
+                shaper.submit(np.full(8, 0.5 + ticks * 1e-6))
                 await asyncio.sleep(0)
 
         def record_send() -> None:
@@ -342,7 +342,6 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
 
         ticker = asyncio.create_task(tick())
         self.send_hook = record_send
-        shaper.submit(np.full(8, 0.5))
         for _ in range(10):
             await self.next_output()
         ticker.cancel()
