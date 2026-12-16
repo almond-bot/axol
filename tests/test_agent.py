@@ -310,7 +310,7 @@ def test_pick_lines_up_goes_in_closes_and_lifts() -> None:
     # The point picked is on the table itself (the overhead depth is one
     # flat plane): the fingers stop PICK_CLEAR_M above it. The parallel
     # fingers end 5 mm past the tip frame.
-    tip_in = -PICK_CLEAR_M + (PARALLEL.reach_m - 0.145)
+    tip_in = -PICK_CLEAR_M - (PARALLEL.reach_m - 0.145)
     assert np.allclose(
         zs, [0.2 + STANDOFF_M, 0.2 - tip_in, 0.2 - tip_in + LIFT_M], atol=2e-3
     )
@@ -390,7 +390,7 @@ def test_a_pick_at_a_pixel_runs_on_the_sim_robot_and_ends_over_the_spot() -> Non
         assert out["holding"] is False and out["jaws_stopped_cm"] < 0.2, out
         (tip, R), _ = planner.tips(session.current_q())
         in_scene = (np.linalg.inv(torso.torso_from_scene()) @ [*tip, 1.0])[:3]
-        tip_in = -PICK_CLEAR_M + (PARALLEL.reach_m - 0.145)
+        tip_in = -PICK_CLEAR_M - (PARALLEL.reach_m - 0.145)
         want = spot + (0.0, 0.0, LIFT_M - tip_in)
         assert np.linalg.norm(in_scene - want) < 0.02, (in_scene, want)
         # The fingers close along the tip's X: the line between the points,
@@ -1496,7 +1496,7 @@ def test_a_parcel_pick_puts_the_object_against_the_fixed_blade() -> None:
     # The parallel gripper: the object in the middle, the tip frame deeper
     # than the fingers by how far they end past it.
     assert np.allclose(parallel.grasp[0][:2], [0.5, 0.25], atol=1e-6)
-    tip_in = -PICK_CLEAR_M + (PARALLEL.reach_m - 0.145)
+    tip_in = -PICK_CLEAR_M - (PARALLEL.reach_m - 0.145)
     assert parallel.grasp[0][2] == pytest.approx(0.2 - tip_in, abs=2e-3)
 
     session.controller.gripper_joints = SimpleNamespace(
@@ -1513,7 +1513,7 @@ def test_a_parcel_pick_puts_the_object_against_the_fixed_blade() -> None:
     assert centre == pytest.approx(PARCEL.jaw_x_m["left"] - width / 2 - JAW_GAP_M)
     # Down: the plate and blade end 7 mm short of the tip frame, so it goes
     # that much deeper for the same finger depth.
-    tip_in = -PICK_CLEAR_M + (PARCEL.reach_m - 0.145)
+    tip_in = -PICK_CLEAR_M - (PARCEL.reach_m - 0.145)
     assert parcel.grasp[0][2] == pytest.approx(0.2 - tip_in, abs=2e-3)
     # The approach is straight above the grasp.
     assert np.allclose(parcel.approach[0][:2], parcel.grasp[0][:2])
@@ -2405,7 +2405,7 @@ def test_a_pick_goes_in_with_the_servo_watching_the_object() -> None:
     out = tools.pick("overhead", 299.5, 199.5, 339.5, 199.5)
     # Lined up and lifted by plans; the servo went in between.
     zs = [m[1][2] for m in session.moves]
-    tip_in = -PICK_CLEAR_M + (PARALLEL.reach_m - 0.145)
+    tip_in = -PICK_CLEAR_M - (PARALLEL.reach_m - 0.145)
     assert np.allclose(zs, [0.2 + STANDOFF_M, 0.2 - tip_in + LIFT_M], atol=2e-3)
     (run,) = servo.runs
     assert run["arm"] == "left" and run["camera"] == "overhead"

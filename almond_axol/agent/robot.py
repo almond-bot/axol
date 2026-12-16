@@ -2079,7 +2079,8 @@ class RobotTools:
         if surface is None:
             surface = self._surface(p, axis, width)
         fingers_in = float(min(surface - PICK_CLEAR_M, PICK_MAX_IN_M))
-        tip_in = fingers_in + (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
+        # The fingers end that much past the tip frame, so it stays higher.
+        tip_in = fingers_in - (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
         # Across: the object goes against a fixed jaw, or in the middle.
         centre = 0.0
         if shape.jaw_x_m is not None:
@@ -2317,7 +2318,7 @@ class RobotTools:
         tip, _ = self._tip(session, side)
         point = self._followed(list(grasp.point), to_scene, shift)
         tip_in = float((point - np.asarray(tip)) @ grasp.axis)
-        fingers_in = tip_in - (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
+        fingers_in = tip_in + (shape.reach_m - abs(GRIPPER_TIP_OFFSET[2]))
         if servoed is not None:
             moved = servoed.get("target_moved_cm")
             steps.append(
