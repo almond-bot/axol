@@ -310,6 +310,24 @@ class ProcedureTest(unittest.TestCase):
         }
         cls.rng = np.random.default_rng(3)
         cls.offset_recording = cls._recording(cls.offsets)
+        # Both arms sit turned on the shoulder bar (the way a common shoulder
+        # 1 error and a bent bar would), and each wrist camera's IMU says
+        # where up is.
+        cls.arm_mounts = {
+            names["left"][0]: Rotation.from_rotvec(
+                np.radians([2.6, -0.6, 0.9])
+            ).as_matrix(),
+            names["right"][0]: Rotation.from_rotvec(
+                np.radians([3.1, 0.4, 0.7])
+            ).as_matrix(),
+        }
+        cls.mount_offsets = {
+            k: v for k, v in cls.offsets.items() if k not in cls.arm_mounts
+        }
+        cls.rng = np.random.default_rng(3)
+        cls.mount_recording = cls._recording(
+            cls.mount_offsets, mounts=cls.arm_mounts, up=True
+        )
 
     def test_wrist_views_keep_shoulder_2_off_the_top(self) -> None:
         from almond_axol.camera_calibration.poses import MAX_SHOULDER_2_RAD
@@ -347,11 +365,14 @@ class ProcedureTest(unittest.TestCase):
         return Detection(np.nonzero(ok)[0], px[ok], markers=20)
 
     @classmethod
-    def _recording(cls, offsets=None):
+    def _recording(cls, offsets=None, mounts=None, up=False):
         """Views projected through the true mounts. With ``offsets``, the
-        arm's true joint angles are each reading plus its offset."""
+        arm's true joint angles are each reading plus its offset. With
+        ``mounts``, the arms sit turned on the shoulder bar. With ``up``,
+        each wrist view carries where its IMU says up is (root's z)."""
         from almond_axol.camera_calibration.poses import head_board_poses, wrist_poses
         from almond_axol.camera_calibration.recording import Frame, Recording
+        from almond_axol.camera_calibration.solve import fk_turned
 
         frames: dict[str, list] = {k: [] for k in cls.lenses}
         stamp = 0
@@ -389,12 +410,23 @@ class ProcedureTest(unittest.TestCase):
                         n: v + (offsets or {}).get(n, 0.0)
                         for n, v in pose.joints.items()
                     }
-                    camera = cls.tree.fk("root", f"{side}_w2", true) @ cls.truth[key]
+                    camera = (
+                        fk_turned(cls.tree, "root", f"{side}_w2", true, mounts)
+                        @ cls.truth[key]
+                    )
                     det = cls._detect(cls.lenses[key], camera, board)
                     if det is not None:
                         frames[key].append(
                             Frame(
-                                key, stamp, det, dict(pose.joints), "table", placement
+                                key,
+                                stamp,
+                                det,
+                                dict(pose.joints),
+                                "table",
+                                placement,
+                                camera[:3, :3].T @ np.array([0.0, 0.0, 1.0])
+                                if up
+                                else None,
                             )
                         )
             stamp += 1
@@ -524,6 +556,68 @@ class ProcedureTest(unittest.TestCase):
         _mounts, clean = fit(self.recording, self.board, self.tree, self.arm_joints)
         for name, value in clean.joint_offsets.items():
             self.assertLess(abs(np.degrees(value)), 0.01, name)
+
+    def test_the_imus_level_the_arms_mounts(self) -> None:
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        mounts, solution = fit(
+            self.mount_recording, self.board, self.tree, self.arm_joints
+        )
+        # Each arm's turn on the shoulder bar, shoulder 1's offset in it.
+        self.assertEqual(set(solution.arm_mounts), set(self.arm_mounts))
+        for name, true in self.arm_mounts.items():
+            off = Rotation.from_matrix(solution.arm_mounts[name] @ true.T).magnitude()
+            self.assertLess(np.degrees(off), 0.05, name)
+            self.assertNotIn(name, solution.joint_offsets)
+        self.assertEqual(len(solution.joint_offsets), 10)
+        for name, value in solution.joint_offsets.items():
+            self.assertAlmostEqual(
+                np.degrees(value),
+                np.degrees(self.mount_offsets.get(name, 0.0)),
+                delta=0.05,
+            )
+        # The head camera keeps its own place: it doesn't take the arms' tilt.
+        for key, true in self.truth.items():
+            mm, deg = change(true, mounts[key])
+            self.assertLess(mm, 0.5, key)
+            self.assertLess(deg, 0.05, key)
+
+    def test_without_a_level_the_head_camera_takes_the_arms_tilt(self) -> None:
+        import dataclasses
+
+        from almond_axol.camera_calibration.checks import change
+        from almond_axol.camera_calibration.procedure import fit
+
+        blind = dataclasses.replace(
+            self.mount_recording,
+            frames={
+                k: [dataclasses.replace(f, up=None) for f in v]
+                for k, v in self.mount_recording.frames.items()
+            },
+        )
+        mounts, solution = fit(blind, self.board, self.tree, self.arm_joints)
+        self.assertEqual(solution.arm_mounts, {})
+        self.assertIn(self.arm_joints["left"][0], solution.joint_offsets)
+        _mm, deg = change(self.truth["head"], mounts["head"])
+        self.assertGreater(deg, 2.0)
+
+    def test_the_checks_apply_the_arm_mounts(self) -> None:
+        from almond_axol.camera_calibration.checks import (
+            Rig,
+            camera_errors,
+            placements,
+        )
+
+        for arms, worst in ((self.arm_mounts, 0.05), ({}, 2.0)):
+            rig = Rig(self.tree, self.truth, self.stereo, self.mount_offsets, arms)
+            places = placements(rig, self.mount_recording, self.board)
+            errors = camera_errors(rig, self.mount_recording, self.board, places)
+            p95 = max(errors[k]["p95_px"] for k in ("left_wrist", "right_wrist"))
+            if arms:
+                self.assertLess(p95, worst)
+            else:
+                self.assertGreater(p95, worst)
 
     def test_shoulder_1_is_fitted_only_with_both_arms(self) -> None:
         from almond_axol.camera_calibration.procedure import offset_joints

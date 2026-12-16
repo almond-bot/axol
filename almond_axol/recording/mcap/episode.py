@@ -6,7 +6,8 @@
   and ``<camera>/camera_info``, both stamped with the exposure time;
 - 240 Hz joint ring rows -> ``/joint_states``, the arm joints on ``/tf``,
   and the measured end-effector poses, each with the calibration file's
-  joint offsets added (see :func:`.mounts.joint_offsets`);
+  joint offsets added (see :func:`.mounts.joint_offsets`) and its arm mounts
+  in the arms' first joints (:func:`.mounts.mounted_joints`);
 - 120 Hz tick ring rows -> ``/joint_command`` and the commanded end-effector
   poses, with the same offsets added so commands and states are in the same
   terms, and the headset input, and Jelly's odometry, wheels, lift and drive
@@ -27,7 +28,7 @@ from typing import Any
 import numpy as np
 
 from . import messages
-from .mounts import EpisodeFrames, joint_offsets, resolve
+from .mounts import EpisodeFrames, joint_offsets, mounted_joints, resolve
 from .odometry import XDriveOdometry
 from .rings import (
     JOINT_NAMES,
@@ -166,14 +167,19 @@ class EpisodeRecording:
             for s, side in enumerate(SIDES):
                 for i, name in enumerate(scene.arm_joints[side]):
                     self._offsets[s * _N + i] = self.joint_offsets.get(name, 0.0)
-        self._arm_tf = [scene.tree.joints[n] for n in scene.arm_tf_joints()]
+        # The arms' first joints with the calibration's arm mounts in their
+        # origins, so /tf and the end-effector poses match Teleop's model.
+        mounted = mounted_joints(scene, self.frames)
+        self._arm_tf = [
+            mounted.get(n, scene.tree.joints[n]) for n in scene.arm_tf_joints()
+        ]
         self._arm_tf_frames = [
             (self.frame(j.parent), self.frame(j.child)) for j in self._arm_tf
         ]
         self._ee_links = scene.ee_links()
         self._ee_base = scene.ee_base()
         self._ee_paths = {
-            side: scene.tree.path(self._ee_base, link)
+            side: [mounted.get(j.name, j) for j in scene.tree.path(self._ee_base, link)]
             for side, link in self._ee_links.items()
         }
         # /ee_pose and /ee_target are at the TCP (the SDK's tool point), not

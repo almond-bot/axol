@@ -28,6 +28,12 @@ origin with ``origin @ R(axis, offset)`` and leaves the joint itself alone:
 * joint values stay reported angles, so the rest pose, park to zero, the
   joint limits, the start-pose check and saved joint poses are unchanged.
 
+An arm mount (``arm_mounts``: how the whole arm sits turned on the shoulder
+bar, fitted with the wrist cameras' IMUs as the level) is a rotation after
+the arm's first joint's origin, so it goes into that origin the same way:
+``origin @ mount @ R(axis, offset)``. It holds that joint's offset, so the
+calibration fits no separate shoulder 1 offset with it.
+
 Each camera transform in the file is the child frame's pose in the parent
 frame. It becomes the child's own fixed joint, solved through the fixed chain
 between the two frames, exactly as the recorder does. Frames that belong to
@@ -317,12 +323,27 @@ def follower_edges(
     return moved
 
 
-def offset_origin(joint: UrdfJoint, offset: float) -> np.ndarray:
+def offset_origin(
+    joint: UrdfJoint, offset: float, mount: np.ndarray | None = None
+) -> np.ndarray:
     """``joint``'s origin with a zero ``offset`` (rad) baked in: the joint
-    then reads the reported angle and poses its child at the true one."""
+    then reads the reported angle and poses its child at the true one.
+    ``mount`` (3x3) turns the whole arm first: ``origin @ mount``."""
     out = joint.origin.copy()
-    out[:3, :3] = joint.origin[:3, :3] @ axis_angle_matrix(joint.axis, offset)
+    turn = np.eye(3) if mount is None else np.asarray(mount, np.float64)
+    out[:3, :3] = joint.origin[:3, :3] @ turn @ axis_angle_matrix(joint.axis, offset)
     return out
+
+
+def rotvec_deg(rotation: np.ndarray) -> list[float]:
+    """A rotation as its rotation vector, in degrees."""
+    r = np.asarray(rotation, np.float64)
+    angle = math.acos(max(-1.0, min(1.0, (float(np.trace(r)) - 1.0) / 2.0)))
+    if angle < 1e-12:
+        return [0.0, 0.0, 0.0]
+    axis = np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]])
+    axis /= 2.0 * math.sin(angle)
+    return [float(v) for v in np.degrees(axis * angle)]
 
 
 def _difference(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
@@ -411,7 +432,7 @@ class Skipped:
     """One part of the calibration that is not applied, and why."""
 
     part: str  # one of PARTS, or a frame name
-    code: str  # "rezeroed", "offset", "accuracy", "far", "no_frame", "frame"
+    code: str  # "rezeroed", "offset", "mount", "accuracy", "far", "no_frame", "frame"
     detail: str  # a sentence for the operator, without the part's name
 
 
@@ -431,6 +452,8 @@ class CalibratedModel:
     calibrated_at: str = ""
     joint_offsets: Mapping[str, float] = field(default_factory=dict)
     """Applied zero offsets (rad) by URDF joint name."""
+    arm_mounts: Mapping[str, np.ndarray] = field(default_factory=dict)
+    """Applied arm mount rotations (3x3) by the arm's first joint."""
     applied: tuple[str, ...] = ()
     """The :data:`PARTS` in use."""
     skipped: tuple[Skipped, ...] = ()
@@ -469,6 +492,10 @@ class CalibratedModel:
                 name: round(math.degrees(value), 3)
                 for name, value in sorted(self.joint_offsets.items())
             },
+            "arm_mounts_deg": {
+                name: [round(v, 3) for v in rotvec_deg(value)]
+                for name, value in sorted(self.arm_mounts.items())
+            },
             "not_applied": [
                 {"part": s.part, "code": s.code, "reason": s.detail}
                 for s in self.skipped
@@ -490,6 +517,12 @@ class CalibratedModel:
         line = f"Camera calibration {self.calibration_id} in use: {parts}."
         if offsets:
             line += f" Joint offsets: {offsets}."
+        mounts = ", ".join(
+            f"{name} turned {math.hypot(*rotvec_deg(value)):.2f} deg"
+            for name, value in sorted(self.arm_mounts.items())
+        )
+        if mounts:
+            line += f" Arm mounts: {mounts}."
         for item in self.skipped:
             line += f" Not applied, {_part_label(item.part)}: {item.detail}"
         return line
@@ -570,6 +603,10 @@ _CLAUSES = {
     ),
     "accuracy": ("failed the arm accuracy check", "failed the arm accuracy check"),
     "far": ("is too far from CAD", "are too far from CAD"),
+    "mount": (
+        "sits turned over 5 degrees on the shoulder bar",
+        "sit turned over 5 degrees on the shoulder bar",
+    ),
     "swapped": (
         "was swapped after the calibration",
         "were swapped after the calibration",
@@ -634,6 +671,20 @@ def _arm_problems(
                 "the cameras again.",
             )
             continue
+        turned = {
+            name: math.hypot(*rotvec_deg(rotation))
+            for name, rotation in calibration.arm_mounts.items()
+            if _side_of(name) == side
+        }
+        worst = max(turned.values(), default=0.0)
+        if worst > math.degrees(max_offset_rad):
+            out[side] = (
+                "mount",
+                f"the calibration has this arm turned {worst:.1f} degrees on the "
+                f"shoulder bar, more than {math.degrees(max_offset_rad):g}. Check "
+                "the arm's mounting bolts, then calibrate the cameras again.",
+            )
+            continue
         block = calibration.arm_accuracy_block.get("results")
         numbers = block.get(side) if isinstance(block, Mapping) else None
         if isinstance(numbers, Mapping):
@@ -682,6 +733,7 @@ class Selection:
     edges: dict[str, np.ndarray]
     applied: tuple[str, ...]
     skipped: tuple[Skipped, ...]
+    arm_mounts: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 def select(
@@ -702,7 +754,10 @@ def select(
     skipped: list[Skipped] = []
     arms = _arm_problems(calibration, zero, max_offset_rad)
     for side, (code, sentence) in arms.items():
-        has_offsets = any(_side_of(n) == side for n in calibration.joint_offsets)
+        has_offsets = any(
+            _side_of(n) == side
+            for n in (*calibration.joint_offsets, *calibration.arm_mounts)
+        )
         has_camera = any(_side_of(t.child) == side for t in calibration.transforms)
         if has_offsets:
             skipped.append(Skipped(f"{side}_joint_offsets", code, sentence))
@@ -721,6 +776,19 @@ def select(
             )
             continue
         offsets[name] = float(value)
+
+    mounts: dict[str, np.ndarray] = {}
+    for name, rotation in sorted(calibration.arm_mounts.items()):
+        side = _side_of(name)
+        if side in arms:
+            continue
+        joint = tree.joints.get(name)
+        if joint is None or joint.type not in ("revolute", "continuous"):
+            skipped.append(
+                Skipped(name, "no_frame", "this robot model has no such arm joint.")
+            )
+            continue
+        mounts[name] = np.asarray(rotation, np.float64)
 
     usable: list[FrameTransform] = []
     for entry in calibration.transforms:
@@ -776,13 +844,13 @@ def select(
     if any(_part_of(c) == HEAD_CAMERA for c in placed):
         applied.append(HEAD_CAMERA)
     for side in SIDES:
-        if any(_side_of(n) == side for n in offsets):
+        if any(_side_of(n) == side for n in (*offsets, *mounts)):
             applied.append(f"{side}_joint_offsets")
         if any(_part_of(c) == f"{side}_wrist_camera" for c in placed):
             applied.append(f"{side}_wrist_camera")
     order = {part: i for i, part in enumerate(PARTS)}
     applied.sort(key=lambda p: order.get(p, len(PARTS)))
-    return Selection(offsets, edges, tuple(applied), tuple(skipped))
+    return Selection(offsets, edges, tuple(applied), tuple(skipped), mounts)
 
 
 def calibrated_xml(
@@ -790,17 +858,22 @@ def calibrated_xml(
     joint_offsets: Mapping[str, float],
     edges: Mapping[str, np.ndarray],
     header: Mapping[str, Any] | None = None,
+    arm_mounts: Mapping[str, np.ndarray] | None = None,
 ) -> str:
-    """The nominal URDF text with ``joint_offsets`` (rad, by joint name) baked
-    into their joint origins and ``edges`` (fixed joint transforms, by child
-    link) in place of the nominal ones."""
+    """The nominal URDF text with ``joint_offsets`` (rad, by joint name) and
+    ``arm_mounts`` (3x3, by joint name) baked into their joint origins and
+    ``edges`` (fixed joint transforms, by child link) in place of the
+    nominal ones."""
     tree = UrdfTree(nominal_xml)
     origins: dict[str, np.ndarray] = {}
-    for name, offset in joint_offsets.items():
+    mounts = dict(arm_mounts or {})
+    for name in sorted(set(joint_offsets) | set(mounts)):
         joint = tree.joints.get(name)
         if joint is None:
             continue
-        origins[name] = offset_origin(joint, float(offset))
+        origins[name] = offset_origin(
+            joint, float(joint_offsets.get(name, 0.0)), mounts.get(name)
+        )
     for child, transform in edges.items():
         joint = tree.parent_joint.get(child)
         if joint is None:
@@ -923,7 +996,7 @@ def resolve(
     nominal_xml = nominal.read_text()
     tree = UrdfTree(nominal_xml)
     chosen = select(tree, calibration, zero=zero, camera_serials=camera_serials)
-    if not chosen.joint_offsets and not chosen.edges:
+    if not chosen.joint_offsets and not chosen.edges and not chosen.arm_mounts:
         return _nominal(
             nominal, REASON_NOTHING_APPLIES, skipped=chosen.skipped, **known
         )
@@ -934,8 +1007,11 @@ def resolve(
         "nominal_sha256": hashlib.sha256(nominal_xml.encode()).hexdigest(),
         "applied": list(chosen.applied),
         "joint_offsets_rad": dict(chosen.joint_offsets),
+        "arm_mounts": _mount_rows(chosen.arm_mounts),
     }
-    xml = calibrated_xml(nominal_xml, chosen.joint_offsets, chosen.edges, header)
+    xml = calibrated_xml(
+        nominal_xml, chosen.joint_offsets, chosen.edges, header, chosen.arm_mounts
+    )
     try:
         written = _write_model(nominal, xml, Path(cache_dir) if cache_dir else None)
     except OSError as exc:
@@ -950,6 +1026,7 @@ def resolve(
         nominal=nominal,
         path=written,
         joint_offsets=dict(chosen.joint_offsets),
+        arm_mounts=dict(chosen.arm_mounts),
         applied=chosen.applied,
         skipped=chosen.skipped,
         edges=dict(chosen.edges),
@@ -969,7 +1046,9 @@ def derived_urdf(base: Path | str, model_urdf: Path | str | None) -> Path:
         return base
     header = read_header(model_urdf)
     offsets = header.get("joint_offsets_rad")
-    if not isinstance(offsets, dict) or not offsets:
+    offsets = offsets if isinstance(offsets, dict) else {}
+    mounts = _mounts_from_rows(header.get("arm_mounts"))
+    if not offsets and not mounts:
         return base
     nominal_xml = base.read_text()
     tree = UrdfTree(nominal_xml)
@@ -978,8 +1057,10 @@ def derived_urdf(base: Path | str, model_urdf: Path | str | None) -> Path:
         for name, value in offsets.items()
         if str(name) in tree.joints
     }
-    if len(named) != len(offsets):
-        missing = sorted(set(map(str, offsets)) - set(named))
+    missing = sorted(
+        (set(map(str, offsets)) - set(named)) | (set(mounts) - set(tree.joints))
+    )
+    if missing:
         raise ValueError(f"{base.name} has no joint named {', '.join(missing)}")
     xml = calibrated_xml(
         nominal_xml,
@@ -989,10 +1070,35 @@ def derived_urdf(base: Path | str, model_urdf: Path | str | None) -> Path:
             "calibration_id": header.get("calibration_id", ""),
             "nominal": base.name,
             "joint_offsets_rad": named,
+            "arm_mounts": _mount_rows(mounts),
         },
+        mounts,
     )
     # Beside the session's model, so both live in one cache.
     return _write_model(base, xml, Path(model_urdf).parent.parent)
+
+
+def _mount_rows(mounts: Mapping[str, np.ndarray]) -> dict[str, list[float]]:
+    """Arm mounts for a model's header: 9 numbers (row-major) each."""
+    return {
+        name: [float(v) for v in np.asarray(r, np.float64).reshape(-1)]
+        for name, r in sorted(mounts.items())
+    }
+
+
+def _mounts_from_rows(value: Any) -> dict[str, np.ndarray]:
+    """:func:`_mount_rows` read back; anything malformed is left out."""
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, np.ndarray] = {}
+    for name, rows in value.items():
+        try:
+            r = np.asarray(rows, np.float64).reshape(3, 3)
+        except (TypeError, ValueError):
+            continue
+        if np.all(np.isfinite(r)):
+            out[str(name)] = r
+    return out
 
 
 # -- the session --------------------------------------------------------------

@@ -736,6 +736,112 @@ def test_the_recorder_places_frames_as_the_model_does(home: Path) -> None:
         )
 
 
+# -- arm mounts ---------------------------------------------------------------
+
+# How each arm sits turned on the shoulder bar (rotation vector, degrees, in
+# its first joint's frame): mostly the common forward turn the head camera's
+# floor showed, and a little each other way.
+ARM_MOUNTS = {
+    "left_s1_0": Rotation.from_rotvec(np.radians([1.6, -0.8, 1.4])).as_matrix(),
+    "right_s1_0": Rotation.from_rotvec(np.radians([4.2, -0.8, 1.5])).as_matrix(),
+}
+
+
+def _mount_doc(tree: UrdfTree, **overrides) -> dict:
+    from almond_axol.camera_calibration.procedure import arm_mount_entries
+
+    return _doc(tree, arm_mounts=arm_mount_entries(ARM_MOUNTS), **overrides)
+
+
+def test_arm_mounts_turn_the_whole_arm(home: Path) -> None:
+    from almond_axol.camera_calibration.solve import fk_turned
+
+    tree = UrdfTree.load(NANO)
+    write(_mount_doc(tree), home / "calibration.json")
+    model = _resolve(home)
+    assert model.in_use and set(model.applied) == set(calibrated.PARTS)
+    assert set(model.arm_mounts) == set(ARM_MOUNTS)
+    status = model.status()
+    np.testing.assert_allclose(
+        status["arm_mounts_deg"]["left_s1_0"], [1.6, -0.8, 1.4], atol=1e-3
+    )
+    assert "Arm mounts: left_s1_0 turned" in model.log_line()
+    live = UrdfTree.load(model.path)
+    truth = _truth(tree)
+    rng = np.random.default_rng(3)
+    worst = 0.0
+    for _ in range(20):
+        q = _random_q(rng)
+        true = _true_q(q)
+        for side in ("left", "right"):
+            for link in (f"{side}_s2", f"{side}_gripper", f"{side}_wrist_camera"):
+                want = fk_turned(tree, "root", link, true, ARM_MOUNTS)
+                worst = max(worst, float(np.abs(want - live.fk("root", link, q)).max()))
+            child = f"{side}_wrist_camera_optical"
+            want = (
+                fk_turned(tree, "root", f"{side}_w2", true, ARM_MOUNTS) @ truth[child]
+            )
+            worst = max(worst, float(np.abs(want - live.fk("root", child, q)).max()))
+        # The body and the head camera don't move.
+        np.testing.assert_allclose(
+            live.fk("root", "head_camera_left_optical", q),
+            truth["head_camera_left_optical"],
+            atol=1e-9,
+        )
+    assert worst < 1e-9
+    # The Mink solver's model takes them too.
+    from almond_axol.policy.mink_ik import PINNED_URDF
+
+    derived = calibrated.derived_urdf(PINNED_URDF, model.urdf)
+    pinned, turned = UrdfTree.load(PINNED_URDF), UrdfTree.load(derived)
+    q = _random_q(np.random.default_rng(4))
+    for side in ("left", "right"):
+        np.testing.assert_allclose(
+            turned.fk("root", f"{side}_w2", q),
+            fk_turned(pinned, "root", f"{side}_w2", _true_q(q), ARM_MOUNTS),
+            atol=1e-9,
+        )
+
+
+def test_an_arm_mount_over_the_limit_leaves_that_arm_out(home: Path) -> None:
+    from almond_axol.camera_calibration.procedure import arm_mount_entries
+
+    tree = UrdfTree.load(NANO)
+    mounts = dict(ARM_MOUNTS)
+    mounts["right_s1_0"] = Rotation.from_rotvec(np.radians([6.0, 0, 0])).as_matrix()
+    write(_doc(tree, arm_mounts=arm_mount_entries(mounts)), home / "calibration.json")
+    model = _resolve(home)
+    assert "right_joint_offsets" not in model.applied
+    assert "right_wrist_camera" not in model.applied
+    assert set(model.arm_mounts) == {"left_s1_0"}
+    assert {s.code for s in model.skipped} == {"mount"}
+    assert "shoulder bar" in model.message()
+
+
+def test_the_recorder_turns_the_arms_as_the_model_does(home: Path) -> None:
+    import tests.test_mcap_recording as recording
+    from almond_axol.camera_calibration.procedure import arm_mount_entries
+    from almond_axol.recording.mcap.mounts import episode_frames, mounted_joints
+
+    scene = recording._jelly_scene(home)  # noqa: SLF001
+    doc = recording._calibration_doc(  # noqa: SLF001
+        scene,
+        robot_serial=SERIAL,
+        joint_offsets_rad=dict(OFFSETS),
+        arm_mounts=arm_mount_entries(ARM_MOUNTS),
+    )
+    for entry in doc["transforms"]:
+        entry.pop("camera_serial", None)
+    write(doc, home / "calibration.json")
+    frames = episode_frames(scene, home / "calibration.json", SERIAL)
+    model = _resolve(home, urdf_path(AxolModel.MOBILE))
+    joints = mounted_joints(scene, frames)
+    assert set(joints) == set(ARM_MOUNTS)
+    live = UrdfTree.load(model.path)
+    for name, joint in joints.items():
+        np.testing.assert_allclose(joint.origin, live.joints[name].origin, atol=1e-9)
+
+
 # -- the session and its status -----------------------------------------------
 
 

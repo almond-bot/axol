@@ -24,7 +24,9 @@ Moving joints nothing measures are written once at zero, as before.
 The calibration file can also give arm joint offsets (``joint_offsets_rad``);
 :func:`joint_offsets` picks the ones an episode adds to every arm joint
 position it writes (``/joint_states``, the arms on ``/tf``, ``/ee_pose``,
-``/joint_command``, ``/ee_target``).
+``/joint_command``, ``/ee_target``), and arm mounts (``arm_mounts``), which
+:func:`mounted_joints` puts in the arms' first joints for ``/tf`` and the
+end-effector poses.
 """
 
 from __future__ import annotations
@@ -32,11 +34,17 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from ...camera_calibration.file import CameraCalibration, FrameTransform
-from ...kinematics.calibrated import measured_edge, mount_edges, read_calibration
+from ...kinematics.calibrated import (
+    measured_edge,
+    mount_edges,
+    offset_origin,
+    read_calibration,
+)
 from .scene import Scene, camera_frame_id
 
 _logger = logging.getLogger(__name__)
@@ -97,6 +105,23 @@ def joint_offsets(scene: Scene, frames: EpisodeFrames) -> dict[str, float]:
         for name, value in sorted(calibration.joint_offsets.items())
         if name in names and value != 0.0
     }
+
+
+def mounted_joints(scene: Scene, frames: EpisodeFrames) -> dict[str, Any]:
+    """The arms' first joints with the calibration file's arm mounts in their
+    origins, by joint name (see :mod:`almond_axol.kinematics.calibrated`).
+    Empty without a file in use, or one without arm mounts."""
+    calibration = frames.calibration
+    if calibration is None:
+        return {}
+    names = {name for joints in scene.arm_joints.values() for name in joints}
+    out: dict[str, Any] = {}
+    for name, rotation in sorted(calibration.arm_mounts.items()):
+        joint = scene.tree.joints.get(name)
+        if name not in names or joint is None:
+            continue
+        out[name] = replace(joint, origin=offset_origin(joint, 0.0, rotation))
+    return out
 
 
 def _measured_edge(

@@ -37,8 +37,13 @@ episodes record the result.
 ``joint_offsets_rad`` (optional) is a zero offset per arm joint, by its
 ``/joint_states`` name: corrected position = reported position + offset. The
 wrist camera mounts were fitted with them, so the recorder applies them to
-every joint position it writes, commanded as well as measured. Other keys (the board, the per-camera report)
-are informational.
+every joint position it writes, commanded as well as measured.
+``arm_mounts`` (optional) is how each arm really sits on the shoulder bar:
+a rotation by the arm's first joint name (``{"left_s1_0": {"rotation_xyzw":
+[...]}}``), applied after that joint's origin. Its shoulder 1 offset is part
+of it. A file with ``arm_mounts`` is version 2, so software that can't apply
+them doesn't use the file. Other keys (the board, the per-camera report) are
+informational.
 """
 
 from __future__ import annotations
@@ -56,7 +61,9 @@ from typing import Any
 import numpy as np
 
 FORMAT = "almond-camera-calibration"
-VERSION = 1
+VERSION = 2
+# The version a file without arm_mounts is written as (older software reads it).
+_PLAIN_VERSION = 1
 DEFAULT_PATH = Path.home() / ".almond" / "camera_calibration.json"
 # Where each run keeps its report, images and a copy of the file it wrote.
 REPORTS_DIR = Path.home() / ".almond" / "camera_calibration"
@@ -68,6 +75,8 @@ _UNIT_TOLERANCE = 1e-3
 VALID_DAYS = 0
 # A joint offset larger than this is a broken file, not a measurement (rad).
 MAX_JOINT_OFFSET_RAD = math.radians(10.0)
+# The same for an arm's mount rotation.
+MAX_ARM_MOUNT_RAD = math.radians(10.0)
 
 
 class CalibrationFileError(ValueError):
@@ -119,6 +128,9 @@ class CameraCalibration:
     arm_accuracy_block: Mapping[str, Any] = field(default_factory=dict)
     # Joint offsets (rad) by /joint_states name: corrected = reported + offset.
     joint_offsets: Mapping[str, float] = field(default_factory=dict)
+    # Each arm's rotation on the shoulder bar (3x3), by its first joint's
+    # name: that joint's origin becomes origin @ rotation.
+    arm_mounts: Mapping[str, np.ndarray] = field(default_factory=dict)
 
     def problem_for(
         self,
@@ -275,6 +287,7 @@ def parse(raw: bytes, path: Path) -> CameraCalibration:
         due_at=due_at,
         joint_zero=_joint_zero(doc.get("joint_zero")),
         joint_offsets=_joint_offsets(doc.get("joint_offsets_rad"), path),
+        arm_mounts=_arm_mounts(doc.get("arm_mounts"), path),
         **_intrinsics_validation(doc.get("intrinsics_validation")),
         **_block("arm_accuracy", doc.get("arm_accuracy")),
     )
@@ -303,6 +316,34 @@ def _joint_offsets(value: Any, path: Path) -> dict[str, float]:
                 f"{math.degrees(MAX_JOINT_OFFSET_RAD):.0f}"
             )
         out[str(name)] = number
+    return out
+
+
+def _arm_mounts(value: Any, path: Path) -> dict[str, np.ndarray]:
+    """``{joint: rotation 3x3}`` from a file's ``arm_mounts``."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise CalibrationFileError(f"{path.name}: arm_mounts is not an object")
+    out: dict[str, np.ndarray] = {}
+    for name, entry in value.items():
+        where = f"{path.name}: arm_mounts.{name}"
+        if not isinstance(entry, Mapping):
+            raise CalibrationFileError(f"{where} is not an object")
+        q = _vector(entry.get("rotation_xyzw"), 4, f"{where}.rotation_xyzw")
+        norm = math.sqrt(sum(v * v for v in q))
+        if abs(norm - 1.0) > _UNIT_TOLERANCE:
+            raise CalibrationFileError(
+                f"{where}.rotation_xyzw is not a unit quaternion"
+            )
+        rotation = quaternion_matrix(tuple(v / norm for v in q))  # type: ignore[arg-type]
+        angle = math.acos(max(-1.0, min(1.0, (float(np.trace(rotation)) - 1.0) / 2.0)))
+        if angle > MAX_ARM_MOUNT_RAD:
+            raise CalibrationFileError(
+                f"{where} turns the arm {math.degrees(angle):.1f} degrees, more than "
+                f"{math.degrees(MAX_ARM_MOUNT_RAD):.0f}"
+            )
+        out[str(name)] = rotation
     return out
 
 
@@ -388,7 +429,7 @@ def document(
         due_at = due_after(calibrated_at)
     return {
         "format": FORMAT,
-        "version": VERSION,
+        "version": VERSION if extra.get("arm_mounts") else _PLAIN_VERSION,
         "robot_serial": robot_serial,
         "calibration_id": calibration_id,
         "calibrated_at": calibrated_at,

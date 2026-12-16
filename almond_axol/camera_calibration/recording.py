@@ -11,7 +11,8 @@ clock. The recording's ``episode`` metadata lists its **phases** (JSON in
 
 This module finds the moments each camera held still relative to the board,
 decodes those frames, finds the board, and returns one :class:`Frame` per
-usable moment with the joint readings at its exposure time. Frames are
+usable moment with the joint readings at its exposure time, and where its
+camera's IMU says up is (``Frame.up``) when the camera held still. Frames are
 never dropped for their error; only the usable-frame rule (markers and
 corners) and stillness decide.
 
@@ -53,6 +54,17 @@ _SPEED_SPAN_S = 0.04
 _STILL_S = 0.25
 # A held board moves less than this between frames (px, median corner).
 _HELD_PX = 0.6
+# Each camera's IMU topic, for the up direction at a still moment.
+IMUS = {
+    "head_left": "/head/imu",
+    "left_wrist": "/wrist/left/imu",
+    "right_wrist": "/wrist/right/imu",
+}
+# Up is the mean acceleration over this long either side of the frame (s),
+# when the IMU turned slower than _UP_STILL_RAD_S all that time.
+_UP_SPAN_S = 0.15
+_UP_STILL_RAD_S = 0.05
+_UP_MIN_SAMPLES = 5
 # A table view is the frame this long before the arm moves on (s), or the
 # middle of a shorter still span: the arm has settled longest by then.
 _PICK_BEFORE_END_S = 0.15
@@ -77,6 +89,9 @@ class Frame:
     joints: dict[str, float]
     phase: str
     placement: int = 0
+    # Up (unit, against gravity) in the camera's optical frame, from its IMU;
+    # None when the camera has none or it wasn't still.
+    up: np.ndarray | None = None
 
 
 @dataclass
@@ -254,8 +269,15 @@ def read(
     names: list[str] = []
     frame_times: dict[str, list[int]] = defaultdict(list)
     stereo = None
+    imu_camera = {topic: key for key, topic in IMUS.items()}
+    imu_samples: dict[str, list[tuple[int, float, float, float, float]]] = defaultdict(
+        list
+    )
+    imu_frames: dict[str, str] = {}
+    statics: dict[str, tuple[str, np.ndarray]] = {}
     for topic, message, decoder in _messages(
-        path, [*topic_camera, *info_camera, "/joint_states", "/tf_static"]
+        path,
+        [*topic_camera, *info_camera, "/joint_states", "/tf_static", *imu_camera],
     ):
         if topic in topic_camera:
             frame_times[topic_camera[topic]].append(message.log_time)
@@ -267,8 +289,19 @@ def read(
                 names = list(msg.name)
             joint_t.append(message.log_time)
             joint_q.append(list(msg.position))
-        elif topic == "/tf_static" and stereo is None:
-            stereo = _stereo(decoder(message.data))
+        elif topic == "/tf_static":
+            msg = decoder(message.data)
+            if stereo is None:
+                stereo = _stereo(msg)
+            statics.update(_rotations(msg))
+        elif topic in imu_camera:
+            msg = decoder(message.data)
+            key = imu_camera[topic]
+            imu_frames.setdefault(key, str(msg.header.frame_id))
+            a, g = msg.linear_acceleration, msg.angular_velocity
+            imu_samples[key].append(
+                (message.log_time, a.x, a.y, a.z, math.hypot(g.x, g.y, g.z))
+            )
     episode = metadata.get("episode", {})
     phases = [Phase(**p) for p in json.loads(episode.get("calibration_phases", "[]"))]
     lenses: dict[str, Lens] = {}
@@ -301,6 +334,16 @@ def read(
     stamps = {
         key: np.asarray(values, dtype=np.int64) for key, values in frame_times.items()
     }
+
+    optical = {key: str(info.header.frame_id) for key, info in infos.items()}
+    ups = {
+        key: _UpFinder(samples, statics, imu_frames.get(key, ""), optical.get(key, ""))
+        for key, samples in imu_samples.items()
+    }
+
+    def up_at(key: str, stamp: int) -> np.ndarray | None:
+        finder = ups.get(key)
+        return finder.at(stamp) if finder is not None else None
 
     def joints_at(stamp: int) -> dict[str, float]:
         i = int(np.clip(np.searchsorted(times, stamp), 1, len(times) - 1))
@@ -418,9 +461,11 @@ def read(
             kind, placement = picked[i]
             detection = decoded[key].get(i)
             stamp = int(stamps[key][i])
-            still_corners[key].append(
-                _corner_record(key, stamp, detection, kind, placement)
-            )
+            up = up_at(key, stamp)
+            record = _corner_record(key, stamp, detection, kind, placement)
+            if up is not None:
+                record["up"] = [round(float(v), 6) for v in up]
+            still_corners[key].append(record)
             joints = joints_at(stamp)
             # A view without a finite reading of every joint can't be placed
             # through the arm: leave it out rather than carry NaNs into the
@@ -433,7 +478,7 @@ def read(
                 swaying += 1
                 continue
             still_frames[key].append(
-                Frame(key, stamp, detection, joints, kind, placement)
+                Frame(key, stamp, detection, joints, kind, placement, up)
             )
         if swaying and progress is not None:
             progress(
@@ -485,6 +530,57 @@ def read(
         if progress is not None:
             progress(f"{path.name}: {key}: {len(frames)} usable views")
     return out
+
+
+def _rotations(msg: Any) -> dict[str, tuple[str, np.ndarray]]:
+    """``{child: (parent, rotation 3x3)}`` of a ``/tf_static`` message."""
+    from .file import quaternion_matrix
+
+    out: dict[str, tuple[str, np.ndarray]] = {}
+    for t in msg.transforms:
+        r = t.transform.rotation
+        out[str(t.child_frame_id)] = (
+            str(t.header.frame_id),
+            quaternion_matrix((r.x, r.y, r.z, r.w)),
+        )
+    return out
+
+
+class _UpFinder:
+    """Where one camera's IMU says up is, in the camera's optical frame."""
+
+    def __init__(
+        self,
+        samples: list[tuple[int, float, float, float, float]],
+        statics: Mapping[str, tuple[str, np.ndarray]],
+        imu_frame: str,
+        optical: str,
+    ) -> None:
+        data = np.asarray(samples, dtype=np.float64).reshape(-1, 5)
+        order = np.argsort(data[:, 0], kind="stable")
+        self.t = np.asarray([samples[i][0] for i in order], dtype=np.int64)
+        self.acc = data[order, 1:4]
+        self.turn = data[order, 4]
+        # The IMU's frame in the optical frame (its own frame when the two
+        # are one), else None: without it up can't be put in the camera.
+        self.rotation: np.ndarray | None = None
+        if imu_frame and imu_frame == optical:
+            self.rotation = np.eye(3)
+        elif imu_frame in statics and statics[imu_frame][0] == optical:
+            self.rotation = statics[imu_frame][1]
+
+    def at(self, stamp: int) -> np.ndarray | None:
+        if self.rotation is None or not len(self.t):
+            return None
+        half = int(_UP_SPAN_S * 1e9)
+        lo, hi = np.searchsorted(self.t, [stamp - half, stamp + half])
+        if hi - lo < _UP_MIN_SAMPLES or float(self.turn[lo:hi].max()) > _UP_STILL_RAD_S:
+            return None
+        mean = self.acc[lo:hi].mean(axis=0)
+        norm = float(np.linalg.norm(mean))
+        if not math.isfinite(norm) or norm < 1.0:
+            return None
+        return self.rotation @ (mean / norm)
 
 
 def _stereo(msg: Any) -> np.ndarray | None:

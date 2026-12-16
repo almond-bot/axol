@@ -275,6 +275,52 @@ class FileTest(unittest.TestCase):
                 )
             self.assertIn(message, str(ctx.exception))
 
+    def test_arm_mounts(self) -> None:
+        from unittest.mock import patch
+
+        from almond_axol.camera_calibration.procedure import arm_mount_entries
+
+        turn = Rotation.from_rotvec(np.radians([2.5, -0.5, 1.0])).as_matrix()
+        doc = self._doc(arm_mounts=arm_mount_entries({"left_s1_0": turn}))
+        doc["version"] = 2
+        loaded = calfile.parse(json.dumps(doc).encode(), Path("x.json"))
+        np.testing.assert_allclose(loaded.arm_mounts["left_s1_0"], turn, atol=1e-9)
+        # A file with arm mounts is version 2, one without stays version 1.
+        plain = calfile.document(
+            robot_serial="S",
+            calibration_id="c",
+            calibrated_at="2026-12-01T00:00:00Z",
+            status="pass",
+            transforms=doc["transforms"],
+        )
+        self.assertEqual(plain["version"], 1)
+        mounted = calfile.document(
+            robot_serial="S",
+            calibration_id="c",
+            calibrated_at="2026-12-01T00:00:00Z",
+            status="pass",
+            transforms=doc["transforms"],
+            arm_mounts=arm_mount_entries({"left_s1_0": turn}),
+        )
+        self.assertEqual(mounted["version"], 2)
+        # Software that reads version 1 only doesn't use a version 2 file.
+        with (
+            patch.object(calfile, "VERSION", 1),
+            self.assertRaises(calfile.CalibrationFileError),
+        ):
+            calfile.parse(json.dumps(mounted).encode(), Path("x.json"))
+        far = Rotation.from_rotvec(np.radians([12.0, 0, 0])).as_matrix()
+        for bad in (
+            {"left_s1_0": {"rotation_xyzw": [0, 0, 0, 2]}},
+            {"left_s1_0": {"rotation_xyzw": [1, 2]}},
+            arm_mount_entries({"left_s1_0": far}),
+            [1, 2],
+        ):
+            with self.assertRaises(calfile.CalibrationFileError):
+                calfile.parse(
+                    json.dumps(self._doc(arm_mounts=bad)).encode(), Path("x.json")
+                )
+
     def test_failed_calibration_is_not_used(self) -> None:
         loaded = calfile.parse(
             json.dumps(self._doc(status="fail")).encode(), Path("x.json")

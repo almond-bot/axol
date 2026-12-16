@@ -205,12 +205,15 @@ class Rig:
         mounts: Mapping[str, np.ndarray],
         stereo: np.ndarray,
         offsets: Mapping[str, float] | None = None,
+        arm_mounts: Mapping[str, np.ndarray] | None = None,
     ) -> None:
         self.tree = tree
         self.mounts = dict(mounts)  # head, left_wrist, right_wrist (camera in mount)
         self.stereo = stereo
         # Joint offsets (rad): corrected position = reading + offset.
         self.offsets = dict(offsets or {})
+        # Each arm's rotation on the shoulder bar, by its first joint.
+        self.arm_mounts = dict(arm_mounts or {})
 
     def camera(self, key: str, joints: Mapping[str, float]) -> np.ndarray:
         if key == "head_left":
@@ -220,7 +223,12 @@ class Rig:
         side = key.split("_", 1)[0]
         if self.offsets:
             joints = {n: v + self.offsets.get(n, 0.0) for n, v in joints.items()}
-        return self.tree.fk("root", f"{side}_w2", joints) @ self.mounts[key]
+        from .solve import fk_turned
+
+        return (
+            fk_turned(self.tree, "root", f"{side}_w2", joints, self.arm_mounts)
+            @ self.mounts[key]
+        )
 
 
 def placements(
@@ -623,6 +631,8 @@ def judge(
     offsets_b: Mapping[str, float] | None = None,
     joint_labels: Mapping[str, tuple[str, str]] | None = None,
     stereo: Mapping[str, np.ndarray | None] | None = None,
+    arm_mounts_a: Mapping[str, np.ndarray] | None = None,
+    arm_mounts_b: Mapping[str, np.ndarray] | None = None,
 ) -> Outcome:
     """Every check on Recording B. ``stereo`` holds the head eye-to-eye
     transform: ``factory``, and ``A`` and ``B`` from :func:`fit_stereo`
@@ -851,7 +861,29 @@ def judge(
             f"<= {L.max_joint_offset_deg} deg",
             abs(deg) <= L.max_joint_offset_deg,
         )
+    for name, rotation in (arm_mounts_a or {}).items():
+        side, _label = labels.get(name, ("", name))
+        deg = _turn_deg(rotation)
+        alone = (arm_mounts_b or {}).get(name)
+        text = f"turned {deg:.2f} deg" + (
+            f", {_turn_deg(alone):.2f} deg from B alone" if alone is not None else ""
+        )
+        out.add(
+            "arm mount",
+            f"{side} arm" if side else "arm",
+            text,
+            f"<= {L.max_joint_offset_deg} deg",
+            deg <= L.max_joint_offset_deg,
+        )
     return out
+
+
+def _turn_deg(rotation: np.ndarray) -> float:
+    """How far a rotation turns (degrees)."""
+    r = np.asarray(rotation, np.float64)
+    return math.degrees(
+        math.acos(max(-1.0, min(1.0, (float(np.trace(r)) - 1.0) / 2.0)))
+    )
 
 
 def _num(x: Any) -> float:

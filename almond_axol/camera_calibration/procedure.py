@@ -91,6 +91,11 @@ OFFSET_JOINTS = (1, 2, 3, 4, 5)
 # stops the arms were 2.5 degrees apart, and fitting it took their error on
 # Recording B from 17 and 12 mm to 6.4 mm each.
 _SHOULDER_1 = 0
+# With both wrist cameras' IMUs, each arm's whole turn on the shoulder bar is
+# fitted instead of shoulder 1's shared offset (it holds that offset, and the
+# two other ways the arm can sit turned), with the IMUs as the level: see
+# solve.py. A wrist camera needs this many views with an IMU reading.
+_MIN_LEVEL_VIEWS = 8
 # Head camera views of each board placement the fit uses. The board lies
 # still, but one view's noise (and the body's sway as an arm reaches) moves
 # the head camera by a centimetre, since it trades sideways shift against
@@ -180,11 +185,18 @@ def joint_labels(
 
 
 def offset_joints(
-    arm_joints: Mapping[str, Sequence[str]], sides: Sequence[str]
+    arm_joints: Mapping[str, Sequence[str]],
+    sides: Sequence[str],
+    mounted: bool = False,
 ) -> tuple[str, ...]:
-    """The joints of ``sides`` whose zero offset is fitted."""
+    """The joints of ``sides`` whose zero offset is fitted (``mounted``: the
+    arms' mount rotations are fitted, and hold shoulder 1's)."""
     arms = [side for side in sides if side in arm_joints]
-    joints = (_SHOULDER_1, *OFFSET_JOINTS) if len(arms) > 1 else OFFSET_JOINTS
+    joints = (
+        (_SHOULDER_1, *OFFSET_JOINTS)
+        if len(arms) > 1 and not mounted
+        else OFFSET_JOINTS
+    )
     return tuple(
         arm_joints[side][i]
         for side in arms
@@ -240,9 +252,20 @@ def fit(
     joints = None
     if arm_joints:
         sides = [s for s in ("left", "right") if f"{s}_wrist" in specs]
-        names = offset_joints(arm_joints, sides)
+        leveled = len(sides) == 2 and all(
+            sum(
+                1
+                for f in recording.frames.get(f"{s}_wrist", [])
+                if f.phase == "table" and f.up is not None
+            )
+            >= _MIN_LEVEL_VIEWS
+            for s in sides
+        )
+        names = offset_joints(arm_joints, sides, mounted=leveled)
         pair = tuple(arm_joints[s][_SHOULDER_1] for s in sides)
-        if names and len(pair) == 2 and all(n in names for n in pair):
+        if leveled:
+            joints = JointFit(tree, names, mounts=pair, level=True)
+        elif names and len(pair) == 2 and all(n in names for n in pair):
             joints = JointFit(
                 tree, names, shared=pair, shared_sign=_shoulder_1_sign(tree, pair)
             )
@@ -261,7 +284,14 @@ def fit(
         for frame in table:
             pose = tree.fk("root", mount, frame.joints)
             views.append(
-                View(key, frame.placement, pose, frame.detection, joints=frame.joints)
+                View(
+                    key,
+                    frame.placement,
+                    pose,
+                    frame.detection,
+                    joints=frame.joints,
+                    up=frame.up,
+                )
             )
     loose = Limits(
         min_wrist_views=1,
@@ -340,6 +370,7 @@ def run(
     progress("Fitting Recording A")
     mounts_a, solution_a = fit(rec_a, board, tree, arm_joints)
     offsets_a = dict(solution_a.joint_offsets)
+    arms_a = dict(solution_a.arm_mounts)
     locked = {
         "calibration_id": calibration_id,
         "locked_at": utc_text(datetime.now(UTC)),
@@ -350,6 +381,7 @@ def run(
             for key, value in mounts_a.items()
         },
         "joint_offsets_rad": offsets_a,
+        "arm_mounts": arm_mount_entries(arms_a),
         "intrinsics": rec_a.intrinsics,
         "stereo": None if rec_a.stereo is None else rec_a.stereo.tolist(),
     }
@@ -359,7 +391,7 @@ def run(
     progress("Reading Recording B")
     rec_b = read(path_b, board, arm_joints=dict(arm_joints), progress=progress)
     stereo = rec_a.stereo if rec_a.stereo is not None else np.eye(4)
-    rig = Rig(tree, mounts_a, stereo, offsets_a)
+    rig = Rig(tree, mounts_a, stereo, offsets_a, arms_a)
     places = placements(rig, rec_b, board)
     errors_b = camera_errors(rig, rec_b, board, places)
     counts_a = view_counts(rec_a, board)
@@ -379,6 +411,7 @@ def run(
     progress("Fitting Recording B on its own, for the repeatability check")
     mounts_b, solution_b = fit(rec_b, board, tree, arm_joints)
     offsets_b = dict(solution_b.joint_offsets)
+    arms_b = dict(solution_b.arm_mounts)
     cad = {key: tree.fk(_MOUNTS[key], _FRAMES[key], {}) for key in _FRAMES}
     cameras = [
         c
@@ -400,6 +433,8 @@ def run(
         offsets_b=offsets_b,
         joint_labels=joint_labels(arm_joints),
         stereo=stereo_fits,
+        arm_mounts_a=arms_a,
+        arm_mounts_b=arms_b,
     )
     progress("Checking the factory intrinsics on Recording B")
     lens_b = lens_errors(rec_b, board)
@@ -460,6 +495,7 @@ def run(
         package=str(folder),
         joint_zero=zero,
         joint_offsets_rad=offsets_a,
+        **({"arm_mounts": arm_mount_entries(arms_a)} if arms_a else {}),
         intrinsics_validation=validation,
         arm_accuracy=accuracy,
     )
@@ -561,6 +597,15 @@ def run(
             "fitted": offsets_a,
             "recording_b_alone": offsets_b,
         },
+        "arm_mounts": {
+            "convention": (
+                "each arm's rotation on the shoulder bar, applied after its first "
+                "joint's origin (origin @ rotation), by that joint's name; "
+                "leveled on the wrist cameras' IMUs"
+            ),
+            "fitted": arm_mount_entries(arms_a),
+            "recording_b_alone": arm_mount_entries(arms_b),
+        },
         "recordings": {
             "A": {
                 "file": stored_a.name,
@@ -598,6 +643,15 @@ def run(
                 )
                 for key in mounts_a
                 if key in mounts_b
+            },
+            "arm_mounts_deg": {
+                name: {
+                    "A": [float(v) for v in np.degrees(_rotvec(value))],
+                    "B": [float(v) for v in np.degrees(_rotvec(arms_b[name]))]
+                    if name in arms_b
+                    else None,
+                }
+                for name, value in arms_a.items()
             },
             "joint_offsets_deg": {
                 name: {
@@ -646,6 +700,22 @@ def run(
         accuracy,
         replaced,
     )
+
+
+def _rotvec(rotation: np.ndarray) -> np.ndarray:
+    from scipy.spatial.transform import Rotation
+
+    return Rotation.from_matrix(np.asarray(rotation)).as_rotvec()
+
+
+def arm_mount_entries(arms: Mapping[str, np.ndarray]) -> dict[str, dict[str, Any]]:
+    """The calibration file's ``arm_mounts``: ``{joint: {"rotation_xyzw"}}``."""
+    from ..recording.mcap.urdf_tree import quaternion_xyzw
+
+    return {
+        name: {"rotation_xyzw": [float(v) for v in quaternion_xyzw(np.asarray(r))]}
+        for name, r in sorted(arms.items())
+    }
 
 
 def _saved_pass(path: Path, robot_serial: str) -> str | None:
