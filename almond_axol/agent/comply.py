@@ -159,7 +159,9 @@ BACK_TIME_S = 30.0
 # Taking back the push at the end: for at most this long (s), sent at most this
 # far past where it is (m).
 RELAX_S = 0.8
-RELAX_M = 0.003
+RELAX_M = 0.002
+RELAX_N = 1.5
+RELAX_STEP_M = 0.0003
 
 # Joint stiffness when the session doesn't say (Nm/rad), shoulder to wrist.
 JOINT_KP = np.array([250.0, 250.0, 180.0, 130.0, 180.0, 130.0, 130.0])
@@ -796,6 +798,7 @@ class Comply:
         self._peak = 0.0
         self._side = 0.0
         self._touching = False
+        self._dragged = 0.0
         self._settled = motion.gripped or self._going_on
         """Whether the baseline is from moving: good for a light touch."""
         self._touched_at: float | None = None
@@ -1250,8 +1253,14 @@ class Comply:
                 ):
                     return "gives_way", ""
             elif kind == "free":
-                low = FREE_SHARE * min(touch, 0.8 * self.force)
-                if self._touching and self._lasting("free", push < low, now, FREE_S):
+                # Steady drag counts as pushing back before a touch is sure.
+                drag = max(sure, least, 2.0 * sd)
+                if self._lasting("dragged", push >= drag, now, 0.15):
+                    self._dragged = max(self._dragged, push)
+                low = FREE_SHARE * min(self._dragged, touch)
+                if self._dragged > 0.0 and self._lasting(
+                    "free", push < low, now, FREE_S
+                ):
                     return "free", ""
             elif kind == "stuck":
                 span = self._went[-1][0] - self._went[0][0]
@@ -1417,29 +1426,41 @@ class Comply:
             self.arm.release()
 
     def _relax(self) -> None:
-        """Take back the push: bring where the gripper is sent to where it
-        is, and a little further back while the joints' friction still holds
-        it against the thing."""
+        """Take back the push: along the way it pushed, bring where the
+        gripper is sent to where it is now, and a little further back while the
+        joints' friction still holds it against the thing. Across it, it is
+        held as before: it never runs from a push."""
+        if self._q is None:
+            return
         began = self._clock()
         sag = np.zeros(3) if self.sag is None else self.sag
-        start = self._point(self._q)[0] if self._q is not None else None
+        here, R, _ = self._point(self._q)
+        p, sent, _ = self._point(self.arm.command())
+        away = np.zeros(3)
+        axes = []
+        if self.motion.press is not None:
+            axes.append(_unit(self.motion.press.axis))
+        if not self._turns:
+            axes.append(self.motion.path.tangent(self._now[0]))
+            R = sent
+        for a in axes:
+            p = p - a * float((p - (here - sag)) @ a)
+        if self.motion.gripped or self.motion.soft:
+            axes = []  # held by the thing, or inside it: no further back
         while self._clock() - began < RELAX_S and not self.stopped():
-            now = self._tick_start()
-            q, fresh = self._read(now)
-            if not fresh or q is None or start is None:
-                break
-            p, R, _ = self._point(q)
-            push = np.zeros(3)
+            self._tick_start()
+            _, fresh = self._read(self._tick_at)
             reading = self.wrench.reading
-            if reading is not None and not self._turns and not self.motion.gripped:
-                # Away from what pushes, for as long as it does.
-                size = float(np.linalg.norm(reading.force))
-                if size > DEAD_N:
-                    push = reading.force / size * min(RELAX_M, 0.0005 * size)
-            if float(np.linalg.norm(p - start)) > 2.0 * RELAX_M:
-                push = np.zeros(3)
-            behind = self._drive((p + push - sag, R), np.zeros(6))
-            if behind < 0.001 and not push.any():
+            if not fresh or reading is None:
+                break
+            pushing = False
+            for a in axes:
+                f = float(reading.force @ a)  # negative: it is pushed back
+                if f < -RELAX_N and float(away @ a) > -RELAX_M:
+                    away = away - a * RELAX_STEP_M
+                    pushing = True
+            behind = self._drive((p + away, R), np.zeros(6))
+            if behind < 0.001 and not pushing:
                 break
             self._tick_end()
 
