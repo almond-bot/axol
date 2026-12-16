@@ -184,7 +184,11 @@ The offsets are fitted on Recording A together with the camera positions, then c
 
 Each arm can sit a little turned where it bolts to the shoulder bar. Turning both arms the same way looks to the board like turning the head camera the other way, so the board alone can't measure it. The wrist cameras' IMUs can: they say where up is in every view. When both wrist cameras have an IMU, the calibration measures each arm's turn on the shoulder bar, with the torso standing straight. The turn holds shoulder 1's offset, so shoulder 1 gets no separate offset.
 
-Without it, the head camera takes the arms' turn, and the floor it sees looks tilted by as much. A calibration file with arm mounts is version 2. Software that can't apply them doesn't use the file.
+Without it, the head camera takes the arms' turn, and the floor it sees looks tilted by as much.
+
+With the arm mounts, the calibration also measures the axis that shoulder 2, shoulder 3, the elbow, wrist 1 and wrist 2 really turn about. A joint can turn about a line a few tenths of a degree off the drawing's. Each tilt is kept small unless many views ask for more. The result lists each one as **joint axis**. A tilt over 3 degrees fails the calibration.
+
+A calibration file with arm mounts or joint axes is version 2. Software that can't apply them doesn't use the file.
 
 ### Factory intrinsics check
 
@@ -222,7 +226,7 @@ Each calibration gets an ID of the form `<robot serial>-<date>-<run>`, such as `
 
 | File | Contents |
 |---|---|
-| `package.json` | The robot, cameras, board, image mode, each part's hardware ID and firmware, the joint zeroing each arm was on, lens values, the factory intrinsics check, the arm accuracy numbers, every transform, the joint offsets, the arm mounts, both recordings with their IDs and SHA-256, every metric and check, and PASS or FAIL. |
+| `package.json` | The robot, cameras, board, image mode, each part's hardware ID and firmware, the joint zeroing each arm was on, lens values, the factory intrinsics check, the arm accuracy numbers, every transform, the joint offsets, the arm mounts and joint axes, both recordings with their IDs and SHA-256, every metric and check, and PASS or FAIL. |
 | `recording_A.mcap`, `recording_B.mcap` | The two recordings: every camera, the joints and the cameras' IMUs. |
 | `corners_A.json`, `corners_B.json` | The board corners found in every frame that was examined, with its timestamp. |
 | `locked_A.json` | The values fitted on Recording A, saved before Recording B was examined. |
@@ -237,6 +241,7 @@ When Teleop starts, it reads `~/.almond/camera_calibration.json`. It uses the fi
 - The head camera and each wrist camera sit where the file says.
 - Each joint offset is added to that joint's reading before the arm is placed. A place you pick in the 3D scene, or one the agent chooses, is reached with the offsets applied.
 - Each arm is turned on the shoulder bar by its arm mount, for the arm's every link.
+- Each measured joint axis is the one that joint turns about.
 - Joint angles keep their meaning. The rest pose, saved poses and joint limits are the angles the joints report.
 
 To check, open **Settings**, then **Calibration**. The line under **Calibrate cameras** reads **In use by Teleop.**, or says why not. Teleop logs the same when it starts, with each joint offset. The Host Computer also answers at `/api/calibration/status`.
@@ -248,6 +253,7 @@ Teleop leaves part of a calibration out in these cases:
 | An arm was zeroed after the calibration | Leaves out that arm's joint offsets and wrist camera position. Keeps the head camera's position. | Calibrate the cameras again. |
 | A joint offset is over 5 degrees | Leaves out that arm's joint offsets and wrist camera position. | Zero that arm with [`axol motor.set-zero-pos --guided`](/cli/motor-set-zero-pos), then calibrate again. |
 | An arm mount turns the arm over 5 degrees | Leaves out that arm's mount, joint offsets and wrist camera position. | Check the arm's mounting bolts, then calibrate again. |
+| A joint axis is tilted over 3 degrees | Leaves out that arm's mount, joint offsets, joint axes and wrist camera position. | Calibrate the cameras again. |
 | An arm's accuracy is over 10 mm or 5 degrees | Leaves out that arm's joint offsets and wrist camera position. | Check that the wrist camera mount and the gripper are tight, then calibrate again. |
 | A camera is more than 25 mm or 6 degrees from CAD | Leaves that camera at its CAD position. | Check the camera mount is tight, then calibrate again. |
 | A camera was swapped after calibrating | Leaves that camera at its CAD position. | Calibrate the cameras again. |
@@ -268,7 +274,7 @@ At the start of every episode, `collect-data` reads `~/.almond/camera_calibratio
 
 - Each measured camera is placed from the file. A lookup between the two frames in the file gives the file's values.
 - The file's joint offsets are added to every arm joint position the episode writes: `/joint_states`, the arm joints on `/tf`, `/ee_pose`, `/joint_command` and `/ee_target`. Measured and commanded positions are then in the same terms. The `joint_offsets_rad` metadata lists the offsets. Subtract them before you send recorded commands back to a robot.
-- The file's arm mounts turn each arm's first joint on `/tf`, and the end-effector poses with it.
+- The file's arm mounts turn each arm's first joint on `/tf`, and its joint axes set the axes those joints turn about. The end-effector poses follow both.
 - A camera that was swapped after calibrating keeps its CAD position until you calibrate again.
 - A calibration stays in use until you replace it. To make calibrations expire, for example to enforce a recalibration schedule, run `axol calibration.cameras` with `--valid_days`. The file then gets a `due_at` time, and after it episodes use the CAD positions until you calibrate again.
 - Without a usable file, episodes use the CAD positions. When you start `collect-data`, it says why the file isn't used.

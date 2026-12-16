@@ -41,8 +41,10 @@ every joint position it writes, commanded as well as measured.
 ``arm_mounts`` (optional) is how each arm really sits on the shoulder bar:
 a rotation by the arm's first joint name (``{"left_s1_0": {"rotation_xyzw":
 [...]}}``), applied after that joint's origin. Its shoulder 1 offset is part
-of it. A file with ``arm_mounts`` is version 2, so software that can't apply
-them doesn't use the file. Other keys (the board, the per-camera report) are
+of it. ``joint_axes`` (optional) is the axis some arm joints really turn
+about, by joint name: a unit vector in the joint's own frame, in place of
+the URDF's ``<axis>``. A file with either is version 2, so software that
+can't apply them doesn't use the file. Other keys (the board, the per-camera report) are
 informational.
 """
 
@@ -131,6 +133,8 @@ class CameraCalibration:
     # Each arm's rotation on the shoulder bar (3x3), by its first joint's
     # name: that joint's origin becomes origin @ rotation.
     arm_mounts: Mapping[str, np.ndarray] = field(default_factory=dict)
+    # The axis each listed joint really turns about (unit, in its own frame).
+    joint_axes: Mapping[str, np.ndarray] = field(default_factory=dict)
 
     def problem_for(
         self,
@@ -288,6 +292,7 @@ def parse(raw: bytes, path: Path) -> CameraCalibration:
         joint_zero=_joint_zero(doc.get("joint_zero")),
         joint_offsets=_joint_offsets(doc.get("joint_offsets_rad"), path),
         arm_mounts=_arm_mounts(doc.get("arm_mounts"), path),
+        joint_axes=_joint_axes(doc.get("joint_axes"), path),
         **_intrinsics_validation(doc.get("intrinsics_validation")),
         **_block("arm_accuracy", doc.get("arm_accuracy")),
     )
@@ -344,6 +349,24 @@ def _arm_mounts(value: Any, path: Path) -> dict[str, np.ndarray]:
                 f"{math.degrees(MAX_ARM_MOUNT_RAD):.0f}"
             )
         out[str(name)] = rotation
+    return out
+
+
+def _joint_axes(value: Any, path: Path) -> dict[str, np.ndarray]:
+    """``{joint: unit axis}`` from a file's ``joint_axes``."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise CalibrationFileError(f"{path.name}: joint_axes is not an object")
+    out: dict[str, np.ndarray] = {}
+    for name, entry in value.items():
+        axis = np.asarray(_vector(entry, 3, f"{path.name}: joint_axes.{name}"))
+        norm = float(np.linalg.norm(axis))
+        if abs(norm - 1.0) > _UNIT_TOLERANCE:
+            raise CalibrationFileError(
+                f"{path.name}: joint_axes.{name} is not a unit vector"
+            )
+        out[str(name)] = axis / norm
     return out
 
 
@@ -429,7 +452,9 @@ def document(
         due_at = due_after(calibrated_at)
     return {
         "format": FORMAT,
-        "version": VERSION if extra.get("arm_mounts") else _PLAIN_VERSION,
+        "version": VERSION
+        if extra.get("arm_mounts") or extra.get("joint_axes")
+        else _PLAIN_VERSION,
         "robot_serial": robot_serial,
         "calibration_id": calibration_id,
         "calibrated_at": calibrated_at,

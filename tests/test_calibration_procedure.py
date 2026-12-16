@@ -324,9 +324,20 @@ class ProcedureTest(unittest.TestCase):
         cls.mount_offsets = {
             k: v for k, v in cls.offsets.items() if k not in cls.arm_mounts
         }
+        # Two joints turn about an axis a little off the drawing's.
+        from almond_axol.camera_calibration.solve import tilted_axis
+
+        cls.joint_axes = {
+            names["left"][1]: tilted_axis(
+                cls.tree.joints[names["left"][1]].axis, np.radians([0.0, 0.6])
+            ),
+            names["right"][3]: tilted_axis(
+                cls.tree.joints[names["right"][3]].axis, np.radians([0.5, 0.0])
+            ),
+        }
         cls.rng = np.random.default_rng(3)
         cls.mount_recording = cls._recording(
-            cls.mount_offsets, mounts=cls.arm_mounts, up=True
+            cls.mount_offsets, mounts=cls.arm_mounts, up=True, axes=cls.joint_axes
         )
 
     def test_wrist_views_keep_shoulder_2_off_the_top(self) -> None:
@@ -365,11 +376,12 @@ class ProcedureTest(unittest.TestCase):
         return Detection(np.nonzero(ok)[0], px[ok], markers=20)
 
     @classmethod
-    def _recording(cls, offsets=None, mounts=None, up=False):
+    def _recording(cls, offsets=None, mounts=None, up=False, axes=None):
         """Views projected through the true mounts. With ``offsets``, the
         arm's true joint angles are each reading plus its offset. With
-        ``mounts``, the arms sit turned on the shoulder bar. With ``up``,
-        each wrist view carries where its IMU says up is (root's z)."""
+        ``mounts``, the arms sit turned on the shoulder bar, and with
+        ``axes`` those joints turn about those axes. With ``up``, each wrist
+        view carries where its IMU says up is (root's z)."""
         from almond_axol.camera_calibration.poses import head_board_poses, wrist_poses
         from almond_axol.camera_calibration.recording import Frame, Recording
         from almond_axol.camera_calibration.solve import fk_turned
@@ -411,7 +423,7 @@ class ProcedureTest(unittest.TestCase):
                         for n, v in pose.joints.items()
                     }
                     camera = (
-                        fk_turned(cls.tree, "root", f"{side}_w2", true, mounts)
+                        fk_turned(cls.tree, "root", f"{side}_w2", true, mounts, axes)
                         @ cls.truth[key]
                     )
                     det = cls._detect(cls.lenses[key], camera, board)
@@ -568,20 +580,28 @@ class ProcedureTest(unittest.TestCase):
         self.assertEqual(set(solution.arm_mounts), set(self.arm_mounts))
         for name, true in self.arm_mounts.items():
             off = Rotation.from_matrix(solution.arm_mounts[name] @ true.T).magnitude()
-            self.assertLess(np.degrees(off), 0.05, name)
+            self.assertLess(np.degrees(off), 0.1, name)
             self.assertNotIn(name, solution.joint_offsets)
         self.assertEqual(len(solution.joint_offsets), 10)
         for name, value in solution.joint_offsets.items():
             self.assertAlmostEqual(
                 np.degrees(value),
                 np.degrees(self.mount_offsets.get(name, 0.0)),
-                delta=0.05,
+                # The pull on the axis tilts leaves a little in the offsets.
+                delta=0.1,
             )
-        # The head camera keeps its own place: it doesn't take the arms' tilt.
+        # The tilted axes are found, and the others stay as drawn.
+        self.assertEqual(len(solution.joint_axes), 10)
+        for name, axis in solution.joint_axes.items():
+            true = self.joint_axes.get(name, self.tree.joints[name].axis)
+            off = np.degrees(np.arccos(np.clip(axis @ true, -1.0, 1.0)))
+            self.assertLess(off, 0.1, name)
+        # The head camera keeps its own place: it doesn't take the arms' tilt
+        # (about 3 degrees here, as the next test shows).
         for key, true in self.truth.items():
             mm, deg = change(true, mounts[key])
-            self.assertLess(mm, 0.5, key)
-            self.assertLess(deg, 0.05, key)
+            self.assertLess(mm, 1.0, key)
+            self.assertLess(deg, 0.15, key)
 
     def test_without_a_level_the_head_camera_takes_the_arms_tilt(self) -> None:
         import dataclasses
@@ -610,7 +630,10 @@ class ProcedureTest(unittest.TestCase):
         )
 
         for arms, worst in ((self.arm_mounts, 0.05), ({}, 2.0)):
-            rig = Rig(self.tree, self.truth, self.stereo, self.mount_offsets, arms)
+            axes = self.joint_axes if arms else {}
+            rig = Rig(
+                self.tree, self.truth, self.stereo, self.mount_offsets, arms, axes
+            )
             places = placements(rig, self.mount_recording, self.board)
             errors = camera_errors(rig, self.mount_recording, self.board, places)
             p95 = max(errors[k]["p95_px"] for k in ("left_wrist", "right_wrist"))

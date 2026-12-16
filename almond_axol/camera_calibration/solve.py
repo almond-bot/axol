@@ -30,6 +30,14 @@ keeps ``root``'s ``z`` on it (the torso stands straight). Without the level,
 only the shared shoulder 1 offset is fitted (``JointFit.shared``) and the
 head camera takes the arms' common tilt.
 
+With the mounts it can also tilt some joints' axes (``JointFit.axes``): an
+arm whose joint turns about a line a little off the drawing's moves the
+wrist camera differently in each pose, as an offset does. Each tilt is held
+close to none (``_AXIS_PRIOR_DEG``): the views only tell some combinations
+of them apart, and a small tilt that fits as well is the likelier one. In
+this fit the pixels count through a Huber loss and the pulls toward none
+count in full, so a strong pull stays strong.
+
 A camera passes when it has enough views, small reprojection error, enough
 variety in how its mount turned (wrist cameras), and a result close to CAD
 (a result far from CAD means a bad view or a loose mount, not a real offset).
@@ -57,6 +65,11 @@ _HUBER_PX = 1.0
 _OFFSET_PRIOR_DEG = 1.0
 # A weak pull of each arm's mount rotation toward none, as for the offsets.
 _MOUNT_PRIOR_DEG = 1.0
+# The pull of each axis tilt toward none: one pixel per this many degrees. A
+# wrist view's corners are off by several pixels at the shoulder bar's
+# end of the arm, so this keeps a tilt to a few tenths of a degree unless
+# many views ask for more.
+_AXIS_PRIOR_DEG = 0.05
 # Each view's level: one pixel of error per this many degrees between where
 # its IMU says up is and root's z. A wrist IMU reads to a few tenths of a
 # degree, and the arm's own play moves the camera about as much.
@@ -119,6 +132,8 @@ class JointFit:
     mounts: tuple[str, ...] = ()
     # Level ``root`` on the views' IMU up (see the module docs).
     level: bool = False
+    # Joints whose axis tilt is fitted (2 numbers each).
+    axes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -168,6 +183,9 @@ class Solution:
     # Fitted arm mount rotations (3x3, after the joint's origin), by the
     # arm's first joint; empty unless JointFit.mounts.
     arm_mounts: dict[str, np.ndarray] = field(default_factory=dict)
+    # Fitted joint axes (unit, in the joint's frame), by joint; empty unless
+    # JointFit.axes.
+    joint_axes: dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -192,16 +210,28 @@ def fk_turned(
     tip: str,
     q: Mapping[str, float],
     turns: Mapping[str, np.ndarray] | None = None,
+    axes: Mapping[str, np.ndarray] | None = None,
 ) -> np.ndarray:
     """``tree.fk(base, tip, q)`` with each joint in ``turns`` turned by that
-    rotation (3x3) after its origin: ``origin @ turn``, then its motion.
+    rotation (3x3) after its origin (``origin @ turn``, then its motion) and
+    each revolute joint in ``axes`` turning about that axis (unit, in the
+    joint's frame) instead of its own.
     :func:`almond_axol.kinematics.calibrated.offset_origin` bakes the same
-    turn into the joint's origin."""
-    if not turns:
+    turn into the joint's origin, and the calibrated model writes the axis."""
+    if not turns and not axes:
         return tree.fk(base, tip, q)
+    from ..recording.mcap.urdf_tree import axis_angle_matrix
+
+    turns, axes = turns or {}, axes or {}
     out = np.eye(4)
     for joint in tree.path(base, tip):
-        step = joint.transform(tree.value(joint, q))
+        value = tree.value(joint, q)
+        axis = axes.get(joint.name)
+        if axis is not None and joint.type in ("revolute", "continuous"):
+            step = joint.origin.copy()
+            step[:3, :3] = joint.origin[:3, :3] @ axis_angle_matrix(axis, value)
+        else:
+            step = joint.transform(value)
         turn = turns.get(joint.name)
         if turn is not None:
             extra = np.eye(4)
@@ -210,6 +240,24 @@ def fk_turned(
             step = joint.origin @ extra @ np.linalg.inv(joint.origin) @ step
         out = out @ step
     return out
+
+
+def axis_basis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Two unit directions square to ``axis`` and to each other: the two
+    ways an axis tilt is measured."""
+    a = np.asarray(axis, np.float64) / np.linalg.norm(axis)
+    helper = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(a, helper)
+    u /= np.linalg.norm(u)
+    return u, np.cross(a, u)
+
+
+def tilted_axis(axis: np.ndarray, tilt: np.ndarray) -> np.ndarray:
+    """``axis`` tilted by ``tilt`` (rad, along :func:`axis_basis`)."""
+    u, v = axis_basis(axis)
+    a = np.asarray(axis, np.float64) / np.linalg.norm(axis)
+    out = a + float(tilt[0]) * u + float(tilt[1]) * v
+    return out / np.linalg.norm(out)
 
 
 def rotation_spread(rotations: list[np.ndarray]) -> tuple[float, float, float]:
@@ -257,6 +305,8 @@ class _State:
     offsets: dict[str, float]
     mounts: list[np.ndarray]
     turns: dict[str, np.ndarray] = field(default_factory=dict)
+    # Axis tilts (rad, along axis_basis of the nominal axis), by joint.
+    tilts: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 class _Problem:
@@ -273,6 +323,7 @@ class _Problem:
         joints: JointFit | None = None,
         offsets: Mapping[str, float] | None = None,
         turns: Mapping[str, np.ndarray] | None = None,
+        tilts: Mapping[str, np.ndarray] | None = None,
     ) -> None:
         self.specs = specs
         self.views = views
@@ -298,8 +349,19 @@ class _Problem:
         self.turn0 = {
             n: np.asarray(turns.get(n, np.eye(3)), np.float64) for n in self.turn_keys
         }
+        self.axis_keys = tuple(joints.axes) if joints is not None else ()
+        tilts = tilts or {}
+        self.tilt0 = {
+            n: np.asarray(tilts.get(n, np.zeros(2)), np.float64) for n in self.axis_keys
+        }
+        self.nominal_axes = {
+            n: joints.tree.joints[n].axis for n in self.axis_keys if joints is not None
+        }
+        # Robust pixels and full-weight pulls (see the module docs), for the
+        # fits that turn or tilt the arms.
+        self.robust_views = bool(self.turn_keys or self.axis_keys)
         # The views whose mount moves with the fitted joints.
-        fitted = set(self.joint_keys) | set(self.turn_keys)
+        fitted = set(self.joint_keys) | set(self.turn_keys) | set(self.axis_keys)
         self.moving = [
             i
             for i, v in enumerate(views)
@@ -323,27 +385,48 @@ class _Problem:
             6 * (len(self.cam_keys) + len(self.place_keys))
             + self.spread.shape[1]
             + 3 * len(self.turn_keys)
+            + 2 * len(self.axis_keys)
         )
 
     def _mount_poses(
-        self, offsets: np.ndarray, turns: Mapping[str, np.ndarray]
+        self,
+        offsets: np.ndarray,
+        turns: Mapping[str, np.ndarray],
+        tilts: Mapping[str, np.ndarray] | None = None,
     ) -> list[np.ndarray]:
-        """Each view's mount pose with ``offsets`` added to its readings and
-        the arms turned by ``turns`` on the shoulder bar."""
-        key = offsets.tobytes() + b"".join(turns[n].tobytes() for n in self.turn_keys)
+        """Each view's mount pose with ``offsets`` added to its readings, the
+        arms turned by ``turns`` on the shoulder bar and the axes tilted by
+        ``tilts``."""
+        tilts = tilts or {}
+        key = (
+            offsets.tobytes()
+            + b"".join(turns[n].tobytes() for n in self.turn_keys)
+            + b"".join(tilts[n].tobytes() for n in self.axis_keys if n in tilts)
+        )
         cached = self._mounts.get(key)
         if cached is not None:
             return cached
         out = [v.mount_pose for v in self.views]
         turned = any(not np.array_equal(t, np.eye(3)) for t in turns.values())
-        if self.joints is not None and (np.any(offsets != 0.0) or turned):
+        tilted = any(np.any(t != 0.0) for t in tilts.values())
+        axes = {
+            n: tilted_axis(self.nominal_axes[n], t)
+            for n, t in tilts.items()
+            if np.any(t != 0.0)
+        }
+        if self.joints is not None and (np.any(offsets != 0.0) or turned or tilted):
             add = dict(zip(self.joint_keys, offsets.tolist(), strict=True))
             for i in self.moving:
                 view = self.views[i]
                 assert view.joints is not None
                 q = {n: v + add.get(n, 0.0) for n, v in view.joints.items()}
                 out[i] = fk_turned(
-                    self.joints.tree, "root", self.specs[view.camera].mount, q, turns
+                    self.joints.tree,
+                    "root",
+                    self.specs[view.camera].mount,
+                    q,
+                    turns,
+                    axes,
                 )
         if len(self._mounts) >= _MOUNT_CACHE:
             self._mounts.clear()
@@ -373,12 +456,18 @@ class _Problem:
             name: self.turn0[name] @ _exp(x[last + 3 * k : last + 3 * k + 3])
             for k, name in enumerate(self.turn_keys)
         }
+        last += 3 * len(self.turn_keys)
+        tilts = {
+            name: self.tilt0[name] + x[last + 2 * k : last + 2 * k + 2]
+            for k, name in enumerate(self.axis_keys)
+        }
         return _State(
             cams,
             places,
             dict(zip(self.joint_keys, offsets.tolist(), strict=True)),
-            self._mount_poses(offsets, turns),
+            self._mount_poses(offsets, turns, tilts),
             turns,
+            tilts,
         )
 
     def view_residuals(self, state: _State, i: int) -> np.ndarray:
@@ -398,9 +487,15 @@ class _Problem:
             np.degrees(_log(state.turns[n])) * (_HUBER_PX / _MOUNT_PRIOR_DEG)
             for n in self.turn_keys
         ]
+        tilted = [
+            np.degrees(state.tilts[n]) * (_HUBER_PX / _AXIS_PRIOR_DEG)
+            for n in self.axis_keys
+        ]
+        views = [self.view_residuals(state, i) for i in range(len(self.views))]
+        if self.robust_views:
+            views = [_huber(r) for r in views]
         return np.concatenate(
-            [self.view_residuals(state, i) for i in range(len(self.views))]
-            + [prior, *turned, self.level_residuals(state)]
+            views + [prior, *turned, *tilted, self.level_residuals(state)]
         )
 
     def level_residuals(self, state: _State) -> np.ndarray:
@@ -418,10 +513,13 @@ class _Problem:
     def solve(self) -> _State:
         from scipy.optimize import least_squares
 
+        # The fits that turn or tilt the arms put the Huber loss on the pixels
+        # themselves (see the module docs).
+        loss = "linear" if self.robust_views else "huber"
         result = least_squares(
             self.residuals,
             np.zeros(self.n_params()),
-            loss="huber",
+            loss=loss,
             f_scale=_HUBER_PX,
             x_scale="jac",
             method="trf",
@@ -429,6 +527,13 @@ class _Problem:
             max_nfev=100,
         )
         return self.unpack(result.x)
+
+
+def _huber(r: np.ndarray) -> np.ndarray:
+    """Residuals whose squares are the Huber loss of ``r`` (``_HUBER_PX``)."""
+    a = np.abs(r)
+    big = np.sign(r) * np.sqrt(np.maximum(2.0 * _HUBER_PX * a - _HUBER_PX**2, 0.0))
+    return np.where(a <= _HUBER_PX, r, big)
 
 
 def _initial(
@@ -475,6 +580,7 @@ def _refine(
     joints: JointFit | None = None,
     offsets: Mapping[str, float] | None = None,
     turns: Mapping[str, np.ndarray] | None = None,
+    tilts: Mapping[str, np.ndarray] | None = None,
 ) -> tuple[_Problem, _State]:
     """One least-squares solve over ``views``; returns the solved state."""
     problem = _Problem(
@@ -486,6 +592,7 @@ def _refine(
         joints,
         offsets,
         turns,
+        tilts,
     )
     return problem, problem.solve()
 
@@ -510,6 +617,9 @@ def solve(
     turns: dict[str, np.ndarray] = (
         {n: np.eye(3) for n in joints.mounts} if joints else {}
     )
+    tilts: dict[str, np.ndarray] = (
+        {n: np.zeros(2) for n in joints.axes} if joints else {}
+    )
 
     # The wrist cameras and placements first; then each fixed camera starts
     # from its own view of those placements. A fixed camera far from the
@@ -518,12 +628,13 @@ def solve(
     wrist = [v for v in used if specs[v.camera].moves]
     if wrist:
         _problem, state = _refine(
-            specs, wrist, board, cameras, placements, joints, offsets, turns
+            specs, wrist, board, cameras, placements, joints, offsets, turns, tilts
         )
         cameras.update(state.cams)
         placements.update(state.places)
         offsets.update(state.offsets)
         turns.update(state.turns)
+        tilts.update(state.tilts)
     for key, spec in specs.items():
         seen = [
             placements[v.placement] @ np.linalg.inv(board_in_camera[id(v)])
@@ -537,12 +648,13 @@ def solve(
         if not used or not placements:
             break
         problem, state = _refine(
-            specs, used, board, cameras, placements, joints, offsets, turns
+            specs, used, board, cameras, placements, joints, offsets, turns, tilts
         )
         cameras.update(state.cams)
         placements.update(state.places)
         offsets.update(state.offsets)
         turns.update(state.turns)
+        tilts.update(state.tilts)
         rms = []
         for i, _view in enumerate(used):
             r = problem.view_residuals(state, i).reshape(-1, 2)
@@ -632,6 +744,11 @@ def solve(
         view_rms=[view_rms[id(v)] for v in views],
         joint_offsets=offsets,
         arm_mounts=turns,
+        joint_axes={
+            n: tilted_axis(joints.tree.joints[n].axis, t)
+            for n, t in tilts.items()
+            if joints is not None
+        },
     )
 
 

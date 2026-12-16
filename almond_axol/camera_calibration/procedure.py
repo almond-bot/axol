@@ -93,8 +93,9 @@ OFFSET_JOINTS = (1, 2, 3, 4, 5)
 _SHOULDER_1 = 0
 # With both wrist cameras' IMUs, each arm's whole turn on the shoulder bar is
 # fitted instead of shoulder 1's shared offset (it holds that offset, and the
-# two other ways the arm can sit turned), with the IMUs as the level: see
-# solve.py. A wrist camera needs this many views with an IMU reading.
+# two other ways the arm can sit turned), with the IMUs as the level, and the
+# axes of the joints with offsets are tilted a little: see solve.py. A wrist
+# camera needs this many views with an IMU reading.
 _MIN_LEVEL_VIEWS = 8
 # Head camera views of each board placement the fit uses. The board lies
 # still, but one view's noise (and the body's sway as an arm reaches) moves
@@ -264,7 +265,7 @@ def fit(
         names = offset_joints(arm_joints, sides, mounted=leveled)
         pair = tuple(arm_joints[s][_SHOULDER_1] for s in sides)
         if leveled:
-            joints = JointFit(tree, names, mounts=pair, level=True)
+            joints = JointFit(tree, names, mounts=pair, level=True, axes=names)
         elif names and len(pair) == 2 and all(n in names for n in pair):
             joints = JointFit(
                 tree, names, shared=pair, shared_sign=_shoulder_1_sign(tree, pair)
@@ -371,6 +372,7 @@ def run(
     mounts_a, solution_a = fit(rec_a, board, tree, arm_joints)
     offsets_a = dict(solution_a.joint_offsets)
     arms_a = dict(solution_a.arm_mounts)
+    axes_a = dict(solution_a.joint_axes)
     locked = {
         "calibration_id": calibration_id,
         "locked_at": utc_text(datetime.now(UTC)),
@@ -382,6 +384,7 @@ def run(
         },
         "joint_offsets_rad": offsets_a,
         "arm_mounts": arm_mount_entries(arms_a),
+        "joint_axes": axis_entries(axes_a),
         "intrinsics": rec_a.intrinsics,
         "stereo": None if rec_a.stereo is None else rec_a.stereo.tolist(),
     }
@@ -391,7 +394,7 @@ def run(
     progress("Reading Recording B")
     rec_b = read(path_b, board, arm_joints=dict(arm_joints), progress=progress)
     stereo = rec_a.stereo if rec_a.stereo is not None else np.eye(4)
-    rig = Rig(tree, mounts_a, stereo, offsets_a, arms_a)
+    rig = Rig(tree, mounts_a, stereo, offsets_a, arms_a, axes_a)
     places = placements(rig, rec_b, board)
     errors_b = camera_errors(rig, rec_b, board, places)
     counts_a = view_counts(rec_a, board)
@@ -412,6 +415,7 @@ def run(
     mounts_b, solution_b = fit(rec_b, board, tree, arm_joints)
     offsets_b = dict(solution_b.joint_offsets)
     arms_b = dict(solution_b.arm_mounts)
+    axes_b = dict(solution_b.joint_axes)
     cad = {key: tree.fk(_MOUNTS[key], _FRAMES[key], {}) for key in _FRAMES}
     cameras = [
         c
@@ -435,6 +439,9 @@ def run(
         stereo=stereo_fits,
         arm_mounts_a=arms_a,
         arm_mounts_b=arms_b,
+        joint_axes_a=axes_a,
+        joint_axes_b=axes_b,
+        nominal_axes={n: tree.joints[n].axis for n in axes_a},
     )
     progress("Checking the factory intrinsics on Recording B")
     lens_b = lens_errors(rec_b, board)
@@ -496,6 +503,7 @@ def run(
         joint_zero=zero,
         joint_offsets_rad=offsets_a,
         **({"arm_mounts": arm_mount_entries(arms_a)} if arms_a else {}),
+        **({"joint_axes": axis_entries(axes_a)} if axes_a else {}),
         intrinsics_validation=validation,
         arm_accuracy=accuracy,
     )
@@ -606,6 +614,14 @@ def run(
             "fitted": arm_mount_entries(arms_a),
             "recording_b_alone": arm_mount_entries(arms_b),
         },
+        "joint_axes": {
+            "convention": (
+                "each joint's axis as fitted, a unit vector in the joint's own "
+                "frame (the URDF's <axis>), by joint name"
+            ),
+            "fitted": axis_entries(axes_a),
+            "recording_b_alone": axis_entries(axes_b),
+        },
         "recordings": {
             "A": {
                 "file": stored_a.name,
@@ -715,6 +731,14 @@ def arm_mount_entries(arms: Mapping[str, np.ndarray]) -> dict[str, dict[str, Any
     return {
         name: {"rotation_xyzw": [float(v) for v in quaternion_xyzw(np.asarray(r))]}
         for name, r in sorted(arms.items())
+    }
+
+
+def axis_entries(axes: Mapping[str, np.ndarray]) -> dict[str, list[float]]:
+    """The calibration file's ``joint_axes``: ``{joint: [x, y, z]}``."""
+    return {
+        name: [float(v) for v in np.asarray(a, np.float64)]
+        for name, a in sorted(axes.items())
     }
 
 

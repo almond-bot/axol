@@ -32,7 +32,10 @@ An arm mount (``arm_mounts``: how the whole arm sits turned on the shoulder
 bar, fitted with the wrist cameras' IMUs as the level) is a rotation after
 the arm's first joint's origin, so it goes into that origin the same way:
 ``origin @ mount @ R(axis, offset)``. It holds that joint's offset, so the
-calibration fits no separate shoulder 1 offset with it.
+calibration fits no separate shoulder 1 offset with it. A fitted joint axis
+(``joint_axes``) replaces that joint's ``<axis>``: the joint then turns
+about the line it really turns about, and its child is where it was at
+zero.
 
 Each camera transform in the file is the child frame's pose in the parent
 frame. It becomes the child's own fixed joint, solved through the fixed chain
@@ -110,6 +113,9 @@ MAX_CAMERA_MM = 25.0
 MAX_CAMERA_DEG = 6.0
 MAX_ARM_MM = 10.0
 MAX_ARM_DEG = 5.0
+# A joint axis tilted further than this from the drawing's is a bent arm or a
+# bad fit, not a measurement (degrees).
+MAX_AXIS_TILT_DEG = 3.0
 
 HEAD_FRAME = "head_camera_left_optical"
 # Frames that ride with a measured camera frame: each keeps its nominal pose
@@ -162,6 +168,7 @@ _JOINT_RE = re.compile(
     re.S,
 )
 _ORIGIN_RE = re.compile(r"<origin\b[^>]*?/>|<origin\b[^>]*>\s*</origin>")
+_AXIS_RE = re.compile(r"<axis\b[^>]*?/>|<axis\b[^>]*>\s*</axis>")
 _ROBOT_RE = re.compile(r"<robot\b[^>]*>")
 
 
@@ -324,14 +331,19 @@ def follower_edges(
 
 
 def offset_origin(
-    joint: UrdfJoint, offset: float, mount: np.ndarray | None = None
+    joint: UrdfJoint,
+    offset: float,
+    mount: np.ndarray | None = None,
+    axis: np.ndarray | None = None,
 ) -> np.ndarray:
     """``joint``'s origin with a zero ``offset`` (rad) baked in: the joint
     then reads the reported angle and poses its child at the true one.
-    ``mount`` (3x3) turns the whole arm first: ``origin @ mount``."""
+    ``mount`` (3x3) turns the whole arm first: ``origin @ mount``. ``axis``
+    is the axis the joint really turns about, when it was fitted."""
     out = joint.origin.copy()
     turn = np.eye(3) if mount is None else np.asarray(mount, np.float64)
-    out[:3, :3] = joint.origin[:3, :3] @ turn @ axis_angle_matrix(joint.axis, offset)
+    about = joint.axis if axis is None else np.asarray(axis, np.float64)
+    out[:3, :3] = joint.origin[:3, :3] @ turn @ axis_angle_matrix(about, offset)
     return out
 
 
@@ -364,30 +376,43 @@ def _origin_tag(transform: np.ndarray) -> str:
 
 
 def patch_urdf(
-    xml: str, origins: Mapping[str, np.ndarray], header: Mapping[str, Any] | None = None
+    xml: str,
+    origins: Mapping[str, np.ndarray],
+    header: Mapping[str, Any] | None = None,
+    axes: Mapping[str, np.ndarray] | None = None,
 ) -> str:
-    """``xml`` with the named joints' origins replaced (4x4, by joint name).
+    """``xml`` with the named joints' origins replaced (4x4, by joint name)
+    and the ``axes`` joints' ``<axis>`` (unit vectors).
 
-    Only those ``<origin>`` tags change: every other byte of the model (its
-    limits, collision shapes, meshes and comments) is the nominal file's.
-    ``header`` is written as a comment inside ``<robot>``
-    (:func:`read_header` reads it back).
+    Only those tags change: every other byte of the model (its limits,
+    collision shapes, meshes and comments) is the nominal file's. ``header``
+    is written as a comment inside ``<robot>`` (:func:`read_header` reads it
+    back).
     """
     done: set[str] = set()
+    axes = dict(axes or {})
 
     def replace(match: re.Match[str]) -> str:
         name = match["name"]
-        if name not in origins:
+        if name not in origins and name not in axes:
             return match[0]
-        tag = _origin_tag(np.asarray(origins[name], np.float64))
-        body, count = _ORIGIN_RE.subn(tag, match["body"], count=1)
-        if not count:
-            body = "\n        " + tag + match["body"]
+        body = match["body"]
+        if name in origins:
+            tag = _origin_tag(np.asarray(origins[name], np.float64))
+            body, count = _ORIGIN_RE.subn(tag, body, count=1)
+            if not count:
+                body = "\n        " + tag + body
+        if name in axes:
+            xyz = " ".join(repr(float(v)) for v in np.asarray(axes[name], np.float64))
+            tag = f'<axis xyz="{xyz}" />'
+            body, count = _AXIS_RE.subn(tag, body, count=1)
+            if not count:
+                body = "\n        " + tag + body
         done.add(name)
         return match["open"] + body + "</joint>"
 
     out = _JOINT_RE.sub(replace, xml)
-    missing = sorted(set(origins) - done)
+    missing = sorted((set(origins) | set(axes)) - done)
     if missing:
         raise ValueError(f"the URDF has no joint named {', '.join(missing)}")
     if header is not None:
@@ -404,6 +429,10 @@ def patch_urdf(
     for name, origin in origins.items():
         if not np.allclose(tree.joints[name].origin, origin, atol=1e-9, rtol=0.0):
             raise ValueError(f"the calibrated URDF's {name} origin did not round-trip")
+    for name, axis in axes.items():
+        want = np.asarray(axis, np.float64) / np.linalg.norm(axis)
+        if not np.allclose(tree.joints[name].axis, want, atol=1e-9, rtol=0.0):
+            raise ValueError(f"the calibrated URDF's {name} axis did not round-trip")
     return out
 
 
@@ -432,7 +461,8 @@ class Skipped:
     """One part of the calibration that is not applied, and why."""
 
     part: str  # one of PARTS, or a frame name
-    code: str  # "rezeroed", "offset", "mount", "accuracy", "far", "no_frame", "frame"
+    code: str  # "rezeroed", "offset", "mount", "axis", "accuracy", "far",
+    # "no_frame", "frame"
     detail: str  # a sentence for the operator, without the part's name
 
 
@@ -454,6 +484,10 @@ class CalibratedModel:
     """Applied zero offsets (rad) by URDF joint name."""
     arm_mounts: Mapping[str, np.ndarray] = field(default_factory=dict)
     """Applied arm mount rotations (3x3) by the arm's first joint."""
+    joint_axes: Mapping[str, np.ndarray] = field(default_factory=dict)
+    """Applied joint axes (unit, in each joint's frame) by joint name."""
+    axis_tilts_deg: Mapping[str, float] = field(default_factory=dict)
+    """How far each applied axis is from the drawing's (degrees)."""
     applied: tuple[str, ...] = ()
     """The :data:`PARTS` in use."""
     skipped: tuple[Skipped, ...] = ()
@@ -496,6 +530,10 @@ class CalibratedModel:
                 name: [round(v, 3) for v in rotvec_deg(value)]
                 for name, value in sorted(self.arm_mounts.items())
             },
+            "joint_axis_tilts_deg": {
+                name: round(value, 3)
+                for name, value in sorted(self.axis_tilts_deg.items())
+            },
             "not_applied": [
                 {"part": s.part, "code": s.code, "reason": s.detail}
                 for s in self.skipped
@@ -523,6 +561,12 @@ class CalibratedModel:
         )
         if mounts:
             line += f" Arm mounts: {mounts}."
+        tilts = ", ".join(
+            f"{name} {value:.2f} deg"
+            for name, value in sorted(self.axis_tilts_deg.items())
+        )
+        if tilts:
+            line += f" Joint axes tilted: {tilts}."
         for item in self.skipped:
             line += f" Not applied, {_part_label(item.part)}: {item.detail}"
         return line
@@ -606,6 +650,10 @@ _CLAUSES = {
     "mount": (
         "sits turned over 5 degrees on the shoulder bar",
         "sit turned over 5 degrees on the shoulder bar",
+    ),
+    "axis": (
+        "has a joint axis tilted over 3 degrees",
+        "have a joint axis tilted over 3 degrees",
     ),
     "swapped": (
         "was swapped after the calibration",
@@ -734,6 +782,13 @@ class Selection:
     applied: tuple[str, ...]
     skipped: tuple[Skipped, ...]
     arm_mounts: dict[str, np.ndarray] = field(default_factory=dict)
+    joint_axes: dict[str, np.ndarray] = field(default_factory=dict)
+
+
+def _tilt_deg(a: np.ndarray, b: np.ndarray) -> float:
+    a = np.asarray(a, np.float64) / np.linalg.norm(a)
+    b = np.asarray(b, np.float64) / np.linalg.norm(b)
+    return math.degrees(math.acos(max(-1.0, min(1.0, float(a @ b)))))
 
 
 def select(
@@ -753,10 +808,26 @@ def select(
     """
     skipped: list[Skipped] = []
     arms = _arm_problems(calibration, zero, max_offset_rad)
+    for name, axis in calibration.joint_axes.items():
+        side, joint = _side_of(name), tree.joints.get(name)
+        if side is None or side in arms or joint is None:
+            continue
+        tilt = _tilt_deg(joint.axis, axis)
+        if tilt > MAX_AXIS_TILT_DEG:
+            arms[side] = (
+                "axis",
+                f"the calibration has {name} turning about an axis {tilt:.1f} "
+                f"degrees off the drawing's, more than {MAX_AXIS_TILT_DEG:g}. "
+                "Calibrate the cameras again.",
+            )
     for side, (code, sentence) in arms.items():
         has_offsets = any(
             _side_of(n) == side
-            for n in (*calibration.joint_offsets, *calibration.arm_mounts)
+            for n in (
+                *calibration.joint_offsets,
+                *calibration.arm_mounts,
+                *calibration.joint_axes,
+            )
         )
         has_camera = any(_side_of(t.child) == side for t in calibration.transforms)
         if has_offsets:
@@ -789,6 +860,19 @@ def select(
             )
             continue
         mounts[name] = np.asarray(rotation, np.float64)
+
+    axes: dict[str, np.ndarray] = {}
+    for name, axis in sorted(calibration.joint_axes.items()):
+        side = _side_of(name)
+        if side in arms:
+            continue
+        joint = tree.joints.get(name)
+        if joint is None or joint.type not in ("revolute", "continuous"):
+            skipped.append(
+                Skipped(name, "no_frame", "this robot model has no such arm joint.")
+            )
+            continue
+        axes[name] = np.asarray(axis, np.float64)
 
     usable: list[FrameTransform] = []
     for entry in calibration.transforms:
@@ -844,13 +928,13 @@ def select(
     if any(_part_of(c) == HEAD_CAMERA for c in placed):
         applied.append(HEAD_CAMERA)
     for side in SIDES:
-        if any(_side_of(n) == side for n in (*offsets, *mounts)):
+        if any(_side_of(n) == side for n in (*offsets, *mounts, *axes)):
             applied.append(f"{side}_joint_offsets")
         if any(_part_of(c) == f"{side}_wrist_camera" for c in placed):
             applied.append(f"{side}_wrist_camera")
     order = {part: i for i, part in enumerate(PARTS)}
     applied.sort(key=lambda p: order.get(p, len(PARTS)))
-    return Selection(offsets, edges, tuple(applied), tuple(skipped), mounts)
+    return Selection(offsets, edges, tuple(applied), tuple(skipped), mounts, axes)
 
 
 def calibrated_xml(
@@ -859,6 +943,7 @@ def calibrated_xml(
     edges: Mapping[str, np.ndarray],
     header: Mapping[str, Any] | None = None,
     arm_mounts: Mapping[str, np.ndarray] | None = None,
+    joint_axes: Mapping[str, np.ndarray] | None = None,
 ) -> str:
     """The nominal URDF text with ``joint_offsets`` (rad, by joint name) and
     ``arm_mounts`` (3x3, by joint name) baked into their joint origins and
@@ -867,19 +952,20 @@ def calibrated_xml(
     tree = UrdfTree(nominal_xml)
     origins: dict[str, np.ndarray] = {}
     mounts = dict(arm_mounts or {})
+    axes = {n: a for n, a in (joint_axes or {}).items() if n in tree.joints}
     for name in sorted(set(joint_offsets) | set(mounts)):
         joint = tree.joints.get(name)
         if joint is None:
             continue
         origins[name] = offset_origin(
-            joint, float(joint_offsets.get(name, 0.0)), mounts.get(name)
+            joint, float(joint_offsets.get(name, 0.0)), mounts.get(name), axes.get(name)
         )
     for child, transform in edges.items():
         joint = tree.parent_joint.get(child)
         if joint is None:
             continue
         origins[joint.name] = np.asarray(transform, np.float64)
-    return patch_urdf(nominal_xml, origins, header)
+    return patch_urdf(nominal_xml, origins, header, axes)
 
 
 # -- the cache ----------------------------------------------------------------
@@ -996,7 +1082,9 @@ def resolve(
     nominal_xml = nominal.read_text()
     tree = UrdfTree(nominal_xml)
     chosen = select(tree, calibration, zero=zero, camera_serials=camera_serials)
-    if not chosen.joint_offsets and not chosen.edges and not chosen.arm_mounts:
+    if not (
+        chosen.joint_offsets or chosen.edges or chosen.arm_mounts or chosen.joint_axes
+    ):
         return _nominal(
             nominal, REASON_NOTHING_APPLIES, skipped=chosen.skipped, **known
         )
@@ -1008,9 +1096,15 @@ def resolve(
         "applied": list(chosen.applied),
         "joint_offsets_rad": dict(chosen.joint_offsets),
         "arm_mounts": _mount_rows(chosen.arm_mounts),
+        "joint_axes": _axis_rows(chosen.joint_axes),
     }
     xml = calibrated_xml(
-        nominal_xml, chosen.joint_offsets, chosen.edges, header, chosen.arm_mounts
+        nominal_xml,
+        chosen.joint_offsets,
+        chosen.edges,
+        header,
+        chosen.arm_mounts,
+        chosen.joint_axes,
     )
     try:
         written = _write_model(nominal, xml, Path(cache_dir) if cache_dir else None)
@@ -1027,6 +1121,10 @@ def resolve(
         path=written,
         joint_offsets=dict(chosen.joint_offsets),
         arm_mounts=dict(chosen.arm_mounts),
+        joint_axes=dict(chosen.joint_axes),
+        axis_tilts_deg={
+            n: _tilt_deg(tree.joints[n].axis, a) for n, a in chosen.joint_axes.items()
+        },
         applied=chosen.applied,
         skipped=chosen.skipped,
         edges=dict(chosen.edges),
@@ -1048,7 +1146,8 @@ def derived_urdf(base: Path | str, model_urdf: Path | str | None) -> Path:
     offsets = header.get("joint_offsets_rad")
     offsets = offsets if isinstance(offsets, dict) else {}
     mounts = _mounts_from_rows(header.get("arm_mounts"))
-    if not offsets and not mounts:
+    axes = _axes_from_rows(header.get("joint_axes"))
+    if not offsets and not mounts and not axes:
         return base
     nominal_xml = base.read_text()
     tree = UrdfTree(nominal_xml)
@@ -1058,7 +1157,8 @@ def derived_urdf(base: Path | str, model_urdf: Path | str | None) -> Path:
         if str(name) in tree.joints
     }
     missing = sorted(
-        (set(map(str, offsets)) - set(named)) | (set(mounts) - set(tree.joints))
+        (set(map(str, offsets)) - set(named))
+        | ((set(mounts) | set(axes)) - set(tree.joints))
     )
     if missing:
         raise ValueError(f"{base.name} has no joint named {', '.join(missing)}")
@@ -1071,8 +1171,10 @@ def derived_urdf(base: Path | str, model_urdf: Path | str | None) -> Path:
             "nominal": base.name,
             "joint_offsets_rad": named,
             "arm_mounts": _mount_rows(mounts),
+            "joint_axes": _axis_rows(axes),
         },
         mounts,
+        axes,
     )
     # Beside the session's model, so both live in one cache.
     return _write_model(base, xml, Path(model_urdf).parent.parent)
@@ -1084,6 +1186,30 @@ def _mount_rows(mounts: Mapping[str, np.ndarray]) -> dict[str, list[float]]:
         name: [float(v) for v in np.asarray(r, np.float64).reshape(-1)]
         for name, r in sorted(mounts.items())
     }
+
+
+def _axis_rows(axes: Mapping[str, np.ndarray]) -> dict[str, list[float]]:
+    """Joint axes for a model's header."""
+    return {
+        name: [float(v) for v in np.asarray(a, np.float64)]
+        for name, a in sorted(axes.items())
+    }
+
+
+def _axes_from_rows(value: Any) -> dict[str, np.ndarray]:
+    """:func:`_axis_rows` read back; anything malformed is left out."""
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, np.ndarray] = {}
+    for name, row in value.items():
+        try:
+            a = np.asarray(row, np.float64).reshape(3)
+        except (TypeError, ValueError):
+            continue
+        norm = float(np.linalg.norm(a))
+        if np.all(np.isfinite(a)) and norm > 0.5:
+            out[str(name)] = a / norm
+    return out
 
 
 def _mounts_from_rows(value: Any) -> dict[str, np.ndarray]:

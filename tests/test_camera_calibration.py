@@ -309,6 +309,25 @@ class FileTest(unittest.TestCase):
             self.assertRaises(calfile.CalibrationFileError),
         ):
             calfile.parse(json.dumps(mounted).encode(), Path("x.json"))
+        axes = calfile.parse(
+            json.dumps(self._doc(joint_axes={"left_s2_0": [0, 0.6, 0.8]})).encode(),
+            Path("x.json"),
+        ).joint_axes
+        np.testing.assert_allclose(axes["left_s2_0"], [0, 0.6, 0.8])
+        with_axes = calfile.document(
+            robot_serial="S",
+            calibration_id="c",
+            calibrated_at="2026-12-01T00:00:00Z",
+            status="pass",
+            transforms=doc["transforms"],
+            joint_axes={"left_s2_0": [0, 0.6, 0.8]},
+        )
+        self.assertEqual(with_axes["version"], 2)
+        for bad_axis in ({"left_s2_0": [0, 0, 2]}, {"left_s2_0": [1, 0]}, [1]):
+            with self.assertRaises(calfile.CalibrationFileError):
+                calfile.parse(
+                    json.dumps(self._doc(joint_axes=bad_axis)).encode(), Path("x.json")
+                )
         far = Rotation.from_rotvec(np.radians([12.0, 0, 0])).as_matrix()
         for bad in (
             {"left_s1_0": {"rotation_xyzw": [0, 0, 0, 2]}},

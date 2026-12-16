@@ -108,9 +108,11 @@ def joint_offsets(scene: Scene, frames: EpisodeFrames) -> dict[str, float]:
 
 
 def mounted_joints(scene: Scene, frames: EpisodeFrames) -> dict[str, Any]:
-    """The arms' first joints with the calibration file's arm mounts in their
-    origins, by joint name (see :mod:`almond_axol.kinematics.calibrated`).
-    Empty without a file in use, or one without arm mounts."""
+    """The arm joints the calibration file turns or tilts: the arms' first
+    joints with its arm mounts in their origins, and the joints with a
+    fitted axis turning about it, by joint name (see
+    :mod:`almond_axol.kinematics.calibrated`). Empty without a file in use,
+    or one without either."""
     calibration = frames.calibration
     if calibration is None:
         return {}
@@ -121,6 +123,11 @@ def mounted_joints(scene: Scene, frames: EpisodeFrames) -> dict[str, Any]:
         if name not in names or joint is None:
             continue
         out[name] = replace(joint, origin=offset_origin(joint, 0.0, rotation))
+    for name, axis in sorted(calibration.joint_axes.items()):
+        joint = out.get(name, scene.tree.joints.get(name))
+        if name not in names or joint is None:
+            continue
+        out[name] = replace(joint, axis=np.asarray(axis, np.float64))
     return out
 
 
