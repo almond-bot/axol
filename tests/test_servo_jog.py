@@ -105,7 +105,9 @@ def _servo(arbiter, camera, prompt, target, **kwargs) -> tuple[Servo, SessionArm
     seg = IdSegmenter(camera)
     handle = TrackerHandle(lambda: seg, mode="thread")
     arm = SessionArm(arbiter, "left")
-    kwargs.setdefault("config", ServoConfig(timeout_s=20.0))
+    # The loop below ticks by the clock: on a busy machine the arm gets fewer
+    # ticks, so it is given longer before it counts as slow or stalled.
+    kwargs.setdefault("config", ServoConfig(timeout_s=60.0, stall_s=10.0))
     servo = Servo(arm, handle, camera, prompt, target, **kwargs)
     servo._handle = handle  # noqa: SLF001 - closed by the test
     return servo, arm

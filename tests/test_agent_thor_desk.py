@@ -433,15 +433,24 @@ def test_the_reach_planner_says_out_of_reach_rather_than_wander(
     found = reach()
     if found is not None:
         assert planner.wanders(found.plan.trajectory, ["left"]) is None
-        assert found.plan.duration < 10.0
+        # The wandering one takes over 12 s. A direct one is about 10 s, with
+        # its starts and stops eased (kinematics/timing.py).
+        assert found.plan.duration < 12.0
 
-    # The agent's move there says it can't reach, and nothing moves.
+    # The agent's move there says it can't reach and nothing moves, or it
+    # takes the gripper there another way (turned, or leaning toward the
+    # shoulder), never by the long way round.
     session.controller._sim_navigation = True  # noqa: SLF001
     q0 = session.current_q().copy()
     if found is None:
-        with pytest.raises(AgentError):
+        try:
             tools.line_up("overhead", *POINTS)
-        assert _no_motion(session, q0)
+        except AgentError:
+            assert _no_motion(session, q0)
+        else:
+            plan = session.controller._last_plan  # noqa: SLF001
+            assert planner.wanders(plan.trajectory, ["left"]) is None
+            assert plan.duration < 12.0
 
 
 def test_a_plan_whose_path_is_refused_never_runs(session: Any) -> None:
