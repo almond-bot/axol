@@ -31,6 +31,8 @@ export type NavCommand =
   | { type: "nav-delete-waypoint"; name: string }
   | { type: "nav-set-pose"; x: number; y: number; yaw: number }
   | { type: "nav-clear-obstacles" }
+  // Find the robot on the map again, turning in place if it must.
+  | { type: "nav-find" }
   | { type: "nav-undo-map-change" }
   | { type: "nav-stop" }
   | { type: "nav-retry" }
@@ -164,6 +166,8 @@ export interface NavStatus {
   /** Seconds it has waited, while blocked. */
   waited: number | null
   localization: NavLocalization
+  /** Finding the robot on the map again (`nav-find`) is under way. */
+  finding?: boolean
   /** Keeping the map up to date, or null (off, or an older robot). */
   mapUpkeep?: NavMapUpkeep | null
   /** A tour of the map being updated, or null. */
@@ -316,6 +320,7 @@ export function parseNavStatus(raw: unknown): NavStatus | null {
         : null,
     waited: finite(n.waited) ? n.waited : null,
     localization: parseLocalization(n.localization, state),
+    finding: n.finding === true,
     tour: parseTour(n.tour),
   }
 }

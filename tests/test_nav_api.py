@@ -478,6 +478,32 @@ def test_clear_obstacles(h: Harness) -> None:
     assert h.nav.cleared == 1 and h.errors() == []
 
 
+def test_find_arms_the_drive_only_while_the_robot_is_off_the_map() -> None:
+    nav = FakeNav("not localized", None)
+    found: list[int] = []
+    nav.find = lambda: found.append(1)  # type: ignore[attr-defined]
+    nav.finding = False  # type: ignore[attr-defined]
+    h = Harness(nav, FakeSession())
+    assert h.send({"type": "nav-find"}) is True
+    assert h.errors() == []
+    assert found == [1]
+    # It turns through the drive session, which the operator can take back.
+    pilot = h.session.autopilot
+    assert pilot is not None and pilot.nav is nav
+    nav.finding = True  # type: ignore[attr-defined]
+    pilot.take_over("Stopped: you took over the controls.")
+    assert nav.cancelled == ["Stopped: you took over the controls."]
+    # Without a drive session it can't turn.
+    h.session = None
+    h.send({"type": "nav-find"})
+    assert h.errors() == [NO_SESSION]
+    # On the map already: nothing to do.
+    on_map = Harness(FakeNav(), FakeSession())
+    on_map.nav.find = lambda: found.append(2)  # type: ignore[attr-defined]
+    on_map.send({"type": "nav-find"})
+    assert found == [1] and on_map.session.autopilot is None
+
+
 def test_unknown_requests_get_an_error_but_leave_the_status() -> None:
     h = Harness(FakeNav(), FakeSession())
     h.api.error = "kept"

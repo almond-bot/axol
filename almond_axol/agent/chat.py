@@ -112,6 +112,9 @@ MAX_TURNS = 80
 # Seconds between checks while driving to a waypoint, and the longest drive.
 NAV_POLL_S = 0.25
 NAV_TIMEOUT_S = 600.0
+# The most finding the robot on the map again takes before a base move (s):
+# a search, a turn in place to look all around, and the searches after it.
+FIND_TIMEOUT_S = 90.0
 # Seconds to open a TLS connection to the API before a message is refused.
 REACH_TIMEOUT_S = 5.0
 # Seconds without a first reply to a message before the chat says it waits.
@@ -195,8 +198,8 @@ NO_SAVED_MAP = (
     "map in Teleop's map."
 )
 NOT_LOCALIZED = (
-    "The robot isn't found on the map yet. Ask the operator to press Find "
-    "robot, or to drive it to an area the map covers."
+    "The robot isn't found on the map. Ask the operator to drive it to an "
+    "area the map covers."
 )
 NO_MAP_RUNNING = "The map isn't running. Ask the operator to show the map in Teleop."
 GUIDES_NOTE = (
@@ -393,8 +396,10 @@ spot on a surface.
 when the arm can't reach, and the base too on a robot with a lidar.
 - go_to_rest brings both arms back in. Use it at the end of a task, \
 before a survey and before driving, not between picks.
-- Moving the base needs a lidar and a saved map the robot is localized on. \
-To go somewhere on the map, use navigate with a waypoint name. For a short \
+- Moving the base needs a lidar and a saved map. When the robot isn't \
+found on the map, navigate, move_base and face_point find it first, \
+turning it in place if they must. To go somewhere on the map, use navigate \
+with a waypoint name. For a short \
 move, use move_base (at most 1 m and 180 degrees per call), and to turn \
 toward something you see, use face_point with its pixel. Use see_map to \
 see the map from above: where the robot is and which way it faces, the \
@@ -2046,6 +2051,10 @@ class AgentChat:
     async def navigate(self, waypoint: str) -> dict[str, Any]:
         if self._nav_request is None or self._nav_now is None:
             return _error("This robot has no map to drive on.")
+        if self._nav_pose is not None and self._pose() is None:
+            problem = await self._find_robot()
+            if problem:
+                return _error(problem)
         problem = self._nav_request(
             {"type": "nav-goto", "targets": [{"waypoint": waypoint}]}
         )
@@ -2074,6 +2083,44 @@ class AgentChat:
             if loop.time() > end:
                 self._nav_request({"type": "nav-stop"})
                 return "The drive took too long and was stopped."
+
+    async def _find_robot(self) -> str | None:
+        """Find the robot on the map when it is lost or not found yet, as
+        Find robot does, turning in place if that doesn't find it soon.
+        None once it is on the map, else why not."""
+        nav = self._nav_now() or {}
+        found = (nav.get("localization") or {}).get("state") == "ok"
+        if self._pose() is not None or found:
+            return None
+        assert self._nav_request is not None and self._nav_now is not None
+        problem = self._nav_request({"type": "nav-find"})
+        if problem:
+            return problem
+        loop = asyncio.get_running_loop()
+        end = loop.time() + FIND_TIMEOUT_S
+        while True:
+            await asyncio.sleep(NAV_POLL_S)
+            if self._stopping:
+                self._nav_request({"type": "nav-stop"})
+                return "Stopped by the operator."
+            if self._pose() is not None:
+                return None
+            nav = self._nav_now() or {}
+            if not nav.get("finding"):
+                if self._pose() is not None:
+                    return None
+                return nav.get("message") or NOT_LOCALIZED
+            if loop.time() > end:
+                self._nav_request({"type": "nav-stop"})
+                return NOT_LOCALIZED
+
+    async def _base_ready(self) -> str | None:
+        """Why the agent can't move the base now, or None. Finds the robot
+        on the map first when it is lost."""
+        blocker = self._base_blocker()
+        if blocker == NOT_LOCALIZED:
+            blocker = await self._find_robot()
+        return blocker
 
     def _base_blocker(self) -> str | None:
         """Why the agent can't move the base now, or None."""
@@ -2125,7 +2172,7 @@ class AgentChat:
     async def move_base(
         self, forward_cm: float, left_cm: float, turn_deg: float
     ) -> dict[str, Any]:
-        blocker = self._base_blocker()
+        blocker = await self._base_ready()
         if blocker:
             return _error(blocker)
         values = (forward_cm, left_cm, turn_deg)
@@ -2143,7 +2190,7 @@ class AgentChat:
         return _text({"arrived": True, **moved})
 
     async def face_point(self, args: dict[str, Any]) -> dict[str, Any]:
-        blocker = self._base_blocker()
+        blocker = await self._base_ready()
         if blocker:
             return _error(blocker)
         at = await self.pixel("face_point", args)
@@ -2218,6 +2265,12 @@ class AgentChat:
             if nav.get("driveBlocker"):
                 out["map"]["blocker"] = nav["driveBlocker"]
         blocker = self._base_blocker()
+        if blocker == NOT_LOCALIZED:
+            # Base moves find it first (see _find_robot).
+            blocker = None
+            out["map"]["found"] = False
+            if nav is not None and nav.get("message"):
+                out["map"]["why"] = nav["message"]
         out["base_moves"] = "available" if blocker is None else blocker
         now = self.setup_now()
         kept = self.memory.poses()
@@ -2302,6 +2355,9 @@ def _draw_map(
         ]
     if nav.get("localization"):
         info["localization"] = nav["localization"].get("state")
+        if info["localization"] != "ok" and nav.get("message"):
+            # Why it isn't found yet, and how close the search came.
+            info["localization_note"] = nav["message"]
     if not source:
         info["note"] = (
             "The base moves only on a saved map. On this live map you can see "
@@ -3226,8 +3282,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "the lidar map and stopping for obstacles: forward_cm (negative is "
         "back), left_cm (negative is right), then turn_deg (positive turns "
         "left). At most 100 cm and 180 degrees per call. Needs a lidar and a "
-        "saved map the robot is localized on. Returns when it arrives, can't "
-        "get there or is stopped.",
+        "saved map. When the robot isn't found on the map, it finds it first, "
+        "turning in place if it must. Returns when it arrives, can't get "
+        "there or is stopped.",
         schema(
             {
                 "forward_cm": {"type": "number"},

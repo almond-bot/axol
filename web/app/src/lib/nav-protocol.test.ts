@@ -25,6 +25,7 @@ describe("parseNavStatus", () => {
       blockedAt: [1.5, 0.5],
       waited: 4,
       localization: { state: "ok", match: 0.82 },
+      finding: true,
     })!
     expect(nav).toEqual({
       state: "blocked",
@@ -49,6 +50,7 @@ describe("parseNavStatus", () => {
       blockedAt: [1.5, 0.5],
       waited: 4,
       localization: { state: "ok", match: 0.82 },
+      finding: true,
       tour: null,
     })
     expect(navActive(nav)).toBe(true)

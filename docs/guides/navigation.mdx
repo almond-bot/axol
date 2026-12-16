@@ -215,7 +215,14 @@ When something is in the way, the robot waits, and a red marker on the map shows
 | **Retry** | Look for another way now. |
 | **Cancel** | Stop and drop the drive. |
 
-If the robot can't reach a stop, the panel says why. Press **Retry** to try the same stop again.
+If the robot can't reach a stop, the panel says why and where. Press **Retry** to try the same stop again.
+
+| Message | What to do |
+|---|---|
+| The saved map has something at (x, y) that the lidar doesn't see now. | If the thing is gone, press **Update map**, or drive the robot clear with the game controller. |
+| Something the robot saw earlier at (x, y) is in the way. | If it's gone, press **Clear remembered obstacles**. |
+| Something the lidar sees at (x, y) is in the way. | Move it, or pick another goal. |
+| The way crosses floor the map hasn't seen, near (x, y). | Update the map there. |
 
 #### Remembered obstacles
 
@@ -223,7 +230,7 @@ The robot drives around the pink squares on the map. They mark things it saw tha
 
 The drive stops when any of these happen:
 
-- You touch a drive control, a key or the game controller. You then have control.
+- You move a drive control, press a key or push a game controller stick. You then have control. A stick resting near its centre doesn't stop the drive.
 - You close the page, or you stop Teleop.
 - You choose another map or press **Find robot**.
 - The robot gets lost on the map.
@@ -268,7 +275,9 @@ axol nav.goto office bench dock --loop
 - It forgets one when it sees that the spot is clear, or when it hasn't seen it for 10 minutes. It forgets them all when you choose another map, press **Find robot** or press **Clear remembered obstacles**. The saved map changes only when you update it, or when **Keep maps up to date** is on. See [Keep the map up to date](#keep-the-map-up-to-date).
 - It plans through an object on the saved map once the lidar sees that the object is gone. The lidar must see through the spot in 3 scans and see nothing there. The spot the base stands on counts as clear. The saved map doesn't change, and the spot is blocked again as soon as the lidar sees something there.
 - It stops for anything that appears in its way, such as a person. After 1.5 seconds it drives around it with the same room, if there is space. If there isn't, it waits. After 60 seconds it gives up.
+- Axol's lift, arms and body hide part of the lidar's view, mostly behind the robot. When it finds no way to a stop, or it has waited 3 seconds, it turns once on the spot to look all around, then plans again. It does this once per stop, and only where it has room to turn.
 - Something close behind or beside the robot doesn't keep it from driving away from it, so it can leave a spot it was parked in, such as a desk.
+- Within 1.5 m of where it was parked, it can leave through a gap it fits through lined up, with less room at its sides than it keeps elsewhere. That is how it got in.
 - It slows to half speed when something is within 0.7 m of the base.
 - It stops if it can no longer match its scan to the map.
 - When the match stays under 80% for 5 seconds, it checks the whole map. If it finds itself somewhere else, it stops. Choose where to go again.
@@ -280,6 +289,8 @@ To see where the robot is on a saved map without driving it, pick the map in the
 The robot searches the whole map for itself. This takes a few seconds, so keep it still while it looks. At least 80% of what the lidar sees must be on the map, and no other place on the map may match about as well.
 
 Until it finds such a match, the Teleop page says **Finding the robot on the map** and the robot won't drive to a goal. It searches again by itself, at most 15 seconds after the last search, and stops when it is found. If it loses its place later, the page says **Lost the robot on the map** and it looks again the same way.
+
+When the agent moves the base while the robot isn't found, it searches right away, as **Find robot** does. If that doesn't find the robot within 6 seconds, the robot turns once on the spot to see all around, then searches again for up to 20 seconds. It turns only when nothing is within reach of its corners. Touching a drive control stops the turn. A match still needs 80%.
 
 To help it find itself:
 

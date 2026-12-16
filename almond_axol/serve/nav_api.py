@@ -31,6 +31,10 @@ way the robot travels to it):
 - ``{"type": "nav-set-pose", "x", "y", "yaw"}``: tell the localizer where the
   robot is.
 - ``{"type": "nav-clear-obstacles"}``: forget the remembered obstacles.
+- ``{"type": "nav-find"}``: find the robot on the map again, turning in
+  place to see all around if that doesn't find it soon
+  (:meth:`~almond_axol.nav.session.NavSession.find`). The status's
+  ``finding`` is true until it ends.
 - ``{"type": "nav-undo-map-change"}``: put back the version of the saved map
   from before its newest automatic change (see :mod:`almond_axol.nav.upkeep`).
 - ``{"type": "nav-stop"}`` and ``{"type": "nav-retry"}`` (look for a way
@@ -60,6 +64,7 @@ The map status's ``nav`` (see :meth:`NavApi.status`)::
      "eta": s | None, "blockedAt": [x, y] | None, "waited": s | None,
      "localization": {"state": "ok" | "searching" | "lost",
                       "match": 0..1 | None},
+     "finding": bool,
      "mapUpkeep": None | {"recording": bool,
                           "pending": {"added": int, "removed": int},
                           "last": None | {"time": unix s, "kind": "update" |
@@ -262,7 +267,7 @@ class _MapAutopilot:
         tour = self.tour
         if tour is not None:
             tour.stop(message)
-        if self.nav.navigating:
+        if self.nav.navigating or getattr(self.nav, "finding", False):
             self.nav.cancel(message)
 
 
@@ -353,6 +358,7 @@ class NavApi:
             "nav-delete-waypoint": self._delete_waypoint,
             "nav-set-pose": self._set_pose,
             "nav-clear-obstacles": self._clear_obstacles,
+            "nav-find": self._find,
             "nav-undo-map-change": self._undo_map_change,
         }
 
@@ -472,6 +478,17 @@ class NavApi:
         if error is not None:
             return error
         nav.goto(resolved, loop=loop)
+        return None
+
+    def _find(self, nav: Any, message: dict[str, Any]) -> str | None:
+        """Find the robot on the map, turning in place if it must."""
+        if self._on_map(nav):
+            return None
+        # It turns only through the drive session, like a drive to a goal.
+        error = self._arm(nav)
+        if error is not None:
+            return error
+        nav.find()
         return None
 
     def _stop(self, nav: Any, message: dict[str, Any]) -> str | None:
@@ -842,6 +859,7 @@ class NavApi:
             else [round(float(blocked[0]), 3), round(float(blocked[1]), 3)],
             "waited": None if waited is None else round(float(waited), 1),
             "localization": localization(st),
+            "finding": bool(getattr(st, "finding", False)),
             "mapUpkeep": _upkeep(getattr(st, "map_upkeep", None)),
             "tour": self._tour_status(live),
         }
@@ -863,6 +881,7 @@ class NavApi:
             getattr(st, "stop", 0),
             blocked is None,
             getattr(st, "localization", None),
+            getattr(st, "finding", False),
             _upkeep_key(getattr(st, "map_upkeep", None)),
             self._tour_key(live),
         )

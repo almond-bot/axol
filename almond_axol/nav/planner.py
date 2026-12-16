@@ -38,6 +38,15 @@ shows something there again. :attr:`Planner.occupied` and
 A drive can be kept to some of the floor (:meth:`Planner.set_allowed`): a
 tour of the map (:mod:`.tour`) keeps to the route the map was driven on, so
 it never crosses floor nobody drove, such as cables the lidar can't see.
+
+A robot parked in a pocket of mapped furniture (Axol at a desk, tables
+behind it) may leave between mapped things closer than the tight radius,
+down to half its width, within :attr:`PlannerConfig.escape_reach` of where
+it stands: it got in that way (:meth:`Planner.drivable_from`).
+
+When there is no path, :meth:`Planner.blockers` says what is in the way and
+where, and from which layer: the saved map, an obstacle seen now, a
+remembered one, or floor the map hasn't seen.
 """
 
 from __future__ import annotations
@@ -55,6 +64,42 @@ from .mapping import FREE, OCCUPIED, OccupancyGrid
 
 class NoPath(RuntimeError):
     """No collision-free path between the two points."""
+
+
+#: The second sentence of :class:`NoPath` when nothing more is known.
+NO_PATH = "No clear path to the goal. Something blocks every way there."
+
+# Kinds of :class:`Blocker`.
+MAPPED = "map"
+LIVE = "live"
+REMEMBERED = "remembered"
+UNKNOWN = "unknown"
+ROUTE = "route"
+
+
+@dataclass
+class Blocker:
+    """What keeps a path from the goal (see :meth:`Planner.blocker`).
+
+    Attributes:
+        kind:  :data:`MAPPED` (something on the saved map), :data:`LIVE` (an
+               obstacle seen now), :data:`REMEMBERED` (one seen earlier),
+               :data:`UNKNOWN` (floor the map hasn't seen) or :data:`ROUTE`
+               (off the floor the drive is kept to).
+        point: Map-frame ``(x, y)`` of the thing in the way, or of the
+               unknown floor.
+        where: Map-frame ``(x, y)`` where the way stops fitting.
+        size:  For :data:`MAPPED`, how many planning cells the mapped thing
+               it belongs to covers (touching cells count as one thing): a
+               table is small, a wall joined to the room's walls large.
+    """
+
+    kind: str
+    point: tuple[float, float]
+    where: tuple[float, float]
+    size: int = 0
+    #: For :data:`MAPPED`, which mapped thing (see :meth:`Planner.thing`).
+    thing: int = 0
 
 
 @dataclass
@@ -90,6 +135,16 @@ class PlannerConfig:
         start_escape: Distance (m) around the start the robot may cross even
                       if it is closer to an obstacle than ``robot_radius``
                       (it is already there).
+        escape_reach: Up to this far (m) from the start, a robot parked in a
+                      tight spot may leave between mapped things it fits
+                      between lined up with no side margin
+                      (``escape_radius``): that is how it got in.
+        escape_radius: Closest the base's centre may come to a mapped wall
+                      within ``escape_reach`` of the start (m): half its
+                      width. Measured to the edge of the wall's map cell, so
+                      the true gap is up to one map cell (5 cm) wider.
+        escape_cost:  Extra cost per metre in those cells, on top of
+                      ``tight_cost``, so a path squeezes out only when it must.
         layer_clearance: Extra distance (m) beyond ``robot_radius`` the path
                       must keep from remembered obstacles (see
                       :meth:`Planner.set_layer`). They can be people who
@@ -118,6 +173,9 @@ class PlannerConfig:
     resolution: float = 0.05
     layer_resolution: float = 0.1
     start_escape: float = 0.4
+    escape_reach: float = 1.5
+    escape_radius: float = 0.265
+    escape_cost: float = 10.0
     layer_clearance: float = 0.21
     layer_tight_radius: float = 0.38
     layer_cost: float = 6.0
@@ -191,12 +249,15 @@ class Planner:
             centres = np.full(self.shape, np.inf)
         # Clearance from anything: drives the cost and the roomy test.
         self.distance = np.minimum(self.wall_distance, near_dynamic)
-        self.traversable = (
+        # Clear of live and remembered obstacles, whatever the walls allow.
+        self._dynamic_ok = (
             self.floor
             & ~blocked
-            & (self.wall_distance >= cfg.tight_radius - _EPS)
             & (centres > cfg.robot_radius)
             & (self.layer_distance > self._layer_radius)
+        )
+        self.traversable = self._dynamic_ok & (
+            self.wall_distance >= cfg.tight_radius - _EPS
         )
         if self.allowed is not None:
             self.traversable &= self.allowed
@@ -393,7 +454,10 @@ class Planner:
         """The cells a path from ``start`` may use: the traversable cells,
         plus the free cells within :attr:`PlannerConfig.start_escape` of the
         start and the start's own cell, so the robot can leave a tight spot
-        it is already in."""
+        it is already in. Up to :attr:`PlannerConfig.escape_reach` from the
+        start it may also pass mapped walls as close as
+        :attr:`PlannerConfig.escape_radius`: a robot parked in a pocket
+        leaves the way it came in."""
         ok = self.traversable.copy()
         sr, sc = (int(v) for v in self.cell(*start))
         if not self._in(sr, sc):
@@ -409,7 +473,35 @@ class Planner:
         )
         # The robot is there, however close it stands to something.
         ok[sr, sc] = True
+        self._escape(ok, sr, sc)
         return ok
+
+    def _escape(self, ok: np.ndarray, sr: int, sc: int) -> None:
+        """Add to ``ok`` the cells within :attr:`PlannerConfig.escape_reach`
+        of the start that the base reaches from it between mapped walls no
+        closer than :attr:`PlannerConfig.escape_radius`, and clear of live and
+        remembered obstacles."""
+        cfg = self.config
+        reach = int(math.ceil(cfg.escape_reach / self.res))
+        if reach <= 0:
+            return
+        r0, r1 = max(0, sr - reach), min(self.shape[0], sr + reach + 1)
+        c0, c1 = max(0, sc - reach), min(self.shape[1], sc + reach + 1)
+        win = (slice(r0, r1), slice(c0, c1))
+        yy, xx = np.mgrid[r0:r1, c0:c1]
+        within = (yy - sr) ** 2 + (xx - sc) ** 2 <= reach**2
+        fits = (
+            within
+            & self._dynamic_ok[win]
+            & (self.wall_distance[win] >= cfg.escape_radius - _EPS)
+        )
+        if self.allowed is not None:
+            fits &= self.allowed[win]
+        fits |= ok[win] & within
+        labels, _ = ndimage.label(fits, structure=np.ones((3, 3), bool))
+        here = labels[sr - r0, sc - c0]
+        if here:
+            ok[win] |= labels == here
 
     def plan(
         self, start: tuple[float, float], goal: tuple[float, float]
@@ -438,6 +530,29 @@ class Planner:
 
         H, W = self.shape
         idx = np.arange(H * W).reshape(H, W)
+        dist, pred = dijkstra(
+            self._graph(ok, self._node_cost()),
+            indices=idx[sr, sc],
+            return_predecessors=True,
+        )
+        target = idx[gr, gc]
+        if not np.isfinite(dist[target]):
+            raise NoPath(NO_PATH)
+        cells = _trace(pred, target, idx[sr, sc], W)
+        # Shortcuts must keep half the preferred clearance, so a shortened path
+        # still keeps to the middle of a corridor. Through a tight stretch a
+        # shortcut may not come closer to a wall than the cell path did, so
+        # it straightens the cells' steps but stays centred.
+        strict = ok & (self.distance > cfg.robot_radius + 0.5 * cfg.clearance)
+        path = self._shortcut(cells, ok, strict)
+        pts = [tuple(map(float, self.world(r, c))) for r, c in path]
+        pts[0] = (float(start[0]), float(start[1]))
+        pts[-1] = (float(goal[0]), float(goal[1]))
+        return pts
+
+    def _node_cost(self) -> np.ndarray:
+        """Cost per metre of driving through each cell."""
+        cfg = self.config
         extra = np.clip(
             (cfg.robot_radius + cfg.clearance - self.distance)
             / max(cfg.clearance, 1e-6),
@@ -456,6 +571,11 @@ class Planner:
         node_cost = (
             1.0 + cfg.clearance_cost * extra + cfg.tight_cost * tight * (1.0 + depth)
         )
+        # Closer to a mapped wall than the tight limit: only to leave a spot
+        # it was parked in (see drivable_from).
+        node_cost = node_cost + cfg.escape_cost * (
+            self.wall_distance < cfg.tight_radius - _EPS
+        )
         if self._layer.any():
             # Closer than the usual room to a remembered obstacle costs
             # extra, more the closer, like a tight doorway.
@@ -467,6 +587,12 @@ class Planner:
                 1,
             )
             node_cost = node_cost + cfg.layer_cost * close * (1.0 + squeeze)
+        return node_cost
+
+    def _graph(self, ok: np.ndarray, node_cost: np.ndarray) -> csr_matrix:
+        """The 8-connected graph of the ``ok`` cells, weighted by ``node_cost``."""
+        H, W = self.shape
+        idx = np.arange(H * W).reshape(H, W)
         rows, cols, weights = [], [], []
         for dr, dc in _NEIGHBOURS:
             src_r = slice(max(0, -dr), H - max(0, dr))
@@ -485,31 +611,149 @@ class Planner:
             rows.append(ia)
             cols.append(ib)
             weights.append(step * 0.5 * (ca + cb))
-        graph = csr_matrix(
+        return csr_matrix(
             (np.concatenate(weights), (np.concatenate(rows), np.concatenate(cols))),
             shape=(H * W, H * W),
         )
-        dist, pred = dijkstra(graph, indices=idx[sr, sc], return_predecessors=True)
-        target = idx[gr, gc]
-        if not np.isfinite(dist[target]):
-            raise NoPath("No clear path to the goal. Something blocks every way there.")
-        cells = []
-        node = target
-        while node >= 0 and node != idx[sr, sc]:
-            cells.append(divmod(int(node), W))
-            node = pred[node]
-        cells.append((sr, sc))
-        cells.reverse()
-        # Shortcuts must keep half the preferred clearance, so a shortened path
-        # still keeps to the middle of a corridor. Through a tight stretch a
-        # shortcut may not come closer to a wall than the cell path did, so
-        # it straightens the cells' steps but stays centred.
-        strict = ok & (self.distance > cfg.robot_radius + 0.5 * cfg.clearance)
-        path = self._shortcut(cells, ok, strict)
-        pts = [tuple(map(float, self.world(r, c))) for r, c in path]
-        pts[0] = (float(start[0]), float(start[1]))
-        pts[-1] = (float(goal[0]), float(goal[1]))
-        return pts
+
+    def blocker(
+        self, start: tuple[float, float], goal: tuple[float, float]
+    ) -> Blocker | None:
+        """The first of :meth:`blockers`, or None."""
+        found = self.blockers(start, goal)
+        return found[0] if found else None
+
+    def blockers(
+        self, start: tuple[float, float], goal: tuple[float, float]
+    ) -> list[Blocker]:
+        """What keeps :meth:`plan` from finding a path: empty when it finds
+        one (or the start or goal is off the map).
+
+        Plans again with every cell allowed, at a high cost for the cells a
+        path may not use, and lists what keeps that path out of each such
+        cell, nearest the start first: the thing that leaves it no room, and
+        which layer it comes from. A goal the base doesn't fit at lists what
+        crowds the goal.
+        """
+        sr, sc = (int(v) for v in self.cell(*start))
+        gr, gc = (int(v) for v in self.cell(*goal))
+        if not (self._in(sr, sc) and self._in(gr, gc)):
+            return []
+        try:
+            self.plan(start, goal)
+            return []
+        except NoPath:
+            pass
+        ok = self.drivable_from(start)
+        H, W = self.shape
+        if not (
+            self.traversable[gr, gc]
+            or (
+                ok[gr, gc] and self.distance[gr, gc] >= self.distance[sr, sc] - self.res
+            )
+        ):
+            return self._why(gr, gc, (sr, sc))
+        idx = np.arange(H * W).reshape(H, W)
+        # Each cell a path may not use costs as much as a long drive, so the
+        # path crosses as few as it can, and going through something costs
+        # far more than squeezing past it.
+        cost = np.where(ok, self._node_cost(), 1000.0 / self.res)
+        cost = np.where(self._blocked(), 20_000.0 / self.res, cost)
+        _, pred = dijkstra(
+            self._graph(np.ones(self.shape, bool), cost),
+            indices=idx[sr, sc],
+            return_predecessors=True,
+        )
+        out: list[Blocker] = []
+        seen: set[tuple[str, tuple[float, float]]] = set()
+        for r, c in _trace(pred, idx[gr, gc], idx[sr, sc], W):
+            if ok[r, c]:
+                continue
+            for b in self._why(r, c, (sr, sc)):
+                if (b.kind, b.point) not in seen:
+                    seen.add((b.kind, b.point))
+                    out.append(b)
+        return out
+
+    def _near(
+        self, mask: np.ndarray, r: int, c: int, reach: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The ``mask`` cells within ``reach`` (m) of cell ``(r, c)``: rows,
+        columns and centre distances."""
+        k = int(math.ceil(reach / self.res)) + 1
+        r0, c0 = max(0, r - k), max(0, c - k)
+        rows, cols = np.nonzero(mask[r0 : r + k + 1, c0 : c + k + 1])
+        rows, cols = rows + r0, cols + c0
+        d = np.hypot(rows - r, cols - c) * self.res
+        keep = d <= reach + _EPS
+        return rows[keep], cols[keep], d[keep]
+
+    def thing(self, label: int) -> tuple[slice, slice, np.ndarray]:
+        """The cells of one mapped thing (a :attr:`Blocker.thing`): a window
+        of the grid around it and its mask there."""
+        labels, _ = self._things()
+        rows, cols = np.nonzero(labels == label)
+        if not len(rows):
+            return slice(0, 0), slice(0, 0), np.zeros((0, 0), bool)
+        win = (slice(rows.min(), rows.max() + 1), slice(cols.min(), cols.max() + 1))
+        return win[0], win[1], labels[win] == label
+
+    def _things(self) -> tuple[np.ndarray, np.ndarray]:
+        """The mapped walls as separate things: a label per cell, and each
+        label's size in cells."""
+        cached = getattr(self, "_things_cache", None)
+        if cached is not None and cached[0] is self.walls:
+            return cached[1], cached[2]
+        labels, n = ndimage.label(self.walls, structure=np.ones((3, 3), bool))
+        sizes = np.bincount(labels.ravel(), minlength=n + 1)
+        self._things_cache = (self.walls, labels, sizes)
+        return labels, sizes
+
+    def _why(self, r: int, c: int, start: tuple[int, int]) -> list[Blocker]:
+        """Why a path from the ``start`` cell may not use cell ``(r, c)``:
+        each rule it breaks, live obstacles first, then remembered ones,
+        then the map."""
+        cfg = self.config
+        where = tuple(float(v) for v in self.world(r, c))
+        if not (self.floor[r, c] or self.walls[r, c]):
+            return [Blocker(UNKNOWN, where, where)]  # type: ignore[arg-type]
+        if self.allowed is not None and not self.allowed[r, c]:
+            return [Blocker(ROUTE, where, where)]  # type: ignore[arg-type]
+        near = math.hypot(r - start[0], c - start[1]) * self.res <= cfg.escape_reach
+        wall_room = cfg.escape_radius if near else cfg.tight_radius
+        out = []
+        for kind, mask, room in (
+            (LIVE, self._extra, cfg.robot_radius),
+            (REMEMBERED, self._layer, self._layer_radius),
+        ):
+            if not mask.any():
+                continue
+            rows, cols, d = self._near(mask, r, c, room)
+            for i in np.argsort(d, kind="stable"):
+                if d[i] <= room:
+                    point = tuple(float(v) for v in self.world(rows[i], cols[i]))
+                    out.append(Blocker(kind, point, where))  # type: ignore[arg-type]
+        # Mapped walls closer than the room, and the things across the
+        # narrow spot from them: either may be what is gone. One point per
+        # thing, its nearest.
+        rows, cols, d = self._near(self.walls, r, c, 2.0 * wall_room)
+        # Walls are measured to the edge of their map cell.
+        d = np.maximum(d - 0.5 * self.res, 0.0)
+        if len(d) and d.min() < wall_room - _EPS:
+            labels, sizes = self._things()
+            taken: set[int] = set()
+            for i in np.argsort(d, kind="stable"):
+                label = int(labels[rows[i], cols[i]])
+                if label in taken:
+                    continue
+                taken.add(label)
+                point = tuple(float(v) for v in self.world(rows[i], cols[i]))
+                out.append(
+                    Blocker(MAPPED, point, where, int(sizes[label]), label)  # type: ignore[arg-type]
+                )
+        # Empty for a cell that is only cut off from a tight start: the cell
+        # that cuts it off is listed for itself.
+        return out
 
     def _line_ok(
         self,
@@ -585,6 +829,18 @@ def _wall_distance(
         # The centre is a map cell's centre: half a cell to its edge.
         centre = np.maximum(blocks[:, m, :, m] - 0.5, 0.0)
     return centre * resolution
+
+
+def _trace(pred: np.ndarray, target: int, source: int, W: int) -> list[tuple[int, int]]:
+    """The cells of Dijkstra's path from ``source`` to ``target``."""
+    cells = []
+    node = target
+    while node >= 0 and node != source:
+        cells.append(divmod(int(node), W))
+        node = pred[node]
+    cells.append(divmod(int(source), W))
+    cells.reverse()
+    return cells
 
 
 def path_length(path: list[tuple[float, float]]) -> float:

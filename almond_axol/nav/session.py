@@ -15,6 +15,17 @@ directly. :meth:`NavSession.start` runs it on a thread over a live
 (the control panel's live map) hands each fix to :meth:`NavSession.follow`
 instead, and reads the command to send with :meth:`NavSession.drive_command`.
 
+When it finds no way to a goal, or the way stays blocked for
+:attr:`NavConfig.look_after` s, it turns once on the spot to look all around
+(where it has room to), then plans again: the lift, the arms and the body
+hide part of the lidar's view. When it still can't go, the message says what
+blocks the way and where (:meth:`~.planner.Planner.blockers`).
+
+:meth:`NavSession.find` finds a lost robot on the map again on request (the
+agent asks before it moves the base): a search at once, as Find robot does,
+then a turn in place that keeps a scan every few degrees, so the next search
+sees all around, at the usual bar.
+
 For the control panel it also answers without driving: :meth:`NavSession.preview`
 plans a path and estimates the time, and :meth:`NavSession.status` reports
 the whole route, the stop it is on, the time left and, while it waits,
@@ -49,6 +60,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
+from scipy import ndimage
 
 from ..lidar.stream import ImuSample, LidarFrame
 from .controller import DriveCommand, DriveConfig, PathFollower
@@ -65,7 +77,18 @@ from .localization import (
 from .mapping import Map
 from .obstacles import ObstacleLayer, ObstacleLayerConfig
 from .odometry import OdometryConfig
-from .planner import NoPath, Planner, PlannerConfig, path_length
+from .planner import (
+    LIVE,
+    MAPPED,
+    NO_PATH,
+    REMEMBERED,
+    UNKNOWN,
+    Blocker,
+    NoPath,
+    Planner,
+    PlannerConfig,
+    path_length,
+)
 from .safety import (
     ObstacleMonitor,
     SafetyConfig,
@@ -137,6 +160,26 @@ class NavConfig:
     # Drop the goal when the robot gets lost, instead of driving on to it
     # once it is found again.
     stop_when_lost: bool = False
+    # Turn in place once per goal to look all around before giving up: when
+    # no way is found from where it stands, or the way stays blocked for
+    # look_after s. The lift, the arms and the body hide part of the lidar's
+    # view, and what was hidden can show a way (see NavSession._start_look).
+    look_around: bool = True
+    look_after: float = 3.0
+    # How far it turns (rad), how fast (rad/s), and the most it takes (s).
+    look_turn: float = 2.0 * math.pi
+    look_speed: float = 0.4
+    look_timeout: float = 30.0
+    # Finding the robot on the map on request (NavSession.find): search for
+    # find_turn_after s, then turn in place once to see all around, keeping
+    # a scan every find_spread_deg of the turn, then search for find_wait s.
+    find_turn_after: float = 6.0
+    find_spread_deg: float = 9.0
+    find_wait: float = 20.0
+    # A scan point this close (m) to a mapped thing, in the last seen_for
+    # s, counts as the lidar seeing it now.
+    seen_tolerance: float = 0.15
+    seen_for: float = 30.0
 
 
 @dataclass
@@ -177,6 +220,8 @@ class NavStatus:
     waited: float | None = None
     # Keeping the map up to date (see NavSession.map_upkeep_status), or None.
     map_upkeep: dict | None = None
+    # Finding the robot on the map on request (NavSession.find).
+    finding: bool = False
 
 
 @dataclass
@@ -188,6 +233,25 @@ class Preview:
     length: float
     eta: float | None
     message: str | None
+
+
+@dataclass
+class _Find:
+    """Finding the robot on the map on request (see NavSession.find)."""
+
+    phase: str  # "search", "turn" or "wait"
+    at: float  # when the phase began
+    yaw: float = 0.0  # heading at the last frame while turning (rad)
+    turned: float = 0.0
+
+
+@dataclass
+class _Look:
+    """A turn in place to look all around (see NavSession._start_look)."""
+
+    yaw: float  # heading at the last fix (rad)
+    since: float
+    turned: float = 0.0  # how far it has turned so far (rad)
 
 
 @dataclass
@@ -311,6 +375,26 @@ class NavSession:
         self._blocked_at: tuple[float, float] | None = None
         self._waited: float | None = None
         self._unseen_last = np.zeros((0, 2))
+        # Finding the robot on the map on request, and a request not taken yet.
+        self._find: _Find | None = None
+        self._find_request = False
+        # How the last find ended without finding the robot, shown until it
+        # is found or asked to find it again.
+        self._find_failed: str | None = None
+        # Turning in place to look all around, and whether it already did
+        # for this goal.
+        self._look: _Look | None = None
+        self._looked = False
+        # Why the last plan failed: (start, goal, NoPath text).
+        self._no_path: tuple[tuple[float, float], tuple[float, float], str] | None = (
+            None
+        )
+        # The latest scan in the map frame, with heights above the floor,
+        # and when a scan last had a point the robot could hit in each
+        # planner cell.
+        self._last_level: np.ndarray | None = None
+        self._hit_at = np.full(self.planner.shape, -math.inf)
+        self._now = -math.inf
         self._goal: _Goal | None = None
         self._follower: PathFollower | None = None
         self.path: list[tuple[float, float]] = []
@@ -376,8 +460,40 @@ class NavSession:
         self._stop = stop
         self._go_to_stop()
 
+    def find(self) -> None:
+        """Find the robot on the map again, as Find robot does, and turn in
+        place to see all around if that doesn't find it soon.
+
+        For a robot that is lost or not found yet (pushed by hand, or after
+        the power or the lidar came back). A match counts only at the usual
+        bar (:data:`~.localization.MATCH_RATIO`). Nothing happens when the
+        robot is on the map. :attr:`finding` says whether it is still at it;
+        the status message says how it ended.
+        """
+        with self._lock:
+            fix = self.fix
+            if fix is not None and fix.localized and self.state != NOT_LOCALIZED:
+                return
+            self._find_request = True
+
+    @property
+    def finding(self) -> bool:
+        """Whether a :meth:`find` is under way."""
+        with self._lock:
+            return self._find_request or self._find is not None
+
+    def _end_find(self, now: float) -> None:
+        if self._find is None:
+            return
+        self._find = None
+        self.localizer.gather(None)
+        self._set_command(0.0, 0.0, 0.0, now)
+
     def cancel(self, message: str = "Stopped.") -> None:
         with self._lock:
+            self._find_request = False
+            if self._find is not None:
+                self._end_find(time.monotonic())
             self._drop_route()
             self._resume = None
             self._set_command(0.0, 0.0, 0.0)
@@ -412,6 +528,7 @@ class NavSession:
     def _drop_route(self) -> None:
         self._route = []
         self._stop = 0
+        self._look = None
         self._goal = None
         self._follower = None
         self.path = []
@@ -528,8 +645,9 @@ class NavSession:
             except NoPath as exc:
                 path = self._plan_through_remembered(a, b)
                 if path is None:
+                    why = self._explain(a, b, str(exc))
                     return Preview(
-                        False, [], 0.0, None, f"Can't reach {goal.name}: {exc}"
+                        False, [], 0.0, None, f"Can't reach {goal.name}: {why}"
                     )
                 note = (
                     "Remembered obstacles block the way. The robot drives up "
@@ -547,6 +665,8 @@ class NavSession:
     def _go_to_stop(self) -> None:
         goal = self._route[self._stop]
         self._goal = goal
+        self._look = None
+        self._looked = False
         self._follower = None
         self._blocked_since = None
         self._blocked_at = None
@@ -594,6 +714,7 @@ class NavSession:
             if path is None:
                 self.path = []
                 self._follower = None
+                self._no_path = (start, end, str(exc))
                 self.message = f"Can't reach {self._goal.name}: {exc}"
                 return False
         self.path = path
@@ -656,6 +777,7 @@ class NavSession:
             self.last_points = None
             if self._goal is not None or self.state == DRIVING:
                 self._set_command(0.0, 0.0, 0.0, now)
+            self._look = None
             if self.config.stop_when_lost:
                 self._drop_route()
             if fix.state == LOST:
@@ -668,6 +790,81 @@ class NavSession:
                 searched = self.localizer.searches > 0
                 self.state = NOT_LOCALIZED if searched else LOCALIZING
                 self.message = STILL_LOOKING if searched else LOOKING
+                if searched and fix.match_ratio > 0.0:
+                    # Say how close the search came, and what helps.
+                    self.message = (
+                        "Still looking for the robot on the map: the best match "
+                        f"is {round(fix.match_ratio * 100)}%, and it needs "
+                        f"{round(MATCH_RATIO * 100)}%. Turn the robot so the "
+                        "lidar sees walls the map has, or press Find robot."
+                    )
+            if self._find_failed is not None:
+                self.message = self._find_failed
+            if self._find_request:
+                self._find_request = False
+                self._find_failed = None
+                if self._find is None:
+                    self._find = _Find("search", now)
+                    # Search again at once, from the start, as Find robot does.
+                    self.localizer.look()
+            if self._find is not None:
+                self._find_step(fix, now)
+
+    def _find_step(self, fix: Fix, now: float) -> None:
+        """One frame of :meth:`find` while the robot isn't found."""
+        cfg = self.config
+        f = self._find
+        assert f is not None
+        points = fix.odometry.points.astype(np.float64)
+        plane = floor_plane(points, cfg.safety)
+        level_base = points.copy()
+        level_base[:, 2] = floor_heights(points, plane, cfg.safety)
+        yaw = fix.pose2d.yaw
+        if f.phase == "search":
+            self.message = LOOKING
+            if now - f.at < cfg.find_turn_after:
+                return
+            if self._room_to_turn(level_base):
+                f.phase, f.at, f.yaw = "turn", now, yaw
+                self.localizer.gather(math.radians(cfg.find_spread_deg))
+            else:
+                f.phase, f.at = "wait", now
+        if f.phase == "turn":
+            f.turned += abs(math.remainder(yaw - f.yaw, 2 * math.pi))
+            f.yaw = yaw
+            verdict = self.monitor.check(level_base, 0.0, 0.0)
+            if (
+                f.turned < cfg.look_turn
+                and not verdict.stop
+                and now - f.at < cfg.look_timeout
+            ):
+                self.message = "Turning in place to look all around for the robot."
+                self._set_command(0.0, 0.0, cfg.look_speed, now)
+                return
+            self.localizer.gather(None)
+            self._set_command(0.0, 0.0, 0.0, now)
+            f.phase, f.at = "wait", now
+        self.message = LOOKING
+        if now - f.at < cfg.find_wait:
+            return
+        self._end_find(now)
+        best = round(fix.match_ratio * 100)
+        self._find_failed = self.message = (
+            f"Couldn't find the robot on the map: the best match is {best}%, and "
+            f"it needs {round(MATCH_RATIO * 100)}%. Drive it where the lidar "
+            "sees walls the map has, then try again."
+        )
+
+    def _room_to_turn(self, level_base: np.ndarray) -> bool:
+        """Whether the scan shows the circle the base's corners sweep clear,
+        with the obstacle monitor's turning margin."""
+        safety = self.config.safety
+        reach = math.hypot(safety.half_length, safety.half_width) + safety.turn_margin
+        z = level_base[:, 2]
+        band = (z >= safety.band_low) & (z <= safety.band_high)
+        close = np.hypot(level_base[band, 0], level_base[band, 1]) <= reach
+        # As many points as stop the obstacle monitor: one is noise.
+        return int(close.sum()) < safety.min_points
 
     def _found_elsewhere(self, now: float) -> None:
         """The robot was driving from the wrong place on the map: stop."""
@@ -700,6 +897,12 @@ class NavSession:
         if not fix.localized:
             self._not_localized(fix, now)
             return None
+        with self._lock:
+            self._find_failed = None
+            if self._find is not None or self._find_request:
+                self._find_request = False
+                self._end_find(now)
+                self.message = "Found the robot on the map."
         if fix.moved:
             self._found_elsewhere(now)
         pose = fix.pose2d
@@ -728,6 +931,8 @@ class NavSession:
                 self.message = "Ready."
             self.fix = fix
             self.last_points = points_map.astype(np.float32)
+            self._last_level = level
+            self._note_hits(level, now)
             if (
                 now - self._saved_pose_at > 2.0
                 and fix.match_ratio >= MATCH_RATIO
@@ -754,9 +959,20 @@ class NavSession:
                 if self.state == DRIVING:
                     self.state = IDLE
                 return None
+            if self._look is not None:
+                return self._look_step(pose, level_base, level, known, now)
             if self._follower is None and not self._plan(pose):
+                name = self._goal.name
+                if self._start_look(
+                    pose, level_base, level, now, f"No way to {name} found yet."
+                ):
+                    return self._look_step(pose, level_base, level, known, now)
                 self._set_command(0.0, 0.0, 0.0, now)
                 self.state = FAILED
+                if self._no_path is not None:
+                    self.message = (
+                        f"Can't reach {name}: {self._explain(*self._no_path)}"
+                    )
                 self._fail()
                 return None
             assert self._follower is not None
@@ -792,10 +1008,16 @@ class NavSession:
                     pose, level_base, points_map, known, self._unseen_last, safety
                 )
                 self.message = f"Something is in the way. Waiting ({waited:.0f} s)."
+                if waited > self.config.look_after and self._start_look(
+                    pose, level_base, level, now, "Still blocked."
+                ):
+                    return None
                 if waited > self.config.give_up_after:
                     self.state = FAILED
+                    at = self._blocked_at
+                    where = "" if at is None else f" at ({at[0]:.1f}, {at[1]:.1f})"
                     self.message = (
-                        f"Gave up on {self._goal.name}: the way stayed blocked."
+                        f"Gave up on {self._goal.name}: the way stayed blocked{where}."
                     )
                     self._fail()
                 elif (
@@ -827,6 +1049,208 @@ class NavSession:
                 return cmd
             self._set_command(cmd.vx, cmd.vy, cmd.wz, now)
             return cmd
+
+    # -- looking all around ------------------------------------------------
+
+    def _can_look(
+        self, pose: Pose2D, level_base: np.ndarray, level: np.ndarray
+    ) -> bool:
+        """Whether the base may turn a full circle on the spot now.
+
+        Nothing the map has, the lidar sees or the robot remembers may lie in
+        the circle its corners sweep, with the obstacle monitor's turning
+        margin for what the lidar sees. Mapped walls are measured to their
+        cell's edge, so half a map cell less counts.
+        """
+        cfg = self.config
+        if not cfg.look_around or self._looked:
+            return False
+        safety = cfg.safety
+        corner = math.hypot(safety.half_length, safety.half_width)
+        p = self.planner
+        r, c = (int(v) for v in p.cell(pose.x, pose.y))
+        if not (0 <= r < p.shape[0] and 0 <= c < p.shape[1]):
+            return False
+        if p.wall_distance[r, c] < corner - 0.5 * p.res:
+            return False
+        if not self._room_to_turn(level_base):
+            return False
+        reach = corner + safety.turn_margin
+        unseen = self._unseen_obstacles(pose, level)
+        return not np.any(np.hypot(unseen[:, 0], unseen[:, 1]) <= reach)
+
+    def _start_look(
+        self,
+        pose: Pose2D,
+        level_base: np.ndarray,
+        level: np.ndarray,
+        now: float,
+        why: str,
+    ) -> bool:
+        """Turn in place to look all around, once per goal, if it may.
+
+        Axol's lift, arms and body hide part of the lidar's view, mostly
+        behind it, and the lidar's pattern fills in over time. A full turn
+        shows that floor: mapped things that are gone clear (:mod:`.stale`)
+        and remembered ones it sees through drop. Then it plans again.
+        """
+        if not self._can_look(pose, level_base, level):
+            return False
+        self._look = _Look(pose.yaw, now)
+        self._follower = None
+        self.path = []
+        self.state = DRIVING
+        self._blocked_since = None
+        self._blocked_at = None
+        self._waited = None
+        self.message = f"{why} Turning in place to look all around."
+        return True
+
+    def _look_step(
+        self,
+        pose: Pose2D,
+        level_base: np.ndarray,
+        level: np.ndarray,
+        known: np.ndarray,
+        now: float,
+    ) -> DriveCommand | None:
+        """Keep turning, or stop and plan again once it has looked all around."""
+        cfg = self.config
+        look = self._look
+        assert look is not None and self._goal is not None
+        look.turned += abs(math.remainder(pose.yaw - look.yaw, 2 * math.pi))
+        look.yaw = pose.yaw
+        done = look.turned >= cfg.look_turn or now - look.since > cfg.look_timeout
+        if not done:
+            self._unseen_last = self._unseen_obstacles(pose, level)
+            verdict = self.monitor.check(
+                level_base, 0.0, 0.0, known=known, unseen=self._unseen_last
+            )
+            self._nearest = verdict.nearest
+            # Something came close: stop turning.
+            done = verdict.stop
+        if done:
+            self._look = None
+            self._looked = True
+            self._follower = None
+            self._set_command(0.0, 0.0, 0.0, now)
+            self.message = f"Looked all around. Looking for a way to {self._goal.name}."
+            return None
+        self._set_command(0.0, 0.0, cfg.look_speed, now)
+        return DriveCommand(0.0, 0.0, cfg.look_speed, self._remaining, False)
+
+    # -- explaining a failed plan ---------------------------------------------
+
+    def _explain(
+        self, start: tuple[float, float], goal: tuple[float, float], text: str
+    ) -> str:
+        """``text`` (a :class:`NoPath` message) with what blocks the way."""
+        if text == NO_PATH:
+            head = "No clear path to the goal."
+        elif text.startswith("The goal is too close"):
+            head = text
+        else:
+            return text
+        try:
+            found = self.planner.blockers(start, goal)
+        except Exception:  # noqa: BLE001 - the plain message still helps
+            _logger.exception("nav: explaining a failed plan failed")
+            found = []
+        detail = self._describe(found)
+        if detail is None:
+            return text
+        return f"{head} {detail}"
+
+    def _describe(self, found: list[Blocker]) -> str | None:
+        """What an operator reads about what blocks the way (see
+        :meth:`.planner.Planner.blockers`): something on the saved map the
+        lidar doesn't see now first, as the operator can fix that, then
+        obstacles seen now, then remembered ones."""
+        # Furniture before walls: a small thing on the map is more likely gone.
+        mapped = sorted((b for b in found if b.kind == MAPPED), key=lambda b: b.size)
+        mapped = mapped[:50]
+        if mapped and self._last_level is not None:
+            checked: set[int] = set()
+            for b in mapped:
+                if b.thing in checked:
+                    continue
+                checked.add(b.thing)
+                if not self._sees_thing(b):
+                    x, y = b.point
+                    return (
+                        f"The saved map has something at ({x:.1f}, {y:.1f}) that "
+                        "the lidar doesn't see now. If it's gone, press Update "
+                        "map, or drive the robot clear with the controller."
+                    )
+        for b in found:
+            x, y = b.point
+            at = f"({x:.1f}, {y:.1f})"
+            if b.kind == LIVE:
+                return f"Something the lidar sees at {at} is in the way."
+            if b.kind == REMEMBERED:
+                return (
+                    f"Something the robot saw earlier at {at} is in the way. If "
+                    "it's gone, press Clear remembered obstacles."
+                )
+            if b.kind == UNKNOWN:
+                return (
+                    f"The way crosses floor the map hasn't seen, near {at}. "
+                    "Update the map there."
+                )
+        if mapped:
+            x, y = mapped[0].point
+            if self._last_level is None:
+                return f"The saved map has something at ({x:.1f}, {y:.1f}) in the way."
+            wx, wy = mapped[0].where
+            return f"The way is blocked or too narrow at ({wx:.1f}, {wy:.1f})."
+        return None
+
+    def _note_hits(self, level: np.ndarray, now: float) -> None:
+        """Note the planner cells this scan has points the robot could hit in."""
+        safety = self.config.safety
+        z = level[:, 2]
+        pts = level[(z >= safety.band_low) & (z <= safety.band_high)]
+        p = self.planner
+        if self._hit_at.shape != p.shape:
+            self._hit_at = np.full(p.shape, -math.inf)
+        r, c = p.cell(pts[:, 0], pts[:, 1])
+        ok = (r >= 0) & (r < p.shape[0]) & (c >= 0) & (c < p.shape[1])
+        self._hit_at[r[ok], c[ok]] = now
+        self._now = now
+
+    def _sees_thing(self, b: Blocker) -> bool:
+        """Whether a recent scan hit the mapped thing ``b`` is part of,
+        anywhere: its far side is out of the lidar's view."""
+        if self._sees(b.point):
+            return True
+        p = self.planner
+        rows, cols, mask = p.thing(b.thing)
+        if not mask.size:
+            return False
+        k = int(math.ceil(self.config.seen_tolerance / p.res))
+        r0, c0 = max(0, rows.start - k), max(0, cols.start - k)
+        hit = self._hit_at[r0 : rows.stop + k, c0 : cols.stop + k] >= (
+            self._now - self.config.seen_for
+        )
+        near = np.zeros(hit.shape, bool)
+        near[rows.start - r0 : rows.stop - r0, cols.start - c0 : cols.stop - c0] = mask
+        near = ndimage.binary_dilation(near, iterations=max(k, 1))
+        return bool((hit & near).any())
+
+    def _sees(self, point: tuple[float, float]) -> bool | None:
+        """Whether a scan in the last :attr:`NavConfig.seen_for` s had a point
+        the robot could hit at ``point`` (None before the first scan)."""
+        if self._last_level is None:
+            return None
+        cfg = self.config
+        p = self.planner
+        r, c = (int(v) for v in p.cell(*point))
+        k = int(math.ceil(cfg.seen_tolerance / p.res))
+        r0, c0 = max(0, r - k), max(0, c - k)
+        recent = (
+            self._hit_at[r0 : r + k + 1, c0 : c + k + 1] >= self._now - cfg.seen_for
+        )
+        return bool(recent.any())
 
     def _remember(
         self,
@@ -1254,6 +1678,7 @@ class NavSession:
                 blocked_at=self._blocked_at,
                 waited=self._waited,
                 map_upkeep=self.map_upkeep_status(),
+                finding=self._find_request or self._find is not None,
             )
 
     # -- threads -------------------------------------------------------------

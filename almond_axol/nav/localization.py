@@ -96,6 +96,11 @@ def match_margin(score: float) -> float:
 _SEARCH_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map-search")
 
 
+# Seconds between INFO lines about searches that fall short, after the first
+# few (each of those is logged): a robot that isn't found says why in the log
+# at least this often.
+_MISS_LOG_EVERY = 60.0
+
 # Iterations a search runs in one call to small_gicp (see Localizer._register).
 _SEARCH_STEP = 2
 
@@ -291,6 +296,13 @@ class Localizer:
         self._answer: tuple[int, Match, np.ndarray, float] | None = None
         # How long to wait between checks of a low match while tracking.
         self._check_wait = self.config.check_wait
+        # While the base turns to look all around (see gather): the least
+        # turn (rad) between two scans kept for a search.
+        self._spread: float | None = None
+        # When a search that fell short was last logged at INFO (s, the
+        # scans' stamps), and the best match since then.
+        self._miss_logged = -math.inf
+        self._best_miss = 0.0
         self._place(self.guess())
 
     # -- the map -------------------------------------------------------
@@ -341,8 +353,39 @@ class Localizer:
         return odo
 
     def _remember(self, odo: OdometryResult) -> None:
-        if len(odo.points):
-            self._recent.append((odo.pose.copy(), np.asarray(odo.points, np.float32)))
+        if not len(odo.points):
+            return
+        if self._spread is not None and self._recent:
+            last = self._recent[-1][0]
+            turn = abs(
+                math.remainder(pose2d(odo.pose).yaw - pose2d(last).yaw, 2 * math.pi)
+            )
+            moved = float(np.linalg.norm(odo.pose[:2, 3] - last[:2, 3]))
+            if turn < self._spread and moved < 0.2:
+                return
+        self._recent.append((odo.pose.copy(), np.asarray(odo.points, np.float32)))
+
+    def gather(self, spread: float | None) -> None:
+        """Gather a view all around for the next search while the base turns
+        in place, or end that with None.
+
+        With ``spread`` (rad), a scan is kept only once the base has turned
+        that far since the last one kept, so the stacked scans cover the
+        whole turn, and no search starts: a search that falls short starts
+        the scans over. ``gather(None)`` searches at once with them, at the
+        usual bar.
+        """
+        self._spread = spread
+        if self.localized:
+            return
+        self._search_at = math.inf if spread is not None else -math.inf
+        if spread is None:
+            self._searched_from = None
+
+    @property
+    def localized(self) -> bool:
+        """Whether the robot is found on the map."""
+        return self.state in (OK, WEAK)
 
     def _stacked(self, odo: OdometryResult) -> tuple[np.ndarray, np.ndarray]:
         """The recent scans in the current base frame, and the base's
@@ -644,6 +687,9 @@ class Localizer:
         self._job += 1
         self._answer = None
         self._told = told and guess is not None
+        if self.state != INITIALIZING:
+            _logger.info("looking for the robot on the map (was %s)", self.state)
+        self._miss_logged = -math.inf
         self.state = INITIALIZING
         self.searches = 0
         self._search_at = -math.inf
@@ -745,16 +791,35 @@ class Localizer:
                 cfg = self.config
                 wait = cfg.search_wait * 2 ** min(self.searches - 1, 10)
                 self._search_at = odo.stamp + min(wait, cfg.search_wait_max)
+                self._best_miss = max(self._best_miss, match.score)
+                loud = (
+                    self.searches <= 5
+                    or odo.stamp - self._miss_logged >= _MISS_LOG_EVERY
+                )
                 _logger.log(
-                    logging.INFO if self.searches <= 5 else logging.DEBUG,
-                    "not localized: the best match is %.0f%% at %s, %.0f%% elsewhere",
+                    logging.INFO if loud else logging.DEBUG,
+                    "not localized after %d searches: the best match is %.0f%% at "
+                    "%s, %.0f%% elsewhere, and a match needs %.0f%%%s",
+                    self.searches,
                     match.score * 100,
                     where,
                     match.rival * 100,
+                    (MATCH_RATIO_NEAR if match.near_only else MATCH_RATIO) * 100,
+                    " (only what is near the robot is in view)"
+                    if match.near_only
+                    else "",
                 )
+                if loud:
+                    self._miss_logged = odo.stamp
                 self._missed = True
                 return None
-            _logger.info("localized at %s (match %.0f%%)", where, match.score * 100)
+            _logger.info(
+                "localized at %s (match %.0f%%) after %d searches",
+                where,
+                match.score * 100,
+                self.searches,
+            )
+            self._best_miss = 0.0
         self.t_map_odom = match.pose @ inverse(at)
         self.state = OK
         self.searches = 0
@@ -819,9 +884,10 @@ class Localizer:
             return found
         if self._missed:
             self._missed = False
-            if self.searches >= 2:
+            if self.searches >= 2 and self._spread is None:
                 # The first miss may want only more scans. After that, the way
-                # they were put together may be what is wrong.
+                # they were put together may be what is wrong. Not while
+                # gathering a view all around (see gather).
                 self._start_over()
         if self.state == INITIALIZING:
             return self._look(odo)
@@ -840,6 +906,9 @@ class Localizer:
                 _, near_only = self._past_clutter(odo.points)
                 if not near or not Match(t, ratio, near_only=near_only).accepted:
                     return self._look(odo)
+                _logger.info(
+                    "found again where it was lost (match %.0f%%)", ratio * 100
+                )
                 self._job += 1
                 self.searches = 0
                 self.state = OK

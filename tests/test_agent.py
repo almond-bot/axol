@@ -1096,6 +1096,81 @@ def test_move_base_drives_relative_to_the_map_pose(tmp_path: Path) -> None:
     assert "no lidar" in error(asyncio.run(bare.move_base(10.0, 0.0, 0.0)))
 
 
+class _LostNav(_Nav):
+    """A robot lost on the map: nav-find finds it after a few polls, or not."""
+
+    def __init__(self, finds: bool) -> None:
+        super().__init__(None)
+        self.finds = finds
+        self.finding = False
+        self.polls = 0
+
+    def request(self, message: dict[str, Any]) -> str | None:
+        if message["type"] == "nav-find":
+            self.requests.append(message)
+            self.finding = True
+            return None
+        return super().request(message)
+
+    def now(self) -> dict[str, Any] | None:
+        out = super().now()
+        if self.finding:
+            self.polls += 1
+            if self.polls >= 3:
+                self.finding = False
+                if self.finds:
+                    self.pose = (1.0, 2.0, 0.0)
+                else:
+                    out["message"] = (
+                        "Couldn't find the robot on the map: the best match is "
+                        "54%, and it needs 80%."
+                    )
+        assert out is not None
+        out["finding"] = self.finding
+        out["localization"] = {"state": "lost" if self.pose is None else "ok"}
+        why = getattr(self, "why", None)
+        if why and self.pose is None and not out.get("message"):
+            out["message"] = why
+        return out
+
+
+@pytest.mark.usefixtures("fast_polls")
+def test_base_moves_find_a_lost_robot_first(tmp_path: Path) -> None:
+    nav = _LostNav(finds=True)
+    chat = _nav_chat(tmp_path, nav, has_lidar=lambda: True)
+    # Lost on the map: the agent can still ask for a move, and sees why.
+    nav.why = "Still looking for the robot on the map: the best match is 57%."
+    assert chat.state()["base_moves"] == "available"
+    assert chat.state()["map"]["found"] is False
+    assert chat.state()["map"]["why"] == nav.why
+    out = _result(asyncio.run(chat.move_base(20.0, 0.0, 0.0)))
+    assert out["arrived"] is True
+    kinds = [r["type"] for r in nav.requests]
+    assert kinds == ["nav-find", "nav-goto"]
+    # Found: no search before the next move.
+    asyncio.run(chat.move_base(10.0, 0.0, 0.0))
+    assert [r["type"] for r in nav.requests][2:] == ["nav-goto"]
+
+    nav = _LostNav(finds=True)
+    nav.request = lambda m, base=nav.request: (  # type: ignore[method-assign]
+        nav.requests.append(m) if m["type"] == "nav-goto" else base(m)
+    )
+    chat = _nav_chat(tmp_path, nav, has_lidar=lambda: True)
+    asyncio.run(chat.navigate("bench"))
+    assert [r["type"] for r in nav.requests] == ["nav-find", "nav-goto"]
+
+    # Not found: it says why, and drives nowhere.
+    nav = _LostNav(finds=False)
+    chat = _nav_chat(tmp_path, nav, has_lidar=lambda: True)
+    reply = asyncio.run(chat.move_base(20.0, 0.0, 0.0))
+    assert reply["is_error"]
+    assert "best match is 54%" in reply["content"][0]["text"]
+    assert [r["type"] for r in nav.requests] == ["nav-find"]
+    reply = asyncio.run(chat.navigate("bench"))
+    assert reply["is_error"]
+    assert all(r["type"] == "nav-find" for r in nav.requests)
+
+
 @pytest.mark.usefixtures("fast_polls")
 def test_face_point_turns_until_the_point_is_ahead(tmp_path: Path) -> None:
     nav = _Nav((0.0, 0.0, 0.0))

@@ -215,7 +215,13 @@ def tabletop_world(
 
 
 class SimLidar:
-    """Cast a Mid-360-like scan from a pose in a :class:`World`."""
+    """Cast a Mid-360-like scan from a pose in a :class:`World`.
+
+    ``blind`` hides a sector of the view, as the robot's own lift, arms and
+    body hide part of a real lidar's: ``(centre, half_width)`` in radians of
+    the ray's heading in the base frame (0 ahead, pi behind). Those rays
+    return nothing, as they do once the odometry drops points on the robot.
+    """
 
     def __init__(
         self,
@@ -225,12 +231,14 @@ class SimLidar:
         points_per_frame: int = 8000,
         noise: float = 0.01,
         seed: int = 0,
+        blind: tuple[float, float] | None = None,
     ) -> None:
         self.world = world
         self.t_base_lidar = t_base_lidar
         self.n = points_per_frame
         self.noise = noise
         self.rng = np.random.default_rng(seed)
+        self.blind = blind
         self._seq = 0
 
     def rays(self) -> np.ndarray:
@@ -285,6 +293,11 @@ class SimLidar:
         dirs = self.rays()
         rng = self.cast(t_world_lidar, dirs)
         hit = np.isfinite(rng) & (rng < max_range) & (rng > 0.1)
+        if self.blind is not None:
+            centre, half = self.blind
+            d = dirs @ self.t_base_lidar[:3, :3].T
+            off = np.arctan2(d[:, 1], d[:, 0]) - centre
+            hit &= np.abs(np.remainder(off + math.pi, 2 * math.pi) - math.pi) > half
         rng = rng[hit] + self.rng.normal(0.0, self.noise, hit.sum())
         xyz = (dirs[hit] * rng[:, None]).astype(np.float32)
         n = len(xyz)
