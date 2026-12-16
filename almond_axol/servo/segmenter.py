@@ -13,10 +13,19 @@ Backends, by name (:func:`make_segmenter`):
     ``sam3`` extra and access to the gated ``facebook/sam3`` weights. The
     model loads when the tracker process builds the segmenter, which is at
     the first servo.
+``sam2-small``, ``sam2-tiny``
+    SAM 2.1: smaller and faster, not gated, and without words
+    (:mod:`.small`).
 ``colour``
     The connected region of the prompted pixel's colour. Only good for the
     simulator's flat-coloured world, where it lets the servo run with no
     weights.
+
+A segmenter may also have ``everything(rgb, points, size)``, every thing
+under some pixels of one image, and ``concept(rgb, words, size)``, every
+instance of what words describe, with ``knows_words`` while it can answer
+without loading anything. :mod:`.things` uses them to list what a
+frame shows.
 
 Tests pass their own segmenter (a factory, see
 :class:`~almond_axol.servo.worker.TrackerHandle`).
@@ -25,13 +34,14 @@ Tests pass their own segmenter (a factory, see
 from __future__ import annotations
 
 import importlib.util
+from collections.abc import Sequence
 from typing import Protocol
 
 import numpy as np
 
 from .types import Prompt, Segmentation, ServoFrame
 
-BACKENDS = ("sam3", "colour")
+BACKENDS = ("sam3", "sam2-small", "sam2-tiny", "colour")
 
 
 class Segmenter(Protocol):
@@ -61,6 +71,10 @@ def make_segmenter(name: str) -> Segmenter:
         from .sam3 import Sam3Segmenter  # noqa: PLC0415
 
         return Sam3Segmenter()
+    if name in ("sam2-small", "sam2-tiny"):
+        from .small import SmallSegmenter  # noqa: PLC0415
+
+        return SmallSegmenter(name)
     if name == "colour":
         return ColourSegmenter()
     raise ValueError(
@@ -190,6 +204,73 @@ class ColourSegmenter:
         if self._hue is None or self._centre is None:
             return Segmentation(None, 0.0)
         return self._region(frame, self._centre)
+
+    def everything(
+        self,
+        rgb: np.ndarray,
+        points: Sequence[tuple[float, float]],
+        size: tuple[int, int],
+    ) -> list[tuple[int, np.ndarray, float]]:
+        """Every connected region of one of :data:`COLOUR_HUES`' colours,
+        and the first of ``points`` on each (-1: none). What :meth:`start`
+        follows isn't touched."""
+        import cv2  # noqa: PLC0415
+
+        image = cv2.resize(
+            np.ascontiguousarray(rgb), size, interpolation=cv2.INTER_NEAREST
+        )
+        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+        hue = hsv[..., 0].astype(np.float32)
+        hues = np.array(sorted(set(COLOUR_HUES.values())), np.float32)
+        away = np.abs(hue[..., None] - hues)
+        nearest = np.argmin(np.minimum(away, 180.0 - away), axis=-1)
+        h, w = rgb.shape[:2]
+        at = [
+            (
+                min(size[0] - 1, max(0, round((x + 0.5) * size[0] / w - 0.5))),
+                min(size[1] - 1, max(0, round((y + 0.5) * size[1] / h - 0.5))),
+            )
+            for x, y in points
+        ]
+        out: list[tuple[int, np.ndarray, float]] = []
+        for k in range(len(hues)):
+            match = ((nearest == k) & (hsv[..., 1] >= self.sat_min)).astype(np.uint8)
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(match, 8)
+            for label in range(1, count):
+                if int(stats[label, cv2.CC_STAT_AREA]) < 6:
+                    continue
+                under = [i for i, (x, y) in enumerate(at) if labels[y, x] == label]
+                out.append((under[0] if under else -1, labels == label, 1.0))
+        return out
+
+    # A colour's name is all the words it needs.
+    knows_words = True
+
+    def concept(
+        self, rgb: np.ndarray, words: str, size: tuple[int, int]
+    ) -> list[tuple[np.ndarray, float]]:
+        """The regions of the colour ``words`` names, if any."""
+        import cv2  # noqa: PLC0415
+
+        hue = colour_in(words)
+        if hue is None:
+            return []
+        image = cv2.resize(
+            np.ascontiguousarray(rgb), size, interpolation=cv2.INTER_NEAREST
+        )
+        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+        away = np.abs(hsv[..., 0].astype(np.float32) - hue)
+        match = (np.minimum(away, 180.0 - away) <= self.hue_tol) & (
+            hsv[..., 1] >= self.sat_min
+        )
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            match.astype(np.uint8), 8
+        )
+        return [
+            (labels == k, 1.0)
+            for k in range(1, count)
+            if int(stats[k, cv2.CC_STAT_AREA]) >= 6
+        ]
 
     def close(self) -> None:
         self._hue = None

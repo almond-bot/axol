@@ -1,7 +1,7 @@
 """The ``servo.gpu`` step of ``axol provision``.
 
 Builds the visual servo's GPU environment on a Jetson Thor: PyTorch's CUDA 13
-build and Hugging Face Transformers (SAM 3), in their own environment at
+build and Hugging Face Transformers (SAM 3, SAM 2.1), in their own environment at
 :data:`~almond_axol.servo.gpu_env.GPU_ENV` that only the servo's tracker
 process uses (see :mod:`almond_axol.servo.gpu_env` for why it isn't the tool
 environment).
@@ -15,6 +15,9 @@ environment).
   tracker process loads one numpy, one huggingface-hub, and so on.
 * Idempotent: an environment that already has those versions, with CUDA
   working, is left alone. ``axol provision`` runs it after every update.
+* The weights that run when SAM 3 can't load (SAM 2.1 small, 184 MB, Apache
+  2.0, not gated) download here too, so the robot has them when it needs
+  them. A failed download is only a warning.
 * Skipped for an offline bundle: the wheels come from the internet.
 """
 
@@ -33,6 +36,7 @@ from pathlib import Path
 
 from ..offline_bundle import ENV as OFFLINE_ENV
 from ..servo import gpu_env
+from ..servo.sam3 import Sam3Segmenter
 from ..utils.shared_install import share_tree
 
 _TEGRA_RELEASE = Path("/etc/nv_tegra_release")
@@ -47,6 +51,8 @@ _TRANSFORMERS = "transformers>=5.0,<6"
 _OWN = re.compile(r"^(torch|torchvision|triton|nvidia-.*|cuda-.*|almond-axol)$")
 _INSTALL_TIMEOUT_S = 30 * 60.0
 _CHECK_TIMEOUT_S = 120.0
+_FETCH_TIMEOUT_S = 5 * 60.0
+FALLBACK = str(Sam3Segmenter.fallback)
 
 
 def l4t_major(release: Path = _TEGRA_RELEASE) -> int | None:
@@ -157,6 +163,30 @@ def install_commands(env: Path, torch: str, vision: str, pins: Path) -> list[lis
     ]  # fmt: skip
 
 
+def fetch_weights(env: Path) -> None:
+    """Download the weights that run when SAM 3 can't load, unless they are
+    there. Never raises."""
+    from ..servo.small import MODELS  # noqa: PLC0415
+
+    code = f"from huggingface_hub import snapshot_download as d; d({MODELS[FALLBACK]!r})"  # fmt: skip
+    try:
+        result = subprocess.run(
+            [str(_python(env)), "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=_FETCH_TIMEOUT_S,
+            check=False,
+        )
+        failed = result.returncode != 0
+    except (OSError, subprocess.TimeoutExpired):
+        failed = True
+    if failed:
+        print(
+            "Servo GPU environment: SAM 2.1 small's weights didn't download. "
+            "Without them and without SAM 3 the chat can't find objects."
+        )
+
+
 def run() -> None:
     """Build or check the servo's GPU environment (see the module docs)."""
     why = supported()
@@ -172,6 +202,7 @@ def run() -> None:
     if current(env, torch):
         # Readable by every login, so `axol` run by hand uses it too.
         share_tree(env)
+        fetch_weights(env)
         print(f"Servo GPU environment: current (torch {torch}) at {env}.")
         return
     if shutil.which("uv") is None:
@@ -190,4 +221,5 @@ def run() -> None:
             f"The servo GPU environment at {env} was installed, but torch "
             "can't use the GPU there"
         )
+    fetch_weights(env)
     print(f"Servo GPU environment: ready (torch {torch}).")

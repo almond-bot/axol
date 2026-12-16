@@ -210,6 +210,8 @@ SECTIONS: tuple[Section, ...] = (
     Section(key="system", label="System"),
     # -- read by the control panel and nav.run themselves, not by an op ------
     Section(key="nav", label="Navigation"),
+    # -- read by the chat's vision model (servo/runner.py), not by an op -----
+    Section(key="agent", label="Chat"),
 )
 
 _SECTIONS_BY_KEY: dict[str, Section] = {s.key: s for s in SECTIONS}
@@ -1437,6 +1439,21 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 options=("DEBUG", "INFO", "WARNING", "ERROR"),
                 help="Verbosity of the operation log shown in the console.",
                 targets=_all_ops("log_level"),
+            ),
+            SettingDef(
+                key="agent.vision_model",
+                label="Vision model",
+                type="select",
+                options=("sam3", "sam2-small", "sam2-tiny"),
+                help=(
+                    "The model the chat finds and follows objects with. sam3 is "
+                    "the most careful. sam2-small and sam2-tiny are faster and miss "
+                    "more. A change applies the next time the chat looks for an "
+                    "object."
+                ),
+                # Read by the servo's runner, not an op.
+                targets={},
+                default="sam3",
             ),
         ),
     ),

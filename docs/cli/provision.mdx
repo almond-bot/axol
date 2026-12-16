@@ -28,7 +28,7 @@ Steps that don't apply to the computer, such as camera steps on a computer witho
 | [`gst.install`](/cli/gst-install) | Installs GStreamer and PyGObject for the camera relay. |
 | [`gst.build-zed`](/cli/gst-build-zed) | Builds the patched ZED GStreamer plugins, so camera images line up with joint data. |
 | [`zed.depth-model`](/cli/zed-depth-model) | Prepares the neural depth model for Teleop's 3D scene. Takes a few minutes the first time and keeps the GPU busy. |
-| **Visual servoing on the GPU** (`servo.gpu`) | On [Thor](https://almond.bot/compute) compute, installs PyTorch for the GPU and SAM 3 for the agent's [visual servoing](/guides/agent#follow-an-object). Takes several minutes the first time. |
+| **Visual servoing on the GPU** (`servo.gpu`) | On [Thor](https://almond.bot/compute) compute, installs PyTorch for the GPU, SAM 3 and SAM 2.1 for the agent's [visual servoing](/guides/agent#follow-an-object). Takes several minutes the first time. |
 | [`rt.install`](/cli/rt-install) | Builds and installs the `axol-rt` control core. **Required.** |
 | [`web.install`](/cli/web-install) | On an install from git, builds the Teleop page. Releases come with it built. |
 | [`ik.warm`](/cli/ik-warm) | Compiles the IK solver ahead of time, so your first session doesn't wait about a minute. |

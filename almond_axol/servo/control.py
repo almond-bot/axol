@@ -27,6 +27,12 @@ Each tick:
    Teleop page's gripper jog, the Cartesian IK step the control loop runs at
    120 Hz, see :mod:`.arm`).
 
+**A slow tracker.** The gripper moves only while it sees: after ``blind_s``
+without a usable estimate (two looks of a tracker slower than that, and
+never over ``lost_s``) it holds still, and goes on with the next one. So a
+model that takes 250 to 400 ms a frame slows the servo down rather than
+leading it blind.
+
 It ends with one :class:`ServoResult`:
 
 ``done``        Lined up: within ``aligned_m`` and ``aligned_rad`` of the goal
@@ -36,7 +42,9 @@ It ends with one :class:`ServoResult`:
                 lining up, the gripper creeps in along the approach axis at
                 ``creep_mps``, at most ``press_m`` past the goal).
 ``no_contact``  Went ``press_m`` past the goal and felt nothing.
-``lost``        No usable estimate for ``lost_s`` (or none at all within
+``lost``        No usable estimate for ``lost_s``, or for ``lost_frames``
+                looks of a slow tracker, or no answer from it for
+                ``lost_max_s`` (or no estimate at all within
                 ``first_estimate_s``), or the target moved more than
                 ``max_shift_m`` from where it was first seen.
 ``blocked``     The gripper stopped getting closer for ``stall_s``.
@@ -84,6 +92,12 @@ class ServoConfig:
     aligned_rad: float = math.radians(3.0)
     settle_s: float = 0.3
     lost_s: float = 1.5
+    blind_s: float = 0.8
+    """The gripper holds still after this long without a usable estimate."""
+    lost_frames: float = 4.0
+    """A slow tracker has this many looks to find the target again ..."""
+    lost_max_s: float = 5.0
+    """... within this long (s)."""
     first_estimate_s: float = 90.0
     """Longest to wait for the first estimate: SAM 3 loads at the first servo."""
     timeout_s: float = 30.0
@@ -268,6 +282,11 @@ class Servo:
         self._shift = np.zeros(3)
         self._turn = 0.0
         self._last_seen: float | None = None
+        # When the last estimate came, found or not, and how long one takes.
+        self._last_answer: float | None = None
+        self._cycle = 0.0
+        # Looks since the target was last seen that didn't show it.
+        self._misses = 0
         self._last_estimate: TargetEstimate | None = None
         self._aligned_since: float | None = None
         self._phase = "align"
@@ -327,6 +346,11 @@ class Servo:
         cfg = self.config
         self._last_estimate = est
         self._ms.append(est.total_ms)
+        if self._last_answer is not None:
+            took = now - self._last_answer
+            self._cycle = took if not self._cycle else 0.6 * self._cycle + 0.4 * took
+        self._last_answer = now
+        self._misses += 1
         self._seg_ms.append(est.segment_ms)
         if not self._usable(est):
             return None
@@ -335,6 +359,7 @@ class Servo:
             self._first_found = now
         self._last_found = now
         self._last_seen = now
+        self._misses = 0
         top = est.array("top")
         assert top is not None
         if self._reference is None:
@@ -437,10 +462,18 @@ class Servo:
                 )
             self._hold()
             return None
-        if self._last_seen is not None and now - self._last_seen > cfg.lost_s:
+        unseen = 0.0 if self._last_seen is None else now - self._last_seen
+        longest = max(cfg.lost_s, cfg.lost_max_s)
+        # One slow look isn't a lost target: that takes looks that miss it.
+        patience = (
+            longest
+            if self._misses < 2
+            else min(max(cfg.lost_s, cfg.lost_frames * self._cycle), longest)
+        )
+        if unseen > patience:
             return self._end(
                 "lost",
-                f"Lost sight of the object for {cfg.lost_s:g} s. Look again.",
+                f"Lost sight of the object for {patience:.2g} s. Look again.",
                 halt=True,
             )
         if elapsed > cfg.timeout_s:
@@ -450,6 +483,12 @@ class Servo:
                 "stopped.",
                 halt=True,
             )
+        if unseen > min(cfg.lost_s, max(cfg.blind_s, 2.0 * self._cycle)):
+            # Not on blind: wait for the next look.
+            self._hold()
+            self._best_at = now
+            self._aligned_since = None
+            return None
         # The command.
         R_err = goal[1] @ np.asarray(tip[1], np.float64).T
         turn = rotvec(R_err)

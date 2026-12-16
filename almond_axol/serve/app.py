@@ -3634,8 +3634,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
     from ..agent.robot import RobotTools
     from ..servo.runner import ServoRunner
 
-    # Visual servoing for the agent: its tracker process (SAM 3) starts at
-    # the first servo, never with Teleop.
+    # Visual servoing for the agent: its tracker process (SAM 3)
+    # starts at the first survey or servo, never with Teleop.
     servo_runner = ServoRunner(scene_hub)
     agent_chat = AgentChat(
         RobotTools(

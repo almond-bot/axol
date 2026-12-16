@@ -420,12 +420,15 @@ def test_servo_gpu_builds_the_environment_at_the_tool_environments_versions(
     monkeypatch.setattr(servo_gpu.subprocess, "run", fake_run)
     monkeypatch.setattr(servo_gpu, "current", lambda env, torch: next(checks))
     monkeypatch.setattr(servo_gpu.shutil, "which", lambda name: "/usr/bin/uv")
+    fetched: list[Path] = []
+    monkeypatch.setattr(servo_gpu, "fetch_weights", fetched.append)
     servo_gpu.run()
     venv, install = ran[1], ran[2]
     assert venv[:3] == ["uv", "venv", "--clear"] and venv[-1] == str(tmp_path / "env")
     assert "torch==2.10.0+cu130" in install and "torchvision==0.25.0+cu130" in install
     assert servo_gpu._CUDA_INDEX in install and servo_gpu._TRANSFORMERS in install
-    # Already current: nothing runs.
+    assert fetched == [tmp_path / "env"]
+    # Already current: nothing is installed.
     ran.clear()
     monkeypatch.setattr(servo_gpu, "current", lambda env, torch: True)
     servo_gpu.run()

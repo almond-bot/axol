@@ -267,6 +267,99 @@ def test_stops_lost_when_the_item_vanishes() -> None:
     assert 1.5 < result.duration_s < 2.0
 
 
+class _Slow:
+    """A tracker that takes ``look_s`` for a frame, as SAM 3 does. ``misses``
+    are the looks (counted from 0) that don't show the target."""
+
+    error = None
+    info = None
+
+    def __init__(self, handle, clock, look_s: float, misses=()) -> None:
+        self.handle, self.clock, self.look_s = handle, clock, look_s
+        self.misses, self.looks = set(misses), 0
+        self.ready: float | None = None
+
+    @property
+    def busy(self) -> bool:
+        return self.ready is not None
+
+    def begin(self, *args) -> None:
+        self.handle.begin(*args)
+        self.ready = self.clock.t + self.look_s
+
+    def push(self, packet) -> None:
+        self.handle.push(packet)
+        self.ready = self.clock.t + self.look_s
+
+    def poll(self):
+        if self.ready is None or self.clock.t < self.ready:
+            return None
+        self.ready = None
+        est, n = self.handle.poll(), self.looks
+        self.looks += 1
+        if n in self.misses:
+            est = TargetEstimate(seq=est.seq, t=est.t, found=False)
+        return est
+
+
+@pytest.mark.parametrize("look_s", [0.25, 0.4])
+def test_a_slow_model_is_followed_and_never_goes_on_blind(look_s: float) -> None:
+    clock, camera, handle, prompt, top = _setup(fps=8.0)
+    arm = PointArm(top + [0.0, 0.0, 0.16])
+    # Three looks in a row miss it on the way, which a servo that gives up
+    # after 1.5 s would not survive at this rate.
+    slow = _Slow(handle, clock, look_s, misses=(3, 4, 5))
+    target = ServoTarget(approach=UP, standoff_m=0.06)
+    servo = _servo(arm, slow, camera, prompt, target, clock=clock)
+    blind: list[float] = []
+    last = [arm.p.copy(), 0.0, 0.0]
+
+    def watch(t: float) -> None:
+        if t >= 1.0 and camera.box_top(RED)[0] < top[0] + 0.01:
+            camera.move_box(RED, 0.02, 0.0)
+        if servo._last_seen != last[1]:  # noqa: SLF001
+            last[0], last[1] = arm.p.copy(), servo._last_seen  # noqa: SLF001
+        blind.append(float(np.linalg.norm(arm.p - last[0])))
+
+    result = _run(servo, arm, clock, during=watch)
+    assert result.outcome == "done", result.message
+    assert np.linalg.norm(arm.p - (top + [0.02, 0, 0.06])) < 0.008
+    # Never further than 1.5 s at the top speed, and less than that here.
+    assert max(blind) <= 0.04 * 1.5 and max(blind) < 0.045
+
+
+def test_one_very_slow_look_is_waited_for() -> None:
+    clock, camera, handle, prompt, top = _setup(fps=8.0)
+    arm = PointArm(top + [0.0, 0.0, 0.2])
+    slow = _Slow(handle, clock, 0.4)
+    target = ServoTarget(approach=UP, standoff_m=0.06)
+    stood: list[float] = []
+
+    def busy(t: float) -> None:
+        # The GPU is busy for one look: it takes 2.5 s.
+        slow.look_s = 2.5 if 0.8 < t < 1.2 else 0.4
+        stood.append(float(arm.p[2]))
+
+    servo = _servo(arm, slow, camera, prompt, target, clock=clock)
+    result = _run(servo, arm, clock, during=busy)
+    assert result.outcome == "done", result.message
+    # The arm stood still for most of it.
+    z = np.round(stood, 5)
+    still = max(int((z == v).sum()) for v in np.unique(z)[1:-1]) * DT
+    assert still > 1.0
+
+
+@pytest.mark.parametrize("look_s", [0.25, 0.4])
+def test_a_slow_model_that_loses_the_item_ends_the_servo(look_s: float) -> None:
+    clock, camera, handle, prompt, top = _setup(fps=8.0)
+    arm = PointArm(top + [0.0, 0.0, 0.3])
+    slow = _Slow(handle, clock, look_s, misses=range(2, 100))
+    target = ServoTarget(approach=UP, standoff_m=0.06)
+    result = _run(_servo(arm, slow, camera, prompt, target, clock=clock), arm, clock)
+    assert result.outcome == "lost" and arm.halted
+    assert clock.t < 2 * look_s + 5.5
+
+
 def test_stops_lost_when_the_item_jumps_too_far() -> None:
     clock, camera, handle, prompt, top = _setup()
     arm = PointArm(top + [0.0, 0.0, 0.2])

@@ -13,6 +13,8 @@ turns each mask into a :class:`~.types.TargetEstimate` in the torso frame
   counts only when its box overlaps that last box (``min_overlap``, as
   intersection over union): a target that went away leaves the table under
   its box, which must not become the target.
+- The first mask's area is scaled by how much nearer the target is now, so
+  a camera that comes closer (a gripper going in) doesn't see it "grow".
 - ``confidence`` is the segmenter's score scaled down when the mask is
   smaller than the first one (part of the target is hidden, so its middle
   moves).
@@ -29,7 +31,7 @@ import time
 
 import numpy as np
 
-from .geometry import mask_box, place_target
+from .geometry import mask_box, mask_on_grid, place_target
 from .segmenter import Segmenter
 from .types import FramePacket, Prompt, Segmentation, ServoFrame, TargetEstimate
 
@@ -75,6 +77,15 @@ def _overlap(a: list[float], b: list[float]) -> float:
     return float(inter / (area(a) + area(b) - inter))
 
 
+def _range(seg: Segmentation, frame: ServoFrame) -> float | None:
+    """How far the masked part of ``frame`` is (m), or None without depth."""
+    if seg.mask is None:
+        return None
+    z = np.asarray(frame.depth)[mask_on_grid(seg.mask, frame)]
+    z = z[np.isfinite(z) & (z > 0.0)]
+    return float(np.median(z)) if len(z) else None
+
+
 class Tracker:
     """Follows one target through frames (see the module docs)."""
 
@@ -96,6 +107,7 @@ class Tracker:
         self.min_pixels = min_pixels
         self._axis = np.array([0.0, 0.0, 1.0])
         self._reference_area = 0
+        self._reference_range: float | None = None
         self._last_box: list[float] | None = None
         self._started = False
 
@@ -106,6 +118,7 @@ class Tracker:
         if axis is not None:
             self._axis = np.asarray(axis, np.float64)
         self._reference_area = 0
+        self._reference_range = None
         self._last_box = None
         began = time.perf_counter()
         seg = self.segmenter.start(frame, prompt)
@@ -113,6 +126,7 @@ class Tracker:
         self._started = True
         if seg.mask is not None and seg.area >= self.min_pixels:
             self._reference_area = seg.area
+            self._reference_range = _range(seg, frame)
         return self._estimate(frame, seg, ms, reprompted=False)
 
     def update(self, frame: ServoFrame) -> TargetEstimate:
@@ -124,7 +138,7 @@ class Tracker:
         began = time.perf_counter()
         seg = self.segmenter.track(frame)
         reprompted = False
-        if not self._good(seg) and self._last_box is not None:
+        if not self._good(seg, frame) and self._last_box is not None:
             last = self._last_box
             seg = self.segmenter.start(frame, Prompt(box=tuple(last)))  # type: ignore[arg-type]
             reprompted = True
@@ -132,17 +146,26 @@ class Tracker:
             if found is None or _overlap(found, last) < self.min_overlap:
                 seg = Segmentation(None, seg.score)
         ms = (time.perf_counter() - began) * 1000.0
-        if self._reference_area == 0 and self._good(seg):
+        if self._reference_area == 0 and self._good(seg, frame):
             self._reference_area = seg.area
+            self._reference_range = _range(seg, frame)
         return self._estimate(frame, seg, ms, reprompted=reprompted)
 
-    def _good(self, seg: Segmentation) -> bool:
+    def _expected(self, seg: Segmentation, frame: ServoFrame) -> float:
+        """The first mask's area (pixels) at the range ``seg`` is at."""
+        ref = float(self._reference_area)
+        now = _range(seg, frame)
+        if not ref or now is None or self._reference_range is None:
+            return ref
+        return ref * (self._reference_range / now) ** 2
+
+    def _good(self, seg: Segmentation, frame: ServoFrame) -> bool:
         if seg.mask is None or seg.score < self.min_score:
             return False
         area = seg.area
         if area < self.min_pixels:
             return False
-        ref = self._reference_area
+        ref = self._expected(seg, frame)
         return not ref or self.min_area * ref <= area <= self.max_area * ref
 
     def _estimate(
@@ -158,7 +181,7 @@ class Tracker:
             reprompted=reprompted,
             segment_ms=ms,
         )
-        if not self._good(seg):
+        if not self._good(seg, frame):
             out.note = "no mask" if seg.mask is None else "weak mask"
             return out
         assert seg.mask is not None
@@ -172,7 +195,7 @@ class Tracker:
         self._last_box = mask_box(seg.mask)
         ratio = 1.0
         if self._reference_area:
-            ratio = min(1.0, seg.area / self._reference_area)
+            ratio = min(1.0, seg.area / self._expected(seg, frame))
         out.found = True
         out.box = self._last_box
         out.confidence = float(max(0.0, min(1.0, seg.score * ratio)))

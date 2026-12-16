@@ -8,13 +8,19 @@ Flow, one frame in flight at a time:
 
 1. :meth:`TrackerHandle.begin` sends the first frame and the prompt. The
    process builds the segmenter on its first message, which is when SAM 3
-   loads (a few seconds), so nothing loads during normal Teleop.
+   loads (a few seconds), so nothing loads during normal Teleop. When SAM 3
+   can't load, SAM 2.1 small runs instead (:func:`load`).
 2. Each estimate that comes back frees the handle for the next frame
    (:meth:`TrackerHandle.push`). The servo sends the newest frame it has,
    so frames that arrive while one is being segmented are skipped rather
    than queued: an estimate is never older than one frame's work.
 3. :meth:`TrackerHandle.poll` returns the newest estimate. Estimates from an
    earlier :meth:`begin` are dropped.
+
+:meth:`TrackerHandle.ask` is a question of its own: every thing one frame
+shows (:mod:`.things`), with what is being followed left alone. It waits
+its turn behind the frame in flight, and :meth:`TrackerHandle.answer`
+returns it.
 
 ``mode="thread"`` runs the same loop on a thread (tests, tools) and
 ``mode="inline"`` segments in the caller's thread during :meth:`begin` and
@@ -37,7 +43,8 @@ from typing import Any
 
 import numpy as np
 
-from .segmenter import Segmenter
+from .segmenter import Segmenter, make_segmenter
+from .things import ThingsRequest, find_things
 from .tracker import Tracker, decode
 from .types import FramePacket, Prompt, TargetEstimate
 
@@ -46,13 +53,52 @@ _logger = logging.getLogger(__name__)
 PROCESS_NAME = "axol-servo"
 
 
+def load(factory: Callable[[], Segmenter]) -> tuple[Segmenter, str | None]:
+    """The segmenter ``factory`` builds, loaded. When it can't load and has
+    a ``fallback`` (SAM 3 without its weights or access), that one instead,
+    and why. Raises when neither loads."""
+    segmenter = factory()
+    start = getattr(segmenter, "load", None)
+    if start is None:
+        return segmenter, None
+    try:
+        start()
+        return segmenter, None
+    except Exception as exc:  # noqa: BLE001 - raised again without a fallback
+        name = getattr(segmenter, "fallback", None)
+        if name is None:
+            raise
+        why = f"{type(exc).__name__}: {exc}".splitlines()[0][:300]
+        _logger.warning(
+            "servo: %s couldn't load, using %s instead: %s",
+            getattr(segmenter, "name", "the vision model"), name, why,
+        )  # fmt: skip
+        with contextlib.suppress(Exception):
+            segmenter.close()
+        other = make_segmenter(name)
+        other.no_words = True  # type: ignore[attr-defined]
+        other.load()  # type: ignore[attr-defined]
+        return other, why
+
+
+def _answer(segmenter: Segmenter, packet: Any, request: ThingsRequest) -> dict:
+    """What :meth:`TrackerHandle.ask` gets back: the things, or why not."""
+    began = time.perf_counter()
+    try:
+        things = find_things(segmenter, decode(packet), request)
+    except Exception as exc:  # noqa: BLE001 - one bad frame
+        _logger.warning("servo: listing a frame's things failed: %s", exc)
+        return {"error": f"{exc}"}
+    return {
+        "things": [t.to_dict() for t in things],
+        "ms": (time.perf_counter() - began) * 1000.0,
+    }
+
+
 def _run(conn: Any, factory: Callable[[], Segmenter]) -> None:
     """The tracker loop: one message in, one answer out, until ``stop``."""
     try:
-        segmenter = factory()
-        load = getattr(segmenter, "load", None)
-        if load is not None:
-            load()
+        segmenter, why = load(factory)
     except Exception as exc:  # noqa: BLE001 - reported to the serve side
         _logger.exception("servo: the segmenter failed to start")
         with contextlib.suppress(Exception):
@@ -67,6 +113,7 @@ def _run(conn: Any, factory: Callable[[], Segmenter]) -> None:
                     "backend": getattr(segmenter, "name", "?"),
                     "load_s": getattr(segmenter, "load_s", None),
                     "device": getattr(segmenter, "_device", None),
+                    "instead_of": why,
                 },
             )
         )
@@ -80,6 +127,9 @@ def _run(conn: Any, factory: Callable[[], Segmenter]) -> None:
             if kind == "stop":
                 return
             token = msg[1]
+            if kind == "things":
+                conn.send(("things", token, _answer(segmenter, msg[2], msg[3])))
+                continue
             began = time.perf_counter()
             try:
                 frame = decode(msg[2])
@@ -147,6 +197,8 @@ class TrackerHandle:
         self._token = 0
         self._busy = False
         self._latest: TargetEstimate | None = None
+        self._asked = 0
+        self._answers: dict[int, dict[str, Any]] = {}
         self._fatal: str | None = None
         self.info: dict[str, Any] | None = None
         self.last_used = time.monotonic()
@@ -170,15 +222,15 @@ class TrackerHandle:
             self._busy = False
             if self.mode == "inline":
                 try:
-                    segmenter = self._factory()
-                    load = getattr(segmenter, "load", None)
-                    if load is not None:
-                        load()
+                    segmenter, why = load(self._factory)
                 except Exception as exc:  # noqa: BLE001 - reported to the servo
                     self._fatal = f"{type(exc).__name__}: {exc}"
                     return
                 self._tracker = Tracker(segmenter)
-                self.info = {"backend": getattr(segmenter, "name", "?")}
+                self.info = {
+                    "backend": getattr(segmenter, "name", "?"),
+                    "instead_of": why,
+                }
                 return
             if self.mode == "thread":
                 parent, child = mp.Pipe(duplex=True)
@@ -267,9 +319,32 @@ class TrackerHandle:
             est, self._latest = self._latest, None
             return est
 
+    def ask(self, packet: FramePacket, request: ThingsRequest) -> int:
+        """Ask for every thing ``packet``'s frame shows; the question's
+        number, for :meth:`answer`."""
+        self.ensure_started()
+        with self._lock:
+            self._asked += 1
+            number = self._asked
+            # An answer nobody came back for is dropped.
+            self._answers.clear()
+        self._send(("things", number, packet, request))
+        return number
+
+    def answer(self, number: int) -> dict[str, Any] | None:
+        """The answer to :meth:`ask`'s question ``number`` once it is there:
+        ``things`` and ``ms``, or ``error``."""
+        with self._lock:
+            return self._answers.pop(number, None)
+
     def _send(self, msg: tuple[Any, ...]) -> None:
         self.last_used = time.monotonic()
         if self.mode == "inline":
+            if msg[0] == "things":
+                if self._tracker is not None:
+                    segmenter = self._tracker.segmenter
+                    self._answers[msg[1]] = _answer(segmenter, msg[2], msg[3])
+                return
             self._inline(msg)
             return
         with self._lock:
@@ -321,6 +396,10 @@ class TrackerHandle:
                 elif kind == "fatal":
                     self._fatal = msg[1]
                     self._busy = False
+                elif kind == "things":
+                    self._busy = False
+                    if msg[1] == self._asked:
+                        self._answers[msg[1]] = msg[2]
                 elif kind == "estimate":
                     self._busy = False
                     if msg[1] == self._token:
