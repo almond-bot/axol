@@ -543,3 +543,40 @@ def test_a_place_found_is_where_the_joints_say() -> None:
     assert found.sd_m < 0.001
     # Sent there again, the arm comes back to it without feeling for it.
     assert np.abs(found.sent - found.joints).max() < 0.05
+
+
+def test_a_part_aimed_right_goes_straight_in_and_is_seated() -> None:
+    gap, deep, long = 0.015, 0.02, 0.03
+
+    def tool(hand: Any) -> None:
+        hand.add_geom(
+            type=cases.CYL, size=(0.006, long / 2 + 0.005, 0), name="peg",
+            pos=(0, 0, -long / 2 + 0.005),
+        )  # fmt: skip
+
+    def world(spec: Any, lab: Lab) -> None:
+        cases._hole(spec, lab.p0 - Z * (long + gap), 0.008, deep, (0.0, 0.0))  # noqa: SLF001
+
+    lab = Lab(DESK, tool=tool, world=world, seed=23)
+    feeler = Feeler(
+        lab.arm(), most=Limits(), offset=np.array([0, 0, -long]),
+        clock=lab.clock, sleep=lab.sleep,
+    )  # fmt: skip
+    out = feeler.insert(-Z, deep, gap=gap + 0.003, clearance=0.004)
+    assert out.ok and out.extra["straight_in"] and out.found is not None
+    assert out.found.position[:2] == pytest.approx(lab.p0[:2], abs=0.0008)
+    assert float((lab.p0 - lab.tip) @ Z) > gap + 0.7 * deep
+
+
+def test_no_opening_is_said_and_nothing_is_forced() -> None:
+    lab = Lab(DESK, world=desk(0.02), seed=24)
+    feeler = Feeler(lab.arm(), most=Limits(), clock=lab.clock, sleep=lab.sleep)
+    hardest = [0.0]
+    lab.forces.append(
+        lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool")))
+    )
+    out = feeler.insert(-Z, 0.02, gap=0.03, reach=0.003, tries=2)
+    assert not out.ok and out.say == "no_hole" and out.found is None
+    assert hardest[0] < 14.0
+    out = feeler.insert(Z, 0.01, gap=0.01, tries=1)
+    assert not out.ok and out.say == "no_surface"
