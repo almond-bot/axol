@@ -242,8 +242,9 @@ def test_a_push_is_felt_whether_it_comes_fast_or_creeps() -> None:
 
 
 def test_the_heights_an_arm_touched_at_are_kept_per_arm_and_surface(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(feel, "_STARTED", 0.5)
     heights = feel.Heights(lambda: tmp_path / "heights.json")
 
     def touch(x: float, z: float, seen: float = 0.790, **kw: Any) -> feel.Contact:
@@ -265,6 +266,9 @@ def test_the_heights_an_arm_touched_at_are_kept_per_arm_and_surface(
     assert heights.near("left", at, 0.79, 6, "v2") is None
     assert heights.near("left", at, 0.83, 5, "v2") is None
     assert heights.near("left", at + [0.5, 0, 0], 0.79, 5, "v2") is None
+    # Nor after a restart, when the scene's epochs count from zero again.
+    monkeypatch.setattr(feel, "_STARTED", 2.5)
+    assert heights.near("left", at, 0.788, 5, "v2") is None
     for n in range(20):
         touch(0.84, 0.82, time=3.0 + n)
     assert len(heights._all()) == feel.HEIGHTS_KEPT  # noqa: SLF001

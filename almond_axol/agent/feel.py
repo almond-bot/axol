@@ -43,6 +43,10 @@ import numpy as np
 
 _logger = logging.getLogger(__name__)
 
+# When this process started. Scene epochs count from zero again in the next
+# one, so a contact from before it may be in another scene's frame.
+_STARTED = time.time()
+
 # The push at the fingertips that counts as touching (N). No recorded run
 # has the arm's torques yet, so it is a choice: well over what friction
 # changes do to the estimate, a third of the guard's own threshold. Each
@@ -342,10 +346,12 @@ class Heights:
         self, arm: str, point: np.ndarray, seen: float, epoch: int | None, setup: str
     ) -> Contact | None:
         """The contact to aim by for a pick by ``arm`` at scene ``point``
-        over a surface the cameras put at height ``seen``, or None."""
+        over a surface the cameras put at height ``seen``, or None. Only
+        contacts since this process started count: the scene's epochs start
+        over with it."""
         found = []
         for c in self._all():
-            if (c.arm, c.epoch, c.setup) != (arm, epoch, setup):
+            if c.time < _STARTED or (c.arm, c.epoch, c.setup) != (arm, epoch, setup):
                 continue
             far = math.hypot(c.point[0] - point[0], c.point[1] - point[1])
             if far <= SAME_PLACE_M and abs(c.seen - seen) <= SAME_SURFACE_M:
