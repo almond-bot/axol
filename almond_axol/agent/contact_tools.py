@@ -39,7 +39,6 @@ from .comply import (
     Line,
     Path,
     Poses,
-    Result,
     Turn,
     Until,
     limits,
@@ -238,9 +237,7 @@ class SceneWatch:
         return least
 
 
-def image_changes(
-    tools: RobotTools, camera: str, box: Any
-) -> Callable[[], str | None]:
+def image_changes(tools: RobotTools, camera: str, box: Any) -> Callable[[], str | None]:
     """A check that says when the part ``box`` (x1, y1, x2, y2, pixels of the
     last image) of ``camera``'s view changes: a light comes on, a gap opens."""
     look = tools.last_look(camera)
@@ -426,7 +423,9 @@ def found_dict(found: Found) -> dict[str, Any]:
     return out
 
 
-def report(arm: Arm, kind: str, out: Outcome, *, args: dict[str, Any]) -> dict[str, Any]:
+def report(
+    arm: Arm, kind: str, out: Outcome, *, args: dict[str, Any]
+) -> dict[str, Any]:
     """An action's result for the agent."""
     r = out.result
     size = math.degrees if r.turns else (lambda v: v * 100.0)
@@ -585,7 +584,11 @@ def _swung(
     if radius < 0.02:
         raise AgentError("The gripper is on the hinge itself. Give its real position.")
     angle = args.get("angle_deg")
-    swing = far / radius if angle is None else math.radians(_num(angle, "angle_deg", 1, 180))
+    swing = (
+        far / radius
+        if angle is None
+        else math.radians(_num(angle, "angle_deg", 1, 180))
+    )
     sign = 1.0 if float(np.cross(about, lever) @ axis) >= 0.0 else -1.0
     turn = args.get("turn_gripper", True) is not False
     return Arc(centre, about, sign * swing, turn=turn), far
@@ -614,14 +617,14 @@ def pull(tools: RobotTools, args: dict[str, Any]) -> dict[str, Any]:
         axis = way(args.get("direction", "out"), arm.rotation)
         hinge = _hinge(args, arm)
         angle = args.get("angle_deg")
-        angle = None if angle is None else math.radians(_num(angle, "angle_deg", 1, 180))
+        angle = (
+            None if angle is None else math.radians(_num(angle, "angle_deg", 1, 180))
+        )
         turn = args.get("turn_gripper", True) is not False
         path, _ = _swung(arm, args, axis, far)
         if hinge == "find":
             # Which way it swings isn't known: the arm is watched as it goes.
-            arm.watch(
-                arm.position + axis * np.linspace(0.0, far, 8)[:, None]
-            )
+            arm.watch(arm.position + axis * np.linspace(0.0, far, 8)[:, None])
         else:
             arm.clear(path or Line(axis, far), need=REACH_SHARE, what="pull")
         out = arm.feeler.pull(
@@ -694,7 +697,9 @@ def slide(tools: RobotTools, args: dict[str, Any]) -> dict[str, Any]:
     word = args.get("until")
     if word not in (None, "edge", "bump"):
         raise AgentError("until is edge or bump.")
-    until = {"edge": [Until("deep", 0.004)], "bump": [Until("force")]}.get(word or "", [])
+    until = {"edge": [Until("deep", 0.004)], "bump": [Until("force")]}.get(
+        word or "", []
+    )
     with ready(tools, args.get("arm"), reach_out=out_cm / 100.0) as arm:
         into = way(args.get("press", "in"), arm.rotation, name="press")
         along = way(args.get("direction"), arm.rotation)
@@ -764,7 +769,9 @@ def insert(tools: RobotTools, args: dict[str, Any]) -> dict[str, Any]:
                 result["why"] = "It went in and is seated."
             off = out.extra.get("off")
             if off is not None:
-                result["opening_was_off_mm"] = round(float(np.linalg.norm(off)) * 1000, 1)
+                result["opening_was_off_mm"] = round(
+                    float(np.linalg.norm(off)) * 1000, 1
+                )
         return result
 
 
@@ -868,7 +875,9 @@ def take_hold(tools: RobotTools, args: dict[str, Any]) -> dict[str, Any]:
     _, quaternion = tools._tip(session, side)  # noqa: SLF001
     if args.get("camera") is not None:
         point, _normal, T = tools.locate(
-            str(args["camera"]), _num(args.get("x"), "x", 0, 1e4), _num(args.get("y"), "y", 0, 1e4)
+            str(args["camera"]),
+            _num(args.get("x"), "x", 0, 1e4),
+            _num(args.get("y"), "y", 0, 1e4),
         )
         place = T[:3, :3] @ point + T[:3, 3]
     else:
@@ -892,7 +901,9 @@ def take_hold(tools: RobotTools, args: dict[str, Any]) -> dict[str, Any]:
             x = -x  # the same grip, with less of a turn
         turned = axes_quat(x, np.cross(-ahead, x), -ahead)
     elif angle is not None:
-        turned = orient_at(-ahead, math.radians(_num(angle, "fingers_deg", -180, 180)), quaternion)
+        turned = orient_at(
+            -ahead, math.radians(_num(angle, "fingers_deg", -180, 180)), quaternion
+        )
     else:
         turned = orient_along(-ahead, quaternion)
     depth = _num(args.get("depth_cm"), "depth_cm", 0.0, 6.0, 1.0) / 100.0
@@ -901,7 +912,11 @@ def take_hold(tools: RobotTools, args: dict[str, Any]) -> dict[str, Any]:
     opening = _num(args.get("open_cm"), "open_cm", 0.0, 100.0 * stroke, default)
     back = place - ahead * HOLD_STANDOFF_M
     tools.move_to(
-        side, [float(v) for v in back], turned, grip=opening / 100.0 / stroke, reach=False
+        side,
+        [float(v) for v in back],
+        turned,
+        grip=opening / 100.0 / stroke,
+        reach=False,
     )
     with ready(tools, side, holding=False) as arm:
         far = float((place + ahead * depth - arm.position) @ ahead)
@@ -953,4 +968,310 @@ RUN: dict[str, Callable[[RobotTools, dict[str, Any]], dict[str, Any]]] = {
     "weigh": weigh,
     "take_hold": take_hold,
 }
-_ = Result
+
+
+# -- the chat's tools ------------------------------------------------------------------
+
+_SIDE = {"type": "string", "enum": ["left", "right"]}
+_WAY = {
+    "anyOf": [
+        {"type": "string", "enum": ["in", "out", *WAYS]},
+        {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 3,
+            "maxItems": 3,
+        },
+    ],
+    "description": "in: the way the fingers point. out: back. forward, left, up and so on, or [x, y, z]: torso frame.",
+}
+_UNTIL = {
+    "type": "array",
+    "items": {"type": "string", "enum": list(UNTIL)},
+    "description": "What ends it, whichever comes first. force: it pushes back with force_n. touch: it starts to push back. gives_way: the push drops suddenly. free: it stops pushing back. stuck: no further at force_n.",
+}
+_IMAGE = {
+    "type": "object",
+    "properties": {
+        "camera": {"type": "string"},
+        "box": {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 4,
+            "maxItems": 4,
+        },
+    },
+    "required": ["camera", "box"],
+    "additionalProperties": False,
+    "description": "Also end when this part of the last image from a camera changes: a lamp comes on, a gap opens. box is x1, y1, x2, y2 in pixels.",
+}
+_HINGE = {
+    "anyOf": [
+        {"type": "string", "enum": ["find"]},
+        {
+            "type": "object",
+            "properties": {
+                "point_cm": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                },
+                "axis": _WAY,
+            },
+            "required": ["point_cm"],
+            "additionalProperties": False,
+        },
+    ],
+    "description": "For something that swings: a point on its hinge (torso frame) and the hinge's axis (default up), or find, to follow how it moves.",
+}
+_TIP = {
+    "type": "number",
+    "description": "How far what the gripper holds sticks out past the fingertips (cm).",
+}
+
+
+def _n(description: str) -> dict[str, Any]:
+    return {"type": "number", "description": description}
+
+
+TOOLS: tuple[tuple[str, str, dict[str, Any], list[str]], ...] = (
+    (
+        "push",
+        "Push something by feel, in a straight line or round a hinge: press a "
+        "button or a switch, close a door or a drawer, seat a plug, or touch a "
+        "point lightly to measure it (until touch). Start within a few cm of it, "
+        "with the jaws closed for a button. It goes slowly and pushes at most "
+        "force_n. It says what ended it, the push along the way, and where the "
+        "surface was (found). It goes back to where it started unless then is "
+        "stay. It returns that arm's wrist image.",
+        {
+            "arm": _SIDE,
+            "direction": _WAY,
+            "distance_cm": _n("At most this far (default 10)."),
+            "force_n": _n("The hardest it pushes (N, default 5)."),
+            "until": _UNTIL,
+            "image_changes": _IMAGE,
+            "hinge": _HINGE,
+            "angle_deg": _n("With a hinge: how far round."),
+            "hold_s": _n("Keep pushing this long once it pushes back with force_n."),
+            "speed_cm_s": _n("Default 2."),
+            "tip_cm": _TIP,
+            "then": {"type": "string", "enum": ["back", "stay"]},
+        },
+        ["arm"],
+    ),
+    (
+        "pull",
+        "Pull what the gripper holds or hooks: open a drawer, unplug, peel "
+        "something off. Take it with take_hold first. It goes straight and gives "
+        "way sideways, so a drawer leads it. For a door or a lid give hinge: it "
+        "goes round it, and with find it learns the hinge from how it moves and "
+        "reports it. To pull until something comes loose, use until gives_way. It "
+        "returns that arm's wrist image.",
+        {
+            "arm": _SIDE,
+            "direction": _WAY,
+            "distance_cm": _n("How far (default 15)."),
+            "force_n": _n("The hardest it pulls (N, default 8)."),
+            "hinge": _HINGE,
+            "angle_deg": _n("With a hinge: stop after it swung this far."),
+            "turn_gripper": {
+                "type": "boolean",
+                "description": "With a hinge: the gripper turns with the door (default). false for a round handle that turns in the fingers.",
+            },
+            "until": _UNTIL,
+            "image_changes": _IMAGE,
+            "speed_cm_s": _n("Default 3."),
+            "then": {"type": "string", "enum": ["stay", "back"]},
+        },
+        ["arm"],
+    ),
+    (
+        "twist",
+        "Turn a lid, a cap or a knob the gripper holds, about the way its fingers "
+        "point. angle_deg is clockwise seen from behind the gripper: plus to "
+        "tighten a lid from above, minus to undo it. It opens, turns back and "
+        "takes it again as often as it needs to. until tight ends it when it "
+        "holds torque_nm, loose when it comes free. It returns that arm's wrist "
+        "image.",
+        {
+            "arm": _SIDE,
+            "angle_deg": _n("How far in all, up to 1440."),
+            "torque_nm": _n("The hardest it turns (Nm, default 1, at most 3)."),
+            "until": {"type": "string", "enum": ["tight", "loose"]},
+            "regrasp": {"type": "boolean"},
+            "axis": _WAY,
+        },
+        ["arm", "angle_deg"],
+    ),
+    (
+        "slide",
+        "Go along a surface while pressing on it lightly: wipe, scrape, or feel "
+        "for an edge. It comes down on the surface by itself and follows it up and "
+        "down. press is the way into the surface, direction the way along it. "
+        "times goes back and forth, step_cm moves over after each. It returns "
+        "that arm's wrist image.",
+        {
+            "arm": _SIDE,
+            "direction": _WAY,
+            "distance_cm": _n("How far along it."),
+            "press": _WAY,
+            "press_n": _n("How hard it presses (N, default 3)."),
+            "force_n": _n("The hardest it pushes along (N, default 8)."),
+            "until": {
+                "type": "string",
+                "enum": ["edge", "bump"],
+                "description": "edge: the surface ends. bump: something is in the way.",
+            },
+            "times": {"type": "integer", "minimum": 1, "maximum": 20},
+            "step_cm": _n("Sideways between two strokes."),
+            "speed_cm_s": _n("Default 3."),
+            "tip_cm": _TIP,
+        },
+        ["arm", "direction", "distance_cm"],
+    ),
+    (
+        "insert",
+        "Put what the gripper holds into an opening: a plug, a pin, a wire, a "
+        "part. Bring its tip to 1 to 3 cm in front of the opening first, pointing "
+        "at it. It touches the surface, searches the opening in a small spiral "
+        "with a light push, pushes the part in until it is seated, then measures "
+        "the middle by touching the sides. found is where that is, good to a "
+        "fraction of a millimetre: keep it, and the next one needs no search. It "
+        "returns that arm's wrist image.",
+        {
+            "arm": _SIDE,
+            "depth_cm": _n("How deep it goes in."),
+            "tip_cm": _TIP,
+            "direction": _WAY,
+            "gap_cm": _n("The surface is at most this far ahead (default 3)."),
+            "search_mm": _n("How far round to search (default 6)."),
+            "clearance_mm": _n("How much wider the opening is (default 1)."),
+            "force_n": _n("The hardest it pushes in (N, default 8)."),
+            "measure": {
+                "type": "boolean",
+                "description": "false: skip measuring the middle.",
+            },
+        },
+        ["arm", "depth_cm", "tip_cm"],
+    ),
+    (
+        "set_down",
+        "Lower what the gripper holds until it stands, by feel, then let go and "
+        "rise: for something heavy, tall or fragile, or a surface whose height you "
+        "don't know. Hold it over a clear spot first. It returns that arm's wrist "
+        "image.",
+        {
+            "arm": _SIDE,
+            "distance_cm": _n("At most this far down (default 15)."),
+            "below_cm": _n("How far its bottom is below the fingertips."),
+            "press_n": _n("Stands when it pushes back this much (N)."),
+            "open": {"type": "boolean", "description": "false: keep holding it."},
+        },
+        ["arm"],
+    ),
+    (
+        "weigh",
+        "Weigh what the gripper holds by moving it a little up and down, and say "
+        "where its middle is. Later moves by feel take its weight into account. "
+        "For a good figure call it first with empty true, with nothing in the "
+        "gripper, near the same place and turned the same way. Good to about 100 "
+        "g, 50 g after that. It returns that arm's wrist image.",
+        {"arm": _SIDE, "empty": {"type": "boolean"}},
+        ["arm"],
+    ),
+    (
+        "take_hold",
+        "Take hold of a handle, a tab or an edge from any side, to pull or turn "
+        "it. Give its place by a pixel (camera, x, y) or in cm in the torso frame. "
+        "pointing is the way the fingers go in, close_along the line they close "
+        "on. pinch closes on it. hook goes in beside it with the jaws closed, so a "
+        "pull catches it. It stops at the first touch. It returns that arm's "
+        "wrist image.",
+        {
+            "arm": _SIDE,
+            "camera": {"type": "string"},
+            "x": {"type": "number"},
+            "y": {"type": "number"},
+            "x_cm": {"type": "number"},
+            "y_cm": {"type": "number"},
+            "z_cm": {"type": "number"},
+            "pointing": _WAY,
+            "close_along": _WAY,
+            "fingers_deg": _n("Instead of close_along, as in move_gripper_to."),
+            "style": {"type": "string", "enum": ["pinch", "hook"]},
+            "depth_cm": _n("How far past the place the fingertips go (default 1)."),
+            "open_cm": _n("How wide the jaws are on the way in."),
+        },
+        ["arm"],
+    ),
+)
+
+PROMPT = """\
+- For anything you do by touch, use push (a button, a switch, closing a door), \
+pull (a drawer, a door, a plug), twist (a lid, a knob), slide (wiping, finding \
+an edge), insert (a plug, a pin or a wire into an opening) and set_down. They \
+push no harder than you ask and stop when something happens. Get within a few \
+cm of the thing first, and take a handle with take_hold. Start with a light \
+force and raise it only when it ends with stuck. Read ended and why, then \
+look at the wrist image. A push can be told to about 2 N: a smaller one reads \
+as nothing. found in a result is where a touch was, as the arm's own joints: \
+for a fixture, find it once and keep it.
+"""
+
+
+def label(name: str, args: dict[str, Any]) -> str | None:
+    """A short line for the page about a call of one of these tools."""
+    arm = args.get("arm")
+    side = f"{arm} " if arm in ("left", "right") else ""
+    if name == "push":
+        until = args.get("until")
+        if until in (["touch"], "touch"):
+            return f"Touching with the {side}gripper"
+        return f"Pushing with the {side}gripper"
+    if name == "twist":
+        degrees = args.get("angle_deg")
+        if isinstance(degrees, (int, float)) and degrees < 0:
+            return f"Undoing with the {side}gripper"
+        return f"Turning with the {side}gripper"
+    return {
+        "pull": f"Pulling with the {side}gripper",
+        "slide": f"Sliding the {side}gripper along a surface",
+        "insert": f"Inserting with the {side}gripper",
+        "set_down": f"Setting down what the {side}gripper holds",
+        "weigh": (
+            f"Weighing the empty {side}gripper"
+            if args.get("empty") is True
+            else f"Weighing what the {side}gripper holds"
+        ),
+        "take_hold": f"Taking hold with the {side}gripper",
+    }.get(name)
+
+
+def chat_tools(
+    chat: Any,
+    tool: Callable[..., Any],
+    schema: Callable[[dict[str, Any], list[str]], dict[str, Any]],
+    gripped: Callable[..., dict[str, Any]],
+) -> list[Any]:
+    """The tools, for :func:`.chat.server_tools`."""
+
+    def work(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        result = RUN[name](chat.tools, args)
+        if name == "set_down" and "opened" in result:
+            return gripped(args["arm"], result, closed=False)
+        if name == "take_hold" and "holding" in result:
+            return gripped(args["arm"], result, closed=True)
+        return result
+
+    def one(name: str, text: str, props: dict[str, Any], required: list[str]) -> Any:
+        @tool(name, text, schema(props, required))
+        async def run(args: dict[str, Any]) -> dict[str, Any]:
+            return await chat.steer(
+                name, str(args.get("arm")), lambda: work(name, args)
+            )
+
+        return run
+
+    return [one(*spec) for spec in TOOLS]

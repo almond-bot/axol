@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
-from . import flow, servoing, sight
+from . import contact_tools, flow, servoing, sight
 from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
@@ -173,6 +173,7 @@ MOVE_TOOLS = frozenset(
         "go_to_rest",
         "move_base",
         "do_steps",
+        *contact_tools.TOOL_NAMES,
     }
 )
 LESSON_WITHIN = 6
@@ -419,6 +420,11 @@ you saw, then write it down as a skill.
 - Keep replies short: a sentence or two per step, plain words, no \
 markdown headings.
 """
+SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
+    "- Every wrist image has guides.",
+    contact_tools.PROMPT + "- Every wrist image has guides.",
+    1,
+)
 
 
 class AgentKeys:
@@ -772,9 +778,9 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
     if name == "preview":
         what = str(args.get("action") or "move").replace("_", " ")
         return f"Planning a {what} without moving"
-    memory = _memory_label(name, args)
-    if memory is not None:
-        return memory
+    line = contact_tools.label(name, args) or _memory_label(name, args)
+    if line is not None:
+        return line
     return name.replace("_", " ").capitalize()
 
 
@@ -4184,6 +4190,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         move_gripper_to,
         move_joints,
         set_gripper,
+        *contact_tools.chat_tools(chat, tool, schema, gripped),
         set_lift,
         go_to_rest,
         save_pose,

@@ -66,7 +66,7 @@ DRIFT_MAX = 1.6
 FRICTION_NM = np.array([1.1, 0.9, 0.75, 0.4, 0.5, 0.2, 0.27])
 FRICTION_SHARES = (0.3, 2.0)
 # Friction has turned round once the joint has by twice this (rad).
-SETTLE_RAD = 0.0015
+SETTLE_RAD = 0.0008
 # How sure friction is (shares of it): of its size, while it turns round, and
 # of a joint that hasn't moved yet.
 FRICTION_SIZE_SD = 0.2

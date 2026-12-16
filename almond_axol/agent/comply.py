@@ -141,6 +141,8 @@ SLACK_RAD = math.radians(4.0)
 TRUE_SHARE = 0.4
 TRUE_GAIN = 4.0
 TRUE_M = 0.008
+# The arm is taken to hang off where it is sent by at most this (m).
+SAG_M = 0.015
 # The gripper goes to where it is sent at this rate (1/s).
 FOLLOW_GAIN = 8.0
 # How far from where it is sent the jog may fall behind (m) and for how long
@@ -276,8 +278,11 @@ class Path:
             return s + float(rotation_vector(rotation @ R.T) @ t)
         return s + float((position - p) @ t)
 
-    def moved(self, position: np.ndarray, s: float) -> None:
-        """The gripper is at ``position`` now (for a path that learns)."""
+    def moved(
+        self, position: np.ndarray, rotation: np.ndarray, reading: Reading | None
+    ) -> None:
+        """The gripper is there now, pushed like that (for a path that
+        learns)."""
 
 
 class Line(Path):
@@ -405,13 +410,25 @@ class Swing(Path):
 
     The gripper is held only along the way it goes, and gives way across it,
     so its track is the thing's own. From the last :data:`TRACK_M` of the
-    track comes the way to go next, and the gripper turns with it (``turn``)
-    once the track has bent by :data:`BEND_RAD`. ``angle`` (rad) ends it: how
-    far the way has turned since the start."""
+    track comes the way to go next. A firm grip is turned by the thing, and the
+    gripper lets it (``turn``): it is sent where it is turned to, and helped on
+    by :data:`HELP_RAD` while nothing turns it the other way. How it has turned
+    tells the way to go too. ``angle`` (rad) ends it: how far the way has
+    turned since the start."""
 
-    TRACK_M = 0.025
+    TRACK_M = 0.04
     STEP_M = 0.0015
     BEND_RAD = math.radians(3.0)
+    HELP_RAD = math.radians(1.2)
+    HELP_NM = 1.0
+    AGREE_RAD = math.radians(12.0)
+    # What the thing turns the gripper with, over YIELD_DEAD (Nm), turns it on
+    # by YIELD (rad per Nm, at most YIELD_MOST) over about a third of a second:
+    # the arm's own joints would hold it back.
+    YIELD = math.radians(1.2)
+    YIELD_MOST = math.radians(3.0)
+    YIELD_DEAD = 0.3
+    YIELD_SHARE = 0.06
 
     def __init__(
         self,
@@ -433,12 +450,14 @@ class Swing(Path):
         self._s = [0.0]
         self._here = self.p0.copy()
         self._here_s = 0.0
+        self._Rm0: np.ndarray | None = None
+        self._R = self.R0.copy()
+        self._yield = np.zeros(3)
         self.swung = np.zeros(3)
         """How the way has turned since the start (a rotation vector)."""
 
     def pose(self, s: float) -> tuple[np.ndarray, np.ndarray]:
-        R = exp_rotation(self.swung) @ self.R0 if self.turn else self.R0
-        return self._here + self._t * (s - self._here_s), R
+        return self._here + self._t * (s - self._here_s), self._R
 
     def tangent(self, s: float) -> np.ndarray:
         return self._t
@@ -446,34 +465,64 @@ class Swing(Path):
     def progress(self, s: float, position: np.ndarray, rotation: np.ndarray) -> float:
         return self._here_s + float((position - self._here) @ self._t)
 
-    def moved(self, position: np.ndarray, s: float) -> None:
+    def moved(
+        self, position: np.ndarray, rotation: np.ndarray, reading: Reading | None
+    ) -> None:
+        if self._Rm0 is None:
+            self._Rm0 = rotation.copy()
+        turned = rotation_vector(rotation @ self._Rm0.T)
+        if self.turn:
+            # Turned as the thing turns it, and a little on toward where the
+            # track says.
+            on = self.swung - turned
+            size = float(np.linalg.norm(on))
+            if size > 1e-6:
+                against = 0.0
+                if reading is not None:
+                    against = max(0.0, -float(reading.moment @ on) / size)
+                most = self.HELP_RAD * max(0.0, 1.0 - against / self.HELP_NM)
+                on = on * min(1.0, most / size)
+            want = np.zeros(3)
+            if reading is not None:
+                m = float(np.linalg.norm(reading.moment))
+                if m > self.YIELD_DEAD:
+                    by = min(self.YIELD * (m - self.YIELD_DEAD), self.YIELD_MOST)
+                    want = reading.moment / m * by
+            self._yield = self._yield + self.YIELD_SHARE * (want - self._yield)
+            self._R = exp_rotation(on + self._yield) @ exp_rotation(turned) @ self.R0
         # The line goes through where the gripper is: nothing holds it
         # across the way.
         gone = float((position - self._here) @ self._t)
         self._here = position.copy()
         self._here_s += gone
-        last = self._track[-1]
-        step = float(np.linalg.norm(position - last))
+        step = float(np.linalg.norm(position - self._track[-1]))
         if step < self.STEP_M or gone < -1e-3:
             return
         self._track.append(position.copy())
         self._s.append(self._s[-1] + step)
         far = self._s[-1]
-        if far < self.TRACK_M * 0.5:
+        if far < 0.4 * self.TRACK_M:
             return
         pts = [p for p, at in zip(self._track, self._s) if far - at <= self.TRACK_M]
         at = [a - far for a in self._s if far - a <= self.TRACK_M]
         if len(pts) < 5:
             return
         # Fit a bent line; the way to go is its direction at the end.
-        order = 2 if far > self.TRACK_M * 0.9 else 1
+        order = 2 if far > 0.7 * self.TRACK_M else 1
         A = np.vander(np.asarray(at), order + 1, increasing=True)
         fit, *_ = np.linalg.lstsq(A, np.asarray(pts), rcond=None)
-        way = fit[1]
-        size = float(np.linalg.norm(way))
-        if size < 0.3 or float(way @ self._t) / size < 0.5:
+        size = float(np.linalg.norm(fit[1]))
+        if size < 0.3 or float(fit[1] @ self._t) / size < 0.5:
             return
-        self._t = _unit(0.8 * self._t + 0.2 * way / size)
+        new = fit[1] / size
+        if order == 1:
+            # The middle of the track so far: it bends as much again.
+            new = _unit(2.0 * new - self.direction)
+        if self.turn:
+            with_it = exp_rotation(turned) @ self.direction
+            if math.acos(float(np.clip(with_it @ new, -1.0, 1.0))) < self.AGREE_RAD:
+                new = _unit(new + with_it)
+        self._t = _unit(0.7 * self._t + 0.3 * new)
         bend = np.cross(self.direction, self._t)
         sine = float(np.linalg.norm(bend))
         angle = math.atan2(sine, float(self.direction @ self._t))
@@ -546,7 +595,14 @@ class Until:
     """
 
     kind: Literal[
-        "force", "contact", "gives_way", "free", "stuck", "seen", "time", "deep",
+        "force",
+        "contact",
+        "gives_way",
+        "free",
+        "stuck",
+        "seen",
+        "time",
+        "deep",
         "caught",
     ]
     value: float | None = None
@@ -683,10 +739,16 @@ class Comply:
         sleep: Callable[[float], None] = time.sleep,
         rate: float = RATE_HZ,
         wrench: Wrench | None = None,
+        sag: np.ndarray | None = None,
+        friction: np.ndarray | None = None,
     ) -> None:
         """``guards``: each tick, given the measured joints and the ones the
         arm is sent to, returns what is in the way, or None. ``wrench``: the
-        readings of the move it goes on from (:attr:`Motion.going_on`)."""
+        readings of the move it goes on from (:attr:`Motion.going_on`).
+        ``sag``: how far the arm hangs off where it is sent with nothing
+        pushing (m), from the first move of a row: a later one may start
+        pressed against something. ``friction``: :attr:`.force.Wrench.friction`
+        of an earlier move."""
         self.arm = arm
         self.motion = motion
         self.most = most or limits()
@@ -711,10 +773,7 @@ class Comply:
         )
         self._time = min(float(motion.time_s), self.most.time_s)
         self._going_on = (
-            motion.going_on
-            and wrench is not None
-            and wrench.zeroed
-            and not path.turns
+            motion.going_on and wrench is not None and wrench.zeroed and not path.turns
         )
         self.wrench = (wrench if self._going_on else None) or Wrench(
             arm.kinematics,
@@ -722,6 +781,7 @@ class Comply:
             offset=motion.offset,
             load=motion.load,
             turning=None,
+            friction=friction,
             **({} if motion.moment_sd is None else {"moment_sd": motion.moment_sd}),
         )
         self._log: list[tuple[float, ...]] = []
@@ -741,7 +801,7 @@ class Comply:
         self._touched_at: float | None = None
         self._seen: str | None = None
         self._true_sum = np.zeros(3)
-        self._sag = np.zeros(3)
+        self.sag = sag
         self._now = (0.0, 0.0, 0.0, 0.0)
 
     # -- running ---------------------------------------------------------------
@@ -846,7 +906,9 @@ class Comply:
         # followed by the second; the first hangs on to it.
         c0, R0, _ = self._point(self.arm.command())
         m0, _, frames = self._point(self._q)
-        sag = self._sag = m0 - c0
+        if self.sag is None:
+            self.sag = _clip(m0 - c0, SAG_M)
+        sag = self.sag
         path.begin(m0, R0 if motion.facing is None else motion.facing)
         if self._turns:
             self.wrench.turning = R0.T @ path.tangent(0.0)
@@ -879,7 +941,7 @@ class Comply:
                 self._tick_end()
                 continue
             m, Rm, frames = self._point(q)
-            path.moved(m, sent)
+            path.moved(m, Rm, self.wrench.reading)
             length = min(path.length, farthest)
             t = path.tangent(sent)
             there = path.progress(sent, m, Rm)
@@ -896,7 +958,8 @@ class Comply:
             self._now = (there, push, sd, side)
             self._known = sd <= (1.2 if self._turns else 5.0)
             press_at = 0.0 if n is None else float((m - m0) @ n)
-            if n is not None and press_from is None and on_press >= TOUCH_N:
+            firm = max(TOUCH_N, 0.8 * self._press_n)
+            if n is not None and press_from is None and on_press >= firm:
                 press_from = press_at
             pressed_by = 0.0 if press_from is None else press_at - press_from
             self._pressed = pressed_by
@@ -1060,9 +1123,7 @@ class Comply:
         if self._settled and quiet and moved > 2 * MOVING_S:
             self.wrench.roll()
 
-    def _sideways(
-        self, reading: Reading, t: np.ndarray, n: np.ndarray | None
-    ) -> float:
+    def _sideways(self, reading: Reading, t: np.ndarray, n: np.ndarray | None) -> float:
         """The push (N) along the axes that are held, less what the
         estimate's uncertainty may make up."""
         held = np.eye(3)
@@ -1151,7 +1212,9 @@ class Comply:
         # Before the baseline from moving, the joints' friction may be all
         # there is to a push.
         sure = 0.0 if self._settled else least
-        if self._lasting("touch", push >= max(min(touch, 0.8 * self.force), sure), now, HOLD_S):
+        if self._lasting(
+            "touch", push >= max(min(touch, 0.8 * self.force), sure), now, HOLD_S
+        ):
             if not self._touching:
                 self._touching = True
                 self._touched_at = there
@@ -1358,6 +1421,7 @@ class Comply:
         is, and a little further back while the joints' friction still holds
         it against the thing."""
         began = self._clock()
+        sag = np.zeros(3) if self.sag is None else self.sag
         start = self._point(self._q)[0] if self._q is not None else None
         while self._clock() - began < RELAX_S and not self.stopped():
             now = self._tick_start()
@@ -1374,7 +1438,7 @@ class Comply:
                     push = reading.force / size * min(RELAX_M, 0.0005 * size)
             if float(np.linalg.norm(p - start)) > 2.0 * RELAX_M:
                 push = np.zeros(3)
-            behind = self._drive((p + push - self._sag, R), np.zeros(6))
+            behind = self._drive((p + push - sag, R), np.zeros(6))
             if behind < 0.001 and not push.any():
                 break
             self._tick_end()

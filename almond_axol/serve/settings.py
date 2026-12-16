@@ -1441,6 +1441,20 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 targets=_all_ops("log_level"),
             ),
             SettingDef(
+                key="agent.max_push_n",
+                label="Most push by feel (N)",
+                type="number",
+                help=(
+                    "The hardest the chat may push, pull or press with a gripper, "
+                    "from 2 to 25 N. 10 N is about the weight of a 1 L bottle. "
+                    "Raise it for a stiff door or a tight plug."
+                ),
+                ui={"widget": "slider", "min": 2, "max": 25, "step": 1},
+                # Read by the chat's moves in contact, not an op.
+                targets={},
+                default=10,
+            ),
+            SettingDef(
                 key="agent.vision_model",
                 label="Vision model",
                 type="select",

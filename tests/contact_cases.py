@@ -94,7 +94,9 @@ def press_flat(seed: int) -> tuple[bool, dict[str, Any]]:
 
     lab = Lab(DESK, world=world, seed=seed)
     hardest = [0.0]
-    lab.forces.append(lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool"))))
+    lab.forces.append(
+        lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool")))
+    )
     out = feeler(lab).push(-Z, 0.1, force=5.0, speed=0.01, until=[Until("contact")])
     error = None
     if out.found is not None:
@@ -335,7 +337,9 @@ def lid(seed: int) -> tuple[bool, dict[str, Any]]:
             frictionloss=drag, damping=0.02, armature=0.005,
             solref_limit=(-300.0, -3.0),
         )  # fmt: skip
-        cap.add_geom(type=CYL, size=(0.015, 0.008, 0), mass=0.05, contype=0, conaffinity=0)
+        cap.add_geom(
+            type=CYL, size=(0.015, 0.008, 0), mass=0.05, contype=0, conaffinity=0
+        )
         _handle(spec, lab, "cap", mujoco.mjtEq.mjEQ_WELD)
 
     lab = Lab(DESK, world=world, seed=seed)
@@ -378,7 +382,9 @@ def stand(seed: int) -> tuple[bool, dict[str, Any]]:
     assert weight is not None
     f.load = weight.load
     hardest = [0.0]
-    lab.forces.append(lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool"))))
+    lab.forces.append(
+        lambda lab: hardest.append(max(hardest.pop(), lab.touching("tool")))
+    )
     out = f.set_down(0.12)
     stands = lab.touching("tool")
     return out.ok and stands > 1.0, _info(

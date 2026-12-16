@@ -1,6 +1,6 @@
 """How often the arm in the contact lab does each task by feel, over many seeds.
 
-    uv run --with mujoco==4.1.0 python -m tests.tools.contact_bench [case ...] [-n 20]
+uv run --with mujoco==4.1.0 python -m tests.tools.contact_bench [case ...] [-n 20]
 """
 
 from __future__ import annotations
@@ -40,7 +40,9 @@ def main() -> None:
                     k: round(v, 5) if isinstance(v, float) else v
                     for k, v in info.items()
                 }
-                print(f"  {name} {seed}: {'ok' if ok else 'FAILED'} {shown}", flush=True)
+                print(
+                    f"  {name} {seed}: {'ok' if ok else 'FAILED'} {shown}", flush=True
+                )
         line = f"{name}: {good}/{args.n}"
         if errors:
             e = np.asarray(errors)

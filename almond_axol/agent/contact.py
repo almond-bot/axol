@@ -60,7 +60,7 @@ SEAT_N = 8.0
 SEARCH_REACH_M = 0.006
 SEARCH_SPEED = 0.01
 # In the hole: this much deeper than the surface around it (m).
-IN_HOLE_M = 0.0010
+IN_HOLE_M = 0.0015
 # Caught on its rim: the surface holds the part sideways by more than this (N)
 # and this share of the push on it. Friction alone does not.
 CAUGHT_N = 4.0
@@ -70,7 +70,7 @@ NEAR_M = 0.003
 # Finding the middle of a hole: each side is pressed this hard (N), more than
 # the joints' friction, from at most this far (m).
 CENTRE_N = 6.0
-CENTRE_REACH_M = 0.005
+CENTRE_REACH_M = 0.007
 # A push's beginning is looked for over this much of the way before it was sure
 # (m).
 ONSET_M = 0.012
@@ -183,6 +183,11 @@ def _onset(far: np.ndarray, push: np.ndarray) -> tuple[float, float]:
     return float(tried[best]), max(0.0002, float(np.ptp(near)) / 2.0)
 
 
+def settle(direction: np.ndarray) -> Motion:
+    """Take back a push along ``direction`` without going anywhere."""
+    return Motion(Line(-direction, 0.002), speed=0.01, force=3.0)
+
+
 class Feeler:
     """The actions on one arm (module docs)."""
 
@@ -196,6 +201,7 @@ class Feeler:
         load: Load | None = None,
         holding: bool = False,
         offset: np.ndarray | None = None,
+        friction: np.ndarray | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -210,6 +216,7 @@ class Feeler:
         self._sleep = sleep
         self.last: Comply | None = None
         self._facing: np.ndarray | None = None
+        self._friction = friction
 
     # -- helpers -----------------------------------------------------------------
 
@@ -221,9 +228,13 @@ class Feeler:
             offset=self.offset if motion.offset is None else motion.offset,
             facing=self._facing if motion.facing is None else motion.facing,
         )
-        before = None if self.last is None else self.last.wrench
+        last = self.last
+        before = None if last is None else last.wrench
         self.last = Comply(
-            self.arm, motion, wrench=before, most=self.most, stopped=self.stopped,
+            self.arm, motion, wrench=before,
+            sag=None if last is None else last.sag,
+            friction=self._friction if before is None else before.friction,
+            most=self.most, stopped=self.stopped,
             guards=self.guards, clock=self._clock, sleep=self._sleep,
         )  # fmt: skip
         result = self.last.run()
@@ -478,7 +489,7 @@ class Feeler:
         force: float = SEAT_N,
         press_n: float = SEARCH_N,
         measure: bool = True,
-        tries: int = 5,
+        tries: int = 6,
     ) -> Outcome:
         """Bring the tip of what the gripper holds to a surface along
         ``axis``, find the opening near there by feel, push it in by
@@ -515,7 +526,6 @@ class Feeler:
         surface = self._touched("surface", a)
         if first.trouble or first.ended != "contact" or surface is None:
             return Outcome(False, "no_surface", first, steps)
-        x, y = _across(a)
         start = surface.position
         level = float(start @ a)
         in_hole = False
@@ -536,12 +546,15 @@ class Feeler:
                     )
                 )  # fmt: skip
                 steps.append(down)
-                if down.trouble:
+                if down.ended != "contact":
                     result = down
-                    break
-            pitch = float(np.clip(clearance, 0.0004, 0.002)) * (0.8, 0.6, 0.5)[
-                min(attempt, 2)
-            ]
+                    if down.trouble:
+                        break
+                    continue
+            pitch = (
+                float(np.clip(clearance, 0.0004, 0.002))
+                * (0.8, 0.6, 0.5)[min(attempt, 2)]
+            )
             result = self.run(
                 Motion(
                     Spiral(a, pitch, far), speed=SEARCH_SPEED, force=self.most.force_n,
@@ -556,19 +569,14 @@ class Feeler:
             if result.ended not in ("seated", "caught"):
                 centre, far = start, reach
                 continue
-            centre, far = self.pose()[0], min(reach, NEAR_M)
-            centre = centre - a * (float(centre @ a) - level)
+            # The hole is near here, if it was the hole.
+            off = self.pose()[0] - start
+            off = off - a * float(off @ a)
+            size = float(np.linalg.norm(off))
+            near = start + off * min(1.0, reach / max(size, 1e-9))
+            centre, far = near, min(reach, NEAR_M)
             went = float(self.pose()[0] @ a) - level
-            result = self.run(
-                Motion(
-                    Line(a, max(depth - went, 0.001) + 0.003), speed=0.015,
-                    force=force, until=[Until("stuck")], going_on=True,
-                    soft=[
-                        Soft(x, 0.004, 60.0), Soft(y, 0.004, 60.0),
-                        Soft(x, 0.10, 1.0, turn=True), Soft(y, 0.10, 1.0, turn=True),
-                    ],
-                )
-            )  # fmt: skip
+            result = self._press_in(a, max(depth - went, 0.001) + 0.003, force)
             steps.append(result)
             went = float(self.pose()[0] @ a) - level
             if result.trouble:
@@ -589,13 +597,31 @@ class Feeler:
             extra["depth"] = went
         if not in_hole:
             return Outcome(False, "no_hole", result, steps, extra=extra)
+        seat = float(self.pose()[0] @ a)
         if measure and found is None and not self.stopped():
-            found = self.centre(a, steps)
+            found = self.centre(a, steps, along=seat)
         if found is not None:
             found = replace(found, what="seated")
+            # Touching the sides lifted it a little: home again.
+            if not self.stopped():
+                steps.append(self._press_in(a, 0.01, force))
         off = self.pose()[0] - start
         extra["off"] = off - a * float(off @ a)
         return Outcome(not self.stopped(), "seated", result, steps, found, extra)
+
+    def _press_in(self, a: np.ndarray, far: float, force: float) -> Result:
+        """Push on along ``a``, the part finding its own way sideways."""
+        x, y = _across(a)
+        return self.run(
+            Motion(
+                Line(a, far), speed=0.015, force=force, until=[Until("stuck")],
+                going_on=True,
+                soft=[
+                    Soft(x, 0.004, 60.0), Soft(y, 0.004, 60.0),
+                    Soft(x, 0.10, 1.0, turn=True), Soft(y, 0.10, 1.0, turn=True),
+                ],
+            )
+        )  # fmt: skip
 
     def _go_to(self, position: np.ndarray, steps: list[Result]) -> None:
         """Straight to ``position``, lightly."""
@@ -607,9 +633,16 @@ class Feeler:
             self.run(Motion(Line(way, far), speed=0.015, force=6.0, going_on=True))
         )
 
-    def centre(self, axis: np.ndarray, steps: list[Result] | None = None) -> Found | None:
+    def centre(
+        self,
+        axis: np.ndarray,
+        steps: list[Result] | None = None,
+        *,
+        along: float | None = None,
+    ) -> Found | None:
         """The middle of the hole the gripper's tool is in (along ``axis``):
-        touch its sides, two and two, and go to where all four are as far."""
+        touch its sides, two and two, and go to where all four are as far.
+        ``along``: how deep it stands (along ``axis``); None: as now."""
         a = axis / np.linalg.norm(axis)
         steps = [] if steps is None else steps
         start, _ = self.pose()
@@ -620,7 +653,7 @@ class Feeler:
             for way in (side, -side):
                 result = self.run(
                     Motion(
-                        Line(way, 2.0 * CENTRE_REACH_M), speed=0.006, force=CENTRE_N,
+                        Line(way, CENTRE_REACH_M), speed=0.006, force=CENTRE_N,
                         until=[Until("stuck")], going_on=True, side_n=12.0,
                     )
                 )  # fmt: skip
@@ -637,8 +670,8 @@ class Feeler:
             return None
         sd = np.sqrt(spread) + 0.0001
         # Along the hole: it stands where the push left it.
-        here = self.pose()[0]
-        place = middle + a * float((here - middle) @ a)
+        deep = float(start @ a) if along is None else along
+        place = middle + a * (deep - float(middle @ a))
         return self.found("hole centre", q, place, sd)
 
     def set_down(
