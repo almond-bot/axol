@@ -323,6 +323,26 @@ def test_a_drop_is_checked_inside_the_container(reds: Any) -> None:
     assert not reds.eyes.inside("bin", "left one", arm="left").yes
 
 
+def test_items_let_go_over_the_container_by_hand_are_found_in_it(reds: Any) -> None:
+    """On the robot one item was let go over a box by hand and taken to be
+    missing: the box's kept outline was off then. The next drop's check
+    shows one more like it in the box than went in, and that one is it."""
+    tools, space, desk = reds.tools, reds.space, reds.desk
+    desk.overhead_off = np.zeros(2)
+    flow.survey(tools, space, [{"name": "bin", "words": "blue bin", "container": True}])
+    assert flow.pick_item(tools, space, "near one")[1]["ok"]
+    # Let go over the bin by hand: kept where the gripper was, then missing.
+    desk.blocks["far one"].update(where="bin", at=np.array([0.552, 0.32]))
+    dropped = [0.552, 0.32, TABLE_Z]
+    space.update("far one", status=ws.MISSING, scene=dropped, torso=dropped)
+    _, out = flow.place_in(tools, space, "bin")
+    assert out["ok"] is True, out
+    assert desk.where()["near one"] == "bin"
+    assert space.get("far one").status == ws.placed_in("bin")
+    # One beside the bin stays where it is.
+    assert space.get("left one").status == ws.ON_DESK
+
+
 def test_without_a_vision_model_every_check_is_unsure(reds: Any) -> None:
     reds.tools._servo = None  # noqa: SLF001
     assert reds.eyes.between_fingers("left", "near one").answer == "unsure"

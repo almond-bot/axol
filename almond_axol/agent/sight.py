@@ -1154,6 +1154,8 @@ class Sight:
             before += any(alike(same, t) is not None for t in found)
         image = self._image(look, found)
         if len(found) > before:
+            if len(found) > before + 1:
+                self._also_in(box, item, found, len(found) - before - 1, T)
             return self._checked(
                 item.name,
                 Check("yes", f"{item.name} is in {box.name}.", image),
@@ -1181,6 +1183,33 @@ class Sight:
             f"{before} went in before it.",
             image,
         )
+
+    def _also_in(
+        self, box: Item, item: Item, found: list[Thing], extra: int, T: np.ndarray
+    ) -> None:
+        """``box`` shows ``extra`` more like ``item`` than went in: items like
+        it that were let go over it by hand, or taken to have fallen beside
+        it, lie in it. Each kept over its opening (where it was let go) is
+        now placed in it, nearest its middle first."""
+        at = ws.to_torso(T, box.scene)
+        near: list[tuple[float, Item]] = []
+        for other in self._items(ON_DESK, MISSING):
+            if other.name == item.name:
+                continue
+            kept = self._kept(other, T)
+            if not any(alike(kept, t) is not None for t in found):
+                continue
+            there = ws.to_torso(T, other.scene)
+            if ws.inside(box, T, np.r_[there[:2], at[2]], NEAR_WALL_M):
+                near.append((float(np.linalg.norm((there - at)[:2])), other))
+        for _far, other in sorted(near, key=lambda e: e[0])[:extra]:
+            changed = self.space.update_if(
+                other.name, other.status, status=ws.placed_in(box.name)
+            )
+            if changed is not None:
+                with self._lock:
+                    self._notes[other.name] = f"seen in {box.name}"
+                _logger.info("agent: by sight, %s is in %s", other.name, box.name)
 
     def _beside(
         self,

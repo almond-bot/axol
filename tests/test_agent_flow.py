@@ -692,6 +692,29 @@ def test_place_in_drops_above_the_rim_keeps_the_pose_and_reuses_it(
     assert "rest" not in session.calls
 
 
+def test_the_way_down_over_an_opening_just_measured_is_quick(
+    finder: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the robot each drop came down 7 cm over the box at the speed of
+    the last centimetres of a pick: 4.5 s of a 15 s place."""
+    tools, session, desk = _world(finder)
+    space = _surveyed(tools, tmp_path)
+    assert flow.pick_item(tools, space, "red block")[1]["ok"]
+    speeds: list[Any] = []
+    move_to = tools.move_to
+
+    def watched(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("touch"):
+            speeds.append(kwargs.get("tip_speed"))
+        return move_to(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "move_to", watched)
+    monkeypatch.setattr(tools, "_on_hardware", lambda: True)
+    _, out = flow.place_in(tools, space, "bin")
+    assert out["ok"] is True and out["rim_by"] == "left_arm camera", out
+    assert speeds == [flow.DROP_TIP_M_S]
+
+
 def test_a_pose_from_another_setup_is_a_hint_and_is_not_followed(
     finder: Any, tmp_path: Path
 ) -> None:
@@ -1276,6 +1299,22 @@ def test_the_prompt_and_tools_tell_the_agent_the_loop(tmp_path: Path) -> None:
     # The agent's words follow the writing rules: no dashes or arrows.
     for text in [SYSTEM_PROMPT, *(t.description for t in by_name.values())]:
         assert not any(mark in text for mark in ("—", "→", "↔"))
+
+
+def test_the_agent_ends_with_the_workspace_and_lets_go_only_with_place_in(
+    tmp_path: Path,
+) -> None:
+    """On the robot the agent said all nine parts went into the box while
+    its workspace had one beside it and one missing, after it had lowered
+    and opened the gripper over the box by hand twice."""
+    prompt = " ".join(SYSTEM_PROMPT.split())
+    assert "call workspace and report each item of the task by its status" in prompt
+    assert "Never count an item as done that the workspace doesn't." in prompt
+    assert "don't lower and open the gripper yourself" in prompt
+    assert "call place_in with here true" in prompt
+    chat = _chat(tmp_path, RobotTools(lambda: None, None))
+    place_in = _tools_of(chat)["place_in"]
+    assert "here" in place_in.input_schema["properties"]
 
 
 def test_a_place_and_a_close_return_the_wrist_image(

@@ -263,6 +263,17 @@ started over. workspace lists the items and where each is.
 positions, the pose above a container and corrections by themselves. Call \
 save_pose the first time you reach a place you will come back to. Call \
 remember as soon as you learn something the hard way.
+8. Let go over a container only with place_in or pick_and_place: they check \
+the object went in and keep its status. When place_in stops over a \
+container, don't lower and open the gripper yourself. Move the gripper over \
+the middle of the opening with move_gripper and call place_in with here \
+true. Don't save a skill or routine that opens the gripper over a container.
+9. End with what the workspace says. Before your last answer, call \
+workspace and report each item of the task by its status there: in the \
+container only when its status is placed in it, and every other item as \
+it is (on the desk, fell beside it, missing). When an image you saw \
+disagrees with the workspace, say what the image showed and that it isn't \
+confirmed. Never count an item as done that the workspace doesn't.
 
 The other tools, for a task that isn't moving objects, or when a step \
 stopped and you finish it by hand:
@@ -4089,6 +4100,10 @@ def server_tools(chat: AgentChat) -> list[Any]:
                     "type": "boolean",
                     "description": "True when holding was unsure and you saw the object between the fingers on the wrist image.",
                 },
+                "here": {
+                    "type": "boolean",
+                    "description": "True when a place_in stopped because the wrist camera saw only part of the rim, and you then moved the gripper over the middle of the opening yourself. It lets go from there, only when the gripper is well inside the opening.",
+                },
             },
             ["container"],
         ),
@@ -4106,6 +4121,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 stamp=chat.setup_now(),
                 drop_cm=drop,
                 seen_held=args.get("seen_held") is True,
+                here=args.get("here") is True,
             ),
         )
 

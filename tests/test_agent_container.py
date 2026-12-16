@@ -286,3 +286,83 @@ def test_a_part_hanging_in_front_of_the_camera_is_not_the_rim() -> None:
     assert rim is not None, why
     assert np.linalg.norm(rim.centre[:2] - at) < 0.012
     assert rim.height == pytest.approx(0.05, abs=0.004)
+
+
+def test_a_part_hanging_along_the_fingers_is_not_the_rim() -> None:
+    """Recorded on a robot: a resistor 5 cm long, held across its middle,
+    turned in the jaws and hung 5 cm below the fingertips, over the box.
+    Taken to hang half its length, its lower end stood in the opening: the
+    place with most room moved away from it, the gripper followed, and the
+    part with it (1.3, 3.9, then 8 cm), until the box left the view."""
+    from almond_axol.agent import flow
+    from almond_axol.agent import workspace as ws
+
+    at = (0.46, 0.0)
+    resistor = ws.Item(name="near resistor", width=0.014, length=0.051)
+    tip = DESK + 0.05 + flow.LOOK_ABOVE_M
+    part = (
+        np.array([0.46, 0.0, tip - 0.03]),
+        np.array([0.007, 0.007, 0.03]),
+        np.eye(3),
+    )
+    T = _camera((0.36, 0.0, tip + 0.06))
+    points = c.points_of(_depth(T, [*_blocks(at, (0.093, 0.11), 0.05, 0), part]), K, T)
+    near = np.array([0.448, 0.02, DESK + 0.05])
+
+    def centre(hang: float) -> np.ndarray:
+        rim, why = c.measure(points, near, below=tip - hang - flow.HELD_CLEAR_M)
+        assert rim is not None, why
+        return rim.centre[:2]
+
+    assert np.linalg.norm(centre(flow._hang_most(resistor)) - at) < 0.004  # noqa: SLF001
+    # Half its length, as it was: the middle comes out 2 cm off, away from it.
+    assert np.linalg.norm(centre(flow._hang(resistor)) - at) > 0.01  # noqa: SLF001
+
+
+def test_part_of_a_rim_is_not_kept_and_is_gone_toward_a_step_at_a_time(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """A rim the view cuts off only says which way the box is: the box
+    isn't kept as that part, and each step toward it is short."""
+    arm = _Arm((0.46, -0.01), (0.49, 0.065))
+    box, why, out = _over(arm, (0.49, 0.065), tmp_path, monkeypatch)
+    assert why is None, why
+    steps = [np.linalg.norm(np.subtract(b[:2], a[:2])) for a, b in zip(
+        [[0.49, 0.065], *arm.moves], arm.moves, strict=False)]  # fmt: skip
+    from almond_axol.agent import flow
+
+    assert max(steps[:-1]) <= flow.CUT_STEP_M + 1e-6
+
+
+def test_the_agents_own_place_over_the_box_is_used_when_the_rim_does_not_show(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    from almond_axol.agent import flow
+    from almond_axol.agent import workspace as ws
+
+    arm = _Arm((0.46, 0.0), (0.46, 0.0))
+    arm.sees = False
+    space = ws.Workspace(tmp_path / "workspace.json")
+    box = space.put(
+        ws.Item(
+            name="white box", kind="container", words="white box",
+            scene=[0.46, 0.0, DESK + 0.05], torso=[0.46, 0.0, DESK + 0.05],
+            width=0.078, length=0.103, height=0.05, camera="overhead", seen=0.0,
+            status=ws.ON_DESK, arm="right",
+        )
+    )  # fmt: skip
+    monkeypatch.setattr(flow, "_see_rim", lambda *_a: (None, "too little shows"))
+    resistor = ws.Item(name="near resistor", width=0.014, length=0.051)
+
+    def over(at: tuple[float, float]) -> str | None:
+        arm.tip = np.array([*at, DESK + 0.2])
+        return flow._centre_over(  # noqa: SLF001
+            arm, space, box, "right", [0, 0, 0, 1], np.eye(4), None, [], {},
+            resistor, here=True,
+        )[1]  # fmt: skip
+
+    assert over((0.466, 0.001)) is None
+    assert arm.moves == []
+    # Near a wall, or past it: nothing is let go.
+    why = over((0.46, 0.035))
+    assert why is not None and "too near its walls" in why

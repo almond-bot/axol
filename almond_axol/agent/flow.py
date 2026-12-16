@@ -141,6 +141,27 @@ RIM_OFF_M = 0.008
 HELD_CLEAR_M = 0.015
 # A container's rim is looked for up to this far from where it was kept (m).
 RIM_REACH_M = 0.15
+# What the gripper holds may turn in the jaws and hang along the fingers: for
+# the look at the rim, points as far below the fingertips as it is long (at
+# most this, m) are taken for it. On the robot a resistor held across its
+# middle hung 5 cm, and the rim was measured on it.
+RIM_HANG_MAX_M = 0.065
+# A rim the edge of the wrist image cuts off is only part of the opening: it
+# isn't kept, and the gripper moves toward it at most this far (m) before it
+# looks again. A wrist reading this much smaller than the opening kept (a
+# share of either side) is part of it too.
+CUT_STEP_M = 0.03
+PART_SHARE = 0.6
+# The wrist camera reads the depth at every this many pixels to find a rim:
+# a 1280 x 800 image still has a point every millimetre or so at the rim.
+RIM_PIXEL_STEP = 2
+# Down to the drop over an opening the wrist camera has just measured, the
+# fingertips go at most this fast (m/s): nothing is to be touched there.
+DROP_TIP_M_S = 0.10
+# Letting go from where the agent put the gripper (here): the gripper must be
+# over the kept opening by this much inside its walls (m), past the half of
+# what it holds that may hang across.
+HERE_INSIDE_M = 0.01
 # A survey from the overhead camera doesn't change the size of a container a
 # wrist camera measured when it is still within this of its place (m).
 SAME_CONTAINER_M = 0.06
@@ -195,6 +216,14 @@ def _hang(item: Item | None) -> float:
     if item is None or item.length <= 0:
         return HANG_DEFAULT_M
     return float(min(HANG_MAX_M, max(item.length / 2.0, 0.01)))
+
+
+def _hang_most(item: Item | None) -> float:
+    """The furthest ``item`` may hang below the fingertips: as long as it
+    is, when it turned in the jaws (at most :data:`RIM_HANG_MAX_M`)."""
+    if item is None or item.length <= 0:
+        return max(HANG_DEFAULT_M, _hang(item))
+    return float(min(RIM_HANG_MAX_M, max(_hang(item), item.length)))
 
 
 def carry_z(
@@ -1463,6 +1492,7 @@ def place_in(
     stamp: dict[str, Any] | None = None,
     drop_cm: float | None = None,
     seen_held: bool = False,
+    here: bool = False,
 ) -> tuple[bytes | None, dict[str, Any]]:
     """Drop what ``arm`` holds into the kept container ``name``: go above
     its opening at carry height, come down until the held object is
@@ -1472,6 +1502,12 @@ def place_in(
     It goes on only while the jaws hold the object (module docs). Jaws that
     can't tell stop it, unless ``seen_held``: the agent saw the object
     between the fingers.
+
+    ``here``: the agent put the gripper over the opening itself (after a
+    place that couldn't see the whole rim). It starts from there, turned as
+    it is. When the wrist camera then measures the whole rim it centres on
+    it as always; when it can't, it lets go only with the gripper well
+    inside the opening as kept.
 
     The first place that works keeps the pose above the opening in
     ``memory`` (the agent's poses). Later places go there joint for joint
@@ -1565,12 +1601,21 @@ def place_in(
             "container moved.",
         )  # fmt: skip
     still_holds = "The gripper still holds the object."
-    # Straight up first, so the way across starts above everything kept.
-    try:
-        _rise(tools, side, above[2], steps)
-    except AgentError as exc:
-        return _stopped(tools, out, side, "go up", str(exc), still_holds)
-    went = _go_above(tools, space, box, side, above, q, memory, stamp, steps, out, T)
+    went = None
+    if here:
+        # Where the agent put it, turned as it is.
+        q = [float(v) for v in quaternion]
+        steps.append("went on from where the gripper is")
+        out["went_by"] = "where you put it"
+    else:
+        # Straight up first, so the way across starts above everything kept.
+        try:
+            _rise(tools, side, above[2], steps)
+        except AgentError as exc:
+            return _stopped(tools, out, side, "go up", str(exc), still_holds)
+        went = _go_above(
+            tools, space, box, side, above, q, memory, stamp, steps, out, T
+        )
     if went is not None:
         # Out of reach turned that way: as the gripper is turned now.
         as_it_is = orient_along(UP, quaternion)
@@ -1593,15 +1638,23 @@ def place_in(
     # The overhead camera only says about where it is. The wrist camera sees
     # the whole rim from here: over its middle, or nothing is let go.
     try:
-        box, why = _centre_over(tools, space, box, side, q, T, poses, steps, out, held)
+        box, why = _centre_over(
+            tools, space, box, side, q, T, poses, steps, out, held, here=here
+        )
     except AgentError as exc:
         return _stopped(tools, out, side, "centre over it", str(exc), still_holds)
     if why is not None:
         return _stopped(
             tools, out, side, "centre over it", why,
-            still_holds + " Look at the image. If the opening is in view, move "
-            "the gripper over its middle with move_gripper and call place_in "
-            "again. If it isn't, go to rest and survey the container again.",
+            still_holds
+            + (
+                " Survey the container again from rest."
+                if here
+                else " Look at the image. If the opening is in view, move the "
+                "gripper over its middle with move_gripper, then call place_in "
+                "again with here true: it lets go from there. If it isn't, go "
+                "to rest and survey the container again."
+            ),
         )  # fmt: skip
     opening = ws.opening(box, T)
     if held is not None and held.width > 2 * float(np.linalg.norm(opening["u"])):
@@ -1613,6 +1666,11 @@ def place_in(
         )  # fmt: skip
     measured = out.get("rim_by") is not None
     drop, above = poses(opening, float(opening["centre"][2]) if measured else rim_z)
+    if here:
+        # Straight down from where the gripper is, and back up there.
+        tip_now, _ = tools._tip(tools._session(), side)  # noqa: SLF001
+        drop[:2] = np.asarray(tip_now, np.float64)[:2]
+        above = np.array([*drop[:2], max(float(tip_now[2]), float(drop[2]))])
     pose_here = None
     # Keep the pose above the opening when it came here by the position,
     # unless a kept pose only was refused this once.
@@ -1623,9 +1681,12 @@ def place_in(
         except Exception:  # noqa: BLE001 - placed without keeping the pose
             pose_here = None
     try:
+        # Over an opening measured just now nothing is to be touched: as
+        # fast as a move between surfaces, with the touch still felt.
         down = tools.move_to(
-            side, [float(v) for v in drop], q, reach=False, touch=True, feel_along=UP
-        )
+            side, [float(v) for v in drop], q, reach=False, touch=True,
+            feel_along=UP, tip_speed=DROP_TIP_M_S if measured else None,
+        )  # fmt: skip
     except AgentError as exc:
         return _stopped(
             tools, out, side, "lower", str(exc),
@@ -1718,6 +1779,7 @@ def _see_rim(
     tools._wait_fresh(camera)  # noqa: SLF001
     look, _msg = tools._take_look(camera)  # noqa: SLF001
     points = boxes.points_of(look.depth, look.K, np.asarray(T) @ look.T_scene_cam)
+    points = points[::RIM_PIXEL_STEP, ::RIM_PIXEL_STEP]
     tip, _ = tools._tip(tools._session(), arm)  # noqa: SLF001
     held = float(tip[2]) - _fingertip_drop(tools) - hang
     return boxes.measure(
@@ -1736,46 +1798,105 @@ def _centre_over(
     steps: list[str],
     out: dict[str, Any],
     held: Item | None = None,
+    *,
+    here: bool = False,
 ) -> tuple[Item, str | None]:
     """Bring ``arm``'s gripper over the middle of ``box``'s opening as its
     wrist camera measures it, and keep the box as measured. Returns the box,
     and why nothing may be let go (None when the gripper is over it).
 
+    Only the whole rim is kept. Part of it (cut off by the edge of the image,
+    or much smaller than the opening kept) only says which way more of the
+    box lies: the gripper moves at most :data:`CUT_STEP_M` that way and
+    looks again. ``here``: the agent put the gripper there; it doesn't move
+    toward part of a rim, and without the whole rim it lets go only well
+    inside the opening as kept (:func:`_over_kept`).
+
     Only on the robot does it have to be seen: a simulated or test robot
     without such a camera goes by the place kept."""
     must = tools._on_hardware()  # noqa: SLF001
+    why_not = f"The gripper isn't over the middle of {box.name}'s opening for sure."
     for look in range(RIM_LOOKS):
         tools._check()  # noqa: SLF001
         try:
-            rim, why = _see_rim(tools, box, arm, T, _hang(held))
+            rim, why = _see_rim(tools, box, arm, T, _hang_most(held))
         except AgentError as exc:
             if str(exc) == STOPPED:
                 raise
             rim, why = None, str(exc).rstrip(".")
         if rim is None:
-            if must:
-                return box, (
-                    f"The wrist camera doesn't show the rim of {box.name}: {why}."
-                )
-            return box, None
-        box = _keep_rim(space, box, rim, arm, T)
-        out["rim_by"] = f"{arm}_arm camera"
-        out["opening_cm"] = [_cm(v) for v in rim.size]
-        out["rim_cm"] = _cm(rim.height)
-        _drop, above = poses(ws.opening(box, T), float(rim.centre[2]))
+            if not must:
+                return box, None
+            why_not = f"The wrist camera doesn't show the rim of {box.name}: {why}."
+            break
         tip, _ = tools._tip(tools._session(), arm)  # noqa: SLF001
-        off = float(np.linalg.norm(np.asarray(tip)[:2] - above[:2]))
-        if off <= RIM_OFF_M and not rim.cut:
-            out["over_middle_cm"] = _cm(off)
-            return box, None
+        tip = np.asarray(tip, np.float64)
+        if not (rim.cut or _part_of(rim, box, T)):
+            box = _keep_rim(space, box, rim, arm, T)
+            out["rim_by"] = f"{arm}_arm camera"
+            out["opening_cm"] = [_cm(v) for v in rim.size]
+            out["rim_cm"] = _cm(rim.height)
+            _drop, above = poses(ws.opening(box, T), float(rim.centre[2]))
+            off = float(np.linalg.norm(tip[:2] - above[:2]))
+            if off <= RIM_OFF_M:
+                out["over_middle_cm"] = _cm(off)
+                return box, None
+            moved = f"moved {_cm(off)} cm to be over the middle of the opening the wrist camera measured"
+        else:
+            why_not = f"The wrist camera shows only part of {box.name}'s rim."
+            if here:
+                break
+            # Toward the part it sees, a step at a time: nothing is kept.
+            _drop, above = poses({"centre": rim.centre}, float(rim.centre[2]))
+            way = above[:2] - tip[:2]
+            off = float(np.linalg.norm(way))
+            if off > CUT_STEP_M:
+                above[:2] = tip[:2] + way * (CUT_STEP_M / off)
+                off = CUT_STEP_M
+            moved = (
+                f"moved {_cm(off)} cm toward the part of the rim the wrist camera saw"
+            )
         if look == RIM_LOOKS - 1:
             break
         tools.move_to(arm, [float(v) for v in above], q, reach=False)
-        steps.append(
-            f"moved {_cm(off)} cm to be over the middle of the opening the wrist "
-            "camera measured"
-        )
-    return box, (f"The gripper isn't over the middle of {box.name}'s opening for sure.")
+        steps.append(moved)
+    if here:
+        return box, _over_kept(tools, box, arm, T, held, out)
+    return box, why_not
+
+
+def _part_of(rim: boxes.Rim, box: Item, T: np.ndarray) -> bool:
+    """Whether a whole-looking ``rim`` is much smaller than ``box``'s opening
+    as kept (:data:`PART_SHARE`): part of it, seen past what hides the rest."""
+    opening = ws.opening(box, T)
+    kept = sorted(2 * float(np.linalg.norm(opening[k])) for k in ("u", "v"))
+    seen = sorted(rim.size)
+    return any(s < PART_SHARE * k for s, k in zip(seen, kept, strict=True))
+
+
+def _over_kept(
+    tools: RobotTools,
+    box: Item,
+    arm: str,
+    T: np.ndarray,
+    held: Item | None,
+    out: dict[str, Any],
+) -> str | None:
+    """Why ``arm``'s gripper, where the agent put it, may not let go over
+    ``box``'s opening as kept, or None: it is :data:`HERE_INSIDE_M` inside
+    the walls, past half of what it holds."""
+    tip, _ = tools._tip(tools._session(), arm)  # noqa: SLF001
+    tip = np.asarray(tip, np.float64)
+    opening = ws.opening(box, T)
+    room = HERE_INSIDE_M + (0.0 if held is None else held.width / 2.0)
+    off = float(np.linalg.norm((tip - opening["centre"])[:2]))
+    out["off_middle_cm"] = _cm(off)
+    if ws.inside(box, T, np.r_[tip[:2], opening["centre"][2]], -room):
+        return None
+    return (
+        f"The gripper is {_cm(off)} cm from the middle of {box.name}'s opening "
+        "as kept, too near its walls or past them to let go."
+    )
 
 
 def _keep_rim(
