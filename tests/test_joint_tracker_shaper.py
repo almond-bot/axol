@@ -227,6 +227,39 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
                 self.make_shaper()
         self.assertIsInstance(raised.exception.__cause__, ImportError)
 
+    async def test_trace_records_targets_in_and_points_out(self) -> None:
+        """With the trace folder set, writes each submit and each send, timed."""
+        import csv
+        import tempfile
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        with patch.dict(os.environ, {"AXOL_JOINT_TRACKER_TRACE_DIR": folder}):
+            shaper = self.make_shaper()
+        target = np.full(8, 0.25)
+        shaper.submit(target)
+        await self.next_output()
+        await shaper.aclose()
+        (path,) = [os.path.join(folder, name) for name in os.listdir(folder)]
+        self.assertIn("joint_tracker-left-", path)
+        with open(path) as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(
+            rows[0], ["wall_time_s", "event"] + [f"q{i}" for i in range(8)]
+        )
+        events = [row[1] for row in rows[1:]]
+        self.assertEqual(events[0], "in")
+        self.assertIn("out", events)
+        out = next(row for row in rows[1:] if row[1] == "out")
+        self.assertAlmostEqual(float(out[2]), 0.25 + COMPENSATION_RAD)
+        times = [float(row[0]) for row in rows[1:]]
+        self.assertEqual(times, sorted(times))
+
+    async def test_no_trace_without_the_folder(self) -> None:
+        """Leaves tracing off when the trace folder is not set."""
+        with patch.dict(os.environ, {"AXOL_JOINT_TRACKER_TRACE_DIR": ""}):
+            shaper = self.make_shaper()
+        self.assertIsNone(shaper._trace)
+
     async def test_only_the_newest_unread_target_is_solved(self) -> None:
         """Replaces unread targets, so older ones are never solved or sent."""
         shaper = self.make_shaper()

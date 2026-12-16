@@ -6,8 +6,10 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -22,6 +24,39 @@ _N_ARM_JOINTS = len(ARM_JOINTS)
 # A near-zero scale keeps the native apply stride at its floor of one sample, so
 # each solve returns the compensated point for the target it appended.
 _N_APPLY_SCALE = 1.0e-9
+# A folder to trace each arm's Joint Tracker into, for comparing what goes in with
+# what comes out. Unset, nothing is traced.
+TRACE_DIR_ENV = "AXOL_JOINT_TRACKER_TRACE_DIR"
+
+
+class _Trace:
+    """CSV of every target in and every compensated point out, for one arm.
+
+    Rows are ``wall_time_s,event,q0..q7`` with ``event`` ``in`` (a submit) or
+    ``out`` (a send to the arm), in the order they happen. Wall time lines the
+    rows up with other recordings, such as a CAN trace. Submits and sends come
+    from different threads, so writes take a lock.
+    """
+
+    def __init__(self, folder: str, label: str) -> None:
+        path = Path(folder).expanduser()
+        path.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.path = path / f"joint_tracker-{label}-{stamp}.csv"
+        self._file = self.path.open("w", buffering=1)
+        self._lock = threading.Lock()
+        joints = ",".join(f"q{i}" for i in range(_N_ARM_JOINTS + 1))
+        self._file.write(f"wall_time_s,event,{joints}\n")
+
+    def write(self, event: str, q: np.ndarray) -> None:
+        line = f"{time.time():.6f},{event}," + ",".join(f"{v:.6f}" for v in q) + "\n"
+        with self._lock:
+            if not self._file.closed:
+                self._file.write(line)
+
+    def close(self) -> None:
+        with self._lock:
+            self._file.close()
 
 
 class JointTrackerShaper:
@@ -159,6 +194,12 @@ class JointTrackerShaper:
         self._error: Exception | None = None
         # Set by aclose(). A closed shaper refuses targets and never solves again.
         self._closed = False
+        trace_dir = os.environ.get(TRACE_DIR_ENV, "").strip()
+        self._trace = _Trace(trace_dir, label) if trace_dir else None
+        if self._trace is not None:
+            _logger.info(
+                "Joint Tracker trace for the %s arm: %s", label, self._trace.path
+            )
 
     def submit(self, q: np.ndarray) -> None:
         """Queue one arm target for compensation without waiting for the solve.
@@ -193,6 +234,8 @@ class JointTrackerShaper:
                 self._run_batched() if self._batch_size > 1 else self._run()
             )
         target = np.array(q, dtype=np.float64)
+        if self._trace is not None:
+            self._trace.write("in", target)
         if self._batch_size > 1:
             # Not `_lock`: a solve holds that for its whole run.
             with self._pending_lock:
@@ -245,6 +288,8 @@ class JointTrackerShaper:
         self._worker = None
         with self._lock:
             self._buffer.close()
+        if self._trace is not None:
+            self._trace.close()
 
     async def _run(self) -> None:
         """Run cycles back to back until cancelled or a step fails.
@@ -273,6 +318,8 @@ class JointTrackerShaper:
                 )
                 # reset() ran during the solve, so this result must not be sent.
                 if compensated is not None and generation == self._generation:
+                    if self._trace is not None:
+                        self._trace.write("out", compensated)
                     await self._send(compensated)
             except Exception as exc:
                 self._stop_after_error(exc)
@@ -319,6 +366,8 @@ class JointTrackerShaper:
                     await asyncio.sleep(max(0.0, point_due_s - loop.time()))
                     if generation != self._generation:  # reset ran: drop the rest
                         break
+                    if self._trace is not None:
+                        self._trace.write("out", row)
                     await self._send(row)
                 completed = generation == self._generation
                 due_s = start_s + len(rows) * self._sample_time_s if completed else None
