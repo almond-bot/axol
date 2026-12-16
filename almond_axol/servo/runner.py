@@ -160,15 +160,23 @@ class ServoRunner:
 
     def status(self, *, sim: bool = False) -> dict[str, Any]:
         """The vision model for the page and the log: ``model`` (chosen),
-        ``running`` (what runs, None before the first use), and a ``note``
-        when that isn't the chosen one."""
+        ``running`` (what ran last, None before the first use), ``loaded``
+        (whether it is in memory now), ``encoder`` (PyTorch or TensorRT, for
+        SAM 3) and a ``note`` when that isn't the chosen one."""
         chosen = self.backend(sim=sim)
         with self._lock:
             info = getattr(self._handle, "info", None)
             if info:
                 self._info = dict(info)
             info = self._info if self._backend == chosen else {}
-        out: dict[str, Any] = {"model": chosen, "running": info.get("backend")}
+            loaded = bool(getattr(self._handle, "info", None))
+        out: dict[str, Any] = {
+            "model": chosen,
+            "running": info.get("backend"),
+            "loaded": loaded and bool(info),
+        }
+        if info.get("encoder"):
+            out["encoder"] = info["encoder"]
         if info.get("instead_of"):
             out["note"] = (
                 "SAM 3 couldn't load, so the chat uses SAM 2.1 small. It can't "
@@ -378,8 +386,13 @@ class ServoRunner:
         stopped: Callable[[], bool] = lambda: False,
         guards: Sequence[Guard] = (),
         config: ServoConfig | None = None,
+        contact: ContactSensor | None = None,
     ) -> ServoResult:
-        """Run one servo to its end (blocks: run it off the event loop)."""
+        """Run one servo to its end (blocks: run it off the event loop).
+
+        ``contact`` feels the target. Without one, a hard push still stops
+        the servo (:func:`~.contact.torque_contact`), but that limit is too
+        high to go in on (``until="contact"``)."""
         from .arm import SessionArm  # noqa: PLC0415
         from .contact import torque_contact  # noqa: PLC0415
         from .sources import CloudSource  # noqa: PLC0415
@@ -387,13 +400,12 @@ class ServoRunner:
         backend = self.backend(sim=sim)
         if backend is None:
             return ServoResult("failed", NO_SAM3)
-        contact = (
-            self._contact_factory(arm)
-            if self._contact_factory is not None
-            else torque_contact(arm)
-        )
+        if contact is None and self._contact_factory is not None:
+            contact = self._contact_factory(arm)
         if until == "contact" and contact is None:
             return ServoResult("failed", NO_CONTACT)
+        if contact is None:
+            contact = torque_contact(arm)
         source = (
             self._source_factory(camera)
             if self._source_factory is not None

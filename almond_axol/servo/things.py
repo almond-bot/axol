@@ -26,12 +26,18 @@ what is right around it: how bright it is against its surroundings, its
 colour's difference from theirs, and how uneven it is. Two cameras under
 two lights agree on these far better than on the colours themselves.
 :func:`look_distance` compares two.
+
+**Between a gripper's fingers** (``at_depth``). What a gripper holds is cut
+out of a wrist camera's depth together with the gripper, and it has dark
+fingers round it instead of the desk. It is placed at the fingertips' depth
+then, and its look isn't judged. A mask with depth behind that is something
+seen past the fingers, and is left out.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -68,6 +74,10 @@ SAME = 0.85
 # looked for.
 SIZE_LOW, SIZE_HIGH = 0.4, 2.0
 MIN_MASK_PX = 12
+# With ``at_depth``: depth this much further (m), on more than this share of a
+# mask, is what lies behind the fingers.
+BEHIND_M = 0.03
+BEHIND_SHARE = 0.25
 # The longest a thing of unknown size is taken to be (m).
 UNKNOWN_M = 0.15
 
@@ -91,6 +101,9 @@ class ThingsRequest:
     heights: tuple[float, float] | None = None
     """The lowest and highest a thing's top may be (m, along ``axis``)."""
     axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    at_depth: float | None = None
+    """What is looked for is this far along the optical axis (m), where the
+    frame may have no depth: held between the fingers (module docs)."""
 
 
 @dataclass
@@ -160,6 +173,34 @@ def look_of(rgb: np.ndarray, mask: np.ndarray) -> list[float] | None:
         math.tanh(float(here[2] - there[2]) / 20.0),
         float(inside[:, 0].std()) / light,
     ]
+
+
+def spot_contrast(
+    rgb: np.ndarray, x: float, y: float, inner: float, outer: float
+) -> float | None:
+    """How much the image at pixel ``(x, y)``, within ``inner`` pixels, differs
+    from what lies ``outer`` to twice that away: as :func:`look_distance` to a
+    plain surface, without a mask. None at the image's edge."""
+    import cv2  # noqa: PLC0415
+
+    h, w = rgb.shape[:2]
+    reach = math.ceil(2.0 * outer)
+    if not (reach <= x < w - reach and reach <= y < h - reach):
+        return None
+    x0, y0 = round(x) - reach, round(y) - reach
+    part = rgb[y0 : y0 + 2 * reach + 1, x0 : x0 + 2 * reach + 1]
+    lab = cv2.cvtColor(
+        np.ascontiguousarray(part).astype(np.float32) / 255.0, cv2.COLOR_RGB2Lab
+    )
+    v, u = np.mgrid[0 : lab.shape[0], 0 : lab.shape[1]]
+    far = np.hypot(u + x0 - x, v + y0 - y)
+    here = np.median(lab[far <= max(inner, 1.0)], axis=0)
+    there = np.median(lab[far >= outer], axis=0)
+    return math.hypot(
+        math.log((float(here[0]) + 5.0) / (float(there[0]) + 5.0)),
+        math.tanh(float(here[1] - there[1]) / 20.0),
+        math.tanh(float(here[2] - there[2]) / 20.0),
+    )
 
 
 def look_distance(a: Any, b: Any) -> float | None:
@@ -365,6 +406,12 @@ def find_things(
             T_torso_cam=work.T_torso_cam,
         )  # fmt: skip
         shape = mask[part]
+        if request.at_depth is not None:
+            behind = near.depth[shape] > request.at_depth + BEHIND_M
+            if float(np.mean(behind)) > BEHIND_SHARE:
+                continue
+            flat = np.where(shape, np.float32(request.at_depth), np.float32(0.0))
+            near = replace(near, depth=flat)
         placed = _placed(shape, near, axis)
         if placed is None:
             continue
@@ -377,9 +424,12 @@ def find_things(
             if not lo <= float(top @ axis) <= hi:
                 continue
         look = look_of(near.rgb, shape)
-        if look is None:
+        if request.at_depth is not None:
+            look, stands_out = look or [0.0] * 4, 1.0
+        elif look is None:
             continue
-        stands_out = look_distance(look, [0.0] * 4) or 0.0
+        else:
+            stands_out = look_distance(look, [0.0] * 4) or 0.0
         if stands_out < PLAIN_LOOK:
             continue
 

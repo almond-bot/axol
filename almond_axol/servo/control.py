@@ -12,11 +12,13 @@ Each tick:
 2. **Frames.** When the tracker is free, the newest camera frame goes to it
    (:class:`~.worker.TrackerHandle`); frames that came meanwhile are skipped.
 3. **The goal.** The first estimate is the reference. With a planned goal
-   pose (a pick's grasp), later estimates move it: by how far the target's
-   top moved across the approach axis, and by how far its grasp axis turned
-   about the approach axis (only for a long target, whose grasp axis is
-   well defined). Along the approach axis the plan stands: the table under
-   the target doesn't move. Without a planned goal, the first estimate sets
+   pose, later estimates move it: by how far the target moved, and by how
+   far its grasp axis turned about the approach axis (only for a long
+   target, whose grasp axis is well defined). Any point of the gripper may be
+   what is held at a place: the goal is the tip's pose that puts it there. A
+   target that rests on something (``ServoTarget.rests``, a pick's) is
+   followed across the approach axis only: along it the plan stands. Without
+   a planned goal, the first estimate sets
    one: ``standoff_m`` back from the target's top along the approach axis,
    the fingers closing across its narrow side. Estimates of a partly hidden
    target (its mask under ``occluded_area`` of the first) keep it in sight
@@ -25,7 +27,8 @@ Each tick:
 4. **The command.** A proportional velocity toward the goal, clamped to
    ``max_lin`` / ``max_ang``, goes to the arm (:class:`ArmPort`: on Axol the
    Teleop page's gripper jog, the Cartesian IK step the control loop runs at
-   120 Hz, see :mod:`.arm`).
+   120 Hz, see :mod:`.arm`). With :attr:`ServoTarget.funnel_m` it comes down
+   only as far as it is centred: slower the further off, not at all past it.
 
 **A slow tracker.** The gripper moves only while it sees: after ``blind_s``
 without a usable estimate (two looks of a tracker slower than that, and
@@ -51,6 +54,8 @@ It ends with one :class:`ServoResult`:
 ``guard``       A guard stopped it (the arm refused the command, contact
                 while lining up, a plugged-in guard).
 ``timeout``     Not lined up within ``timeout_s``.
+``done`` is also how ``until="follow"`` ends: the gripper stayed with the target
+for ``follow_s`` from when it first saw it, wherever that went.
 ``stopped``     The operator pressed Stop.
 ``failed``      The tracker couldn't run (the segmenter failed to load).
 
@@ -73,7 +78,7 @@ import numpy as np
 from .geometry import frame_from_axes, rodrigues, rotvec, turn_about, unit
 from .types import FramePacket, Pose, Prompt, TargetEstimate
 
-Until = Literal["aligned", "contact"]
+Until = Literal["aligned", "contact", "follow"]
 OK_OUTCOMES = ("done", "contact")
 
 
@@ -101,6 +106,8 @@ class ServoConfig:
     first_estimate_s: float = 90.0
     """Longest to wait for the first estimate: SAM 3 loads at the first servo."""
     timeout_s: float = 30.0
+    follow_s: float = 30.0
+    """How long ``until="follow"`` stays with the target."""
     max_shift_m: float = 0.08
     min_confidence: float = 0.35
     occluded_area: float = 0.6
@@ -186,6 +193,12 @@ class ServoTarget:
     approach: np.ndarray
     pose: Pose | None = None
     standoff_m: float = 0.0
+    rests: bool = True
+    """The target rests on something along ``approach``: only its moves across
+    it are followed. False: those along it too."""
+    funnel_m: float | None = None
+    """Come down (along ``approach``) only while the gripper is within this of
+    the goal across it, at full speed within half of it. None: no such limit."""
 
 
 @dataclass
@@ -256,8 +269,8 @@ class Servo:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        if until not in ("aligned", "contact"):
-            raise ValueError('until is "aligned" or "contact"')
+        if until not in ("aligned", "contact", "follow"):
+            raise ValueError('until is "aligned", "contact" or "follow"')
         self.arm = arm
         self.tracker = tracker
         self.source = source
@@ -373,7 +386,8 @@ class Servo:
             return None  # partly hidden: seen, but its middle is off
         a = self._axis
         moved = top - self._ref_top
-        moved = moved - a * float(moved @ a)
+        if self.target.rests:
+            moved = moved - a * float(moved @ a)
         alpha = cfg.goal_alpha
         step = alpha * (moved - self._shift)
         self._shift = self._shift + step
@@ -476,7 +490,13 @@ class Servo:
                 f"Lost sight of the object for {patience:.2g} s. Look again.",
                 halt=True,
             )
-        if elapsed > cfg.timeout_s:
+        if self.until == "follow":
+            if self._first_found is not None:
+                if now - self._first_found >= cfg.follow_s:
+                    return self._end(
+                        "done", f"The gripper followed it for {cfg.follow_s:g} s."
+                    )
+        elif elapsed > cfg.timeout_s:
             return self._end(
                 "timeout",
                 f"The gripper didn't line up within {cfg.timeout_s:g} s, so it "
@@ -505,7 +525,7 @@ class Servo:
             self._aligned_since is not None
             and now - max(self._aligned_since, self._goal_moved) >= cfg.settle_s
         )
-        if settled and self._phase == "align":
+        if settled and self._phase == "align" and self.until != "follow":
             if self.until == "aligned":
                 return self._end("done", "The gripper is lined up on the object.")
             self._phase = "press"
@@ -532,6 +552,7 @@ class Servo:
                 and now - self._best_at > cfg.stall_s
                 and not aligned
                 and self._phase == "align"
+                and self.until != "follow"
             ):
                 return self._end(
                     "blocked",
@@ -547,12 +568,27 @@ class Servo:
             limit = cfg.creep_mps * 1.5
             if abs(along) > limit:
                 linear = linear - self._axis * (along - math.copysign(limit, along))
+        if self.target.funnel_m is not None:
+            linear = self._funnelled(linear, goal, tip)
         angular = _clamp(cfg.k_ang * turn, cfg.max_ang)
         try:
             self.arm.drive(linear, angular)
         except ArmBlocked as exc:
             return self._end("guard", str(exc), halt=True)
         return None
+
+    def _funnelled(self, linear: np.ndarray, goal: Pose, tip: Pose) -> np.ndarray:
+        """``linear`` with its way down cut by how far off centre the gripper
+        is (:attr:`ServoTarget.funnel_m`)."""
+        reach = self.target.funnel_m
+        a = self._axis
+        down = -float(linear @ a)
+        if reach is None or down <= 0.0:
+            return linear
+        off = np.asarray(goal[0]) - np.asarray(tip[0])
+        across = float(np.linalg.norm(off - a * float(off @ a)))
+        share = min(1.0, max(0.0, 2.0 * (1.0 - across / max(reach, 1e-6))))
+        return linear + a * down * (1.0 - share)
 
     def _feed(self) -> None:
         if self.tracker.busy:

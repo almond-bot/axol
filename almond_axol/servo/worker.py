@@ -113,6 +113,7 @@ def _run(conn: Any, factory: Callable[[], Segmenter]) -> None:
                     "backend": getattr(segmenter, "name", "?"),
                     "load_s": getattr(segmenter, "load_s", None),
                     "device": getattr(segmenter, "_device", None),
+                    "encoder": getattr(segmenter, "encoder", None),
                     "instead_of": why,
                 },
             )

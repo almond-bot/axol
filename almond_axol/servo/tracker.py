@@ -31,7 +31,7 @@ import time
 
 import numpy as np
 
-from .geometry import mask_box, mask_on_grid, place_target
+from .geometry import mask_box, mask_on_grid, on_surface, place_target
 from .segmenter import Segmenter
 from .types import FramePacket, Prompt, Segmentation, ServoFrame, TargetEstimate
 
@@ -110,6 +110,7 @@ class Tracker:
         self._reference_range: float | None = None
         self._last_box: list[float] | None = None
         self._started = False
+        self._flat = False
 
     def start(
         self, frame: ServoFrame, prompt: Prompt, axis: np.ndarray | None = None
@@ -117,6 +118,7 @@ class Tracker:
         """Find the prompt's target in ``frame`` and start following it."""
         if axis is not None:
             self._axis = np.asarray(axis, np.float64)
+        self._flat = prompt.flat
         self._reference_area = 0
         self._reference_range = None
         self._last_box = None
@@ -185,7 +187,8 @@ class Tracker:
             out.note = "no mask" if seg.mask is None else "weak mask"
             return out
         assert seg.mask is not None
-        placed = place_target(seg.mask, frame, self._axis)
+        on = on_surface(seg.mask, frame) if self._flat else frame
+        placed = None if on is None else place_target(seg.mask, on, self._axis)
         if placed is None:
             out.note = "no depth on the mask"
             # Where the image shows it, for a caller that places it another

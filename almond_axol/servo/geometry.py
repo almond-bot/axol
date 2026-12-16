@@ -24,6 +24,7 @@ servo doesn't load the IK.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 
@@ -78,6 +79,38 @@ def target_points(
     T = np.asarray(frame.T_torso_cam, np.float64)
     with np.errstate(all="ignore"):  # Accelerate's matmul raises spurious flags
         return cam @ T[:3, :3].T + T[:3, 3]
+
+
+def on_surface(mask: np.ndarray, frame: ServoFrame) -> ServoFrame | None:
+    """``frame`` with the depth under ``mask`` replaced by the plane through
+    what lies right around it: where a hole or a mark is in its surface. None
+    when too little shows around it."""
+    import cv2  # noqa: PLC0415
+
+    grid = mask_on_grid(mask, frame).astype(np.uint8)
+    reach = 2 * max(2, round(0.3 * math.sqrt(float(grid.sum())))) + 1
+    ring = cv2.dilate(grid, np.ones((reach, reach), np.uint8)) > cv2.dilate(
+        grid, np.ones((3, 3), np.uint8)
+    )
+    depth = np.asarray(frame.depth, np.float64)
+    v, u = np.nonzero(ring & np.isfinite(depth) & (depth > 0.0))
+    if len(v) < MIN_POINTS:
+        return None
+    # A plane's inverse depth is linear across the image. Fitted twice, the
+    # second time without what stands out of the surface.
+    A, inverse = np.c_[u, v, np.ones(len(u))], 1.0 / depth[v, u]
+    keep = np.ones(len(u), bool)
+    for _ in range(2):
+        fit, *_rest = np.linalg.lstsq(A[keep], inverse[keep], rcond=None)
+        off = np.abs(A @ fit - inverse)
+        keep = off <= max(1e-6, 2.5 * float(np.median(off)))
+    vv, uu = np.nonzero(grid)
+    plane = uu * fit[0] + vv * fit[1] + fit[2]
+    if not (plane > 1e-3).all():
+        return None
+    flat = np.array(frame.depth, np.float32)
+    flat[vv, uu] = (1.0 / plane).astype(np.float32)
+    return replace(frame, depth=flat)
 
 
 def unit(v: np.ndarray) -> np.ndarray | None:

@@ -536,20 +536,24 @@ def test_tracker_failure_ends_it() -> None:
 # -- contact from torques ------------------------------------------------------------
 
 
-def test_torque_contact_trips_on_a_sustained_change() -> None:
+def test_torque_contact_trips_on_a_sustained_push() -> None:
     clock = FakeClock()
-    values = {"left": np.zeros(7)}
+    values = {"left": np.full(7, 3.0)}
     contact = TorqueContact(lambda: (values["left"], None), "left", clock=clock)
-    assert contact() is None  # the baseline
-    values["left"] = np.full(7, 0.5)
     assert contact() is None
-    values["left"] = np.array([0, 0, 2.0, 0, 0, 0, 0])
+    # Friction turned round: 4 Nm from where it was, and no push.
+    values["left"] = np.full(7, -1.0)
+    clock.t += 1.0
+    assert contact() is None
+    values["left"] = np.array([0, 0, 7.0, 0, 0, 0, 0])
+    assert contact() is None
+    clock.t += 0.1
     assert contact() is None
     clock.t += 0.1
     assert contact() == "something"
     values["left"] = np.zeros(7)
     assert contact() is None
-    right = TorqueContact(lambda: (np.zeros(7), None), "right", clock=clock)
+    right = TorqueContact(lambda: (np.full(7, 9.0), None), "right", clock=clock)
     assert right() is None and right() is None
 
 

@@ -28,6 +28,9 @@ class Prompt:
     point: tuple[float, float] | None = None
     box: tuple[float, float, float, float] | None = None
     text: str | None = None
+    flat: bool = False
+    """It lies in the surface round it (a hole, a slot, a mark, a button): it
+    is placed on that surface, whatever depth shows inside it."""
 
     def __post_init__(self) -> None:
         given = sum(v is not None for v in (self.point, self.box, self.text))
@@ -46,10 +49,12 @@ class Prompt:
             return (x + 0.5) * s - 0.5
 
         if self.point is not None:
-            return Prompt(point=(px(self.point[0], sx), px(self.point[1], sy)))
+            at = (px(self.point[0], sx), px(self.point[1], sy))
+            return Prompt(point=at, flat=self.flat)
         if self.box is not None:
             x1, y1, x2, y2 = self.box
-            return Prompt(box=(px(x1, sx), px(y1, sy), px(x2, sx), px(y2, sy)))
+            box = (px(x1, sx), px(y1, sy), px(x2, sx), px(y2, sy))
+            return Prompt(box=box, flat=self.flat)
         return self
 
     def describe(self) -> str:
