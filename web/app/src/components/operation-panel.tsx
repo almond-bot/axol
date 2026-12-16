@@ -176,7 +176,8 @@ export function OperationPanel({
   // Run Policy's policy path is required for a LeRobot checkpoint but optional
   // for a custom policy server, so the rule follows the selected policy type.
   const customPolicy = isCustomPolicyRun(effectiveSettings)
-  // Operator and Episode metadata are saved only in MCAP episodes.
+  // Operator, Episode metadata and Save discarded takes apply only to MCAP
+  // episodes.
   const mcapRun = isMcapRun(effectiveSettings, liveArgs ? null : sharedValues)
   const runFields = useMemo(
     () =>

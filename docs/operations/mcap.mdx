@@ -45,15 +45,28 @@ While Collect data runs from the control panel, the episode controls show a text
 
 The text is saved with the episode in its `custom` metadata, beside the session's **Episode metadata** pairs. A key in both takes the episode's value.
 
-When you save the episode, the field empties for the next one. A discarded episode keeps the text, so the take you record again gets it too. To remove the text, clear the field.
+When you save the episode, the field empties for the next one. A discarded take keeps the text, so the take you record again gets it too. To remove the text, clear the field.
 
 ## Where the files go
 
 Episodes are saved in the **Dataset root** folder, in a subfolder named after the **Repo ID**: `episode_000000.mcap`, `episode_000001.mcap`, and so on. A new session in the same folder continues the numbering. Use a new **Repo ID** for MCAP recording. Collect data won't write MCAP episodes into a folder that holds a LeRobot dataset.
 
-A file appears only when you save the episode. A discarded take leaves nothing behind.
+A file appears only when you save the episode. A discarded take leaves nothing behind, unless you turn on **Save discarded takes** (see [Discarded takes](#discarded-takes)).
 
 Plan for storage. With every frame a keyframe, each 1920x1200 camera at 60 fps records about 50 Mbit/s with H.264, or 40 Mbit/s with H.265. With four cameras and H.264 that is about 25 MB/s, or 90 GB per hour of recording (72 GB with H.265). With a longer **MCAP keyframe interval**, each camera records about 16 Mbit/s with H.264 or 12 Mbit/s with H.265: about 29 GB per hour with four cameras and H.264 (22 GB with H.265). Collect data won't start an episode with less than 2 GB free.
+
+### Discarded takes
+
+To keep a record of failed attempts, turn on **Save discarded takes** in the **Collect data** form. On the command line, use `--save_discards_as_failure true`. It is off by default.
+
+With it on, each take you discard is saved as the next episode with `outcome` set to `failure`. Saved takes have `outcome` set to `success`. This applies to **Discard episode** in the control panel and to the discard on the headset. The episode keeps every frame up to the moment you confirm the discard.
+
+These takes still leave no file:
+
+- a take with no recorded frames;
+- a take whose camera capture failed;
+- a take stopped by a contact stop;
+- a take still recording when you stop Collect data.
 
 ## Topics
 
