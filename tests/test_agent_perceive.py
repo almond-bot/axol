@@ -359,8 +359,12 @@ def test_a_skill_learned_once_runs_again_on_an_object_that_moved(
         )
         assert _json(again)["finished"] is True
         assert session.moves[before][1][:2] == pytest.approx(moved, abs=0.01)
-        down = min((m[1] for m in session.moves[before:]), key=lambda p: p[2])
-        assert down[:2] == pytest.approx(TRAY, abs=0.015)
+        # Above, down and up again: at the block, then at the tray.
+        picked, placed = session.moves[before + 1][1], session.moves[-2][1]
+        assert picked[:2] == pytest.approx(moved, abs=0.01)
+        assert placed[:2] == pytest.approx(TRAY, abs=0.015)
+        for down in (picked, placed):
+            assert down[2] < session.moves[before][1][2] - 0.05
         skill = chat.memory.skill("move to the tray")
         assert (skill.runs, skill.worked) == (2, 2)
 
