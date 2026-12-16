@@ -42,7 +42,6 @@ from typing import Any
 
 from ..camera_calibration.board import BoardConfig
 from ..camera_calibration.checks import ProcedureLimits
-from ..camera_calibration.robot import RECORD_RESOLUTION, RecordResolution
 from ..camera_calibration.file import DEFAULT_PATH, REPORTS_DIR, VALID_DAYS
 from ..camera_calibration.session import CaptureRules, SessionOptions
 from ..camera_calibration.solve import Limits
@@ -104,9 +103,6 @@ class CameraCalibrationCmdConfig:
     kd: float = 0.5
     """Gravity compensation damping (Nm·s/rad)."""
     fps: int = 30
-    record_resolution: RecordResolution = RECORD_RESOLUTION
-    """Image size the run records at: HD1200 (the full image), HD1080 or SVGA.
-    Episodes' own recording resolution doesn't change it."""
     log_level: LogLevel = "INFO"
 
 

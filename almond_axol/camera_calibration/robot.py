@@ -56,7 +56,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal, get_args
+from typing import Any
 
 import numpy as np
 
@@ -76,14 +76,11 @@ from .recording import Phase, phases_json
 
 _logger = logging.getLogger(__name__)
 _SIDES = ("left", "right")
-# The image sizes a calibration can record at, and the one it uses unless
-# asked: the cameras' full image, whatever size episodes are saved at. Where
-# a camera sits doesn't depend on it, and at SVGA the head camera stops
-# reading the board's 22 mm markers past about 60 cm (it is held 40 to 80 cm
-# away, and the table is about that far).
-RecordResolution = Literal["HD1200", "HD1080", "SVGA"]
-RECORD_RESOLUTIONS = get_args(RecordResolution)
-RECORD_RESOLUTION: RecordResolution = "HD1200"
+# Every calibration records the cameras' full image, whatever size episodes
+# are saved at. Where a camera sits doesn't depend on it, and at SVGA the head
+# camera can't read the board's 22 mm markers on the table: a simulated run at
+# SVGA never linked the head camera or measured either arm.
+RECORD_RESOLUTION = "HD1200"
 # How far the board's size measured by the head camera's two eyes may be from
 # its settings. A board of another size puts the board, and the table under
 # it, at the wrong distance, so the arms would aim at the wrong place.
@@ -1440,12 +1437,10 @@ def _lens(intrinsics: Any) -> Lens:
     return Lens.from_intrinsics(intrinsics)
 
 
-def collect_config(
-    store: Any | None = None, resolution: str = RECORD_RESOLUTION
-) -> Any:
+def collect_config(store: Any | None = None) -> Any:
     """Collect data's config as the control panel starts it: its settings,
-    then the saved cameras (serials, eyes), recorded at ``resolution`` (one
-    of :data:`RECORD_RESOLUTIONS`).
+    then the saved cameras (serials, eyes), recorded at
+    :data:`RECORD_RESOLUTION`.
 
     The cameras record only: nothing streams to a headset.
     """
@@ -1469,7 +1464,7 @@ def collect_config(
     )
     cameras = store.cameras()
     if cameras:
-        cameras = {**cameras, "record_resolution": resolution}
+        cameras = {**cameras, "record_resolution": RECORD_RESOLUTION}
     args = fold_camera_args(args, cameras, streams_video=False)
     config = parse(CollectDataConfig, build_argv("collect-data", args))
     # A stereo wrist camera (ZED X Nano) is calibrated by its left eye, under
@@ -1538,7 +1533,7 @@ async def run_robot_session(
 
     plan = plan or RobotPlan()
     # Production mode: Collect data's own cameras, resolution, rate and codec.
-    collect = collect_config(resolution=cfg.record_resolution)
+    collect = collect_config()
     collect.mcap_topics = ""
     collect.mcap_frames = ""
     collect.operator = "calibration"
@@ -1751,7 +1746,7 @@ def solve_recordings(
                 wrist_camera=cfg.axol.wrist_camera,
             )
         )
-    collect = collect or collect_config(resolution=cfg.record_resolution)
+    collect = collect or collect_config()
     codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}
     return run(

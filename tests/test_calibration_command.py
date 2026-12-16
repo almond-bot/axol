@@ -144,7 +144,6 @@ class CommandTest(unittest.TestCase):
                 "board.squares_y",
                 "board.square_mm",
                 "board.marker_mm",
-                "record_resolution",
                 *_LIMIT_FIELDS,
                 "web_prompts",
             ],
@@ -529,7 +528,7 @@ class CollectConfigTest(unittest.TestCase):
 class StereoWristTest(unittest.TestCase):
     """A robot with ZED X Nano (stereo) wrist cameras on Jelly v2."""
 
-    def _config(self, record: object, **options: str) -> object:
+    def _config(self, record: object) -> object:
         import tempfile
 
         from almond_axol.camera_calibration import robot as robot_mod
@@ -557,9 +556,7 @@ class StereoWristTest(unittest.TestCase):
             path.write_text(json.dumps(saved))
             detected = set(serials.values())
             with mock.patch.object(runner, "stereo_serials", return_value=detected):
-                config = robot_mod.collect_config(
-                    SettingsStore(path, strict=True), **options
-                )
+                config = robot_mod.collect_config(SettingsStore(path, strict=True))
         config.robot_config.apply_detected_stereo(detected)
         return config
 
@@ -576,30 +573,6 @@ class StereoWristTest(unittest.TestCase):
                 self.assertTrue({"left_arm", "right_arm", "overhead_left"} <= set(cams))
                 self.assertEqual(cams["left_arm"][1], "left")
                 self.assertEqual(cams["right_arm"][1], "left")
-
-    def test_the_run_takes_the_recording_resolution_from_its_form(self) -> None:
-        from almond_axol.camera_calibration.robot import RECORD_RESOLUTIONS
-        from almond_axol.cli.calibration_cameras import CameraCalibrationCmdConfig
-        from almond_axol.cli.config import parse
-        from almond_axol.serve.commands import build_argv, get_schema
-
-        # A dropdown, not a text box.
-        nodes = {n["key"]: n for n in get_schema("calibration.cameras").nodes}
-        field = nodes["record_resolution"]
-        self.assertEqual(field["type"], "select")
-        self.assertEqual(tuple(field["options"]), RECORD_RESOLUTIONS)
-        self.assertEqual(field["default"], "HD1200")
-        for chosen, size in (("HD1080", (1920, 1080)), ("SVGA", (960, 600))):
-            argv = build_argv(
-                "calibration.cameras", {"board.id": "CB-1", "record_resolution": chosen}
-            )
-            cfg = parse(CameraCalibrationCmdConfig, argv)
-            self.assertEqual(cfg.record_resolution, chosen)
-            config = self._config("both", resolution=cfg.record_resolution)
-            self.assertEqual(config.dataset_resolution, chosen)
-            cam = config.robot_config.cameras["left_arm"]
-            self.assertEqual((cam.width, cam.height), size)
-        self.assertEqual(CameraCalibrationCmdConfig().record_resolution, "HD1200")
 
     def test_the_camera_tools_load_the_jelly_the_robot_rides_on(self) -> None:
         from almond_axol.constants import camera_urdf_path
