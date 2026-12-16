@@ -19,6 +19,11 @@ settings store rather than the script so the write lands in the same
 ``settings.json`` the control panel reads, even when serve runs as root and
 the script drops to the operator account.
 
+The calibration also tunes each arm's PD gains (Reforge's ``pd_tuner``).
+Reforge applies them through its own copy of Axol, which saves them to the
+run account's settings, so this command saves the accepted gains of this run
+to the shared settings too, with the same keys Reforge writes.
+
 The Reforge API key is Almond's OEM key, shared with customers privately. It
 comes from ``REFORGE_API_KEY`` in the environment or a
 ``.env`` file (loaded by the ``axol`` entry point). The hub serial identifies
@@ -33,13 +38,14 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import asyncio
+import importlib.util
 import json
 import os
 import pwd
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -155,8 +161,15 @@ def model_dirs(interface_dir: Path) -> dict[str, Path]:
     return {side: current / side / "joint_tracker" for side in SIDES}
 
 
-def save_model_dirs(folders: dict[str, Path], store: Any = None) -> None:
-    """Point each arm's ``joint_tracker_model_dir`` setting at its model."""
+def save_model_dirs(
+    folders: dict[str, Path],
+    store: Any = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Point each arm's ``joint_tracker_model_dir`` setting at its model.
+
+    ``extra`` settings (the tuned gains) are saved in the same update.
+    """
     for side, folder in folders.items():
         if not (folder / "model_bundle.json").is_file():
             raise SystemExit(
@@ -167,9 +180,100 @@ def save_model_dirs(folders: dict[str, Path], store: Any = None) -> None:
         from ..settings import load_store
 
         store = load_store()
-    store.update(
-        {f"axol.{side}.joint_tracker_model_dir": str(f) for side, f in folders.items()}
-    )
+    values: dict[str, Any] = {
+        f"axol.{side}.joint_tracker_model_dir": str(f) for side, f in folders.items()
+    }
+    values.update(extra or {})
+    store.update(values)
+
+
+def gain_files(interface_dir: Path) -> dict[str, Path]:
+    """Each arm's PD Tuner result inside reforge-interface."""
+    current = interface_dir / "src" / "robot" / "models" / "current"
+    return {side: current / side / "pd_tuner" / "pd_tuner_gains.json" for side in SIDES}
+
+
+# Reforge's limits for Axol gains (reforge-interface's robot_interface).
+KP_LIMITS = (1.0, 500.0)
+KD_LIMITS = (0.0, 5.0)
+
+
+def tuned_gains(path: Path, since: float) -> list[tuple[float, float]] | None:
+    """One arm's accepted (kp, kd) per joint from this run, in ARM_JOINTS order.
+
+    ``None`` when the file is missing, older than ``since`` (left from an
+    earlier run), not accepted by Reforge, or holds a value Axol can't use.
+    """
+    from ..constants import ARM_JOINTS
+
+    try:
+        if path.stat().st_mtime < since:
+            return None
+        data = json.loads(path.read_text())
+        if not (data.get("acceptance") or {}).get("accepted"):
+            return None
+        by_axis = {int(a["axis"]): a["tuned_gains"] for a in data["axes"]}
+        gains = [
+            (float(by_axis[i]["kp"]), float(by_axis[i]["kd"]))
+            for i in range(len(ARM_JOINTS))
+        ]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    for kp, kd in gains:
+        if not (
+            KP_LIMITS[0] <= kp <= KP_LIMITS[1] and KD_LIMITS[0] <= kd <= KD_LIMITS[1]
+        ):
+            return None
+    return gains
+
+
+def gain_settings(
+    gains: dict[str, list[tuple[float, float]]], config: Any
+) -> dict[str, float]:
+    """The settings Reforge's gain write saves, for each tuned arm.
+
+    Per joint ``kp`` and ``kd``, plus the joint's current effective
+    ``kd_host`` and stiffness 1.0, so the tuned gains apply as they are.
+    ``config`` is the resolved AxolConfig the panel runs.
+    """
+    from ..constants import ARM_JOINTS
+
+    values: dict[str, float] = {}
+    for side, arm_gains in gains.items():
+        arm = getattr(config, side)
+        for joint, (kp, kd) in zip(ARM_JOINTS, arm_gains, strict=True):
+            values[f"axol.{side}.{joint.value}.kp"] = kp
+            values[f"axol.{side}.{joint.value}.kd"] = kd
+            values[f"axol.{side}.{joint.value}.kd_host"] = float(
+                getattr(arm, joint.value).kd_host
+            )
+        values[f"axol.{side}_stiffness"] = 1.0
+    return values
+
+
+def save_calibration(interface_dir: Path, since: float) -> None:
+    """Save both model folders and this run's accepted gains to the settings."""
+    from ..settings import load_store, shared_axol_config
+
+    store = load_store()
+    gains: dict[str, list[tuple[float, float]]] = {}
+    for side, path in gain_files(interface_dir).items():
+        arm_gains = tuned_gains(path, since)
+        if arm_gains is None:
+            print(
+                f"Reforge didn't tune new gains for the {side} arm. Its gains "
+                "stay as they were.",
+                flush=True,
+            )
+        else:
+            gains[side] = arm_gains
+    extra = gain_settings(gains, shared_axol_config(store).resolved()) if gains else {}
+    folders = model_dirs(interface_dir)
+    save_model_dirs(folders, store, extra)
+    for side, folder in folders.items():
+        print(f"Joint Tracker is on for the {side} arm: {folder}", flush=True)
+    for side in gains:
+        print(f"Tuned gains saved for the {side} arm.", flush=True)
 
 
 def axol_requirement() -> str | None:
@@ -299,6 +403,7 @@ def run(args: argparse.Namespace) -> None:
     if args.calibrate:
         argv.append("--calibrate")
     print(f"Joint Tracker: robot {serial}, account {run_user}", flush=True)
+    started = time.time()
     rc = run_script(argv, env, hold_wheels=args.calibrate)
     if rc != 0:
         raise SystemExit(rc)
@@ -308,10 +413,7 @@ def run(args: argparse.Namespace) -> None:
             flush=True,
         )
     if args.calibrate:
-        folders = model_dirs(interface_dir)
-        save_model_dirs(folders)
-        for side, folder in folders.items():
-            print(f"Joint Tracker is on for the {side} arm: {folder}", flush=True)
+        save_calibration(interface_dir, started)
         print(
             "Restart any running operation, such as teleop, to use the models.",
             flush=True,

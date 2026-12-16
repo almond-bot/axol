@@ -1002,8 +1002,8 @@ COMMANDS: dict[str, CommandDef] = {
         "reforge.calibrate",
         "reforge.calibrate",
         "Joint Tracker calibration",
-        "Move both arms to measure them, then save a Joint Tracker model for each "
-        "arm and turn Joint Tracker on. Run Joint Tracker license first. Keep the "
+        "Move both arms to measure them, then save a Joint Tracker model and tuned "
+        "PD gains for each arm and turn Joint Tracker on. Run Joint Tracker license first. Keep the "
         "space around both arms clear. On Axol on Jelly, Jelly's wheels are held "
         "in place during the run.",
         "Diagnostics",

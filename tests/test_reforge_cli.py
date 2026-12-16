@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
 import subprocess
 import tempfile
@@ -25,6 +26,28 @@ def _bundles(root: Path) -> dict[str, Path]:
         folder.mkdir(parents=True)
         (folder / "model_bundle.json").write_text("{}")
     return folders
+
+
+def _gains(root: Path, side: str, *, accepted: bool = True, kp: float = 200.0) -> Path:
+    path = reforge.gain_files(root)[side]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    axes = [
+        {"axis": i, "tuned_gains": {"kp": kp + i, "kd": 1.0 + i / 10}} for i in range(7)
+    ]
+    path.write_text(json.dumps({"acceptance": {"accepted": accepted}, "axes": axes}))
+    return path
+
+
+def _config() -> mock.MagicMock:
+    """A resolved AxolConfig with kd_host 7.0 on every joint."""
+    from types import SimpleNamespace
+
+    from almond_axol.constants import ARM_JOINTS
+
+    arm = SimpleNamespace(**{j.value: SimpleNamespace(kd_host=7.0) for j in ARM_JOINTS})
+    config = mock.MagicMock()
+    config.resolved.return_value = SimpleNamespace(left=arm, right=arm)
+    return config
 
 
 class FakeStore:
@@ -281,6 +304,60 @@ class RunTest(unittest.TestCase):
                     "axol.left.joint_tracker_model_dir": str(folders["left"]),
                     "axol.right.joint_tracker_model_dir": str(folders["right"]),
                 }
+            ],
+        )
+
+    def _calibrate_with_store(self) -> FakeStore:
+        store = FakeStore()
+        with (
+            mock.patch("subprocess.call", return_value=0),
+            mock.patch("almond_axol.settings.load_store", return_value=store),
+            mock.patch(
+                "almond_axol.settings.shared_axol_config", return_value=_config()
+            ),
+            # The run starts after the files the tests write as "this run's"
+            # and after one they date to 1970 as "an earlier run's".
+            mock.patch.object(reforge.time, "time", return_value=100.0),
+        ):
+            reforge.run(_args(calibrate=True))
+        return store
+
+    def test_calibrate_saves_accepted_gains_with_the_models(self) -> None:
+        _bundles(self.root)
+        _gains(self.root, "left")
+        _gains(self.root, "right", kp=100.0)
+        store = self._calibrate_with_store()
+        self.assertEqual(len(store.updates), 1)
+        values = store.updates[0]
+        self.assertEqual(values["axol.left.shoulder_1.kp"], 200.0)
+        self.assertEqual(values["axol.left.wrist_3.kp"], 206.0)
+        self.assertAlmostEqual(values["axol.left.wrist_3.kd"], 1.6)
+        self.assertEqual(values["axol.right.elbow.kp"], 103.0)
+        self.assertEqual(values["axol.right.elbow.kd_host"], 7.0)
+        self.assertEqual(values["axol.left_stiffness"], 1.0)
+        self.assertEqual(values["axol.right_stiffness"], 1.0)
+        self.assertIn("axol.left.joint_tracker_model_dir", values)
+
+    def test_gains_from_an_earlier_run_are_not_saved(self) -> None:
+        _bundles(self.root)
+        old = _gains(self.root, "left")
+        os.utime(old, (1, 1))
+        _gains(self.root, "right")
+        values = self._calibrate_with_store().updates[0]
+        self.assertNotIn("axol.left.shoulder_1.kp", values)
+        self.assertNotIn("axol.left_stiffness", values)
+        self.assertIn("axol.right.shoulder_1.kp", values)
+
+    def test_gains_reforge_did_not_accept_are_not_saved(self) -> None:
+        _bundles(self.root)
+        _gains(self.root, "left", accepted=False)
+        _gains(self.root, "right", kp=600.0)  # above Axol's limit
+        values = self._calibrate_with_store().updates[0]
+        self.assertEqual(
+            sorted(values),
+            [
+                "axol.left.joint_tracker_model_dir",
+                "axol.right.joint_tracker_model_dir",
             ],
         )
 
