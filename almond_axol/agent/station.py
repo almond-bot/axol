@@ -433,7 +433,7 @@ def too_loose(station: Station, point: Point, expected: dict[str, float]) -> str
     """Why ``point`` isn't used: what to expect doesn't fit its tolerance."""
     if SURE * expected["all"] <= point.tolerance_mm:
         return None
-    worst = max(("repeats", "found", "taught"), key=lambda k: expected[k])
+    worst = max((k for k in expected if k != "all"), key=lambda k: expected[k])
     todo = {
         "found": (
             "The station isn't found well enough. Find it from closer or from a "
@@ -444,6 +444,10 @@ def too_loose(station: Station, point: Point, expected: dict[str, float]) -> str
             "The arm doesn't repeat that well here. Choose a posture with the "
             "elbow closer in, rest the gripper or the tool on the fixture, or "
             "let the tool find the last millimetre by contact."
+        ),
+        "tool": (
+            "The tool slipped in the gripper. Seat it again and measure it with "
+            "measure_tool."
         ),
         "taught": "Teach the point itself instead of working it out from a pattern.",
     }[worst]

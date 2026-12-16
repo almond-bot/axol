@@ -106,6 +106,9 @@ NUDGE_BACK_M = 0.015
 NUDGE_MIN_M, NUDGE_MAX_M = 0.0001, 0.010
 # Touching this much before the point (mm) is something in the way.
 EARLY_MM = 1.5
+# Sent past a point to touch it, and this much short of that (mm) at the end:
+# something holds it up. Three standard deviations of where it ends in free air.
+HELD_UP_MM = 1.2
 
 
 def span(arm: str) -> slice:
@@ -346,8 +349,13 @@ def run(
         if stop.verdict.kind == "contact" and touch:
             return {"touched": True, "contact": stop.verdict.tip}
         raise AgentError(stop.verdict.message) from None
-    felt = guard.felt_tip() if touch else None
-    return {"touched": False, "contact": felt}
+    contact = guard.felt_tip() if touch else None
+    feel = guard.feel
+    return {
+        "touched": False,
+        "contact": contact,
+        "felt_n": max((float(v[2]) for v in feel.log), default=0.0) if feel else None,
+    }
 
 
 def leave(tools: RobotTools, session: Any, arm: str, way: Program) -> None:
@@ -462,8 +470,17 @@ def arrive(
             result.off_mm = mm = aside
             if result.tries == 1:
                 result.first_mm = mm
+        elif goal.beyond > 0.0 and _held_up(result, have, want, away, goal.beyond):
+            # Too light a push to feel on the way, but it went no further.
+            result.touched = True
+            error, result.off_mm = _aside(session, arm, q, have, want, away)
+            mm = result.off_mm
+            if result.tries == 1:
+                result.first_mm = mm
         elif goal.beyond > 0.0:
-            result.good = False  # it went past the point and met nothing
+            # It went past the point and met nothing.
+            _, result.off_mm = _aside(session, arm, q, have, want, away)
+            result.good = False
             return result
         result.good = mm <= within_mm
         if result.good:
@@ -475,6 +492,19 @@ def arrive(
             leave(tools, session, arm, way)
     assert result is not None
     return result
+
+
+def _held_up(
+    result: Arrival,
+    have: np.ndarray,
+    want: np.ndarray,
+    away: np.ndarray,
+    beyond: float,
+) -> bool:
+    """Whether a gripper sent ``beyond`` a point stayed well short of that: what
+    it touched holds it up. Keeps how deep it is."""
+    result.short_mm = float((have[:3, 3] - want[:3, 3]) @ away) * 1000.0
+    return result.short_mm > -1000.0 * beyond + HELD_UP_MM
 
 
 def _aside(

@@ -588,8 +588,8 @@ class StationTools:
             )
         if p.do.get("push_n") is not None or p.do.get("beyond_mm"):
             return (
-                "The gripper went past the point and met nothing. Look: the part may "
-                "be missing."
+                f"The gripper went {max(0.0, -got.short_mm):.1f} mm past the point and "
+                "met nothing. Look: the part may be missing."
             )
         return (
             f"The gripper stayed {got.off_mm:.1f} mm off after {got.tries} tries. "
@@ -674,6 +674,11 @@ class StationTools:
             raise AgentError("frame is gripper, torso or wrist_camera.")
         here = self.at.pop(arm, None)
         was = repeat.tip_of(session, arm, aim.q)
+        # A nudge is steered by eye, so a hot tool may come near what it works
+        # at with it, a centimetre at a time.
+        held = next((t for t in self._hazards(session) if t.arm == arm), None)
+        if held is not None:
+            self._work[arm] = (was @ np.r_[held.end, 1.0])[:3] + d
         goal, got = repeat.nudge(self.tools, session, arm, aim, d)
         self.aim[arm] = goal
         if here is not None:

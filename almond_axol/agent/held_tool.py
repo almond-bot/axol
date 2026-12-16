@@ -52,6 +52,9 @@ KEEP_OUT_M = {"hot": 0.04, "sharp": 0.03}
 KEEP_OUT_MOST_M = 0.15
 # What is this near the point it works at (m) may come near its end there.
 WORK_M = 0.12
+# What the 3D scene shows this near the tool where a move starts (m) is taken
+# for the tool itself, as it is for the arms (OBSTACLE_SELF_M).
+OWN_M = 0.05
 # A pivot needs touches this many degrees apart, and the end this well (mm).
 PIVOT_MIN = 3
 PIVOT_SPREAD_DEG = 20.0
@@ -387,6 +390,13 @@ def keep_out_check(
         if scene is None or not len(scene):
             continue
         near = np.zeros(len(points), bool)
+        # The cameras see the tool itself: what lies along it where the move
+        # starts is its own picture in the scene.
+        T = repeat.pose(*kin.frames(q[0, own], tool.arm).tip)
+        a, b = (T[:3, :3] @ np.asarray(v) + T[:3, 3] for v in (tool.grip, tool.end))
+        scene = scene.subset(
+            capsule_gaps(scene.points, a[None], b[None], np.array([OWN_M])) > 0.0
+        )
         for k, found in enumerate(
             scene.tree.query_ball_point(points, tool.keep_out + scene.radius)
         ):
@@ -397,11 +407,21 @@ def keep_out_check(
             else:
                 near[k] = bool(found)
         if _comes_near(near):
+            where = _first_near(points, near, scene)
             return (
-                f"That move brings {what} within {room} of something in the 3D scene. "
-                "Go another way, or ask the operator to clear it."
+                f"That move brings {what} within {room} of something in the 3D scene "
+                f"at {where}. "
+                "Go another way, or ask the operator to clear it. To bring it to what "
+                "it works at the first time, come closer with nudge."
             )
     return None
+
+
+def _first_near(points: np.ndarray, near: np.ndarray, scene: Any) -> str:
+    """Where in the torso frame a path first comes near something, in cm."""
+    k = int(np.flatnonzero(near)[0])
+    _, i = scene.tree.query(points[k])
+    return ", ".join(f"{v * 100:.0f}" for v in scene.points[int(i)]) + " cm"
 
 
 def _comes_near(near: np.ndarray) -> bool:

@@ -30,9 +30,12 @@ parked, :data:`PARKED_M`, so a point that depends on it is refused
 (``station.too_loose``), not guessed. :data:`LEAST_M` and :data:`LEAST_RAD` are added:
 what no single view tells, such as the mount bending.
 
-What to expect at a point 10 cm from the middle of what was seen, from the
-tests' looks at a fixture with a step and two edges: 0.2 to 0.4 mm by shape and
-picture, 0.1 to 0.3 mm with a 30 mm marker. A bare plate: refused.
+What to expect at a point of the station: in 51 simulated re-parkings by 1 to 3
+cm and 1 to 2 degrees, a fixture with a wall, a block and a row of parts was
+placed to 0.4 mm (median; 0.6 mm in 19 of 20) by shape and picture, and as well
+with a 30 mm marker. What a marker adds is that it can't be taken for another
+place. On a robot's own recordings the camera's motion between two looks from
+one place came out to 0.01 to 0.14 mm. A bare plate is refused.
 """
 
 from __future__ import annotations

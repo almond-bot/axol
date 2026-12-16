@@ -379,6 +379,9 @@ def test_a_hot_end_keeps_away_from_everything_but_its_work(planner: Any) -> None
     assert "3D scene" in check(thing, {})
     assert check(thing, {SIDE: end}) is None  # what it works at
     assert check(thing, {}, q[::-1]) is None  # it may leave
+    start = repeat.pose(*kin.frames(q[0, 7:], SIDE).tip)
+    itself = (start @ [0.0, 0.0, -0.03, 1.0])[:3]
+    assert check(Obstacles(itself[None], radius=0.005), {}) is None
     tool.hazard = None
     assert check(thing, {}) is None
 
