@@ -80,7 +80,7 @@ NEAR_M = 0.003
 # Finding the middle of a hole: each side is pressed this hard (N), more than
 # the joints' friction, from at most this far (m).
 CENTRE_N = 6.0
-CENTRE_REACH_M = 0.007
+CENTRE_REACH_M = 0.004
 # A push's beginning is looked for over this much of the way before it was sure
 # (m).
 ONSET_M = 0.012
@@ -552,18 +552,24 @@ class Feeler:
         centre, far = start, reach
         found, straight = None, False
         if first.moved > gap + PAST_M:
-            # Past where the surface can be: straight in, if it has walls
-            # round it.
+            # Past where the surface can be: straight in, when it goes on to
+            # the bottom or has walls round it.
+            mouth = float(aimed @ a) + gap
             result = self._press_in(
                 a, max(gap + depth - first.moved, 0.0) + 0.003, force
             )
             steps.append(result)
-            if not result.trouble:
-                found = self.centre(a, steps)
-            if found is not None:
-                level = float(aimed @ a) + gap
-                straight = in_hole = True
-            if found is not None or result.trouble:
+            deep = float(self.pose()[0] @ a) - mouth
+            walls = 0
+            if not result.trouble and deep < 0.7 * depth:
+                found, walls = self.centre(a, steps, loose=clearance)
+            straight = deep >= 0.7 * depth or walls == 2
+            if straight:
+                level, in_hole = mouth, not result.trouble
+            else:
+                found = None
+            if straight or result.trouble or steps[-1].trouble:
+                result = result if straight else steps[-1]
                 tries = 0
         caught = max(CAUGHT_N, CAUGHT_SHARE * press_n)
         for attempt in range(tries):
@@ -571,7 +577,9 @@ class Feeler:
                 break
             if attempt:
                 # Down again from just above: the readings start afresh.
-                self._go_to(centre - a * 0.006, steps)
+                if self._go_to(centre - a * 0.006, steps):
+                    result = steps[-1] if steps else result
+                    break
                 down = self.run(
                     Motion(
                         Line(a, 0.012), speed=0.012, force=SEARCH_N,
@@ -623,9 +631,13 @@ class Feeler:
             if attempt == 0:
                 # Walls all round it: it met no surface on its way, and
                 # stands at the bottom already.
-                found = self.centre(a, steps)
-                if found is not None:
+                found, walls = self.centre(a, steps, loose=clearance)
+                if walls == 2:
                     in_hole = straight = True
+                    break
+                found = None
+                if steps[-1].trouble:
+                    result = steps[-1]
                     break
         went = float(self.pose()[0] @ a) - level
         extra: dict[str, Any] = {"surface": surface, "straight_in": straight}
@@ -636,7 +648,7 @@ class Feeler:
             return Outcome(False, "no_hole", result, steps, extra=extra)
         seat = float(self.pose()[0] @ a)
         if measure and found is None and not self.stopped():
-            found = self.centre(a, steps, along=seat)
+            found, _ = self.centre(a, steps, along=seat, loose=clearance)
         if found is not None:
             found = replace(found, what="seated")
             # Touching the sides lifted it a little: home again.
@@ -660,15 +672,18 @@ class Feeler:
             )
         )  # fmt: skip
 
-    def _go_to(self, position: np.ndarray, steps: list[Result]) -> None:
-        """Straight to ``position``, lightly."""
+    def _go_to(self, position: np.ndarray, steps: list[Result]) -> bool:
+        """Straight to ``position``, lightly. Whether something went wrong."""
         way = position - self.pose()[0]
         far = float(np.linalg.norm(way))
-        if far < 3e-4 or self.stopped():
-            return
+        if self.stopped():
+            return True
+        if far < 3e-4:
+            return False
         steps.append(
             self.run(Motion(Line(way, far), speed=0.015, force=6.0, going_on=True))
         )
+        return steps[-1].trouble
 
     def centre(
         self,
@@ -676,40 +691,56 @@ class Feeler:
         steps: list[Result] | None = None,
         *,
         along: float | None = None,
-    ) -> Found | None:
+        loose: float = 0.001,
+    ) -> tuple[Found | None, int]:
         """The middle of the hole the gripper's tool is in (along ``axis``):
         touch its sides, two and two, and go to where all four are as far.
-        ``along``: how deep it stands (along ``axis``); None: as now."""
+        ``along``: how deep it stands (along ``axis``); None: as now.
+        ``loose``: how much wider the hole is (m). Also how many of the two
+        directions had a wall on both sides: what the jaws hold can tip
+        between them one way, and then that way is only known to within the
+        play it has. ``(None, 0)`` when something went wrong."""
         a = axis / np.linalg.norm(axis)
         steps = [] if steps is None else steps
         start, _ = self.pose()
         middle = start.copy()
         spread = np.zeros(3)
+        walls = 0
         for side in _across(a):
-            ends = []
+            ends: list[float] = []
             for way in (side, -side):
                 result = self.run(
                     Motion(
-                        Line(way, CENTRE_REACH_M), speed=0.006, force=CENTRE_N,
+                        Line(way, loose + CENTRE_REACH_M), speed=0.006, force=CENTRE_N,
                         until=[Until("stuck")], going_on=True, side_n=12.0,
                     )
                 )  # fmt: skip
                 steps.append(result)
-                if result.ended != "stuck" or result.tip is None:
-                    return None
+                if result.trouble or result.tip is None:
+                    return None, 0
+                if result.ended != "stuck":
+                    break
                 ends.append(float((result.tip - start) @ side))
+            if len(ends) < 2:
+                # No wall that way: back, and on with the other.
+                if self._go_to(start, steps):
+                    return None, 0
+                spread = spread + side**2 * (max(0.5 * loose, 0.0005)) ** 2
+                continue
+            walls += 1
             middle = middle + side * (sum(ends) / 2.0)
             # What friction may leave between the two.
             spread = spread + side**2 * (0.08 * abs(ends[0] - ends[1])) ** 2
-        self._go_to(middle, steps)
+        if self._go_to(middle, steps):
+            return None, 0
         q = self.arm.measured()
         if q is None:
-            return None
+            return None, 0
         sd = np.sqrt(spread) + 0.0001
         # Along the hole: it stands where the push left it.
         deep = float(start @ a) if along is None else along
         place = middle + a * (deep - float(middle @ a))
-        return self.found("hole centre", q, place, sd)
+        return self.found("hole centre", q, place, sd), walls
 
     def set_down(
         self,
