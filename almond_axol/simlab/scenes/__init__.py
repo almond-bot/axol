@@ -10,6 +10,18 @@ from .base import Scene
 # Where each scene's class is: loaded when it is asked for.
 SCENES: dict[str, tuple[str, str]] = {
     "desk": ("desk", "Desk"),
+    "drawer": ("generic", "Drawer"),
+    "peg": ("generic", "Peg"),
+    "lid": ("generic", "Lid"),
+    "switch": ("generic", "Switch"),
+    "stack": ("generic", "Stack"),
+    "plug": ("generic", "Plug"),
+    "wipe": ("generic", "Wipe"),
+    "hand": ("generic", "Hand"),
+    "printer": ("printer", "Printer"),
+    "wire": ("wire", "Wire"),
+    "carton": ("carton", "Carton"),
+    "solder": ("solder", "Solder"),
 }
 
 
