@@ -731,10 +731,14 @@ class TeleopArbiter:
     def move_contact_limits(self) -> tuple[float | None, float | None]:
         """:meth:`move_contact_limit` for each arm, ``(left, right)``: with
         a move per arm, only the arm whose move is meant to touch gets the
-        higher one."""
+        higher one. A gripper working in contact (the agent's
+        ``comply.Comply``) says its own."""
         limit = self.move_contact_limit()
         if limit is None:
-            return None, None
+            if not self._page_owned or not self.contact_threshold():
+                return None, None
+            allowed = self.controller.contact_allowed
+            return allowed("left"), allowed("right")
         least = self.contact_threshold()
         assert least is not None
         touch = [self.controller.move_may_touch(arm) for arm in ("left", "right")]

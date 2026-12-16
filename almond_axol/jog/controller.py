@@ -104,6 +104,9 @@ def _model_gripper_joints(kinematics: object) -> GripperJoints | None:
 # Seconds without a hold command before a source counts as gone. The page
 # sends one every 50 ms; this rides out a dropped frame or two.
 HOLD_TIMEOUT_S = 0.25
+# The most a joint's torque may be off gravity while a gripper works in contact
+# (Nm, JogController.allow_contact): past it the arms go limp.
+CONTACT_MAX_NM = 24.0
 # Seconds without any source before navigation gives up its goal. The base
 # stops as soon as every source goes quiet (no command is sent, so Jelly's own
 # timeout stops it), so this only decides whether the drive resumes when a
@@ -426,6 +429,9 @@ class JogController(TwoArmMoves):
         self._reach: Any = None
         # Other motions Stop also stops (the agent's servo): see on_cancel.
         self._cancel_hooks: list[Callable[[], bool]] = []
+        # A gripper working in contact (agent/comply.py), by arm: how far its
+        # joints' torques may be off gravity (Nm), and until when that holds.
+        self._contact: dict[str, tuple[float, float]] = {}
         # The openings a plan's grippers move to when it runs, by plan id.
         self._plan_grips: dict[int, dict[Arm, float]] = {}
         self._execution: _Execution | None = None
@@ -1795,6 +1801,28 @@ class JogController(TwoArmMoves):
                 pass
 
         return remove
+
+    def allow_contact(self, arm: str, torque: float | None) -> None:
+        """``arm``'s gripper works in contact now: its joints' torques may be
+        off gravity by up to ``torque`` (Nm) before the arms go limp. Said
+        again every tick (it lapses like a hold); None when it is over."""
+        with self._lock:
+            if torque is None:
+                self._contact.pop(arm, None)
+            else:
+                self._contact[arm] = (
+                    min(float(torque), CONTACT_MAX_NM),
+                    time.monotonic() + 2.0 * HOLD_TIMEOUT_S,
+                )
+
+    def contact_allowed(self, arm: str) -> float | None:
+        """The torque (Nm) :meth:`allow_contact` last said for ``arm``, or
+        None when its gripper isn't working in contact."""
+        with self._lock:
+            found = self._contact.get(arm)
+            if found is None or time.monotonic() > found[1]:
+                return None
+            return found[0]
 
     def _job_running(self) -> bool:
         return (
