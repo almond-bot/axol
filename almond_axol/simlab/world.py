@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .builder import Builder
+from .stiction import Holds, add_holds
 from .robot_model import BASE_JOINTS, LIFT_JOINTS, add_robot, fmt
 
 if TYPE_CHECKING:
@@ -105,6 +106,7 @@ class _Arm:
     kp: np.ndarray
     kd: np.ndarray
     friction: np.ndarray
+    slope: np.ndarray
     offset: np.ndarray
     zero: np.ndarray
     command: np.ndarray | None = None
@@ -170,6 +172,12 @@ class World:
         self._add_actuators(arms)
         self._add_cameras(rng)
         scene.build(self.builder)
+        free = [
+            str(b.get("name"))
+            for b in self.builder.world.findall("body")
+            if b.find("freejoint") is not None
+        ]
+        add_holds(self.builder.equality, free)
         self.things = self.builder.things
         self.xml = ET.tostring(self.builder.root, encoding="unicode")
         self.model = mujoco.MjModel.from_xml_string(self.xml)
@@ -195,6 +203,7 @@ class World:
         self.bumps: dict[tuple[str, str], Bump] = {}
         self.grip_torque = float(self.config.grip_torque_nm)
         self._thing_of_geom()
+        self.holds = Holds(self, free)
         scene.attach(self)
 
     # -- building ----------------------------------------------------------------------
@@ -293,6 +302,7 @@ class World:
             kp=np.array([c.kp for c in configs]),
             kd=np.array([c.kd + 0.5 * c.kd_host for c in configs]),
             friction=np.array([c.friction.fc for c in configs]),
+            slope=np.array([c.friction.k for c in configs]),
             offset=np.array([c.friction.fo for c in configs]),
             zero=np.radians(rng.normal(0, self.config.joint_zero_deg, 7)),
         )
@@ -559,7 +569,7 @@ class World:
                 ahead = (
                     arm.held
                     + arm.kd * rate
-                    + FRICTION_KNOWN * arm.friction * np.tanh(60.0 * rate)
+                    + FRICTION_KNOWN * arm.friction * np.tanh(arm.slope * rate)
                 )
                 plans.append((arm, before, now, ahead))
                 arm.command = now.copy()
@@ -598,6 +608,7 @@ class World:
             self.time += span
             self._slack(span)
             self._weigh()
+            self.holds.tick(span)
             self._watch(start_base, start_lift)
             self.scene.tick(self, span)
 

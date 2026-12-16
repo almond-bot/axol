@@ -158,6 +158,33 @@ def test_a_solder_joint_needs_the_tip_on_it_and_time() -> None:
     assert other not in s.soldered
 
 
+def test_a_held_tool_stays_where_it_is_held() -> None:
+    from almond_axol.simlab.repeat import OVER, Hand, take_iron
+
+    w = world("solder", connectors=1, joints=2)
+    w.place_robot(np.append(OVER, 0.5), w.held[1], np.zeros(3), 1.0)
+    hand = Hand(w)
+    take_iron(hand, np.array([*w.scene.where, w.scene.z + 0.19]))
+
+    def held() -> np.ndarray:
+        grip = w.pose("robot/left_gripper")
+        return grip[:3, :3].T @ (w.at("iron") - w.tip("left"))
+
+    start, upright = held(), w.pose("iron")[:3, 2].copy()
+    hand.stay(1.0)
+    assert np.linalg.norm(held() - start) < 3e-4
+    # 2 N sideways at its tip, 12 cm below the fingers, and let go again.
+    body = w.body("iron")
+    push = np.array([0.0, 2.0, 0.0])
+    for _ in range(60):
+        at = w.scene._point(w, "iron") - w.data.xipos[body]
+        w.data.xfrc_applied[body] = np.r_[push, np.cross(at, push)]
+        hand.send(hand.q)
+    w.data.xfrc_applied[body] = 0.0
+    hand.stay(0.3)
+    assert w.pose("iron")[:3, 2] @ upright > np.cos(np.radians(0.6))
+
+
 def test_a_station_seats_every_part_a_little_differently() -> None:
     w = world("solder", connectors=2)
     offs = []

@@ -128,6 +128,7 @@ def start(
     name: str, scene: str, seed: int, options: dict[str, Any], *,
     config: dict[str, Any] | None = None, mistakes: dict[str, Any] | None = None,
     keep_memory: bool = False,
+    patches: list[str] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """Start a simulator and wait until its tools work."""
     from .scenes import make_scene  # noqa: PLC0415
@@ -149,6 +150,7 @@ def start(
     job = {
         "scene": scene, "seed": seed, "options": options, "config": config or {},
         "mistakes": mistakes or {},
+        "patches": patches or [],
     }  # fmt: skip
     (folder / "job.json").write_text(json.dumps(job))
     env = {
@@ -192,6 +194,7 @@ def _serve(name: str) -> None:
     # The server itself goes by the wall clock: it answers while time stands.
     asyncio.BaseEventLoop.time = lambda _self: wall()  # type: ignore[method-assign]
 
+    from .patches import put_on  # noqa: PLC0415
     from .runtime import check  # noqa: PLC0415
     from .scenes import make_scene  # noqa: PLC0415
     from .segmenter import Mistakes  # noqa: PLC0415
@@ -206,6 +209,7 @@ def _serve(name: str) -> None:
     )
     folder = folder_of(name)
     job = json.loads((folder / "job.json").read_text())
+    put_on(job.get("patches", []))
 
     def make() -> Simulator:
         scene = make_scene(job["scene"], job["seed"], **job["options"])
@@ -258,6 +262,10 @@ def _parser() -> argparse.ArgumentParser:
                        help="a WorldConfig field, such as joint_zero_deg=0")  # fmt: skip
         s.add_argument("--vision", action="append", default=[], metavar="FIELD=VALUE",
                        help="a Mistakes field of the vision model, such as miss=0.2")  # fmt: skip
+        s.add_argument(
+            "--patch", action="append", default=[], metavar="NAME",
+            help="a fix being tried (see patches.py), such as depth-coverage",
+        )  # fmt: skip
         s.add_argument("--keep-memory", action="store_true",
                        help="keep the agent's notes, skills and measured heights")  # fmt: skip
     sub.add_parser("scenes", help="list the scenes and their options")

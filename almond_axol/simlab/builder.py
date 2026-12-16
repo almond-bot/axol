@@ -86,10 +86,12 @@ class Builder:
         ET.SubElement(root, "compiler", angle="radian", autolimits="true")
         option = ET.SubElement(
             root, "option", timestep=fmt([timestep]), integrator="discrete",
-            solver="Newton", cone="elliptic", impratio="5", iterations="40",
+            solver="Newton", cone="elliptic", impratio="20", iterations="40",
             ls_iterations="20", tolerance="1e-7",
         )  # fmt: skip
-        ET.SubElement(option, "flag", multiccd="disable")
+        # Several points for a flat or a round side: with one, a tool turns in the
+        # jaws at a touch.
+        ET.SubElement(option, "flag", multiccd="enable")
         ET.SubElement(root, "size", memory="80M")
         visual = ET.SubElement(root, "visual")
         ET.SubElement(visual, "global", offwidth=str(sizes[0]), offheight=str(sizes[1]))

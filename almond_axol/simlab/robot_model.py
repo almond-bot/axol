@@ -53,6 +53,9 @@ VISUAL_GROUPS = {"head": "1", "left_wrist_camera": "4", "right_wrist_camera": "5
 ARMATURE = (0.30, 0.30, 0.12, 0.12, 0.05, 0.02, 0.02)
 FINGER_MASS = 0.15
 FINGER_FRICTION_N = 1.5
+# The fingers are flexible: how hard one pushes back along its length and across
+# its width (N/m). At 15 N both together give about 2 mm.
+FINGER_GIVE = (4500.0, 3000.0)
 # A fingertip's grip on what it holds: sliding, twisting (m), rolling (m).
 FINGER_GRIP = (1.0, 0.008, 0.0004)
 
@@ -192,6 +195,7 @@ def add_robot(
                 item.set("limited", "true")
                 if jname.endswith("finger_1_joint"):
                     item.set("frictionloss", fmt([FINGER_FRICTION_N]))
+                _add_flex(body, joint, jname)
             else:  # the base and the lift, moved by hand
                 item.set("armature", "50000")
         inertial = link.find("inertial")
@@ -276,6 +280,24 @@ def add_robot(
         )  # fmt: skip
 
 
+def _add_flex(body: ET.Element, joint: ET.Element, name: str) -> None:
+    """Let a finger give along its length and across its width
+    (:data:`FINGER_GIVE`)."""
+    import mujoco  # noqa: PLC0415
+
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, _origin(joint)[1])
+    for kind, axis, stiffness in (
+        ("along", (0.0, 0.0, 1.0), FINGER_GIVE[0]),
+        ("across", (0.0, 1.0, 0.0), FINGER_GIVE[1]),
+    ):
+        ET.SubElement(
+            body, "joint", name=f"{name}/{kind}", type="slide",
+            axis=fmt(R.reshape(3, 3).T @ np.array(axis)), stiffness=fmt([stiffness]),
+            damping="35", armature="0.10", range="-0.003 0.003", limited="true",
+        )  # fmt: skip
+
+
 def _add_finger(
     body: ET.Element,
     link: ET.Element,
@@ -305,6 +327,6 @@ def _add_finger(
             body, "geom", name=f"robot/{name}/pad{i}", type="box", pos=fmt(at),
             size=fmt(size), contype=str(contype), conaffinity=str(conaffinity),
             condim="6" if i == 0 else "4", friction=fmt(FINGER_GRIP), group="3",
-            priority="1", solref="0.006 1", solimp="0.9 0.97 0.001", mass="0",
+            priority="1", solref="0.003 1", solimp="0.97 0.995 0.0005", mass="0",
             rgba="0.2 0.9 0.3 0.5",
         )  # fmt: skip
