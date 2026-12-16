@@ -18,7 +18,6 @@ _WORKBENCH_TABS = {
     "tune.pid",
     "tune.friction",
     "tune.gravity",
-    "tune.factory",
     "tune.motion",
     "motion.build",
     "diag.offline",
@@ -69,7 +68,7 @@ class DiagnosticsSectionsTest(unittest.TestCase):
         )
         self.assertEqual(
             by_section["calibration"],
-            {"calibration.cameras", "reforge.setup", "reforge.calibrate"},
+            {"tune.factory", "calibration.cameras", "reforge.setup", "reforge.calibrate"},
         )
         self.assertEqual(
             by_section["helper"],

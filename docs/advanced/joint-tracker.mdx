@@ -24,7 +24,7 @@ Each arm needs its own model folder. Calibrate both arms from the control panel 
 
 ## Calibrate
 
-Calibration needs a Reforge API key. Contact Almond to get it. Install Joint Tracker first (see [Install](#install)). Without it, the calibration stops before the arms move.
+Calibration needs a Reforge API key. Contact Almond to get it. Install Joint Tracker first (see [Install](#install)). Without it, the calibration stops before the arms move. Run **Factory calibration** before it, because Joint Tracker measures the arm as Factory calibration leaves it (see [Calibrating Axol](/guides/axol-calibration)).
 
 1. Add the key to the control panel's service on the Host Computer. Run `sudo systemctl edit axol` and add these lines:
 

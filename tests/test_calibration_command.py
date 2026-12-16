@@ -202,12 +202,20 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             restrict_schema(schema, {"b": {}})
 
-    def test_form_fields_are_for_draccus_commands(self) -> None:
-        with self.assertRaises(ValueError):
-            commands.CommandDef(
-                "x", "x", "X", "", "Diagnostics", "argparse", lambda: None,
-                form_fields={"a": {}},
-            )  # fmt: skip
+    def test_factory_card_shows_three_fields(self) -> None:
+        cmd = commands.COMMANDS["tune.factory"]
+        self.assertEqual((cmd.category, cmd.section), ("Diagnostics", "calibration"))
+        schema = commands.get_schema("tune.factory")
+        self.assertEqual(
+            [node["key"] for node in schema.nodes], ["arms", "velocities", "hub_serial"]
+        )
+        self.assertEqual(
+            commands.build_argv(
+                "tune.factory",
+                {"arms": "left", "velocities": "1 5", "hub_serial": "HUB", "mass": "1"},
+            ),
+            ["--arms", "left", "--velocities", "1", "5", "--hub-serial", "HUB"],
+        )
 
 
 def _session(web: bool) -> Any:
