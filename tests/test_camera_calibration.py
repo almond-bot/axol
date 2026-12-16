@@ -713,3 +713,34 @@ class CliTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImuUpTest(unittest.TestCase):
+    def test_up_comes_from_a_still_imu_in_the_optical_frame(self) -> None:
+        from almond_axol.camera_calibration.recording import _UpFinder
+
+        turn = Rotation.from_euler("x", 10, degrees=True).as_matrix()
+        up_imu = np.array([0.0, -0.6, -0.8])
+        t0 = 1_000_000_000
+        samples = [
+            (t0 + i * 5_000_000, *(9.8 * up_imu + 0.01 * np.sin(i)), 0.005)
+            for i in range(400)
+        ]
+        # The IMU turns at 0.3 rad/s for a while: no up then.
+        samples[200:260] = [(t, x, y, z, 0.3) for t, x, y, z, _ in samples[200:260]]
+        finder = _UpFinder(
+            samples,
+            {"cam_imu": ("cam_optical", turn)},
+            "cam_imu",
+            "cam_optical",
+        )
+        up = finder.at(t0 + 100 * 5_000_000)
+        assert up is not None
+        np.testing.assert_allclose(up, turn @ up_imu, atol=1e-3)
+        self.assertIsNone(finder.at(t0 + 230 * 5_000_000))
+        # No samples, or an IMU frame not hung from the camera: no up.
+        self.assertIsNone(finder.at(t0 + 10_000 * 5_000_000))
+        other = _UpFinder(
+            samples, {"cam_imu": ("elsewhere", turn)}, "cam_imu", "cam_optical"
+        )
+        self.assertIsNone(other.at(t0 + 100 * 5_000_000))
