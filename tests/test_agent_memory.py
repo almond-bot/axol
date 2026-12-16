@@ -504,3 +504,40 @@ def test_the_panel_reads_notes_and_skills_and_the_operator_changes_them(
         assert client.delete("/api/agent/poses/over the table").status_code == 200
         assert client.delete("/api/agent/poses/over the table").status_code == 404
         assert client.get("/api/agent/memory").json() == empty
+
+
+def test_notes_about_a_tool_that_failed_hold_for_the_software_they_were_made_on(
+    tmp_path: Path,
+) -> None:
+    memory = AgentMemory(tmp_path)
+    now = ["1.0 (aaaa)"]
+    memory.version = lambda: now[0]
+    memory.learn(
+        "mug",
+        "pick_item was refused: nothing looks like it.",
+        key="refused:pick_item:x",
+    )
+    memory.remember("mug", "servo_to stops on the contact guard before it lines up.")
+    memory.remember("mug", "The mug's handle faces the window. Pick it by the rim.")
+    memory.remember("mug", "pick fails on the mug's rim.", author="operator")
+    before = memory.brief("bring me the mug")
+    assert "refused" in before and "software changed" not in before
+    # After an update: what the tools kept is left out, the agent's own says
+    # so, and what isn't about a failure, or is the operator's, stays.
+    now[0] = "1.1 (bbbb)"
+    for text in (memory.brief("bring me the mug"), memory.prompt_section()):
+        assert "was refused" not in text
+        line = next(ln for ln in text.splitlines() if "contact guard" in ln)
+        assert "software changed since" in line
+        for kept in ("by the rim", "fails on the mug's rim"):
+            line = next(ln for ln in text.splitlines() if kept in ln)
+            assert "software changed" not in line
+    # The operator still sees and deletes all of them.
+    assert len(memory.notes()) == 4
+    # Notes from before notes had a version count as another one's. Without
+    # knowing the version now, none does.
+    old = memory.notes()[0]
+    old.pop("version")
+    assert memory.outdated(old)
+    memory.version = lambda: None
+    assert not memory.outdated(old)

@@ -42,6 +42,12 @@ match its words (:meth:`AgentMemory.brief`).
 (:func:`.workspace.stamp`: the robot's model, gripper and wrist camera, the
 lift's height, and where the base stood on the map). On another setup, or
 with the base somewhere else, it is shown as a hint to verify, not a fact.
+
+**Software versions.** A note also carries the software it was written on
+(:attr:`AgentMemory.version`). What the agent wrote about a tool that failed
+(:func:`about_a_failure`) may be a bug that an update fixed: on another
+version, the notes the tools kept by themselves are left out, and the agent's
+own say that the software changed since.
 """
 
 from __future__ import annotations
@@ -54,6 +60,7 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -104,11 +111,40 @@ _TASK_VERBS = frozenset(
     "now again continue".split()
 )
 
+OUTDATED = (
+    " (the robot's software changed since: this may work now, so try the tool first)"
+)
+
 APPROVED = "SKILL.md"
 DRAFT = "DRAFT.md"
 ROUTINE = "ROUTINE.json"
 DRAFT_ROUTINE = "DRAFT.json"
 RUNS = "runs.jsonl"
+
+
+# What makes a note one about a tool that failed: a tool's name (or what the
+# agent calls one), and a word for failing.
+_TOOLS = re.compile(
+    r"\b(servo_to|pick_item|pick_and_place|place_in|line_up|align|grasp|survey|"
+    r"pick|place|go_to_rest|set_gripper|move_gripper|matcher|matching|"
+    r"contact guard|vision model)\b",
+    re.IGNORECASE,
+)
+_FAILED = re.compile(
+    r"(refused|fail|stopped on|stops on|missed|misses|no match|couldn't|could not|"
+    r"can't|cannot|doesn't work|didn't work|unreliable|only the|wrong|recorded as)",
+    re.IGNORECASE,
+)
+
+
+def about_a_failure(note: dict[str, Any]) -> bool:
+    """Whether ``note`` is the agent's own about a tool that failed."""
+    if note.get("author") == "operator":
+        return False
+    if str(note.get("key") or "").startswith("refused:"):
+        return True
+    text = str(note.get("text", ""))
+    return bool(_TOOLS.search(text) and _FAILED.search(text))
 
 
 class MemoryProblem(ValueError):
@@ -228,6 +264,30 @@ class AgentMemory:
         self.root = Path(root)
         self._clock = clock
         self._lock = threading.Lock()
+        self.version: Callable[[], str | None] = lambda: None
+        """The robot's software version now (``axol serve`` sets it); None:
+        not known, and no note counts as from another one."""
+
+    def _version(self) -> str | None:
+        try:
+            return self.version()
+        except Exception:  # noqa: BLE001 - a note without its version
+            return None
+
+    def outdated(self, note: dict[str, Any]) -> bool:
+        """Whether ``note`` is about a tool's failure on another version."""
+        now = self._version()
+        return now is not None and note.get("version") != now and about_a_failure(note)
+
+    def age(self, note: dict[str, Any]) -> str:
+        """What to add to a note the agent reads: "" or that the software
+        changed since it was written."""
+        return OUTDATED if self.outdated(note) else ""
+
+    def _current(self) -> list[dict[str, Any]]:
+        """The notes to act on: without what the tools kept of failures on
+        another version."""
+        return [n for n in self.notes() if not (n.get("key") and self.outdated(n))]
 
     @property
     def notes_path(self) -> Path:
@@ -304,6 +364,9 @@ class AgentMemory:
                 "author": "operator" if author == "operator" else "agent",
                 "created": _stamp(self._clock()),
             }
+            version = self._version()
+            if version:
+                note["version"] = version
             if setup:
                 note["setup"] = dict(setup)
             if key:
@@ -830,12 +893,12 @@ class AgentMemory:
             return ""
         parts: list[str] = []
         lines: list[str] = []
-        for n in reversed(self.notes()):
+        for n in reversed(self._current()):
             topic, text = _stems(n["topic"]), _stems(n["text"])
             if not (stems & topic or len(stems & text) >= 2):
                 continue
             who = " (from the operator)" if n.get("author") == "operator" else ""
-            flag = "" if who else hint(n.get("setup"), setup)
+            flag = self.age(n) + ("" if who else hint(n.get("setup"), setup))
             lines.append(f"- [{n['topic']}] {n['text']}{who} (note {n['id']}){flag}")
             if len(lines) >= BRIEF_NOTES:
                 break
@@ -884,18 +947,20 @@ class AgentMemory:
         from .workspace import hint  # noqa: PLC0415
 
         parts: list[str] = []
-        notes = self.notes()[-PROMPT_NOTES:]
+        current = self._current()
+        notes = current[-PROMPT_NOTES:]
         lines, size = [], 0
         for n in sorted(notes, key=lambda n: (n["topic"].lower(), n["id"])):
             who = " (from the operator)" if n.get("author") == "operator" else ""
-            flag = "" if who or setup is None else hint(n.get("setup"), setup)
+            flag = self.age(n)
+            flag += "" if who or setup is None else hint(n.get("setup"), setup)
             line = f"- [{n['topic']}] {n['text']}{who} (note {n['id']}){flag}"
             size += len(line)
             if size > PROMPT_NOTE_CHARS:
                 break
             lines.append(line)
         if lines:
-            total = len(self.notes())
+            total = len(current)
             more = (
                 f"\n({total - len(lines)} more: call recall with a topic.)"
                 if total > len(lines)
