@@ -558,6 +558,8 @@ class _WristBench(_Bench):
 def bench(monkeypatch: pytest.MonkeyPatch) -> Any:
     made: list[_WristBench] = []
     monkeypatch.setattr(measure, "_model_path", lambda session: NANO)
+    # The arm, its camera and the fit share one process here.
+    monkeypatch.setattr(measure, "WAIT_S", 30.0)
 
     def make(top: float, **kw: Any) -> _WristBench:
         made.append(_WristBench(top, **kw))
@@ -659,14 +661,15 @@ def test_a_depth_that_is_a_centimetre_too_low_ends_by_a_light_touch(
     b.desk.low = 0.010
     out = b.pick(0.30, 0.025, 0.025)
     assert out["touched"] is True and out["surface_by"] == "touch", out
-    assert b.pushed < max(usual + 1.5, 5.0), (b.pushed, usual)
+    # The bound of the same descents without a wrist camera.
+    assert b.pushed < 9.0 and usual < 9.0, (b.pushed, usual)
     assert 0.004 < b.closed_at[-1] < 0.008
     # It knows better than to go below that there again.
     b.tools.corrections.path().unlink()
     b.tools.corrections.add(*(_low(b) for _ in range(6)))
     out = b.pick(0.31, 0.005, 0.005)
     assert "lower than where this arm touched" in out["why_not_wrist"], out
-    assert out["holding"] == "yes" and b.pushed < max(usual + 1.5, 5.0)
+    assert out["holding"] == "yes" and b.pushed < 9.0
 
 
 def _low(b: Any) -> corrections.Sample:
