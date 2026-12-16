@@ -21,6 +21,7 @@ from almond_axol.lidar.config import pose_matrix
 from almond_axol.nav.geometry import Pose2D, planar_matrix, pose2d
 from almond_axol.nav.localization import OK, WEAK, Fix, Localizer
 from almond_axol.nav.mapping import (
+    map_path,
     OCCUPIED,
     Map,
     MapBuilder,
@@ -473,6 +474,21 @@ class SessionUpkeepTest(_TempHome):
         np.testing.assert_array_equal(session.map.grid.data, saved.grid.data)
         with self.assertRaises(RuntimeError):
             session.undo_map_change()
+
+        # Another session (Find robot starts one) saved the map after this one
+        # had loaded it: this one goes on from that version.
+        newer = Map.load("lab")
+        newer.created += 5.0
+        newer.save(map_path("lab"))
+        ours = SimpleNamespace(map=session.map, added=1, removed=0)
+        session.upkeep.build = lambda: ours
+        session._run_upkeep(session._apply_map_changes)  # noqa: SLF001
+        session.wait_for_upkeep()
+        session.step(lidar.scan(START, t), now=t)
+        self.assertEqual(session.map_version, 3)
+        self.assertAlmostEqual(session.map.created, newer.created, places=3)
+        self.assertIs(session.upkeep.map, session.map)
+        self.assertIsNone(session.map_upkeep_status()["error"])
 
 
 if __name__ == "__main__":

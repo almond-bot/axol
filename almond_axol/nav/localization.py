@@ -275,6 +275,8 @@ class Localizer:
         # Whether the guess to look at first (``t_map_odom``'s pose until the
         # robot is found) is known to be about right.
         self._told = False
+        # A search just fell short (see :meth:`update`).
+        self._missed = False
         # Searches since the robot was last localized, when the next may
         # start, where the last one ran (T_odom_base) and how well it matched.
         self.searches = 0
@@ -661,6 +663,16 @@ class Localizer:
         level[:3, 3] = 0.0
         self.t_map_odom = pose.matrix() @ level @ inverse(current)
 
+    def _start_over(self) -> None:
+        """Track and gather scans afresh, the robot staying where it is
+        thought to be. The recent scans are put together by odometry: when
+        that went wrong, so did every search of them."""
+        here = pose2d(self.t_map_odom @ self.odometry.pose)
+        self.odometry.restart()
+        self._recent.clear()
+        self._searched_from = None
+        self._place(here)
+
     def set_pose(self, pose: Pose2D) -> None:
         """The operator says where the robot is. The next frame checks it
         against the map; it counts once the scan matches there."""
@@ -740,6 +752,7 @@ class Localizer:
                     where,
                     match.rival * 100,
                 )
+                self._missed = True
                 return None
             _logger.info("localized at %s (match %.0f%%)", where, match.score * 100)
         self.t_map_odom = match.pose @ inverse(at)
@@ -804,6 +817,12 @@ class Localizer:
         found = self._take_search(odo)
         if found is not None:
             return found
+        if self._missed:
+            self._missed = False
+            if self.searches >= 2:
+                # The first miss may want only more scans. After that, the way
+                # they were put together may be what is wrong.
+                self._start_over()
         if self.state == INITIALIZING:
             return self._look(odo)
         predicted = self.t_map_odom @ odo.pose
@@ -844,6 +863,7 @@ class Localizer:
                     self.state = LOST
                     self.searches = 0
                     self._search_at = -math.inf
+                    self._start_over()
             if self.state != LOST:
                 self._check(odo, ratio)
         elif self.state == LOST:

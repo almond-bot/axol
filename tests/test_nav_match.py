@@ -8,12 +8,14 @@ offices do. Maps are built from true poses, so the map frame is the world.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from functools import cache
 
 import numpy as np
 import pytest
 
 from almond_axol.lidar.config import pose_matrix
+from almond_axol.lidar.stream import LidarFrame
 from almond_axol.nav.geometry import Pose2D, planar_matrix, transform_points
 from almond_axol.nav.localization import (
     INITIALIZING,
@@ -30,6 +32,7 @@ from almond_axol.nav.localization import (
     load_last_pose,
 )
 from almond_axol.nav.mapping import Map, MapBuilder, MapConfig
+from almond_axol.nav.odometry import LidarOdometry, OdometryConfig
 from almond_axol.nav.session import (
     IDLE,
     LOCALIZING,
@@ -313,3 +316,81 @@ def test_a_drive_stops_when_the_robot_was_somewhere_else() -> None:
     st = session.status()
     assert st.state == STOPPED and not session.navigating
     assert "another place on the map" in st.message
+
+
+def _slice(frame: LidarFrame, middle: float, half: float = 25.0) -> LidarFrame:
+    """The part of ``frame`` toward ``middle`` (deg): what is left of a scan
+    when the computer was too busy to read most of its packets."""
+    turn = np.degrees(np.arctan2(frame.xyz[:, 1], frame.xyz[:, 0]))
+    keep = np.abs((turn - middle + 180) % 360 - 180) < half
+    return replace(
+        frame,
+        xyz=frame.xyz[keep],
+        reflectivity=frame.reflectivity[keep],
+        tag=frame.tag[keep],
+        times=frame.times[keep],
+    )
+
+
+def test_slices_of_scans_do_not_make_a_robot_standing_still_drive_off() -> None:
+    lidar = SimLidar(room(), MOUNT, points_per_frame=8000, seed=1)
+    odometry = LidarOdometry(MOUNT)
+    # With every scan believed, this seed ends 6 m away.
+    rng = np.random.default_rng(1)
+    t = 0.0
+    for _ in range(30):
+        t += 0.1
+        odometry.update(lidar.scan(HERE, t))
+    for _ in range(40):
+        t += 0.5
+        part = _slice(lidar.scan(HERE, t), rng.uniform(-180, 180))
+        assert not odometry.update(part).converged
+        assert np.linalg.norm(odometry.pose[:2, 3]) < 0.02
+    assert odometry.update(lidar.scan(HERE, t + 0.1)).converged
+    assert np.linalg.norm(odometry.pose[:2, 3]) < 0.02
+
+
+def test_a_scan_further_away_than_the_robot_can_go_is_not_believed() -> None:
+    lidar = SimLidar(room(), MOUNT, points_per_frame=6000, seed=1)
+    odometry = LidarOdometry(MOUNT, OdometryConfig(lost_frames=3))
+    for k in range(10):
+        odometry.update(lidar.scan(HERE, k * 0.1))
+    here = odometry.pose.copy()
+    here[0, 3] += 2.0  # as after a wrong registration
+    odometry.pose = here
+    # The scans still fit the local map where the robot is, 2 m back.
+    for k in range(10, 13):
+        assert not odometry.update(lidar.scan(HERE, k * 0.1)).converged
+    # So it starts over from where it thinks it is, and tracks again.
+    for k in range(13, 16):
+        assert odometry.update(lidar.scan(HERE, k * 0.1)).converged
+    assert np.linalg.norm(odometry.pose[:2, 3] - here[:2, 3]) < 0.05
+
+
+def test_the_search_recovers_from_odometry_that_ran_away(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recorded on a robot: the match fell from 93% to 14% with the robot
+    standing still, and no search found it until the operator pressed Find
+    robot, which starts the odometry over."""
+    loc = localizer()
+    assert run(loc, room(), HERE, 0.0, 15)[-1].localized
+    update, restart = loc.odometry.update, loc.odometry.restart
+    off = {"by": 0.12}
+
+    def runaway(*args: object, **kw: object) -> object:
+        result = update(*args, **kw)
+        # Sideways and round: the stacked scans are a smear.
+        result.pose = result.pose @ planar_matrix(0.0, off["by"], off["by"] / 4)
+        off["by"] += 0.12 if off["by"] else 0.0
+        return result
+
+    def fresh() -> None:
+        off["by"] = 0.0
+        restart()
+
+    monkeypatch.setattr(loc.odometry, "update", runaway)
+    monkeypatch.setattr(loc.odometry, "restart", fresh)
+    fixes = run(loc, room(), HERE, 1.5, 120)
+    assert any(f.state == LOST for f in fixes)
+    assert fixes[-1].localized and close(fixes[-1].pose2d, HERE)

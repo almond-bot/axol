@@ -110,6 +110,10 @@ _HISTORY_MAX = 100
 _EVIDENCE_VERSION = 1
 
 
+class MapChanged(RuntimeError):
+    """The map on disk isn't the version that was loaded any more."""
+
+
 @dataclass
 class UpkeepConfig:
     """Tuning for :class:`MapUpkeep` (see the module docs).
@@ -914,7 +918,7 @@ class MapUpkeep:
         """Save ``result`` over the map, keeping the old version, and start
         comparing against it. Returns the backup's id (None without a store).
 
-        Refuses (``RuntimeError``) when the map on disk changed since it was
+        Refuses (:class:`MapChanged`) when the map on disk changed since it was
         loaded (someone saved an update meanwhile).
         """
         now = self.clock() if now is None else now
@@ -923,9 +927,7 @@ class MapUpkeep:
             name = self.map.name
             on_disk = _created(name)
             if on_disk is not None and abs(on_disk - self.map.created) > 1e-3:
-                raise RuntimeError(
-                    f"The map {name} changed on disk since it was loaded."
-                )
+                raise MapChanged(f"The map {name} changed on disk since it was loaded.")
             backup = backup_map(name, self.config.versions)
             result.map.save(map_path(name))
             _restore_owner(map_path(name))

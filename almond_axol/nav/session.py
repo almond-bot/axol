@@ -1037,6 +1037,8 @@ class NavSession:
     def _apply_map_changes(self, switch: bool = True) -> dict | None:
         """Build, save and (with ``switch``) switch to the updated map. Runs
         off the localizer's thread. Returns what changed, or None."""
+        from .upkeep import MapChanged
+
         up = self.upkeep
         assert up is not None
         try:
@@ -1044,7 +1046,20 @@ class NavSession:
             if result is None:
                 return None
             prepared = self._prepare(result.map) if switch else None
-            up.commit(result)
+            try:
+                up.commit(result)
+            except MapChanged:
+                # The session before this one saved its last update after this
+                # one had loaded the map. Go on from that version: what was
+                # seen since is found again.
+                if switch:
+                    newer = Map.load(self.map.name)
+                    prepared = self._prepare(newer)
+                    up.use_map(newer)
+                    with self._lock:
+                        self._map_swap = prepared
+                _logger.info("map upkeep: %s was updated meanwhile", self.map.name)
+                return None
         except Exception as exc:  # noqa: BLE001 - reported, navigation goes on
             _logger.exception("map upkeep: updating the map failed")
             self._upkeep_error = f"The map wasn't updated: {exc}"

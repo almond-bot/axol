@@ -13,6 +13,12 @@ Each frame is:
    that same constant-velocity prediction;
 4. inserted into the local map.
 
+A scan of only a slice of the room, or one that registers further away than
+the robot can have gone, is not believed: the estimate coasts to a stop and
+the local map stays clean. One wrong pose would otherwise put its scan in the
+map and give the next prediction its speed, and a robot standing still
+"drives" off for good.
+
 The odometry frame starts at the base's first pose with +z against gravity
 (from the lidar accelerometer when available), so the floor is the z=0
 plane when the mount is right.
@@ -20,13 +26,24 @@ plane when the mount is right.
 
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from ..lidar.stream import ImuSample, LidarFrame
-from .geometry import interpolate_motion, inverse, rotation_between, transform_points
+from .geometry import (
+    interpolate_motion,
+    inverse,
+    planar_matrix,
+    pose2d,
+    rotation_between,
+    transform_points,
+)
+
+_logger = logging.getLogger(__name__)
 
 
 def _gicp():
@@ -38,6 +55,15 @@ def _gicp():
             "pip install small-gicp==1.0.1"
         ) from None
     return small_gicp
+
+
+# Directions around the robot a scan is sorted into, and the points that make
+# one of them seen.
+_SECTORS = 36
+_SECTOR_POINTS = 3
+# What two scans in a row may differ by beside the robot's own motion.
+_STEP_M = 0.15
+_STEP_RAD = 0.10
 
 
 @dataclass
@@ -53,6 +79,15 @@ class OdometryConfig:
         self_box:    ``(x0, x1, y0, y1, z0, z1)`` in the base frame. Points
                      inside are the robot (Jelly, Axol, the mast) and are dropped.
         min_points:  Fewest points a scan needs to be registered.
+        min_around:  Share of the directions around the robot a scan must show
+                     to be registered. A computer too busy to read every packet
+                     gives scans of a slice of the room, which fit almost
+                     anywhere along it.
+        max_speed:   Fastest the robot moves (m/s), with room to spare. A scan
+                     that registers further away than that is not believed.
+        max_turn:    The same for turning (rad/s).
+        lost_frames: Scans in a row not believed before the local map is taken
+                     to be wrong and started over.
         deskew:      Correct each frame for the motion during its 0.1 s sweep.
     """
 
@@ -74,6 +109,10 @@ class OdometryConfig:
         2.20,
     )
     min_points: int = 300
+    min_around: float = 0.3
+    max_speed: float = 3.0
+    max_turn: float = 4.0
+    lost_frames: int = 10
     deskew: bool = True
 
 
@@ -145,6 +184,44 @@ class LidarOdometry:
         self.last_stamp: float | None = None
         self.frames = 0
         self._leveled = initial is not None
+        self._doubted = 0
+
+    def restart(self) -> None:
+        """Forget the local map and the speed, and go on from here: the pose
+        stays where it is, level again from the IMU. For an estimate that
+        went wrong, whose map has the mistake in it."""
+        here = self.pose
+        last = self.last_stamp
+        self.reset(planar_matrix(here[0, 3], here[1, 3], pose2d(here).yaw))
+        self.pose[2, 3] = here[2, 3]
+        self.last_stamp = last
+        self._leveled = False
+
+    def _around(self, pts: np.ndarray) -> float:
+        """The share of the directions around the robot ``pts`` are in."""
+        turn = np.arctan2(pts[:, 1], pts[:, 0])
+        sector = ((turn + math.pi) / (2 * math.pi) * _SECTORS).astype(int) % _SECTORS
+        seen = np.bincount(sector, minlength=_SECTORS) >= _SECTOR_POINTS
+        return float(seen.mean())
+
+    def _possible(self, pose: np.ndarray, dt: float) -> bool:
+        """Whether the robot can have gone from the last pose to ``pose``."""
+        step = inverse(self.pose) @ pose
+        turn = Rotation.from_matrix(step[:3, :3]).magnitude()
+        cfg = self.config
+        return (
+            float(np.linalg.norm(step[:3, 3])) <= _STEP_M + cfg.max_speed * dt
+            and turn <= _STEP_RAD + cfg.max_turn * dt
+        )
+
+    def _coast(self, stamp: float, delta: np.ndarray) -> None:
+        """Go on as predicted for a scan that says nothing, slower each time:
+        an estimate nothing corrects must not run away."""
+        self.pose = self.pose @ delta
+        rots, trans = interpolate_motion(self.velocity, np.array([0.5]))
+        self.velocity = np.eye(4)
+        self.velocity[:3, :3], self.velocity[:3, 3] = rots[0], trans[0]
+        self.last_stamp = stamp
 
     # -- helpers -------------------------------------------------------
 
@@ -165,7 +242,7 @@ class LidarOdometry:
         if abs(np.linalg.norm(accel) - 9.81) > 1.5:
             return  # moving or bad data: try again next frame
         r = gravity_alignment(self.t_base_lidar[:3, :3] @ accel)
-        self.pose[:3, :3] = r @ self.pose[:3, :3]
+        self.pose[:3, :3] = self.pose[:3, :3] @ r
         self._leveled = True
 
     def predict(
@@ -220,10 +297,9 @@ class LidarOdometry:
         self._level(imu)
         delta = self.predict(stamp, imu, prior)
         pts = self.preprocess(frame, delta if self.frames else np.eye(4))
-        if len(pts) < cfg.min_points:
-            # Too little to register (lidar blocked?): coast on the prediction.
-            self.pose = self.pose @ delta
-            self.last_stamp = stamp
+        if len(pts) < cfg.min_points or self._around(pts) < cfg.min_around:
+            # Too little to register (lidar blocked, packets lost).
+            self._coast(stamp, delta)
             return OdometryResult(
                 stamp, self.pose.copy(), pts.astype(np.float32), 0.0, False
             )
@@ -249,6 +325,22 @@ class LidarOdometry:
             inlier_ratio = res.num_inliers / max(cloud.size(), 1)
             converged = bool(res.converged)
             pose = res.T_target_source if inlier_ratio > 0.2 else guess
+            dt = 0.0 if self.last_stamp is None else max(stamp - self.last_stamp, 0.0)
+            if inlier_ratio <= 0.2 or not self._possible(pose, dt):
+                # Not in the local map: this scan would only spoil it.
+                self._coast(stamp, delta)
+                self._doubted += 1
+                if self._doubted >= cfg.lost_frames:
+                    _logger.warning("lidar odometry lost its place, starting over")
+                    self.restart()
+                return OdometryResult(
+                    stamp,
+                    self.pose.copy(),
+                    pts.astype(np.float32),
+                    inlier_ratio,
+                    False,
+                )
+            self._doubted = 0
         if self.last_stamp is not None and self.frames:
             dt = stamp - self.last_stamp
             if dt > 1e-3:
