@@ -31,14 +31,16 @@ link inertials underneath.
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import numbers
 import re
+import threading
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, TypeVar
 
 import mujoco
 import numpy as np
@@ -65,6 +67,8 @@ __all__ = [
     "payload_sides",
     "validate_payload",
 ]
+
+_F = TypeVar("_F", bound=Callable[..., Any])
 
 PayloadSide = Literal["left", "right", "both"]
 
@@ -241,6 +245,17 @@ def _build_model(config: AxolConfig) -> mujoco.MjModel:
     return model
 
 
+def _locked(method: _F) -> _F:
+    """Run ``method`` holding the compensator's lock (see ``__init__``)."""
+
+    @functools.wraps(method)
+    def run(self: GravityCompensator, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return run  # type: ignore[return-value]
+
+
 class GravityCompensator:
     """Compute per-joint gravity torques for both Axol arms via MuJoCo.
 
@@ -256,6 +271,10 @@ class GravityCompensator:
     """
 
     def __init__(self, config: AxolConfig | None = None) -> None:
+        # One MjData, shared by every caller: the control loop, contact
+        # sensing and the agent's force readings run on different threads,
+        # and MuJoCo crashes the process when two passes overlap on it.
+        self._lock = threading.RLock()
         self._model = _build_model(config if config is not None else AxolConfig())
         self._data = mujoco.MjData(self._model)
         # Payload bookkeeping, per arm (keyed by is_left): the wrist_3 body
@@ -307,6 +326,7 @@ class GravityCompensator:
         self._jacp = np.zeros((3, self._model.nv))
         self._jacr = np.zeros((3, self._model.nv))
 
+    @_locked
     def mount_jacobian(
         self, arm_q: np.ndarray, *, is_left: bool
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -347,6 +367,7 @@ class GravityCompensator:
         jac = np.vstack((self._jacp[:, dof_idx], self._jacr[:, dof_idx]))
         return position.copy(), rotation, jac
 
+    @_locked
     def set_payload(
         self, mass: float, com: Sequence[float] = (0.0, 0.0, 0.0), *, is_left: bool
     ) -> None:
@@ -404,6 +425,7 @@ class GravityCompensator:
             dof_idx.append(int(self._model.jnt_dofadr[jid]))
         return qpos_idx, dof_idx
 
+    @_locked
     def gravity(
         self,
         left_q: np.ndarray | None = None,
@@ -467,6 +489,7 @@ class GravityCompensator:
         assert right is not None
         return right
 
+    @_locked
     def gravity_and_inertia_arm(
         self, arm_q: np.ndarray, *, is_left: bool
     ) -> tuple[np.ndarray, np.ndarray]:
