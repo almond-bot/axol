@@ -926,7 +926,10 @@ class JogSessionTest(unittest.TestCase):
         plan = self.session.plan("left", [0.3, 0.2, 0.1], QUAT)
         before = self.session.state()["arms"]["left"][0]
         self.session.execute(plan["id"])
-        time.sleep(0.1)
+        # A move starts gently: wait until it has gone somewhere.
+        self.assertTrue(
+            _wait(lambda: self.session.state()["arms"]["left"][0] > before + 1e-4)
+        )
         self.assertTrue(self.session.cancel())
         self.assertTrue(
             _wait(lambda: self.session.state()["lastExecution"] is not None)

@@ -2,7 +2,7 @@
 
 ``axol calibration.cameras`` measures, per robot, where the head camera sits
 in ``root``, where each wrist camera sits in its arm's last link
-(``<side>_w2``), and a zero offset for five joints of each arm (see
+(``<side>_w2``), and a zero offset for six joints of each arm (see
 :mod:`almond_axol.camera_calibration`). This module turns that file into one
 URDF that every live consumer loads: the 3D scene, the robot mask, the arm
 planner, the IK workers, the agent and the Teleop page's robot drawing. MCAP
