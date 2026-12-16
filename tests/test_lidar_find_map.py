@@ -126,20 +126,18 @@ def test_live_map_keeps_scans_for_a_match_and_a_saved_map_takes_a_guess() -> Non
     guesses: list[object] = []
 
     class _Loc:
-        config = SimpleNamespace(init_frames=1)
-        scans = 0
-
         def __init__(self, nav_map, mount) -> None:  # noqa: ANN001
             self.last = None
             self.state = "initializing"
 
-        def initialize(self, frame, imu=None, guess=None):  # noqa: ANN001, ANN201
+        def look(self, guess=None, *, told=False) -> None:  # noqa: ANN001
+            assert told
             guesses.append(guess)
+
+        def update(self, frame, imu=None):  # noqa: ANN001, ANN201
             self.state = "ok"
             self.last = SimpleNamespace(pose=np.eye(4), state="ok", match_ratio=0.9)
             return self.last
-
-        update = initialize
 
     cloud = np.zeros((3, 3), np.float32)
     saved = LiveMap(
@@ -151,8 +149,8 @@ def test_live_map_keeps_scans_for_a_match_and_a_saved_map_takes_a_guess() -> Non
     )
     saved.update(lidar.scan(ORIGIN, 2.0))
     saved.update(lidar.scan(ORIGIN, 2.1))
-    # The guess is for the first search only; a saved map has no scans to match.
-    assert guesses[0] == Pose2D(1.0, 2.0, 0.5) and guesses[1] is None
+    # The guess starts the search once; a saved map has no scans to match.
+    assert guesses == [Pose2D(1.0, 2.0, 0.5)]
     assert saved.match_scans() is None
 
 
@@ -163,6 +161,7 @@ class _Live:
     updating = False
     can_save = False
     nav = None
+    distance = 0.0
 
     def __init__(self, source=None, update=False, guess=None) -> None:  # noqa: ANN001
         self.source, self.updating, self.guess = source, update, guess
@@ -268,7 +267,7 @@ def test_hub_looks_again_after_a_search_that_found_nothing(
 ) -> None:
     """One second of scans just short of a match (someone by the robot) must
     not leave the operator to choose the map by hand."""
-    found = MapMatch("office", planar_matrix(2.0, 1.0, 0.0), 0.74)
+    found = MapMatch("office", planar_matrix(2.0, 1.0, 0.0), 0.84)
     hub, made, _ = _hub(monkeypatch, found)
     hub.test_answers.append(None)  # type: ignore[attr-defined]
     live = made[-1]
@@ -285,7 +284,7 @@ def test_hub_looks_again_after_a_search_that_found_nothing(
     assert len(hub.test_searches) == 2  # type: ignore[attr-defined]
 
 
-def test_hub_stops_looking_after_its_last_search_and_says_how_close_it_came(
+def test_hub_keeps_looking_while_the_robot_stays_and_says_how_close_it_came(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     hub, made, _ = _hub(monkeypatch, None)
@@ -298,23 +297,52 @@ def test_hub_stops_looking_after_its_last_search_and_says_how_close_it_came(
             _search(hub, live)
             waits.append(hub._match_after - time.monotonic())
             hub._match_after = 0.0
-    # Each wait is twice the one before.
-    assert all(1.8 < b / a < 2.2 for a, b in zip(waits, waits[1:]))
+    # Each wait is twice the one before, up to the longest.
+    assert all(1.8 < b / a < 2.2 for a, b in zip(waits[:3], waits[1:4]))
+    assert max(waits) <= lidar_link.MATCH_WAIT_MAX_S
     said = [r.getMessage() for r in caplog.records if "No saved map" in r.message]
     assert said == [
         "No saved map matched the lidar scans. The closest was office at 64%, "
-        "and a match needs 70%. Choose the map on the Teleop page."
+        "and a match needs 80%. Choose the map on the Teleop page."
     ]
-    # No more searches on this live map, however long it runs.
+    # The robot hasn't gone anywhere: it goes on, and says so only once.
+    _search(hub, live)
+    assert hub._match_after - time.monotonic() <= lidar_link.MATCH_WAIT_MAX_S
+    hub._match_after = 0.0
+    tries = lidar_link.MATCH_TRIES + 1
+    assert len(hub.test_searches) == tries  # type: ignore[attr-defined]
+    # Driven away, it is making a map of its own: no more searches.
+    live.distance = lidar_link.MATCH_STAY_M + 0.1
     hub._find_map(live)
     time.sleep(0.05)
-    assert len(hub.test_searches) == lidar_link.MATCH_TRIES  # type: ignore[attr-defined]
+    assert len(hub.test_searches) == tries  # type: ignore[attr-defined]
     assert hub._map_source is None and not hub._map_rebuild
     # A map started over is searched again.
     hub._auto_match = True
     hub._rebuild_map()
     _search(hub, made[-1])
-    assert len(hub.test_searches) == lidar_link.MATCH_TRIES + 1  # type: ignore[attr-defined]
+    assert len(hub.test_searches) == tries + 1  # type: ignore[attr-defined]
+
+
+def test_hub_starts_with_the_maps_the_last_search_had_no_time_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from almond_axol.nav import localization
+
+    hub, made, _ = _hub(monkeypatch, None)
+    asked: list[list[str]] = []
+
+    def slow(points, level, mount, names, scores=None, **_: object) -> None:  # noqa: ANN001
+        asked.append(list(names))
+        hub.test_searches.append(0.0)  # type: ignore[attr-defined]
+        scores[names[0]] = 0.3  # the time is up after one map
+
+    monkeypatch.setattr(localization, "find_map", slow)
+    monkeypatch.setattr(localization, "maps_by_use", lambda: ["a", "b", "c"])
+    for _ in range(4):
+        _search(hub, made[-1])
+        hub._match_after = 0.0
+    assert [names[0] for names in asked] == ["a", "b", "c", "a"]
 
 
 def test_a_search_that_fails_is_not_started_again_on_the_next_frame(

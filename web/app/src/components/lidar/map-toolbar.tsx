@@ -72,7 +72,10 @@ export function MapToolbar({
   // The map in use can't be deleted.
   const deletable = savedMaps.filter((name) => name !== source)
   const target = deletable.includes(toDelete) ? toDelete : (deletable[0] ?? "")
-  const found = mapStatus?.found && mapStatus.found.name === source ? mapStatus.found : null
+  // Named only while the robot is on the map, not while it is still looking.
+  const onMap = mapStatus?.state === "ok" || mapStatus?.state === "weak"
+  const found =
+    onMap && mapStatus?.found && mapStatus.found.name === source ? mapStatus.found : null
 
   const deleteMap = async () => {
     if (!target) return
@@ -130,7 +133,7 @@ export function MapToolbar({
                   updating
                     ? "Drop the changes and find the robot on the map again"
                     : source
-                      ? "Search for the robot on the map again"
+                      ? "Start the search for the robot over now"
                       : "Clear the map and start again from here"
                 }
               >

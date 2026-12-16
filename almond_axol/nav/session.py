@@ -53,7 +53,15 @@ import numpy as np
 from ..lidar.stream import ImuSample, LidarFrame
 from .controller import DriveCommand, DriveConfig, PathFollower
 from .geometry import Pose2D, transform_points
-from .localization import LOST, OK, Fix, Localizer, LocalizerConfig, save_last_pose
+from .localization import (
+    LOST,
+    MATCH_RATIO,
+    OK,
+    Fix,
+    Localizer,
+    LocalizerConfig,
+    save_last_pose,
+)
 from .mapping import Map
 from .obstacles import ObstacleLayer, ObstacleLayerConfig
 from .odometry import OdometryConfig
@@ -90,6 +98,12 @@ ARRIVED = "arrived"
 FAILED = "failed"
 STOPPED = "stopped"
 NOT_LOCALIZED = "not localized"
+
+LOOKING = "Finding the robot on the map..."
+STILL_LOOKING = (
+    "Still looking for the robot on the map. Give the lidar a clear view, or "
+    "drive to another spot on the map."
+)
 
 
 class Drive(Protocol):
@@ -287,7 +301,7 @@ class NavSession:
 
         self._lock = threading.RLock()
         self.state = LOCALIZING
-        self.message = "Finding the robot on the map..."
+        self.message = LOOKING
         # The route, and the index of the stop it is going to.
         self._route: list[_Goal] = []
         self._stop = 0
@@ -423,7 +437,7 @@ class NavSession:
         """
         if pose is None:
             fix = self.fix
-            if fix is None or fix.state == LOST:
+            if fix is None or not fix.localized:
                 raise RuntimeError(
                     "The robot isn't on the map, so there's no position to save."
                 )
@@ -497,14 +511,14 @@ class NavSession:
         with self._lock:
             if origin is None:
                 fix = self.fix
-                if fix is None or fix.state == LOST or self.state == LOCALIZING:
+                if fix is None or not fix.localized:
                     return Preview(
                         False,
                         [],
                         0.0,
                         None,
-                        "The robot isn't on the map yet. Press Find robot or "
-                        "Set position.",
+                        "The robot isn't on the map yet. It keeps looking by "
+                        "itself. Wait until it is found.",
                     )
                 origin = fix.pose2d
             a, b = (origin.x, origin.y), (goal.pose.x, goal.pose.y)
@@ -623,32 +637,50 @@ class NavSession:
         now = time.monotonic() if now is None else now
         with self._lock:
             pending, self._pending_pose = self._pending_pose, None
-        if self.state == LOCALIZING or self.fix is None:
-            if self.localizer.scans + 1 < self.localizer.config.init_frames:
-                # Gather about a second of scans before searching the map.
-                self.localizer.observe(frame, imu)
-                return None
-            fix = self.localizer.initialize(frame, imu, pending or self.initial_pose)
-            with self._lock:
-                self.fix = fix
-                if fix.state != OK:
-                    self.state = NOT_LOCALIZED
-                    self.message = (
-                        "Can't find the robot on the map. Set its pose, or drive it "
-                        "to where mapping started."
-                    )
-                else:
-                    self.state = IDLE
-                    self.message = "Ready."
-            return None
         if pending is not None:
             self._apply_pose(pending)
+        elif self.fix is None and self.initial_pose is not None:
+            self.localizer.look(self.initial_pose, told=True)
+            self.initial_pose = None
         return self.follow(self.localizer.update(frame, imu), now)
 
     def _apply_pose(self, pose: Pose2D) -> None:
         self.localizer.set_pose(pose)
         with self._lock:
             self.message = "Position set. Checking it against the map..."
+
+    def _not_localized(self, fix: Fix, now: float) -> None:
+        """Hold still while the localizer looks for the robot."""
+        with self._lock:
+            self.fix = fix
+            self.last_points = None
+            if self._goal is not None or self.state == DRIVING:
+                self._set_command(0.0, 0.0, 0.0, now)
+            if self.config.stop_when_lost:
+                self._drop_route()
+            if fix.state == LOST:
+                self.state = NOT_LOCALIZED
+                self.message = (
+                    "Lost on the map. Stopped. Looking for the robot again. Give "
+                    "the lidar a clear view."
+                )
+            else:
+                searched = self.localizer.searches > 0
+                self.state = NOT_LOCALIZED if searched else LOCALIZING
+                self.message = STILL_LOOKING if searched else LOOKING
+
+    def _found_elsewhere(self, now: float) -> None:
+        """The robot was driving from the wrong place on the map: stop."""
+        with self._lock:
+            if self._goal is None and self.state != DRIVING:
+                return
+            self._drop_route()
+            self._set_command(0.0, 0.0, 0.0, now)
+            self.state = STOPPED
+            self.message = (
+                "Stopped: the robot was in another place on the map than it "
+                "thought. Choose where to go again."
+            )
 
     def follow(self, fix: Fix, now: float | None = None) -> DriveCommand | None:
         """Plan and steer from one fix. Returns the command it set, if driving.
@@ -665,6 +697,11 @@ class NavSession:
             self._apply_pose(pending)
         if self._map_swap is not None:
             self._take_map_swap()
+        if not fix.localized:
+            self._not_localized(fix, now)
+            return None
+        if fix.moved:
+            self._found_elsewhere(now)
         pose = fix.pose2d
         points_base = fix.odometry.points.astype(np.float64)
         points_map = transform_points(fix.pose, points_base)
@@ -687,23 +724,17 @@ class NavSession:
             self._keep_map(fix, heights, lidar_height, now)
         with self._lock:
             if self.state == LOCALIZING:
-                self.state = IDLE if fix.state == OK else NOT_LOCALIZED
-                self.message = "Ready." if fix.state == OK else self.message
+                self.state = DRIVING if self._goal else IDLE
+                self.message = "Ready."
             self.fix = fix
             self.last_points = points_map.astype(np.float32)
-            if now - self._saved_pose_at > 2.0 and fix.state == OK and self.map.name:
+            if (
+                now - self._saved_pose_at > 2.0
+                and fix.match_ratio >= MATCH_RATIO
+                and self.map.name
+            ):
                 save_last_pose(self.map.name, pose)
                 self._saved_pose_at = now
-            if fix.state == LOST:
-                if self._goal is not None or self.state == DRIVING:
-                    self._set_command(0.0, 0.0, 0.0, now)
-                if self.config.stop_when_lost:
-                    self._drop_route()
-                self.state = NOT_LOCALIZED
-                self.message = (
-                    "Lost on the map. Stopped. Set the robot's pose to continue."
-                )
-                return None
             if self.state == NOT_LOCALIZED:
                 if fix.state != OK:
                     # Wait for a clear match before driving again.
@@ -711,6 +742,8 @@ class NavSession:
                         self._set_command(0.0, 0.0, 0.0, now)
                     return None
                 self.state = DRIVING if self._goal else IDLE
+                # It may not be where the path was planned from.
+                self._follower = None
                 self.message = "Localized." if not self._goal else self.message
             known = self.walls.near_wall(points_map, self.config.safety.known_tolerance)
             if fix.state == OK and self.config.clear_stale:
@@ -1187,7 +1220,10 @@ class NavSession:
             return NavStatus(
                 state=self.state,
                 message=self.message,
-                pose=fix.pose2d if fix else None,
+                # Before the robot is first found, its pose is only a guess.
+                pose=fix.pose2d
+                if fix and (fix.localized or fix.state == LOST)
+                else None,
                 localization=fix.state if fix else LOCALIZING,
                 match_ratio=fix.match_ratio if fix else 0.0,
                 goal=self._goal.name if self._goal else None,

@@ -38,7 +38,7 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
 
 
 def _here(map_name: str, sim: bool):  # noqa: ANN202
-    from ...nav.localization import LOST, Localizer
+    from ...nav.localization import Localizer
     from ...nav.mapping import Map
 
     nav_map = Map.load(map_name)
@@ -61,8 +61,11 @@ def _here(map_name: str, sim: bool):  # noqa: ANN202
                 )
             imu = stream.imu_recent(200)
     fix = Localizer(nav_map, t_base_lidar).initialize(frame, imu)
-    if fix.state == LOST:
-        raise SystemExit("Can't find the robot on the map from here.")
+    if not fix.localized:
+        raise SystemExit(
+            "Can't find the robot on the map from here. Give the lidar a clear "
+            "view, or drive to another spot on the map, then run this again."
+        )
     return fix.pose2d
 
 

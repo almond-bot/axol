@@ -86,7 +86,7 @@ from ..utils.state_files import (
     secure_unlink,
 )
 from .geometry import inverse, pose2d, transform_points
-from .localization import OK, Fix
+from .localization import MATCH_RATIO, OK, Fix
 from .mapping import (
     BY_ROBOT,
     OCCUPIED,
@@ -155,7 +155,7 @@ class UpkeepConfig:
     """
 
     cell: float = 0.10
-    min_match: float = 0.70
+    min_match: float = MATCH_RATIO
     max_residual: float = 0.05
     max_residual_yaw: float = 1.5
     max_turn_rate: float = 20.0

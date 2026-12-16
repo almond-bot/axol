@@ -243,22 +243,16 @@ def test_autopilot_relays_commands_and_only_cancels_a_drive() -> None:
 
 
 class _FakeLocalizer:
-    config = SimpleNamespace(init_frames=1)
-    scans = 0
-
     def __init__(self, nav_map: Any, t_base_lidar: Any) -> None:
         self.last = None
         self.state = "initializing"
 
-    def initialize(self, frame: Any, imu: Any = None, guess: Any = None) -> Any:
+    def update(self, frame: Any, imu: Any = None) -> Any:
         self.last = SimpleNamespace(
             pose=planar_matrix(1.0, 0.0, 0.0), state="ok", match_ratio=0.9
         )
         self.state = "ok"
         return self.last
-
-    def update(self, frame: Any, imu: Any = None) -> Any:
-        return self.initialize(frame)
 
 
 def test_saved_map_hands_each_fix_to_navigation() -> None:

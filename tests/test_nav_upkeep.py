@@ -341,7 +341,12 @@ class NoChangeTest(_TempHome):
         spot = Pose2D(1.6, 3.4, -0.6)
         for k in range(120):
             scan = lidar.scan(spot, k * 0.1)
-            fix = loc.initialize(scan) if k == 0 else loc.update(scan)
+            # The office looks alike turned around, so it says which way.
+            fix = (
+                loc.initialize(scan, guess=world_to_map(spot))
+                if k == 0
+                else loc.update(scan)
+            )
             # Seen in bursts of a minute, two minutes apart.
             clock.t = 1_000_000.0 + (k // 20) * 180.0 + (k % 20) * 3.0
             up.offer(fix)

@@ -98,32 +98,27 @@ def test_live_map_saves_a_map_nav_run_can_load(
 
 
 class _FakeLocalizer:
-    """Lost after the first fix, found again by the next search."""
+    """Looks, finds the robot, loses it and finds it again."""
 
-    config = SimpleNamespace(init_frames=1)
-    scans = 0
+    states = ["initializing", "ok", "lost", "ok"]
 
     def __init__(self, nav_map, t_base_lidar) -> None:  # noqa: ANN001
-        self.last = None
-        self.state = "initializing"
-        self.searches = 0
-
-    def _fix(self, state: str, x: float):  # noqa: ANN202
-        self.state = state
-        self.last = SimpleNamespace(
-            pose=planar_matrix(x, 0, 0), state=state, match_ratio=0.9
-        )
-        return self.last
-
-    def initialize(self, frame, imu=None, guess=None):  # noqa: ANN001, ANN201
-        self.searches += 1
-        return self._fix("ok", 1.0)
+        self.k = -1
+        self.stopped = False
 
     def update(self, frame, imu=None):  # noqa: ANN001, ANN201
-        return self._fix("lost", self.last.pose[0, 3] + 0.05)
+        self.k += 1
+        return SimpleNamespace(
+            pose=planar_matrix(0.3 * self.k, 0, 0),
+            state=self.states[self.k],
+            match_ratio=0.4 if self.states[self.k] != "ok" else 0.9,
+        )
+
+    def stop(self) -> None:
+        self.stopped = True
 
 
-def test_saved_map_draws_the_map_and_searches_again_when_lost() -> None:
+def test_saved_map_says_whether_the_robot_is_found_on_it() -> None:
     cloud = np.array([[0, 0, 0], [0, 0, 0.01], [1, 2, 1]], np.float32)
     live = LiveMap(
         MOUNT,
@@ -134,12 +129,17 @@ def test_saved_map_draws_the_map_and_searches_again_when_lost() -> None:
     assert live.size == 2
     z = np.zeros(1, np.uint8)
     frame = LidarFrame(0.0, 0, np.zeros((1, 3), np.float32), z, z, z, 0.1, 0)
-    live.update(frame)
-    assert live.state == "ok"
-    for _ in range(60):
+    trail = []
+    for state in _FakeLocalizer.states:
         live.update(frame)
-    assert live.state in ("ok", "lost")
-    assert live._localizer.searches == 2
+        assert live.state == state
+        # Only a found robot's pose is used: by the 3D scene, and the trail.
+        assert live.pose_good == (state == "ok")
+        trail.append(len(live.trail))
+    assert trail == [0, 1, 1, 2]
+    # A localizer still searching is told to give up with the map.
+    live.close()
+    assert live._localizer.stopped
     # The saved map doesn't grow.
     assert live.size == 2
 
@@ -147,20 +147,16 @@ def test_saved_map_draws_the_map_and_searches_again_when_lost() -> None:
 class _FoundAt:
     """A localizer that finds the robot where the test says it is."""
 
-    config = SimpleNamespace(init_frames=1)
-    scans = 0
     pose = np.eye(4)
 
     def __init__(self, nav_map, t_base_lidar) -> None:  # noqa: ANN001
         self.last = None
         self.state = "initializing"
 
-    def initialize(self, frame, imu=None, guess=None):  # noqa: ANN001, ANN201
+    def update(self, frame, imu=None):  # noqa: ANN001, ANN201
         self.state = "ok"
         self.last = SimpleNamespace(pose=self.pose, state="ok", match_ratio=0.9)
         return self.last
-
-    update = initialize
 
 
 def test_updating_a_saved_map_adds_what_the_robot_sees_now(

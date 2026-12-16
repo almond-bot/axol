@@ -70,13 +70,15 @@ map. The map is shared, so these change it for every viewer.
 A live map that nobody chose (the map starts live) looks for the saved map
 the robot is on: after its first second of scans, a thread searches each
 saved map (:func:`~almond_axol.nav.localization.find_map`), and on a good
-match the hub switches to localizing on that map, starting from where the
+match (:data:`~almond_axol.nav.localization.MATCH_RATIO`) the hub switches to localizing on that map, starting from where the
 match put the robot. The map status's ``"found"`` then names it. One second
 of scans can fall short of a match the next second would make (someone
 standing by the robot is enough), so a search that finds nothing is tried
-again on fresh scans, :data:`MATCH_TRIES` searches in all with a growing
-wait between them. They end there, so a map being made in a new place is
-not swapped for a saved one minutes in. Choosing a map (``map-source``,
+again on fresh scans, with a growing wait between searches (at most
+:data:`MATCH_WAIT_MAX_S`). After :data:`MATCH_TRIES` searches they go on only
+while the robot has stayed where the live map started
+(:data:`MATCH_STAY_M`), so a map being made in a new place is not swapped for
+a saved one minutes in. Choosing a map (``map-source``,
 live included) or resetting the map turns this off until the map stops.
 :meth:`LidarHub.delete_map` deletes a saved map that isn't in use.
 
@@ -127,11 +129,14 @@ RETRY_S = 3.0
 STATUS_PERIOD_S = 1.0
 # Messages a slow viewer may have waiting before new scans are skipped.
 QUEUE_LIMIT = 4
-# Searches for the saved map the robot is on, per live map, and the wait (s)
-# after the first that finds none. The wait doubles each time: 5, 10, 20 and
-# 40 s, so the last search starts within about two minutes.
-MATCH_TRIES = 5
+# The wait (s) after the first search for the saved map the robot is on finds
+# none. It doubles each time, up to the longest.
 MATCH_RETRY_S = 5.0
+MATCH_WAIT_MAX_S = 40.0
+# Searches a live map gets however far it is driven; after them, searches go on
+# only while less than this (m) has been driven.
+MATCH_TRIES = 5
+MATCH_STAY_M = 3.0
 
 
 def thin_frame(
@@ -447,6 +452,9 @@ class LidarHub:
         self._match_tried: int | None = None
         self._match_tries = 0
         self._match_after = 0.0
+        # Maps tried since every one last was: a search has a time budget, so
+        # the next one starts with those it didn't get to.
+        self._match_seen: set[str] = set()
         self._match_thread: threading.Thread | None = None
         self._match_result: tuple[int, Any, np.ndarray, dict[str, float]] | None = None
         # Where the next saved map should look for the robot first, and the
@@ -955,7 +963,11 @@ class LidarHub:
             self._match_tried = self._map_epoch
             self._match_tries = 0
             self._match_after = 0.0
-        if self._match_tries >= MATCH_TRIES or time.monotonic() < self._match_after:
+            self._match_seen = set()
+        if time.monotonic() < self._match_after or (
+            self._match_tries >= MATCH_TRIES
+            and getattr(live, "distance", 0.0) >= MATCH_STAY_M
+        ):
             return
         scans = getattr(live, "match_scans", lambda: None)()
         if scans is None:
@@ -969,9 +981,13 @@ class LidarHub:
         names = maps_by_use()
         if not names:
             return
+        if self._match_seen.issuperset(names):
+            self._match_seen = set()
+        names = sorted(names, key=lambda name: name in self._match_seen)
         points, level, odom_pose = scans
         epoch = self._map_epoch
         mount = self._mount.copy()
+        effort = self._match_tries - 1
 
         def search() -> None:
             scores: dict[str, float] = {}
@@ -983,6 +999,7 @@ class LidarHub:
                     names,
                     stop=lambda: self._closed or epoch != self._map_epoch,
                     scores=scores,
+                    effort=effort,
                 )
             except Exception:  # noqa: BLE001 - keep the live map
                 _logger.exception("looking for a saved map failed")
@@ -997,17 +1014,18 @@ class LidarHub:
 
     def _match_wait(self) -> float:
         """How long (s) to wait after the search just started before the next."""
-        return MATCH_RETRY_S * 2 ** (self._match_tries - 1)
+        return min(MATCH_RETRY_S * 2 ** (self._match_tries - 1), MATCH_WAIT_MAX_S)
 
     def _missed_match(self, epoch: int, scores: dict[str, float]) -> None:
         """A search found no saved map: wait, then look again on fresh scans.
-        The last search of a live map says in the log how close it came."""
+        After :data:`MATCH_TRIES` searches, says in the log how close it came."""
         if epoch != self._map_epoch:
             return
+        self._match_seen.update(scores)
         self._match_after = time.monotonic() + self._match_wait()
-        if self._match_tries < MATCH_TRIES or not scores:
+        if self._match_tries != MATCH_TRIES or not scores:
             return
-        from ..nav.localization import FIND_MAP_RATIO
+        from ..nav.localization import MATCH_RATIO
 
         name = max(scores, key=lambda n: scores[n])
         _logger.warning(
@@ -1015,7 +1033,7 @@ class LidarHub:
             "and a match needs %.0f%%. Choose the map on the Teleop page.",
             name,
             scores[name] * 100,
-            FIND_MAP_RATIO * 100,
+            MATCH_RATIO * 100,
         )
 
     def _take_match(

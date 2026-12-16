@@ -76,14 +76,18 @@ export function dragHeading(from: { x: number; y: number }, to: { x: number; y: 
 
 export type Tone = "ok" | "wait" | "bad"
 
-/** Where the robot is on the map, in plain words. */
-export function localizationView(nav: NavStatus): { text: string; tone: Tone; lost: boolean } {
+/**
+ * Where the robot is on the map, in plain words. `looking`: it isn't found, and
+ * the robot keeps looking by itself.
+ */
+export function localizationView(nav: NavStatus): { text: string; tone: Tone; looking: boolean } {
   const { state, match } = nav.localization
-  if (state === "lost") return { text: "Lost: not on the map", tone: "bad", lost: true }
+  if (state === "lost")
+    return { text: "Lost the robot on the map. Still looking…", tone: "bad", looking: true }
   if (state === "searching")
-    return { text: "Finding the robot on the map…", tone: "wait", lost: false }
+    return { text: "Finding the robot on the map…", tone: "wait", looking: true }
   const quality = match === null ? "" : `, ${Math.round(match * 100)}% match`
-  return { text: `On the map${quality}`, tone: "ok", lost: false }
+  return { text: `On the map${quality}`, tone: "ok", looking: false }
 }
 
 /** The name of a route stop, for the operator. */

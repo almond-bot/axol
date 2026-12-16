@@ -443,27 +443,20 @@ class LocalizationTest(_TempHome):
         self.assertLess(math.hypot(est.x - truth.x, est.y - truth.y), 0.05)
 
     def test_searches_the_whole_map_when_the_guess_is_wrong(self) -> None:
-        # In the other room, 6.5 m from the guess: the search near the
-        # guess can't find it, the whole-map search must.
+        # In the other room, 6.5 m from the guess.
         m = office_map()
         truth = Pose2D(8.0, 2.2, 2.0)
-        guess = world_to_map(START)
-        for global_search in (False, True):
-            lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=5)
-            loc = Localizer(m, MOUNT, LocalizerConfig(global_search=global_search))
-            # A still robot: stack about a second of scans.
-            for k in range(loc.config.init_frames - 1):
-                loc.observe(lidar.scan(truth, k * 0.1))
-            self.assertEqual(loc.scans, loc.config.init_frames - 1)
-            fix = loc.initialize(lidar.scan(truth, 1.0), guess=guess)
-            est = map_to_world(fix.pose2d)
-            error = math.hypot(est.x - truth.x, est.y - truth.y)
-            if not global_search:
-                self.assertTrue(fix.state != OK or error > 0.5)
-                continue
-            self.assertEqual(fix.state, OK, fix.match_ratio)
-            self.assertLess(error, 0.05)
-            self.assertLess(abs(wrap_angle(est.yaw - truth.yaw)), math.radians(2))
+        lidar = SimLidar(office_world(), MOUNT, points_per_frame=4000, seed=5)
+        loc = Localizer(m, MOUNT)
+        # A still robot: stack about a second of scans.
+        for k in range(loc.config.init_frames - 1):
+            loc.observe(lidar.scan(truth, k * 0.1))
+        self.assertEqual(loc.scans, loc.config.init_frames - 1)
+        fix = loc.initialize(lidar.scan(truth, 1.0), guess=world_to_map(START))
+        est = map_to_world(fix.pose2d)
+        self.assertEqual(fix.state, OK, fix.match_ratio)
+        self.assertLess(math.hypot(est.x - truth.x, est.y - truth.y), 0.05)
+        self.assertLess(abs(wrap_angle(est.yaw - truth.yaw)), math.radians(2))
 
     def test_wall_scores_match_a_direct_sum(self) -> None:
         rng = np.random.default_rng(0)
@@ -489,7 +482,7 @@ class LocalizationTest(_TempHome):
         other = SimLidar(_corridor_world(), MOUNT, points_per_frame=6000)
         loc = Localizer(m, MOUNT)
         fix = loc.initialize(other.scan(Pose2D(2, 1, 0), 0.0))
-        self.assertNotEqual(fix.state, OK)
+        self.assertFalse(fix.localized)
 
     def _noisy_matches(self, rate: float | None, lost: bool = False):
         """A parked robot whose map matches scatter by +-2 cm, as on the Thor."""
@@ -1932,7 +1925,7 @@ class NavPanelSessionTest(_TempHome):
         # Not on the map yet: no preview, and it says what to do.
         early = session.preview(Pose2D(3.0, 3.5, 0.0))
         self.assertFalse(early.ok)
-        self.assertIn("Find robot", early.message)
+        self.assertIn("isn't on the map yet", early.message)
 
         session.follow(_truth_fix(lidar, start, 0.0), now=0.0)
         self.assertEqual(session.status().state, IDLE)

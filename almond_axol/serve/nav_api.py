@@ -112,8 +112,8 @@ MAX_TARGETS = 50
 NO_MAP = "Pick a saved map to drive to goals."
 NO_SESSION = "Start Teleop to drive to a goal."
 NOT_ON_MAP = (
-    "The robot isn't on the map yet. Press Find robot or Set position, or drive "
-    "it to a mapped area."
+    "The robot isn't on the map yet. It keeps looking by itself. Wait until it "
+    "is found, or drive it to a mapped area."
 )
 # Why a tour of the map didn't start. The panel adds what to do instead.
 TOUR_NO_SESSION = "Start Teleop so the robot can drive."
@@ -289,19 +289,22 @@ def _tour_view(state: str, message: str) -> dict[str, Any]:
 
 def localization(st: Any) -> dict[str, Any]:
     """How sure the robot is of where it is, in the status's words."""
-    from ..nav.localization import LOST, OK, WEAK
+    from ..nav.localization import LOST, MATCH_RATIO, OK, WEAK
     from ..nav.session import LOCALIZING, NOT_LOCALIZED
 
     loc = getattr(st, "localization", None)
     match = getattr(st, "match_ratio", None)
     match = None if match is None else round(float(match), 3)
+    if match is not None and match < MATCH_RATIO:
+        # Under the bar it isn't a match to show.
+        match = None
     if loc == LOST:
-        state = "lost"
+        state, match = "lost", None
     elif st.state == LOCALIZING or loc in (None, LOCALIZING, "initializing"):
         state, match = "searching", None
     elif st.state == NOT_LOCALIZED or loc not in (OK, WEAK):
         # Waiting for a clear match before it drives again.
-        state = "searching"
+        state, match = "searching", None
     else:
         state = "ok"
     return {"state": state, "match": match}

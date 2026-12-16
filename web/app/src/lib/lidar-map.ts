@@ -143,9 +143,9 @@ export function mapStatusLine(status: LidarMapStatus | null): {
     case "ok":
       return { text: `On the map, ${status.distance.toFixed(1)} m driven`, tone: "ok" }
     case "weak":
-      return { text: "On the map, weak match", tone: "wait" }
+      return { text: "On the map. Something may block the lidar's view.", tone: "wait" }
     case "lost":
-      return { text: "Lost. Drive back to a mapped area.", tone: "bad" }
+      return { text: "Lost the robot on the map. Still looking…", tone: "bad" }
     case "initializing":
       return { text: "Finding the robot on the map…", tone: "wait" }
     case "error":

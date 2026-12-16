@@ -548,12 +548,13 @@ def test_status_carries_route_progress_and_blocking(h: Harness) -> None:
     ],
 )
 def test_localization_in_plain_states(state: str, loc: str, expect: str) -> None:
-    st = SimpleNamespace(state=state, localization=loc, match_ratio=0.5)
-    out = localization(st)
-    assert out["state"] == expect
-    assert out["match"] == (
-        None if expect == "searching" and loc == "localizing" else 0.5
-    )
+    st = SimpleNamespace(state=state, localization=loc, match_ratio=0.9)
+    # How well it matches shows only for a robot found on the map.
+    match = 0.9 if expect == "ok" else None
+    assert localization(st) == {"state": expect, "match": match}
+    # Under the bar for a match there is no number to show.
+    st.match_ratio = 0.79
+    assert localization(st) == {"state": expect, "match": None}
 
 
 def test_changed_notices_stops_and_blocking(h: Harness) -> None:

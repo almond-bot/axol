@@ -48,13 +48,17 @@ describe("nav-ui", () => {
 
   it("says where the robot is on the map", () => {
     const ok = nav({ localization: { state: "ok", match: 0.814 } })
-    expect(localizationView(ok)).toEqual({ text: "On the map, 81% match", tone: "ok", lost: false })
+    expect(localizationView(ok)).toEqual({
+      text: "On the map, 81% match",
+      tone: "ok",
+      looking: false,
+    })
     expect(localizationView(nav({ localization: { state: "ok", match: null } })).text).toBe(
       "On the map"
     )
-    expect(localizationView(nav()).tone).toBe("wait")
+    expect(localizationView(nav())).toMatchObject({ tone: "wait", looking: true })
     expect(localizationView(nav({ localization: { state: "lost", match: null } }))).toMatchObject({
-      lost: true,
+      looking: true,
       tone: "bad",
     })
   })

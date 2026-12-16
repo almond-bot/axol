@@ -19,7 +19,7 @@ export function LocalizationCard({ ctl }: { ctl: NavController }) {
             view.tone === "bad" && "text-amber-300"
           )}
         >
-          {view.tone === "wait" ? (
+          {view.looking ? (
             <Loader2 className="size-3.5 animate-spin" />
           ) : (
             <MapPinned className="size-3.5" />
@@ -27,9 +27,10 @@ export function LocalizationCard({ ctl }: { ctl: NavController }) {
           {view.text}
         </span>
       </div>
-      {view.lost && (
+      {view.looking && (
         <p className="text-xs text-white/45">
-          Drive the robot to an area the map covers, then press Find robot.
+          Keep people and carts away from the robot. If this takes more than a minute, drive it to
+          another spot on the map.
         </p>
       )}
     </div>

@@ -8,7 +8,9 @@ it in, in one of two ways:
   same :class:`~almond_axol.nav.mapping.MapBuilder` as ``axol nav.map``, so
   :meth:`LiveMap.save` can save it as a map ``axol nav.run`` drives on.
 - **saved map** (``source="office"``): localizes on a map made with
-  ``axol nav.map``, like ``axol nav.run``, and draws that map. It also runs
+  ``axol nav.map``, like ``axol nav.run``, and draws that map. The localizer
+  keeps looking for the robot until it has a good match
+  (:mod:`almond_axol.nav.localization`). It also runs
   a :class:`~almond_axol.nav.session.NavSession` on each fix (:attr:`LiveMap.nav`),
   so Jog can drive the robot to a goal on the map (see ``lidar_link``).
 - **update** (``source="office", update=True``): finds the robot on the
@@ -61,15 +63,19 @@ _INSERT_ANGLE = math.radians(8.0)
 _INSERT_FIRST = 30
 _TRAIL_STEP = 0.1
 _TRAIL_MAX = 20_000
-# Frames between attempts to find the robot again once it is lost.
-_RELOCALIZE_EVERY = 50
-# Scans of a live map kept for finding which saved map the robot is on.
+# Scans of a live map stacked to find which saved map the robot is on: the
+# fewest to search with, and the most kept (more fills in what is hidden).
 MATCH_SCANS = 10
+MATCH_SCANS_MAX = 40
 # Most remembered obstacles sent to the panel.
 _OBSTACLES_MAX = 20_000
 # Map states whose pose is good enough to place other sensors' data (the 3D
-# scene) on the map.
+# scene) on the map. "ok" follows only from a match over the bar every match
+# must meet (nav.localization.MATCH_RATIO).
 POSE_GOOD_STATES = ("ok", "mapping", "updating")
+# Map states of a saved map the robot isn't found on (yet, or any more). The
+# pose is only a guess.
+LOOKING_STATES = ("initializing", "lost")
 _BIAS = 1 << 20
 _MASK = (1 << 21) - 1
 
@@ -256,7 +262,6 @@ class LiveMap:
         self._keys: set[int] = set()
         self._pending: list[np.ndarray] = []
         self._last_insert: np.ndarray | None = None
-        self._lost_frames = 0
         self._odometry = None
         self._localizer = None
         self._builder = None
@@ -275,7 +280,9 @@ class LiveMap:
         # A live map's latest odometry pose (T_odom_base) and recent scans
         # (pose, points in the base frame), for :meth:`match_scans`.
         self.odom_pose: np.ndarray | None = None
-        self._recent: deque[tuple[np.ndarray, np.ndarray]] = deque(maxlen=MATCH_SCANS)
+        self._recent: deque[tuple[np.ndarray, np.ndarray]] = deque(
+            maxlen=MATCH_SCANS_MAX
+        )
         if source is None:
             if odometry is None:
                 from ..nav.odometry import LidarOdometry
@@ -471,32 +478,17 @@ class LiveMap:
             tour.stop(f"The tour stopped: {exc}")
 
     def _localize(self, frame: LidarFrame, imu: list[ImuSample] | None) -> np.ndarray:
-        from ..nav.geometry import pose2d
-
         loc = self._localizer
-        if loc.last is None:
-            # Gather about a second of scans first: one scan is too sparse
-            # to find the robot reliably.
-            if loc.scans + 1 < loc.config.init_frames:
-                loc.observe(frame, imu)
-                self.state = "initializing"
-                return loc.guess().matrix()
-            if self._guess is not None:
-                fix = loc.initialize(frame, imu, guess=self._guess)
-                self._guess = None
-            else:
-                fix = loc.initialize(frame, imu)
-        elif loc.state == "lost":
-            self._lost_frames += 1
-            if self._lost_frames % _RELOCALIZE_EVERY == 0:
-                fix = loc.initialize(frame, imu, guess=pose2d(loc.last.pose))
-            else:
-                fix = loc.update(frame, imu)
-        else:
-            self._lost_frames = 0
-            fix = loc.update(frame, imu)
+        if self._guess is not None:
+            # A search that found the robot gave it, so it settles a tie.
+            loc.look(self._guess, told=True)
+            self._guess = None
+        # It gathers scans, searches and searches again by itself.
+        fix = loc.update(frame, imu)
         self.state = fix.state
-        self.match = float(fix.match_ratio)
+        # A search that fell short isn't a match to show.
+        looking = self.state in LOOKING_STATES
+        self.match = None if looking else float(fix.match_ratio)
         if self.nav is not None:
             self._follow(fix)
             self._redraw_if_changed()
@@ -524,6 +516,9 @@ class LiveMap:
     def close(self) -> None:
         """The map is no longer used: end a tour and finish keeping the map
         up to date."""
+        stop = getattr(self._localizer, "stop", None)
+        if stop is not None:
+            stop()
         if self.tour is not None:
             self.tour.stop("Tour stopped: the map changed.")
         finish = getattr(self.nav, "finish_map_upkeep", None)
@@ -535,9 +530,9 @@ class LiveMap:
             logging.getLogger(__name__).exception("finishing map upkeep failed")
 
     def match_scans(self) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        """A live map's last :data:`MATCH_SCANS` scans, for finding the saved
-        map the robot is on: ``(points, level, odom_pose)``, or None before
-        it has them.
+        """A live map's last scans (:data:`MATCH_SCANS` to
+        :data:`MATCH_SCANS_MAX`), for finding the saved map the robot is on:
+        ``(points, level, odom_pose)``, or None before it has them.
 
         ``points`` are the scans stacked in the base frame at the newest one,
         ``level`` that pose's orientation (its roll and pitch come from the
@@ -570,6 +565,9 @@ class LiveMap:
     def _track(self, pose: np.ndarray) -> None:
         self.pose = np.asarray(pose, float)
         self.shown_pose = self._steady.update(self.pose)
+        if self.state in LOOKING_STATES:
+            # Where the robot is isn't known: nothing to add to the trail.
+            return
         here = tuple(float(v) for v in self.pose[:3, 3])
         if self.trail:
             step = math.dist(here[:2], self.trail[-1][:2])

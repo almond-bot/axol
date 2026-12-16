@@ -113,7 +113,10 @@ describe("lidar map", () => {
       text: "Mapping, 12.3 m driven, 245k points",
       tone: "ok",
     })
-    expect(mapStatusLine({ ...status, state: "lost", source: "office" }).tone).toBe("bad")
+    expect(mapStatusLine({ ...status, state: "lost", source: "office" })).toEqual({
+      text: "Lost the robot on the map. Still looking…",
+      tone: "bad",
+    })
     expect(mapStatusLine({ ...status, state: "updating", source: "office" })).toEqual({
       text: "Updating the map, 12.3 m driven",
       tone: "ok",

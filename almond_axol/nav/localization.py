@@ -16,13 +16,25 @@ first fix, and the first after the robot was lost, are taken whole. When
 scans stop matching (the robot was carried somewhere else, or the map is out of
 date) the state goes to ``lost`` and navigation stops.
 
-The starting pose comes from :meth:`Localizer.initialize`. It matches the
-last :attr:`LocalizerConfig.init_frames` scans stacked together (the Mid-360
-fills in its view over about a second), first around a guess (by default
-where the robot was last localized, else the map's origin), then over the
-whole map: a 2D correlation of the scan's wall-height points against the
-map's walls ranks every free cell and heading, and the best few are refined
-in 3D. A pose away from the guess wins only by a clear margin.
+Until a match is good enough the localizer isn't localized, and keeps
+looking by itself: :meth:`Localizer.update` runs :meth:`Localizer.search` on
+the recent scans, with growing waits between searches and more effort in each
+of the first few, until one finds the robot. One bar decides
+everywhere (here, choosing a map, finding which map the robot is on, finding
+the robot again): :data:`MATCH_RATIO` of the scan on the map, and no other
+place on the map scoring about as well (:data:`MATCH_MARGIN`).
+
+A search ranks every free cell and heading of the map by a 2D correlation of
+the scan's wall-height points with the map's walls, then registers the best
+ones in 3D, with the guess (where the robot was last) and the best pose's
+counterparts turned by 90 and 180 degrees: rooms look alike turned around. It
+leaves out what is within :attr:`LocalizerConfig.near_clutter` of the robot:
+people, carts and the robot's own arms are not on the map, hide what is, and
+made the true pose score below one turned around.
+
+Tracking is more lenient than finding (people walk by), but when the match
+stays under the bar for some seconds a search checks the whole map in the
+background, and the localizer moves to a clearly better place if there is one.
 """
 
 from __future__ import annotations
@@ -33,6 +45,7 @@ import math
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -54,6 +67,46 @@ WEAK = "weak"
 LOST = "lost"
 INITIALIZING = "initializing"
 
+#: Share of a scan's wall-height points that must land on a saved map for the
+#: robot to count as found on it. Used by everything that matches a map.
+MATCH_RATIO = 0.80
+#: How much better a match must score than the best one anywhere else on the
+#: map: nearer than this, the two places can't be told apart. A match that
+#: leaves little of the scan unexplained needs less (see :func:`match_margin`).
+MATCH_MARGIN = 0.05
+
+
+def match_margin(score: float) -> float:
+    """How far a match of ``score`` must lead the best one elsewhere.
+
+    Half of what the match leaves unexplained, so the other place leaves at
+    least half as much again: 100% against 96% is clear, 82% against 79% is
+    not. At most :data:`MATCH_MARGIN`, and at least 1%.
+    """
+    return min(MATCH_MARGIN, max(0.01, 0.5 * (1.0 - score)))
+
+
+# One long-lived thread for every search: small_gicp's OpenMP runtime can crash
+# on macOS when a new thread starts parallel work after an earlier one exited.
+_SEARCH_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map-search")
+
+
+@dataclass(frozen=True)
+class SearchPlan:
+    """How hard one search looks (see :meth:`Localizer.search`)."""
+
+    yaw_step: float  # heading spacing of the whole-map ranking (deg)
+    candidates: int  # ranked poses registered roughly
+    refine: int  # best of those registered fully
+
+
+#: Searches in a row use these in order, then keep to the last.
+SEARCH_PLANS = (
+    SearchPlan(5.0, 12, 5),
+    SearchPlan(5.0, 30, 10),
+    SearchPlan(2.5, 60, 16),
+)
+
 
 @dataclass
 class LocalizerConfig:
@@ -62,30 +115,44 @@ class LocalizerConfig:
     Attributes:
         map_voxel:     Map cloud spacing used for matching (m).
         max_correspondence: Farthest a point may match (m).
-        good_ratio:    Share of a scan's wall-height points that land on the map
-                       (within ``score_distance``) for a trusted fix. Floor
-                       and ceiling points are left out: every building has
-                       them, so they match anywhere.
+        good_ratio:    While tracking, share of a scan's wall-height points
+                       that land on the map (within ``score_distance``) for
+                       a good frame. Floor and ceiling points are left out:
+                       every building has them, so they match anywhere.
+                       Finding the robot takes :data:`MATCH_RATIO`.
         lost_ratio:    Below this for ``lost_frames`` frames, the robot is lost.
         score_distance: How close (m) a point must land to the map to count.
         lost_frames:   Consecutive poor frames before ``lost``.
         every:         Register to the map every N frames (odometry fills in).
-        search_radius: How far from the guess :meth:`Localizer.initialize`
-                       looks (m).
-        search_step:   Spacing of the position search (m).
-        yaw_steps:     Headings tried when the heading is unknown.
-        init_frames:   Recent scans stacked for :meth:`Localizer.initialize`.
-        global_search: Search the whole map when no good match is found near
-                       the guess.
+        near_clutter:  Points this close to the robot (m, across the floor)
+                       are left out of searches and scores: what is there is
+                       mostly people and things that aren't on the map.
+        min_points:    Fewest wall-height points past ``near_clutter``, and
+        min_view:      least share of the directions around the robot they
+                       must cover. With less (a small room, or people all
+                       around), the near points are used too.
+        init_frames:   Scans to gather before the first search.
+        stack_frames:  Most recent scans a search stacks together.
+        search_radius: How far from the guess (m) a search also looks for the
+                       best pose near it.
         global_resolution: Cell size of the whole-map search (m).
-        global_yaw_step: Heading spacing of the whole-map search (deg).
         global_range:  Scan points farther than this are left out of the
                        whole-map search (m).
-        global_candidates: Best whole-map poses refined in 3D.
         wall_sigma:    How quickly a point's score falls off with its
                        distance from a wall in the whole-map search (m).
-        global_margin: How much better a match away from the guess must
-                       score to be taken over the one near it.
+        search_wait:   Wait (s) after the first search that finds nothing. It
+                       doubles each time.
+        search_wait_max: Longest wait between searches (s).
+        check_after:   While tracking, seconds the match must stay under
+                       :data:`MATCH_RATIO` before a search checks the whole
+                       map.
+        check_wait:    Wait (s) before the next such check. It doubles each
+                       time while the match stays low.
+        check_wait_max: Longest wait between checks (s).
+        switch_margin: How much better a checked pose must score than the
+                       tracked one to move to it.
+        background:    Run searches after the first on their own thread, so
+                       tracking goes on meanwhile.
         correction_rate: Share of the way each matched scan moves the map
                        correction toward its match (1 takes every match
                        whole). 0.1 at 10 scans per second settles in about a
@@ -99,19 +166,45 @@ class LocalizerConfig:
     score_distance: float = 0.15
     lost_frames: int = 10
     every: int = 1
-    search_radius: float = 1.0
-    search_step: float = 0.5
-    yaw_steps: int = 12
+    near_clutter: float = 1.5
+    min_points: int = 100
+    min_view: float = 0.25
     threads: int = 4
     init_frames: int = 10
-    global_search: bool = True
+    stack_frames: int = 40
+    search_radius: float = 1.5
     global_resolution: float = 0.1
-    global_yaw_step: float = 5.0
     global_range: float = 12.0
-    global_candidates: int = 8
     wall_sigma: float = 0.15
-    global_margin: float = 0.05
+    search_wait: float = 1.0
+    search_wait_max: float = 15.0
+    check_after: float = 5.0
+    check_wait: float = 10.0
+    check_wait_max: float = 60.0
+    switch_margin: float = 0.10
+    background: bool = True
     correction_rate: float = 0.1
+
+
+@dataclass
+class Match:
+    """A search's answer: the best pose on the map (see :meth:`Localizer.search`)."""
+
+    #: ``T_map_base`` when the scans were taken.
+    pose: np.ndarray
+    #: Share of the scan on the map there (see :meth:`Localizer.score`).
+    score: float
+    #: The best score anywhere else on the map.
+    rival: float = 0.0
+    #: The operator (or whoever gave the guess) said the robot is about here.
+    confirmed: bool = False
+
+    @property
+    def accepted(self) -> bool:
+        """Whether the robot is found. The one place that decides it."""
+        if self.score < MATCH_RATIO:
+            return False
+        return self.confirmed or self.score - self.rival >= match_margin(self.score)
 
 
 @dataclass
@@ -121,6 +214,8 @@ class Fix:
     ``residual`` and ``residual_yaw`` (m, rad) are how far this scan's own
     match against the map lies from ``pose``, the smoothed pose. They are
     None when the frame wasn't matched against the map.
+    ``moved`` is True on the one fix where tracking jumped to a better place
+    on the map.
     """
 
     stamp: float
@@ -130,6 +225,13 @@ class Fix:
     odometry: OdometryResult
     residual: float | None = None
     residual_yaw: float | None = None
+    moved: bool = False
+
+    @property
+    def localized(self) -> bool:
+        """Whether ``pose`` is where the robot is. If not, it is only a guess
+        and must not be used."""
+        return self.state in (OK, WEAK)
 
     @property
     def pose2d(self) -> Pose2D:
@@ -147,7 +249,6 @@ class Localizer:
         self.sg = _gicp()
         self.config = config or LocalizerConfig()
         self.odometry = LidarOdometry(t_base_lidar, odometry)
-        self._field: tuple[np.ndarray, np.ndarray, float, float] | None = None
         self.use_map(self.prepare_map(nav_map))
         self.t_map_odom = np.eye(4)
         self.state = INITIALIZING
@@ -156,8 +257,26 @@ class Localizer:
         self.last: Fix | None = None
         # (T_odom_base, points in the base frame) of the latest scans.
         self._recent: deque[tuple[np.ndarray, np.ndarray]] = deque(
-            maxlen=max(self.config.init_frames, 1)
+            maxlen=max(self.config.stack_frames, self.config.init_frames, 1)
         )
+        # Whether the guess to look at first (``t_map_odom``'s pose until the
+        # robot is found) is known to be about right.
+        self._told = False
+        # Searches since the robot was last localized, when the next may
+        # start, where the last one ran (T_odom_base) and how well it matched.
+        self.searches = 0
+        self._search_at = -math.inf
+        self._searched_from: np.ndarray | None = None
+        self._last_match: float = 0.0
+        # The running search. Its answer is (job, match, T_odom_base of the
+        # scans, how well the tracked pose matches them); an answer for
+        # another job is dropped.
+        self._job = 0
+        self._searching: Future | None = None
+        self._answer: tuple[int, Match, np.ndarray, float] | None = None
+        # How long to wait between checks of a low match while tracking.
+        self._check_wait = self.config.check_wait
+        self._place(self.guess())
 
     # -- the map -------------------------------------------------------
 
@@ -179,17 +298,19 @@ class Localizer:
         """Localize on another version of the map from the next frame on.
 
         The new map must share the old one's frame (an update of it): the
-        pose carries on as it was, with no jump. Call it on the thread that
-        calls :meth:`update`; :meth:`prepare_map` does the slow part anywhere.
+        pose carries on as it was, with no jump. :meth:`prepare_map` does the
+        slow part.
         """
-        self.map = index.map
-        self.target, self.tree = index.target, index.tree
-        self._band, self._structure = index.band, index.structure
-        self._field = None
+        # One reference, read once per use: a search may be running.
+        self._index = index
+
+    @property
+    def map(self) -> Map:
+        return self._index.map
 
     @property
     def scans(self) -> int:
-        """Recent scans ready to stack for :meth:`initialize`."""
+        """Recent scans ready to stack for a search."""
         return len(self._recent)
 
     def guess(self) -> Pose2D:
@@ -199,29 +320,32 @@ class Localizer:
     def observe(
         self, frame: LidarFrame, imu: list[ImuSample] | None = None
     ) -> OdometryResult:
-        """Track one frame with odometry only, and keep it for :meth:`initialize`."""
+        """Track one frame with odometry only, and keep it for a search."""
         odo = self.odometry.update(frame, imu)
         self._remember(odo)
         return odo
 
     def _remember(self, odo: OdometryResult) -> None:
         if len(odo.points):
-            self._recent.append((odo.pose.copy(), np.asarray(odo.points, np.float64)))
+            self._recent.append((odo.pose.copy(), np.asarray(odo.points, np.float32)))
 
-    def _stacked(self, odo: OdometryResult) -> np.ndarray:
-        """The recent scans in the current base frame."""
+    def _stacked(self, odo: OdometryResult) -> tuple[np.ndarray, np.ndarray]:
+        """The recent scans in the current base frame, and the base's
+        orientation with roll and pitch from the IMU."""
         to_base = inverse(odo.pose)
         clouds = [transform_points(to_base @ pose, pts) for pose, pts in self._recent]
+        level = odo.pose.copy()
+        level[:3, 3] = 0.0
         if len(clouds) <= 1:
-            return np.asarray(odo.points, np.float64)
-        return voxel_downsample(np.concatenate(clouds), 0.05).astype(np.float64)
+            return np.asarray(odo.points, np.float64), level
+        return voxel_downsample(np.concatenate(clouds), 0.05).astype(np.float64), level
 
     # -- matching ------------------------------------------------------
 
-    def _source(self, points_base: np.ndarray):
+    def _source(self, points_base: np.ndarray, spacing: float | None = None):
         src, _ = self.sg.preprocess_points(
             points_base.astype(np.float64),
-            downsampling_resolution=max(self.config.map_voxel * 2, 0.2),
+            downsampling_resolution=spacing or max(self.config.map_voxel * 2, 0.2),
             num_neighbors=10,
             num_threads=self.config.threads,
         )
@@ -230,10 +354,11 @@ class Localizer:
     def match(
         self, source, guess: np.ndarray, max_corr: float | None = None, iters: int = 30
     ):
+        index = self._index
         res = self.sg.align(
-            self.target,
+            index.target,
             source,
-            self.tree,
+            index.tree,
             guess,
             registration_type="GICP",
             max_correspondence_distance=max_corr or self.config.max_correspondence,
@@ -243,128 +368,130 @@ class Localizer:
         ratio = res.num_inliers / max(source.size(), 1)
         return res.T_target_source, ratio, bool(res.converged)
 
+    def _past_clutter(self, points_base: np.ndarray) -> np.ndarray:
+        """The points past :attr:`LocalizerConfig.near_clutter`, or all of
+        them when the rest shows too little to tell where the robot is."""
+        cfg = self.config
+        x, y, z = points_base[:, 0], points_base[:, 1], points_base[:, 2]
+        far = x * x + y * y > cfg.near_clutter**2
+        walls = far & (z > 0.3) & (z < 2.0)
+        if np.count_nonzero(walls) < cfg.min_points:
+            return points_base
+        tens = np.floor(np.degrees(np.arctan2(y[walls], x[walls])) / 10.0)
+        if len(np.unique(tens)) < cfg.min_view * 36:
+            return points_base
+        return points_base[far]
+
     def score(
         self,
         t_map_base: np.ndarray,
         points_base: np.ndarray,
         distance: float | None = None,
     ) -> float:
-        """Share of the scan's wall-height points within ``score_distance`` of the map."""
+        """Share of the scan's wall-height points within ``score_distance`` of
+        the map, leaving out what is right by the robot (``near_clutter``)."""
+        points_base = self._past_clutter(points_base)
         z = points_base[:, 2]
         pts = points_base[(z > 0.3) & (z < 2.0)]
         if len(pts) < 50:
             return 0.0
         if len(pts) > 2000:
             pts = pts[:: len(pts) // 2000]
-        d, _ = self._structure.query(
+        d, _ = self._index.structure.query(
             transform_points(t_map_base, pts.astype(np.float64)),
             distance_upper_bound=distance or self.config.score_distance,
         )
         return float(np.isfinite(d).mean())
 
-    def _state_for(self, score: float) -> str:
-        cfg = self.config
-        return (
-            OK if score >= cfg.good_ratio else WEAK if score >= cfg.lost_ratio else LOST
-        )
+    # -- searching -----------------------------------------------------
 
-    # -- start ---------------------------------------------------------
-
-    def initialize(
-        self,
-        frame: LidarFrame,
-        imu: list[ImuSample] | None = None,
-        guess: Pose2D | None = None,
-        *,
-        know_heading: bool = False,
-    ) -> Fix:
-        """Find the robot on the map from one scan (it should be still).
-
-        Searches positions within :attr:`LocalizerConfig.search_radius` of
-        ``guess`` and, unless ``know_heading``, every
-        360/:attr:`~LocalizerConfig.yaw_steps` degrees of heading. Returns a
-        fix whose ``state`` is ``ok`` when the best match is trustworthy.
-        """
-        guess = guess or self.guess()
-        odo = self.observe(frame, imu)
-        # The odometry frame is levelled from the IMU; keep that roll/pitch.
-        level = odo.pose.copy()
-        level[:3, 3] = 0.0
-        pts = self._stacked(odo)
-        best = self.locate(pts if len(pts) else frame.xyz, level, guess, know_heading)
-        t_map_base, ratio = best
-        self.t_map_odom = t_map_base @ inverse(odo.pose)
-        self.state = self._state_for(ratio)
-        self._poor = 0
-        fix = Fix(odo.stamp, t_map_base, self.state, ratio, odo)
-        self.last = fix
-        _logger.info(
-            "localized at %s (match %.0f%%, %s)", fix.pose2d, ratio * 100, self.state
-        )
-        return fix
-
-    def locate(
+    def search(
         self,
         pts: np.ndarray,
         level: np.ndarray,
         guess: Pose2D | None = None,
-        know_heading: bool = False,
-    ) -> tuple[np.ndarray, float]:
-        """Where scan ``pts`` (base frame) was taken on the map, and how well
-        it matches (see :meth:`score`). Doesn't change the localizer.
+        *,
+        told: bool = False,
+        effort: int = 0,
+        stop: Callable[[], bool] = lambda: False,
+    ) -> Match:
+        """Where on the whole map scan ``pts`` (base frame) was taken.
 
         ``level`` is the base's orientation with roll and pitch from the IMU
         (any heading, no translation); a candidate pose is ``planar_matrix(x,
-        y, yaw) @ level``. The search is :meth:`initialize`'s: around
-        ``guess`` (default :meth:`guess`), then over the whole map.
+        y, yaw) @ level``. ``guess`` (default :meth:`guess`) is looked at
+        first, but a better match anywhere else wins; ``told`` says it is known
+        to be about right, which settles a tie. ``effort`` picks one of
+        :data:`SEARCH_PLANS`. Doesn't change the localizer, so it can run on
+        another thread while :meth:`update` goes on.
         """
-        cfg = self.config
+        plan = SEARCH_PLANS[min(effort, len(SEARCH_PLANS) - 1)]
         guess = guess or self.guess()
-        pts = np.asarray(pts, np.float64)
-        source = self._source(pts)
-        yaws = (
-            [guess.yaw]
-            if know_heading
-            else [
-                guess.yaw + 2 * math.pi * k / cfg.yaw_steps
-                for k in range(cfg.yaw_steps)
+        # The guess is the base's heading; the scan has the heading of level.
+        turn = pose2d(level).yaw
+        at = Pose2D(guess.x, guess.y, guess.yaw - turn)
+        pts = self._past_clutter(np.asarray(pts, np.float64))
+        if len(pts) < 50:
+            return Match(at.matrix() @ level, 0.0)
+        source, rough = self._source(pts), self._source(pts, 0.5)
+        ranking = self._rank(transform_points(level, pts), plan.yaw_step)
+        starts = [at, Pose2D(at.x, at.y, at.yaw + math.pi)]
+        if ranking is not None:
+            starts += ranking.near(at, self.config.search_radius)
+            starts += ranking.best(plan.candidates)
+
+        def roughly(starts: list[Pose2D]) -> list[tuple[float, np.ndarray]]:
+            found: list[tuple[float, np.ndarray]] = []
+            for p in starts:
+                if stop():
+                    break
+                t, _, _ = self.match(rough, p.matrix() @ level, max_corr=1.5, iters=10)
+                found.append((self.score(t, pts, distance=0.3), t))
+            return sorted(found, key=lambda f: -f[0])
+
+        refined: list[tuple[float, np.ndarray]] = []
+
+        def refine(found: list[tuple[float, np.ndarray]], most: int) -> None:
+            tried: list[np.ndarray] = []
+            for loose, t in found:
+                if len(tried) >= most or loose < found[0][0] - 0.25 or stop():
+                    break
+                if any(_same_place(t, other, 0.2, 5.0) for other in tried):
+                    continue
+                tried.append(t)
+                t, score = self._refine(source, t, pts)
+                refined.append((score, t))
+
+        if told:
+            refine(roughly([at]), 1)
+        refine(roughly(starts), plan.refine)
+        if ranking is not None and refined:
+            # The best pose's counterparts: the same room, turned around.
+            best = max(refined, key=lambda r: r[0])[1]
+            p = pose2d(best)
+            turned = ranking.turned(Pose2D(p.x, p.y, p.yaw - turn))
+            refine(roughly(turned), len(turned))
+        if not refined:
+            return Match(at.matrix() @ level, 0.0)
+        score, best = max(refined, key=lambda r: r[0])
+        confirmed = False
+        if told:
+            # The operator's word settles which of several good matches.
+            here = guess.matrix()
+            near = [
+                r
+                for r in refined
+                if _same_place(here, r[1], self.config.search_radius, 45.0)
             ]
+            if near:
+                held = max(near, key=lambda r: r[0])
+                if held[0] >= score - MATCH_MARGIN:
+                    (score, best), confirmed = held, True
+        rival = max(
+            (s for s, t in refined if not _same_place(t, best, 0.5, 20.0)),
+            default=0.0,
         )
-        n = int(round(cfg.search_radius / cfg.search_step))
-        offsets = [
-            (dx * cfg.search_step, dy * cfg.search_step)
-            for dx in range(-n, n + 1)
-            for dy in range(-n, n + 1)
-            if math.hypot(dx, dy) <= n + 1e-9
-        ]
-        # Coarse pass: a thinned scan, a few iterations from every candidate,
-        # ranked with a loose score. Then refine the best few properly.
-        coarse, _ = self.sg.preprocess_points(
-            pts, downsampling_resolution=0.5, num_neighbors=10, num_threads=cfg.threads
-        )
-        ranked = []
-        for yaw in yaws:
-            for dx, dy in offsets:
-                init = planar_matrix(guess.x + dx, guess.y + dy, yaw) @ level
-                t, _, _ = self.match(coarse, init, max_corr=1.5, iters=10)
-                ranked.append((self.score(t, pts, distance=0.3), t))
-        ranked.sort(key=lambda item: -item[0])
-        best = (np.eye(4), -1.0)
-        for _, t in ranked[:3]:
-            best = max(best, self._refine(source, t, pts), key=lambda b: b[1])
-        if cfg.global_search:
-            # Look everywhere too: a similar-looking spot near the guess can
-            # match well. A pose elsewhere wins only by a clear margin, since
-            # the robot is usually where it was left.
-            near = best
-            for x, y, yaw in self.global_candidates(transform_points(level, pts)):
-                init = planar_matrix(x, y, yaw) @ level
-                t, _, _ = self.match(coarse, init, max_corr=1.5, iters=10)
-                t, s = self._refine(source, t, pts)
-                far = np.linalg.norm(t[:2, 3] - near[0][:2, 3]) > 0.5
-                if s > best[1] and (not far or s > near[1] + cfg.global_margin):
-                    best = (t, s)
-        return best
+        return Match(np.asarray(best, float), float(score), float(rival), confirmed)
 
     def _refine(
         self, source, t: np.ndarray, pts: np.ndarray
@@ -377,18 +504,19 @@ class Localizer:
         """How close each cell is to a wall (1 on one), and where the robot fits.
 
         At :attr:`LocalizerConfig.global_resolution`, over the map's grid.
-        Built once, on the first whole-map search.
+        Built once per map, on the first search.
         """
-        if self._field is None:
+        index = self._index
+        if index.field is None:
             cfg = self.config
-            grid = self.map.grid
+            grid = index.map.grid
             res = cfg.global_resolution
             ox, oy = grid.origin_x, grid.origin_y
             h = max(int(math.ceil(grid.shape[0] * grid.resolution / res)), 1)
             w = max(int(math.ceil(grid.shape[1] * grid.resolution / res)), 1)
             walls = np.zeros((h, w), bool)
-            rows = np.floor((self._band[:, 1] - oy) / res).astype(int)
-            cols = np.floor((self._band[:, 0] - ox) / res).astype(int)
+            rows = np.floor((index.band[:, 1] - oy) / res).astype(int)
+            cols = np.floor((index.band[:, 0] - ox) / res).astype(int)
             inside = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
             walls[rows[inside], cols[inside]] = True
             d = distance_transform_edt(~walls) * res if walls.any() else np.inf
@@ -399,18 +527,16 @@ class Localizer:
             ok = grid.inside(gr, gc)
             free = np.zeros((h, w), bool)
             free[ok] = grid.data[gr[ok], gc[ok]] == FREE
-            self._field = (
+            index.field = (
                 np.broadcast_to(field, (h, w)).astype(np.float32),
                 free,
                 ox,
                 oy,
             )
-        return self._field
+        return index.field
 
-    def global_candidates(
-        self, points_level: np.ndarray
-    ) -> list[tuple[float, float, float]]:
-        """The best ``(x, y, yaw)`` on the whole map for a levelled scan.
+    def _rank(self, points_level: np.ndarray, yaw_step: float) -> _Ranking | None:
+        """Every free spot and heading on the map, scored for a levelled scan.
 
         ``points_level`` is the scan in a frame with the base's roll and pitch
         (and any heading) taken out; a candidate pose is then
@@ -421,52 +547,214 @@ class Localizer:
         cfg = self.config
         field, free, ox, oy = self._wall_field()
         if not free.any():
-            return []
+            return None
         res = cfg.global_resolution
         z = points_level[:, 2]
         flat = points_level[(z > 0.3) & (z < 2.0), :2]
         flat = flat[np.hypot(flat[:, 0], flat[:, 1]) < cfg.global_range]
         if len(flat) < 50:
-            return []
+            return None
         # One point per cell, so dense nearby walls don't outvote the rest.
         flat = np.unique(np.round(flat / res), axis=0) * res
-        r = int(math.ceil(cfg.global_range / res)) + 1
-        found: list[tuple[float, float, float, float]] = []
-        per_yaw = max(cfg.global_candidates * 3, 10)
-        for yaw in np.arange(0.0, 2 * math.pi, math.radians(cfg.global_yaw_step)):
-            score = wall_scores(field, flat, float(yaw), res, r)
-            score = np.where(free, score, -np.inf).ravel()
-            k = min(per_yaw, score.size)
-            for i in np.argpartition(-score, k - 1)[:k]:
-                if np.isfinite(score[i]):
-                    row, col = divmod(int(i), field.shape[1])
-                    x = ox + (col + 0.5) * res
-                    y = oy + (row + 0.5) * res
-                    found.append((float(score[i]) / len(flat), x, y, float(yaw)))
-        found.sort(key=lambda f: -f[0])
-        picked: list[tuple[float, float, float]] = []
-        for _, x, y, yaw in found:
-            if all(
-                math.hypot(x - px, y - py) > 0.5
-                or abs(math.remainder(yaw - pyaw, 2 * math.pi)) > math.radians(20)
-                for px, py, pyaw in picked
-            ):
-                picked.append((x, y, yaw))
-                if len(picked) >= cfg.global_candidates:
-                    break
-        return picked
+        reach = int(math.ceil(cfg.global_range / res)) + 1
+        yaws = np.arange(0.0, 2 * math.pi - 1e-6, math.radians(yaw_step))
+        # Only the best cell of each half-metre block is kept, per heading.
+        n = 5
+        h, w = (-(-size // n) for size in field.shape)
+        shape = (len(yaws), h, w)
+        scores = np.full(shape, -np.inf, np.float32)
+        x, y = np.zeros(shape, np.float32), np.zeros(shape, np.float32)
+        padded = np.full((h * n, w * n), -np.inf, np.float32)
+        for k, yaw in enumerate(yaws):
+            got = wall_scores(field, flat, float(yaw), res, reach)
+            padded[: field.shape[0], : field.shape[1]] = np.where(free, got, -np.inf)
+            blocks = padded.reshape(h, n, w, n).swapaxes(1, 2).reshape(h, w, n * n)
+            cell = blocks.argmax(axis=2)
+            scores[k] = np.take_along_axis(blocks, cell[..., None], 2)[..., 0]
+            x[k] = ox + (np.arange(w)[None, :] * n + cell % n + 0.5) * res
+            y[k] = oy + (np.arange(h)[:, None] * n + cell // n + 0.5) * res
+        return _Ranking(scores, x, y, yaws)
+
+    # -- finding the robot ---------------------------------------------
+
+    def initialize(
+        self,
+        frame: LidarFrame,
+        imu: list[ImuSample] | None = None,
+        guess: Pose2D | None = None,
+    ) -> Fix:
+        """Find the robot on the map now, waiting for the answer.
+
+        For a one-off fix (the robot should be still). Searches harder and
+        harder until one finds it. ``guess`` is where the caller knows the
+        robot to be, roughly: it settles a tie. The fix isn't
+        :attr:`~Fix.localized` when no search finds the robot; :meth:`update`
+        then keeps looking.
+        """
+        self.look(guess, told=guess is not None)
+        odo = self.observe(frame, imu)
+        for _ in SEARCH_PLANS:
+            self._start_search(odo, wait=True)
+            fix = self._take_search(odo)
+            if fix is not None:
+                return fix
+        return self._unfound(odo)
+
+    def look(self, guess: Pose2D | None = None, *, told: bool = False) -> None:
+        """Forget where the robot is and find it again, starting at ``guess``
+        (default :meth:`guess`).
+
+        ``told`` says the guess is known to be about right (the operator gave
+        it), so it settles which of two places alike it is. The next
+        :meth:`update` searches at once.
+        """
+        self._job += 1
+        self._answer = None
+        self._told = told and guess is not None
+        self.state = INITIALIZING
+        self.searches = 0
+        self._search_at = -math.inf
+        self._searched_from = None
+        self._last_match = 0.0
+        self._place(guess or self.guess())
+
+    def stop(self) -> None:
+        """Give up a running search: the localizer is no longer used."""
+        self._job += 1
+        self._answer = None
+
+    def _place(self, pose: Pose2D) -> None:
+        """Put the current odometry pose at ``pose`` on the map."""
+        current = self.odometry.pose
+        level = planar_matrix(0, 0, -pose2d(current).yaw) @ current
+        level[:3, 3] = 0.0
+        self.t_map_odom = pose.matrix() @ level @ inverse(current)
 
     def set_pose(self, pose: Pose2D) -> None:
-        """Declare where the robot is now (operator override)."""
-        current = self.odometry.pose
-        level = current.copy()
-        level[:3, 3] = 0.0
-        level = planar_matrix(0, 0, -pose2d(current).yaw) @ level
-        self.t_map_odom = (
-            planar_matrix(pose.x, pose.y, pose.yaw) @ level @ inverse(current)
-        )
-        self.state = WEAK
+        """The operator says where the robot is. The next frame checks it
+        against the map; it counts once the scan matches there."""
+        self.look(pose, told=True)
+
+    def _start_search(self, odo: OdometryResult, *, wait: bool) -> None:
+        """Search the stacked scans, on another thread unless ``wait``."""
+        pts, level = self._stacked(odo)
+        here = self.t_map_odom @ odo.pose
+        localized = self.state in (OK, WEAK)
+        told = self._told and not localized
+        effort = 1 if localized else self.searches
+        job, pose = self._job, odo.pose.copy()
+        self.searches += 1
+        self._searched_from = pose
+
+        def run() -> None:
+            try:
+                match = self.search(
+                    pts,
+                    level,
+                    pose2d(here),
+                    told=told,
+                    effort=effort,
+                    stop=lambda: job != self._job,
+                )
+                held = self.score(here, pts) if localized else 0.0
+            except Exception:  # noqa: BLE001 - look again later
+                _logger.exception("searching the map failed")
+                match, held = Match(here, 0.0), 1.0
+            if job == self._job:
+                self._answer = (job, match, pose, held)
+
+        if wait:
+            run()
+            return
+        self._searching = _SEARCH_WORKER.submit(run)
+
+    @property
+    def _busy(self) -> bool:
+        return self._searching is not None and not self._searching.done()
+
+    def _take_search(self, odo: OdometryResult) -> Fix | None:
+        """Take a finished search's answer. Returns the fix when it found the
+        robot (or found it somewhere better)."""
+        answer, self._answer = self._answer, None
+        if answer is None or answer[0] != self._job:
+            return None
+        _, match, at, held = answer
+        where = pose2d(match.pose)
+        localized = self.state in (OK, WEAK)
+        if localized:
+            here = self.t_map_odom @ at
+            if (
+                not match.accepted
+                or _same_place(match.pose, here, 0.5, 20.0)
+                or match.score < held + self.config.switch_margin
+            ):
+                return None
+            _logger.warning(
+                "the robot is at %s on the map (match %.0f%%), not at %s (%.0f%%)",
+                where,
+                match.score * 100,
+                pose2d(here),
+                held * 100,
+            )
+        else:
+            self._last_match = match.score
+            if not match.accepted:
+                cfg = self.config
+                wait = cfg.search_wait * 2 ** min(self.searches - 1, 10)
+                self._search_at = odo.stamp + min(wait, cfg.search_wait_max)
+                _logger.log(
+                    logging.INFO if self.searches <= 5 else logging.DEBUG,
+                    "not localized: the best match is %.0f%% at %s, %.0f%% elsewhere",
+                    match.score * 100,
+                    where,
+                    match.rival * 100,
+                )
+                return None
+            _logger.info("localized at %s (match %.0f%%)", where, match.score * 100)
+        self.t_map_odom = match.pose @ inverse(at)
+        self.state = OK
+        self.searches = 0
+        self._told = False
         self._poor = 0
+        self._good_frame(odo)
+        fix = Fix(
+            odo.stamp,
+            self.t_map_odom @ odo.pose,
+            OK,
+            match.score,
+            odo,
+            moved=localized,
+        )
+        self.last = fix
+        return fix
+
+    def _unfound(self, odo: OdometryResult) -> Fix:
+        """A fix that says the robot isn't localized."""
+        fix = Fix(
+            odo.stamp, self.t_map_odom @ odo.pose, self.state, self._last_match, odo
+        )
+        self.last = fix
+        return fix
+
+    def _look(self, odo: OdometryResult) -> Fix:
+        """One frame while not localized: start the next search when due."""
+        cfg = self.config
+        if self._busy or self.scans < cfg.init_frames:
+            return self._unfound(odo)
+        due = odo.stamp >= self._search_at
+        if not due and self._searched_from is not None:
+            # Somewhere new: the last search's wait doesn't apply.
+            moved = np.linalg.norm(odo.pose[:2, 3] - self._searched_from[:2, 3])
+            due = moved > 1.0
+        if due:
+            # The robot stands still before the first fix, so wait for that
+            # search; later ones leave the frames coming.
+            first = self.searches == 0 and self.state == INITIALIZING
+            self._start_search(odo, wait=first or not cfg.background)
+            fix = self._take_search(odo)
+            if fix is not None:
+                return fix
+        return self._unfound(odo)
 
     # -- tracking ------------------------------------------------------
 
@@ -476,10 +764,17 @@ class Localizer:
         imu: list[ImuSample] | None = None,
         prior: np.ndarray | None = None,
     ) -> Fix:
+        """The robot's pose at this frame. While it isn't localized, gathers
+        scans and searches for it; the fix says so (:attr:`Fix.localized`)."""
         cfg = self.config
         odo = self.odometry.update(frame, imu, prior)
         self._remember(odo)
         self._frames += 1
+        found = self._take_search(odo)
+        if found is not None:
+            return found
+        if self.state == INITIALIZING:
+            return self._look(odo)
         predicted = self.t_map_odom @ odo.pose
         ratio = self.last.match_ratio if self.last else 0.0
         matched: np.ndarray | None = None
@@ -488,22 +783,39 @@ class Localizer:
             t, _, converged = self.match(source, predicted)
             matched = t if converged else None
             ratio = self.score(t, odo.points)
-            jump = np.linalg.norm(t[:2, 3] - predicted[:2, 3])
-            if converged and ratio >= cfg.lost_ratio and jump < 1.0:
-                rate = 1.0 if self.state == LOST else cfg.correction_rate
+            near = converged and np.linalg.norm(t[:2, 3] - predicted[:2, 3]) < 1.0
+            if self.state == LOST:
+                # Back where it was lost (someone stood in the way): found
+                # again, by the same bar as any search.
+                if not near or ratio < MATCH_RATIO:
+                    return self._look(odo)
+                self._job += 1
+                self.searches = 0
+                self.state = OK
+                self._good_frame(odo)
+                self.t_map_odom = t @ inverse(odo.pose)
+            elif near and ratio >= cfg.lost_ratio:
                 self.t_map_odom = blend_pose(
-                    self.t_map_odom, t @ inverse(odo.pose), rate
+                    self.t_map_odom, t @ inverse(odo.pose), cfg.correction_rate
                 )
             if ratio >= cfg.good_ratio:
                 self._poor = 0
                 self.state = OK
             elif ratio >= cfg.lost_ratio:
                 self._poor = 0
-                self.state = WEAK if self.state != LOST else LOST
+                self.state = WEAK
             else:
                 self._poor += 1
                 if self._poor >= cfg.lost_frames:
+                    _logger.info("lost on the map (match %.0f%%)", ratio * 100)
+                    self._job += 1
                     self.state = LOST
+                    self.searches = 0
+                    self._search_at = -math.inf
+            if self.state != LOST:
+                self._check(odo, ratio)
+        elif self.state == LOST:
+            return self._look(odo)
         pose = self.t_map_odom @ odo.pose
         fix = Fix(odo.stamp, pose, self.state, ratio, odo)
         if matched is not None:
@@ -512,6 +824,91 @@ class Localizer:
             fix.residual_yaw = float(abs(math.atan2(gap[1, 0], gap[0, 0])))
         self.last = fix
         return fix
+
+    def _good_frame(self, odo: OdometryResult) -> None:
+        """The pose matches: the next check is :attr:`check_after` away."""
+        self._check_wait = self.config.check_wait
+        self._search_at = odo.stamp + self.config.check_after
+
+    def _check(self, odo: OdometryResult, ratio: float) -> None:
+        """Search the whole map once the tracked match stays under the bar."""
+        cfg = self.config
+        if ratio >= MATCH_RATIO:
+            self._good_frame(odo)
+        elif odo.stamp >= self._search_at and not self._busy:
+            self._start_search(odo, wait=not cfg.background)
+            self._search_at = odo.stamp + self._check_wait
+            self._check_wait = min(self._check_wait * 2, cfg.check_wait_max)
+
+
+@dataclass
+class _Ranking:
+    """The best cell of each half-metre block of a map, per heading."""
+
+    scores: np.ndarray  # (heading, row, column), -inf where the robot can't be
+    x: np.ndarray
+    y: np.ndarray
+    yaws: np.ndarray
+
+    def _turn(self, yaw: float) -> np.ndarray:
+        """How far each heading is from ``yaw`` (rad)."""
+        return np.abs((self.yaws - yaw + math.pi) % (2 * math.pi) - math.pi)
+
+    def _pick(self, scores: np.ndarray, headings: np.ndarray) -> Pose2D | None:
+        """The best pose of ``scores``, a cut of some ``headings``."""
+        if not scores.size:
+            return None
+        k, row, col = np.unravel_index(int(scores.argmax()), scores.shape)
+        if not np.isfinite(scores[k, row, col]):
+            return None
+        h = headings[k]
+        return Pose2D(
+            float(self.x[h, row, col]),
+            float(self.y[h, row, col]),
+            float(self.yaws[h]),
+        )
+
+    def best(self, n: int) -> list[Pose2D]:
+        """The ``n`` best poses, each half a metre or 20 degrees from the others."""
+        left = self.scores.copy()
+        every = np.arange(len(self.yaws))
+        picked: list[Pose2D] = []
+        while len(picked) < n:
+            p = self._pick(left, every)
+            if p is None:
+                break
+            picked.append(p)
+            k = np.nonzero(self._turn(p.yaw) < math.radians(20))[0]
+            close = np.hypot(self.x[k] - p.x, self.y[k] - p.y) < 0.5
+            left[k] = np.where(close, -np.inf, left[k])
+        return picked
+
+    def near(self, at: Pose2D, radius: float, sectors: int = 6) -> list[Pose2D]:
+        """The best pose within ``radius`` of ``at`` facing each way."""
+        turns = [2 * math.pi * k / sectors for k in range(sectors)]
+        return self._around(at, radius, turns, math.pi / sectors)
+
+    def turned(self, at: Pose2D, radius: float = 4.0) -> list[Pose2D]:
+        """The best poses around ``at`` turned by 180 and 90 degrees."""
+        turns = [math.pi, math.pi / 2, -math.pi / 2]
+        return self._around(at, radius, turns, math.radians(15))
+
+    def _around(
+        self, at: Pose2D, radius: float, turns: list[float], spread: float
+    ) -> list[Pose2D]:
+        found = []
+        for turn in turns:
+            k = np.nonzero(self._turn(at.yaw + turn) <= spread + 1e-6)[0]
+            close = np.hypot(self.x[k] - at.x, self.y[k] - at.y) <= radius
+            found.append(self._pick(np.where(close, self.scores[k], -np.inf), k))
+        return [p for p in found if p is not None]
+
+
+def _same_place(a: np.ndarray, b: np.ndarray, metres: float, degrees: float) -> bool:
+    """Whether two ``T_map_base`` are within ``metres`` and ``degrees``."""
+    gap = inverse(a) @ b
+    turn = abs(math.atan2(gap[1, 0], gap[0, 0]))
+    return math.hypot(gap[0, 3], gap[1, 3]) < metres and turn < math.radians(degrees)
 
 
 def blend_pose(current: np.ndarray, target: np.ndarray, rate: float) -> np.ndarray:
@@ -555,6 +952,8 @@ class MapIndex:
     tree: object
     band: np.ndarray
     structure: cKDTree
+    # Made by the first search (see :meth:`Localizer._wall_field`).
+    field: tuple[np.ndarray, np.ndarray, float, float] | None = None
 
 
 # -- remembering where the robot was -----------------------------------------
@@ -584,10 +983,6 @@ def load_last_pose(map_name: str) -> Pose2D | None:
 
 # -- which saved map is the robot on? -----------------------------------------
 
-#: Share of wall-height points that must land on a saved map for
-#: :func:`find_map` to take it: stricter than a trusted fix
-#: (:attr:`LocalizerConfig.good_ratio`), since a wrong map is worse than none.
-FIND_MAP_RATIO = 0.7
 #: How long (s) :func:`find_map` keeps trying maps.
 FIND_MAP_BUDGET_S = 20.0
 
@@ -621,22 +1016,23 @@ def find_map(
     t_base_lidar: np.ndarray,
     names: Iterable[str] | None = None,
     *,
-    min_match: float = FIND_MAP_RATIO,
     budget_s: float = FIND_MAP_BUDGET_S,
     load: Callable[[str], Map] = Map.load,
     localizer: Callable[[Map, np.ndarray], Localizer] = Localizer,
     stop: Callable[[], bool] = lambda: False,
     scores: dict[str, float] | None = None,
+    effort: int = 0,
 ) -> MapMatch | None:
     """The saved map the robot is on, from a scan, or None.
 
     ``points_base`` is about a second of scans stacked in the base frame and
     ``level`` the base's IMU-levelled orientation (see :meth:`Localizer.locate`).
-    Each map (``names``, default :func:`maps_by_use`) is searched around
-    where the robot was last on it and then whole; the best match at or above
-    ``min_match`` wins. Stops trying more maps after ``budget_s`` or once
-    ``stop()`` is true. ``scores`` is filled with each tried map's score, so
-    a caller can say how close a search that found nothing came.
+    Each map (``names``, default :func:`maps_by_use`) is searched with
+    ``effort`` (see :meth:`Localizer.search`); the best match that finds the
+    robot (:attr:`Match.accepted`) wins. Stops trying more maps after
+    ``budget_s`` or once ``stop()`` is true. ``scores`` is filled with each
+    tried map's score, so a caller can say how close a search that found
+    nothing came.
     """
     start = time.monotonic()
     best: MapMatch | None = None
@@ -645,13 +1041,18 @@ def find_map(
             break
         try:
             loc = localizer(load(name), t_base_lidar)
-            pose, score = loc.locate(points_base, level)
+            match = loc.search(points_base, level, effort=effort, stop=stop)
         except Exception:  # noqa: BLE001 - a broken map is skipped
             _logger.warning("could not try map %s", name, exc_info=True)
             continue
-        _logger.info("map %s matches %.0f%%", name, score * 100)
+        _logger.info(
+            "map %s matches %.0f%% (%.0f%% elsewhere on it)",
+            name,
+            match.score * 100,
+            match.rival * 100,
+        )
         if scores is not None:
-            scores[name] = float(score)
-        if score >= min_match and (best is None or score > best.match):
-            best = MapMatch(name, np.asarray(pose, float), float(score))
+            scores[name] = match.score
+        if match.accepted and (best is None or match.score > best.match):
+            best = MapMatch(name, match.pose, match.score)
     return best

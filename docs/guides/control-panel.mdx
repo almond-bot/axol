@@ -301,10 +301,12 @@ With a [lidar](/hardware-setup/lidar), open the **Navigate** tab and turn on **M
 |---|---|
 | **Map** menu | **Live map** builds a map from where the robot is. A **Saved** map finds the robot on that map. |
 | **Reset map** | Clears the live map and starts again from where the robot is. |
-| **Find robot** | On a saved map, searches for the robot again. |
+| **Find robot** | On a saved map, starts the search for the robot over right away. The robot also searches by itself until it is found. |
 | **Save map** | Saves the live map so the robot can navigate on it. |
 | **Update map** | The robot drives around a saved map and adds what it sees now. |
 | **Delete map** | Deletes a saved map. |
+
+When the map starts, the robot looks for a saved map it is on and switches to it. It keeps looking while it stays in place. Choose a map or press **Reset map** to stop this.
 
 The view follows the robot as it drives and turns with it. Pan away and the view stays where you put it. Press **Follow robot**, at the bottom left of the view, to center the view on the robot again.
 

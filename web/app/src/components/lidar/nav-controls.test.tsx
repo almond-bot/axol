@@ -278,12 +278,23 @@ describe("NavControls", () => {
 
   it("says when the robot is lost, with no way to set its position by hand", async () => {
     await render(nav({ localization: { state: "lost", match: null } }))
-    expect(container.textContent).toContain("Lost: not on the map")
-    expect(container.textContent).toContain("press Find robot")
+    expect(container.textContent).toContain("Lost the robot on the map. Still looking…")
+    expect(container.textContent).toContain("drive it to another spot on the map")
     expect(button("Go here")!.disabled).toBe(true)
     expect(button("Save position")!.disabled).toBe(true)
     expect(button("Set position")).toBeUndefined()
     expect(ctl.layer.clickGo).toBe(false)
+  })
+
+  it("says what to do while it looks for the robot, and nothing once it is found", async () => {
+    await render(nav({ localization: { state: "searching", match: 0.4 } }))
+    expect(container.textContent).toContain("Finding the robot on the map…")
+    expect(container.textContent).toContain("Keep people and carts away from the robot.")
+    expect(container.textContent).not.toContain("%")
+    expect(button("Go here")!.disabled).toBe(true)
+    await render(nav({ localization: { state: "ok", match: 0.95 } }))
+    expect(container.textContent).toContain("On the map, 95% match")
+    expect(container.textContent).not.toContain("Keep people and carts away")
   })
 
   it("Esc drops the tool and the spot being placed", async () => {

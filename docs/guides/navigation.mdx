@@ -167,7 +167,7 @@ You can send the robot to a goal from the Teleop page or from a terminal.
     Open the [Teleop page](/guides/control-panel) and wait for **Motors off** or **Ready**. Open the **Navigate** tab and choose your map in **Map**.
   </Step>
   <Step title="Let the robot find itself">
-    Keep the robot still for a few seconds while it searches the map. The panel says **Finding the robot on the map** while it looks, then **On the map** with how well the scan matches. If it says **Lost: not on the map**, see [When the robot can't find itself](#when-the-robot-cant-find-itself).
+    Keep the robot still for a few seconds while it searches the map. The panel says **Finding the robot on the map** while it looks, then **On the map** with how well the scan matches. If it keeps looking, see [When the robot can't find itself](#when-the-robot-cant-find-itself).
   </Step>
   <Step title="Add waypoints">
     Press **Add waypoint**, then click the map where the waypoint goes. Hold the button and drag to set the way the robot should face there. Type a name, or keep the one filled in, and press **Save**. To save where the robot is now, press **Save position** instead.
@@ -271,14 +271,22 @@ axol nav.goto office bench dock --loop
 - Something close behind or beside the robot doesn't keep it from driving away from it, so it can leave a spot it was parked in, such as a desk.
 - It slows to half speed when something is within 0.7 m of the base.
 - It stops if it can no longer match its scan to the map.
+- When the match stays under 80% for 5 seconds, it checks the whole map. If it finds itself somewhere else, it stops. Choose where to go again.
 
 To see where the robot is on a saved map without driving it, pick the map in the **Map** menu on the **Navigate** tab.
 
 ## When the robot can't find itself
 
-The robot searches the whole map for itself. This takes a few seconds, so keep it still while it looks. It prefers the place it was last. If it can't find a clear match, the Teleop page says **Lost: not on the map**, `nav.run` shows **Not localized**, and it won't drive.
+The robot searches the whole map for itself. This takes a few seconds, so keep it still while it looks. At least 80% of what the lidar sees must be on the map, and no other place on the map may match about as well.
 
-- On the Teleop page, drive the robot into an area the map covers, then press **Find robot**.
+Until it finds such a match, the Teleop page says **Finding the robot on the map** and the robot won't drive to a goal. It searches again by itself, at most 15 seconds after the last search, and stops when it is found. If it loses its place later, the page says **Lost the robot on the map** and it looks again the same way.
+
+To help it find itself:
+
+- Move people and carts away from the robot, so the lidar can see the walls.
+- Drive the robot to another spot on the map, with a view of more of the room.
+- Press **Find robot** to search right away.
+- If the room has changed a lot since you made the map, make a new one.
 - In `nav.run`, press **Set robot pose by clicking** and click where the robot is, then a point it faces.
 - Or start `nav.run` with `--start X Y HEADING`, in metres and degrees on the map.
 

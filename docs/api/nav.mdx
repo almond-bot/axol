@@ -56,7 +56,7 @@ With `drive=None` the session finds the robot and plans, but never drives.
 |---|---|
 | `LidarOdometry` | Tracks the base's pose from scan to scan. `update(frame, imu)` returns the pose and the scan on the base. |
 | `MapBuilder` | Collects registered scans with `add(pose, points)`. `build(name)` returns a `Map`. |
-| `Localizer` | Finds the base on a `Map`. `initialize(frame)` searches near a guess, then `update(frame)` tracks it. |
+| `Localizer` | Finds the base on a `Map`. Call `update(frame)` with every frame: it searches the map until it finds the base, then tracks it. Use the pose only when the fix's `localized` is true. |
 | `Planner` | Plans a path on a map's grid with `plan(start, goal)`. Raises `NoPath` when there is none. |
 | `PathFollower` | Turns a path and the current pose into a velocity command with `command(pose)`. |
 | `ObstacleMonitor` | Checks a scan for obstacles near the base with `check(points, vx, vy)`. |
