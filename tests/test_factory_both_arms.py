@@ -1,0 +1,226 @@
+"""Factory calibration runs both arms together, taking turns on shoulder_3."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import io
+import sys
+import time
+import unittest
+from unittest import mock
+
+from almond_axol.cli.tune import factory, friction
+from almond_axol.motor import Joint
+
+
+def _args(**overrides: object) -> argparse.Namespace:
+    args = argparse.Namespace(
+        hub_serial="HUB",
+        velocities=[1.0],
+        profile="slow",
+        arms="both",
+        left_channel="can_l",
+        right_channel="can_r",
+        mass=[],
+        com=[],
+        keep_gravity=False,
+        one_arm_at_a_time=False,
+    )
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+class _Bus:
+    def __init__(self, channel: str) -> None:
+        self.channel = channel
+
+    async def __aenter__(self) -> _Bus:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+class _Motor:
+    def __init__(self, bus: _Bus, joint: Joint) -> None:
+        self.bus, self.joint = bus, joint
+
+    async def enable(self) -> None:
+        return None
+
+
+class FactoryBothArmsTest(unittest.TestCase):
+    """Drives ``_run`` with the hardware and the per-joint sweep faked."""
+
+    def _run(
+        self, args: argparse.Namespace, fail: tuple[str, Joint] | None = None
+    ) -> tuple[list[tuple[float, str, str, Joint]], list[str], str]:
+        events: list[tuple[float, str, str, Joint]] = []
+        torque_off = self.torque_off = []
+
+        async def calibrate_joint(motors, joint, is_left, *rest, **kw):
+            side = "left" if is_left else "right"
+            events.append((time.monotonic(), "start", side, joint))
+            print(f"  sweeping {joint.value}")
+            # Uneven sweep times, so the arms drift apart between turns.
+            await asyncio.sleep(0.004 if is_left else 0.007)
+            if fail == (side, joint):
+                raise RuntimeError(f"{side} {joint.value} failed")
+            events.append((time.monotonic(), "end", side, joint))
+            return {"friction": {}}
+
+        async def joint_frame_motors(raw, is_left):
+            return {j: mock.MagicMock(_is_left=is_left) for j in raw}
+
+        async def safe_torque_off(motors):
+            is_left = next(iter(motors.values()))._is_left
+            torque_off.append("left" if is_left else "right")
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(factory, "wheels_config", return_value=None),
+            mock.patch.object(factory, "CanBus", _Bus),
+            mock.patch.object(factory, "Motor", _Motor),
+            mock.patch.object(factory, "note_motor_models"),
+            mock.patch.object(factory, "joint_frame_motors", joint_frame_motors),
+            mock.patch.object(factory, "_enter_impedance_hold", mock.AsyncMock()),
+            mock.patch.object(factory, "_home_all", mock.AsyncMock()),
+            mock.patch.object(factory, "_safe_torque_off", safe_torque_off),
+            mock.patch.object(factory, "_calibrate_joint", calibrate_joint),
+            mock.patch.object(factory, "settings_link_overrides", return_value={}),
+            mock.patch.object(factory, "_warn_stock_gravity"),
+            mock.patch.object(factory, "supabase_credentials", return_value=None),
+            contextlib.redirect_stdout(out),
+        ):
+            asyncio.run(factory._run(args))
+        return events, torque_off, out.getvalue()
+
+    @staticmethod
+    def _spans(events, side, joint=None):
+        starts = {}
+        spans = []
+        for t, kind, s, j in events:
+            if s != side or (joint is not None and j != joint):
+                continue
+            if kind == "start":
+                starts[j] = t
+            else:
+                spans.append((starts.pop(j), t, j))
+        return spans
+
+    def test_arms_overlap_except_on_shoulder_3(self) -> None:
+        events, torque_off, _ = self._run(_args())
+        left, right = self._spans(events, "left"), self._spans(events, "right")
+        self.assertEqual(len(left), 7)
+        self.assertEqual(len(right), 7)
+        self.assertEqual(sorted(torque_off), ["left", "right"])
+
+        def overlaps(a, b):
+            return a[0] < b[1] and b[0] < a[1]
+
+        # Both arms sweep at the same time on the shared joints.
+        self.assertTrue(any(overlaps(a, b) for a in left for b in right))
+        # Nothing on the other arm overlaps either arm's shoulder_3.
+        for mine, theirs in ((left, right), (right, left)):
+            (solo,) = [span for span in mine if span[2] == Joint.SHOULDER_3]
+            self.assertFalse([b[2] for b in theirs if overlaps(solo, b)])
+        # Left goes first.
+        (l_s3,) = self._spans(events, "left", Joint.SHOULDER_3)
+        (r_s3,) = self._spans(events, "right", Joint.SHOULDER_3)
+        self.assertLessEqual(l_s3[1], r_s3[0])
+
+    def test_each_line_starts_with_its_arm(self) -> None:
+        _, _, out = self._run(_args())
+        sweeping = [line for line in out.splitlines() if "sweeping" in line]
+        self.assertEqual(len(sweeping), 14)
+        self.assertEqual(sum(s.startswith("Left  | ") for s in sweeping), 7)
+        self.assertEqual(sum(s.startswith("Right | ") for s in sweeping), 7)
+
+    def test_one_arm_at_a_time_runs_left_then_right(self) -> None:
+        events, _, out = self._run(_args(one_arm_at_a_time=True))
+        sides = [side for _, kind, side, _ in events if kind == "start"]
+        self.assertEqual(sides, ["left"] * 7 + ["right"] * 7)
+        self.assertNotIn("Left  | ", out)
+
+    def test_a_failure_stops_both_arms(self) -> None:
+        """One arm failing cancels the other; both turn off, the error is raised."""
+        stdout = sys.stdout
+        with self.assertRaisesRegex(RuntimeError, "right wrist_1 failed"):
+            self._run(_args(), fail=("right", Joint.WRIST_1))
+        self.assertEqual(sorted(self.torque_off), ["left", "right"])
+        self.assertIs(sys.stdout, stdout)
+
+
+class ArmTurnsTest(unittest.TestCase):
+    def test_waits(self) -> None:
+        turns = factory._ArmTurns()
+        self.assertEqual(turns.waits("left", Joint.WRIST_3), [])
+        self.assertEqual(turns.waits("right", Joint.ELBOW), [])
+        self.assertEqual(
+            turns.waits("left", Joint.SHOULDER_3), [("right", Joint.ELBOW)]
+        )
+        self.assertEqual(
+            turns.waits("right", Joint.SHOULDER_3),
+            [("left", Joint.ELBOW), ("left", Joint.SHOULDER_3)],
+        )
+        self.assertEqual(
+            turns.waits("left", Joint.SHOULDER_2), [("right", Joint.SHOULDER_3)]
+        )
+        self.assertEqual(
+            turns.waits("right", Joint.SHOULDER_2), [("left", Joint.SHOULDER_3)]
+        )
+        self.assertEqual(turns.waits("left", Joint.SHOULDER_1), [])
+
+
+class LabelledOutputTest(unittest.TestCase):
+    def test_partial_lines_wait_for_their_newline(self) -> None:
+        out = io.StringIO()
+        labelled = factory._LabelledOutput(out)
+
+        def write(label: str, text: str) -> None:
+            token = factory._ARM_LABEL.set(label)
+            try:
+                labelled.write(text)
+            finally:
+                factory._ARM_LABEL.reset(token)
+
+        write("L| ", "one")
+        write("R| ", "two\n")
+        write("L| ", " and more\nnext")
+        write("", "plain\n")
+        labelled.flush()
+        self.assertEqual(out.getvalue(), "R| two\nL| one and more\nplain\nL| next\n")
+
+
+class RampStallTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ramp_keeps_its_pace_after_a_stall(self) -> None:
+        """A blocked event loop pauses the ramp; it doesn't rush to catch up."""
+        sent: list[float] = []
+        target = 0.1
+
+        class Motor:
+            hold = None
+
+            async def get_position(self) -> float:
+                return target if len(sent) > 20 else 0.0
+
+        async def send_holds(motors, q, v=None) -> None:
+            sent.append(time.monotonic())
+            if len(sent) == 10:
+                time.sleep(0.2)  # the event loop is blocked elsewhere
+
+        with mock.patch.object(friction, "_send_holds", send_holds):
+            await friction._ramp_verified({Joint.ELBOW: Motor()}, {Joint.ELBOW: target})
+        after = sent[10:-1]  # the ramp's own steps after the stall
+        gaps = [b - a for a, b in zip(after, after[1:])]
+        period = 1.0 / friction._MOVE_HZ
+        # Back to back would be about 20 steps with no wait between them.
+        rushed = sum(gap < 0.5 * period for gap in gaps)
+        self.assertLessEqual(rushed, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
