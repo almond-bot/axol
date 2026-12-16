@@ -40,10 +40,12 @@ the body.
   :class:`~almond_axol.jog.reach.ReachJob` (:meth:`attach_reach`).
 - **Navigation** (:meth:`JogController.set_autopilot`): a
   :class:`BaseAutopilot` (the control panel's map, driving to a goal) steers
-  the base while a source is connected and holding nothing. Holding any
-  control, every source going quiet for :data:`NAV_LINK_GRACE_S`, or the
-  session ending stops it: the operator always wins. A shorter gap only
-  pauses the base, and the drive resumes when a source is back.
+  the base while a source is connected and holding nothing. Holding a
+  control past :data:`TAKEOVER_DEADZONE` (:attr:`HoldCommand.intends`), every
+  source going quiet for :data:`NAV_LINK_GRACE_S`, or the session ending
+  stops it: the operator always wins. A resting stick that drifts a little
+  doesn't. A shorter gap only pauses the base, and the drive resumes when a
+  source is back.
 
 The owner ticks the controller:
 
@@ -112,6 +114,12 @@ CONTACT_MAX_NM = 24.0
 # timeout stops it), so this only decides whether the drive resumes when a
 # flaky link (Wi-Fi without antennas, a busy server) comes back.
 NAV_LINK_GRACE_S = 5.0
+# A held command takes the base back from navigation only past this (a
+# normalized base velocity, or a gripper jog times its speed). A resting stick
+# that drifts just past the page's deadzone, scaled by the page's speed limit,
+# stays under it; a stick pushed a quarter of the way at the page's default
+# half speed is over it. The lift buttons always count.
+TAKEOVER_DEADZONE = 0.05
 # A plan is refused at execute time if any arm joint has moved further than
 # this from where the plan starts.
 PLAN_START_TOLERANCE_RAD = 0.02
@@ -246,6 +254,17 @@ class HoldCommand:
     def jogging(self) -> bool:
         """Whether a gripper jog is held."""
         return any(v != 0 for v in (*self.left, *self.right))
+
+    @property
+    def intends(self) -> bool:
+        """Whether someone is really driving: a base command or a gripper
+        jog past :data:`TAKEOVER_DEADZONE`, or a lift button."""
+        if self.lift != 0:
+            return True
+        if max(abs(self.vx), abs(self.vy), abs(self.wz)) >= TAKEOVER_DEADZONE:
+            return True
+        jog = max((abs(v) for v in (*self.left, *self.right)), default=0.0)
+        return jog * self.speed >= TAKEOVER_DEADZONE
 
 
 _IDLE = HoldCommand()
@@ -752,7 +771,15 @@ class JogController(TwoArmMoves):
                 autopilot.take_over(f"Stopped: the page lost its link to {self._name}.")
             return None, False
         self._nav_gap_since = None
-        if hold.engaged:
+        if hold.intends:
+            _logger.info(
+                "jog: a held control took over navigation: base %s, left %s, "
+                "right %s at speed %.2f",
+                hold.base,
+                hold.left,
+                hold.right,
+                hold.speed,
+            )
             autopilot.take_over("Stopped: you took over the controls.")
             return hold.base, False
         command = autopilot.base_command(now)

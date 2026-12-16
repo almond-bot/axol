@@ -17,6 +17,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from almond_axol.jog.backends import HardwareBackend, SimBackend, rest_q
+from almond_axol.jog.controller import HoldCommand
 from almond_axol.jog.session import (
     _IDLE,
     HOLD_TIMEOUT_S,
@@ -1160,6 +1161,40 @@ class JogAutopilotTest(unittest.TestCase):
         session.controller.base_command(None, 1.0 + NAV_LINK_GRACE_S + 0.01)
         self.assertFalse(pilot.navigating)
         self.assertEqual(pilot.messages, ["Stopped: the page lost its link to Jog."])
+
+    def test_a_resting_control_doesnt_take_over_but_a_real_one_does(self) -> None:
+        # A connected controller whose stick drifts just past the page's
+        # deadzone sends a tiny command: the agent's drive goes on.
+        session = JogSession(HardwareBackend(_FakeAxol(), _FakeJelly()), _FakePlanner)
+        controller = session.controller
+        pilot = _FakeAutopilot((0.2, 0.0, 0.0))
+        controller._autopilot = pilot
+        drift = HoldCommand(0.02, -0.01, 0.03, 0, (0.0, 0.04, 0.0, 0.0, 0.0, 0.0))
+        self.assertTrue(drift.engaged)
+        self.assertFalse(drift.intends)
+        self.assertEqual(
+            controller.base_command(drift, 0.0), ((0.2, 0.0, 0.0, 0), True)
+        )
+        # A gripper jog at zero speed moves nothing.
+        still_jog = HoldCommand(left=(1.0, 0, 0, 0, 0, 0), speed=0.0)
+        self.assertEqual(controller.base_command(still_jog, 0.1)[1], True)
+        self.assertTrue(pilot.navigating)
+        # A stick pushed a quarter of the way at half speed takes over at once.
+        push = HoldCommand(0.5 * (0.25 - 0.15) / 0.85, 0.0, 0.0, 0)
+        self.assertEqual(controller.base_command(push, 0.2), (push.base, False))
+        self.assertFalse(pilot.navigating)
+        self.assertEqual(pilot.messages, ["Stopped: you took over the controls."])
+        # So do a lift button, a turn and a gripper jog.
+        for hold in (
+            HoldCommand(lift=1),
+            HoldCommand(wz=-0.06),
+            HoldCommand(right=(0, 0, 0.2, 0, 0, 0), speed=0.5),
+        ):
+            pilot = _FakeAutopilot((0.2, 0.0, 0.0))
+            controller._autopilot = pilot
+            self.assertTrue(hold.intends)
+            self.assertFalse(controller.base_command(hold, 0.3)[1])
+            self.assertFalse(pilot.navigating)
 
     def test_sim_jog_refuses_navigation(self) -> None:
         session = JogSession(SimBackend("mobile"), _FakePlanner, rate=200.0)
