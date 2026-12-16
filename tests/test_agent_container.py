@@ -220,7 +220,7 @@ def _over(arm: _Arm, kept_at: tuple[float, float], tmp_path, monkeypatch):  # no
         )
     )  # fmt: skip
 
-    def see(_tools, _box, _arm, _T):  # noqa: ANN001, ANN202
+    def see(_tools, _box, _arm, _T, _hang):  # noqa: ANN001, ANN202
         if not arm.sees:
             return None, "nothing with a rim shows there"
         # Far off, the view cuts the box: its middle seems nearer than it is.
@@ -268,3 +268,21 @@ def test_nothing_is_let_go_where_the_rim_does_not_show(tmp_path, monkeypatch) ->
     # A robot without a camera there goes by the place kept.
     arm.hardware = False
     assert _over(arm, (0.46, 0.0), tmp_path, monkeypatch)[1] is None
+
+
+def test_a_part_hanging_in_front_of_the_camera_is_not_the_rim() -> None:
+    """What the gripper holds is seen too, higher than the rim."""
+    at = (0.46, 0.0)
+    part = (
+        np.array([0.43, 0.0, DESK + 0.13]),
+        np.array([0.03, 0.012, 0.012]),
+        np.eye(3),
+    )
+    blocks = [*_blocks(at, (0.085, 0.112), 0.05, 10), part]
+    T = _camera((0.36, 0.0, 0.52))
+    points = c.points_of(_depth(T, blocks), K, T)
+    near = np.array([*at, DESK + 0.03])
+    rim, why = c.measure(points, near, below=DESK + 0.10)
+    assert rim is not None, why
+    assert np.linalg.norm(rim.centre[:2] - at) < 0.012
+    assert rim.height == pytest.approx(0.05, abs=0.004)

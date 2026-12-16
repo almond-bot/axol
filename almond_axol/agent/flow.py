@@ -126,6 +126,9 @@ LOOK_ABOVE_M = 0.10
 # at most this many times, until the gripper is within this of it (m).
 RIM_LOOKS = 4
 RIM_OFF_M = 0.008
+# What is this close under what the gripper holds (m), or higher, is taken for
+# it and not for a rim.
+HELD_CLEAR_M = 0.015
 # A container's rim is looked for up to this far from where it was kept (m).
 RIM_REACH_M = 0.15
 # A survey from the overhead camera doesn't change the size of a container a
@@ -1428,7 +1431,7 @@ def place_in(
     # The overhead camera only says about where it is. The wrist camera sees
     # the whole rim from here: over its middle, or nothing is let go.
     try:
-        box, why = _centre_over(tools, space, box, side, q, T, poses, steps, out)
+        box, why = _centre_over(tools, space, box, side, q, T, poses, steps, out, held)
     except AgentError as exc:
         return _stopped(tools, out, side, "centre over it", str(exc), still_holds)
     if why is not None:
@@ -1544,15 +1547,20 @@ def _rim_at_least(tools: RobotTools, opening: dict[str, Any]) -> float:
 
 
 def _see_rim(
-    tools: RobotTools, box: Item, arm: str, T: np.ndarray
+    tools: RobotTools, box: Item, arm: str, T: np.ndarray, hang: float = 0.0
 ) -> tuple[boxes.Rim | None, str]:
     """``box``'s rim as ``arm``'s wrist camera sees it now (torso frame),
-    or None and why not."""
+    or None and why not. ``hang``: how far what it holds reaches past the
+    fingertips (m)."""
     camera = f"{arm}_arm"
     tools._wait_fresh(camera)  # noqa: SLF001
     look, _msg = tools._take_look(camera)  # noqa: SLF001
     points = boxes.points_of(look.depth, look.K, np.asarray(T) @ look.T_scene_cam)
-    return boxes.measure(points, ws.opening(box, T)["centre"], RIM_REACH_M)
+    tip, _ = tools._tip(tools._session(), arm)  # noqa: SLF001
+    held = float(tip[2]) - _fingertip_drop(tools) - hang
+    return boxes.measure(
+        points, ws.opening(box, T)["centre"], RIM_REACH_M, below=held - HELD_CLEAR_M
+    )
 
 
 def _centre_over(
@@ -1565,6 +1573,7 @@ def _centre_over(
     poses: Any,
     steps: list[str],
     out: dict[str, Any],
+    held: Item | None = None,
 ) -> tuple[Item, str | None]:
     """Bring ``arm``'s gripper over the middle of ``box``'s opening as its
     wrist camera measures it, and keep the box as measured. Returns the box,
@@ -1576,7 +1585,7 @@ def _centre_over(
     for look in range(RIM_LOOKS):
         tools._check()  # noqa: SLF001
         try:
-            rim, why = _see_rim(tools, box, arm, T)
+            rim, why = _see_rim(tools, box, arm, T, _hang(held))
         except AgentError as exc:
             if str(exc) == STOPPED:
                 raise

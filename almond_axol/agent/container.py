@@ -19,6 +19,7 @@ Lengths are in metres, in the frame the points come in (z up).
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -125,25 +126,34 @@ def support(points: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
 
 
 def measure(
-    points: np.ndarray, near: np.ndarray, reach: float = 0.15
+    points: np.ndarray,
+    near: np.ndarray,
+    reach: float = 0.15,
+    below: float | None = None,
 ) -> tuple[Rim | None, str]:
     """The opening nearest ``near`` (its middle as kept), from
     ``points`` (``(h, w, 3)``, :func:`points_of`), or None and why not.
-    ``reach``: how far from there any of it may be."""
+    ``reach``: how far from there any of it may be. ``below``: nothing at
+    this height (z) or over it counts: what the gripper holds hangs in front
+    of the camera, higher than any rim."""
     import cv2  # noqa: PLC0415
 
     flat = points.reshape(-1, 3)
+    if below is not None:
+        flat = np.where(flat[:, 2:] < below, flat, np.nan)
     plane = support(flat)
     if plane is None:
         return None, "the surface it stands on doesn't show"
     normal, middle = plane
     seen = np.isfinite(flat).all(axis=1)
-    x = flat[seen]
+    edge = np.ones(points.shape[:2], bool)
+    edge[2:-2, 2:-2] = False
+    x, at_edge = flat[seen], edge.reshape(-1)[seen]
     up = (x - middle) @ normal
     near = np.asarray(near, np.float64)
     side = reach + ACROSS_MAX_M / 2
     inside = (np.abs(x[:, :2] - near[:2]) < side).all(axis=1) & (up < RIM_MAX_M)
-    x, up = x[inside], up[inside]
+    x, up, at_edge = x[inside], up[inside], at_edge[inside]
     if len(x) < 500:
         return None, "its place is out of view"
     n = int(2 * side / CELL_M) + 1
@@ -151,21 +161,35 @@ def measure(
     high = np.full((n, n), -np.inf)
     np.maximum.at(high, (cells[:, 1], cells[:, 0]), up)
     known = np.isfinite(high)
+    # Where the edge of the image is: what reaches it may go on outside.
+    border = np.zeros((n, n), bool)
+    border[cells[at_edge, 1], cells[at_edge, 0]] = True
     # What the camera sees at all, without the holes between its pixels.
     view = cv2.morphologyEx(known.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7)))
+    # The view's own outline. What is dark inside it is hidden by something in
+    # front (what the gripper holds, a finger, the container's own wall).
+    whole = np.zeros_like(view)
+    cv2.fillConvexPoly(whole, cv2.convexHull(np.argwhere(view > 0)[:, ::-1]), 1)
+    hidden = (whole > 0) & ~known
     best: tuple[float, Rim] | None = None
     why = "nothing with a rim shows there"
-    for level in LEVELS_M:
+    for level, joined in itertools.product(LEVELS_M, (False, True)):
         stands = (high > level).astype(np.uint8)
         stands = cv2.morphologyEx(stands, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        if joined:
+            # Pieces that meet where it is hidden are one thing.
+            stands = ((stands > 0) | hidden).astype(np.uint8)
         count, labels, stats, _ = cv2.connectedComponentsWithStats(
             stands, connectivity=8
         )
         for label in range(1, count):
             if stats[label, cv2.CC_STAT_AREA] < 30:
                 continue
+            here = (labels == label) & known & (high > level)
+            if int(here.sum()) < 30:
+                continue
             rim, told = _ring(
-                (labels == label) & known, high, known, view, side, reach, near, plane
+                here, high, known, border, side, reach, near, plane, joined
             )
             if rim is None:
                 why = told or why
@@ -182,11 +206,12 @@ def _ring(
     here: np.ndarray,
     high: np.ndarray,
     known: np.ndarray,
-    view: np.ndarray,
+    border: np.ndarray,
     side: float,
     reach: float,
     near: np.ndarray,
     plane: tuple[np.ndarray, np.ndarray],
+    joined: bool,
 ) -> tuple[Rim | None, str]:
     """The opening one thing of the height map has (its cells ``here``), or
     None and why it has none ("" when it is only something else)."""
@@ -197,12 +222,13 @@ def _ring(
     ring = here & (high > RIM_SHARE * rim_at)
     if int(ring.sum()) < 30:
         return None, ""
-    # A few cells off it (what lies inside and reaches its height) don't
-    # stretch the outline: the rim is its largest piece.
-    joined = cv2.dilate(ring.astype(np.uint8), np.ones((5, 5), np.uint8))
-    _, pieces, sizes, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
-    largest = 1 + int(np.argmax(sizes[1:, cv2.CC_STAT_AREA]))
-    ring &= pieces == largest
+    if not joined:
+        # A few cells off it (what lies inside and reaches its height) don't
+        # stretch the outline: the rim is its largest piece.
+        near_by = cv2.dilate(ring.astype(np.uint8), np.ones((5, 5), np.uint8))
+        _, pieces, sizes, _ = cv2.connectedComponentsWithStats(near_by, connectivity=8)
+        largest = 1 + int(np.argmax(sizes[1:, cv2.CC_STAT_AREA]))
+        ring &= pieces == largest
     rows, cols = np.nonzero(ring)
     hull = cv2.convexHull(np.c_[cols, rows].astype(np.int32))
     (_, _), (a, b), angle = cv2.minAreaRect(hull.astype(np.float32))
@@ -244,12 +270,7 @@ def _ring(
     row, col = best[np.argmin(np.linalg.norm(best - middle_px, axis=1))]
     centre = np.array([col + 0.5, row + 0.5]) * CELL_M - side
 
-    # Cut off: part of the rim is where the camera's view ends, so it may go
-    # on. Holes the container itself hides don't end the view.
-    outer = cv2.morphologyEx(view, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
-    ends = cv2.dilate((outer == 0).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
-    lost = ends[way[order][:, 0], way[order][:, 1]] & ~on
-    cut = float(ends[rows, cols].mean()) > 0.05 or float(lost.mean()) > 0.03
+    cut = int((border & ring).sum()) >= 2
 
     tilt = math.radians(angle)
     ax = np.array([math.cos(tilt), math.sin(tilt)])
