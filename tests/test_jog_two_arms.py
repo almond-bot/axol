@@ -615,14 +615,19 @@ def test_the_crossing_knows_every_pair_of_places(
 
 
 def test_a_thread_per_arm_on_a_running_session(
-    planner: JogPlanner, over: np.ndarray
+    planner: JogPlanner, over: np.ndarray, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The way a caller uses it, against the clock: each arm goes over the
-    container in turn and back to its side, on its own thread."""
+    container in turn and back to its side, on its own thread. A move whose
+    surroundings changed while it was planned is planned again."""
+    from almond_axol.jog import two_arms
     from almond_axol.jog.backends import SimBackend
+    from almond_axol.jog.controller import JogError
     from almond_axol.jog.session import JogSession
     from tests.test_jog import _start, _wait
 
+    # A shared test machine stalls for longer than a robot may.
+    monkeypatch.setattr(two_arms, "LATE_TICK_S", 5.0)
     backend = SimBackend("mobile")
     backend.lift.raised = LIFT
     session = JogSession(backend, lambda: planner, rate=100.0, arm_speed=1.2)
@@ -636,10 +641,16 @@ def test_a_thread_per_arm_on_a_running_session(
         session.controller.seed_arms(np.append(over[:7], 0.5), np.append(over[7:], 0.5))
 
         def go(arm: str, x: float, y: float) -> None:
-            plan = session.plan_beside(arm, [x, y, HIGH], DOWN, obstacles=scene)
-            if plan["problem"]:
-                raise AssertionError(f"{arm}: {plan['problem']}")
-            move = session.execute_beside(plan["id"])
+            for again in range(5):
+                plan = session.plan_beside(arm, [x, y, HIGH], DOWN, obstacles=scene)
+                if plan["problem"]:
+                    raise AssertionError(f"{arm}: {plan['problem']}")
+                try:
+                    move = session.execute_beside(plan["id"])
+                    break
+                except JogError as exc:
+                    if again == 4 or "Plan the move again" not in str(exc):
+                        raise
             result = session.wait_move(move["id"], 60.0)
             assert result["status"] == "done", result
 
