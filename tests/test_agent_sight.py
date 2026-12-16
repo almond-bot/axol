@@ -31,7 +31,15 @@ RED_AT = {"left one": (0.45, 0.15), "near one": (0.50, 0.17), "far one": (0.545,
 
 
 class _Holding(_Desk):
-    """The desk world, with a held block drawn between the fingertips."""
+    """The desk world, with a held block drawn between the fingertips. There
+    is no depth there: the robot's mask cuts out the gripper and what it
+    holds."""
+
+    def _render(self, camera: Any, off: Any, *, hidden: bool) -> Any:
+        depth, rgb = super()._render(camera, off, hidden=hidden)
+        if not hidden and camera[2, 3] - self.tip_scene()[2] < 0.1:
+            depth = np.where(depth < 0.1, 0.0, depth).astype(np.float32)
+        return depth, rgb
 
     def _layers(self) -> list[Any]:
         layers = super()._layers()
@@ -145,7 +153,8 @@ def test_a_pick_finds_its_item_among_others_alike_with_the_aim_off(reds: Any) ->
     assert item.what == "red block" and item.look is not None
     _, out = flow.pick_item(reds.tools, reds.space, "near one")
     assert out["ok"] is True, out
-    assert out["centred"]["others_matched"] == 2
+    # One look from where it lined up shows one of the two others.
+    assert out["centred"]["others_matched"] >= 1
     assert out["centred"]["aim_off_cm"][:2] == pytest.approx([-3.5, 1.0], abs=0.3)
     assert out["by_sight"]["seen"] == "yes", out["by_sight"]
     assert reds.desk.where()["near one"] == "held"
@@ -190,6 +199,10 @@ def test_an_object_that_moves_as_the_gripper_comes_in_is_aimed_at_again(
     reds: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tools, desk = reds.tools, reds.desk
+    # Without a servo: planned moves centre it, and a guard watches it.
+    monkeypatch.setattr(
+        tools, "servo_on", lambda arm, chosen, prompt, **kw: (None, chosen)
+    )
     closed: list[int] = []
 
     class _Follow:
@@ -664,3 +677,30 @@ def test_a_long_look_is_asked_for_in_a_few_words() -> None:
         ("", ""),
     ):
         assert ws._short(looks) == short  # noqa: SLF001
+
+
+def test_the_model_loads_when_the_chat_opens_and_the_agent_is_told_of_it(
+    finder: Any,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from almond_axol.agent.chat import SYSTEM_PROMPT
+    from tests.test_agent_flow import _desk_chat
+
+    chat, _session, _desk = _desk_chat(finder, tmp_path)
+    warmed: list[bool] = []
+    monkeypatch.setattr(finder, "warm", lambda sim: warmed.append(sim))
+    asyncio.run(chat.handle({"type": "open"}))
+    assert warmed == [True]
+    status = {"model": "sam3", "running": None, "loaded": False}
+    monkeypatch.setattr(finder, "status", lambda sim: status)
+    assert "SAM 3 is installed" in chat.state()["vision_model"]
+    status.update(running="sam3", loaded=True, encoder="TensorRT")
+    assert chat.state()["vision_model"] == "SAM 3 is running on TensorRT."
+    assert "You have SAM 3" in SYSTEM_PROMPT
+    # A robot without one isn't asked to load it.
+    chat.tools._servo = None  # noqa: SLF001
+    asyncio.run(chat.handle({"type": "open"}))
+    assert len(warmed) == 1

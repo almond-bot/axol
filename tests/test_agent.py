@@ -2420,10 +2420,22 @@ class _Servo:
         self.outcome = outcome
         self.runs: list[dict[str, Any]] = []
         self.missing: str | None = None
+        self.prompts: list[Any] = []
         self.followed = [0.0, 0.0, 0.0]
 
     def unavailable(self, *, sim: bool) -> str | None:
         return self.missing
+
+    def find(self, packet: Any, prompt: Any, **kw: Any) -> Any:
+        """A part 2 cm wide and 5 cm long, where the hub's table is."""
+        from almond_axol.servo.types import TargetEstimate
+
+        self.prompts.append(prompt)
+        return TargetEstimate(
+            seq=1, t=0.0, found=True, confidence=0.9, box=[300, 190, 340, 210],
+            top=[0.5, 0.25, 0.22], normal=[0, 0, 1], grasp_axis=[1, 0, 0],
+            width_m=0.02, length_m=0.05,
+        )  # fmt: skip
 
     def run(self, session, arm, camera, prompt, target, **kw: Any) -> Any:
         from almond_axol.servo.control import ServoResult
@@ -2518,8 +2530,9 @@ def test_what_the_servo_followed_is_counted_once() -> None:
             "quaternion": [0.0, 0.0, 0.0, 1.0],
         }
         was = track.applied.copy()
+        camera, prompt = tools._overhead_servo("overhead", 319.5, 199.5)  # noqa: SLF001
         _did, after = tools._servo_in(  # noqa: SLF001
-            session, "left", "overhead", 319.5, 199.5, chosen, None, was
+            session, "left", camera, prompt, chosen, None, was
         )
         # Where the way down goes: the pick's place and what the track says
         # was followed, together the one movement.
@@ -2549,26 +2562,29 @@ def test_a_servo_that_loses_the_object_or_is_stopped_ends_the_pick() -> None:
 
 
 def test_servo_to_follows_a_pixel_a_box_or_words() -> None:
-    tools, _session, servo = _servo_tools()
+    tools, session, servo = _servo_tools()
     out = tools.servo_to("overhead", x=299.5, y=199.5, standoff_cm=8)
     run = servo.runs[-1]
-    assert out["arm"] == "left" and out["result"] == "done"
+    assert out["arm"] == "left" and out["result"] == "done" and out["ok"]
     assert out["target_moved_cm"] == 1.2 and out["off_by_cm"] == 0.2
-    assert np.allclose(run["prompt"].point, (299.5, 199.5))
-    assert run["target"].pose is None
-    assert run["target"].standoff_m == pytest.approx(0.08)
-    tools.servo_to("overhead", box=(280, 180, 340, 220), until="contact")
-    run = servo.runs[-1]
-    assert run["prompt"].box == pytest.approx((280, 180, 340, 220))
-    assert run["until"] == "contact"
+    assert np.allclose(servo.prompts[0].point, (299.5, 199.5))
+    # The fingertips 8 cm above its top; they end 5 mm past the tip frame.
+    assert np.allclose(run["target"].pose[0], [0.5, 0.25, 0.22 + 0.08 + 0.005])
+    # Planned first, 10 cm above it, and then followed by what was found there.
+    assert session.moves[0][1][2] == pytest.approx(0.22 + STANDOFF_M + 0.005)
+    assert run["prompt"].box == (300, 190, 340, 210)
+    tools.servo_to("overhead", box=(280, 180, 340, 220))
+    assert servo.prompts[-1].box == pytest.approx((280, 180, 340, 220))
     tools.servo_to("overhead", text="red block", arm="right")
-    assert servo.runs[-1]["prompt"].text == "red block"
-    with pytest.raises(AgentError, match="which arm"):
-        tools.servo_to("overhead", text="red block")
+    assert servo.prompts[-1].text == "red block"
     with pytest.raises(AgentError, match="outside"):
         tools.servo_to("overhead", x=900, y=10)
     with pytest.raises(AgentError, match="until"):
         tools.servo_to("overhead", x=10, y=10, until="never")
+    with pytest.raises(AgentError, match="approach is one of"):
+        tools.servo_to("overhead", x=10, y=10, approach="sideways")
+    with pytest.raises(AgentError, match="can't feel contact"):
+        tools.servo_to("overhead", x=10, y=10, until="contact")
     servo.missing = "Visual servoing needs SAM 3."
     with pytest.raises(AgentError, match="needs SAM 3"):
         tools.servo_to("overhead", x=10, y=10)
@@ -2581,10 +2597,13 @@ def test_the_servo_tool_runs_from_the_chat(tmp_path: Path) -> None:
     chat = _chat(tmp_path, tools)
     tool = next(t for t in server_tools(chat) if t.name == "servo_to")
     assert tool.input_schema["required"] == ["camera"]
-    args = {"camera": "overhead", "box": [280, 180, 340, 220]}
+    args = {"camera": "overhead", "box": [280, 180, 340, 220], "approach": "front",
+            "standoff_cm": 4, "offset_cm": [0, 0, 2]}  # fmt: skip
     out = _result(asyncio.run(chat.servo_to(args, "left")))
     assert out["result"] == "done"
-    assert servo.runs[-1]["prompt"].box == pytest.approx((280, 180, 340, 220))
+    assert servo.prompts[-1].box == pytest.approx((280, 180, 340, 220))
+    tip = servo.runs[-1]["target"].pose[0]
+    assert np.allclose(tip, [0.5 - 0.04 - 0.005, 0.25, 0.22 + 0.02])
     reply = asyncio.run(chat.servo_to({"camera": "overhead"}, None))
     assert reply.get("is_error")
     assert tool_label("servo_to", {"arm": "left"}) == "Following with the left gripper"

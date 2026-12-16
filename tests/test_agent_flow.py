@@ -25,9 +25,13 @@ from almond_axol.agent import workspace as ws
 from almond_axol.agent.chat import SYSTEM_PROMPT, AgentChat, server_tools
 from almond_axol.agent.memory import AgentMemory
 from almond_axol.agent.robot import STANDOFF_M, AgentError, RobotTools
+from almond_axol.agent.grasp import axes_quat, quat_axes
 from almond_axol.scene import clouds as live_clouds
+from almond_axol.servo.control import ServoConfig
+from almond_axol.servo.geometry import rodrigues
 from almond_axol.servo.runner import ServoRunner
 from almond_axol.servo.segmenter import ColourSegmenter
+from almond_axol.servo.sources import CloudSource
 from tests.test_agent import (
     _H,
     _K,
@@ -322,9 +326,77 @@ class _DeskSession(_FakeSession):
         return super().go_to_rest(obstacles=obstacles)
 
 
+class _DeskArm:
+    """The fake session's gripper, driven by the servo: it goes where the
+    velocity it was last given takes it, by ``clock``."""
+
+    def __init__(self, session: Any, arm: str, clock: Any) -> None:
+        self.session, self.arm, self.clock = session, arm, clock
+        self._twist = np.zeros(3), np.zeros(3)
+        self._at = clock()
+
+    def tip(self) -> Any:
+        now = self.clock()
+        dt, self._at = now - self._at, now
+        tip = self.session.tip
+        linear, angular = self._twist
+        p = np.asarray(tip["position"], np.float64) + linear * dt
+        R = np.column_stack(quat_axes(tip["quaternion"]))
+        turn = float(np.linalg.norm(angular)) * dt
+        if turn > 1e-9:
+            R = rodrigues(angular / np.linalg.norm(angular), turn) @ R
+        q = axes_quat(*R.T) if turn > 1e-9 else list(tip["quaternion"])
+        self.session.tip = {"position": [float(v) for v in p], "quaternion": q}
+        return p, R
+
+    def drive(self, linear: np.ndarray, angular: np.ndarray) -> None:
+        self._twist = np.asarray(linear), np.asarray(angular)
+
+    def release(self) -> None:
+        self._twist = np.zeros(3), np.zeros(3)
+
+    halt = release
+
+
+class _Frames:
+    """A camera's frames, :data:`FPS` a second by ``clock``."""
+
+    FPS = 8.0
+
+    def __init__(self, scene: Any, slot: str, clock: Any) -> None:
+        self._source, self._clock = CloudSource(scene, slot), clock
+        self._last: Any = None
+        self._at = -1.0
+
+    def latest(self) -> Any:
+        if self._clock() - self._at >= 1.0 / self.FPS:
+            self._at, self._last = self._clock(), self._source.latest()
+        return self._last
+
+
+def _runner(clock: Any, factory: Any = ColourSegmenter) -> ServoRunner:
+    """The servo runner on ``clock``, for the fake session (:func:`_world`
+    gives it the scene)."""
+    runner = ServoRunner(
+        None,
+        factory=factory,
+        mode="inline",
+        clock=clock,
+        sleep=clock.sleep,
+        arm_factory=lambda session, arm: _DeskArm(session, arm, clock),
+        source_factory=lambda slot: _Frames(runner.scene, slot, clock),
+    )
+    return runner
+
+
+# On a busy machine the simulated arm gets fewer ticks and the camera fewer
+# frames: longer before either counts as stalled, lost or slow.
+PATIENT = ServoConfig(timeout_s=120.0, stall_s=20.0, lost_s=5.0, lost_max_s=20.0)
+
+
 @pytest.fixture
 def finder() -> Any:
-    runner = ServoRunner(None, factory=ColourSegmenter, mode="inline")
+    runner = _runner(_Clock())
     yield runner
     runner.close()
 
@@ -332,6 +404,7 @@ def finder() -> Any:
 def _world(finder: Any) -> tuple[RobotTools, _DeskSession, _Desk]:
     session = _DeskSession()
     desk = _Desk(session)
+    finder.scene = desk
     clock = _Clock()
     tools = RobotTools(
         lambda: session, desk, clock=clock, sleep=clock.sleep, grip_s=0.0, servo=finder
@@ -509,7 +582,9 @@ def test_the_wrist_camera_centres_a_pick_and_refines_the_kept_position(
     _, out = flow.pick_item(tools, space, "red block")
     assert out["ok"] is True and out["holding"] == "yes", out
     centred = out["centred"]
-    assert centred["centred"] is True and centred["moves"] >= 1
+    # The servo took it there, with no planned move in between.
+    assert centred["centred"] is True and centred["moves"] == 0
+    assert centred["servo"]["result"] == "done"
     assert centred["moved_cm"][:2] == pytest.approx([-2.5, 1.0], abs=0.5)
     assert desk.where()["red"] == "held"
     # What the wrist camera measured is the item's position now.
@@ -808,7 +883,11 @@ def test_three_items_go_in_the_bin_on_the_sim_robot(
     done = threading.Event()
     try:
         desk = _SimDesk(robot, (-0.08, 0.0, 0.2))
-        tools = RobotTools(lambda: robot.session, desk, grip_s=0.3, servo=finder)
+        # The robot's own clock and jog: the servo steers the sim arm.
+        servo = ServoRunner(
+            desk, factory=ColourSegmenter, mode="inline", config=PATIENT
+        )
+        tools = RobotTools(lambda: robot.session, desk, grip_s=0.3, servo=servo)
         chat = _chat(tmp_path, tools)
         by_name = _tools_of(chat)
         b = desk.bin

@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
-from . import flow, sight
+from . import flow, servoing, sight
 from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
@@ -208,6 +208,13 @@ chatting with you. Each arm has a parallel gripper. On Axol on Jelly the \
 arms sit on a lift and a driving base, and a robot with a lidar has a map \
 of the building.
 
+You have SAM 3, a vision model that runs on the robot. You don't call it by \
+name: survey and find use it to find things by words, servo_to and every pick \
+use it to follow an object with a camera while the gripper moves, and pick_item \
+and place_in use it to check that the item is between the fingers, or in the \
+container. robot_state says whether it is installed and running. So you don't need to \
+segment, align or verify these by hand.
+
 Do the operator's task with your tools and report briefly what you did and \
 what you saw. You act on your own: each tool moves the real robot as soon \
 as you call it. The operator can press Stop at any time.
@@ -224,8 +231,11 @@ the desk. Survey every object of the same kind on the desk, also the ones \
 you won't move: their layout tells them apart. For several objects of one \
 kind, give a pixel on each, or words with a count.
 3. For each item, call pick_and_place with the item and the container. One \
-call lines up, centres on the item with the wrist camera, grasps, lifts, \
-carries, lets go above the opening and goes back up. For another sequence \
+call lines up, centres on the item and follows it down with the wrist camera, \
+grasps, lifts, carries, lets go above the opening and goes back up. When it \
+can't tell which thing is the item, it returns the wrist image with what it \
+found numbered (candidates). Answer by calling the same tool again with number, \
+or x and y on the item: it goes on from there. Don't use align for that. For another sequence \
 use pick_item and place_in, or do_steps to run several tool calls in one \
 go when you are sure of them.
 4. Check each result on the image it returns. Every tool that moves an arm \
@@ -324,14 +334,23 @@ reach_point or a move_gripper and says whether each stage is clear, in \
 reach, and whether the lift or base would move. Nothing moves. Use it when \
 a move is near the robot's body, near something in the way, or at the \
 edge of the arm's reach.
-- When the robot has a visual servo, pick goes the last 10 cm watching \
-the object through the camera, so it lands even when the object moved a \
-little. If it says it lost the object or stopped on its way in, the \
-gripper is open near the object: look again and pick again.
-- servo_to brings a gripper over what a camera sees (a pixel, a box \
-around it, or a few words naming it) and follows it while it moves. Use \
-it to hover over something, or with until "contact" to come down until \
-the gripper touches it. Relay its result in plain words.
+- pick, and grasp after align, go the last 10 cm with a camera following \
+the object, so they land even when it moved a little. If one says it lost \
+the object or stopped on its way in, the gripper is open near the object: \
+look again and pick again.
+- servo_to holds a point of a gripper at a place relative to anything a \
+camera sees (a pixel, a box around it, or a few words naming it), and keeps \
+it there while that thing moves. You choose the way in (approach), how far \
+back (standoff_cm) and to which side (offset_cm) it stays, which point of the \
+gripper counts (point: the fingertips, one finger, or the end of what it \
+holds), and when it is done (until). Use it for more than picking: one finger \
+on a light switch with approach "front" and until "contact", a plug held over \
+a socket with point "held" and flat true, the fingers round a drawer handle \
+from the front, or staying with a cup someone carries with until "follow". \
+From far away it first goes there on a planned path. With the defaults it \
+lines up over something, and grasp then picks it up. When words fit several \
+things it returns them numbered: call it again with number. To pick a \
+surveyed item, use pick_item instead.
 - pick reports where the jaws stopped, as they closed and again after the \
 lift, and shows the picking arm's wrist camera after the lift. holding \
 "no" means they missed or the object slipped out. holding "yes" means they \
@@ -1008,6 +1027,16 @@ class AgentChat:
             await self.stop()
         elif kind == "reset":
             await self.reset()
+        elif kind == "open":
+            await self._warm()
+
+    async def _warm(self) -> None:
+        """Load the vision model while the operator types and the language
+        model reads, so the first survey doesn't wait for it."""
+        try:
+            await asyncio.to_thread(self.sight.warm)
+        except Exception:  # noqa: BLE001 - it loads with the first look then
+            _logger.warning("agent: warming the vision model failed", exc_info=True)
 
     async def send(self, text: str) -> None:
         if self._busy:
@@ -1093,6 +1122,7 @@ class AgentChat:
                 await self._drop_client()
                 return
             watch = asyncio.create_task(self._waiting_note())
+            await self._warm()
             settings = self.settings.get()
             if self._client is not None and self._client_settings != settings:
                 # A new model or effort: a new client that picks up this
@@ -1251,6 +1281,8 @@ class AgentChat:
             refused = self._run.refused
             if refused is not None:
                 refused["left"] -= 1
+            if failed and '"candidates"' in (result or ""):
+                return  # a question, not a refusal
             if name not in MOVE_TOOLS:
                 return
             if failed:
@@ -1843,6 +1875,19 @@ class AgentChat:
         content: list[dict[str, Any]] = []
         if arm is None and isinstance(result, dict):
             arm = result.get("arm")
+        own = result.pop(servoing.IMAGE, None)
+        if own is not None:
+            # The tool asks about an image of its own.
+            self._attach(name, own)
+            content.append(
+                {
+                    "type": "image",
+                    "data": base64.b64encode(own).decode("ascii"),
+                    "mimeType": "image/jpeg",
+                }
+            )
+            content.append({"type": "text", "text": json.dumps(self._seen(result))})
+            return {"content": content, "is_error": True}
         view = await self._wrist_after(name, arm)
         if view is not None and arm is not None:
             image, info = view
@@ -1901,9 +1946,15 @@ class AgentChat:
         camera = str(args.get("camera", ""))
         x, y, box = args.get("x"), args.get("y"), args.get("box")
         text = args.get("text")
-        until = "contact" if args.get("until") == "contact" else "aligned"
-        standoff = args.get("standoff_cm", 10.0)
-        standoff = float(standoff) if isinstance(standoff, (int, float)) else 10.0
+        how = {
+            key: args[key]
+            for key in (
+                "approach", "standoff_cm", "offset_cm", "point", "turn", "until",
+                "seconds", "flat",
+            )
+            if args.get(key) is not None
+        }  # fmt: skip
+        number = args.get("number")
         mark: tuple[float, float] | None = None
         if isinstance(box, list) and len(box) == 4:
             box = tuple(float(v) for v in box)
@@ -1922,15 +1973,17 @@ class AgentChat:
                 y=None if box is not None or mark is None else mark[1],
                 box=box,
                 text=None if mark is not None else str(text),
+                number=int(number) if isinstance(number, (int, float)) else None,
                 arm=arm,
-                until=until,
-                standoff_cm=standoff,
+                **how,
             )
 
         if mark is not None:
             at = {"camera": camera, "x": mark[0], "y": mark[1]}
-            return await self.at_point("servo_to", at, lambda *_: work())
-        return await self.run_tool("servo_to", work)
+            shown = await self.pixel("servo_to", at)
+            if isinstance(shown, dict):
+                return shown
+        return await self.steer("servo_to", arm, work)
 
     async def navigate(self, waypoint: str) -> dict[str, Any]:
         if self._nav_request is None or self._nav_now is None:
@@ -2125,6 +2178,7 @@ class AgentChat:
         items = self.workspace.items()
         if items:
             out["workspace"] = [f"{i.name}: {i.status}" for i in items]
+        out["vision_model"] = self.sight.says()
         return out
 
 
@@ -2373,8 +2427,8 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "robot_state",
         "What is connected now: the arms (each gripper's position in cm in the "
         "torso frame: x forward, y left, z up, and its opening from 0 closed to 1 "
-        "open), the lift, the cameras you can look through, and on a mobile "
-        "robot the map's waypoints.",
+        "open), the lift, the cameras you can look through, the vision model "
+        "and whether it is running, and on a mobile robot the map's waypoints.",
         schema({}, []),
     )
     async def robot_state(args: dict[str, Any]) -> dict[str, Any]:
@@ -2606,13 +2660,17 @@ def server_tools(chat: AgentChat) -> list[Any]:
 
     @tool(
         "servo_to",
-        "Bring a gripper over an object the camera sees and follow it while it "
-        "moves: the camera keeps watching it and the gripper keeps lining up. "
-        "Name the object by a pixel on it (x, y), a box around it, or a few "
-        "words (text, then give the arm). The gripper ends standoff_cm above "
-        "the object's top, pointing down, fingers across its narrow side. "
-        'With until "contact" it then comes down slowly until it touches. '
-        "It reports done, lost the object, stopped by a guard, or timed out.",
+        "Hold a point of a gripper at a place relative to something a camera "
+        "sees, and keep it there while that moves (visual servoing with SAM 3). "
+        "Name the thing by a pixel on it (x, y), a box around it, or a few words "
+        "(text). From far away the gripper first goes there on a planned path, "
+        "clear of what is in the way. Then the arm's wrist camera, when it shows "
+        "the thing, or the camera you name keeps watching it. The defaults line "
+        "up above something, fingers across its narrow side and open, for grasp "
+        "to pick it up. It reports done, contact, no_contact, lost, guard (why it "
+        "was stopped) or timeout, and which camera it followed with. With "
+        "candidates it asks which of several numbered things you mean: call it "
+        "again with number. It returns that arm's wrist image.",
         schema(
             {
                 "camera": _POINT["camera"],
@@ -2633,17 +2691,52 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 },
                 "text": {
                     "type": "string",
-                    "description": 'The object in a few words instead ("red block").',
+                    "description": 'The thing in a few words instead ("door handle", "blue mug").',
+                },
+                "number": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "With text, only after a result with candidates: which one.",
+                },
+                "flat": {
+                    "type": "boolean",
+                    "description": "True for a hole, a slot, a mark or anything else that lies in the surface round it.",
                 },
                 "arm": _ARM,
-                "until": {
-                    "type": "string",
-                    "enum": ["aligned", "contact"],
-                    "description": "aligned: stop lined up above it (default). contact: then come down until the gripper touches it.",
+                "approach": {
+                    "type": ["string", "array"],
+                    "items": {"type": "number"},
+                    "description": "The way in: above (default: down onto it), below, front (forward, away from the robot), left or right (from its left or right side), surface (square to its face), or the direction the fingers go as [x, y, z].",
                 },
                 "standoff_cm": {
                     "type": "number",
-                    "description": "How far above the object's top to line up (cm, default 10).",
+                    "description": "How far back from the thing's near face the point stays (cm, default 10).",
+                },
+                "offset_cm": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Keep it this far to the side of the thing's middle: forward, left, up (cm, default 0, 0, 0).",
+                },
+                "point": {
+                    "type": ["string", "array"],
+                    "items": {"type": "number"},
+                    "description": "What is held there: fingertips (between them, default), one_finger, held (the far end of what the gripper holds), or a point from between the fingertips as [along the way they close, across it, past them] (cm).",
+                },
+                "turn": {
+                    "type": "string",
+                    "enum": ["across", "keep"],
+                    "description": "across: the fingers close across its narrow side (default). keep: turned as it is now.",
+                },
+                "until": {
+                    "type": "string",
+                    "enum": ["aligned", "contact", "follow"],
+                    "description": "aligned: there and still (default). contact: then go on in, slowly, until it touches. follow: stay with it for seconds.",
+                },
+                "seconds": {
+                    "type": "number",
+                    "description": "With follow: how long (default 30, at most 120).",
                 },
             },
             ["camera"],
@@ -3217,6 +3310,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
             now = chat.setup_now()
             return "\n".join(
                 f"note {n['id']} [{n['topic']}] {n['text']}"
+                + memory.age(n)
                 + (
                     " (from the operator)"
                     if n.get("author") == "operator"
@@ -3621,8 +3715,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
         "last align) returned: where the fingers should touch the object, on "
         "opposite sides. The wrist camera's own depth places them relative to "
         "the gripper, and the gripper moves across (at most 8 cm) to line up "
-        "on them. It returns the new wrist image with the fingers marked. "
-        "Then grasp.",
+        "on them, with the wrist camera following the object. It returns the "
+        "new wrist image with the fingers marked. Then grasp, which goes on "
+        "following it. Not needed after pick_item: it centres by itself.",
         schema(
             {"arm": {"type": "string", "enum": ["left", "right"]}, **finger_points},
             ["arm", "x1", "y1", "x2", "y2"],
@@ -3767,19 +3862,19 @@ def server_tools(chat: AgentChat) -> list[Any]:
                         "properties": {
                             "name": {
                                 "type": "string",
-                                "description": 'What to call it ("resistor 1", "white box"). Left out: its words.',
+                                "description": 'What to call it ("left cup", "parts tray"). Left out: its words.',
                             },
                             "words": {
                                 "type": "string",
-                                "description": 'The object in a few words ("black resistor").',
+                                "description": 'The object in a few words ("green cup").',
                             },
                             "what": {
                                 "type": "string",
-                                "description": 'What kind of thing it is in common words, without its place or number: "screw", "resistor".',
+                                "description": 'What kind of thing it is in common words, without its place or number: "cup", "screwdriver".',
                             },
                             "looks": {
                                 "type": "string",
-                                "description": 'What it looks like, in at most four words, for a camera that doesn\'t know its name: colour, material and "part", "box" or another plain shape: "black metal part", "small metal screw". Not a trade name.',
+                                "description": 'What it looks like, in at most four words, for a camera that doesn\'t know its name: colour, material and "part", "box" or another plain shape: "clear plastic bottle", "small metal part". Not a trade name.',
                             },
                             "x": {
                                 "type": "number",
@@ -3859,20 +3954,44 @@ def server_tools(chat: AgentChat) -> list[Any]:
             "workspace", lambda: flow.listing(tools, space, chat.setup_now())
         )
 
+    # The answer to a pick that asked which thing is the item.
+    which = {
+        "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Only after a result with candidates: the number on the image that is the item.",
+        },
+        "x": {
+            "type": "number",
+            "description": "Instead of number: pixel column on the item in that image.",
+        },
+        "y": {"type": "number", "description": "Pixel row of that point."},
+    }
+
+    def answer_of(args: dict[str, Any]) -> dict[str, Any]:
+        number, x, y = args.get("number"), args.get("x"), args.get("y")
+        if isinstance(number, (int, float)):
+            return {"number": int(number)}
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            return {"pixel": (float(x), float(y))}
+        return {}
+
     @tool(
         "pick_item",
         "Pick up a surveyed item in one call, from where the arm is: line up "
-        "10 cm above its kept position, find it in the wrist camera and move "
-        "across until it is centred between the fingers, go in until the "
-        "fingers touch, close, lift, and go straight up to carry height. No "
-        "look and no go_to_rest is needed first. Every move is planned and "
-        "guarded as in pick. It returns the wrist image and one result: the "
-        "stage it reached, ok, holding and where the jaws stopped, and when "
-        "it stopped, why and what to do next.",
+        "10 cm above its kept position, find it in the wrist camera, centre on "
+        "it and come down while that camera follows it, go in until the "
+        "fingers touch, close, check that it is between the fingers, lift, and "
+        "go straight up to carry height. No look and no go_to_rest is needed "
+        "first. It returns the wrist image and one result: the stage it "
+        "reached, ok, holding and where the jaws stopped, and when it stopped, "
+        "why and what to do next. With candidates it asks which numbered thing "
+        "is the item: call it again with number, or x and y.",
         schema(
             {
                 "item": {"type": "string", "description": "The surveyed item's name."},
                 "arm": _ARM,
+                **which,
             },
             ["item"],
         ),
@@ -3881,7 +4000,9 @@ def server_tools(chat: AgentChat) -> list[Any]:
         name = str(args.get("item", ""))
         return await chat.flow_tool(
             "pick_item",
-            lambda: flow.pick_item(tools, space, name, arm=arm_of(args)),
+            lambda: flow.pick_item(
+                tools, space, name, arm=arm_of(args), **answer_of(args)
+            ),
         )
 
     def placing(args: dict[str, Any]) -> tuple[str, Any]:
@@ -3958,6 +4079,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
                     "description": "The surveyed container's name.",
                 },
                 "arm": _ARM,
+                **which,
             },
             ["item", "container"],
         ),
@@ -3974,6 +4096,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
                 arm=arm_of(args),
                 memory=chat.memory,
                 stamp=chat.setup_now(),
+                **answer_of(args),
             ),
         )
 

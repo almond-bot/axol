@@ -83,8 +83,8 @@ The agent can:
 - Look closer at a part of a camera image, enlarged up to 4 times.
 - Find an object by a few words, such as "black box". It marks the object on the image and reads its size. See [Find an object by name](#find-an-object-by-name).
 - Pick up an object, then lift it 10 cm. The agent marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. The fingers still close on the same two points. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. The last few centimeters are slow. If the fingers touch something, the arm stops at a light push, rises a few millimeters and closes there. See [How far in a pick goes](#how-far-in-a-pick-goes). If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
-- Follow an object with a gripper, watching it through a camera. See [Follow an object](#follow-an-object).
-- Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera. Yellow marks on the wrist image show where the fingers will close. If they miss the object's edges, the agent moves the gripper across to points it marks on the wrist image, up to 8 cm, then goes in from there.
+- Hold a gripper at a place relative to anything a camera sees, and keep it there while that thing moves. See [Follow an object](#follow-an-object).
+- Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera. Yellow marks on the wrist image show where the fingers will close. If they miss the object's edges, the agent marks the right points on the wrist image. The gripper moves across to them, up to 8 cm, then goes in from there.
 - Measure the size of an object or a gap, or how far something is from a gripper's fingers. Nothing moves.
 - Check a camera's depth when it is missing or looks wrong. See [When the depth is wrong](#when-the-depth-is-wrong).
 - Plan a pick or a move without moving, to check that it is clear and in reach first.
@@ -184,7 +184,7 @@ These steps show in the chat:
 |---|---|
 | **Finding the task's objects** | The survey. Nothing moves. |
 | **Reading the workspace** | The agent reads the list of surveyed items. Each one is on the desk, held, placed in a container or missing. |
-| **Picking up** an item | The gripper lines up 10 cm above the item. The vision model finds the item in the wrist camera and tells it from others like it by how they lie on the desk. The gripper moves across until the item is centered between the fingers, at most 3 times. Then it goes in, closes, lifts and goes straight up, clear of everything surveyed. |
+| **Picking up** an item | The gripper lines up 10 cm above the item. The vision model finds the item in the wrist camera and tells it from others like it by how they lie. The gripper centers on the item and comes down while that camera follows it. Then it closes, lifts and goes straight up, clear of everything surveyed. |
 | **Putting it in** a container | The gripper goes above the opening and turns so the jaws open along its long side. The wrist camera measures the rim from there, and the gripper moves over the middle of the opening. If the camera doesn't show the rim, the gripper keeps the object and the step stops. It comes down until the object is 2 cm above the rim, opens just enough to let go and goes straight back up. It never goes below the rim. |
 | **Moving** an item **in** a container | Both steps in one. The object goes in only when the jaws hold it well. |
 | **Running** steps | A short list of steps the agent is sure of, run one after the other. Each shows as a line with its number. |
@@ -192,7 +192,7 @@ These steps show in the chat:
 What to expect:
 
 - The kept positions stay right after the lift or the base moves, and while an arm hides the desk from the head camera.
-- If the wrist camera doesn't show the item, or shows two that could be it, the pick stops 10 cm above the desk with the gripper open. The agent then lines up on the wrist image itself, or surveys again.
+- If the wrist camera shows more than one thing that could be the item, the pick stops 10 cm above it with the gripper open. The agent gets the wrist image with each thing numbered and says which one it is. The pick goes on from there. If the item isn't in the image, the agent surveys again.
 - If the item moves while the gripper goes in, the gripper goes back up, centers on it again and goes in again, at most twice.
 - The agent checks the jaws again on the way to the container and before they open. If the object slipped out, the step stops and says where. An item counts as placed only when the jaws still held it as they opened.
 - A step that is refused or fails stops there. The chat shows the stage it reached and the reason. The agent doesn't repeat the same step blindly.
@@ -209,8 +209,8 @@ On a robot with [visual servoing installed](#install-visual-servoing), the robot
 | When | What it checks |
 |---|---|
 | After the gripper closes and lifts | Whether the item is between the fingers, or still on the desk. |
-| After the gripper lets go above a container | Whether the item is in the container. |
-| While the arms work | Whether an item is gone or has moved, and whether a container has moved. The head camera looks about once a second. |
+| After the gripper lets go above or near a container | Whether the item is in the container, or fell beside it. |
+| While the arms work | Whether an item is gone or has moved, and whether a container has moved. The head camera looks about once a second. An item counts as gone only when its place shows bare desk. |
 
 Each check says yes, no or unsure. It says unsure when an arm hides the view or the image shows too little. When a camera shows an item on the desk, the item counts as on the desk, even if the gripper's jaws stopped on something.
 
@@ -224,7 +224,7 @@ The agent can find an object from a few words instead of marking points on the i
 - The agent checks the marks on the image before it picks. If the words find the wrong object, it tries other words or marks the points itself.
 - When the gripper doesn't open wide enough for the object, the agent picks a narrower part.
 
-Finding by name uses Meta's SAM 3 camera model. See [Install visual servoing](#install-visual-servoing). The model loads the first time the agent uses it, so plan for up to a minute.
+Finding by name uses Meta's SAM 3 camera model. See [Install visual servoing](#install-visual-servoing). The model loads when you open the chat or send a message. Plan for up to a minute before the first find.
 
 ## When the depth is wrong
 
@@ -270,25 +270,35 @@ The robot keeps the agent's last 50 arm moves, with the scene each one planned a
 
 ## Follow an object
 
-On a robot with visual servoing installed, the agent can follow an object with a gripper. It keeps watching the object through the head camera and keeps the gripper lined up over it, even when the object moves.
+On a robot with visual servoing installed, the agent can hold a gripper at a place relative to something a camera sees. The camera keeps watching, so the gripper stays there when the thing moves.
 
-- **Pick.** The last 10 cm of a pick follow the object. The pick still lands when the object moved a little, or the first look placed it a little off.
-- **Follow.** Ask the agent to hold a gripper over an object, or to come down until the gripper touches it. The gripper stops 10 cm above the object's top unless you ask for another height. It points down, with the fingers across the object's narrow side.
+- **Pick.** The last 10 cm of a pick follow the object in the wrist camera, until the fingers hide it. The pick still lands when the object moved a little, or the first look placed it a little off.
+- **Anything else.** Say what to hold the gripper at, and from which side. Some examples:
+  - "Hold the left gripper 5 cm above the mug."
+  - "Press the light switch with one finger, from the front."
+  - "Put your fingers round the drawer handle."
+  - "Hold the plug over the socket."
+  - "Stay with the cup while I move it, for 20 seconds."
+
+From far away, the gripper first goes to about 10 cm from the thing on a planned path, clear of what is in the way. From there it steers by a camera. It uses its own wrist camera when that camera shows the thing and the robot's [cameras are calibrated](/operations/camera-calibration). Otherwise it uses the camera the agent looked through.
+
+The agent names the thing in words or marks it on an image. When the words fit several things, it gets the image with each one numbered and chooses one.
 
 The gripper moves at most 4 cm/s while it follows. It stops when one of these happens:
 
 | What happens | What the agent tells you |
 |---|---|
-| The gripper is lined up on the object. | The step finished. |
-| The gripper touched the object. Only when you asked it to come down until it touches. | The step finished. |
-| The camera lost the object for 1.5 s, or the object jumped more than 8 cm. | It lost sight of the object. |
-| The arm met something, you took over the arms, or a guard stopped it. | What stopped it. |
-| 30 s passed. | It ran out of time. |
+| The gripper is in place. | The step finished. |
+| The gripper touched something. Only when you asked it to go in until it touches. | The step finished. |
+| The time you asked it to follow for passed. At most 2 minutes. | The step finished. |
+| The camera lost the object for 1.5 s, or the object moved more than 8 cm (30 cm when you asked it to follow). | It lost sight of the object. |
+| The arm met something, the 3D scene shows something in the way, or you took over the arms. | What stopped it. |
+| It wasn't in place within 30 s. | It ran out of time. |
 | You pressed **Stop**, `Esc` or **Stop motion**. | It stopped. |
 
 When a pick stops on its way in, the gripper is open near the object. The agent can look again and pick again.
 
-The first time the agent follows an object, the camera model loads. Plan for up to a minute, and longer the first time on a robot, while it downloads. It stays loaded while the agent works on a task, and for 5 minutes after.
+The camera model loads when you open the chat or send a message. Plan for up to a minute, and longer the first time on a robot, while it downloads. It stays loaded while the agent works on a task, and for 5 minutes after. Ask the agent whether its vision model is running to find out which one it uses.
 
 ### Install visual servoing
 
@@ -324,6 +334,8 @@ The agent keeps what it learns between tasks. Press the **Memory** button at the
 Each message you send starts with the notes, poses and skills that match its words.
 
 Each note and pose is kept with the robot setup it was learned on: the robot model, the gripper, the wrist camera, the lift height and where the base stood on the map. On another setup, or after the base moved, the agent treats it as a hint and checks it before it relies on it.
+
+A note about a tool that failed holds for the robot's software it was written on. After an update, the agent tries the tool again instead of relying on the note.
 
 On the **Memory** view you can:
 

@@ -23,16 +23,22 @@ and says the stage, why, and what to do next. It never tries the same move
 again by itself.
 
 **Seeing for itself.** Before a grasp, :func:`pick_item` finds the object in
-the wrist camera's own image and moves across until it is centred between
-the fingers (at most :data:`ALIGN_TRIES` moves). :mod:`.sight` tells it from
-the others like it by how they all lie, so the arm's aim may be several
-centimetres off. As the gripper goes in, the wrist camera follows the object
-until the fingers hide it. If it moves, the gripper comes back up and centres
-again (at most :data:`REAIM_TRIES` times). Only when the image doesn't show
-the object, or could show more than one, does the tool stop lined up and hand
-the wrist image to the agent, which aligns by hand. What the wrist camera
-measured becomes the item's kept position. After a close and after a drop
-the cameras check what the jaws say (:func:`grip_seen`).
+the wrist camera's own image. :mod:`.sight` tells it from the others like it
+by how they all lie, so the arm's aim may be several centimetres off. From
+there a servo goes on (:meth:`~.robot.RobotTools.servo_on`): the wrist camera
+keeps watching the object while the gripper centres on it and comes down,
+until the fingers hide it. It follows an object that moves. One it loses is
+lined up on and found again, at most :data:`REAIM_TRIES` times. An object too
+far across for the servo is first lined up on with a planned move (at most
+:data:`ALIGN_TRIES`), and without a servo those moves centre it and a guard
+watches it on the way in.
+
+When the image could show more than one, or the object doesn't lie as
+surveyed, the tool stops lined up and asks once: it returns the wrist image
+with what it found numbered, and goes on from there when it is called again
+with a number or a pixel. What the wrist camera measured becomes the item's
+kept position. After a close and after a drop the cameras check what the jaws
+say (:func:`grip_seen`).
 
 **Carrying.** After a grasp or a place the gripper goes straight up to a
 carry height that clears every kept item and container's rim, and the next
@@ -71,6 +77,7 @@ from .robot import (
     AgentError,
     Look,
     RobotTools,
+    ServoStopped,
     _cm,
     _shifted,
     encode_jpeg,
@@ -114,6 +121,9 @@ POSE_LOW_M = 0.01
 # A grip counts as closing on, or letting go of, a kept item this close to
 # the fingertips (m, across).
 NEAR_ITEM_M = 0.04
+# What an arm lets go of this close to a container's opening (m, across) may
+# be in it: the wrist camera looks. The survey's outline can be that far off.
+NEAR_BOX_M = 0.05
 
 # Above a container, its walls limit how far the jaws open until the
 # fingertips are this far above the rim (m): the arm can be a few
@@ -907,11 +917,21 @@ def line_up_item(
 
 
 def _centre(
-    tools: RobotTools, space: Workspace, item: Item, arm: str, steps: list[str]
+    tools: RobotTools,
+    space: Workspace,
+    item: Item,
+    arm: str,
+    steps: list[str],
+    told: sight.Found | None = None,
 ) -> dict[str, Any]:
-    """Centre ``arm``'s lined-up gripper on ``item`` from its wrist camera
-    (see the module docs). ``centred`` True, or False with ``why``. Once
-    centred, what goes in next follows the object in that camera."""
+    """Centre ``arm``'s lined-up gripper on ``item`` from its wrist camera and
+    come down on it as far as that camera sees it (see the module docs).
+    ``centred`` True, or False with ``why``. Without a servo it only centres,
+    and what goes in next follows the object in that camera. ``told``: where
+    the language model said it is."""
+    from ..servo.types import Prompt  # noqa: PLC0415
+    from .servoing import within_servo  # noqa: PLC0415
+
     eyes = sight.of(tools, space)
     why = eyes.unavailable()
     if why is not None:
@@ -924,8 +944,11 @@ def _centre(
         chosen = lined.chosen
         aim = np.asarray(chosen.grasp.point, np.float64)
         axis = np.asarray(chosen.grasp.axis, np.float64)
-        tools._wait_fresh(f"{arm}_arm")  # noqa: SLF001
-        found, why = eyes.find(arm, item)
+        found, why = told, ""
+        told = None
+        if found is None:
+            tools._wait_fresh(f"{arm}_arm")  # noqa: SLF001
+            found, why = eyes.find(arm, item)
         if found is None:
             return {
                 "centred": False,
@@ -935,14 +958,41 @@ def _centre(
         off = found.point - aim
         off = off - axis * float(off @ axis)
         far = float(np.linalg.norm(off))
-        if far <= CENTRED_M and not found.thing.cut:
+        close = far <= CENTRED_M and not found.thing.cut
+        again = chosen if close else _on_found(tools, item, arm, chosen, found, off)
+        if not found.thing.cut and within_servo(again, chosen):
+            aligned = lined.aligned + off
+            did, after = tools.servo_on(
+                arm,
+                again,
+                Prompt(box=tuple(found.thing.box)),  # type: ignore[arg-type]
+                aligned=aligned,
+                learned=found.shift - aligned,
+            )
+            if did is not None:
+                by = np.asarray(after.grasp.point) - np.asarray(again.grasp.point)
+                _refine(tools, space, item, arm, found, by)
+                steps.append("centred and came down with the wrist camera following it")
+                out: dict[str, Any] = {
+                    "centred": True,
+                    "off_cm": did.get("off_by_cm", 0.0),
+                    "moves": move,
+                    "aim_off_cm": [_cm(v) for v in found.shift],
+                    "others_matched": found.others,
+                    "servo": did,
+                }
+                went = moved + off + by
+                if float(np.linalg.norm(went)) > CENTRED_M:
+                    out["moved_cm"] = [_cm(v) for v in went]
+                return out
+        if close:
             _refine(tools, space, item, arm, found)
             # Whatever was corrected on the way, this is the arm's aim error.
             lined.learned = found.shift - lined.aligned
             lined.chosen = dataclasses.replace(
                 chosen, track=eyes.follow(arm, item, found)
             )
-            out: dict[str, Any] = {
+            out = {
                 "centred": True,
                 "off_cm": _cm(far),
                 "moves": move,
@@ -962,23 +1012,7 @@ def _centre(
         # Line up again on what the wrist camera measured, as align does, and
         # no further at a time than align moves.
         step = off * min(1.0, ALIGN_MAX_M / max(far, 1e-9))
-        point = aim + step + axis * float((found.point - aim) @ axis)
-        if item.grasp_by == "agent" or found.thing.cut:
-            half = np.asarray(chosen.closing, np.float64) * (chosen.width / 2.0)
-        else:
-            grasp_axis = np.asarray(found.thing.grasp_axis, np.float64)
-            grasp_axis = grasp_axis - axis * float(grasp_axis @ axis)
-            norm = float(np.linalg.norm(grasp_axis))
-            if norm < 1e-6:
-                grasp_axis, norm = np.asarray(chosen.closing, np.float64), 1.0
-            half = grasp_axis / norm * (found.thing.width_m / 2.0)
-        again = tools.grasp_at(
-            point,
-            point - half,
-            point + half,
-            arm=arm,
-            surface=item.height if item.height > 0 else None,
-        )
+        again = _on_found(tools, item, arm, chosen, found, step)
         tools._check_support(again)  # noqa: SLF001
         tools._line_up_to(  # noqa: SLF001
             again,
@@ -994,6 +1028,61 @@ def _centre(
             "wrist camera"
         )
     return {"centred": False, "why": "It didn't centre."}
+
+
+def _on_found(
+    tools: RobotTools,
+    item: Item,
+    arm: str,
+    chosen: Any,
+    found: sight.Found,
+    step: np.ndarray,
+) -> Any:
+    """``chosen`` moved ``step`` across onto what the wrist camera ``found``,
+    the fingers across its narrow side as that camera measured it."""
+    aim = np.asarray(chosen.grasp.point, np.float64)
+    axis = np.asarray(chosen.grasp.axis, np.float64)
+    point = aim + step + axis * float((found.point - aim) @ axis)
+    if item.grasp_by == "agent" or found.thing.cut:
+        half = np.asarray(chosen.closing, np.float64) * (chosen.width / 2.0)
+    else:
+        grasp_axis = np.asarray(found.thing.grasp_axis, np.float64)
+        grasp_axis = grasp_axis - axis * float(grasp_axis @ axis)
+        norm = float(np.linalg.norm(grasp_axis))
+        if norm < 1e-6:
+            grasp_axis, norm = np.asarray(chosen.closing, np.float64), 1.0
+        half = grasp_axis / norm * (found.thing.width_m / 2.0)
+    return tools.grasp_at(
+        point,
+        point - half,
+        point + half,
+        arm=arm,
+        surface=item.height if item.height > 0 else None,
+    )
+
+
+def _centre_on(
+    tools: RobotTools,
+    space: Workspace,
+    item: Item,
+    arm: str,
+    steps: list[str],
+    told: sight.Found | None,
+) -> dict[str, Any]:
+    """:func:`_centre`, again from a new line-up when the servo lost the item
+    on the way (at most :data:`REAIM_TRIES` times)."""
+    for again in range(REAIM_TRIES + 1):
+        try:
+            return _centre(tools, space, item, arm, steps, told)
+        except ServoStopped as exc:
+            if exc.outcome != "lost" or again == REAIM_TRIES:
+                raise
+        told = None
+        steps.append(
+            "it went out of sight as the gripper came in, so it lined up again"
+        )
+        line_up_item(tools, space, item.name, arm=arm)
+    raise AgentError("The object kept moving.")
 
 
 def _grasp_watched(
@@ -1067,13 +1156,23 @@ def grip_seen(
 
 
 def _refine(
-    tools: RobotTools, space: Workspace, item: Item, arm: str, found: sight.Found
+    tools: RobotTools,
+    space: Workspace,
+    item: Item,
+    arm: str,
+    found: sight.Found,
+    by: np.ndarray | None = None,
 ) -> None:
-    """Keep what the wrist camera measured as ``item``'s position."""
+    """Keep what the wrist camera measured as ``item``'s position, moved
+    ``by`` since (torso frame, m)."""
     T = tools._torso_now()  # noqa: SLF001
     if T is None:
         return
     thing = found.thing
+    if by is not None:
+        thing = dataclasses.replace(
+            thing, top=[float(v) for v in np.asarray(thing.top) + by]
+        )
     sight.of(tools, space).place(item.name, thing, f"{arm}_arm", T)
     if item.grasp_by == "agent":
         return
@@ -1097,17 +1196,72 @@ def _refine(
         _logger.warning("agent: keeping a refined grasp failed", exc_info=True)
 
 
+def _told(
+    tools: RobotTools,
+    space: Workspace,
+    item: Item,
+    arm: str | None,
+    number: int | None,
+    pixel: tuple[float, float] | None,
+) -> tuple[str, sight.Found]:
+    """The arm that asked about ``item``, and where the answer says it is."""
+    eyes = sight.of(tools, space)
+    side = arm if arm in ("left", "right") else eyes.asking(item.name)
+    if side is None:
+        raise AgentError(
+            f"There is no question open about {item.name}. Call it without "
+            "number, x and y."
+        )
+    lined = tools._lined.get(side)  # noqa: SLF001
+    if lined is None:
+        raise AgentError(
+            f"The {side} gripper isn't lined up any more, so that image no longer "
+            "holds. Call it without number, x and y."
+        )
+    tools._still_lined(side, lined)  # noqa: SLF001
+    return side, eyes.told(side, item, number=number, pixel=pixel)
+
+
+def _ask(
+    tools: RobotTools, space: Workspace, arm: str, item: Item, out: dict[str, Any]
+) -> bytes | None:
+    """Ask the language model which thing in ``arm``'s wrist image is
+    ``item``: the numbered image, with the question in ``out``. None when the
+    image shows nothing to choose from."""
+    asked = sight.of(tools, space).ask(arm)
+    if asked is None:
+        return None
+    jpeg, rows = asked
+    out.update(
+        ok=False,
+        stage="centre",
+        stopped=out["centred"]["why"],
+        candidates=rows,
+        next=f"The image is the {arm}_arm camera, with what the vision model found "
+        f"numbered. Which one is {item.name}? Call the same tool again with the same "
+        "arguments and number, or x and y on the middle of it. The gripper goes on "
+        "from here: don't use align. If it isn't in the image, go to rest and "
+        "survey again.",
+    )
+    return jpeg
+
+
 def pick_item(
     tools: RobotTools,
     space: Workspace,
     name: str,
     *,
     arm: str | None = None,
+    number: int | None = None,
+    pixel: tuple[float, float] | None = None,
 ) -> tuple[bytes | None, dict[str, Any]]:
     """Pick the kept item ``name`` in one call: line up over it, centre on
     it from the wrist camera, go in, close, lift and go up to carry height.
     Returns the wrist image and one result: the ``stage`` it reached,
-    ``ok``, what the jaws say, and what to do when it stopped."""
+    ``ok``, what the jaws say, and what to do when it stopped.
+
+    ``number`` or ``pixel``: the answer to the numbered wrist image an
+    earlier call stopped with. It goes on from where the gripper is."""
     out: dict[str, Any] = {"item": name}
     steps: list[str] = []
     out["steps"] = steps
@@ -1115,7 +1269,12 @@ def pick_item(
     try:
         item = _item_to_pick(space, name)
         out["item"] = item.name
-        jpeg, lined = line_up_item(tools, space, item.name, arm=arm)
+        told = None
+        if number is not None or pixel is not None:
+            side, told = _told(tools, space, item, arm, number, pixel)
+            lined = {"arm": side, "step": "went on from where it was lined up"}
+        else:
+            _jpeg, lined = line_up_item(tools, space, item.name, arm=arm)
         side = str(lined["arm"])
         out["arm"] = side
         steps.append(lined["step"])
@@ -1132,14 +1291,17 @@ def pick_item(
         steps.append("this arm has no wrist camera, so it went in as planned")
     else:
         try:
-            centred = _centre(tools, space, item, side, steps)
+            centred = _centre_on(tools, space, item, side, steps, told)
         except AgentError as exc:
             return _stopped(
                 tools, out, side, "centre", str(exc),
-                "The gripper is lined up over the item and open. Check the "
-                "image, then align and grasp by hand, or survey again.",
+                "The gripper is near the item and open. Check the image, then "
+                "pick it again once, or go to rest and survey again.",
             )  # fmt: skip
         out["centred"] = centred
+        asked = None if centred["centred"] else _ask(tools, space, side, item, out)
+        if asked is not None:
+            return asked, out
         if not centred["centred"]:
             return _stopped(
                 tools, out, side, "centre", centred["why"],
@@ -1880,6 +2042,8 @@ def pick_and_place(
     arm: str | None = None,
     memory: Any = None,
     stamp: dict[str, Any] | None = None,
+    number: int | None = None,
+    pixel: tuple[float, float] | None = None,
 ) -> tuple[bytes | None, dict[str, Any]]:
     """:func:`pick_item` then :func:`place_in`, one result. It goes on to
     the place only when the jaws say they hold the item, and well."""
@@ -1888,7 +2052,7 @@ def pick_and_place(
         raise AgentError(
             f"{box.name} isn't a container. Survey it with container true."
         )
-    jpeg, picked = pick_item(tools, space, name, arm=arm)
+    jpeg, picked = pick_item(tools, space, name, arm=arm, number=number, pixel=pixel)
     out: dict[str, Any] = {
         "item": picked.get("item", name),
         "container": box.name,
@@ -1903,6 +2067,8 @@ def pick_and_place(
             stopped=why or "The jaws can't tell whether they hold the item.",
             next=picked.get("next"),
         )
+        if "candidates" in picked:
+            out["candidates"] = picked.pop("candidates")
         return jpeg, out
     side = str(picked["arm"])
     placed_jpeg, placed = place_in(
@@ -1943,7 +2109,29 @@ def _fingertips(tools: RobotTools, arm: str) -> np.ndarray | None:
 def _let_go(tools: RobotTools, space: Workspace, held: Item, arm: str) -> str:
     """Set ``held``'s status after ``arm`` opened: in the container it is
     over, else on the desk where the gripper is. Missing unless the jaws
-    still held it when they opened."""
+    still held it when they opened. Over or near a container that arm's wrist
+    camera looks where it went, as after :func:`place_in`."""
+    said = _let_go_there(tools, space, held, arm)
+    T, tip = tools._torso_now(), _fingertips(tools, arm)  # noqa: SLF001
+    if said == MISSING or T is None or tip is None:
+        return said
+    for box in space.items():
+        if not box.is_container or not ws.inside(box, T, tip, NEAR_BOX_M):
+            continue
+        seen = sight.of(tools, space).inside(box.name, held.name, arm=arm)
+        if seen.yes:
+            said = ws.placed_in(box.name)
+        elif seen.no:
+            said = ON_DESK
+        else:
+            return said
+        space.update(held.name, status=said, arm=arm)
+        return said
+    return said
+
+
+def _let_go_there(tools: RobotTools, space: Workspace, held: Item, arm: str) -> str:
+    """:func:`_let_go` by where the gripper is alone."""
     if tools.released.get(arm, "yes") != "yes":
         space.update(held.name, status=MISSING)
         return MISSING

@@ -10,8 +10,17 @@ that explains the most:
 - A pair counts when the thing is within :data:`TOLERANCE_M` of the item's
   shifted place, its size is possible for it, and it looks like it did in
   the survey (:func:`~almond_axol.servo.things.look_distance`).
+- A long item lies the way it did in the survey, within :data:`TURN_MAX_DEG`.
 - An item that should be in view and has no pair counts against the shift,
-  and so does a shift far from the one the arm is known to have.
+  and so does a shift far from the one the arm is known to have: the more,
+  the better the arm's aim is known (``aim_m``).
+
+**Honest about a far shift.** A layout whose shift is further than ``aim_m``
+from the known one is an exception to explain, not an answer: it takes
+:data:`FAR_PAIRS` pairs to be sure, and at most half as many items missing.
+The camera's pose, not the arm's aim, may be what is wrong. An item that is the
+only one of its kind needs no layout: the only thing like it in view, which a
+phrase for it found, is it, wherever it went.
 
 The layout is what tells identical items apart. With one of them in view,
 or two layouts that fit as well, the answer is not ``sure``.
@@ -49,8 +58,15 @@ SURE_WORDS = 0.5
 MISSING_COST = 0.35
 UNSEEN_COST = 0.15
 BESIDE_M = 0.008
-# What the largest allowed shift away from the known one costs.
+# What a shift as far from the known one as the arm's aim may be off costs.
 SHIFT_COST = 0.5
+# A long thing (this many times longer than wide) lies within this of the way
+# the item lay (degrees), and what that much costs a pair.
+LONG = 1.6
+TURN_MAX_DEG = 40.0
+TURN_COST = 0.3
+# A layout further than the arm's aim may be off needs this many pairs.
+FAR_PAIRS = 3
 # The best layout is sure when it beats the next one, which has the item on
 # another thing, by this.
 MARGIN = 0.2
@@ -72,6 +88,8 @@ class Kept:
     look: Sequence[float] | None = None
     phrases: Sequence[str] = ()
     """The phrases that describe it, for a thing a phrase found."""
+    across: np.ndarray | None = None
+    """The way across its narrow side (a line), when known."""
 
 
 @dataclass
@@ -129,6 +147,32 @@ def alike(kept: Kept, thing: Thing) -> float | None:
     return max(0.05, 1.0 - cost)
 
 
+def turned(kept: Kept, thing: Thing) -> float | None:
+    """How far (degrees) ``thing`` lies turned from ``kept``, about the
+    vertical; None when either is too round to say, or not known."""
+    if kept.across is None or thing.cut:
+        return None
+    if kept.length < LONG * kept.width or thing.length_m < LONG * thing.width_m:
+        return None
+    a = np.asarray(kept.across, np.float64)[:2]
+    b = np.asarray(thing.grasp_axis, np.float64)[:2]
+    size = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if size < 1e-9:
+        return None
+    return math.degrees(math.acos(min(1.0, abs(float(a @ b)) / size)))
+
+
+def _fit(kept: Kept, thing: Thing) -> float:
+    """:func:`alike`, less for the way it lies; 0: it can't be it there."""
+    like = alike(kept, thing) or 0.0
+    by = turned(kept, thing)
+    if by is None or like <= 0.0:
+        return like
+    if by > TURN_MAX_DEG:
+        return 0.0
+    return max(0.05, like - TURN_COST * by / TURN_MAX_DEG)
+
+
 def _lay(
     kept: Sequence[Kept],
     places: np.ndarray,
@@ -139,6 +183,7 @@ def _lay(
     prior: np.ndarray,
     in_view: Callable[[np.ndarray], bool] | None,
     ignore: Callable[[Thing, np.ndarray], bool] | None,
+    aim_m: float,
 ) -> Layout:
     """The best pairing under one shift, and what it is worth."""
     from scipy.optimize import linear_sum_assignment  # noqa: PLC0415
@@ -170,7 +215,7 @@ def _lay(
         else:
             out.missing.append(item.name)
             out.score -= MISSING_COST
-    out.score -= SHIFT_COST * float(np.linalg.norm(shift - prior)) / MAX_SHIFT_M
+    out.score -= SHIFT_COST * float(np.linalg.norm(shift - prior)) / aim_m
     return out
 
 
@@ -182,17 +227,19 @@ def layouts(
     max_shift: float = MAX_SHIFT_M,
     in_view: Callable[[np.ndarray], bool] | None = None,
     ignore: Callable[[Thing, np.ndarray], bool] | None = None,
+    aim_m: float = MAX_SHIFT_M,
 ) -> list[Layout]:
     """Every distinct way the kept items lie on the things, the best first.
     ``prior`` is the shift the arm is known to have, ``in_view`` says
     whether a torso-frame point shows in the image, and ``ignore`` which
-    things don't count under a shift (those in a container)."""
+    things don't count under a shift (those in a container). ``aim_m`` is how
+    far from ``prior`` the arm's aim may be."""
     if not kept or not things:
         return []
     known = np.zeros(2) if prior is None else np.asarray(prior, np.float64)[:2]
     places = np.array([np.asarray(k.at, np.float64)[:2] for k in kept])
     spots = np.array([t.top[:2] for t in things], np.float64)
-    fit = np.array([[alike(k, t) or 0.0 for t in things] for k in kept])
+    fit = np.array([[_fit(k, t) for t in things] for k in kept])
     args = (kept, places, things, spots, fit)
     found: dict[tuple[tuple[str, int], ...], Layout] = {}
     tried: set[tuple[int, int]] = set()
@@ -205,7 +252,7 @@ def layouts(
         if cell in tried:
             continue
         tried.add(cell)
-        layout = _lay(*args, shift, known, in_view, ignore)
+        layout = _lay(*args, shift, known, in_view, ignore, aim_m)
         if not layout.pairs:
             continue
         # The shift that fits every pair, not only the first. Things cut
@@ -219,11 +266,25 @@ def layouts(
         if offs:
             mean = np.mean(offs, axis=0)
             if float(np.linalg.norm(mean)) <= max_shift:
-                layout = _lay(*args, mean, known, in_view, ignore)
+                layout = _lay(*args, mean, known, in_view, ignore, aim_m)
         key = tuple(sorted(layout.pairs.items()))
         if key and (key not in found or layout.score > found[key].score):
             found[key] = layout
     return sorted(found.values(), key=lambda a: -a.score)
+
+
+def _alone(kept: Sequence[Kept], things: Sequence[Thing], name: str, j: int) -> bool:
+    """Whether item ``name`` and thing ``j`` are like each other and like
+    nothing else here, and the item's own words found the thing."""
+    like = {
+        (k.name, n)
+        for k in kept
+        for n, t in enumerate(things)
+        if (k.name == name or n == j) and alike(k, t) is not None
+    }
+    mine = next(k for k in kept if k.name == name)
+    said = max((things[j].words.get(p, 0.0) for p in mine.phrases[:2]), default=0.0)
+    return like == {(name, j)} and said >= SURE_WORDS
 
 
 def match(
@@ -239,6 +300,21 @@ def match(
         return Match(None, None, False, "nothing in view looks like it")
     best = ways[0]
     mine = best.pairs.get(name)
+    prior = how.get("prior")
+    known = np.zeros(2) if prior is None else np.asarray(prior, np.float64)[:2]
+    off = float(np.linalg.norm(best.shift - known))
+    if off > how.get("aim_m", MAX_SHIFT_M) and (
+        len(best.pairs) < FAR_PAIRS or 2 * len(best.missing) > len(best.pairs)
+    ):
+        if mine is not None and _alone(kept, things, name, mine):
+            return Match(mine, best, True)
+        return Match(
+            mine,
+            best,
+            False,
+            f"what it shows would only fit the survey {off * 100:.0f} cm away from "
+            "where this arm aims",
+        )
     if mine is None:
         if name in best.missing:
             return Match(

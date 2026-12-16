@@ -10,7 +10,10 @@ or go into a result.
 view is matched with every kept item at once (:mod:`.match`), so the item
 is told from others like it by how they lie, however far the arm's aim is
 off. The common shift is that arm's aim error. It is kept
-(:meth:`Sight.aim`) and corrects the arm's next line-ups.
+(:meth:`Sight.aim`) and corrects the arm's next line-ups. When the image
+could show more than one of them, the language model is asked once:
+:meth:`Sight.ask` numbers what the image shows, and :meth:`Sight.told` takes
+its answer.
 
 **Checks.** Each returns a :class:`Check`: ``yes``, ``no`` or ``unsure``,
 why, and the image it was read from with what it found marked.
@@ -45,15 +48,27 @@ import math
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 
-from ..servo.things import Thing, ThingsRequest
+from ..servo.tracker import _overlap
+from ..servo.things import Thing, ThingsRequest, look_distance, spot_contrast
 from . import workspace as ws
 from .grasp import quat_axes
-from .match import SURE_WORDS, TOLERANCE_M, Kept, Layout, alike, layouts, match, strays
+from .match import (
+    FAR_PAIRS,
+    MAX_SHIFT_M,
+    SURE_WORDS,
+    TOLERANCE_M,
+    Kept,
+    Layout,
+    alike,
+    layouts,
+    match,
+    strays,
+)
 from .robot import (
     ALIGN_MAX_M,
     PICK_WRIST_SLOTS,
@@ -112,6 +127,14 @@ SAME_PLACE_M = 0.01
 # A gripper is off the desk with its fingertips this far above where the
 # item lay (m).
 LIFTED_M = 0.04
+# Two finds that share this much of the image (intersection over union) are one.
+SAME_VIEW = 0.4
+# Round the fingertips, the part of the image that shows what they hold (m).
+HELD_VIEW_M = 0.07
+# What fell beside a container lies this near its middle (m).
+BESIDE_BOX_M = 0.20
+# ... and at least this far outside its opening (m): nearer, it may be inside.
+NEAR_WALL_M = 0.01
 # A held thing smaller than this can be a part of the fingers (m).
 SURE_LENGTH_M = 0.025
 # The margin (pixels, a share of the image's width) inside which an item is
@@ -130,8 +153,25 @@ LATE_S = 0.8
 WAIT_S = 3.0
 WAITS_MAX = 2
 HIDES_M = 0.04
+# How far off an arm's aim may be (m) once it is known: its wrist camera's
+# calibration is in use, or that camera measured it. Eight corrections by hand
+# and by sight on a calibrated robot were 0.2 to 1.3 cm.
+AIM_KNOWN_M = 0.03
+# The vision models by name (servo/segmenter.py's BACKENDS).
+VISION_NAMES = {
+    "sam3": "SAM 3",
+    "sam2-small": "SAM 2.1 small",
+    "sam2-tiny": "SAM 2.1 tiny",
+    "colour": "The simulator's colour finder",
+}
+# The most things a question to the language model numbers.
+ASK_MAX = 8
 # Most kinds one look asks for in words.
 KINDS_MAX = 3
+# An item's place is empty when it differs from the desk round it by less than
+# this (look_distance), or this share of what the item did.
+EMPTY_LOOK = 0.08
+EMPTY_SHARE = 0.3
 # Around what is looked for in the head camera (m).
 REGION_M = 0.06
 
@@ -172,6 +212,21 @@ class Found:
     others: int
     """How many other kept items the image shows where this one's place
     puts them."""
+
+
+@dataclass
+class Unsure:
+    """A wrist image :meth:`Sight.find` couldn't tell ``item`` in, kept for the
+    language model's answer (:meth:`Sight.ask`, :meth:`Sight.told`)."""
+
+    item: str
+    look: Look
+    msg: bytes
+    things: list[Thing]
+    kept: list[Kept]
+    why: str
+    numbers: list[int] = field(default_factory=list)
+    """Which of ``things`` each number on the image is, from 1."""
 
 
 @dataclass
@@ -242,6 +297,7 @@ class Sight:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._halt = threading.Event()
+        self._unsure: dict[str, Unsure] = {}
         self._votes: dict[str, list[tuple[float, str, np.ndarray | None]]] = {}
         self._T: np.ndarray | None = None
         self._last: tuple[float, Changes] | None = None
@@ -263,6 +319,25 @@ class Sight:
         if self.unavailable() is not None or not hasattr(servo, "status"):
             return {"model": None, "running": None}
         return servo.status(sim=self._sim())
+
+    def says(self) -> str:
+        """The vision model in one sentence, for the language model."""
+        why = self.unavailable()
+        if why is not None:
+            return why
+        now = self.status()
+        name = VISION_NAMES.get(str(now.get("running") or now.get("model")), "A model")
+        if not now.get("loaded"):
+            return f"{name} is installed. It loads with the next survey or pick."
+        on = f" on {now['encoder']}" if now.get("encoder") else ""
+        return f"{name} is running{on}." + (f" {now['note']}" if "note" in now else "")
+
+    def warm(self) -> None:
+        """Load the vision model now, so the first survey doesn't wait for it.
+        Returns at once. It stops again when nothing uses it for a while."""
+        servo = getattr(self.tools, "_servo", None)
+        if self.unavailable() is None and hasattr(servo, "warm"):
+            servo.warm(sim=self._sim())
 
     def _sim(self) -> bool:
         return not self.tools._on_hardware()  # noqa: SLF001
@@ -361,7 +436,18 @@ class Sight:
             length=item.length if sized else 0.0,
             look=item.look,
             phrases=ws.phrases(item),
+            across=self._across(item, T),
         )
+
+    @staticmethod
+    def _across(item: Item, T: np.ndarray) -> np.ndarray | None:
+        """The way across ``item``'s narrow side (torso frame now), when the
+        vision model measured it: the agent's own finger points may lie any
+        way on it."""
+        if item.grasp is None or item.grasp_by != "finder":
+            return None
+        a, b = (np.asarray(p, np.float64) for p in item.grasp)
+        return np.asarray(T, np.float64)[:3, :3] @ (b - a)
 
     def _items(self, *statuses: str) -> list[Item]:
         epoch = self._setup()
@@ -426,14 +512,27 @@ class Sight:
 
         return shows
 
-    def _boxed(self, T: np.ndarray) -> Callable[[Thing, np.ndarray], bool]:
-        """Whether a thing is in a kept container, when what the camera
-        sees is ``shift`` from where the survey put it."""
+    def _to_box(self, box: Item, camera: str, shift: np.ndarray) -> np.ndarray:
+        """What to add to a place ``camera`` sees, ``shift`` from where the
+        survey puts it, to compare it with where ``box`` is kept: a container
+        a wrist camera measured is kept as that arm finds things."""
+        if box.refined and box.camera == camera:
+            return np.zeros(3)
+        by = -np.array([float(shift[0]), float(shift[1]), 0.0])
+        if box.refined and box.camera in PICK_WRIST_SLOTS:
+            by += _level(self._prior(box.camera.split("_")[0]))
+        return by
+
+    def _boxed(self, T: np.ndarray, camera: str) -> Callable[[Thing, np.ndarray], bool]:
+        """Whether a thing is in a kept container, when what ``camera`` sees
+        is ``shift`` from where the survey put it."""
         boxes = self._containers()
 
         def inside(thing: Thing, shift: np.ndarray) -> bool:
-            p = np.asarray(thing.top) - np.r_[shift, 0.0]
-            return any(ws.inside(b, T, p) for b in boxes)
+            top = np.asarray(thing.top)
+            return any(
+                ws.inside(b, T, top + self._to_box(b, camera, shift)) for b in boxes
+            )
 
         return inside
 
@@ -478,8 +577,10 @@ class Sight:
         how = {
             "prior": prior,
             "in_view": self._in_view(look),
-            "ignore": self._boxed(T),
+            "ignore": self._boxed(T, f"{arm}_arm"),
+            "aim_m": self._aim_spread(arm),
         }
+        self._unsure.pop(arm, None)
         # One frame, asked three times at most: for the phrase that should
         # find each kind and at the pixels where the items should be, then
         # for the next phrases too, then for any small part and at pixels
@@ -497,7 +598,13 @@ class Sight:
                 off = float(np.linalg.norm(best.layout.shift - prior[:2]))
                 said = max(thing.words.values(), default=0.0)
                 if grid or said >= SURE_WORDS or off <= TOLERANCE_M:
-                    return self._keep(arm, item, look, things, best.layout), ""
+                    # An item found far from its place moved: that says
+                    # nothing of the arm's aim.
+                    aimed = off <= how["aim_m"] or len(best.layout.pairs) >= FAR_PAIRS
+                    return (
+                        self._keep(arm, item, look, things, best.layout, aimed=aimed),
+                        "",
+                    )
             why = best.why or why
             if grid and best.thing is None and best.sure:
                 # The others are where they should be and it isn't: pushed
@@ -507,7 +614,121 @@ class Sight:
                 if best.layout is not None and item.name in went:
                     best.layout.pairs[item.name] = went[item.name]
                     return self._keep(arm, item, look, things, best.layout), ""
+        self._unsure[arm] = Unsure(item.name, look, msg, things, kept, why)
         return None, why
+
+    def _aim_spread(self, arm: str) -> float:
+        """How far off (m) ``arm``'s aim may be: little with its wrist camera's
+        calibration in use or once that camera has measured it."""
+        from .servoing import calibrated  # noqa: PLC0415
+
+        known = self.aim(arm) is not None or (
+            not self._sim() and calibrated(self.tools, arm)
+        )
+        return AIM_KNOWN_M if known else MAX_SHIFT_M
+
+    def item_at(self, point: np.ndarray, arm: str) -> Item | None:
+        """The item kept on the desk at torso-frame ``point``, as ``arm``
+        finds things, or None."""
+        T = self._torso()
+        aim = self._prior(arm)
+        near = [
+            (float(np.linalg.norm(_level(self.as_surveyed(i, T) + aim - point))), i)
+            for i in self._items(ON_DESK)
+            if abs(float(self.as_surveyed(i, T)[2] - point[2])) <= REGION_M
+        ]
+        far, item = min(near, key=lambda n: n[0], default=(math.inf, None))
+        return item if far <= TOLERANCE_M else None
+
+    # -- when it isn't sure: one question to the language model ---------------------------
+
+    def ask(self, arm: str) -> tuple[bytes, list[dict[str, Any]]] | None:
+        """What :meth:`find` last saw in ``arm``'s wrist camera without being
+        sure: the image with each thing that could be the item numbered, and
+        the list. None when it was sure, or nothing there could be it."""
+        unsure = self._unsure.get(arm)
+        if unsure is None:
+            return None
+        from .servoing import numbered  # noqa: PLC0415
+
+        mine = next(k for k in unsure.kept if k.name == unsure.item)
+        by_fit = sorted(
+            ((alike(mine, t) or 0.0, i) for i, t in enumerate(unsure.things)),
+            reverse=True,
+        )
+        # Those that could be it first, then the rest of what it saw.
+        unsure.numbers = [i for _fit, i in by_fit][:ASK_MAX]
+        if not unsure.numbers:
+            return None
+        things = [unsure.things[i] for i in unsure.numbers]
+        jpeg, rows = numbered(unsure.look, things)
+        prior = self._prior(arm)
+        for row, thing in zip(rows, things):
+            off = _level(np.asarray(thing.top) - mine.at - prior)
+            row["from_its_place_cm"] = _cm(np.linalg.norm(off))
+        return jpeg, rows
+
+    def asking(self, name: str) -> str | None:
+        """The arm whose question about item ``name`` is open, or None."""
+        return next((a for a, u in self._unsure.items() if u.item == name), None)
+
+    def told(
+        self,
+        arm: str,
+        item: Item,
+        *,
+        number: int | None = None,
+        pixel: tuple[float, float] | None = None,
+    ) -> Found:
+        """The language model's answer to :meth:`ask`: ``item`` is thing
+        ``number``, or what is at ``pixel`` of that image. Raises
+        :class:`AgentError` when that names nothing."""
+        unsure = self._unsure.get(arm)
+        if unsure is None or unsure.item != item.name:
+            raise AgentError(
+                f"There is no question open about {item.name}. Call pick_item "
+                "without number, x and y."
+            )
+        if number is not None:
+            if not 1 <= number <= len(unsure.numbers):
+                raise AgentError(
+                    f"There is no number {number} on that image. It has 1 to "
+                    f"{len(unsure.numbers)}."
+                )
+            thing = unsure.things[unsure.numbers[number - 1]]
+        else:
+            assert pixel is not None
+            thing = self._thing_at(unsure, pixel)
+        mine = next(k for k in unsure.kept if k.name == item.name)
+        shift = (np.asarray(thing.top, np.float64) - mine.at)[:2]
+        layout = Layout(shift=shift, pairs={item.name: 0})
+        off = float(np.linalg.norm(shift - self._prior(arm)[:2]))
+        # Far from where the arm's aim puts it, the item moved: that says
+        # nothing of the arm's aim.
+        self._unsure.pop(arm, None)
+        return self._keep(
+            arm, item, unsure.look, [thing], layout, aimed=off <= TOLERANCE_M
+        )
+
+    def _thing_at(self, unsure: Unsure, pixel: tuple[float, float]) -> Thing:
+        """What the wrist image of ``unsure`` shows at ``pixel``."""
+        from ..servo.sources import packet_of  # noqa: PLC0415
+        from ..servo.types import Prompt  # noqa: PLC0415
+        from . import perceive  # noqa: PLC0415
+
+        x, y = self.tools._prompt_pixels(unsure.look, *pixel)  # noqa: SLF001
+        packet = packet_of(unsure.msg, self._torso())
+        seen = perceive.estimate(self.tools, packet, Prompt(point=(x, y)), UP)
+        if not seen.found or seen.box is None:
+            raise AgentError(
+                f"The vision model finds nothing with a place at ({pixel[0]:g}, "
+                f"{pixel[1]:g}) on that image. Give a pixel on the middle of the item."
+            )
+        return Thing(
+            box=list(seen.box), pixel=[x, y], top=list(seen.top),
+            grasp_axis=list(seen.grasp_axis), width_m=float(seen.width_m),
+            length_m=float(seen.length_m), look=[0.0] * 4, score=float(seen.confidence),
+        )  # fmt: skip
 
     def _prior(self, arm: str) -> np.ndarray:
         """``arm``'s aim error as far as it is known: as its camera last
@@ -518,15 +739,23 @@ class Sight:
         return np.zeros(3) if aim is None else np.asarray(aim, np.float64)
 
     def _keep(
-        self, arm: str, item: Item, look: Look, things: list[Thing], layout: Layout
+        self,
+        arm: str,
+        item: Item,
+        look: Look,
+        things: list[Thing],
+        layout: Layout,
+        *,
+        aimed: bool = True,
     ) -> Found:
-        """Keep what a wrist image showed: the aim error, and the place of
-        every other item it shows whole. ``item`` itself is kept once the
-        gripper is centred on it."""
+        """Keep what a wrist image showed: the aim error (``aimed``: the
+        layout says it), and the place of every other item it shows whole.
+        ``item`` itself is kept once the gripper is centred on it."""
         T = self._torso()
         shift = np.r_[layout.shift, 0.0]
         thing = things[layout.pairs[item.name]]
-        self._measured(arm, shift)
+        if aimed:
+            self._measured(arm, shift)
         for name, k in layout.pairs.items():
             self._worked(name, things[k])
             if name != item.name and not things[k].cut:
@@ -698,34 +927,58 @@ class Sight:
 
         xa, half = self._jaws(arm)
 
-        def held(thing: Thing) -> bool:
-            if alike(mine, thing) is None:
+        def held(thing: Thing, looks: bool = True) -> bool:
+            like = mine if looks else replace(mine, look=None)
+            if alike(like, thing) is None:
                 return False
             d = np.asarray(thing.top) - tips
             along = float(d @ za)
             # What the jaws hold has its middle between them. The fingers,
             # which a phrase such as "black metal part" also finds, don't.
+            # A larger one may be held further from its middle.
+            more = max(0.0, mine.length - SURE_LENGTH_M) / 2.0
             return (
-                abs(along) <= HELD_AHEAD_M
+                abs(along) <= HELD_AHEAD_M + more
                 and abs(float(d @ xa)) <= half + BETWEEN_M
-                and float(np.linalg.norm(d - za * along)) <= HELD_ACROSS_M
+                and float(np.linalg.norm(d - za * along)) <= HELD_ACROSS_M + more
             )
 
         near = [t for t in things if lifted and held(t)]
+        if lifted:
+            # What the jaws hold is cut out of the depth with the gripper:
+            # looked for at the fingertips' own depth.
+            near += [
+                t
+                for t in self._at_fingertips(look, msg, T, item, mine, tips)
+                if held(t, looks=False)
+            ]
         below = [
             t for t in things
             if t.top[2] <= max(float(k.at[2]) for k in kept) + 0.03 and t not in near
+            # Without depth of its own, what the jaws hold is also placed on
+            # the desk behind it: right where it was picked up from.
+            and not any(_overlap(t.box, held_now.box) > SAME_VIEW for held_now in near)
         ]  # fmt: skip
         on_desk = match(
             kept, below, item.name, prior=aim, in_view=self._in_view(look),
-            ignore=self._boxed(T),
+            ignore=self._boxed(T, f"{arm}_arm"),
         )  # fmt: skip
+        big = max(near, key=lambda t: t.length_m, default=None)
+        empty = on_desk.thing is None and on_desk.sure
+        # A small one counts when its own words found it there: a fingertip
+        # is about as large.
+        kinds = [p for p in ws.phrases(item) if p != ws.ANY_PART]
+        seen_held = big is not None and (
+            empty
+            or big.length_m >= SURE_LENGTH_M
+            or any(t.words.get(p, 0.0) >= SURE_WORDS for t in near for p in kinds)
+        )
         if on_desk.thing is not None and on_desk.sure:
             thing = below[on_desk.thing]
             top = np.asarray(thing.top)
             away = float(np.linalg.norm(_level(top - tips)))
             from_place = float(np.linalg.norm(_level(top - mine.at - aim)))
-            if from_place > SAME_PLACE_M:
+            if from_place > SAME_PLACE_M and not seen_held:
                 # One like it that nobody surveyed, or this one pushed there.
                 return self._checked(
                     item.name,
@@ -737,7 +990,7 @@ class Sight:
                     ),
                     "",
                 )
-            if lifted or away > HELD_ACROSS_M:
+            if from_place <= SAME_PLACE_M and (lifted or away > HELD_ACROSS_M):
                 return self._checked(
                     item.name,
                     Check(
@@ -747,19 +1000,16 @@ class Sight:
                     ),
                     "still on the desk",
                 )
-        empty = on_desk.thing is None and on_desk.sure
-        if near:
-            big = max(near, key=lambda t: t.length_m)
-            if empty or big.length_m >= SURE_LENGTH_M:
-                return self._checked(
-                    item.name,
-                    Check(
-                        "yes",
-                        f"{item.name} is between the fingers.",
-                        self._image(look, [big]),
-                    ),
-                    "seen between the fingers",
-                )
+        if seen_held and big is not None:
+            return self._checked(
+                item.name,
+                Check(
+                    "yes",
+                    f"{item.name} is between the fingers.",
+                    self._image(look, [big]),
+                ),
+                "seen between the fingers",
+            )
         why = (
             "its place on the desk is empty, but the image doesn't show it "
             "between the fingers"
@@ -774,6 +1024,43 @@ class Sight:
                   self._image(look, near)),
             "",
         )  # fmt: skip
+
+    def _at_fingertips(
+        self,
+        look: Look,
+        msg: bytes,
+        T: np.ndarray,
+        item: Item,
+        mine: Kept,
+        tips: np.ndarray,
+    ) -> list[Thing]:
+        """What ``look`` shows between the fingertips (torso frame ``tips``),
+        taken to be at their depth."""
+        to_cam = np.linalg.inv(look.T_scene_cam) @ np.linalg.inv(T)
+        depth = float((to_cam[:3, :3] @ tips + to_cam[:3, 3])[2])
+        at = self.tools.project(look, tips)
+        if at is None or depth <= 0.02:
+            return []
+        x, y = self.tools._prompt_pixels(look, *at)  # noqa: SLF001
+        # Focal length in the camera image's pixels.
+        around = max(HELD_VIEW_M, 0.7 * mine.length)
+        reach = around / depth * float(look.K[0]) * look.image[0] / look.grid[0]
+        return (
+            self._see(
+                msg,
+                T,
+                ThingsRequest(
+                    sizes=((mine.width, mine.length),),
+                    points=((x, y),),
+                    region=(x - reach, y - reach, x + reach, y + reach),
+                    words=self._words(item, [item], 4),
+                    grid=False,
+                    at_depth=depth,
+                ),
+                False,
+            )
+            or []
+        )
 
     def still_on_desk(self, name: str) -> Check:
         """Whether the kept item ``name`` lies where it was kept: from the
@@ -812,7 +1099,7 @@ class Sight:
             things = self._see(msg, T, self._request(look, kept, aim), False) or []
             best = match(
                 kept, things, item.name, prior=aim, in_view=self._in_view(look),
-                ignore=self._boxed(T),
+                ignore=self._boxed(T, f"{arm}_arm"),
             )  # fmt: skip
             if best.sure and best.thing is not None:
                 image = self._image(look, [things[best.thing]])
@@ -839,12 +1126,13 @@ class Sight:
         aim = np.zeros(3) if arm is None else self._prior(arm)
         self.tools._wait_fresh(camera)  # noqa: SLF001
         look, msg = self.tools._take_look(camera)  # noqa: SLF001
-        centre = ws.to_torso(T, box.scene) + aim
+        to_box = self._to_box(box, camera, aim)
+        centre = ws.to_torso(T, box.scene) - to_box
         if not self._in_view(look)(centre):
             return Check("unsure", f"The {camera} camera doesn't show into {box.name}.")
         mine = self._kept(item, T)
         rim = float(centre[2])
-        around = self._region(look, [(centre, max(box.width, box.length) / 2)])
+        around = self._region(look, [(centre, BESIDE_BOX_M - REGION_M)])
         things = self._see(
             msg,
             T,
@@ -856,11 +1144,8 @@ class Sight:
             ),
             False,
         )
-        found = [
-            t
-            for t in things or []
-            if alike(mine, t) is not None and ws.inside(box, T, np.asarray(t.top) - aim)
-        ]
+        like = [t for t in things or [] if alike(mine, t) is not None]
+        found = [t for t in like if ws.inside(box, T, np.asarray(t.top) + to_box)]
         before = 0
         for other in self._items(ws.placed_in(box.name)):
             if other.name == item.name:
@@ -874,6 +1159,19 @@ class Sight:
                 Check("yes", f"{item.name} is in {box.name}.", image),
                 f"seen in {box.name}",
             )
+        out = [t for t in like if t not in found]
+        fell = self._beside(box, item, out, T, aim, to_box)
+        if fell is not None:
+            self.place(item.name, fell, camera, T)
+            return self._checked(
+                item.name,
+                Check(
+                    "no",
+                    f"{item.name} isn't in {box.name}. It lies beside it.",
+                    self._image(look, [fell]),
+                ),
+                f"fell beside {box.name}",
+            )
         desk = self._on_desk(item) if item.status != HELD else None
         if desk is not None and desk.yes:
             return Check("no", f"{item.name} is still on the desk.", desk.image)
@@ -883,6 +1181,32 @@ class Sight:
             f"{before} went in before it.",
             image,
         )
+
+    def _beside(
+        self,
+        box: Item,
+        item: Item,
+        seen: list[Thing],
+        T: np.ndarray,
+        aim: np.ndarray,
+        to_box: np.ndarray,
+    ) -> Thing | None:
+        """The one of ``seen`` that is ``item``, fallen outside ``box``: the
+        only one like it there that isn't another kept item. None when there
+        is none, or more than one."""
+        others = [self._kept(i, T) for i in self._items(ON_DESK) if i.name != item.name]
+        free = [
+            t
+            for t in seen
+            if not t.cut
+            and not ws.inside(box, T, np.asarray(t.top) + to_box, NEAR_WALL_M)
+            and not any(
+                float(np.linalg.norm(_level(np.asarray(t.top) - k.at - aim)))
+                <= 2.0 * TOLERANCE_M
+                for k in others
+            )
+        ]
+        return free[0] if len(free) == 1 else None
 
     # -- the head camera ------------------------------------------------------------------
 
@@ -934,7 +1258,7 @@ class Sight:
             return look, out, []
         region = self._region(look, [(k.at, k.length / 2) for k in everyone])
         # What lies in a container isn't on the desk.
-        boxed = self._boxed(T)
+        boxed = self._boxed(T, HEAD_SLOT)
         pairs: dict[str, int] = {}
         things: list[Thing] = []
         ways: list[Layout] = []
@@ -974,10 +1298,13 @@ class Sight:
         for k in (*lost, *gone):
             j = moved.get(k.name)
             by = None if j is None else _level(np.asarray(things[j].top) - k.at)
-            if by is None or float(np.linalg.norm(by)) < MOVED_M:
+            if by is not None and float(np.linalg.norm(by)) >= MOVED_M:
+                out.moved[k.name] = by
+            elif self._place_empty(look, k):
                 out.gone.append(k.name)
             else:
-                out.moved[k.name] = by
+                # Something is there that the model didn't name.
+                out.hidden.append(k.name)
         found = [things[j] for j in taken]
         out.new = sum(
             1
@@ -985,6 +1312,25 @@ class Sight:
             if j not in taken and any((alike(k, t) or 0.0) > 0.5 for k in everyone)
         )
         return look, out, found
+
+    def _place_empty(self, look: Look, kept: Kept) -> bool:
+        """Whether ``look`` shows plain desk where ``kept`` was: a place that
+        still stands out from the desk round it isn't empty, even when the
+        model didn't find the item there."""
+        at = self.tools.project(look, np.asarray(kept.at))
+        side = self.tools.project(look, np.asarray(kept.at) + [0.0, 0.01, 0.0])
+        if at is None or side is None:
+            return False
+        per_m = math.hypot(side[0] - at[0], side[1] - at[1]) / 0.01
+        # The middle of the item, against the desk past its ends.
+        stands_out = spot_contrast(
+            look.rgb, *at, inner=0.35 * max(kept.width, 0.006) * per_m,
+            outer=0.8 * max(kept.length, 0.01) * per_m,
+        )  # fmt: skip
+        if stands_out is None:
+            return False
+        was = look_distance(kept.look, [0.0] * 4) or 0.0
+        return stands_out < max(EMPTY_LOOK, EMPTY_SHARE * was)
 
     def changes(self, *, background: bool = False) -> Changes | None:
         """What is different on the desk now from what the workspace says,
