@@ -12,7 +12,7 @@ Until you calibrate, Axol uses default values that work on any unit. Slow, preci
 - Clear the space around both arms.
 - Keep the E-Stop within reach.
 - Stop any other operation that is using Axol.
-- Plan for about 1.5 hours. Each joint takes about 6 minutes.
+- Plan for about 1 hour. Each joint takes about 6 minutes, and both arms calibrate at the same time.
 
 ## Run the calibration
 
@@ -24,7 +24,7 @@ axol tune.factory
 
 You can also press **Factory calibration (all joints)** in the [diagnostics dashboard](/guides/diagnostics-dashboard).
 
-Axol moves each joint of both arms back and forth at slow and moderate speeds, starting at the wrists. From these sweeps it measures each joint's friction and the weight of the links it carries. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
+Axol moves each joint back and forth at slow and moderate speeds, starting at the wrists. Both arms move at the same time, except for `shoulder_3`, which each arm calibrates while the other waits at rest. From these sweeps it measures each joint's friction and the weight of the links it carries. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
 
 At the end, each shoulder swings through its range by itself while Axol checks that its motor pushes evenly. If a motor needs a correction, Axol measures it, tests it and saves it. This adds about 25 minutes for that motor. See [`tune.motor`](/cli/tune-motor).
 

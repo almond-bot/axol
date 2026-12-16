@@ -23,7 +23,7 @@ flags. **A4** = uses the MyActuator 0xA4 firmware position loop: avoid
 
 | Tool | Use it for | Persists |
 |---|---|---|
-| `axol tune.factory [--arms left\|right] [--keep-gravity] [--mass/--com] [--raw-dir D]` | Friction + Stribeck + gravity, all joints (~1 h 40 both arms) | calibration.json (+ cloud with `AXOL_SUPABASE_KEY`) |
+| `axol tune.factory [--arms left\|right] [--keep-gravity] [--mass/--com] [--raw-dir D]` | Friction + Stribeck + gravity, all joints, both arms at the same time (~1 h; `--one-arm-at-a-time` ~1 h 40) | calibration.json (+ cloud with `AXOL_SUPABASE_KEY`) |
 | `axol tune.friction --l\|--r --joint J --profile slow [--raw-csv F] [--save]` | One joint's friction; `--fit-csv F` re-fits without moving | `--save` → calibration.json |
 | `axol tune.gravity --l\|--r --joint J [--save]` | One link's CoM (run distal → proximal) | `--save` |
 | `axol tune.breakaway --l\|--r --joint J --poses …` | Static vs sliding friction; ceiling for `stiction_gain` | CSV only |

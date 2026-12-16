@@ -80,7 +80,8 @@ a look. Shoulder ripple swings run to run (see known-issues).
 
 ## Calibration (`tune.factory`)
 
-- ~6 min per joint, ~1 h 40 min both arms; ~2.5 s torque-off at start. Then
+- ~6 min per joint, ~50 min both arms together (~1 h 40 min with
+  `--one-arm-at-a-time`); ~2.5 s torque-off at start. Then
   ~2 min per shoulder motor for the push check, ~25 if it needs a correction.
 - Friction fit vs measured: within ~10% at 2–15 °/s; −22…−36% at 1 °/s and
   +4…+33% at 30 °/s are normal.
