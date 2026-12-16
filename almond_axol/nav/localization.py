@@ -70,6 +70,11 @@ INITIALIZING = "initializing"
 #: Share of a scan's wall-height points that must land on a saved map for the
 #: robot to count as found on it. Used by everything that matches a map.
 MATCH_RATIO = 0.80
+#: The same when the robot sees only what is right by it. People standing around
+#: it can line up with walls somewhere on the map: on real scans such wrong
+#: poses reached 89%, and the right ones with nobody there mostly score 97%.
+#: With a clear view no wrong pose reached 75%.
+MATCH_RATIO_NEAR = 0.95
 #: How much better a match must score than the best one anywhere else on the
 #: map: nearer than this, the two places can't be told apart. A match that
 #: leaves little of the scan unexplained needs less (see :func:`match_margin`).
@@ -134,7 +139,8 @@ class LocalizerConfig:
         min_points:    Fewest wall-height points past ``near_clutter``, and
         min_view:      least share of the directions around the robot they
                        must cover. With less (a small room, or people all
-                       around), the near points are used too.
+                       around), the near points are used too, and a match
+                       takes :data:`MATCH_RATIO_NEAR`.
         init_frames:   Scans to gather before the first search.
         stack_frames:  Most recent scans a search stacks together.
         search_radius: How far from the guess (m) a search also looks for the
@@ -202,11 +208,14 @@ class Match:
     rival: float = 0.0
     #: The operator (or whoever gave the guess) said the robot is about here.
     confirmed: bool = False
+    #: The scan shows only what is right by the robot (see
+    #: :attr:`LocalizerConfig.near_clutter`).
+    near_only: bool = False
 
     @property
     def accepted(self) -> bool:
         """Whether the robot is found. The one place that decides it."""
-        if self.score < MATCH_RATIO:
+        if self.score < (MATCH_RATIO_NEAR if self.near_only else MATCH_RATIO):
             return False
         return self.confirmed or self.score - self.rival >= match_margin(self.score)
 
@@ -372,19 +381,20 @@ class Localizer:
         ratio = res.num_inliers / max(source.size(), 1)
         return res.T_target_source, ratio, bool(res.converged)
 
-    def _past_clutter(self, points_base: np.ndarray) -> np.ndarray:
-        """The points past :attr:`LocalizerConfig.near_clutter`, or all of
-        them when the rest shows too little to tell where the robot is."""
+    def _past_clutter(self, points_base: np.ndarray) -> tuple[np.ndarray, bool]:
+        """The points past :attr:`LocalizerConfig.near_clutter`, and False; or
+        all of them, and True, when the rest shows too little to tell where the
+        robot is."""
         cfg = self.config
         x, y, z = points_base[:, 0], points_base[:, 1], points_base[:, 2]
         far = x * x + y * y > cfg.near_clutter**2
         walls = far & (z > 0.3) & (z < 2.0)
         if np.count_nonzero(walls) < cfg.min_points:
-            return points_base
+            return points_base, True
         tens = np.floor(np.degrees(np.arctan2(y[walls], x[walls])) / 10.0)
         if len(np.unique(tens)) < cfg.min_view * 36:
-            return points_base
-        return points_base[far]
+            return points_base, True
+        return points_base[far], False
 
     def score(
         self,
@@ -394,7 +404,7 @@ class Localizer:
     ) -> float:
         """Share of the scan's wall-height points within ``score_distance`` of
         the map, leaving out what is right by the robot (``near_clutter``)."""
-        points_base = self._past_clutter(points_base)
+        points_base, _ = self._past_clutter(points_base)
         z = points_base[:, 2]
         pts = points_base[(z > 0.3) & (z < 2.0)]
         if len(pts) < 50:
@@ -434,7 +444,8 @@ class Localizer:
         # The guess is the base's heading; the scan has the heading of level.
         turn = pose2d(level).yaw
         at = Pose2D(guess.x, guess.y, guess.yaw - turn)
-        pts = self._past_clutter(np.asarray(pts, np.float64))
+        # Leaves only far points, so scoring them below finds no more to drop.
+        pts, near_only = self._past_clutter(np.asarray(pts, np.float64))
         if len(pts) < 50:
             return Match(at.matrix() @ level, 0.0)
         source, rough = self._source(pts), self._source(pts, 0.5)
@@ -495,7 +506,9 @@ class Localizer:
             (s for s, t in refined if not _same_place(t, best, 0.5, 20.0)),
             default=0.0,
         )
-        return Match(np.asarray(best, float), float(score), float(rival), confirmed)
+        return Match(
+            np.asarray(best, float), float(score), float(rival), confirmed, near_only
+        )
 
     def _refine(
         self, source, t: np.ndarray, pts: np.ndarray
@@ -805,7 +818,8 @@ class Localizer:
             if self.state == LOST:
                 # Back where it was lost (someone stood in the way): found
                 # again, by the same bar as any search.
-                if not near or ratio < MATCH_RATIO:
+                _, near_only = self._past_clutter(odo.points)
+                if not near or not Match(t, ratio, near_only=near_only).accepted:
                     return self._look(odo)
                 self._job += 1
                 self.searches = 0

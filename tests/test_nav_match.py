@@ -115,6 +115,9 @@ def test_one_bar_decides_what_a_match_is() -> None:
     # The operator's word settles that, and nothing else.
     assert Match(pose, 0.95, 0.94, confirmed=True).accepted
     assert not Match(pose, 0.79, 0.0, confirmed=True).accepted
+    # Seeing only what is right by the robot, which may be people.
+    assert not Match(pose, 0.90, 0.0, near_only=True).accepted
+    assert Match(pose, 0.96, 0.0, near_only=True).accepted
 
 
 @pytest.mark.parametrize("guess", [HERE, TURNED, Pose2D(0.0, 0.0, 0.0)])
@@ -126,6 +129,19 @@ def test_people_by_the_robot_dont_turn_it_around(guess: Pose2D) -> None:
     assert fix.state == OK and fix.localized
     assert fix.match_ratio >= 0.9
     assert close(fix.pose2d, HERE)
+
+
+def test_a_ring_of_people_is_not_a_room() -> None:
+    """Seeing nothing but what is right by it takes a near-perfect match."""
+    blocked = with_people(room(), HERE, list(range(0, 360, 20)), 1.0)
+    lidar = SimLidar(blocked, MOUNT, points_per_frame=8000, seed=3)
+    pts = transform_points(MOUNT, lidar.scan(HERE, 0.0).xyz.astype(float))
+    match = localizer().search(pts, np.eye(4), HERE)
+    assert match.near_only and not match.accepted
+    open_view = SimLidar(room(), MOUNT, points_per_frame=8000, seed=3)
+    pts = transform_points(MOUNT, open_view.scan(HERE, 0.0).xyz.astype(float))
+    match = localizer().search(pts, np.eye(4), HERE)
+    assert not match.near_only and match.accepted
 
 
 def test_finds_the_right_way_round_all_over_the_room() -> None:
