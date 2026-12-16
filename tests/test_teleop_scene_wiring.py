@@ -123,7 +123,25 @@ def test_the_sim_arms_feel_the_table() -> None:
     arbiter = _Arbiter()
     tips: list[Any] = [None]
 
+    class _Kinematics:
+        """An arm whose joint 2 alone carries a push up at its tip."""
+
+        tip = (np.zeros(3), np.eye(3))
+
+        def indices(self, side: str) -> slice:
+            return slice(0, 7)
+
+        def frames(self, q: Any, side: str) -> Any:
+            return self
+
+        def jacobian(self, point: Any) -> Any:
+            J = np.zeros((6, 7))
+            J[2, 1] = -0.4
+            return J
+
     class _Planner:
+        kinematics = _Kinematics()
+
         def tips(self, q: Any) -> Any:
             return tips[0]
 
