@@ -82,8 +82,8 @@ def test_the_switch_with_a_lerobot_dataset_warns_and_deletes():
     assert keep_discards is False
     logger.warning.assert_called_once()
     message = logger.warning.call_args.args[0]
-    assert "MCAP episodes only" in message
-    assert "discarded takes are deleted" in message
+    assert "works only with MCAP episodes" in message
+    assert "Discarded takes are deleted" in message
 
 
 # -- the main loop's decision ----------------------------------------------
@@ -292,3 +292,83 @@ def test_a_normal_save_keeps_its_outcome_and_clears_the_notes():
     recorder.save_episode.assert_called_once()
     assert namespace["episodes_recorded"] == 1
     assert control.episode_metadata() == {}
+
+
+# -- what the operator sees ----------------------------------------------------
+
+
+def _discard_label(control: collect_data._QueueCollectControl) -> str:
+    (button,) = [c for c in control.snapshot()["controls"] if c["command"] == "r"]
+    return button["label"]
+
+
+def test_the_panel_labels_discard_as_save_as_failure_when_kept():
+    control = collect_data._QueueCollectControl(threading.Event())
+    control.enable_discard_saves()
+    control.note_ready(3)
+    control.note_recording()
+    assert _discard_label(control) == "Save as failure"
+    assert control.snapshot()["message"] == (
+        "Recording. Save the episode, or save it as a failure."
+    )
+    control.note_saving()
+    control.note_saved_failure()
+    control.note_ready(4)
+    snapshot = control.snapshot()
+    assert snapshot["message"].startswith("Episode 3 saved as a failure. ")
+    assert snapshot["episodesRecorded"] == 1
+    # Said once: the next ready message is the plain one.
+    control.note_ready(4)
+    assert "failure" not in control.snapshot()["message"]
+
+
+def test_the_panel_keeps_discard_when_discards_are_deleted():
+    control = collect_data._QueueCollectControl(threading.Event())
+    control.note_ready(1)
+    control.note_recording()
+    assert _discard_label(control) == "Discard episode"
+    assert control.snapshot()["message"] == (
+        "Recording. Save or discard the episode to end it."
+    )
+
+
+def test_a_control_without_the_failure_hook_still_counts_the_save():
+    # A downstream package may hand in its own control with only note_saved.
+    control = SimpleNamespace(note_saved=Mock(), note_rejected=Mock())
+    recorder = Mock()
+    namespace = {
+        **vars(collect_data),
+        "control": control,
+        "recorder": recorder,
+        "restore_dataset_ownership": Mock(),
+        "dataset_root": None,
+        "episodes_recorded": 0,
+        "episode_idx": 0,
+    }
+    (save,) = [
+        node
+        for node in _session_ast().body
+        if isinstance(node, ast.FunctionDef) and node.name == "_save_take"
+    ]
+    save.body = [
+        ast.copy_location(ast.Global(names=n.names), n)
+        if isinstance(n, ast.Nonlocal)
+        else n
+        for n in save.body
+    ]
+    exec(compile(ast.Module(body=[save], type_ignores=[]), "<save>", "exec"), namespace)
+    assert namespace["_save_take"](failure=True) is True
+    control.note_saved.assert_called_once_with()
+
+
+def test_the_headset_is_told_when_discards_are_kept():
+    from almond_axol.lerobot.teleop.teleop_vr import AxolVRTeleop
+
+    teleop = AxolVRTeleop.__new__(AxolVRTeleop)
+    teleop._vr_server = Mock()
+    teleop._loop = None  # no event loop: announce only
+    teleop.send_feedback_discard_saves(True)
+    teleop._vr_server.set_announce.assert_called_once_with("discard_saves", True)
+    teleop._vr_server.set_announce.reset_mock()
+    teleop.send_feedback_discard_saves(False)
+    teleop._vr_server.set_announce.assert_called_once_with("discard_saves", None)

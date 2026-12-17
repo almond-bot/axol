@@ -1169,6 +1169,24 @@ class AxolVRTeleop(Teleoperator):
             self._vr_server.broadcast_text(text), self._loop
         )
 
+    def send_feedback_discard_saves(self, enabled: bool) -> None:
+        """Tell the headsets whether a discard saves the take as a failure.
+
+        On with collect-data's ``save_discards_as_failure`` (MCAP): the
+        headset's discard popup then reads "Save as failure?". Announced on
+        connect too, so a headset that joins mid-session gets it. Safe to
+        call from any thread.
+        """
+        if self._vr_server is None:
+            return
+        self._vr_server.set_announce("discard_saves", True if enabled else None)
+        if self._loop is None:
+            return
+        text = json.dumps({"type": "discard_saves", "value": bool(enabled)})
+        asyncio.run_coroutine_threadsafe(
+            self._vr_server.broadcast_text(text), self._loop
+        )
+
     def send_feedback_episode(self, episode: int) -> None:
         """Broadcast the current episode number to all connected VR clients.
 

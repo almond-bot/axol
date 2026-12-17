@@ -76,6 +76,7 @@ export function AxolVRClient({
   onPoseMode,
   onPoseSourceKind,
   onEpisode,
+  onDiscardSaves,
   onBothStickClick,
   onExit,
 }: {
@@ -105,6 +106,10 @@ export function AxolVRClient({
   // Called with the current 1-based episode number while collecting data (and
   // null if the server ever clears it). Drives the in-headset episode readout.
   onEpisode?: (episode: number | null) => void
+  // Called with whether a discard saves the take as a failure episode
+  // (collect-data's Save discarded takes). False on every new connection
+  // until the server says otherwise. Drives the discard popup's wording.
+  onDiscardSaves?: (saves: boolean) => void
   // Rising edge of both thumbsticks clicked together — the controller
   // shortcut for toggling box mode (the app sends the `set` message, see
   // useAxolSettings). Only fires while presenting with both controllers.
@@ -193,6 +198,8 @@ export function AxolVRClient({
       // XR session, but a reconnect commonly happens outside one.
       serverEpisodeRef.current = -1
       onEpisode?.(null)
+      // Same for Save discarded takes: only a session that has it on says so.
+      onDiscardSaves?.(false)
       if (currentWs) {
         currentWs.onmessage = (event: MessageEvent) => {
           if (wsRef.current !== currentWs) return
@@ -221,6 +228,8 @@ export function AxolVRClient({
               onPoseSourceKind?.(msg.value)
             } else if (msg.type === "episode") {
               serverEpisodeRef.current = typeof msg.value === "number" ? msg.value : null
+            } else if (msg.type === "discard_saves") {
+              onDiscardSaves?.(msg.value === true)
             }
           } catch {
             // ignore malformed messages

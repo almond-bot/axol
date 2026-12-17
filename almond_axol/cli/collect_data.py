@@ -1343,6 +1343,10 @@ _COLLECT_PHASE_CONTROLS: dict[str, tuple[dict[str, Any], ...]] = {
     ),
     "contact": ({"command": "continue", "label": "Return to rest"},),
 }
+# The Discard button's label when Save discarded takes keeps the take as an
+# ``outcome: failure`` episode (CollectDataConfig.save_discards_as_failure).
+# The headset's discard popup uses the same words (web/app/src/App.tsx).
+_SAVE_FAILURE_LABEL = "Save as failure"
 
 
 class _NullCollectControl:
@@ -1363,7 +1367,10 @@ class _NullCollectControl:
     def note_saving(self) -> None:
         pass
 
-    def note_saved(self, clear_notes: bool = True) -> None:
+    def note_saved(self) -> None:
+        pass
+
+    def note_saved_failure(self) -> None:
         pass
 
     def note_contact(self) -> None:
@@ -1385,6 +1392,9 @@ class _NullCollectControl:
         pass
 
     def enable_episode_metadata(self) -> None:
+        pass
+
+    def enable_discard_saves(self) -> None:
         pass
 
     def episode_metadata(self) -> dict[str, str]:
@@ -1437,6 +1447,11 @@ class _QueueCollectControl:
         # and the text the episode being recorded gets when it is saved.
         self._episode_meta_enabled = False
         self._episode_meta = ""
+        # Save discarded takes (MCAP): the Discard button saves the take as a
+        # failure, so it is labeled that way. _failure_saved is the episode
+        # just saved as a failure, announced in the next ready message.
+        self._discard_saves = False
+        self._failure_saved: int | None = None
 
     # -- serve API surface --------------------------------------------------
 
@@ -1464,6 +1479,10 @@ class _QueueCollectControl:
                 "message": message,
                 "controls": [dict(c) for c in _COLLECT_PHASE_CONTROLS.get(phase, ())],
             }
+            if self._discard_saves:
+                for button in snap["controls"]:
+                    if button["command"] == "r":
+                        button["label"] = _SAVE_FAILURE_LABEL
             if self._episode_meta_enabled and phase in _EPISODE_META_PHASES:
                 episode = f"Episode {self._episode}" if self._episode else "Episode"
                 snap["controls"].append(
@@ -1516,6 +1535,11 @@ class _QueueCollectControl:
         with self._lock:
             self._episode_meta_enabled = True
 
+    def enable_discard_saves(self) -> None:
+        """Label the Discard button for Save discarded takes (MCAP sessions)."""
+        with self._lock:
+            self._discard_saves = True
+
     def episode_metadata(self) -> dict[str, str]:
         """The metadata the panel gave the episode being saved."""
         from ..recording.mcap.custom_metadata import episode_notes
@@ -1556,12 +1580,15 @@ class _QueueCollectControl:
     def note_ready(self, episode: int, message: str | None = None) -> None:
         with self._lock:
             self._episode = episode
-        self._set(
-            "ready",
+            failure, self._failure_saved = self._failure_saved, None
+        message = (
             message
             or f"Episode {episode}: press record on the VR controller, or "
-            "start recording here.",
+            "start recording here."
         )
+        if failure is not None:
+            message = f"Episode {failure} saved as a failure. {message}"
+        self._set("ready", message)
 
     def note_countdown(self, deadline: float) -> None:
         with self._lock:
@@ -1572,20 +1599,31 @@ class _QueueCollectControl:
         with self._lock:
             self._rejection = None
             self._last_episode_fault = None
-        self._set("recording", "Recording. Save or discard the episode to end it.")
+        self._set(
+            "recording",
+            "Recording. Save the episode, or save it as a failure."
+            if self._discard_saves
+            else "Recording. Save or discard the episode to end it.",
+        )
 
     def note_saving(self) -> None:
         self._set("saving", "Saving episode…")
 
-    def note_saved(self, clear_notes: bool = True) -> None:
-        """An episode was saved. ``clear_notes=False`` keeps the episode
-        notes for a retake (a discard kept as a failure episode)."""
+    def note_saved(self) -> None:
         with self._lock:
             self._episodes_recorded += 1
             self._rejection = None
-            if clear_notes:
-                # Each episode gets its own: the next one starts empty.
-                self._episode_meta = ""
+            # Each episode gets its own: the next one starts empty.
+            self._episode_meta = ""
+
+    def note_saved_failure(self) -> None:
+        """A discarded take was saved as a failure episode (Save discarded
+        takes). The episode notes stay for the retake, as they do when a
+        discard deletes the take."""
+        with self._lock:
+            self._episodes_recorded += 1
+            self._rejection = None
+            self._failure_saved = self._episode
 
     def note_contact(self) -> None:
         self._set(
@@ -1926,7 +1964,7 @@ def _run_session(
     keep_discards = mcap_mode and bool(getattr(cfg, "save_discards_as_failure", False))
     if getattr(cfg, "save_discards_as_failure", False) and not mcap_mode:
         _logger.warning(
-            "Save discarded takes works with MCAP episodes only; discarded takes "
+            "Save discarded takes works only with MCAP episodes. Discarded takes "
             "are deleted."
         )
 
@@ -1946,6 +1984,11 @@ def _run_session(
         rerun_ip = None
         # getattr: a downstream package may hand in its own control.
         if (enable := getattr(control, "enable_episode_metadata", None)) is not None:
+            enable()
+        if (
+            keep_discards
+            and (enable := getattr(control, "enable_discard_saves", None)) is not None
+        ):
             enable()
     # Name the dataset for the panel's preview (LeRobot datasets only).
     # getattr: a downstream package may hand in its own control without it.
@@ -2389,6 +2432,9 @@ def _run_session(
 
         pos_l, pos_r = robot.positions
         teleop.connect(q_start_left=pos_l, q_start_right=pos_r)
+        if keep_discards:
+            # The headset's discard popup reads "Save as failure?" instead.
+            teleop.send_feedback_discard_saves(True)
         # The headset's live settings act on the hardware too (grip force):
         # hand the teleoperator the arms now that the robot is up.
         teleop.live_settings.set_robot(robot.axol)
@@ -3650,7 +3696,11 @@ def _run_session(
         # dataset behind (no-op off the root service).
         restore_dataset_ownership(dataset_root)
         episodes_recorded += 1
-        control.note_saved(clear_notes=not failure)
+        if failure:
+            # getattr: a downstream package may hand in its own control.
+            (getattr(control, "note_saved_failure", None) or control.note_saved)()
+        else:
+            control.note_saved()
         return True
 
     def _wrap_up_episode(

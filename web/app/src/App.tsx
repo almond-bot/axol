@@ -1539,11 +1539,27 @@ const CONFIRM_DISPLAY: Record<
   },
 }
 
+// The discard popup when Save discarded takes is on: X saves the take as a
+// failure episode instead of deleting it. Same words as the panel's button.
+const SAVE_FAILURE_DISPLAY = {
+  title: "Save as failure?",
+  confirm: "[X] Save as failure",
+  cancel: "[A] Cancel",
+  color: "#fbbf24",
+}
+
 // Popup shown when a recording stop is awaiting confirmation. Pressing the same
 // physical button that armed it commits; the other cancels (see AxolVRClient).
-function ConfirmDisplay({ action }: { action: ConfirmAction | null }) {
+function ConfirmDisplay({
+  action,
+  discardSaves,
+}: {
+  action: ConfirmAction | null
+  discardSaves: boolean
+}) {
   if (action === null) return null
-  const { title, confirm, cancel, color } = CONFIRM_DISPLAY[action]
+  const { title, confirm, cancel, color } =
+    action === "discard" && discardSaves ? SAVE_FAILURE_DISPLAY : CONFIRM_DISPLAY[action]
   const W = 0.32
   const H = 0.14
 
@@ -1667,6 +1683,8 @@ export default function App() {
   // Current 1-based episode number during data collection (null until the
   // server announces one; stays null in plain teleop).
   const [episode, setEpisode] = useState<number | null>(null)
+  // Whether the headset's discard saves the take as a failure (server-announced).
+  const [discardSaves, setDiscardSaves] = useState(false)
   // In-headset live-settings panel.
   const [settingsOpen, setSettingsOpen] = useState(false)
   const { status, connect, disconnect, wsRef } = useAxolVRClient(hostname)
@@ -2002,6 +2020,7 @@ export default function App() {
               onPoseMode={setPoseMode}
               onPoseSourceKind={setPoseSourceKind}
               onEpisode={setEpisode}
+              onDiscardSaves={setDiscardSaves}
               onBothStickClick={handleBothStickClick}
               onExit={() => store.getState().session?.end()}
             />
@@ -2024,7 +2043,7 @@ export default function App() {
               />
               <EpisodeDisplay episode={episode} />
               <CountdownDisplay recordingPendingAt={recordingPendingAt} />
-              <ConfirmDisplay action={pendingConfirm} />
+              <ConfirmDisplay action={pendingConfirm} discardSaves={discardSaves} />
               <HudTools
                 settings={settings}
                 onSet={setSetting}

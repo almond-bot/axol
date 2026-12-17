@@ -1153,8 +1153,8 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 label="Save discarded takes",
                 type="boolean",
                 help=(
-                    "Save each take you discard as an MCAP episode marked as a "
-                    "failure. Off deletes discarded takes."
+                    "Save discarded MCAP takes as failure episodes instead of "
+                    "deleting them."
                 ),
                 targets={"collect-data": ("save_discards_as_failure",)},
             ),
