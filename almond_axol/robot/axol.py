@@ -2368,9 +2368,9 @@ class AxolArm:
 
         With Joint Tracker on (``ArmConfig.joint_tracker_model_dir``), the
         target is queued and this call returns before anything is sent. A
-        worker then sends compensated targets, whatever the call rate: as fast as
-        Joint Tracker solves them, or, with ``ArmConfig.joint_tracker_batch_size``
-        above 1, in batches ``1 / joint_tracker_hz`` seconds apart.
+        worker then sends compensated targets ``1 / joint_tracker_hz`` seconds
+        apart, whatever the call rate: the motion interpolated on that schedule,
+        or, with ``ArmConfig.joint_tracker_batch_size`` above 1, in batches.
 
         Args:
             q: Shape (8,) array of desired positions in Joint enum order.

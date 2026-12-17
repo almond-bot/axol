@@ -162,8 +162,8 @@ def fake_reforge_core(trackers: list[FakeTracker]) -> dict[str, types.ModuleType
     }
 
 
-class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
-    """Covers the config, the worker, errors, reset, aclose and loop changes."""
+class _ShaperCase(unittest.IsolatedAsyncioTestCase):
+    """Fake reforge-core, a recording send and a shaper factory for the tests."""
 
     def setUp(self) -> None:
         """Inject fake reforge-core modules and collect the trackers they build."""
@@ -198,6 +198,10 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
     async def next_output(self) -> np.ndarray:
         """Return the next sent target, failing the test if none arrives in time."""
         return await asyncio.wait_for(self.outbox.get(), TIMEOUT_S)
+
+
+class JointTrackerShaperTest(_ShaperCase):
+    """Covers the config, the worker, errors, reset, aclose and loop changes."""
 
     def test_reforge_core_gets_the_arm_joints_model_and_sample_period(self) -> None:
         """Passes the arm joints, model folder and sample period to reforge-core."""
@@ -578,3 +582,135 @@ class JointTrackerShaperTest(unittest.IsolatedAsyncioTestCase):
         await self.next_output()  # only the first point goes out
         await asyncio.sleep(3 * BATCH_SAMPLE_TIME_S)  # both due points would be out
         self.assertTrue(self.outbox.empty())
+
+
+class EvenOutputTest(_ShaperCase):
+    """Batch 1 sends an even motion on a steady schedule from uneven targets."""
+
+    # Ramp speed of the fed motion [rad/s].
+    SPEED = 0.5
+
+    async def feed_ramp(
+        self,
+        shaper: JointTrackerShaper,
+        duration_s: float,
+        start: float = 0.0,
+        stall_at_s: float | None = None,
+    ) -> float:
+        """Submit a ramp at ~120 Hz with uneven gaps, as the arm's caller does.
+
+        Each target's value is the ramp at the time of its submit, so a point
+        interpolated at any time lies on the same line.
+
+        Args:
+            shaper: The shaper under test.
+            duration_s: How long to feed.
+            start: Ramp value at the first submit.
+            stall_at_s: Block the event loop for 0.1 s this long into the feed.
+        Returns:
+            The last value submitted.
+        """
+        loop = asyncio.get_running_loop()
+        rng = np.random.default_rng(7)
+        t0 = loop.time()
+        value = start
+        while (elapsed := loop.time() - t0) < duration_s:
+            value = start + self.SPEED * elapsed
+            shaper.submit(np.full(8, value))
+            if stall_at_s is not None and elapsed >= stall_at_s:
+                stall_at_s = None
+                time.sleep(0.1)  # the loop is held up, as by a slow callback
+            gap_s = 0.026 if rng.random() < 0.05 else rng.uniform(0.004, 0.013)
+            await asyncio.sleep(gap_s)
+        return value
+
+    def record_sends(self) -> list[tuple[float, float]]:
+        """Record each send's loop time and first joint, compensation removed."""
+        loop = asyncio.get_running_loop()
+        sends: list[tuple[float, float]] = []
+        real_send = self.send
+
+        async def send(target: np.ndarray) -> None:
+            sends.append((loop.time(), float(target[0]) - COMPENSATION_RAD))
+            await real_send(target)
+
+        self.send = send  # type: ignore[method-assign]
+        return sends
+
+    async def test_uneven_targets_come_out_as_an_even_motion(self) -> None:
+        """Each sent step moves the arm at the ramp's own speed."""
+        sends = self.record_sends()
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
+        await self.feed_ramp(shaper, 0.8)
+        steady = np.array(sends[3:-3])
+        gaps = np.diff(steady[:, 0])
+        speeds = np.diff(steady[:, 1]) / gaps
+        # A busy test host can hold the whole loop up (no targets, no sends) for
+        # a moment. The few steps after such a gap catch up with the motion; they
+        # show the host's pause, not the shaper, so they are left out.
+        held = np.flatnonzero(gaps > 2 * BATCH_SAMPLE_TIME_S)
+        keep = np.ones(len(speeds), dtype=bool)
+        for index in held:
+            keep[index : index + 5] = False
+        speeds = speeds[keep]
+        self.assertGreater(len(speeds), 15)
+        self.assertAlmostEqual(float(np.median(speeds)), self.SPEED, delta=0.05)
+        # Nine steps in ten within 10% of the ramp's speed. Taking the newest raw
+        # target at each slot put a third of them off by more than 20%.
+        off = np.abs(speeds - self.SPEED) / self.SPEED
+        self.assertLess(float(np.percentile(off, 90)), 0.1)
+
+    async def test_slots_never_bunch_after_a_stall(self) -> None:
+        """A late slot moves the schedule: no catch-up burst follows a stall."""
+        sends = self.record_sends()
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
+        await self.feed_ramp(shaper, 0.6, stall_at_s=0.25)
+        times = np.array([t for t, _ in sends])
+        gaps = np.diff(times)
+        self.assertTrue(np.any(gaps > 0.08))  # the stall shows as one long gap
+        self.assertGreaterEqual(float(gaps.min()), BATCH_SAMPLE_TIME_S - EARLY_SLACK_S)
+        values = [value for _, value in sends]
+        self.assertEqual(values, sorted(values))
+
+    async def test_the_end_of_a_stream_is_reached_and_held(self) -> None:
+        """Reaches the last target, never goes past it, then sends nothing."""
+        sends = self.record_sends()
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
+        last = await self.feed_ramp(shaper, 0.3)
+        await asyncio.sleep(0.2)
+        self.assertAlmostEqual(sends[-1][1], last, places=9)
+        self.assertLessEqual(max(value for _, value in sends), last + 1e-9)
+        count = len(sends)
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(sends), count)
+
+    async def test_after_a_pause_the_next_target_goes_out_at_once(self) -> None:
+        """A target after a gap in the stream is sent as is, not interpolated to."""
+        sends = self.record_sends()
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
+        await self.feed_ramp(shaper, 0.2)
+        await asyncio.sleep(0.15)  # longer than PAUSE_SAMPLES sample periods
+        count = len(sends)
+        shaper.submit(np.full(8, 5.0))
+        out = await asyncio.wait_for(self._next_after(sends, count), TIMEOUT_S)
+        self.assertAlmostEqual(out, 5.0, places=9)
+
+    async def test_reset_drops_the_stream_being_played(self) -> None:
+        """Sends nothing more of a stream after reset, and the next target at once."""
+        sends = self.record_sends()
+        shaper = self.make_shaper(BATCH_SAMPLE_TIME_S)
+        await self.feed_ramp(shaper, 0.2)  # the worker trails the stream when it ends
+        shaper.reset()
+        count = len(sends)
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(sends), count)
+        shaper.submit(np.full(8, 3.0))
+        out = await asyncio.wait_for(self._next_after(sends, count), TIMEOUT_S)
+        self.assertAlmostEqual(out, 3.0, places=9)
+
+    @staticmethod
+    async def _next_after(sends: list[tuple[float, float]], count: int) -> float:
+        """Wait for the send after the first `count` and return its value."""
+        while len(sends) <= count:
+            await asyncio.sleep(0.001)
+        return sends[count][1]
