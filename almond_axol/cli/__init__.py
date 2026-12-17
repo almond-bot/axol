@@ -9,6 +9,7 @@ from ..teleop import warm as ik_warm
 from ..utils.dotenv import load_local_env
 from . import battery as battery_cmd
 from . import calibration as calibration_cmd
+from . import realsim as realsim_cmd
 from . import reforge as reforge_cmd
 from . import hub as hub_cmd
 from . import (
@@ -244,6 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
     calibration_cmd.add_parser(subparsers)
     reforge_cmd.add_parser(subparsers)
     reforge_cmd.add_calibrate_parser(subparsers)
+    realsim_cmd.add_parser(subparsers)
     repeatability.add_parser(subparsers)
     tune_motion.add_parser(subparsers)
     tune_tf.add_parser(subparsers)

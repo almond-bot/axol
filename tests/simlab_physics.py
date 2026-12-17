@@ -233,7 +233,8 @@ def test_the_wire_is_one_piece_and_bends() -> None:
     assert w.scene.inside(w) == 0.0 and not w.scene.ready
 
 
-@pytest.mark.parametrize("scene", sorted(SCENES))
+# A twin is a scan's: it needs one (test_a_twin_of_a_scan_stands_still).
+@pytest.mark.parametrize("scene", sorted(set(SCENES) - {"twin"}))
 def test_every_scene_builds_and_is_not_done_yet(scene: str) -> None:
     w = world(scene, 2)
     run(w, 0.15)
@@ -298,3 +299,78 @@ def test_a_box_comes_out_of_the_shelf_in_one_call(tmp_path: Path, mass: str) -> 
     finally:
         subprocess.run([sys.executable, "-m", "almond_axol.simlab", "stop"], env=env,
                        check=False)  # fmt: skip
+
+
+def test_a_twin_of_a_scan_stands_still(tmp_path: Path) -> None:
+    """A twin (almond_axol/realsim) loads with the robot, and nothing in it
+    moves by itself: its boxes stand on their board."""
+    from almond_axol.realsim.model import Obj, Plane, Twin
+
+    twin = Twin(
+        "t",
+        planes=[Plane("board", 0.67, [0.75, 0.0], [0.40, 1.0])],
+        objects=[
+            Obj("box", "open_box", [0.62, 0.0, 0.70], [0.17, 0.15, 0.06], on="board",
+                mass=0.3),
+            Obj("bin", "box", [0.65, 0.2, 0.73], [0.2, 0.16, 0.12], on="board"),
+            Obj("can", "cylinder", [0.7, -0.3, 0.72], [0.07, 0.07, 0.10], on="board"),
+            Obj("cup", "cup", [0.7, -0.4, 0.71], [0.08, 0.08, 0.08], on="board"),
+        ],
+        lift=0.6,
+    )  # fmt: skip
+    path = twin.save(tmp_path / "t" / "twin.json")
+    w = world("twin", 1, twin=str(path))
+    start = {o.name: np.array(w.at(o.name)) for o in twin.objects}
+    run(w, 1.0)
+    for name, p in start.items():
+        assert np.linalg.norm(np.array(w.at(name)) - p) < 0.003, name
+    assert w.scene.score(w)["done"]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("AXOL_SIMLAB_E2E"), reason="minutes long: set AXOL_SIMLAB_E2E=1"
+)
+def test_a_scan_of_the_shelf_becomes_a_twin_within_a_centimetre(tmp_path: Path) -> None:
+    """Real to sim's proof: the agent's scan_scene in the simulator, the
+    twin built from it, and where the scene really put things."""
+    from almond_axol.realsim import pipeline, validate
+    from almond_axol.realsim.model import Capture, Twin
+
+    env = {**os.environ, "AXOL_SIMLAB_DIR": str(tmp_path),
+           "AXOL_REALSIM_DIR": str(tmp_path / "realsim")}  # fmt: skip
+
+    def cli(*args: str) -> dict:
+        out = subprocess.run(
+            [sys.executable, "-m", "almond_axol.simlab", *args],
+            capture_output=True, text=True, env=env, timeout=900, check=False,
+        )  # fmt: skip
+        return json.loads(out.stdout)
+
+    try:
+        assert cli("start", "shelf_box", "--seed", "1")["ok"]
+        box = cli("state")["things"]["box"]["torso_cm"]
+        scan = cli("tool", "scan_scene", json.dumps({
+            "centre_cm": [box[0], box[1], box[2] + 3], "half_cm": [25, 30, 15],
+            "name": "shelf", "things": ["brown box"],
+        }))  # fmt: skip
+        assert scan["ok"], scan
+    finally:
+        subprocess.run([sys.executable, "-m", "almond_axol.simlab", "stop"], env=env,
+                       check=False)  # fmt: skip
+    os.environ["AXOL_REALSIM_DIR"] = env["AXOL_REALSIM_DIR"]
+    try:
+        out = pipeline.build("shelf")
+    finally:
+        del os.environ["AXOL_REALSIM_DIR"]
+    assert out["passed"], out["check"]
+    root = Path(env["AXOL_REALSIM_DIR"])
+    twin = Twin.load(root / "twins" / "shelf" / "twin.json")
+    capture = Capture.load(root / "captures" / "shelf")
+    got = validate.against_truth(twin, validate.scene_truth("shelf_box", 1),
+                                 capture.T_scene_base)  # fmt: skip
+    for row in got["objects"]:
+        assert row["found"], row
+        assert row["place_err_cm"] < 1.0, row
+        assert max(row["size_err_cm"]) < 1.2, row
+    board = next(p for p in got["planes"] if p.get("found"))
+    assert board["height_err_mm"] < 5.0

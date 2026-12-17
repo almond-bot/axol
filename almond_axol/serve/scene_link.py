@@ -1549,6 +1549,16 @@ class SceneHub:
             return None
         return np.array(self._torso(self._frame()), np.float64)
 
+    def scene_from_base(self) -> np.ndarray | None:
+        """``T_scene_base`` now (4x4): the base's place on the floor in the
+        scene's frame. None while the scene isn't running."""
+        if self._worker is None:
+            return None
+        sample = latest_base_in(self._frame())
+        return (
+            np.eye(4) if sample is None else np.array(sample.T_world_base, np.float64)
+        )
+
     def obstacles(self, *, under_arm: bool = False) -> Any:
         """The scene's cells near the robot for arm planning, or None.
 
