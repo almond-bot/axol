@@ -32,8 +32,8 @@ REPO_URL="https://github.com/almond-bot/axol"
 # (GStreamer NVENC + PyGObject + the patched zed-gstreamer source plugins),
 # provisioned below by `axol provision`, not via a PyPI extra (see
 # pyproject.toml). WebRTC transport itself is aiortc, a normal core dependency.
-EXTRAS="lerobot,sim"
-PYTHON_VERSION="3.13"
+EXTRAS="lerobot,sim,joint-tracker"
+PYTHON_VERSION="3.12"
 BIN_DIR="/usr/local/bin"
 SERVICE_NAME="axol"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"

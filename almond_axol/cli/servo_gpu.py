@@ -107,11 +107,19 @@ def _python(env: Path) -> Path:
 
 
 def current(env: Path, torch: str) -> bool:
-    """Whether ``env`` has ``torch`` and transformers, with CUDA working."""
+    """Whether ``env`` has ``torch`` and transformers, with CUDA working.
+
+    The env must also run this interpreter's Python version: the servo finds
+    its packages under ``lib/python{major}.{minor}`` (``gpu_env``), so an env
+    left from another Python is rebuilt instead of silently unused.
+    """
     python = _python(env)
     if not python.exists():
         return False
+    major, minor = sys.version_info[:2]
     check = (
+        "import sys; "
+        f"assert sys.version_info[:2] == ({major}, {minor}), sys.version; "
         "import torch, transformers; "
         f"assert torch.__version__ == {torch!r}, torch.__version__; "
         "assert torch.cuda.is_available(), 'no CUDA'"

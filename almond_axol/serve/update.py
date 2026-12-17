@@ -113,9 +113,10 @@ _logger = logging.getLogger(__name__)
 _PACKAGE = "almond-axol"
 # The version-pinned reinstall must reproduce the hosted installer's
 # requirement (web/app/public/install): same extras, same Python. Keep the two
-# in sync.
-_EXTRAS = "lerobot,sim"
-_PYTHON_VERSION = "3.13"
+# in sync. Python 3.12 because Joint Tracker (reforge-core) ships wheels only
+# up to 3.12.
+_EXTRAS = "lerobot,sim,joint-tracker"
+_PYTHON_VERSION = "3.12"
 # Where release tags live. Index (PyPI) installs carry no repository metadata,
 # so the release check falls back to this; git installs keep using their own
 # origin URL so forks still see their own releases.
@@ -722,6 +723,9 @@ class SelfUpdater:
             and now - self._remote_checked_at < _REMOTE_DEBOUNCE_S
         ):
             return
+        # On Python 3.12, if the service shuts down in the few milliseconds
+        # while this spawns git, asyncio.run hangs at exit (fixed in 3.13) and
+        # systemd stops the service at its stop timeout.
         self._remote_task = asyncio.create_task(self.refresh_remote())
 
     async def refresh_remote(self) -> None:

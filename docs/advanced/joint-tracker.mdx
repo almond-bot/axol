@@ -7,26 +7,21 @@ Joint Tracker changes the positions you command for each arm before they reach t
 
 ## Install
 
-Joint Tracker needs Python 3.12 and a Reforge license. The one-command install uses Python 3.13, so add Joint Tracker to the `axol` tool with the same locations and extras as that install. Run this on the Host Computer:
+Joint Tracker comes with the [one-command install](/installation) and with each **Update** on the [Teleop page](/guides/control-panel). It also needs a Reforge license (see [Calibrate](#calibrate)).
 
-```bash
-sudo env UV_TOOL_DIR=/opt/axol/uv/tools UV_PYTHON_INSTALL_DIR=/opt/axol/uv/python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install --python 3.12 --force "almond-axol[lerobot,sim,joint-tracker]"
-sudo chmod -R a+rX /opt/axol/uv
-axol provision
-sudo systemctl restart axol
-```
+If Axol was installed before Joint Tracker was included, press **Update** on the Teleop page, or run the one-command install again.
 
-Updating Axol replaces this install with Python 3.13 and no Joint Tracker. Run these commands again after each update.
+On a [development install](/advanced/development-install), add the `joint-tracker` extra on Python 3.12: `uv sync --extra joint-tracker`. Joint Tracker doesn't install on Python 3.13 or later.
 
 ## Models
 
-Each arm needs its own model folder. Calibrate both arms from the control panel to create them. See [Calibrate](#calibrate).
+Each arm needs its own model folder. Calibrate both arms from the Teleop page to create them. See [Calibrate](#calibrate).
 
 ## Calibrate
 
-Calibration needs a Reforge API key. Contact Almond to get it. Install Joint Tracker first (see [Install](#install)). Without it, the calibration stops before the arms move. Run **Factory calibration** before it, because Joint Tracker measures the arm as Factory calibration leaves it (see [Calibrating Axol](/guides/axol-calibration)).
+Calibration needs a Reforge API key. Contact Almond to get it. If Joint Tracker isn't installed, the calibration stops before the arms move (see [Install](#install)). Run **Factory calibration** before it, because Joint Tracker measures the arm as Factory calibration leaves it (see [Calibrating Axol](/guides/axol-calibration)).
 
-1. Add the key to the control panel's service on the Host Computer. Run `sudo systemctl edit axol` and add these lines:
+1. Add the key to the `axol` service on the Host Computer. Run `sudo systemctl edit axol` and add these lines:
 
    ```ini
    [Service]

@@ -132,3 +132,34 @@ def test_provision_installs_the_bindings_of_jetpacks_tensorrt(
     monkeypatch.setattr(servo_gpu.subprocess, "run", fails)
     servo_gpu.build_engine(tmp_path)
     assert "runs slower" in capsys.readouterr().out
+
+
+def test_gpu_env_from_another_python_is_not_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An env built for another Python keeps its packages under another
+    # lib/pythonX.Y, which the servo doesn't look in: provision must rebuild it.
+    python = tmp_path / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    checks: list[str] = []
+
+    def run(command: list[str], **kw: Any) -> Any:
+        checks.append(command[-1])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(servo_gpu.subprocess, "run", run)
+    assert servo_gpu.current(tmp_path, "2.10.0")
+    (check,) = checks
+
+    # Run the check here with stand-in torch and transformers.
+    torch = types.SimpleNamespace(
+        __version__="2.10.0", cuda=types.SimpleNamespace(is_available=lambda: True)
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", types.ModuleType("transformers"))
+    exec(check, {})  # noqa: S102 - same interpreter version: passes
+    major, minor = sys.version_info[:2]
+    monkeypatch.setattr(sys, "version_info", (major, minor + 1, 0))
+    with pytest.raises(AssertionError):
+        exec(check, {})  # noqa: S102 - another Python: not current

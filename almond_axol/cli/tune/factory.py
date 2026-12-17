@@ -29,6 +29,11 @@ fit is saved before the next joint sweeps, so proximal sweeps see the
 already-corrected distal links — the ordering ``tune.gravity`` asks the
 operator to keep by hand, kept automatically here.
 
+With ``--arms both`` the two arms sweep at the same time, except where their
+sweeps could meet: each arm sweeps shoulder_3 alone while the other holds at
+rest. Each output line starts with its arm. ``--one-arm-at-a-time`` runs the
+left arm, then the right.
+
 Custom end-effectors: the gravity fit only identifies each link's first
 moment (mass x CoM) and keeps the mass fixed, so a gripper heavier or
 longer than stock needs its link mass given up front. ``--mass`` sets a
@@ -49,11 +54,13 @@ hub adapter serial — any later machine fetches it keylessly with ``axol
 calibration.pull`` (or automatically during ``axol can.setup``). Without
 the key the upload is skipped and the local calibration still happens.
 
-About 1.5 h for both arms on the slow profile (~6 min per joint).
+About 50 min for both arms on the slow profile (about 6 min per joint),
+or about 1.5 h with ``--one-arm-at-a-time``.
 
 Examples:
     axol tune.factory                       # both arms, slow profile
     axol tune.factory --arms left           # one arm only
+    axol tune.factory --one-arm-at-a-time   # left arm, then right arm
     axol tune.factory --profile standard --velocities 18 36   # the old, quick sweep
     axol tune.factory --mass wrist_3=1.1    # custom gripper on both arms
     axol tune.factory --mass left.wrist_3=1.1 --com left.wrist_3=-0.03,0,-0.14
@@ -61,7 +68,10 @@ Examples:
 
 import argparse
 import asyncio
+import contextvars
 import math
+import sys
+import threading
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -119,6 +129,100 @@ _CAL_ORDER: tuple[Joint, ...] = (
     Joint.SHOULDER_1,
 )
 _SIDES = ("left", "right")
+# Joints an arm sweeps alone, with the other arm holding at rest. Their sweep
+# poses reach across the chest: checked against the URDF's collision shapes,
+# both arms on shoulder_3 overlap by 8.8 cm, and shoulder_3 on one arm with
+# shoulder_1 on the other by 5 cm. Every other pair of sweeps (both arms in
+# any phase of any other joints) keeps 16.8 cm or more between the arms.
+_SOLO_JOINTS = frozenset({Joint.SHOULDER_3})
+
+
+class _ArmTurns:
+    """Keeps the two arms' sweeps apart where they could meet.
+
+    Each solo joint (:data:`_SOLO_JOINTS`) runs on one arm at a time, left
+    first. An arm starts a solo joint only once the other arm has finished
+    every joint before it, and starts the joint after it only once the other
+    arm has finished the solo joint too. Every joint ends with the arm homed,
+    so an arm waiting here holds at rest.
+    """
+
+    def __init__(self) -> None:
+        self._done: dict[tuple[str, Joint], asyncio.Event] = {
+            (side, joint): asyncio.Event() for side in _SIDES for joint in _CAL_ORDER
+        }
+
+    def waits(self, side: str, joint: Joint) -> list[tuple[str, Joint]]:
+        """The (arm, joint) finishes ``side`` must wait for before ``joint``."""
+        other = "right" if side == "left" else "left"
+        i = _CAL_ORDER.index(joint)
+        out: list[tuple[str, Joint]] = []
+        if joint in _SOLO_JOINTS:
+            if i > 0:  # the other arm is done with the shared joints, at rest
+                out.append((other, _CAL_ORDER[i - 1]))
+            if side == "right":  # left goes first
+                out.append((other, joint))
+        if i > 0 and _CAL_ORDER[i - 1] in _SOLO_JOINTS:
+            out.append((other, _CAL_ORDER[i - 1]))  # its solo turn is over
+        return out
+
+    async def before(self, side: str, joint: Joint) -> None:
+        """Wait until ``side`` may start sweeping ``joint``."""
+        pending = [
+            self._done[w] for w in self.waits(side, joint) if not self._done[w].is_set()
+        ]
+        if pending:
+            other = "right" if side == "left" else "left"
+            print(f"  Holding at rest until the {other} arm is clear ...")
+            for event in pending:
+                await event.wait()
+
+    def after(self, side: str, joint: Joint) -> None:
+        """Record that ``side`` finished ``joint`` and is back at rest."""
+        self._done[(side, joint)].set()
+
+
+# The arm whose output this task prints ("" outside a two-arm run).
+_ARM_LABEL: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "factory_arm_label", default=""
+)
+
+
+class _LabelledOutput:
+    """A stdout that starts each line with the printing arm's label.
+
+    The label comes from :data:`_ARM_LABEL`, which each arm's task (and the
+    fit threads it starts with ``asyncio.to_thread``) carries in its context.
+    Partial lines wait per label for their newline, so the arms' lines never
+    mix.
+    """
+
+    def __init__(self, out: Any) -> None:
+        self._out = out
+        self._partial: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def write(self, text: str) -> int:
+        label = _ARM_LABEL.get()
+        with self._lock:
+            if not label:
+                return self._out.write(text)
+            *lines, rest = (self._partial.get(label, "") + text).split("\n")
+            for line in lines:
+                self._out.write(f"{label}{line}\n")
+            self._partial[label] = rest
+        return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            for label, rest in self._partial.items():
+                if rest:
+                    self._out.write(f"{label}{rest}\n")
+            self._partial.clear()
+            self._out.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._out, name)
 
 
 class LinkOverride(TypedDict, total=False):
@@ -355,6 +459,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[
         help="Which arm(s) to calibrate (default: both)",
     )
     p.add_argument(
+        "--one-arm-at-a-time",
+        action="store_true",
+        help="With --arms both, calibrate the left arm, then the right arm, "
+        "instead of both together. Takes about twice as long.",
+    )
+    p.add_argument(
         "--left-channel",
         default=CAN_LEFT,
         metavar="IFACE",
@@ -513,89 +623,95 @@ async def _calibrate_joint(
         # clearance joints too) — all on impedance, every joint held.
         await _home_all(motors)
 
-    # What the operator set must reach the cloud even if the fits fail.
-    base: dict[str, Any] = {}
-    if override:
-        base["mass"] = jc.mass
-        if "com" in override:
-            base["com"] = list(override["com"])
+    def fit_and_save() -> dict[str, Any] | None:
+        """Fit and save this joint. Runs in a thread, off the event loop."""
+        # What the operator set must reach the cloud even if the fits fail.
+        base: dict[str, Any] = {}
+        if override:
+            base["mass"] = jc.mass
+            if "com" in override:
+                base["com"] = list(override["com"])
 
-    if len(avg_samples) < 8:
-        print(f"  ! Too few samples on {joint.value} — skipping its fits.")
-        return base or None
+        if len(avg_samples) < 8:
+            print(f"  ! Too few samples on {joint.value} — skipping its fits.")
+            return base or None
 
-    friction_fit = _fit_friction_halfdiff(halfdiff_samples)
+        friction_fit = _fit_friction_halfdiff(halfdiff_samples)
 
-    q_bins = np.array([s[0] for s in avg_samples])
-    tau_meas = np.array([s[1] for s in avg_samples])
-    order = np.argsort(q_bins)
-    q_bins, tau_meas = q_bins[order], tau_meas[order]
-    gravity_fit = None
-    if not _keep_gravity(args):
-        try:
-            gravity_fit = fit_com(q_bins, tau_meas, joint, is_left, other_targets)
-        except RuntimeError as exc:
-            # An implausible fit means bad sweep data — keep the CAD CoM but
-            # don't lose the friction fit over it.
-            print(f"  ! Gravity fit rejected: {exc}")
+        q_bins = np.array([s[0] for s in avg_samples])
+        tau_meas = np.array([s[1] for s in avg_samples])
+        order = np.argsort(q_bins)
+        q_bins, tau_meas = q_bins[order], tau_meas[order]
+        gravity_fit = None
+        if not _keep_gravity(args):
+            try:
+                gravity_fit = fit_com(q_bins, tau_meas, joint, is_left, other_targets)
+            except RuntimeError as exc:
+                # An implausible fit means bad sweep data — keep the CAD CoM but
+                # don't lose the friction fit over it.
+                print(f"  ! Gravity fit rejected: {exc}")
+                print(
+                    "    Keeping this joint's current gravity values. A few rejected "
+                    "joints are normal, mostly elbow and wrist_1."
+                )
+
+        com_fit = None
+        if gravity_fit is not None:
+            com_fit, fo, tau_before, tau_after = gravity_fit
+            res_before = tau_meas - tau_before
+            res_after = tau_meas - tau_after - fo
+            rms_b = float(np.sqrt(np.mean((res_before - np.mean(res_before)) ** 2)))
+            rms_a = float(np.sqrt(np.mean(res_after**2)))
+            delta_mm = [(f - c) * 1000 for f, c in zip(com_fit, jc.com)]
             print(
-                "    Keeping this joint's current gravity values. A few rejected "
-                "joints are normal, mostly elbow and wrist_1."
+                f"  CoM shift ({delta_mm[0]:+.1f}, {delta_mm[1]:+.1f}, "
+                f"{delta_mm[2]:+.1f}) mm — shape residual "
+                f"{rms_b:.4f} -> {rms_a:.4f} Nm RMS"
             )
+        else:
+            # No gravity signal (axis parallel to gravity) or rejected fit: CAD
+            # CoM stays, Fo is the mean residual against the current model.
+            fo_result = _compare_to_gravity_model(
+                avg_samples, joint, is_left, other_targets
+            )
+            fo = fo_result if fo_result is not None else 0.0
 
-    com_fit = None
-    if gravity_fit is not None:
-        com_fit, fo, tau_before, tau_after = gravity_fit
-        res_before = tau_meas - tau_before
-        res_after = tau_meas - tau_after - fo
-        rms_b = float(np.sqrt(np.mean((res_before - np.mean(res_before)) ** 2)))
-        rms_a = float(np.sqrt(np.mean(res_after**2)))
-        delta_mm = [(f - c) * 1000 for f, c in zip(com_fit, jc.com)]
-        print(
-            f"  CoM shift ({delta_mm[0]:+.1f}, {delta_mm[1]:+.1f}, "
-            f"{delta_mm[2]:+.1f}) mm — shape residual "
-            f"{rms_b:.4f} -> {rms_a:.4f} Nm RMS"
-        )
-    else:
-        # No gravity signal (axis parallel to gravity) or rejected fit: CAD
-        # CoM stays, Fo is the mean residual against the current model.
-        fo_result = _compare_to_gravity_model(
-            avg_samples, joint, is_left, other_targets
-        )
-        fo = fo_result if fo_result is not None else 0.0
+        entry: dict[str, Any] = dict(base)
+        if friction_fit is not None:
+            fc, k, fv = friction_fit
+            entry["friction"] = {
+                "fc": round(fc, 4),
+                "k": round(k, 2),
+                "fv": round(fv, 4),
+                "fo": round(fo, 4),
+            }
+            print(
+                f"  Friction: Fc={fc:.4f} Nm  k={k:.2f}  Fv={fv:.4f} Nm·s/rad  "
+                f"Fo={fo:+.4f} Nm"
+            )
+        else:
+            print(f"  ! Friction fit failed on {joint.value} — not saving friction.")
+        if com_fit is not None:
+            entry["com"] = [round(v, 5) for v in com_fit]
+            # Only m·c is identified: pin the mass the CoM was fitted against so
+            # the pair stays consistent wherever the document is pulled.
+            entry["mass"] = jc.mass
 
-    entry: dict[str, Any] = dict(base)
-    if friction_fit is not None:
-        fc, k, fv = friction_fit
-        entry["friction"] = {
-            "fc": round(fc, 4),
-            "k": round(k, 2),
-            "fv": round(fv, 4),
-            "fo": round(fo, 4),
-        }
-        print(
-            f"  Friction: Fc={fc:.4f} Nm  k={k:.2f}  Fv={fv:.4f} Nm·s/rad  "
-            f"Fo={fo:+.4f} Nm"
+        if not entry:
+            return None
+        update_joint_calibration(
+            side_str,
+            joint.value,
+            friction=entry.get("friction"),
+            com=tuple(entry["com"]) if "com" in entry else None,
+            mass=entry.get("mass"),
+            hub_serial=hub_serial,
         )
-    else:
-        print(f"  ! Friction fit failed on {joint.value} — not saving friction.")
-    if com_fit is not None:
-        entry["com"] = [round(v, 5) for v in com_fit]
-        # Only m·c is identified: pin the mass the CoM was fitted against so
-        # the pair stays consistent wherever the document is pulled.
-        entry["mass"] = jc.mass
+        return entry
 
-    if not entry:
-        return None
-    update_joint_calibration(
-        side_str,
-        joint.value,
-        friction=entry.get("friction"),
-        com=tuple(entry["com"]) if "com" in entry else None,
-        mass=entry.get("mass"),
-        hub_serial=hub_serial,
-    )
-    return entry
+    # Off the event loop: with both arms running, a fit here must not stall
+    # the other arm's host-paced moves.
+    return await asyncio.to_thread(fit_and_save)
 
 
 async def _park_joint(
@@ -668,109 +784,115 @@ async def _calibrate_joint_slow(
     finally:
         await _park_joint(motors, joint, kp, kd)
 
-    # What the operator set must reach the cloud even if the fits fail.
-    base: dict[str, Any] = {}
-    if override:
-        base["mass"] = jc.mass
-        if "com" in override:
-            base["com"] = list(override["com"])
+    def fit_and_save() -> dict[str, Any] | None:
+        """Fit and save this joint. Runs in a thread, off the event loop."""
+        # What the operator set must reach the cloud even if the fits fail.
+        base: dict[str, Any] = {}
+        if override:
+            base["mass"] = jc.mass
+            if "com" in override:
+                base["com"] = list(override["com"])
 
-    if len(rows["q"]) < 50:
-        print(f"  ! Too few samples on {joint.value} — skipping its fits.")
-        return base or None
-
-    # Gravity: the averaged fwd/bwd torque of the passes that swept the whole
-    # range (the windowed slow passes cover only part of it), pooled per bin.
-    speeds = np.asarray(rows["speed"])
-    groups = np.asarray(rows["group"])
-    qs = np.asarray(rows["q"])
-    full = np.zeros(len(qs), dtype=bool)
-    for g in set(groups.tolist()):
-        sel = groups == g
-        if float(np.ptp(qs[sel])) > 0.8 * (hi - lo):
-            full |= sel
-    avg = matched_samples(
-        speeds[full],
-        np.asarray(rows["direction"])[full],
-        qs[full],
-        np.asarray(rows["tau"])[full],
-        load_fn,
-        groups[full],
-    )
-    com_fit = None
-    fo = None
-    if len(avg) >= 8 and not _keep_gravity(args):
-        by_bin: dict[float, list[float]] = {}
-        for smp in avg:
-            by_bin.setdefault(round(smp.q, 6), []).append(smp.average)
-        q_bins = np.array(sorted(by_bin))
-        tau_meas = np.array([float(np.mean(by_bin[q])) for q in q_bins])
-        try:
-            gravity_fit = fit_com(q_bins, tau_meas, joint, is_left, other_targets)
-        except RuntimeError as exc:
-            print(f"  ! Gravity fit rejected: {exc}")
-            print(
-                "    Keeping this joint's current gravity values. A few rejected "
-                "joints are normal, mostly elbow and wrist_1."
-            )
-            gravity_fit = None
-        if gravity_fit is not None:
-            com_fit, fo, tau_before, tau_after = gravity_fit
-            delta_mm = [(f - c) * 1000 for f, c in zip(com_fit, jc.com)]
-            print(
-                f"  CoM shift ({delta_mm[0]:+.1f}, {delta_mm[1]:+.1f}, "
-                f"{delta_mm[2]:+.1f}) mm"
-            )
-
-    fit = fit_and_report(rows, joint, is_left, other_targets)
-    if fit is None:
-        print(f"  ! Friction fit failed on {joint.value} — not saving friction.")
-        if com_fit is None:
+        if len(rows["q"]) < 50:
+            print(f"  ! Too few samples on {joint.value} — skipping its fits.")
             return base or None
-    elif fo is not None:
-        # fo against the corrected CoM, not the CAD one.
-        fit = replace(fit, fo=float(fo))
 
-    entry: dict[str, Any] = dict(base)
-    stribeck = None
-    if fit is not None:
-        entry["friction"] = fit.friction_params()
-        stribeck = stribeck_fields(
-            fit, _stribeck_gain(args, joint, side_str, _motor_model(motors[joint]))
+        # Gravity: the averaged fwd/bwd torque of the passes that swept the whole
+        # range (the windowed slow passes cover only part of it), pooled per bin.
+        speeds = np.asarray(rows["speed"])
+        groups = np.asarray(rows["group"])
+        qs = np.asarray(rows["q"])
+        full = np.zeros(len(qs), dtype=bool)
+        for g in set(groups.tolist()):
+            sel = groups == g
+            if float(np.ptp(qs[sel])) > 0.8 * (hi - lo):
+                full |= sel
+        avg = matched_samples(
+            speeds[full],
+            np.asarray(rows["direction"])[full],
+            qs[full],
+            np.asarray(rows["tau"])[full],
+            load_fn,
+            groups[full],
         )
-        entry.update(stribeck)
-    if com_fit is not None:
-        entry["com"] = [round(v, 5) for v in com_fit]
-        # Only m·c is identified: pin the mass the CoM was fitted against so
-        # the pair stays consistent wherever the document is pulled.
-        entry["mass"] = jc.mass
-    try:
-        update_joint_calibration(
-            side_str,
-            joint.value,
-            friction=entry.get("friction"),
-            stribeck=stribeck,
-            com=tuple(entry["com"]) if "com" in entry else None,
-            mass=entry.get("mass"),
-            hub_serial=hub_serial,
-        )
-    except ValueError as exc:
-        if stribeck is None:
-            raise
-        # A degenerate Stribeck fit must not cost the rest of a 1.5 h run:
-        # save the joint without it (the coded default applies).
-        print(f"  ! Not saving Stribeck on {joint.value}: {exc}")
-        for field in stribeck:
-            entry.pop(field, None)
-        update_joint_calibration(
-            side_str,
-            joint.value,
-            friction=entry.get("friction"),
-            com=tuple(entry["com"]) if "com" in entry else None,
-            mass=entry.get("mass"),
-            hub_serial=hub_serial,
-        )
-    return entry
+        com_fit = None
+        fo = None
+        if len(avg) >= 8 and not _keep_gravity(args):
+            by_bin: dict[float, list[float]] = {}
+            for smp in avg:
+                by_bin.setdefault(round(smp.q, 6), []).append(smp.average)
+            q_bins = np.array(sorted(by_bin))
+            tau_meas = np.array([float(np.mean(by_bin[q])) for q in q_bins])
+            try:
+                gravity_fit = fit_com(q_bins, tau_meas, joint, is_left, other_targets)
+            except RuntimeError as exc:
+                print(f"  ! Gravity fit rejected: {exc}")
+                print(
+                    "    Keeping this joint's current gravity values. A few rejected "
+                    "joints are normal, mostly elbow and wrist_1."
+                )
+                gravity_fit = None
+            if gravity_fit is not None:
+                com_fit, fo, tau_before, tau_after = gravity_fit
+                delta_mm = [(f - c) * 1000 for f, c in zip(com_fit, jc.com)]
+                print(
+                    f"  CoM shift ({delta_mm[0]:+.1f}, {delta_mm[1]:+.1f}, "
+                    f"{delta_mm[2]:+.1f}) mm"
+                )
+
+        fit = fit_and_report(rows, joint, is_left, other_targets)
+        if fit is None:
+            print(f"  ! Friction fit failed on {joint.value} — not saving friction.")
+            if com_fit is None:
+                return base or None
+        elif fo is not None:
+            # fo against the corrected CoM, not the CAD one.
+            fit = replace(fit, fo=float(fo))
+
+        entry: dict[str, Any] = dict(base)
+        stribeck = None
+        if fit is not None:
+            entry["friction"] = fit.friction_params()
+            stribeck = stribeck_fields(
+                fit, _stribeck_gain(args, joint, side_str, _motor_model(motors[joint]))
+            )
+            entry.update(stribeck)
+        if com_fit is not None:
+            entry["com"] = [round(v, 5) for v in com_fit]
+            # Only m·c is identified: pin the mass the CoM was fitted against so
+            # the pair stays consistent wherever the document is pulled.
+            entry["mass"] = jc.mass
+        try:
+            update_joint_calibration(
+                side_str,
+                joint.value,
+                friction=entry.get("friction"),
+                stribeck=stribeck,
+                com=tuple(entry["com"]) if "com" in entry else None,
+                mass=entry.get("mass"),
+                hub_serial=hub_serial,
+            )
+        except ValueError as exc:
+            if stribeck is None:
+                raise
+            # A degenerate Stribeck fit must not cost the rest of a 1.5 h run:
+            # save the joint without it (the coded default applies).
+            print(f"  ! Not saving Stribeck on {joint.value}: {exc}")
+            for field in stribeck:
+                entry.pop(field, None)
+            update_joint_calibration(
+                side_str,
+                joint.value,
+                friction=entry.get("friction"),
+                com=tuple(entry["com"]) if "com" in entry else None,
+                mass=entry.get("mass"),
+                hub_serial=hub_serial,
+            )
+        return entry
+
+    # Off the event loop: with both arms running, a fit here must not stall
+    # the other arm's host-paced moves.
+    return await asyncio.to_thread(fit_and_save)
 
 
 async def _calibrate_arm(
@@ -781,12 +903,14 @@ async def _calibrate_arm(
     hub_serial: str,
     args: argparse.Namespace | None = None,
     overrides: dict[str, LinkOverride] | None = None,
+    turns: _ArmTurns | None = None,
 ) -> None:
     """Home the arm, calibrate all 7 joints distal->proximal, park, disable.
 
     Populates ``results`` in place per completed joint so an interrupt
     mid-arm still leaves everything finished so far in the document (and
-    already saved to the local calibration file).
+    already saved to the local calibration file). ``turns`` coordinates
+    this arm with the other one when both run together.
     """
     side_str = "left" if is_left else "right"
     print(f"\n### {side_str.upper()} ARM ({channel}) ###")
@@ -801,6 +925,8 @@ async def _calibrate_arm(
             print("  Homing all joints to rest (distal to proximal) ...")
             await _home_all(motors)
             for joint in _CAL_ORDER:
+                if turns is not None:
+                    await turns.before(side_str, joint)
                 entry = await _calibrate_joint(
                     motors,
                     joint,
@@ -812,6 +938,8 @@ async def _calibrate_arm(
                 )
                 if entry:
                     results[joint.value] = entry
+                if turns is not None:
+                    turns.after(side_str, joint)
         finally:
             print("  Returning to rest and disabling ...")
             try:
@@ -820,6 +948,54 @@ async def _calibrate_arm(
                 print(f"  ! return to rest did not complete: {exc}")
             # Disables only at rest: a joint off rest would fall.
             await _safe_torque_off(motors)
+
+
+async def _calibrate_both_arms(
+    sides: list[tuple[str, str]],
+    velocities_rad: list[float],
+    document: dict[str, Any],
+    serial: str,
+    args: argparse.Namespace,
+    overrides: dict[str, dict[str, LinkOverride]],
+) -> None:
+    """Calibrate both arms at the same time, taking turns on the solo joints.
+
+    Each output line starts with its arm. If either arm fails, the other is
+    cancelled, both return to rest and turn off (each arm's own cleanup),
+    and the first error is raised.
+    """
+    turns = _ArmTurns()
+
+    async def one_arm(side_str: str, channel: str) -> None:
+        _ARM_LABEL.set(f"{side_str.capitalize():<5} | ")
+        side_results: dict[str, dict[str, Any]] = {}
+        document[side_str] = side_results
+        await _calibrate_arm(
+            channel,
+            side_str == "left",
+            velocities_rad,
+            side_results,
+            serial,
+            args,
+            overrides.get(side_str, {}),
+            turns,
+        )
+
+    stdout = sys.stdout
+    sys.stdout = _LabelledOutput(stdout)
+    tasks = [asyncio.create_task(one_arm(side, channel)) for side, channel in sides]
+    try:
+        # Raises the first failure, as the one-arm-at-a-time path would.
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # Stop the other arm too, and wait for it to return to rest.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    finally:
+        sys.stdout.flush()
+        sys.stdout = stdout
 
 
 async def _run(args: argparse.Namespace) -> None:
@@ -861,7 +1037,11 @@ async def _run(args: argparse.Namespace) -> None:
 
     creds = supabase_credentials()
     print("\nAxol factory calibration — friction + gravity, all joints")
-    print(f"  Arms: {', '.join(s for s, _ in sides)}")
+    together = len(sides) == 2 and not getattr(args, "one_arm_at_a_time", False)
+    arms = ", ".join(s for s, _ in sides)
+    if together:
+        arms += " together (shoulder_3 one arm at a time)"
+    print(f"  Arms: {arms}")
     print(
         f"  Profile: {args.profile} — velocities "
         f"{[round(v, 1) for v in args.velocities]} deg/s"
@@ -910,18 +1090,23 @@ async def _run(args: argparse.Namespace) -> None:
         # On Jelly, hold the wheels so the base can't roll under the sweeps
         # and skew the friction and gravity fits.
         async with held_wheels(lambda line: print(f"  {line}"), wheels_config()):
-            for side_str, channel in sides:
-                side_results: dict[str, dict[str, Any]] = {}
-                document[side_str] = side_results
-                await _calibrate_arm(
-                    channel,
-                    side_str == "left",
-                    velocities_rad,
-                    side_results,
-                    serial,
-                    args,
-                    overrides.get(side_str, {}),
+            if together:
+                await _calibrate_both_arms(
+                    sides, velocities_rad, document, serial, args, overrides
                 )
+            else:
+                for side_str, channel in sides:
+                    side_results: dict[str, dict[str, Any]] = {}
+                    document[side_str] = side_results
+                    await _calibrate_arm(
+                        channel,
+                        side_str == "left",
+                        velocities_rad,
+                        side_results,
+                        serial,
+                        args,
+                        overrides.get(side_str, {}),
+                    )
     except WheelsNotStarted as exc:
         raise SystemExit(
             f"Jelly's wheels didn't start ({exc}), so Jelly could roll during "

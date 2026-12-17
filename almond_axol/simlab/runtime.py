@@ -28,7 +28,10 @@ def folder() -> Path:
     base = os.environ.get("AXOL_SIMLAB_MUJOCO")
     if base:
         return Path(base)
-    return Path(tempfile.gettempdir()) / "axol-simlab-mujoco" / MUJOCO
+    # One per Python version: the bindings are built for the interpreter that
+    # installed them, so a copy from another Python can't load.
+    python = f"py{sys.version_info[0]}{sys.version_info[1]}"
+    return Path(tempfile.gettempdir()) / "axol-simlab-mujoco" / f"{MUJOCO}-{python}"
 
 
 def installed() -> bool:
