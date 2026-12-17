@@ -51,9 +51,9 @@ from . import (
     both_arms,
     contact_tools,
     flow,
+    handling,
     realsim_tools,
     servoing,
-    shelf,
     sight,
     station_tools,
     vision_tools,
@@ -191,7 +191,7 @@ MOVE_TOOLS = frozenset(
         "do_steps",
         *contact_tools.TOOL_NAMES,
         *both_arms.TOOL_NAMES,
-        *shelf.TOOL_NAMES,
+        *handling.MOVE_NAMES,
         *realsim_tools.MOVE_TOOL_NAMES,
         "teach_point",
         "find_station",
@@ -472,7 +472,7 @@ SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
     "- Every wrist image has guides.",
     contact_tools.PROMPT
     + both_arms.PROMPT
-    + shelf.PROMPT
+    + handling.PROMPT
     + vision_tools.PROMPT
     + realsim_tools.PROMPT
     + "- Every wrist image has guides.",
@@ -837,7 +837,7 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
     line = (
         contact_tools.label(name, args)
         or both_arms.label(name, args)
-        or shelf.label(name, args)
+        or handling.label(name, args)
         or vision_tools.label(name, args)
         or realsim_tools.label(name, args)
         or _memory_label(name, args)
@@ -4329,7 +4329,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         set_gripper,
         *contact_tools.chat_tools(chat, tool, schema, gripped),
         *both_arms.chat_tools(chat, tool, schema),
-        *shelf.chat_tools(chat, tool, schema),
+        *handling.chat_tools(chat, tool, schema),
         *vision_tools.chat_tools(chat, tool, schema),
         *realsim_tools.chat_tools(chat, tool, schema),
         set_lift,
