@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
-from . import both_arms, contact_tools, flow, servoing, sight, station_tools
+from . import both_arms, contact_tools, flow, servoing, shelf, sight, station_tools
 from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
@@ -181,6 +181,7 @@ MOVE_TOOLS = frozenset(
         "do_steps",
         *contact_tools.TOOL_NAMES,
         *both_arms.TOOL_NAMES,
+        *shelf.TOOL_NAMES,
         "teach_point",
         "find_station",
         "go_to_point",
@@ -355,9 +356,10 @@ half a cm, close with set_gripper (holding says whether the jaws stopped \
 on something), and lift.
 - To check a move before you make it, use preview: it plans a pick, a \
 reach_point or a move_gripper and says whether each stage is clear, in \
-reach, and whether the lift or base would move. Nothing moves. Use it when \
-a move is near the robot's body, near something in the way, or at the \
-edge of the arm's reach.
+reach, and whether the lift or base would move. Nothing moves. Every move \
+checks its own way and refuses one that isn't clear, so don't preview a move \
+first: use preview only to compare ways before choosing one. Put several \
+small moves in one do_steps.
 - pick, and grasp after align, go the last 10 cm with a camera following \
 the object, so they land even when it moved a little. If one says it lost \
 the object or stopped on its way in, the gripper is open near the object: \
@@ -457,7 +459,10 @@ markdown headings.
 """
 SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
     "- Every wrist image has guides.",
-    contact_tools.PROMPT + both_arms.PROMPT + "- Every wrist image has guides.",
+    contact_tools.PROMPT
+    + both_arms.PROMPT
+    + shelf.PROMPT
+    + "- Every wrist image has guides.",
     1,
 )
 
@@ -819,6 +824,7 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
     line = (
         contact_tools.label(name, args)
         or both_arms.label(name, args)
+        or shelf.label(name, args)
         or _memory_label(name, args)
     )
     if line is not None:
@@ -4308,6 +4314,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         set_gripper,
         *contact_tools.chat_tools(chat, tool, schema, gripped),
         *both_arms.chat_tools(chat, tool, schema),
+        *shelf.chat_tools(chat, tool, schema),
         set_lift,
         go_to_rest,
         save_pose,

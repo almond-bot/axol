@@ -267,3 +267,34 @@ def test_the_driver_runs_the_agent_s_tools(tmp_path: Path) -> None:
     finally:
         subprocess.run([sys.executable, "-m", "almond_axol.simlab", "stop"], env=env,
                        check=False)  # fmt: skip
+
+
+@pytest.mark.skipif(
+    not os.environ.get("AXOL_SIMLAB_E2E"), reason="minutes long: set AXOL_SIMLAB_E2E=1"
+)
+@pytest.mark.parametrize("mass", ["0.3", "2.0"])
+def test_a_box_comes_out_of_the_shelf_in_one_call(tmp_path: Path, mass: str) -> None:
+    env = {**os.environ, "AXOL_SIMLAB_DIR": str(tmp_path)}
+
+    def cli(*args: str) -> dict:
+        out = subprocess.run(
+            [sys.executable, "-m", "almond_axol.simlab", *args],
+            capture_output=True, text=True, env=env, timeout=900, check=False,
+        )  # fmt: skip
+        return json.loads(out.stdout)
+
+    try:
+        started = cli("start", "shelf_box", "--seed", "1", "--set", f"mass_kg={mass}")
+        assert started["ok"]
+        box = cli("state")["things"]["box"]["torso_cm"]
+        args = {
+            "x_cm": box[0], "y_cm": box[1], "top_cm": box[2] + 6.0,
+            "width_cm": 15, "depth_cm": 17, "height_cm": 6,
+        }  # fmt: skip
+        took = cli("tool", "take_from_shelf", json.dumps(args))
+        assert took["ok"] and took["result"]["done"], took
+        score = cli("score")
+        assert score["done"], score
+    finally:
+        subprocess.run([sys.executable, "-m", "almond_axol.simlab", "stop"], env=env,
+                       check=False)  # fmt: skip
