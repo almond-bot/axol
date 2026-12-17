@@ -8,7 +8,9 @@ import yourdfpy
 
 from almond_axol.constants import (
     ARM_JOINTS,
+    JELLY_DESIGNS,
     URDF_PATH,
+    WRIST_CAMERAS,
     AxolModel,
     Joint,
     torso_links,
@@ -132,10 +134,17 @@ class MobileUrdfContractTest(unittest.TestCase):
 
     model = AxolModel.MOBILE
     gripper = "parallel"
+    jelly = "v1"
+    wrist_camera = "zed_x_one_s"
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.path = urdf_path(cls.model, gripper=cls.gripper)
+        cls.path = urdf_path(
+            cls.model,
+            gripper=cls.gripper,
+            jelly=cls.jelly,
+            wrist_camera=cls.wrist_camera,
+        )
         cls.root = ElementTree.parse(cls.path).getroot()
         cls.classic = ElementTree.parse(URDF_PATH).getroot()
         # What arm IK loads: every joint but the arms' frozen.
@@ -240,8 +249,8 @@ class MobileUrdfContractTest(unittest.TestCase):
         # The full model, for physics: every link with a visual collides
         # and has a mass.
         for link in self.root.findall("link"):
-            if link.find("visual") is None:
-                continue
+            if link.find("visual") is None or link.attrib["name"].endswith("_optical"):
+                continue  # a camera frame's marker is drawn, never simulated
             with self.subTest(link=link.attrib["name"]):
                 self.assertIsNotNone(link.find("collision"))
                 self.assertGreater(float(link.find("inertial/mass").attrib["value"]), 0)
@@ -284,6 +293,39 @@ class ParcelUrdfContractTest(MobileUrdfContractTest):
             self.assertIsNone(links[f"{side}_plate"].find("collision"))
 
 
+class ParcelJellyUrdfContractTest(ParcelUrdfContractTest):
+    """Axol on Jelly v2: the same arms and parcel gripper on its own
+    base."""
+
+    jelly = "v2"
+
+
+class JellyV2UrdfContractTest(MobileUrdfContractTest):
+    """Axol on Jelly v2 with the parallel gripper."""
+
+    jelly = "v2"
+
+
+class NanoUrdfContractTest(MobileUrdfContractTest):
+    """Axol on Jelly with a ZED X Nano on each parallel gripper."""
+
+    wrist_camera = "zed_x_nano"
+
+
+class JellyV2NanoUrdfContractTest(MobileUrdfContractTest):
+    """Axol on Jelly v2 with a ZED X Nano on each parallel gripper."""
+
+    jelly = "v2"
+    wrist_camera = "zed_x_nano"
+
+
+class StandaloneNanoUrdfContractTest(MobileUrdfContractTest):
+    """Axol standalone with a ZED X Nano on each parallel gripper."""
+
+    model = AxolModel.STANDALONE
+    wrist_camera = "zed_x_nano"
+
+
 class StandaloneUrdfContractTest(MobileUrdfContractTest):
     """Axol standalone: the same arms under nothing but the shoulder bar."""
 
@@ -304,18 +346,35 @@ class OwlUrdfContractTest(MobileUrdfContractTest):
 
 # Where scripts/build_urdfs.py writes meshes.
 _GENERATED_DIRS = tuple(
-    f"meshes/{d}/" for d in ("jelly", "jelly_parcel", "standalone", "owl", "ox_cart")
+    f"meshes/{d}/"
+    for d in (
+        "jelly",
+        "jelly_parcel",
+        "parcel_jelly",
+        "nano",
+        "standalone",
+        "owl",
+        "ox_cart",
+    )
 )
 
 
 class GeneratedMeshesTest(unittest.TestCase):
     def test_one_urdf_per_version(self) -> None:
-        # Legacy, standalone, Ox cart, Owl and Jelly — plus Jelly with the
-        # parcel gripper — and nothing else.
+        # Every version with each wrist camera, both Jellys with the parcel
+        # gripper — and nothing else.
         self.assertEqual(
             {p.name for p in URDF_PATH.parent.glob("*.urdf")},
-            {urdf_path(m).name for m in AxolModel}
-            | {urdf_path(AxolModel.MOBILE, gripper="parcel").name},
+            {
+                urdf_path(m, jelly=jelly, wrist_camera=camera).name
+                for m in AxolModel
+                for jelly in JELLY_DESIGNS
+                for camera in WRIST_CAMERAS
+            }
+            | {
+                urdf_path(AxolModel.MOBILE, gripper="parcel", jelly=jelly).name
+                for jelly in JELLY_DESIGNS
+            },
         )
 
     def test_every_generated_mesh_is_used(self) -> None:

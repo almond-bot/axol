@@ -21,6 +21,11 @@ dependencies = [
     # Jelly's LiTime battery packs report their BMS over Bluetooth LE
     # (almond_axol/robot/battery_packs.py). BlueZ over D-Bus on Linux.
     "bleak>=1.1,<4",
+    # The control panel's robot agent (almond_axol/agent): Claude through the
+    # Agent SDK, which bundles the Claude Code binary it runs.
+    "claude-agent-sdk>=0.2.190,<0.3",
+    # The robot agent on OpenAI models (almond_axol.agent.openai_client).
+    "openai>=3.69,<4",
     "draccus>=0.11.6,<0.12",
     "fastapi>=0.135.2,<0.136",
     # jax.export serialization (kinematics/aot.py: the IK solve is exported
@@ -56,6 +61,9 @@ dependencies = [
     "cryptography>=42",
     "python-can>=4.6.1,<5",
     "scipy>=1.17.1,<2",
+    # Scan registration for lidar mapping, localization and navigation
+    # (almond_axol.nav). One self-contained wheel per platform, no dependencies.
+    "small-gicp==1.0.1",
     "uvicorn[standard]>=0.42.0,<0.43",
     # Custom policy protocol (almond_axol.policy): the sync client/server API.
     "websockets>=13,<16",
@@ -89,9 +97,24 @@ lerobot = [
     "torchvision==0.25.0",
 ]
 sim = ["viser>=1.0.24,<1.1"]
+# SAM 3 (Meta's Segment Anything 3, through Hugging Face transformers) for the
+# agent's visual servoing (almond_axol/servo). Loaded only while a servo runs.
+# The weights (facebook/sam3) are gated: accept the SAM License on Hugging Face
+# and sign in with a token (`hf auth login` or HF_TOKEN). Torch stays on the
+# pair the lerobot extra pins, for the same JetPack reason.
+sam3 = [
+    "transformers>=5.0,<6",
+    "torch==2.10.0",
+    "torchvision==0.25.0",
+]
 # Vive tracker bridge (axol tracker.bridge). websockets is the bridge's WSS
 # client; libsurvive is installed by `axol provision`.
 tracker = ["websockets>=12,<16"]
+# Real to sim (almond_axol/realsim): TSDF fusion, UV atlas and registration
+# (Open3D, MIT), convex decomposition for collision (CoACD, MIT) and the
+# photometric check's SSIM (scikit-image, BSD-3). Imported lazily: only
+# building a twin needs them.
+realsim = ["open3d==0.20.0", "coacd>=1.0.14,<2", "scikit-image>=0.26,<0.27"]
 
 [project.scripts]
 axol = "almond_axol.cli:main"
@@ -135,6 +158,9 @@ addopts = [
     "--cov-report=term-missing:skip-covered",
 ]
 testpaths = ["tests"]
+markers = [
+    "real_budgets: keep the arm planner's time limits (tests lift them otherwise)",
+]
 
 [tool.coverage.run]
 branch = true

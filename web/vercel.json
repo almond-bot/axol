@@ -1,8 +1,12 @@
 {
-  "buildCommand": "npm run build --workspace=packages/axol-vr-client && npm run build --workspace=app",
+  "buildCommand": "npm run build",
   "outputDirectory": "app/dist",
   "installCommand": "npm ci",
-  "rewrites": [{ "source": "/((?!api/).*)", "destination": "/index.html" }],
+  "redirects": [{ "source": "/agent", "destination": "/agent/", "permanent": false }],
+  "rewrites": [
+    { "source": "/agent/((?!assets/).*)", "destination": "/agent/index.html" },
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
+  ],
   "headers": [
     {
       "source": "/install",

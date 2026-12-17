@@ -59,6 +59,7 @@ class JellyFullUrdfTest(unittest.TestCase):
     # split across, and MuJoCo's dof count (mimics import as joints).
     model = AxolModel.MOBILE
     gripper = "parallel"
+    jelly = "v1"
     body_joints = {
         "base_x",
         "base_y",
@@ -76,10 +77,14 @@ class JellyFullUrdfTest(unittest.TestCase):
     wrist_parts = ("w2", "gripper", "finger_1", "finger_2", "wrist_camera")
     # 14 arms + 8 body + 2 fingers driven, + the lift's and fingers' mimics.
     dofs = 27
+    # Each lift stage's travel (m), and the top of the Axol mount plate above
+    # the floor (m) at lift values, as measured on the robot.
+    lift_stage = 0.336
+    plate_heights: tuple[tuple[float, float], ...] = ((0.0, 1.262), (0.336, 0.590))
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.path = urdf_path(cls.model, gripper=cls.gripper)
+        cls.path = urdf_path(cls.model, gripper=cls.gripper, jelly=cls.jelly)
         cls.sim = _load(cls.path)
         cls.arm = ik_urdf(cls.path)
         cls.root = ElementTree.parse(cls.path).getroot()
@@ -124,7 +129,7 @@ class JellyFullUrdfTest(unittest.TestCase):
         # them at ~16.7 mm/s).
         for name in ("lift", "lift_2"):
             limit = self.sim.joint_map[name].limit
-            self.assertEqual((limit.lower, limit.upper), (0.0, 0.336))
+            self.assertEqual((limit.lower, limit.upper), (0.0, self.lift_stage))
             self.assertAlmostEqual(limit.velocity, 0.02)
         # The torso lowers twice the lift value.
         self.sim.update_cfg(self.zero)
@@ -146,7 +151,7 @@ class JellyFullUrdfTest(unittest.TestCase):
                 for v in self.sim.link_map["base"].visuals
             ]
         )
-        for lift, height in ((0.0, 1.262), (0.336, 0.590)):
+        for lift, height in self.plate_heights:
             self.sim.update_cfg({**self.zero, "lift": lift})
             to_floor = self.sim.get_transform("base", "floor")
             top = trimesh.transform_points(plate, to_floor)[:, 2].max()
@@ -199,8 +204,10 @@ class JellyFullUrdfTest(unittest.TestCase):
 
     def test_every_body_is_physically_valid(self) -> None:
         for link in self.sim.robot.links:
-            if not (link.visuals or link.collisions):
-                continue  # frame-only links (camera frames, the torso root)
+            if not (link.visuals or link.collisions) or link.name.endswith("_optical"):
+                # Frame-only links (the torso root), and camera frames: at
+                # most a marker drawn for the viewers, fixed to their part.
+                continue
             with self.subTest(link=link.name):
                 self.assertIsNotNone(link.inertial)
                 self.assertGreater(link.inertial.mass, 0.0)
@@ -286,6 +293,49 @@ class ParcelFullUrdfTest(JellyFullUrdfTest):
             self.assertAlmostEqual(float(angle), np.pi / 2, places=6)
 
 
+class ParcelJellyFullUrdfTest(ParcelFullUrdfTest):
+    """Jelly v2: a smaller base on the same lift, with the parcel
+    gripper and the head camera."""
+
+    jelly = "v2"
+    # 667 mm of travel, measured on a Jelly v2 at the head camera (see
+    # PARCEL_JELLY_LIFT_SPEC in scripts/build_urdfs.py); the mount plate was
+    # not measured there.
+    lift_stage = 0.3335
+    plate_heights = ()
+
+    def test_the_lift_is_jellys(self) -> None:
+        for joint in ("lift", "lift_2"):
+            limit = self.sim.joint_map[joint].limit
+            self.assertAlmostEqual(float(limit.lower), 0.0)
+            self.assertAlmostEqual(float(limit.upper), 0.3335)
+
+    def test_a_smaller_base_under_a_lower_torso(self) -> None:
+        # The wheels sit 183.5 mm from the base centre along x and y (the
+        # standard Jelly's 215.8 mm), and the torso about 10 mm lower.
+        self.sim.update_cfg(self.zero)
+        for k in range(1, 5):
+            wheel = self.sim.get_transform(f"wheel_{k}_link", "jelly")[:3, 3]
+            np.testing.assert_allclose(np.abs(wheel[:2]), 0.1835, atol=1e-3)
+        floor = self.sim.get_transform("floor", "world")[2, 3]
+        self.assertAlmostEqual(float(floor), -0.4466, places=3)
+
+    def test_above_the_body_it_is_the_parcel_gripper_model(self) -> None:
+        # The shoulder bar, head camera, arms and grippers are the parcel
+        # gripper's model on the standard Jelly, as they are.
+        donor = ElementTree.parse(
+            urdf_path(AxolModel.MOBILE, gripper="parcel")
+        ).getroot()
+        theirs = {ln.attrib["name"]: ln for ln in donor.findall("link")}
+        ours = {ln.attrib["name"]: ln for ln in self.root.findall("link")}
+        for name in ("s1", "head", "left_w2", "right_gripper", "left_plate"):
+            with self.subTest(link=name):
+                self.assertEqual(
+                    [ElementTree.tostring(el).strip() for el in ours[name]],
+                    [ElementTree.tostring(el).strip() for el in theirs[name]],
+                )
+
+
 class OxCartFullUrdfTest(JellyFullUrdfTest):
     """Axol on the Ox cart: the cart's one-stage lift."""
 
@@ -327,9 +377,11 @@ class CameraFramesTest(unittest.TestCase):
             for m in AxolModel
             if m is not AxolModel.CLASSIC
         }
-        # The parcel gripper's model: the same head, no wrist cameras.
+        # The parcel gripper's models, on either Jelly: the same head, no
+        # wrist cameras.
         cls.parcel = _load(urdf_path(AxolModel.MOBILE, gripper="parcel"))
-        for urdf in (*cls.models.values(), cls.parcel):
+        cls.jelly_v2 = _load(urdf_path(AxolModel.MOBILE, gripper="parcel", jelly="v2"))
+        for urdf in (*cls.models.values(), cls.parcel, cls.jelly_v2):
             urdf.update_cfg({n: 0.0 for n in urdf.actuated_joint_names})
 
     def _frame(self, urdf: yourdfpy.URDF, cam: str):
@@ -345,9 +397,127 @@ class CameraFramesTest(unittest.TestCase):
                     self.assertEqual(joint.parent, other.parent)
                     np.testing.assert_allclose(joint.origin, other.origin, atol=5e-5)
 
-    def test_parcel_model_has_the_head_cameras_only(self) -> None:
-        frames = {ln for ln in self.parcel.link_map if ln.endswith("_optical")}
-        self.assertEqual(frames, set(CAMERAS[2:]))
+    def test_the_nano_lens_sits_on_its_mount(self) -> None:
+        # On a 25 degree shelf the Nano's left lens would look the way the
+        # One S does, 7.89 mm further along the view, upright (the image's
+        # flip forced off), with the left lens 9 mm to its own image-left.
+        # The 35 degree mount's shelf
+        # (the same shelf, measured on its CAD) carries it from there: 10
+        # degrees further toward the fingers.
+        one_s = self.models[("mobile", "parallel")]
+        offset = np.eye(4)
+        offset[:3, 3] = (-0.009, 0.0, 0.00789)
+
+        def shelf(tilt: float, top: float, front: float) -> np.ndarray:
+            t = np.radians(tilt)
+            normal = np.array([0.0, -np.sin(t), np.cos(t)])
+            forward = np.array([0.0, -np.cos(t), -np.sin(t)])
+            out = np.eye(4)
+            out[:3, 1], out[:3, 2] = -forward, normal
+            out[:3, 3] = top * normal + front * forward
+            return out
+
+        # The mount's frame (mm) in a gripper's (m).
+        part = np.array(
+            [[1e-3, 0, 0, 0], [0, 0, -1e-3, 0], [0, 1e-3, 0, -0.0453], [0, 0, 0, 1]]
+        )
+        move = (
+            part
+            @ shelf(35.0, 64.0044, -13.5970)
+            @ np.linalg.inv(shelf(25.0, 68.0048, -4.7239))
+            @ np.linalg.inv(part)
+        )
+        offset_before = offset
+        for jelly in ("v1", "v2"):
+            nano = _load(
+                urdf_path(AxolModel.MOBILE, jelly=jelly, wrist_camera="zed_x_nano")
+            )
+            nano.update_cfg({n: 0.0 for n in nano.actuated_joint_names})
+            for side in ("left", "right"):
+                gripper = f"{side}_gripper"
+                ref = one_s.get_transform(f"{side}_wrist_camera_optical", gripper)
+                for frame in ("wrist_camera_optical", "wrist_nano_left_optical"):
+                    with self.subTest(jelly=jelly, side=side, frame=frame):
+                        got = nano.get_transform(f"{side}_{frame}", gripper)
+                        before = ref @ offset_before
+                        # The model writes six digits: 5 um / 5 urad.
+                        np.testing.assert_allclose(got, move @ before, atol=1e-5)
+                        turn = np.degrees(np.arccos(got[:3, 2] @ before[:3, 2]))
+                        self.assertAlmostEqual(turn, 10.0, places=3)
+
+    def test_the_nano_looks_along_the_shelf_of_its_mount_mesh(self) -> None:
+        # The mount's mesh and the lens frame come from the same CAD: the
+        # Nano bolts to the mount's shelf (a flat 44 x 30 mm face), its
+        # image's up is the shelf's normal (the image's flip forced off), its
+        # view runs along the shelf, and its left lens is 15.25 mm above the
+        # shelf, 9 mm from the shelf's centre on the gripper's +x side.
+        path = urdf_path(AxolModel.MOBILE, jelly="v2", wrist_camera="zed_x_nano")
+        nano = _load(path)
+        nano.update_cfg({n: 0.0 for n in nano.actuated_joint_names})
+        mount = trimesh.load(path.parent / "meshes/nano/wrist_mount.stl", force="mesh")
+        for side in ("left", "right"):
+            with self.subTest(side=side):
+                lens = nano.get_transform(
+                    f"{side}_wrist_camera_optical", f"{side}_gripper"
+                )
+                normal = -lens[:3, 1]
+                facing = mount.face_normals @ normal > 0.9995
+                heights = mount.triangles_center[facing] @ normal
+                areas = mount.area_faces[facing]
+                # The shelf's top is the highest large flat face that way.
+                top = max(
+                    h
+                    for h in np.unique(np.round(heights, 5))
+                    if areas[np.abs(heights - h) < 5e-5].sum() > 1e-3
+                )
+                on_top = np.abs(heights - top) < 5e-5
+                self.assertGreater(areas[on_top].sum(), 1.2e-3)  # m2
+                self.assertAlmostEqual(lens[:3, 3] @ normal - top, 0.01525, places=4)
+                centre = (mount.bounds[0][0] + mount.bounds[1][0]) / 2
+                self.assertAlmostEqual(lens[0, 3] - centre, 0.009, places=4)
+                # Pitched 35 degrees toward the fingers, which run along -z.
+                pitch = np.degrees(np.arctan2(lens[1, 2], -lens[2, 2]))
+                self.assertAlmostEqual(pitch, 35.0, places=2)
+
+    def test_parcel_models_have_no_one_s_wrist_cameras(self) -> None:
+        # The parcel gripper has no One S. Only Jelly v2 carries a
+        # ZED X Nano on each wrist (measured frames, NANO_WRIST_FRAMES).
+        nanos = {"left_wrist_nano_left_optical", "right_wrist_nano_left_optical"}
+        for urdf, extra in ((self.parcel, set()), (self.jelly_v2, nanos)):
+            frames = {ln for ln in urdf.link_map if ln.endswith("_optical")}
+            self.assertEqual(frames, set(CAMERAS[2:]) | extra)
+        for side in ("left", "right"):
+            joint = self._frame(self.jelly_v2, f"{side}_wrist_nano_left_optical")
+            self.assertEqual(joint.parent, f"{side}_gripper")
+        ref = self.models[("mobile", "parallel")]
+        for cam in CAMERAS[2:]:
+            joint, other = self._frame(self.jelly_v2, cam), self._frame(ref, cam)
+            np.testing.assert_allclose(joint.origin, other.origin, atol=5e-5)
+
+    def test_parcel_jelly_has_the_lidar_frame(self) -> None:
+        # The Mid-360 at the front of the deck, centred, tilted front down,
+        # and turned 90 degrees right: its +y faces forward, its +x right.
+        urdf = self.jelly_v2
+        self.assertEqual(self._frame(urdf, "lidar").parent, "jelly")
+        pose = urdf.get_transform("lidar", "jelly")
+        np.testing.assert_allclose(pose[:3, 3], (0.215231, 0.0, 0.163216), atol=1e-6)
+        forward = pose[:3, 1]
+        self.assertAlmostEqual(np.degrees(np.arcsin(-forward[2])), 8.0, places=3)
+        self.assertAlmostEqual(forward[1], 0.0, places=5)
+        self.assertGreater(forward[0], 0.0)
+        np.testing.assert_allclose(pose[:3, 0], (0.0, -1.0, 0.0), atol=1e-5)
+        # Its optical origin is inside the dome, which collides on its own.
+        path = urdf_path(AxolModel.MOBILE, jelly="v2")
+        dome = trimesh.load(
+            path.parent / "meshes/parcel_jelly/jelly__lidar_dome_collision.stl"
+        )
+        lo, hi = dome.bounds
+        self.assertTrue(np.all(pose[:3, 3] > lo) and np.all(pose[:3, 3] < hi))
+        self.assertAlmostEqual(hi[2] - pose[2, 3], 0.014, delta=0.001)
+        for key, other in self.models.items():
+            if other is not urdf:
+                with self.subTest(model=key):
+                    self.assertNotIn("lidar", other.link_map)
 
     def test_frames_are_right_handed_and_placed(self) -> None:
         sim = self.models[("mobile", "parallel")]

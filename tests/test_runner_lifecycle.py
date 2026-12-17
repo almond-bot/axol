@@ -260,6 +260,12 @@ def test_runner_camera_helpers_and_attach(monkeypatch) -> None:
     assert cfg.camera_eyes == {"overhead": "both"}
     assert cfg.resolution == "SVGA"
     assert "stereo: overhead" in session.log[-1]
+    # The Cameras tab's depth models reach Teleop; "auto" and unknown names
+    # leave the computer's default.
+    cfg = SimpleNamespace(cameras={}, camera_eyes={}, resolution=None, depth_models={})
+    cameras["depth_models"] = {"head": "NEURAL_MAX", "wrist": "auto", "x": "NEURAL"}
+    operation._attach_cameras_to_teleop(cfg, cameras, session)
+    assert cfg.depth_models == {"head": "NEURAL_MAX"}
 
 
 def test_settings_reset_normalization_and_merged_args(tmp_path: Path) -> None:

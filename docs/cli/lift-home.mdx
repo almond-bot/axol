@@ -10,6 +10,8 @@ axol lift.home                  # legs together (default, legs on the robot)
 axol lift.home --independent    # each leg to its own stops (loose legs only)
 ```
 
+If the service keeps Teleop ready, stop it before you run this from a terminal: press **Stop** on **Teleop** in the control panel. See [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
+
 There are two modes:
 
 - **Together** (default): for legs bolted to the base, with or without Axol on top. The legs move as one, and when the first leg reaches a stop, both stop, so the frame is never twisted. Any height difference the legs start with is kept.

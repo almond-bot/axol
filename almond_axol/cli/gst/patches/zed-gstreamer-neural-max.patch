@@ -1,0 +1,17 @@
+diff --git a/gst-zed-src/gstzedsrc.cpp b/gst-zed-src/gstzedsrc.cpp
+index 7563673..363ae2a 100644
+--- a/gst-zed-src/gstzedsrc.cpp
++++ b/gst-zed-src/gstzedsrc.cpp
+@@ -887,6 +887,12 @@ static GType gst_zedsrc_depth_mode_get_type(void) {
+ 
+     if (!zedsrc_depth_mode_type) {
+         static GEnumValue pattern_types[] = {
++#if ZED_SDK_MAJOR_VERSION > 5 || (ZED_SDK_MAJOR_VERSION == 5 && ZED_SDK_MINOR_VERSION >= 6)
++            {static_cast<gint>(sl::DEPTH_MODE::NEURAL_MAX),
++             "Most accurate Neural disparity estimation, requires AI module. For high-end GPUs "
++             "(e.g. Jetson AGX Thor)",
++             "NEURAL_MAX"},
++#endif
+             {static_cast<gint>(sl::DEPTH_MODE::NEURAL_PLUS),
+              "More accurate Neural disparity estimation, Requires AI module.", "NEURAL_PLUS"},
+             {static_cast<gint>(sl::DEPTH_MODE::NEURAL),

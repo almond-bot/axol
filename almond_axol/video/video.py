@@ -54,6 +54,7 @@ from aiortc.mediastreams import (
     MediaStreamError,
     MediaStreamTrack,
 )
+from aiortc.rtp import RTCP_PSFB_APP, RtcpPsfbPacket, unpack_remb_fci
 from av import VideoFrame
 from numpy.typing import NDArray
 
@@ -62,6 +63,7 @@ from ..vr.ice import (
     replicate_candidates_across_mlines,
     summarize_candidates,
 )
+from .bitrate import BudgetMember, EncoderBitrate, RateMeter, ViewerBudget
 from .constants import HEADSET_STREAM_FPS
 from .hw_video import install_hw_encoder
 
@@ -234,10 +236,15 @@ class PrecodedVideoTrack(MediaStreamTrack):
         self._queue: queue.Queue[list[bytes]] = source.subscribe()
         self._synced = False  # set once the first IDR AU has been sent
         self._ts_origin: float | None = None
+        self._sent = RateMeter()
 
     def stop(self) -> None:
         self._source.unsubscribe(self._queue)
         super().stop()
+
+    def send_bitrate(self) -> float:
+        """H.264 bits/s this track handed to its sender recently."""
+        return self._sent.bitrate()
 
     def _pop(self) -> list[bytes] | None:
         try:
@@ -267,6 +274,7 @@ class PrecodedVideoTrack(MediaStreamTrack):
             packet = av.Packet(b"".join(_ANNEXB_START + nal for nal in au))
             packet.pts = self._clock_pts(time.perf_counter())
             packet.time_base = VIDEO_TIME_BASE
+            self._sent.add(packet.size)
             return packet
 
 
@@ -298,6 +306,28 @@ def _track_for_source(source: Any) -> MediaStreamTrack:
     return CameraVideoTrack(source)
 
 
+def _watch_remb(sender: RTCRtpSender, budget: ViewerBudget) -> None:
+    """Pass the REMB reports ``sender`` receives to ``budget``.
+
+    aiortc routes each REMB to every sender it lists, then only hands the
+    number to an encoder object, which a pre-encoded track doesn't have. Wrap
+    the sender's RTCP handler (aiortc looks it up on the instance per packet)
+    so the report also reaches the shared encoders.
+    """
+    original = sender._handle_rtcp_packet
+
+    async def handle(packet: Any) -> None:
+        await original(packet)
+        if isinstance(packet, RtcpPsfbPacket) and packet.fmt == RTCP_PSFB_APP:
+            try:
+                bitrate, ssrcs = unpack_remb_fci(packet.fci)
+            except ValueError:
+                return
+            budget.on_remb(bitrate, ssrcs, report=packet)
+
+    sender._handle_rtcp_packet = handle  # type: ignore[method-assign]
+
+
 class WebRTCManager:
     """Manages per-client peer connections that send ZED camera video.
 
@@ -318,6 +348,10 @@ class WebRTCManager:
         """
         self._sources = dict(sources)
         self._pcs: dict[int, RTCPeerConnection] = {}
+        # One bitrate per shared encoder (by track name), and one bandwidth
+        # budget per client, fed by its REMB reports (see video.bitrate).
+        self._encoders: dict[str, EncoderBitrate] = {}
+        self._budgets: dict[int, ViewerBudget] = {}
         # Per-client (packetsSent, packetsLost) from the last stats poll, for
         # per-interval rates.
         self._prev_stats: dict[int, tuple[int, int]] = {}
@@ -391,10 +425,22 @@ class WebRTCManager:
                 await self.close(client_id)
 
         track_names: dict[int, str] = {}
+        precoded: list[tuple[RTCRtpSender, PrecodedVideoTrack, EncoderBitrate]] = []
         for name, source in self._sources.items():
             track = _track_for_source(source)
-            pc.addTrack(track)
+            sender = pc.addTrack(track)
             track_names[id(track)] = name
+            encoder = self._encoder_for(name, source)
+            if encoder is not None and isinstance(track, PrecodedVideoTrack):
+                precoded.append((sender, track, encoder))
+        if precoded:
+            budget = ViewerBudget(
+                client_id,
+                [BudgetMember(s._ssrc, e, t) for s, t, e in precoded],
+            )
+            self._budgets[client_id] = budget
+            for sender, _, _ in precoded:
+                _watch_remb(sender, budget)
 
         # On Jetson, route encoding through NVENC (software H.264 can't keep
         # up at high resolutions) and pin H.264 in the SDP so the hardware
@@ -429,6 +475,18 @@ class WebRTCManager:
 
         return pc.localDescription.sdp, tracks
 
+    def _encoder_for(self, name: str, source: Any) -> EncoderBitrate | None:
+        """The shared bitrate control for ``source``'s encoder, if it has one."""
+        if name in self._encoders:
+            return self._encoders[name]
+        full = int(getattr(source, "stream_bitrate", 0) or 0)
+        apply = getattr(source, "set_stream_bitrate", None)
+        if full <= 0 or apply is None:
+            return None
+        encoder = EncoderBitrate(name, full, apply)
+        self._encoders[name] = encoder
+        return encoder
+
     async def set_answer(self, client_id: int, sdp: str) -> None:
         """Apply the headset's SDP answer for ``client_id``."""
         pc = self._pcs.get(client_id)
@@ -452,6 +510,9 @@ class WebRTCManager:
 
     async def close(self, client_id: int) -> None:
         """Close and forget the peer connection for ``client_id``, if any."""
+        budget = self._budgets.pop(client_id, None)
+        if budget is not None:
+            budget.close()
         pc = self._pcs.pop(client_id, None)
         if pc is not None:
             try:

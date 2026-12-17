@@ -1,0 +1,594 @@
+---
+title: "Agent"
+description: "Tell Axol a task in plain words and let Claude or an OpenAI model do it with the robot."
+---
+
+The **Agent** is a chat window on the [agent page](/guides/agent-page), made for Axol on Jelly v2. You type a task, such as "Go to the table and pick up the glasses", and an AI model does it with the robot. It runs on Claude by default, or on an OpenAI model you choose. It drives to a saved waypoint, looks through the cameras, picks points on the image and moves a gripper there.
+
+The agent moves the robot without asking you first. On a robot with a lidar, it may also move the base. Stay near the robot and keep a hand on a stop.
+
+## Before you start
+
+- The robot needs an internet connection to reach the model.
+- You need an API key for the model you use:
+  - For Claude, an Anthropic API key. Create one at [console.anthropic.com](https://console.anthropic.com).
+  - For an OpenAI model, an OpenAI API key. Create one at [platform.openai.com](https://platform.openai.com).
+- Use of the agent is billed to the key's account.
+- Open the agent page, turn on **Motors** and wait for **Ready**. Turn on **Scene** under **Layers**. The agent sees what the scene's cameras see.
+- To move the base, Axol on Jelly needs a lidar and a saved map, and the robot must be found on that map. To drive to places by name, the map needs waypoints. See [Navigation](/guides/navigation).
+
+## Add your API keys
+
+1. On the agent page, press the round **Agent** button at the bottom right.
+2. Paste a key under **Anthropic API key** or **OpenAI API key** and press **Save key**.
+
+You can save one key or both. The chat opens when the robot has a key for the model you chose. If that model has no key and the other provider does, the agent switches to Opus 5.5 or GPT-6.2 Sol, whichever has a key.
+
+To add, replace or remove a key later, press **Settings** at the top of the chat window. Each key has a box for a new key, and a saved key has a remove button.
+
+The keys are saved on the robot, and only the robot's owner account can read them. The page never shows a key again.
+
+If the robot's service has `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` set, the agent uses it, and you don't need to save that key. **Settings** shows it as set on the robot.
+
+## Choose the model and effort
+
+Press **Settings** at the top of the chat window to choose:
+
+| Setting | Choices | Default |
+|---|---|---|
+| **Model** | Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5, GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Luna | Opus 5.5 |
+| **Effort** | Low, Medium, High, Extra high, Max | High |
+
+- **Fable 5.2** is the most capable model. It takes longer over each step and uses the most of the key's credit.
+- **Opus 5.5** suits most tasks.
+- **Sonnet 5.5** is faster than Opus 5.5 and costs less.
+- **Haiku 5.5** is the fastest and costs the least.
+- **GPT-6.3 Astra** is OpenAI's most capable model.
+- **GPT-6.2 Sol** suits most tasks.
+- **GPT-6.1 Terra** is faster than GPT-6.2 Sol and costs less.
+- **GPT-6 Luna** is the fastest and costs the least.
+
+The GPT models need an OpenAI key. The others need an Anthropic key.
+
+Higher effort thinks longer before each step and uses more of the key's credit.
+
+A change applies from your next message. The agent keeps the chat when you change effort or move between models of the same provider. When you change between a Claude model and an OpenAI model, the new model doesn't see the earlier messages. Press **New chat** to clear them from the window too. The robot saves the choice, so every chat window uses it.
+
+## Open and close the chat
+
+Press the round **Agent** button at the bottom right of the agent page to open the chat. The control panel's **Teleop** operation has the same button in [full screen](/guides/control-panel#full-screen). Press it again, or the chat's close button, to close it.
+
+- With the controls open, the chat opens beside them, so it doesn't cover them. In a narrow window it opens over them.
+- With the controls hidden, the chat opens at the right edge.
+- To move the chat, drag its title bar. It stays where you put it until you leave the page. Double-click the title bar to put it back.
+
+The agent keeps working with the chat closed. A spinner on the button shows that a task is running.
+
+## Give a task
+
+Type the task and press `Enter`. Use `Shift`+`Enter` for a new line.
+
+Each step shows as a line in the chat:
+
+| Line | What it means |
+|---|---|
+| A spinner | The step is running. |
+| A check mark | The step finished. |
+| A warning sign | The step failed. The reason is under it. The agent tries another way or tells you. |
+| An image | What the agent looked at. On a camera image, the points the agent chose are marked in yellow. Click it to see it larger. |
+
+The agent can:
+
+- Look through any camera in the 3D scene.
+- Look closer at a part of a camera image, enlarged up to 4 times.
+- Find an object by a few words, such as "black box". It marks the object on the image and reads its size. See [Find an object by name](#find-an-object-by-name).
+- Pick up an object, then lift it 10 cm. The agent marks the two points where the fingers touch the object, across its narrowest solid part, near its middle. It avoids clear lenses and thin rims, which slip out of the fingers. The gripper turns so the fingers close along the line between them, and opens a little wider than the object. When the arm can't reach the object from straight above, the gripper leans back toward the robot, up to 45 degrees, with the fingers level. The fingers still close on the same two points. It goes down until the fingers are just above the table, or at most 5 cm below the object's top. The last few centimeters are slow. If the fingers touch something, the arm stops at a light push, rises a few millimeters and closes there. See [How far in a pick goes](#how-far-in-a-pick-goes). If it can't see the table around the object, it doesn't pick. With the parcel gripper, the object goes against the fixed jaw, and the flap closes on it.
+- Hold a gripper at a place relative to anything a camera sees, and keep it there while that thing moves. See [Follow an object](#follow-an-object).
+- Line a gripper up 10 cm from an object before a pick, and look through that arm's wrist camera. Yellow marks on the wrist image show where the fingers will close. If they miss the object's edges, the agent marks the right points on the wrist image. The gripper moves across to them, up to 8 cm, then goes in from there.
+- Measure the size of an object or a gap, or how far something is from a gripper's fingers. Nothing moves.
+- Check a camera's depth when it is missing or looks wrong. See [When the depth is wrong](#when-the-depth-is-wrong).
+- Plan a pick or a move without moving, to check that it is clear and in reach first.
+- Reach a point another way when the gripper can't get there as planned. It turns the gripper half a turn, which is the same grasp for two fingers. If that is still out of reach, the fingers lean toward the robot, up to 30 degrees, with the fingertips level.
+- Put an object down at a point in a camera image, or on something it finds by name.
+- Move a gripper to a point or a position, or by a few centimeters. It can steer by what the wrist camera shows.
+- Turn a gripper about its fingers, or tilt it.
+- Turn single joints of an arm.
+- Open and close a gripper. After a close, it reads whether the jaws stopped on something. The jaws open only as far as there is room, so they don't push what is next to them.
+- Push, pull, twist, slide and insert things by feel, set an object down until it stands, and weigh it. See [Work by feel](#work-by-feel).
+- Move the lift to a height.
+- Move the arms to the rest pose.
+- Keep an arm pose under a name and go back to it.
+- Read the robot's sensors: joint angles, how hard each joint pushes, how far apart the jaws are and how far off the cameras are.
+- Measure a surface: where it is, which way it faces and how far the fingers are from it. See [Measure a surface](#measure-a-surface).
+- Check an arm's height by touching a bare surface. See [Check an arm's height](#check-an-arms-height).
+- Run a saved skill from start to end. See [Skills that repeat a task](#skills-that-repeat-a-task).
+- Watch you do a task by hand. See [Show a task](#show-a-task).
+- Check a drawing of the robot from the front, the side and above. It shows where the arms and grippers are, how open each gripper is and how high the lift is.
+
+On Axol on Jelly with a lidar, the agent can also move the base:
+
+- Drive to a saved waypoint.
+- Drive a short way, up to 1 m and a half turn at a time.
+- Turn in place to face something it sees in a camera image.
+- Check a drawing of the map from above. It shows the robot and the way it faces, the waypoints and what the lidar sees now.
+
+The base moves only on a saved map, after the robot is found on it. It steers around obstacles as it does for **Go here**. On a robot without a lidar, the agent never moves the base. Pick and place can still move the lift on their own to reach.
+
+After a pick, the agent checks how far apart the jaws stopped, as they closed and again after the lift. It compares that with the object's width and with where the jaws stop on nothing:
+
+| What the jaws say | What it means | What the agent does |
+|---|---|---|
+| **Yes** | They stopped on something. | It checks the wrist camera, which sees between the fingers. |
+| **Yes**, a poor grip | They are wider apart than the object, so they are on a tab or a corner. | It can put the object down and pick it again across its middle. |
+| **Unsure** | They are almost closed, as on a thin screw, or much narrower than the object. | It looks at the wrist camera image before it goes on. |
+| **No** | They closed on nothing, or the object slipped out. | It tries again, at most twice. |
+
+The gripper learns where its jaws stop on nothing from its recent empty closes.
+
+When the agent has to move the gripper across at the line-up on several picks in a row, and each of those picks held, it starts later line-ups from that correction.
+
+The agent places the cameras and the arms from your robot's [camera calibration](/operations/camera-calibration#how-teleop-uses-the-calibration). Without one, it uses the positions from CAD, and the gripper can end up a few centimetres from where it aimed.
+
+### How far in a pick goes
+
+The arm's own wrist camera measures how far the fingertips are from the surface an object stands on. This works with ZED X Nano wrist cameras, and for any surface: a desk, a shelf, a tray or the top of another object. The camera measures at the line-up, 10 cm from the object, and again on the way in until the fingers hide the surface. It also measures how thick the object is.
+
+The result of a pick says what set the distance (`surface_by`):
+
+| `surface_by` | What happened |
+|---|---|
+| `wrist depth` | The fingers stopped just short of the measured surface, without touching it. |
+| `touch` | The fingers went in until they touched the surface, then backed off a few millimeters and closed. |
+| `head camera` | The wrist camera gave no distance, so the overhead camera's was used. |
+
+`clearance_mm` is how far from the surface the fingers closed. `surface_within_mm` is how close the measurement is to the real distance. `why_not_wrist` says why the wrist camera's measurement wasn't used.
+
+The fingers feel for the surface when an object is thin and the measurement isn't sure. Expect this on an arm's first pick of a thin object after a camera calibration. They also feel for it on the pick after a miss. A touch on the way in always stops the arm, also when the distance is measured.
+
+Each touch tells the arm how far off its cameras are. The robot keeps these corrections for each arm, also after a restart. A new camera calibration starts them over.
+
+### Measure a surface
+
+The agent can measure the surface at any place a camera shows, before it places, stacks, presses or wipes. Nothing moves. You can ask for it: "How far is the left gripper from the shelf?"
+
+The answer says where the surface is, which way it faces and how close that is (`within_mm`). It also says what shape the surface has there:
+
+| `shape` | What it means |
+|---|---|
+| `flat` | A plane fits. It can lean. |
+| `curved` | A rounded surface, such as a bottle. |
+| `uneven` | No shape fits, such as a crumpled cloth. The answer is its highest place, and it is less sure. |
+
+`why_not` says why a place couldn't be measured.
+
+### Check an arm's height
+
+Do this after you calibrate the cameras, or when picks stop too high or touch the surface.
+
+1. Clear an area at least 10 cm across on something firm, such as a desk, in reach of the arm.
+2. Make sure the gripper holds nothing.
+3. Ask the agent, for example: "Check the left arm's height on the empty part of the desk".
+
+The arm touches the bare surface gently at 3 spots, or at up to 5 if you ask. The gripper doesn't close on anything. The agent then tells you how far off the arm's wrist camera and the overhead camera were, before and after. Repeat it for the other arm.
+
+## Move several objects
+
+For a task with several objects, such as "Put the resistors in the white box", the agent finds everything once and then works from what it found.
+
+1. **Survey.** With the arms at rest, the agent looks through the head camera. It finds each object and each container of the task. For each one it keeps where it is, how big it is and where the fingers close on it. The chat shows the camera image with every item marked and named.
+2. **Pick and place.** One step picks an object up and puts it in the container. The arm then goes straight to the next object. It doesn't go to rest in between.
+3. **Rest.** The arms go to rest when the task is done.
+
+These steps show in the chat:
+
+| Step | What the robot does |
+|---|---|
+| **Finding the task's objects** | The survey. Nothing moves. |
+| **Reading the workspace** | The agent reads the list of surveyed items. Each one is on the desk, held, placed in a container or missing. |
+| **Picking up** an item | The gripper lines up 10 cm above the item. The vision model finds the item in the wrist camera and tells it from others like it by how they lie. The gripper centers on the item and comes down while that camera follows it. Then it closes, lifts and goes straight up, clear of everything surveyed. |
+| **Putting it in** a container | The gripper goes above the opening and turns so the jaws open along its long side. The wrist camera measures the rim from there, and the gripper moves over the middle of the opening. If the camera doesn't show the rim, the gripper keeps the object and the step stops. It comes down until the object is 2 cm above the rim, opens just enough to let go and goes straight back up. It never goes below the rim. |
+| **Moving** an item **in** a container | Both steps in one. The object goes in only when the jaws hold it well. |
+| **Running** steps | A short list of steps the agent is sure of, run one after the other. Each shows as a line with its number. |
+
+What to expect:
+
+- The kept positions stay right after the lift or the base moves, and while an arm hides the desk from the head camera.
+- If the wrist camera shows more than one thing that could be the item, the pick stops 10 cm above it with the gripper open. The agent gets the wrist image with each thing numbered and says which one it is. The pick goes on from there. If the item isn't in the image, the agent surveys again.
+- If the item moves while the gripper goes in, the gripper goes back up, centers on it again and goes in again, at most twice.
+- The agent checks the jaws again on the way to the container and before they open. If the object slipped out, the step stops and says where. An item counts as placed only when the jaws still held it as they opened.
+- A step that is refused or fails stops there. The chat shows the stage it reached and the reason. The agent doesn't repeat the same step blindly.
+- The robot guards each move in these steps like any other. See [How the robot guards each move](#how-the-robot-guards-each-move).
+- The arm plans around a surveyed container's walls, also while the 3D scene doesn't show them.
+- After the first object goes in, the agent keeps the arm pose above the container. The next objects go there by that pose.
+- The agent surveys again when something is missing or has moved, or when the 3D scene started over.
+- Objects that touch each other can be found as one. Spread them out before the survey.
+
+### What the robot checks by sight
+
+On a robot with [visual servoing installed](#install-visual-servoing), the robot checks its work with its cameras during the task:
+
+| When | What it checks |
+|---|---|
+| After the gripper closes and lifts | Whether the item is between the fingers, or still on the desk. |
+| After the gripper lets go above or near a container | Whether the item is in the container, or fell beside it. |
+| While the arms work | Whether an item is gone or has moved, and whether a container has moved. The head camera looks about once a second. An item counts as gone only when its place shows bare desk. |
+
+Each check says yes, no or unsure. It says unsure when an arm hides the view or the image shows too little. When a camera shows an item on the desk, the item counts as on the desk, even if the gripper's jaws stopped on something.
+
+Items that look alike are told apart by how they lie. Ask the agent to survey all of them, also the ones it doesn't have to move.
+
+## Find an object by name
+
+The agent can find an object from a few words instead of marking points on the image. It returns the image with a box around the object and two yellow marks where the fingers would close, across the object's narrow side.
+
+- Ask in plain words: "Pick up the black box" or "Put it on the yellow tray".
+- The agent checks the marks on the image before it picks. If the words find the wrong object, it tries other words or marks the points itself.
+- When the gripper doesn't open wide enough for the object, the agent picks a narrower part.
+
+Finding by name uses Meta's SAM 3 camera model. See [Install visual servoing](#install-visual-servoing). The model loads when you open the chat or send a message. Plan for up to a minute before the first find.
+
+## When the depth is wrong
+
+A camera's depth can be missing or wrong on clear, shiny, thin and dark objects. A pick then lands beside the object. The agent has other ways to place an object:
+
+- **Read the depth as numbers.** The agent reads the heights over a part of an image and sees where the depth is missing.
+- **Use two views.** The agent marks the same point in two camera images, or in one wrist camera's image before and after it moves the arm. The two views place the point without any depth.
+- **Touch.** The agent lowers the gripper until it touches, which gives the real height of what is under it.
+- **Steer by the wrist camera.** The agent lines the gripper up above the object, then moves it by what the wrist image shows until the object sits between the finger marks.
+
+You can ask for one of these, for example "The depth is wrong on the glasses, use the wrist camera to line up".
+
+## How the robot guards each move
+
+Before an arm move starts, the robot checks the 3D scene it plans around. It refuses the move when:
+
+- The overhead camera stopped sending depth, or the scene isn't running. The scene then no longer shows what is around the robot.
+- The robot lost its place on the map.
+- The scene doesn't show the table under the object, and the overhead camera's depth image is more than 2 seconds old. The reason says how much of the table the scene shows and how long to wait.
+- The planned path passes too close to something in the scene anywhere on the way, or passes under the edge of a table.
+- The only way there is a long detour. The agent then says the object is out of reach from where the robot stands.
+
+For a few seconds after the scene starts over, it doesn't show the table yet. The robot then plans the pick with the table as the overhead camera sees it now.
+
+The scene keeps what an arm covers. A box the arm reaches into stays in the scene while the arm hides it from the overhead camera, and the way back to rest goes around it.
+
+The robot watches every arm move the agent makes while it runs. It stops the arm on its own, without waiting for the agent, when:
+
+- Something shows up in the 3D scene on the arm's path, within 1 cm of the arm, up to a second ahead.
+- The arm itself comes within 1.5 cm of something in the 3D scene. This catches an arm that lags or sags below its planned path, for example while it reaches over a desk.
+- The arm pushes against something.
+- The object moves more than 3 cm, or disappears, while the gripper comes to pick it. The robot finds the object in the overhead camera's depth. It doesn't look while the lift or Jelly moves.
+
+The arm stops smoothly and holds where it stopped. If the arm pushed against something, the arms go limp instead, as after a contact in a return to rest. Free them by hand, then press **Go to rest**. The arms hold where you left them, then go to rest around what the 3D scene shows. The chat shows the step with a warning sign and a reason that starts with **Stopped:**. The agent then looks again and tries another way, or asks you for help.
+
+Some stops are part of the task:
+
+- If the object moves 1 to 3 cm, the gripper goes to its new place and the pick goes on.
+- Going down to pick or to put an object down runs at a third of the usual speed. It ends at the first touch, and the step finishes there.
+- Moves between surfaces, such as lining up, lifting and going to rest, keep 4 cm from the table and the object.
+
+The robot keeps the agent's last 50 arm moves, with the scene each one planned around, in `~/.almond/agent/moves`. Send that folder to Almond when you report a move that went wrong.
+
+## Work by feel
+
+Some tasks need a push. The arms measure the torque in every joint, and from that the robot works out how hard something pushes on the gripper. The agent uses it for these actions:
+
+| Action | What it is for | Example request |
+|---|---|---|
+| **Push** | Press a button, flip a switch, close a door or a drawer, seat a plug, touch a point lightly. | "Press the green start button." |
+| **Pull** | Open a drawer or a door, unplug a cable, peel off a build plate. | "Open the printer's door." |
+| **Twist** | Turn a lid, a cap or a knob. The gripper takes it again as often as it needs to. | "Screw the cap on until it is tight." |
+| **Slide** | Wipe or scrape a surface, or feel for its edge. | "Wipe the stain off the table with the sponge." |
+| **Insert** | Put a plug, a pin or a wire into an opening. | "Push the wire into the guide hole until it stops." |
+| **Set down** | Lower an object until it stands, then let go. | "Put the box on the shelf, gently." |
+| **Weigh** | Say what an object weighs and where its middle is. | "How heavy is this part?" |
+| **Take hold** | Pinch or hook a handle, a tab or an edge from any side. The agent does this before it pulls or twists. | "Take the drawer by its handle." |
+
+The gripper moves at 5 cm per second or less. It stops when something happens:
+
+- It is pushed back as hard as the agent asked.
+- It clicks, or something comes loose.
+- It can't go further.
+- A camera image changes, for example when a lamp comes on.
+- It has gone the whole way.
+
+The agent then tells you which, how far the gripper went and how hard it pushed.
+
+### Limit how hard it pushes
+
+Open **Settings**, then **System**, and set **Most push by feel (N)**. The default is 10 N, about the weight of a 1 L bottle. You can set 2 to 25 N. The agent can't push harder than this, and it can't change the setting. Raise it for a stiff door or a tight plug, then lower it again.
+
+### What it can feel
+
+| | Smallest push it can tell |
+|---|---|
+| Sideways on the fingers | About 2 N |
+| Along the fingers | About 4 N |
+| Turning the gripper about its fingers | About 0.4 Nm |
+| Weight of a held object | About 100 g, or 50 g after it weighed the empty gripper at the same place |
+
+A light click, such as a keyboard key, can go unnoticed. For a button like that, ask the agent to push until a lamp or a display changes.
+
+### Find a place once
+
+A touch is more exact than a camera. When the agent finds a surface, a hole or a hinge by feel, it keeps the arm's joint angles there and says how sure it is. A hole is measured by touching its sides and is usually known to better than 0.5 mm. For a fixture that stays put, let the agent find each place once. It can go straight back the next time.
+
+Bring the part close first. Insert searches up to 6 mm around the tip unless you ask for more.
+
+### What stops it
+
+Keep your hands clear of the gripper while it works by feel, and keep the emergency stop in reach. Besides **Stop** and the emergency stop, the robot stops on its own when:
+
+- Something pushes the gripper sideways, or pushes it harder than the agent asked. The gripper then backs off about 1 cm, the way it came.
+- Something pushes on the arm itself. The arms go limp. Free them by hand, then press **Go to rest**.
+- The arm comes within 1.5 cm of something else in the 3D scene.
+- The object slips out of the jaws.
+- The arm's readings stop.
+
+## Follow an object
+
+On a robot with visual servoing installed, the agent can hold a gripper at a place relative to something a camera sees. The camera keeps watching, so the gripper stays there when the thing moves.
+
+- **Pick.** The last 10 cm of a pick follow the object in the wrist camera, until the fingers hide it. The pick still lands when the object moved a little, or the first look placed it a little off.
+- **Anything else.** Say what to hold the gripper at, and from which side. Some examples:
+  - "Hold the left gripper 5 cm above the mug."
+  - "Press the light switch with one finger, from the front."
+  - "Put your fingers round the drawer handle."
+  - "Hold the plug over the socket."
+  - "Stay with the cup while I move it, for 20 seconds."
+
+From far away, the gripper first goes to about 10 cm from the thing on a planned path, clear of what is in the way. From there it steers by a camera. It uses its own wrist camera when that camera shows the thing and the robot's [cameras are calibrated](/operations/camera-calibration). Otherwise it uses the camera the agent looked through.
+
+The agent names the thing in words or marks it on an image. When the words fit several things, it gets the image with each one numbered and chooses one.
+
+The gripper moves at most 4 cm/s while it follows. It stops when one of these happens:
+
+| What happens | What the agent tells you |
+|---|---|
+| The gripper is in place. | The step finished. |
+| The gripper touched something. Only when you asked it to go in until it touches. | The step finished. |
+| The time you asked it to follow for passed. At most 2 minutes. | The step finished. |
+| The camera lost the object for 1.5 s, or the object moved more than 8 cm (30 cm when you asked it to follow). | It lost sight of the object. |
+| The arm met something, the 3D scene shows something in the way, or you took over the arms. | What stopped it. |
+| It wasn't in place within 30 s. | It ran out of time. |
+| You pressed **Stop**, `Esc` or **Stop motion**. | It stopped. |
+
+When a pick stops on its way in, the gripper is open near the object. The agent can look again and pick again.
+
+The camera model loads when you open the chat or send a message. Plan for up to a minute, and longer the first time on a robot, while it downloads. It stays loaded while the agent works on a task, and for 5 minutes after. Ask the agent whether its vision model is running to find out which one it uses.
+
+### Install visual servoing
+
+Visual servoing uses a camera model that runs on the robot:
+
+| Model | What it does | What you need |
+|---|---|---|
+| SAM 3 | Finds objects from words or marks on the image, follows them, and checks the robot's work. | A Hugging Face account and the SAM License. |
+| SAM 2.1 | Does the same without words, when the robot can't load SAM 3. | Nothing more. It downloads with the robot's update. |
+
+Without a camera model, a pick goes in along the path it planned, and the agent marks points on the image itself.
+
+On [Thor](https://almond.bot/compute) compute, update the robot with **Update** in the [control panel](/guides/control-panel#updates), or on the agent page's [**System** tab](/guides/agent-page#update-the-software). The update installs what the models need to run on the GPU. On other compute, add the `sam3` extra to the robot's install. See [Optional extras](/advanced/development-install#optional-extras). The models then run on the CPU, which is too slow to follow an object well.
+
+Then give the robot access to SAM 3:
+
+1. On Hugging Face, open the [facebook/sam3](https://huggingface.co/facebook/sam3) page and accept the SAM License. You need a free Hugging Face account.
+2. On the robot, run `sudo /opt/axol/uv/tools/almond-axol/bin/hf auth login` and paste a Hugging Face access token.
+
+To choose another model, change **Vision model** on the **System** tab of **Settings**. `sam3` is the most careful. `sam2-small` and `sam2-tiny` answer faster and miss more.
+
+SAM 3 looks at up to six or seven images a second on Thor. The robot's update prepares it for Thor's GPU. That adds about two minutes the first time, and again after a JetPack update. On the way down to an object, the gripper moves only as fast as the camera model keeps up, and waits when the model hasn't seen the object for a moment.
+
+## Memory and skills
+
+The agent keeps what it learns between tasks. Press the **Memory** button at the top of the chat window to see it.
+
+- **Notes** are short lessons under a topic, such as an object or a place. The agent writes a note when it finds something out the hard way, for example how to grasp an object. Every new chat starts with the notes.
+- The robot also writes notes while a task runs. It keeps the correction a pick needed, and what worked after a move was refused. The same lesson is kept once.
+- **Skills** are the steps of a task that worked. The agent saves a skill as a draft. It uses a skill only after you press **Approve skill**.
+- **Poses** are arm poses the agent keeps under a name, such as the pose a task starts from or the pose above a container. It goes back to a pose joint for joint, and the grippers stay as they are.
+
+Each message you send starts with the notes, poses and skills that match its words.
+
+Each note and pose is kept with the robot setup it was learned on: the robot model, the gripper, the wrist camera, the lift height and where the base stood on the map. On another setup, or after the base moved, the agent treats it as a hint and checks it before it relies on it.
+
+A note about a tool that failed holds for the robot's software it was written on. After an update, the agent tries the tool again instead of relying on the note.
+
+On the **Memory** view you can:
+
+- Read the steps of each skill, then approve or delete it.
+- Delete a note that is wrong.
+- Add a note of your own, such as "The glasses case is on the left of the desk." The agent can't delete your notes.
+- Delete a pose that is wrong.
+
+When the agent changes an approved skill, the change waits as a **New draft**. The agent follows the approved steps until you approve the new draft.
+
+Before a task, the agent also looks at its earlier tries at the same task and how they ended.
+
+### Skills that repeat a task
+
+A skill can hold a **Routine**: the task as a list of steps that the robot runs in order. The agent then repeats the task without working out each step again.
+
+- A routine names each object in words, and each pose and waypoint by its name. The agent finds the object again on every run, so the task still works when the object moved.
+- A routine can take inputs, such as which object to move. The **Memory** view lists them after **Needs**.
+- The chat shows each step as a line with its number.
+- The robot guards each step like any other move. See [How the robot guards each move](#how-the-robot-guards-each-move).
+- The run stops at the first step that fails, or that ends another way than the skill expects, such as a pick that holds nothing. The agent then does that step itself and goes on with the rest.
+
+The agent tries a draft's routine once before it asks you to approve the skill. After you approve it, ask for the task by the skill's name, for example "Run box to tray with the red block".
+
+The **Memory** view shows how many times each routine ran and how many runs finished. When the last run stopped, it shows the step and the reason.
+
+## Taught stations
+
+A station is something that stays put and has exact places the robot comes back to: a soldering fixture, a wire machine, a printer, a shelf. You show Axol each place once. From then on it returns to it as often as needed, without working it out again.
+
+### Teach a place
+
+1. Fix the station so it can't slide, and park the robot in front of it.
+2. Bring the gripper to the place. Ask the agent to find it, or move the arm yourself in VR or with the page's controls and tell the agent when it is there. For the last tenths of a millimeter, ask for a nudge, such as "0.5 mm to the left".
+3. Name the place and say how exact it has to be: "This is joint 1 of the solder jig. It needs 1.5 mm."
+
+The gripper then backs out, looks at the station with its wrist camera and comes in once to show that it lands. The agent tells you how far off it was.
+
+Tell the agent what to do at the place, if anything:
+
+| At the place | Example |
+|---|---|
+| Stay for a time | "Hold the iron there for 3 seconds." |
+| Rest on it with a light push | "Hold the iron on the joint for 2 seconds." Teach the place where the tip just touches. |
+| Press until it pushes back | "Press the button with 8 N." |
+| Open or close the gripper | "Let go there." |
+
+For a row or grid of places, teach the corners and say how many there are. For several identical parts, teach one part, then the same place on the last part.
+
+### How exact it is
+
+| When | Expect the gripper within |
+|---|---|
+| The robot and the station haven't moved | 1.5 mm |
+| The station was found again by its shape | 2 mm |
+| The station was found again by a printed marker | 2 mm |
+
+These are for 19 arrivals out of 20, 10 cm or less from what the camera saw. The agent refuses a place that needs more than it can give, and says why. To see what your robot does, ask the agent to check how well the arm repeats at a place. It takes about ten minutes and touches nothing.
+
+For a hole or a slot with less room than that, put a funnel or a chamfer on the fixture, so the part slides in.
+
+### After the robot moved
+
+Park the robot within about 3 cm and 2 degrees of where it stood. Then ask the agent to find the station. It looks at it with the wrist camera and moves all its places along.
+
+The agent asks for this by itself after the base or the lift moved, and after a restart. It also looks at the station between rounds, and stops if the station moved more than 8 mm.
+
+A flat, plain station doesn't show the camera where it is. Neither does a long row of the same thing. Put a printed marker on these:
+
+1. Run [`axol station.marker`](/cli/station-marker) to make a page of markers, and print it at 100% on matte paper.
+2. Stick one flat on the station, within 10 cm of the places, where the wrist camera sees it.
+3. Ask the agent to teach the station's look again.
+
+### Tools in the gripper
+
+For a soldering iron, a probe or a wire, the tool's end has to be at the place, not the fingertips. Measure it once:
+
+1. Put the tool in the gripper.
+2. Bring the tool's end to one small fixed spot, such as a screw head, and tell the agent.
+3. Turn the gripper at least 30 degrees another way, touch the same spot again, and tell the agent. Do this for three or four directions.
+
+Hold a round handle in a holder shaped for it. Plain jaws let it rock a little each time its end touches something, by more than a soldering joint allows.
+
+Before each round, the agent checks with the wrist camera whether the tool slipped, and corrects for a small slip. After a slip of more than 4 mm it stops and asks for a new measurement.
+
+<Warning>
+Tell the agent when a tool is hot or sharp. Planned moves then keep its end 4 cm (hot) or 3 cm (sharp) away from the robot, the other arm and everything in the 3D scene, except the place it works at. The page's jog buttons, the headset and visual servoing don't keep that distance. Switch a hot tool off before you use them.
+</Warning>
+
+### Run over a station
+
+Ask for a run: "Solder all joints of the jig, 20 parts. Wait for a tap on the left arm before each one." The robot goes from place to place without the agent thinking in between. Before each round it can wait:
+
+- for a time;
+- until a camera sees something, or no longer sees it;
+- for a tap on an arm;
+- for your answer in the chat.
+
+A run stops at the first place that doesn't land, and the chat says why. Press **Stop** to stop it yourself. Put right what stopped it, then say "go on". The run goes on with the step it stopped at.
+
+## Show a task
+
+You can show the agent a task instead of describing it.
+
+1. Tell the agent that you will show it, for example "Watch me put the block on the tray".
+2. Wait for the **Watching you do the task** line in the chat.
+3. Do the task by hand, in VR or with the controls on the page.
+4. Hold the arms still for 6 seconds when you are done.
+
+The agent watches for up to a minute. Ask for longer when the task needs it, up to 5 minutes.
+
+The agent records where each gripper closed and opened, how far apart the jaws stopped and the path of each arm. It marks those places on the overhead camera's images from before and after. Then it tells you what it saw and saves the task as a draft skill.
+
+## Stop the agent
+
+- Press **Stop** in the chat window. The agent stops, and the arms, lift and base stop.
+- Press `Esc` or **Stop motion** to stop the robot. The agent sees that the move stopped.
+
+Press **New chat** to clear the chat and start again. The agent doesn't remember the earlier chat, but it keeps its notes, skills and poses.
+
+## Saved conversations
+
+The robot saves every conversation with the agent, on Claude and on OpenAI models. Use a saved conversation to review what the agent saw, said and did.
+
+Each conversation has a folder in `~/.almond/agent/transcripts/` on the robot. The folder name is the start time in UTC and a short ID. A conversation starts with your first message. It ends when you press **New chat** or the robot's service restarts.
+
+| In the folder | What it holds |
+|---|---|
+| `transcript.jsonl` | One line for each event, in the order they happened. |
+| `images/` | Each image a tool showed the model, saved one time. |
+
+The events are:
+
+- Your messages and the agent's replies.
+- The model's reasoning summaries, when the model returns them.
+- Each tool call with its inputs.
+- Each tool result with its full text, its images, how long it took and whether it failed.
+- The model, the effort, the software version, the robot model and the instructions the agent started with.
+- How each reply ended, and the tokens it used when the provider reports them.
+
+Each event has a time in UTC.
+
+The robot keeps the 200 most recent conversations, up to 2 GB in total, and deletes the oldest first. Only the account that runs the robot's service can read the files. The files hold camera images of the robot's surroundings, so share them with care.
+
+To read a conversation as a timeline, run this on the robot from the Axol source folder:
+
+```bash
+uv run python scripts/explain_agent_run.py ~/.almond/agent/transcripts/<folder>
+```
+
+Send the folder to Almond when you report a task that went wrong.
+
+## Troubleshooting
+
+| Message | What to do |
+|---|---|
+| **Add an Anthropic API key to start.** or **Add an OpenAI API key to start.** | Save a key for the model you chose. See [Add your API keys](#add-your-api-keys). |
+| **The API key was refused.** | Check the key in the Anthropic Console or on the OpenAI platform, then save it again. |
+| **This API key can't use the model you chose. Choose another model.** | Choose another model, or check that the key's OpenAI project can use that model. |
+| **Teleop isn't running.** | Press **Start Teleop** in the status menu of the agent page. |
+| **The robot can't reach Claude.** or **The robot can't reach OpenAI.** | Connect the robot to the internet, then send the message again. |
+| **Still waiting for Claude…** or **Still waiting for OpenAI…** | The model is slow to answer. Wait, or press **Stop** and send the message again. |
+| **No camera image yet.** | Turn on **Scene** under **Layers**, and wait for the cameras to connect. |
+| **The arm can't reach that, even moving the lift and base.** | Drive closer, or ask the agent to use the other arm. |
+| **That is out of reach from here: no short way there keeps clear of the scene, even moving the lift and base.** | Drive the robot closer to the object, or move the object closer to the robot. |
+| **The overhead camera stopped sending depth, so the 3D scene is out of date.** | Check that the overhead camera shows a live image in Teleop. If it doesn't, press **Stop Teleop**, then **Start Teleop**, in the status menu. Then give the task again. |
+| **The 3D scene isn't up to date.** | Check that the cameras show a live image, and turn on **Scene** under **Layers**. |
+| **The robot lost its place on the map, so the 3D scene is out of date.** | On the **Navigate** tab, press **Find robot**. Then give the task again. |
+| **The 3D scene shows none of the surface around that object, and the overhead camera's newest depth image is 12 s old.** | Check that the overhead camera shows a live image in Teleop. Wait the seconds the message gives, then give the task again. |
+| **The way there passes too close to something the cameras see.** | Clear the way, or ask the agent to come from another side. |
+| **The way there passes under the edge of a table or shelf.** | Move the robot back from the table, or raise the lift, then give the task again. |
+| **Something in the scene is in the way of that move.** | Clear the way, or ask the agent to come from another side. |
+| **Stopped: the 3D scene shows something 0.5 cm from the left arm's path.** | Check what is near the arm, and clear it if you can. The agent looks again and plans another way. |
+| **Stopped: the left arm came 1.2 cm from something in the 3D scene.** | Raise the lift, or move the robot back from the desk, then give the task again. |
+| **Stopped: the left arm pushed against something on the way, and the arms went limp.** | Free the arms by hand, then press **Go to rest**. Check that nothing holds or blocks the arm, then give the task again. |
+| **Stopped: the object moved 4.5 cm from where you chose it.** | Keep the object still. The agent looks again and picks it where it is now. |
+| **Stopped: the object is no longer where you chose it.** | Check that the object is still on the table and the overhead camera sees it. |
+| **The object kept moving.** | Keep the object still, then ask again. |
+| **This robot has no lidar, so the agent can't move the base.** | Drive the robot yourself, then give the agent the task again. |
+| **The base moves only on a saved map.** | On Teleop's **Navigate** tab, choose the saved map from the **Map** menu. |
+| **The robot isn't found on the map yet.** | Press **Find robot**, or drive the robot to an area the map covers. |
+| **The gripper opens only 9.5 cm.** | Ask the agent to pick a narrower part of the object. |
+| **Visual servoing needs SAM 3, which isn't installed on this robot.** | See [Install visual servoing](#install-visual-servoing). |
+| **Finding an object by name needs SAM 3, which isn't installed on this robot.** | See [Install visual servoing](#install-visual-servoing). Until then, the agent marks points on the image itself. |
+| **I can't find black box in the overhead camera.** | Make sure the camera sees the object, or ask with other words. |
+| **The image shows it, but the camera has no depth on it, so its size and place aren't known.** | Ask the agent to place the object from two camera views, or to go down until the gripper touches it. See [When the depth is wrong](#when-the-depth-is-wrong). |
+| The gripper ends up 1 to 4 cm beside what the agent aimed at, the same way each time. | Open **Settings**, then **Calibration**. If the line under **Calibrate cameras** doesn't read **In use by Teleop.**, follow [Calibrating the Cameras](/operations/camera-calibration). |
+| **The operator hasn't approved Box to tray yet.** | Open **Memory**, read the skill and press **Approve skill**. |
+| **Box to tray has no routine to run.** | Ask the agent to save the skill again with a routine, or let it follow the steps. |
+| **Joint 4 of the left arm goes from -120 to 120 degrees, not to 400.** | Ask for an angle inside the joint's range. |
+| **Lost sight of the object.** | Make sure the head camera sees the object and nothing covers it, then ask again. |
+| **This robot can't feel contact through its arms.** | Ask the agent to stop lined up over the object instead. |
+| **This robot can't feel what its arms push against now.** | Turn on **Motors**. In **Settings**, set **Return-to-rest contact stop (Nm)** to more than 0, then ask again. |
+| **The robot's settings allow no harder push than that.** | If the task is safe, raise **Most push by feel (N)** in **Settings**. See [Limit how hard it pushes](#limit-how-hard-it-pushes). |
+| **The left arm can pull only 6 cm from here.** | Move the robot closer, or ask the agent to take hold from another side. |
+| **It touched the surface but found no opening within 6 mm.** | Ask the agent to look from close up, and to start nearer the opening. |
+| **No spot could be touched.** | Give the agent a larger bare area, closer to the arm. The message says why each spot failed. |
+| **The arm can't feel a touch now.** | In **Settings**, set **Return-to-rest contact stop (Nm)** to more than 0, then ask again. |
+| **I can't see the surface under that object.** | Make sure the overhead camera sees the table around the object, then ask again. |

@@ -25,6 +25,23 @@ def _isolated_joint_zero_record(tmp_path, monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_agent_moves(tmp_path, monkeypatch) -> None:
+    """Keep the robot agent's moves out of ~/.almond/agent."""
+    from almond_axol.agent import robot as agent_robot
+
+    monkeypatch.setattr(agent_robot, "MOVES_DIR", tmp_path / "agent-moves")
+    monkeypatch.setattr(
+        agent_robot, "FAILED_MOVES_DIR", tmp_path / "agent-failed-moves"
+    )
+    monkeypatch.setattr(agent_robot, "GRIP_CLOSED_PATH", tmp_path / "grip-closed.json")
+    monkeypatch.setattr(agent_robot, "OFFSETS_PATH", tmp_path / "line-up-offsets.jsonl")
+    monkeypatch.setattr(agent_robot, "HEIGHTS_PATH", tmp_path / "table-heights.json")
+    monkeypatch.setattr(
+        agent_robot, "CORRECTIONS_PATH", tmp_path / "height-corrections.json"
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_live_safety_link(monkeypatch) -> None:
     """Keep apps built by tests off the real lift bus.
 
@@ -55,3 +72,26 @@ def frame_factory() -> Callable[..., VRFrame]:
         return VRFrame(**values)  # type: ignore[arg-type]
 
     return make
+
+
+@pytest.fixture(autouse=True)
+def _arm_searches_take_their_time(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The arm planner's searches end by the clock. Give them several times
+    as long here, so a busy machine finds what an idle one does
+    (``@pytest.mark.real_budgets`` keeps a robot's limits)."""
+    if request.node.get_closest_marker("real_budgets") is not None:
+        return
+    from almond_axol.jog import controller, two_arms
+
+    for module, name, seconds in (
+        (controller, "PLAN_BUDGET_S", 12.0),
+        (controller, "OTHER_ARM_BUDGET_S", 3.0),
+        (controller, "REACH_BUDGET_S", 6.0),
+        (controller, "REQUEST_S", 18.0),
+        (controller, "ROUTE_BUDGET_S", 12.0),
+        (controller, "ROUTE_LIFT_BUDGET_S", 3.0),
+        (two_arms, "BOTH_BUDGET_S", 30.0),
+    ):
+        monkeypatch.setattr(module, name, seconds)

@@ -376,3 +376,34 @@ def test_pin_check_reads_only_the_governor_on_thor_gpu_domains(
     jetson_diag.TegraStatsDiag(logger)._check_pins()
     assert len(warnings) == 1
     assert "gpu-nvd-0" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("6\t6\t1\t7\n", "4 6 1 7\n"),  # L4T's default: lowered
+        ("4\t4\t1\t7\n", None),  # already quiet
+        ("3 4 1 7\n", None),  # quieter than ours: never raised
+        ("garbage\n", None),
+    ],
+)
+def test_serial_console_level_is_only_lowered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, before: str, after: str | None
+) -> None:
+    monkeypatch.setattr(jetson, "_is_jetson", lambda: True)
+    path = tmp_path / "printk"
+    path.write_text(before)
+    writer = _Writer()
+    jetson._quiet_serial_console(writer, path=path)  # type: ignore[arg-type]
+    assert writer.writes == ([] if after is None else [(path, after)])
+
+
+def test_serial_console_is_left_alone_off_a_jetson(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(jetson, "_is_jetson", lambda: False)
+    path = tmp_path / "printk"
+    path.write_text("7 4 1 7\n")
+    writer = _Writer()
+    jetson._quiet_serial_console(writer, path=path)  # type: ignore[arg-type]
+    assert writer.writes == []

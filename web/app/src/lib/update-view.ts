@@ -1,4 +1,4 @@
-import type { UpdateChannel, UpdatePhase, UpdateStatus } from "@/lib/supervisor"
+import type { UpdateChannel, UpdatePhase, UpdateStatus, UpdateTarget } from "@/lib/supervisor"
 
 const REPO_URL = "https://github.com/almond-bot/axol"
 const RELEASES_URL = `${REPO_URL}/releases`
@@ -7,6 +7,7 @@ const RELEASES_URL = `${REPO_URL}/releases`
 export const CHANNEL_LABEL: Record<UpdateChannel, string> = {
   release: "Release",
   main: "Main",
+  branch: "Branch",
 }
 
 /** Human-readable label for the current update step (shown while updating). */
@@ -27,44 +28,68 @@ export function releaseTag(version: string | null | undefined): string {
   return version ? `v${version}` : "unknown"
 }
 
+/** The branch a target installs; null for a release. */
+function targetBranch(target: UpdateTarget): string | null {
+  if (target.channel === "release") return null
+  return target.channel === "main" ? "main" : (target.branch ?? null)
+}
+
+/** What the host runs now, as a channel and branch. */
+export function installedTarget(update: UpdateStatus): UpdateTarget {
+  const channel = update.channel ?? "release"
+  if (channel === "release") return { channel }
+  return { channel, branch: channel === "main" ? "main" : (update.branch ?? null) }
+}
+
+/** Whether two targets install the same thing. */
+export function sameTarget(a: UpdateTarget, b: UpdateTarget): boolean {
+  return a.channel === b.channel && targetBranch(a) === targetBranch(b)
+}
+
 /** What the host runs now, as the start of a jump line: "v0.2.44" or "main 1111111". */
 function installedLabel(update: UpdateStatus): string {
-  return update.channel === "main"
-    ? `main ${shortCommit(update.commit)}`
-    : releaseTag(update.version)
+  const branch = targetBranch(installedTarget(update))
+  return branch ? `${branch} ${shortCommit(update.commit)}` : releaseTag(update.version)
 }
 
 /**
  * What moving the host to `to` installs: a "from → to" line and a link to
- * what changes. `to` is the installed channel for an update within it, or the
- * other channel for a switch.
+ * what changes. `to` is the installed channel for an update within it, or
+ * another channel or branch for a switch.
  */
 export function describeChange(
   update: UpdateStatus,
-  to: UpdateChannel
+  to: UpdateTarget
 ): { jump: string; link: string; linkLabel: string } {
-  const from = update.channel ?? "release"
+  const from = installedTarget(update)
   const { commit, remoteCommit, version, remoteVersion } = update
-  if (to === "release") {
+  const toBranch = targetBranch(to)
+  if (toBranch === null) {
     return {
       jump: `${installedLabel(update)} → ${releaseTag(remoteVersion)}`,
       link: RELEASES_URL,
       linkLabel: "Release notes",
     }
   }
-  if (from === "main") {
+  if (sameTarget(from, to)) {
     return {
-      jump: `main ${shortCommit(commit)} → ${shortCommit(remoteCommit)}`,
+      jump: `${toBranch} ${shortCommit(commit)} → ${shortCommit(remoteCommit)}`,
       link:
         commit && remoteCommit
           ? `${REPO_URL}/compare/${commit}...${remoteCommit}`
-          : `${REPO_URL}/commits/main`,
+          : `${REPO_URL}/commits/${toBranch}`,
       linkLabel: "View changes",
     }
   }
+  // The head of the branch being switched to, when the host knows it.
+  const head =
+    toBranch === "main"
+      ? (update.mainCommit ?? (from.channel === "release" ? remoteCommit : null))
+      : null
+  const base = from.channel === "release" ? (version ? `v${version}` : null) : commit
   return {
-    jump: `${releaseTag(version)} → main${remoteCommit ? ` ${shortCommit(remoteCommit)}` : ""}`,
-    link: version ? `${REPO_URL}/compare/v${version}...main` : `${REPO_URL}/commits/main`,
+    jump: `${installedLabel(update)} → ${toBranch}${head ? ` ${shortCommit(head)}` : ""}`,
+    link: base ? `${REPO_URL}/compare/${base}...${toBranch}` : `${REPO_URL}/commits/${toBranch}`,
     linkLabel: "View changes",
   }
 }

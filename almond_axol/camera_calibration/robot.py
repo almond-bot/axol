@@ -76,6 +76,11 @@ from .recording import Phase, phases_json
 
 _logger = logging.getLogger(__name__)
 _SIDES = ("left", "right")
+# Every calibration records the cameras' full image, whatever size episodes
+# are saved at. Where a camera sits doesn't depend on it, and at SVGA the head
+# camera can't read the board's 22 mm markers on the table: a simulated run at
+# SVGA never linked the head camera or measured either arm.
+RECORD_RESOLUTION = "HD1200"
 # How far the board's size measured by the head camera's two eyes may be from
 # its settings. A board of another size puts the board, and the table under
 # it, at the wrong distance, so the arms would aim at the wrong place.
@@ -269,48 +274,30 @@ class StopRun(RuntimeError):
 
 
 def _jelly_wheels() -> Any:
-    """This robot's Jelly settings with the wheels attached and the lift left
-    alone, or ``None`` when there are no Jelly wheels."""
-    from dataclasses import replace
+    """This robot's Jelly wheels config, or ``None`` (see :mod:`jelly_hold`)."""
+    from ..robot.jelly_hold import wheels_config
 
-    from ..robot.jelly import JellyConfig, detect_jelly
-    from ..settings import shared_config
-
-    cfg = detect_jelly(shared_config(JellyConfig, "teleop", "jelly"))
-    if cfg is None or cfg.channel is None:
-        return None
-    return replace(cfg, lift=False)
+    return wheels_config()
 
 
 @contextlib.asynccontextmanager
 async def _parked_jelly(say: Callable[[str], None]):
     """Hold Jelly's wheels in place for the run, when this robot is on Jelly.
 
-    With no Jelly driver the wheel motors are off and the base can roll while
-    the arms swing, which moves the board relative to the cameras between
-    views. Started with no command, the wheel core anchors the wheels into its
-    park hold on its first tick and keeps them there. The lift isn't touched.
+    With no Jelly driver the base can roll while the arms swing, which moves
+    the board relative to the cameras between views.
     """
-    cfg = _jelly_wheels()
-    if cfg is None:
-        yield
-        return
-    from ..robot.jelly import Jelly
+    from ..robot.jelly_hold import WheelsNotStarted, held_wheels
 
-    jelly = Jelly(cfg)
     try:
-        await jelly.enable()
-    except Exception as exc:  # noqa: BLE001 - reported to the operator
+        async with held_wheels(say, _jelly_wheels()):
+            yield
+    except WheelsNotStarted as exc:
         raise StopRun(
             f"Jelly's wheels didn't start ({exc}). Nothing was saved.",
             "Jelly's wheels didn't start, so Jelly could roll during calibration. "
             "Check that Jelly is on, then run Calibrate cameras again.",
         ) from exc
-    say("Jelly's wheels are held in place until calibration ends.")
-    try:
-        yield
-    finally:
-        await jelly.disable()
 
 
 class BoardSizeError(StopRun):
@@ -1434,8 +1421,8 @@ def _lens(intrinsics: Any) -> Lens:
 
 def collect_config(store: Any | None = None) -> Any:
     """Collect data's config as the control panel starts it: its settings,
-    then the saved cameras (serials, eyes, capture size, recording
-    resolution), so the calibration records the images episodes get.
+    then the saved cameras (serials, eyes), recorded at
+    :data:`RECORD_RESOLUTION`.
 
     The cameras record only: nothing streams to a headset.
     """
@@ -1457,8 +1444,19 @@ def collect_config(store: Any | None = None) -> Any:
             "mcap_keyframe_interval": 1,
         },
     )
-    args = fold_camera_args(args, store.cameras(), streams_video=False)
-    return parse(CollectDataConfig, build_argv("collect-data", args))
+    cameras = store.cameras()
+    if cameras:
+        cameras = {**cameras, "record_resolution": RECORD_RESOLUTION}
+    args = fold_camera_args(args, cameras, streams_video=False)
+    config = parse(CollectDataConfig, build_argv("collect-data", args))
+    # A stereo wrist camera (ZED X Nano) is calibrated by its left eye, under
+    # the plain slot name, also where episodes record both of its eyes: the
+    # run finds each wrist's images as ``left_arm`` / ``right_arm``.
+    for side in _SIDES:
+        wrist = config.robot_config.cameras.get(f"{side}_arm")
+        if wrist is not None and getattr(wrist, "stereo", False):
+            wrist.eyes = "left"
+    return config
 
 
 def _pin_to_control_core() -> Callable[[], None]:
@@ -1510,7 +1508,7 @@ async def run_robot_session(
     from ..recording.mcap.scene import CameraSource
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot import Axol
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from ..synthetic.motion import ArmKinematics
     from ..zed import stereo_serials
     from ..zed.calibration import SETTINGS_DIR
@@ -1545,7 +1543,12 @@ async def run_robot_session(
     expected = set(collect.robot_config.observation_cameras().keys())
     model = resolve_robot_model()
     gripper = resolve_gripper(cfg.axol.gripper)
-    urdf = camera_urdf_path(model, gripper=gripper)
+    urdf = camera_urdf_path(
+        model,
+        gripper=gripper,
+        jelly=resolve_jelly_design(cfg.kinematics.jelly_design),
+        wrist_camera=cfg.axol.wrist_camera,
+    )
     tree = UrdfTree.load(urdf)
     kin = ArmKinematics(tree)
     sources = {
@@ -1700,7 +1703,7 @@ def solve_recordings(
     from ..constants import camera_urdf_path, urdf_arm_joint_names
     from ..recording.mcap.urdf_tree import UrdfTree
     from ..robot.identity import hub_serial
-    from ..settings import resolve_gripper, resolve_robot_model
+    from ..settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
     from .procedure import run
 
     folder = Path(folder).expanduser()
@@ -1717,7 +1720,14 @@ def solve_recordings(
     if tree is None:
         model = resolve_robot_model()
         gripper = resolve_gripper(cfg.axol.gripper)
-        tree = UrdfTree.load(camera_urdf_path(model, gripper=gripper))
+        tree = UrdfTree.load(
+            camera_urdf_path(
+                model,
+                gripper=gripper,
+                jelly=resolve_jelly_design(cfg.kinematics.jelly_design),
+                wrist_camera=cfg.axol.wrist_camera,
+            )
+        )
     collect = collect or collect_config()
     codec = collect.mcap_video_codec
     arm_joints = {side: urdf_arm_joint_names(is_left=side == "left") for side in _SIDES}

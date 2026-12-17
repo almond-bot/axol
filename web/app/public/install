@@ -246,10 +246,16 @@ fi
 # Update button -- the way to take the fix -- is unreachable. It is started
 # after provisioning, whatever the outcome.
 
+# `axol serve` run by systemd keeps Teleop ready with the arm motors off only
+# when the Keep Teleop ready setting is on (it is off unless an operator turns
+# it on). It never turns the motors on. No flag goes on ExecStart, so the
+# setting decides.
+SERVE_ARGS=""
+
 say "Writing ${SERVICE_FILE}..."
 cat > "${SERVICE_FILE}" <<EOF
 [Unit]
-Description=Axol control panel (axol serve)
+Description=Axol (axol serve)
 # nvpmodel.service applies the power mode \`axol provision\` recorded for the
 # next boot; the tuning below reads that mode, so it must run first. Ordering
 # after a unit that does not exist (off a Jetson) is a no-op.
@@ -261,7 +267,7 @@ Wants=network-online.target
 # CAN interrupt, camera daemon scheduling) at every boot: it resets on reboot.
 # A no-op off a Jetson; the leading '-' keeps a failure from blocking serve.
 ExecStartPre=-${BIN_DIR}/axol provision --boot
-ExecStart=${BIN_DIR}/axol serve
+ExecStart=${BIN_DIR}/axol serve${SERVE_ARGS}
 Restart=always
 RestartSec=3
 # Permit the Rust CAN children to request their bounded SCHED_FIFO priority.
@@ -348,6 +354,7 @@ say "Done! axol serve is running and will start automatically at boot."
 say ""
 if [ -z "${BUNDLE}" ]; then
     say "  Control panel : https://axol.almond.bot"
+    say "  Agent page    : https://agent.almond.bot (Axol on Jelly v2)"
 fi
 if [ -n "${LAN_IP}" ]; then
     say "  This machine  : https://${LAN_IP}:8001 (open once to accept the certificate)"

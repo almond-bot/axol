@@ -84,3 +84,36 @@ class InertiaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_the_model_is_safe_from_several_threads_at_once() -> None:
+    """The control loop, contact sensing and the agent's force readings all
+    use one compensator from their own threads: overlapping passes crashed
+    the process in MuJoCo before it had a lock."""
+    import threading
+
+    import numpy as np
+
+    from almond_axol.robot.gravity import GravityCompensator
+
+    gc = GravityCompensator()
+    rng = np.random.default_rng(0)
+    poses = [rng.uniform(-1.0, 1.0, 7) for _ in range(50)]
+    want = [gc.gravity_arm(q, is_left=True).copy() for q in poses]
+    errors: list[str] = []
+
+    def work(k: int) -> None:
+        for _ in range(20):
+            for i, q in enumerate(poses):
+                got = gc.gravity_arm(q, is_left=True)
+                gc.mount_jacobian(q, is_left=bool(k % 2))
+                if not np.allclose(got, want[i], atol=1e-5):
+                    errors.append(f"pose {i}")
+                    return
+
+    threads = [threading.Thread(target=work, args=(k,)) for k in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    assert not errors

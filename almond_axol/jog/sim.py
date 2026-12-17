@@ -1,4 +1,4 @@
-"""Simulated Jelly lift and base for jogging without hardware.
+"""Simulated Jelly lift and base for driving without hardware.
 
 Both models reproduce what the real controllers do with the same command
 stream, so a jog in sim feels like a jog on the robot:
@@ -11,15 +11,37 @@ stream, so a jog in sim feels like a jog on the robot:
   and per-wheel speed cap, and the same stop when the command source goes
   quiet. Body speed follows from the wheels' radius and placement in the
   Jelly URDF.
+- :class:`SimJelly` puts both behind :class:`~almond_axol.robot.jelly.Jelly`'s
+  interface (latched commands, a command timeout, the lift height), so the
+  Teleop operation drives a simulated Jelly exactly as it drives the real
+  one: ``axol teleop --sim`` on the mobile Axol has a lift and a base.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import math
+import time
 from dataclasses import dataclass
 
-from ..robot.jelly import WHEEL_SIGNS, WHEELS, JellyConfig
+from ..robot.jelly import WHEEL_SIGNS, WHEELS, Jelly, JellyConfig, snap_to_axes
 from ..robot.lift import JOG_SPEED, TRAVEL_COUNTS
+
+__all__ = [
+    "LIFT_FULL_TRAVEL_S",
+    "LIFT_RAMP_S",
+    "BaseSim",
+    "LiftSim",
+    "SimJelly",
+    "SimLiftStatus",
+    "body_velocity",
+    "full_speed",
+    "snap_to_axes",
+]
+
+_logger = logging.getLogger(__name__)
 
 # Seconds the jelly_legs firmware takes to run the full travel at full jog
 # speed (``JOG_SPEED`` counts/s): ~11900 counts, ~18.3 s.
@@ -86,19 +108,6 @@ class LiftSim:
         self.velocity = velocity if abs(velocity) > 1e-9 else 0.0
 
 
-def _snap(vx: float, vy: float, degrees: float) -> tuple[float, float]:
-    """Snap a translation within ``degrees`` of an axis onto it (``jelly.rs``)."""
-    if degrees > 0.0 and (vx != 0.0 or vy != 0.0):
-        heading = math.atan2(vy, vx)
-        quarter = math.pi / 2.0
-        near = round(heading / quarter) * quarter
-        if abs(heading - near) <= math.radians(degrees):
-            magnitude = math.hypot(vx, vy)
-            vx = magnitude * math.cos(near)
-            vy = magnitude * math.sin(near)
-    return vx, vy
-
-
 def body_velocity(
     vx: float, vy: float, wz: float, cfg: JellyConfig
 ) -> tuple[float, float, float]:
@@ -124,6 +133,11 @@ def body_velocity(
     )
 
 
+def full_speed(cfg: JellyConfig) -> tuple[float, float]:
+    """The base's speed (m/s) and turn rate (rad/s) at a full command."""
+    return body_velocity(1.0, 0.0, 0.0, cfg)[0], body_velocity(0.0, 0.0, 1.0, cfg)[2]
+
+
 @dataclass
 class BaseSim:
     """Kinematic model of the Jelly base in the floor plane.
@@ -147,18 +161,26 @@ class BaseSim:
         """Body-frame velocity (m/s, m/s, rad/s) for the current command."""
         return body_velocity(*self.command, self.config)
 
-    def step(self, target: tuple[float, float, float] | None, dt: float) -> None:
+    def step(
+        self,
+        target: tuple[float, float, float] | None,
+        dt: float,
+        *,
+        exact: bool = False,
+    ) -> None:
         """Advance ``dt`` seconds toward ``target``.
 
         ``None`` is a lost command source: like the core, the wheels get a
-        zero-velocity frame at once instead of ramping down.
+        zero-velocity frame at once instead of ramping down. ``exact`` skips
+        the axis snap, for navigation's computed headings.
         """
         if dt <= 0.0:
             return
         if target is None:
             self.command = (0.0, 0.0, 0.0)
             return
-        tx, ty = _snap(target[0], target[1], self.config.axis_snap_deg)
+        snap_deg = 0.0 if exact else self.config.axis_snap_deg
+        tx, ty = snap_to_axes(target[0], target[1], snap_deg)
         goal = (tx, ty, target[2])
         delta = [g - c for g, c in zip(goal, self.command)]
         norm = math.sqrt(sum(d * d for d in delta))
@@ -174,3 +196,124 @@ class BaseSim:
         self.x += (bx * cos_h - by * sin_h) * dt
         self.y += (bx * sin_h + by * cos_h) * dt
         self.yaw = math.remainder(self.yaw + bw * dt, 2.0 * math.pi)
+
+
+@dataclass(frozen=True)
+class SimLiftStatus:
+    """The fields of a jelly_legs status frame the sessions read."""
+
+    velocity: float
+    """Lift speed in encoder counts/s, positive up."""
+    moving: bool
+
+
+class SimJelly(Jelly):
+    """A simulated Jelly with :class:`~almond_axol.robot.jelly.Jelly`'s interface.
+
+    :meth:`set_command` latches a target from any thread, exactly as on the
+    real Jelly; a task started by :meth:`enable` steps :class:`BaseSim` and
+    :class:`LiftSim` toward it at ``frequency`` Hz. A target older than
+    ``config.command_timeout`` is a lost source: the wheels get a zero
+    command at once and the lift ramps to a stop. The headset mapping
+    (:meth:`~almond_axol.robot.jelly.Jelly.apply_vr_frame`,
+    :meth:`~almond_axol.robot.jelly.Jelly.vr_command`) is Jelly's own.
+
+    ``config.axis_snap_deg`` snaps translations like the real core does.
+    The Teleop operation opens Jelly with it at 0 and snaps the drive
+    controls itself, so navigation steers exact headings.
+    """
+
+    def __init__(
+        self,
+        config: JellyConfig | None = None,
+        *,
+        wheels: bool = True,
+        lift: bool = True,
+        frequency: float = 100.0,
+    ) -> None:
+        config = config or JellyConfig()
+        super().__init__(config)
+        self._sim_wheels = bool(wheels)
+        self._sim_lift = bool(lift)
+        self._frequency = float(frequency)
+        self.lift = LiftSim(jog_speed=config.lift_speed)
+        self.base = BaseSim(config)
+        self._sim_task: asyncio.Task | None = None
+        self._last_step: float | None = None
+
+    @property
+    def has_wheels(self) -> bool:
+        return self._sim_wheels
+
+    @property
+    def has_lift(self) -> bool:
+        return self._sim_lift
+
+    @property
+    def lift_status(self) -> SimLiftStatus | None:
+        if not self._sim_lift:
+            return None
+        # LiftSim's velocity is in fractions of travel per second.
+        counts = self.lift.velocity * LIFT_FULL_TRAVEL_S * JOG_SPEED
+        return SimLiftStatus(counts, self.lift.moving)
+
+    @property
+    def lift_raised(self) -> float | None:
+        return self.lift.raised if self._sim_lift else None
+
+    @property
+    def battery(self) -> None:
+        return None
+
+    @property
+    def pose(self) -> tuple[float, float, float]:
+        """The simulated base pose ``(x, y, yaw)`` in the floor frame."""
+        return self.base.x, self.base.y, self.base.yaw
+
+    def set_pose(self, x: float, y: float, yaw: float) -> None:
+        """Place the simulated base (it stops where it is put)."""
+        self.base.x, self.base.y, self.base.yaw = float(x), float(y), float(yaw)
+        self.base.command = (0.0, 0.0, 0.0)
+
+    async def enable(self) -> None:
+        if self._sim_task is not None:
+            return
+        self._last_step = time.monotonic()
+        self._sim_task = asyncio.create_task(self._run(), name="sim-jelly")
+        _logger.info("Simulated Jelly enabled")
+
+    async def disable(self) -> None:
+        task, self._sim_task = self._sim_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self.base.command = (0.0, 0.0, 0.0)
+        self.body_cmd = (0.0, 0.0, 0.0)
+        self.lift.velocity = 0.0
+        self.linked = False
+
+    async def _run(self) -> None:
+        period = 1.0 / self._frequency
+        while True:
+            now = time.monotonic()
+            last = self._last_step if self._last_step is not None else now
+            self.step(min(0.1, now - last), now)
+            self._last_step = now
+            await asyncio.sleep(period)
+
+    def step(self, dt: float, now: float | None = None) -> None:
+        """Advance the simulation ``dt`` seconds toward the latched target."""
+        now = time.monotonic() if now is None else now
+        vx, vy, wz, lift = self._target
+        fresh = (
+            self._target_time > 0.0
+            and now - self._target_time <= self._config.command_timeout
+        )
+        self.linked = fresh
+        if self._sim_wheels:
+            self.base.step((vx, vy, wz) if fresh else None, dt)
+        if self._sim_lift:
+            self.lift.step(lift if fresh else 0, dt)
+        self.body_cmd = tuple(self.base.command)  # type: ignore[assignment]
+        self.lift_dir = lift if fresh else 0

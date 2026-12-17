@@ -7,9 +7,12 @@ The single idempotent provisioning path for the pieces ``uv tool install`` /
 * ``adb``           — Android Debug Bridge + the Oculus udev rule, for
                       streaming Quest controller poses over a USB
                       ``adb reverse`` tunnel (see :mod:`almond_axol.utils.adb`).
-* ``zed.driver``    — replaces a ZED Box's (Duo or Mini) outdated factory
-                      GMSL capture driver with the release pinned for the
-                      ZED SDK (takes effect on the next reboot, see below).
+* ``zed.driver``    — replaces an outdated GMSL capture driver (ZED Box Duo
+                      or Mini, ZED Link Duo, Advantech MIC-742) with the
+                      pinned release (takes effect on the next reboot, see
+                      below).
+* ``zed.sdk``       — upgrades an older ZED SDK to the release pinned for
+                      this L4T, once the driver is current.
 * ``zed.install``   — the pyzed bindings (not on PyPI; needs the ZED SDK).
 * calibration cache — group-shares ``/usr/local/zed/settings`` so calibration
                       files cached by the root service stay readable from the
@@ -20,9 +23,17 @@ The single idempotent provisioning path for the pieces ``uv tool install`` /
                       dropped on every ``uv tool upgrade``).
 * ``gst.build-zed`` — the patched zedxonesrc/zedsrc plugins (sensor-accurate
                       PTS so collected images line up with joint samples).
+* ``zed.depth-model`` — the ZED SDK's neural depth model optimized for this
+                      GPU, which Teleop's 3D scene needs (a few minutes the
+                      first time, a quick check after; see
+                      :mod:`almond_axol.cli.zed.depth_model`).
 * ``gyro.install``  — group access to the carrier board's BMI088 sampling
                       timer, Jelly heading hold's yaw reference (see
                       :mod:`almond_axol.robot.gyro`).
+* ``servo.gpu``     — the visual servo's own environment with PyTorch's CUDA
+                      build and SAM 3, on a Jetson Thor only unless
+                      ``AXOL_SERVO_GPU=1`` asks for it (see
+                      :mod:`almond_axol.cli.servo_gpu`).
 * ``rt.install``    — the ``axol-rt`` realtime core binary (Rust toolchain
                       via rustup if needed; sources fetched at the installed
                       package's ref for tool installs), required by hardware
@@ -61,6 +72,16 @@ The single idempotent provisioning path for the pieces ``uv tool install`` /
                       (see :mod:`almond_axol.utils.jetson`). Nothing to tune on
                       a Raspberry Pi 5 or a workstation; it still logs the
                       core layout the loops will pin to.
+
+The list above is by topic, not order. The run starts with the required
+group (``rt.install``, then ``web.install``, ``ik.warm`` and the shared install
+permissions), after which it prints :data:`REQUIRED_DONE_LINE`; then ``adb``
+and the board and grant steps; then the optional camera, tracking and servo steps, some of which
+take many minutes (a ZED SDK upgrade, a cold libsurvive build, the depth model,
+the servo GPU environment); and the host tuning. Required first, so a caller's
+timeout can only cut an optional step short, never leave new Python code next
+to an old ``axol-rt``. Under a time limit (:func:`_optional_deadline`) an
+optional step that would start too late is skipped and reported.
 
 Both the hosted installer (``web/app/public/install``) and the ``axol serve``
 self-updater (:mod:`almond_axol.serve.update`) run *this* command, so the set
@@ -105,6 +126,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -119,11 +141,13 @@ from ..utils.host_update_lock import (
 from ..utils.state_files import privileged_service_active, spawned_by_serve
 from ..utils.sudo import prime_sudo, run_root
 from ..zed import calibration as zed_calibration
-from . import tracker_install, web_install
+from . import servo_gpu, tracker_install, web_install
 from .gst import build_zed as gst_build_zed
 from .gst import install as gst_install
+from .zed import depth_model as zed_depth_model
 from .zed import driver as zed_driver
 from .zed import install as zed_install
+from .zed import sdk as zed_sdk
 
 _logger = logging.getLogger(__name__)
 
@@ -301,6 +325,37 @@ REQUIRED_STEPS = frozenset({_RT_STEP})
 # instead; either way the last line starts with OPTIONAL_FAILURE_PREFIX.
 OPTIONAL_STEPS_FAILED_EXIT = 3
 OPTIONAL_FAILURE_PREFIX = "Optional provisioning steps failed: "
+# Printed once the required steps succeeded, before the optional ones: from
+# here `axol serve`'s updater gives the run a separate budget, and a timeout
+# is a warning rather than a failed update (almond_axol.serve.update reads it).
+REQUIRED_DONE_LINE = "Required provisioning steps finished."
+# Seconds the caller allows the optional steps in all (set by the updater).
+OPTIONAL_BUDGET_ENV = "AXOL_PROVISION_OPTIONAL_BUDGET_S"
+# What an updater from an older release allows the whole run, when it sets no
+# budget of its own.
+_LEGACY_SERVE_TIMEOUT_S = 35 * 60.0
+# An optional step does not start this close to the caller's limit.
+_OPTIONAL_START_MARGIN_S = 5 * 60.0
+
+
+def _optional_deadline(started: float) -> float | None:
+    """When optional steps stop starting (monotonic), or ``None`` for no limit.
+
+    The caller's :data:`OPTIONAL_BUDGET_ENV` counts from now (the end of the
+    required steps). An older ``axol serve`` updater sets none and kills the
+    whole run at :data:`_LEGACY_SERVE_TIMEOUT_S` from ``started``. An
+    operator's or the installer's run has no limit.
+    """
+    raw = os.environ.get(OPTIONAL_BUDGET_ENV, "").strip()
+    try:
+        budget = float(raw) if raw else None
+    except ValueError:
+        budget = None
+    if budget is not None and budget > 0:
+        return time.monotonic() + budget - _OPTIONAL_START_MARGIN_S
+    if spawned_by_serve():
+        return started + _LEGACY_SERVE_TIMEOUT_S - _OPTIONAL_START_MARGIN_S
+    return None
 
 
 def _step(label: str, fn: Callable[[], object]) -> bool:
@@ -438,17 +493,60 @@ def _warm_ik() -> None:
 
 
 def _run_locked() -> None:
-    """Provision while the caller owns the host-wide mutation lock."""
+    """Provision while the caller owns the host-wide mutation lock.
+
+    The required steps run first (the ``axol-rt`` core, then the UI build and
+    the IK precompile that the first session after an update needs), so slow
+    optional steps (a ZED SDK upgrade, a cold libsurvive build, the depth
+    model, the servo GPU environment) can never starve them inside a caller's
+    timeout. :data:`REQUIRED_DONE_LINE` marks the end of that phase for
+    ``axol serve``'s updater. Optional steps that would start after
+    :func:`_optional_deadline` are left for the next run.
+    """
     # Security migration, not a best-effort dependency: if inspection or
     # removal fails, abort provisioning rather than silently leaving a root
     # scheduler pointed at an operator-writable executable.
     _neutralize_legacy_can_root_execution()
+    started = time.monotonic()
 
     failed: list[str] = []
+    deferred: list[str] = []
+    deadline: float | None = None
 
     def step(label: str, fn: Callable[[], object]) -> None:
         if not _step(label, fn):
             failed.append(label)
+
+    def optional(label: str, fn: Callable[[], object]) -> None:
+        if deadline is not None and time.monotonic() > deadline:
+            _logger.warning("provision: %s not started: out of time", label)
+            deferred.append(label)
+            return
+        step(label, fn)
+
+    # The required axol-rt hardware control core: rustup toolchain if needed,
+    # then build from the in-repo crate (dev checkout) or from the sources
+    # at the installed package's exact ref (tool installs). Like every other
+    # step it is reported rather than aborting the run, and any failure makes
+    # the command exit non-zero below. First, so it matches the Python that
+    # was just installed whatever happens to the slower steps below.
+    step(_RT_STEP, rt_install.run)
+    # The control panel + VR app for a git (main channel) install, whose wheel
+    # has no prebuilt UI. A no-op for release installs. Optional: without it
+    # the host still serves the API, and the hosted UI drives it.
+    step("control panel build (web.install)", web_install.run)
+    # The IK's first compile for this robot's model (~1 min on a Jetson),
+    # done now rather than while the operator waits for the first session
+    # after the update. In its own process: the IK's XLA flags must be set
+    # before the backend starts, and the compilation cache keys on them.
+    step("IK solver precompile (ik.warm)", _warm_ik)
+    # Re-open the tool env the reinstall just rebuilt under serve's 027 umask
+    # now, so the operator's own `axol` works even if a slow step below is
+    # cut short. Again at the end, after the steps that write into it.
+    step("shared install permissions", shared_install.share)
+    if not any(label in REQUIRED_STEPS for label in failed):
+        print(REQUIRED_DONE_LINE, flush=True)
+    deadline = _optional_deadline(started)
 
     # adb + the Oculus udev rule (which hands the headset to the `dialout`
     # group operators already have, so adb needs no extra group or re-login)
@@ -456,14 +554,6 @@ def _run_locked() -> None:
     # poses over a USB `adb reverse` tunnel (avoids WiFi latency). Self-gates
     # on apt-get.
     step("adb (Quest-over-USB)", adb.install)
-    step("Lighthouse tracking (tracker.install)", tracker_install.run)
-    # ZED Box units (Duo and Mini) ship with whatever GMSL capture driver was
-    # current at flash time, and the ZED SDK needs a matching one; replace an
-    # outdated driver with the pinned release. Self-gates on a stereolabs-zed*
-    # package being present (ensure_driver, not run: a *quiet* no-op everywhere
-    # else) and never reboots — the new kernel driver loads on the next reboot,
-    # so it just prints a notice.
-    step("ZED Box camera driver (zed.driver)", zed_driver.ensure_driver)
     # Group access to the board IMU's sampling timer, so teleop can start the
     # Jelly's yaw reference without root. Self-gates on the driver's presence.
     step("board IMU (gyro.install)", gyro.install)
@@ -476,9 +566,23 @@ def _run_locked() -> None:
     # because motor power died. Without it a manual `axol serve` cannot purge,
     # and the e-stop's queued commands replay on the next enable.
     step("CAN e-stop purge grant (utils.can_purge)", can_purge.install)
+    # Optional, and some slow (each is bounded by its own timeout): from here
+    # on a step does not start once the caller's time is up.
+    # A cold libsurvive build is the slowest of them.
+    optional("Lighthouse tracking (tracker.install)", tracker_install.run)
+    # ZED Box units (Duo and Mini) ship with whatever GMSL capture driver was
+    # current at flash time, and the ZED SDK needs a matching one; replace an
+    # outdated driver with the pinned release. Self-gates on a Stereolabs
+    # driver package being present (ensure_driver, not run: a *quiet* no-op everywhere
+    # else) and never reboots — the new kernel driver loads on the next reboot,
+    # so it just prints a notice.
+    optional("ZED Box camera driver (zed.driver)", zed_driver.ensure_driver)
+    # The ZED SDK release paired with that driver, only once the driver is
+    # current. Before the pyzed and plugin steps, which rebuild for it.
+    optional("ZED SDK (zed.sdk)", zed_sdk.ensure)
     have_sdk = _ZED_SDK.exists()
     if have_sdk:
-        step("pyzed (zed.install)", zed_install.run)
+        optional("pyzed (zed.install)", zed_install.run)
         # The SDK caches each camera's calibration under /usr/local/zed/settings
         # as whichever account opens it first. The hosted service is root, so
         # without this the operator's own `axol serve` / `axol teleop` can't
@@ -488,24 +592,18 @@ def _run_locked() -> None:
         step("ZED calibration cache sharing", zed_calibration.share_calibration_files)
     else:
         print("No ZED SDK at /usr/local/zed; skipping pyzed + zed-gstreamer build.")
-    step("GStreamer + PyGObject (gst.install)", gst_install.run)
+    optional("GStreamer + PyGObject (gst.install)", gst_install.run)
     if have_sdk:
-        step("patched zed-gstreamer plugins (gst.build-zed)", gst_build_zed.run)
-    # The required axol-rt hardware control core: rustup toolchain if needed,
-    # then build from the in-repo crate (dev checkout) or from the sources
-    # at the installed package's exact ref (tool installs). Like every other
-    # step it is reported rather than aborting the run, and any failure makes
-    # the command exit non-zero below.
-    step(_RT_STEP, rt_install.run)
-    # The control panel + VR app for a git (main channel) install, whose wheel
-    # has no prebuilt UI. A no-op for release installs. Optional: without it
-    # the host still serves the API, and the hosted UI drives it.
-    step("control panel build (web.install)", web_install.run)
-    # The IK's first compile for this robot's model (~1 min on a Jetson),
-    # done now rather than while the operator waits for the first session
-    # after the update. In its own process: the IK's XLA flags must be set
-    # before the backend starts, and the compilation cache keys on them.
-    step("IK solver precompile (ik.warm)", _warm_ik)
+        optional("patched zed-gstreamer plugins (gst.build-zed)", gst_build_zed.run)
+        # The 3D scene's neural depth model, optimized for this GPU. Minutes
+        # the first time, then a file check; without it the scene reports the
+        # model isn't prepared.
+        optional("ZED neural depth model (zed.depth-model)", zed_depth_model.ensure)
+    # The visual servo's GPU environment on a Jetson Thor: PyTorch's CUDA
+    # build and SAM 3, apart from the tool env (serve keeps its CPU torch
+    # next to the ZED pipelines). Self-gates on the Thor; a quick check
+    # after the first build.
+    optional("visual servo GPU environment (servo.gpu)", servo_gpu.run)
     # After every step that writes into the tool env (pyzed, PyGObject) and
     # after the reinstall a self-update just ran under serve's 027 umask:
     # without it the operator's own `axol` fails with "command not found".
@@ -533,34 +631,43 @@ def _run_locked() -> None:
 
         step("host tuning (Jetson clocks, CAN interrupt, camera daemon)", tune)
 
-    if failed:
-        # Never reboot a half-provisioned host; the pending marker outlives
-        # this run, so the retry reboots once everything succeeds.
-        pending = (
-            " A reboot is also pending; the successful retry performs it."
-            if reboot.pending()
-            else ""
-        )
-        if any(label in REQUIRED_STEPS for label in failed):
-            raise SystemExit(
-                "Provisioning failed for: "
-                + ", ".join(failed)
-                + ". See the log above, repair the host, and retry."
-                + pending
-            )
-        # Only optional features are missing: say so on the last line, which
-        # the self-updater surfaces as a warning.
-        print(
-            OPTIONAL_FAILURE_PREFIX
+    failed = list(dict.fromkeys(failed))
+    if not failed and not deferred:
+        return
+    # Never reboot a half-provisioned host; the pending marker outlives
+    # this run, so the retry reboots once everything succeeds.
+    pending = (
+        " A reboot is also pending; the successful retry performs it."
+        if reboot.pending()
+        else ""
+    )
+    if any(label in REQUIRED_STEPS for label in failed):
+        raise SystemExit(
+            "Provisioning failed for: "
             + ", ".join(failed)
-            + ". Axol runs without them; see the log above, repair the host, "
-            "and re-run `sudo axol provision`." + pending,
-            file=sys.stderr,
-            flush=True,
+            + ". See the log above, repair the host, and retry."
+            + pending
         )
-        # Every released self-updater treats any non-zero exit as a failed
-        # update and stays on the old code, retry after retry, over a step
-        # that may never build on this host. Inside serve, report and succeed.
-        if spawned_by_serve():
-            return
-        raise SystemExit(OPTIONAL_STEPS_FAILED_EXIT)
+    # Only optional features are missing: say so on the last line, which
+    # the self-updater surfaces as a warning.
+    names = failed + [f"{label} (not started, out of time)" for label in deferred]
+    advice = (
+        " See the log above, repair the host, and re-run `sudo axol provision`."
+        if failed
+        else " Run `sudo axol provision` to finish them, or restart Axol."
+    )
+    print(
+        OPTIONAL_FAILURE_PREFIX
+        + ", ".join(names)
+        + ". Axol runs without them."
+        + advice
+        + pending,
+        file=sys.stderr,
+        flush=True,
+    )
+    # Every released self-updater treats any non-zero exit as a failed
+    # update and stays on the old code, retry after retry, over a step
+    # that may never build on this host. Inside serve, report and succeed.
+    if spawned_by_serve():
+        return
+    raise SystemExit(OPTIONAL_STEPS_FAILED_EXIT)

@@ -48,6 +48,7 @@ Pose = tuple[np.ndarray, np.ndarray]
 
 _UP = np.array((0.0, 0.0, 1.0), dtype=np.float32)
 _LEFT = np.array((0.0, 1.0, 0.0), dtype=np.float32)
+_FORWARD = np.array((1.0, 0.0, 0.0), dtype=np.float32)
 # Below this horizontal separation the lateral axis is undefined; fall back
 # to world +y (the grippers are stacked vertically or coincident).
 _MIN_LATERAL_M = 1e-3
@@ -865,6 +866,7 @@ def elbow_swivel_hint(
     wrist: np.ndarray,
     side_sign: float,
     out_angle: float,
+    back: float = 0.0,
 ) -> np.ndarray:
     """Where the elbow should be for an "elbows out" carry of the box.
 
@@ -886,6 +888,13 @@ def elbow_swivel_hint(
     the arm's real swivel bends off this circle as the wrist turns, and
     :func:`swivel_step` keeps only the reachable part of the hint.
 
+    ``back`` leans "down" toward the back by that much (``-back`` along +x
+    per unit down) before it is projected. With the box pulled in to the
+    chest the wrist hangs almost under the shoulder: down is then nearly
+    along the axis, what is left of it points wherever the axis leans
+    (outboard, for a wrist a little inboard of its shoulder), and the elbow
+    would swing out to the side. Leaning it back sends the elbow behind.
+
     Degenerate cases return the current elbow: a wrist at the shoulder, a
     perfectly straight arm (no swivel to speak of), or an axis parallel to the
     wanted direction (no outboard component to project).
@@ -903,7 +912,10 @@ def elbow_swivel_hint(
     r = float(np.linalg.norm(radial))
     if r < 1e-6:
         return elbow.astype(np.float32)
-    want = math.cos(out_angle) * -_UP + math.sin(out_angle) * side_sign * _LEFT
+    want = (
+        math.cos(out_angle) * (-_UP - back * _FORWARD)
+        + math.sin(out_angle) * side_sign * _LEFT
+    )
     want = want - float(want @ a) * a
     w = float(np.linalg.norm(want))
     if w < 1e-6:

@@ -56,7 +56,7 @@ from ... import progress
 from ...constants import AxolModel, Joint
 from ...robot.base import HardwareCleanupError, mark_hardware_cleanup_uncertain
 from ...robot.jelly import Jelly, detect_jelly
-from ...settings import resolve_gripper, resolve_robot_model
+from ...settings import resolve_gripper, resolve_jelly_design, resolve_robot_model
 from ...teleop.core import (
     TCPPoseSnapshot,
     VRTeleopCore,
@@ -144,12 +144,16 @@ class AxolVRTeleop(Teleoperator):
                 mount=config.kinematics_config.mount,
             ).value,
         )
-        # The mobile Axol has a URDF per gripper: solve with the fitted one.
+        # The mobile Axol has a URDF per gripper and Jelly design: solve with
+        # the fitted ones.
         if config.kinematics_config.robot_model == AxolModel.MOBILE.value:
             config.kinematics_config = replace(
                 config.kinematics_config,
                 gripper=resolve_gripper(
                     config.kinematics_config.gripper or config.vr_teleop_config.gripper
+                ),
+                jelly_design=resolve_jelly_design(
+                    config.kinematics_config.jelly_design or config.jelly.design
                 ),
             )
 
@@ -163,6 +167,7 @@ class AxolVRTeleop(Teleoperator):
             broadcast_mode=lambda key, value: self._live.on_changed(key, value),
             broadcast_json=self._broadcast_json,
             robot_model=config.kinematics_config.robot_model,
+            jelly_design=config.kinematics_config.jelly_design,
             record_raw_tcp=config.record_raw_tcp,
         )
         # Live session settings (box mode, re-engage, reach, speed…) from the

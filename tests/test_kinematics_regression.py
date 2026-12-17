@@ -5,7 +5,11 @@ import unittest
 import jax.numpy as jnp
 import numpy as np
 
-from almond_axol.kinematics.solver import KinematicsSolver, _base_collision_safe_step
+from almond_axol.kinematics.solver import (
+    KinematicsSolver,
+    _base_collision_safe_step,
+    body_collision_distance,
+)
 
 
 class KinematicsBoundaryRegressionTest(unittest.TestCase):
@@ -84,6 +88,58 @@ class KinematicsBoundaryRegressionTest(unittest.TestCase):
         self.assertAlmostEqual(
             float(q[feasible_index] - q_prev[feasible_index]), 0.01, places=5
         )
+
+    def test_an_arm_at_its_floor_does_not_hold_the_other(self) -> None:
+        # Both upper arms swung in to just inside the guard's buffer against
+        # the shoulder bar, then a step that presses both further in and also
+        # turns a wrist. Guarded together, the clearance is the smaller of the
+        # two arms', backing one out hands the minimum to the other, and the
+        # projection shrinks both arms' steps to almost nothing. Guarded per
+        # arm, each slides along its own floor.
+        solver = self.solver
+        names = list(solver.robot.joints.actuated_names)
+        floor = np.asarray(solver._base_clearance_floor)
+        pair_side = np.asarray(solver._guard_pair_side)
+
+        def margin(q: np.ndarray, side: int) -> float:
+            d = np.asarray(
+                body_collision_distance(solver.robot, solver.robot_coll, jnp.asarray(q))
+            )
+            return float((d - floor)[pair_side == side].min())
+
+        q = np.zeros(len(names), dtype=np.float32)
+        for side, joint, sign in ((0, "left_s2_0", 1.0), (1, "right_s2_0", -1.0)):
+            j = names.index(joint)
+            lo, hi = 0.0, 0.3
+            for _ in range(40):
+                mid = 0.5 * (lo + hi)
+                q[j] = sign * mid
+                lo, hi = (mid, hi) if margin(q, side) > 2e-4 else (lo, mid)
+            q[j] = sign * lo
+        step = np.zeros_like(q)
+        step[names.index("left_s2_0")] = 0.01
+        step[names.index("right_s2_0")] = -0.01
+        step[names.index("left_w1_0")] = 0.01
+        step[names.index("right_w1_0")] = 0.01
+
+        q_out, guard_active = _base_collision_safe_step(
+            solver.robot,
+            solver.robot_coll,
+            jnp.asarray(q),
+            jnp.asarray(q + step),
+            solver._base_clearance_floor,
+            jnp.asarray(0.05, dtype=jnp.float32),
+            None,
+            solver._guard_pair_side,
+            solver._guard_joint_side,
+        )
+        q_out = np.asarray(q_out, dtype=np.float32)
+
+        self.assertTrue(bool(guard_active))
+        for side, wrist in ((0, "left_w1_0"), (1, "right_w1_0")):
+            j = names.index(wrist)
+            self.assertAlmostEqual(float(q_out[j] - q[j]), 0.01, places=4)
+            self.assertGreaterEqual(margin(q_out, side), 0.0)
 
     def test_zero_seed_public_ik_keeps_finite_progress(self) -> None:
         solver = self.solver

@@ -55,7 +55,7 @@ With USB on, the headset sends each pose over both the cable and Wi-Fi, and the 
   <Step title="Authorize the USB certificate">
     The USB link uses port 8000, which needs its own approval. Until you approve it, the app uses Wi-Fi and shows *Quest over USB: not connected, using Wi-Fi*.
 
-    1. Start a teleop or data collection operation from the control panel. Port 8000 is open only while one is running.
+    1. Start a teleop or data collection operation from the control panel. Port 8000 is open only while one is running, or while the robot [keeps Teleop ready](/guides/control-panel#keep-teleop-ready).
     2. Tap **Authorize USB certificate** and accept the warning. You can also open `https://localhost:8000` in the headset browser.
 
     The status changes to *Quest over USB: connected*.
@@ -78,7 +78,7 @@ With USB on, the headset sends each pose over both the cable and Wi-Fi, and the 
 ## Next steps
 
 <CardGroup cols={2}>
-  <Card title="Web Control Panel" icon="sliders" href="/guides/control-panel">
+  <Card title="Control panel" icon="sliders" href="/guides/control-panel">
     Where the Quest settings tab lives and how connections work.
   </Card>
   <Card title="VR Interface" icon="vr-cardboard" href="/guides/vr-interface">

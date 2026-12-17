@@ -21,8 +21,10 @@ export type {
   AxolPoseMode,
   AxolPoseSourceKind,
   AxolReengage,
+  AxolSceneAnnounce,
   AxolSettingDef,
   AxolSettings,
+  AxolViewMode,
   ConfirmAction,
 } from "./types"
 export type { CameraStreams } from "./useAxolVideo"

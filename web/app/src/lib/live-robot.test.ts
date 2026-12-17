@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { liveRobotTargets, type LiveRobotJoints } from "./live-robot"
+import { gripJointValues, liveRobotTargets, type LiveRobotJoints } from "./live-robot"
 
 const jelly: LiveRobotJoints = {
   joints: {
@@ -8,7 +8,7 @@ const jelly: LiveRobotJoints = {
     right_e1_0: {},
     left_finger_1_joint: { limit: { upper: 0.0588 } },
     right_finger_1_joint: { limit: { upper: "0.0588" } },
-    lift: { limit: { upper: 0.34 } },
+    lift: { limit: { upper: 0.3335 } },
   },
 }
 
@@ -33,12 +33,36 @@ describe("liveRobotTargets", () => {
 
   it("lowers the lift from fully raised", () => {
     expect(liveRobotTargets({ ...sample, lift: 1 }, jelly).lift).toBe(0)
-    expect(liveRobotTargets({ ...sample, lift: 0.25 }, jelly).lift).toBeCloseTo(0.255)
+    expect(liveRobotTargets({ ...sample, lift: 0.25 }, jelly).lift).toBeCloseTo(0.250125)
     expect(liveRobotTargets({ ...sample, lift: null }, jelly).lift).toBe(0)
   })
 
   it("skips the fingers and lift on a model without them", () => {
     const out = liveRobotTargets({ ...sample, lift: 0.5 }, { joints: { left_s1_0: {} } })
     expect(out).toEqual({})
+  })
+})
+
+describe("liveRobotTargets grippers", () => {
+  const parcel = {
+    joints: { left_plate_joint: {}, right_plate_joint: {}, left_s1_0: {} },
+  }
+  const sample = { q: {}, l_grip: 1, r_grip: 0, lift: null }
+
+  it("takes the server's gripper joints, the parcel plate included", () => {
+    const out = liveRobotTargets(
+      { ...sample, grip_joints: { left_plate_joint: -3.14159, right_plate_joint: 0, other: 1 } },
+      parcel
+    )
+    expect(out).toEqual({ left_plate_joint: -3.14159, right_plate_joint: 0 })
+  })
+
+  it("leaves the plate alone without them (an older server)", () => {
+    expect(liveRobotTargets(sample, parcel)).toEqual({})
+  })
+
+  it("keeps only finite numbers from a push", () => {
+    expect(gripJointValues({ a: 1, b: "2", c: Number.NaN })).toEqual({ a: 1 })
+    expect(gripJointValues(null)).toEqual({})
   })
 })

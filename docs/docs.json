@@ -29,6 +29,7 @@
               "hardware-setup/ox-cart",
               "hardware-setup/jelly",
               "hardware-setup/cameras",
+              "hardware-setup/lidar",
               "hardware-setup/thor"
             ]
           },
@@ -41,7 +42,7 @@
         "group": "Operations",
         "pages": [
           {
-            "group": "Teleoperation",
+            "group": "Teleop",
             "root": "operations/teleop",
             "pages": [
               "operations/teleop-config"
@@ -86,7 +87,8 @@
             "pages": [
               "operations/dagger-config"
             ]
-          }
+          },
+          "guides/navigation"
         ]
       },
       {
@@ -103,10 +105,10 @@
         ]
       },
       {
-        "group": "Web Interfaces",
+        "group": "Web interfaces",
         "pages": [
           {
-            "group": "Web Control Panel",
+            "group": "Control panel",
             "root": "guides/control-panel",
             "pages": [
               "guides/control-panel-settings"
@@ -116,7 +118,14 @@
           "guides/axol-calibration",
           "guides/vr-interface",
           "guides/quest-over-usb",
-          "guides/quest-headless"
+          "guides/quest-headless",
+          {
+            "group": "Agent page",
+            "root": "guides/agent-page",
+            "pages": [
+              "guides/agent"
+            ]
+          }
         ]
       },
       {
@@ -134,6 +143,7 @@
                   "cli/gravity-comp",
                   "cli/waypoints",
                   "cli/jog",
+                  "cli/sensors",
                   "cli/collect-data",
                   "cli/collect-dagger",
                   "cli/replay-dataset",
@@ -207,9 +217,35 @@
                 "group": "Cameras",
                 "pages": [
                   "cli/zed-install",
+                  "cli/zed-depth-model",
                   "cli/zed-driver",
+                  "cli/zed-sdk",
                   "cli/gst-install",
                   "cli/gst-build-zed"
+                ]
+              },
+              {
+                "group": "Lidar",
+                "pages": [
+                  "cli/lidar-setup",
+                  "cli/lidar-info",
+                  "cli/lidar-view",
+                  "cli/lidar-record"
+                ]
+              },
+              {
+                "group": "Navigation",
+                "pages": [
+                  "cli/nav-map",
+                  "cli/nav-run",
+                  "cli/nav-waypoint",
+                  "cli/nav-history"
+                ]
+              },
+              {
+                "group": "Taught stations",
+                "pages": [
+                  "cli/station-marker"
                 ]
               },
               {
@@ -266,7 +302,9 @@
               "api/motor",
               "api/lerobot",
               "api/policy",
-              "api/policy-plan"
+              "api/policy-plan",
+              "api/lidar",
+              "api/nav"
             ]
           }
         ]
@@ -276,12 +314,16 @@
   "navbar": {
     "links": [
       {
-        "label": "Control Panel",
+        "label": "Control panel",
         "href": "https://axol.almond.bot/control"
       },
       {
         "label": "VR Teleop",
         "href": "https://axol.almond.bot/vr"
+      },
+      {
+        "label": "Agent page",
+        "href": "https://agent.almond.bot"
       }
     ],
     "primary": {

@@ -173,3 +173,42 @@ def plan_collision_aware_trajectory(
         q = np.asarray(result, dtype=np.float32)
         trajectory.append(solver.from_pyroki_order(q))
     return trajectory
+
+
+# How far along the way (rad of joint travel) :func:`retimed` evens out the
+# solver's small steps from one waypoint to the next. The way moves by a
+# tenth of a millimetre at the gripper.
+_RETIME_BLEND_RAD = 0.03
+
+
+def retimed(
+    q_from: np.ndarray,
+    trajectory: list[np.ndarray],
+    *,
+    speed: float,
+    rate: float,
+    min_duration: float,
+) -> list[np.ndarray]:
+    """``trajectory`` (from :func:`plan_collision_aware_trajectory`, starting
+    at ``q_from``) along the same way with jerk-limited timing
+    (:func:`~almond_axol.kinematics.timing.retime`): from rest to rest with
+    no step in acceleration, no joint faster than ``1.5 * speed``, and never
+    shorter than it was.
+    """
+    from ..kinematics.timing import limits_for, retime
+
+    if not trajectory:
+        return trajectory
+    way = np.vstack(
+        [
+            np.asarray(q_from, dtype=np.float64)[None],
+            np.asarray(trajectory, dtype=np.float64),
+        ]
+    )
+    out = retime(
+        way,
+        rate=rate,
+        limits=limits_for(speed, min_duration),
+        blend=_RETIME_BLEND_RAD,
+    )
+    return list(out)

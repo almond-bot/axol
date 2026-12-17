@@ -1,15 +1,16 @@
 ---
 title: "zed.driver"
-description: "Update a ZED Box or ZED Link camera driver to the version the ZED SDK needs."
+description: "Update a ZED Box, ZED Link or MIC-742 camera driver to the version the ZED SDK needs."
 ---
 
-Updates the GMSL camera driver on a ZED Box, or the ZED Link card driver on a Jetson AGX Orin, to the Stereolabs release that matches the ZED SDK.
+Updates the GMSL camera driver to the Stereolabs release that matches the ZED SDK. It covers the ZED Box, the ZED Link card on a Jetson AGX Orin and the Advantech MIC-742 carrier of a Jetson Thor.
 
 | Carrier | Package | Pinned release |
 |---------|---------|----------------|
-| ZED Box Duo | `stereolabs-zedbox-duo` | 1.4.3 (L4T 36.4) |
-| ZED Box Mini | `stereolabs-zedbox-mini` | 1.4.3 (L4T 36.4) |
-| ZED Link Duo (Jetson AGX Orin) | `stereolabs-zedlink-duo` | 1.4.4 (L4T 39.2) |
+| ZED Box Duo | `stereolabs-zedbox-duo` | 1.5.1 (L4T 36.4) |
+| ZED Box Mini | `stereolabs-zedbox-mini` | 1.5.1 (L4T 36.4) |
+| ZED Link Duo (Jetson AGX Orin) | `stereolabs-zedlink-duo` | 1.5.1 (L4T 39.2) |
+| Advantech MIC-742 (Jetson Thor) | `stereolabs-advantech-mic742` | 1.5.0 (L4T 39.2) |
 
 ```bash
 axol zed.driver
@@ -17,11 +18,11 @@ axol zed.driver
 
 The ZED SDK needs a matching driver. A unit may ship from the factory with an older driver, and with a newer SDK that driver restarts the camera service during capture, which stops the camera stream mid-session. `zed.driver` removes the factory package and installs the pinned one, following Stereolabs' procedure.
 
-[`provision`](/cli/provision) runs this for you, so you rarely need to run it yourself.
+[`provision`](/cli/provision) runs this for you, so you rarely need to run it yourself. It then updates the ZED SDK with [`zed.sdk`](/cli/zed-sdk).
 
 ## When it does nothing
 
-- No `stereolabs-zed*` package is installed.
+- No Stereolabs camera driver package is installed.
 - The installed driver is already at the pinned version or newer.
 - The Jetson's L4T release doesn't match the one the pinned driver was built for.
 

@@ -117,6 +117,34 @@ describe("supervisor API client", () => {
     )
   })
 
+  it("switches Teleop's arm motors and asks the host to prepare a start", async () => {
+    const motors = { on: true, changing: null, error: null, switchable: true }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push({ url: String(input), init })
+        return String(input).endsWith("/api/teleop/motors")
+          ? response({ motors })
+          : response(session)
+      })
+    )
+    expect(await api.setTeleopMotors(true)).toEqual(motors)
+    await api.startOperation("collect-data", {}, undefined, true)
+    await api.startOperation("collect-data", {})
+    expect(requests[0].url.endsWith("/api/teleop/motors")).toBe(true)
+    expect(requests[0].init?.method).toBe("POST")
+    expect(requests[0].init?.body).toBe('{"on":true}')
+    expect(JSON.parse(String(requests[1].init?.body)).prepare).toBe(true)
+    // A plain start leaves the field out, for a host that predates it.
+    expect(String(requests[2].init?.body)).not.toContain("prepare")
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => response({ error: "Teleop is starting. Try again in a moment." }, 409))
+    )
+    await expect(api.setTeleopMotors(true)).rejects.toThrow("Teleop is starting")
+  })
+
   it("sends the teleop stop choice for the arms", async () => {
     await api.stopOperation()
     await api.stopOperation("hold")
@@ -161,7 +189,49 @@ describe("supervisor API client", () => {
     expect(api.urdfUrl("mobile", "parcel").endsWith("/api/urdf/axol_jelly_parcel.urdf")).toBe(true)
     expect(api.urdfUrl("classic", "parcel").endsWith("/api/urdf/axol.urdf")).toBe(true)
     expect(api.urdfUrl("ox_cart").endsWith("/api/urdf/axol_ox_cart.urdf")).toBe(true)
+    // A calibrated model has its own id, so the page fetches it again.
+    expect(
+      api
+        .urdfUrl("mobile", "parallel", "v2", "zed_x_nano", "9b17")
+        .endsWith("/api/urdf/axol_jelly_v2_nano.urdf?v=9b17")
+    ).toBe(true)
     expect(api.urdfUrl("owl", "parcel").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
+    // Jelly v2 has a model per gripper.
+    expect(api.urdfUrl("mobile", "parallel", "v2").endsWith("/api/urdf/axol_jelly_v2.urdf")).toBe(
+      true
+    )
+    expect(
+      api.urdfUrl("mobile", "parcel", "v2").endsWith("/api/urdf/axol_jelly_v2_parcel.urdf")
+    ).toBe(true)
+    expect(api.urdfUrl("owl", "parcel", "v2").endsWith("/api/urdf/axol_owl.urdf")).toBe(true)
+    // The parallel gripper has a model per wrist camera (not the classic Axol,
+    // nor the parcel gripper).
+    expect(
+      api
+        .urdfUrl("mobile", "parallel", "v2", "zed_x_nano")
+        .endsWith("/api/urdf/axol_jelly_v2_nano.urdf")
+    ).toBe(true)
+    expect(
+      api
+        .urdfUrl("standalone", "parallel", "v1", "zed_x_nano")
+        .endsWith("/api/urdf/axol_standalone_nano.urdf")
+    ).toBe(true)
+    expect(
+      api.urdfUrl("classic", "parallel", "v1", "zed_x_nano").endsWith("/api/urdf/axol.urdf")
+    ).toBe(true)
+    expect(
+      api
+        .urdfUrl("mobile", "parcel", "v2", "zed_x_nano")
+        .endsWith("/api/urdf/axol_jelly_v2_parcel.urdf")
+    ).toBe(true)
+    expect(api.parseWristCamera("zed_x_nano")).toBe("zed_x_nano")
+    expect(api.parseWristCamera(undefined)).toBe("zed_x_one_s")
+    // Hosts that predate the names call Jelly v2 parcel.
+    expect(api.parseJellyDesign("parcel")).toBe("v2")
+    expect(api.parseJellyDesign("v2")).toBe("v2")
+    expect(api.parseJellyDesign(undefined)).toBe("v1")
+    expect(api.parseJellyDesign("standard")).toBe("v1")
+    expect(api.parseJellyDesign("bogus")).toBe("v1")
     expect(api.parseGripper("parcel")).toBe("parcel")
     expect(api.parseGripper("parcel_v1")).toBe("parcel")
     expect(api.parseGripper("parcel_v2")).toBe("parcel")

@@ -7,24 +7,44 @@ Axol's arm controllers cancel the friction and gravity at each joint. Every gear
 
 Until you calibrate, Axol uses default values that work on any unit. Slow, precise motion is rougher with the defaults.
 
+This calibration is about how the arms move. To measure where the cameras sit and how far each joint reads from its true angle, see [Calibrating the Cameras](/operations/camera-calibration). Teleop uses that one to place the cameras and the arms in the 3D scene.
+
 ## Before you start
 
 - Clear the space around both arms.
 - Keep the E-Stop within reach.
 - Stop any other operation that is using Axol.
-- Plan for about 1.5 hours. Each joint takes about 6 minutes.
+- Plan for about 50 minutes. Each joint takes about 6 minutes, and both arms calibrate at the same time.
 
 ## Run the calibration
 
-In a terminal on the Host Computer, run:
+<Tabs>
+  <Tab title="Control panel">
+    1. In the control panel, open **Diagnostics**, then **Calibration**.
+    2. Press **Factory calibration**, then **Run**.
+    3. Follow the panel in the corner until it shows **Finished**.
 
-```bash
-axol tune.factory
-```
+    See [Calibration](/guides/diagnostics-dashboard#calibration) in the diagnostics dashboard.
+  </Tab>
 
-You can also press **Factory calibration (all joints)** in the [diagnostics dashboard](/guides/diagnostics-dashboard).
+  <Tab title="Agent page">
+    1. On the [agent page](/guides/agent-page), open **Settings**, then **Calibration**.
+    2. Press **Factory calibration (all joints)**, then **Run**. If Teleop is running, it stops and the arms go to rest before the calibration starts.
+    3. Follow the panel at the top left until it shows **Finished**. If Teleop was running, it starts again.
 
-Axol moves each joint of both arms back and forth at slow and moderate speeds, starting at the wrists. From these sweeps it measures each joint's friction and the weight of the links it carries. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
+    See [Calibration](/guides/agent-page#calibration).
+  </Tab>
+
+  <Tab title="Terminal">
+    Stop any operation that uses Axol. If the robot [keeps Teleop ready](/guides/control-panel#keep-teleop-ready), press **Stop** on the control panel's **Teleop** operation first. Then, in a terminal on the Host Computer, run:
+
+    ```bash
+    axol tune.factory
+    ```
+  </Tab>
+</Tabs>
+
+Axol moves each joint back and forth at slow and moderate speeds, starting at the wrists. Both arms move at the same time, except for `shoulder_3`, which each arm calibrates while the other waits at rest. From these sweeps it measures each joint's friction and the weight of the links it carries. On Axol on Jelly, the run holds Jelly's wheels in place until it ends. To calibrate one arm only, see [`tune.factory`](/cli/tune-factory).
 
 The new calibration takes effect on this computer as soon as the run finishes. It is saved to `~/.almond/calibration.json`.
 
@@ -52,7 +72,7 @@ The calibration measures where each link's weight sits, but it can't measure how
     Tie each camera cable to the arm on both sides of the wrist and elbow joints. Leave a loose loop across each joint, so the cable doesn't pull when the joint turns. A cable that pulls on a joint throws off its calibration.
   </Step>
   <Step title="Calibrate">
-    Run `axol tune.factory`.
+    Run the calibration as in [Run the calibration](#run-the-calibration).
   </Step>
 </Steps>
 

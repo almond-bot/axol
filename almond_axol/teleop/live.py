@@ -50,6 +50,10 @@ class LiveSettingDef:
         unit: Display unit for ``"number"`` (``"Nm"``, ``"×"``, ``"rev/s"``…).
         source: ``"core"`` (applied through :meth:`VRTeleopCore.set_live`) or
             ``"robot"`` (applied to the robot object by :class:`LiveSettings`).
+        group: The section the control panel files it under (``"Arms"``,
+            ``"Haptics"``, ``"Box mode"``).
+        requires: Key of a boolean setting this one only matters under; the
+            control panel hides it while that setting is off.
     """
 
     key: str
@@ -62,11 +66,14 @@ class LiveSettingDef:
     step: float | None = None
     unit: str = ""
     source: Literal["core", "robot"] = "core"
+    group: str = "Arms"
+    requires: str | None = None
 
 
 LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     LiveSettingDef(
         key="box_mode",
+        group="Box mode",
         label="Box mode",
         type="boolean",
         help=(
@@ -83,6 +90,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_lead_hand",
+        group="Box mode",
+        requires="box_mode",
         label="Box lead hand",
         type="select",
         options=("right", "left"),
@@ -93,6 +102,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_grasp",
+        group="Box mode",
+        requires="box_mode",
         label="Box grasp",
         type="select",
         options=("straight", "flush"),
@@ -106,6 +117,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_flush_deg",
+        group="Box mode",
+        requires="box_mode",
         label="Angled yaw",
         type="number",
         min=0.0,
@@ -120,6 +133,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_face_left",
+        group="Box mode",
+        requires="box_mode",
         label="Left face",
         type="select",
         options=("auto", "+x", "-x"),
@@ -132,6 +147,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_face_right",
+        group="Box mode",
+        requires="box_mode",
         label="Right face",
         type="select",
         options=("auto", "+x", "-x"),
@@ -139,6 +156,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_squeeze_torque",
+        group="Box mode",
+        requires="box_mode",
         label="Squeeze cap",
         type="number",
         min=0.0,
@@ -156,6 +175,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_elbow_out",
+        group="Box mode",
+        requires="box_mode",
         label="Elbows out",
         type="number",
         min=0.0,
@@ -169,6 +190,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_squeeze_lean",
+        group="Box mode",
+        requires="box_mode",
         label="Squeeze lean",
         type="number",
         min=0.0,
@@ -186,6 +209,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_squeeze_trim",
+        group="Box mode",
+        requires="box_mode",
         label="Squeeze trim",
         type="number",
         min=0.0,
@@ -202,6 +227,8 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="box_squeeze_force",
+        group="Box mode",
+        requires="box_mode",
         label="Squeeze force",
         type="number",
         min=0.0,
@@ -239,6 +266,7 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="haptics",
+        group="Haptics",
         label="Haptics",
         type="boolean",
         help=(
@@ -248,12 +276,16 @@ LIVE_SETTINGS: tuple[LiveSettingDef, ...] = (
     ),
     LiveSettingDef(
         key="haptic_near",
+        group="Haptics",
+        requires="haptics",
         label="Body ticks",
         type="boolean",
         help="Ticks a controller, faster as its arm gets close to Axol's body.",
     ),
     LiveSettingDef(
         key="haptic_torque",
+        group="Haptics",
+        requires="haptics",
         label="Haptic push",
         type="number",
         min=0.0,

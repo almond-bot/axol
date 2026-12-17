@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  LEGACY_CATALOG,
   OPERATION_CATALOG,
+  canonicalOperation,
   catalogEntry,
   catalogMeta,
+  hasScene,
+  hasTeleopPage,
+  hostFeatures,
+  isHiddenCommand,
   launcherEntries,
   operationStatus,
   quickStartOperations,
@@ -99,5 +105,82 @@ describe("quickStartOperations", () => {
       "run-policy",
       "gravity-comp",
     ])
+  })
+})
+
+describe("Teleop", () => {
+  it("is one operation that works with or without a headset", () => {
+    const teleop = catalogEntry("teleop")
+    expect(teleop.label).toBe("Teleop")
+    expect(teleop.summary).toBe("Drive Axol from this page, or connect a VR headset.")
+    expect(teleop.needs).toEqual([])
+    expect(ids(OPERATION_CATALOG)).not.toContain("jog")
+    expect(catalogMeta("teleop")?.usesHeadset).toBe(true)
+    // No headset needed, so the tile says Ready.
+    const status = operationStatus({
+      entry: teleop,
+      hostMeta: host(["teleop"])[0],
+      available: true,
+      connected: true,
+      running: false,
+      otherRunning: false,
+      needsMount: false,
+      hasCameras: false,
+    })
+    expect(status.label).toBe("Ready")
+  })
+
+  it("keeps Teleoperation and Jog apart on a host without the Teleop page", () => {
+    expect(catalogEntry("teleop", null, false).label).toBe("Teleoperation")
+    expect(catalogEntry("jog", null, false).label).toBe("Jog")
+    expect(ids(LEGACY_CATALOG).slice(0, 5)).toEqual([
+      "teleop",
+      "gravity-comp",
+      "waypoints",
+      "jog",
+      "sensors",
+    ])
+    const entries = launcherEntries({
+      hostOperations: host(["teleop", "jog"]),
+      connected: true,
+      mantis: false,
+      teleopPage: false,
+    })
+    expect(ids(entries)).toEqual(ids(LEGACY_CATALOG))
+  })
+
+  it("never shows the old Jog as a tile of its own next to Teleop", () => {
+    const entries = launcherEntries({
+      hostOperations: host(["teleop", "jog"]),
+      connected: true,
+      mantis: false,
+    })
+    expect(ids(entries)).toEqual(ids(OPERATION_CATALOG))
+  })
+
+  it("opens Teleop for the old Jog name, only where Teleop has the page", () => {
+    expect(canonicalOperation("jog", true)).toBe("teleop")
+    expect(canonicalOperation("jog", false)).toBe("jog")
+    expect(canonicalOperation("sensors", true)).toBe("sensors")
+  })
+
+  it("reads the host's features", () => {
+    expect(hostFeatures({ features: ["teleop-page", 3, "scene"] })).toEqual([
+      "teleop-page",
+      "scene",
+    ])
+    expect(hostFeatures({})).toBeNull()
+    expect(hasTeleopPage({}, false)).toBe(true)
+    expect(hasTeleopPage({}, true)).toBe(false)
+    expect(hasTeleopPage({ features: ["teleop-page"] }, true)).toBe(true)
+    expect(hasScene({ features: ["teleop-page"] })).toBe(false)
+    expect(hasScene({ features: ["scene"] })).toBe(true)
+    expect(hasScene(null)).toBe(false)
+  })
+
+  it("hides host commands kept only as an old name", () => {
+    expect(isHiddenCommand({ id: "jog", hidden: true })).toBe(true)
+    expect(isHiddenCommand({ id: "jog", aliasOf: "teleop" })).toBe(true)
+    expect(isHiddenCommand({ id: "teleop" })).toBe(false)
   })
 })

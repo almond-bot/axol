@@ -72,6 +72,40 @@ class ContactHoldTest(unittest.TestCase):
         self.assertFalse(core._ik_paused)
         self.assertNotIn("holding position here", " ".join(announced).lower())
 
+    def test_a_released_hold_resumes_where_the_arms_are_with_no_reset(self) -> None:
+        """Go to rest on the Teleop page after a page or agent move's
+        contact ends the hold with no return to rest: the page plans that
+        move around the 3D scene."""
+        core = _core()
+        gravity_calls = 0
+        resyncs: list[None] = []
+
+        async def gravity_step() -> None:
+            nonlocal gravity_calls
+            gravity_calls += 1
+
+        async def scenario() -> str:
+            task = asyncio.create_task(
+                core._contact_hold_until_reset(
+                    gravity_step=gravity_step,
+                    reset_command_state=lambda: resyncs.append(None),
+                    get_positions=lambda: (np.zeros(8), np.zeros(8)),
+                    stopped=lambda: False,
+                    announce=lambda _m: None,
+                    on_contact=None,
+                    hold_tick=None,
+                )
+            )
+            while gravity_calls < 20:
+                await asyncio.sleep(0)
+            core.release_hold()
+            return await task
+
+        self.assertEqual(self._run(scenario()), "released")
+        self.assertEqual(len(resyncs), 1)
+        self.assertFalse(core.reset_pending)
+        self.assertFalse(core._ik_paused)
+
     def test_hold_ends_only_when_the_flow_stops(self) -> None:
         core = _core()
         stop = False

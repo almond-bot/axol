@@ -2,6 +2,16 @@ import type { RefObject } from "react"
 import { useEffect, useRef } from "react"
 import type { AxolJointState } from "./types"
 
+/** The finite numbers in a push's name-to-value map (empty if it isn't one). */
+function finiteValues(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!raw || typeof raw !== "object") return out
+  for (const [name, value] of Object.entries(raw)) {
+    if (typeof value === "number" && Number.isFinite(value)) out[name] = value
+  }
+  return out
+}
+
 /** Latest joint push plus the local time (ms, `performance.now()`) it arrived. */
 export type AxolJointSample = AxolJointState & { receivedAt: number }
 
@@ -38,6 +48,7 @@ export function useAxolJoints(
           q: v.q,
           l_grip: typeof v.l_grip === "number" ? v.l_grip : 1,
           r_grip: typeof v.r_grip === "number" ? v.r_grip : 1,
+          grip_joints: finiteValues(v.grip_joints),
           engaged: !!v.engaged,
           urdf: typeof v.urdf === "string" && v.urdf ? v.urdf : null,
           lift: typeof v.lift === "number" && Number.isFinite(v.lift) ? v.lift : null,

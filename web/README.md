@@ -1,10 +1,12 @@
 # Almond Axol Web
 
-The browser front-ends for the Almond Axol robot. This directory lives inside the main `axol` repo (it was previously the standalone `axol-vr` repo) and builds three surfaces from one app:
+The browser front-ends for the Almond Axol robot. Two apps live here:
 
-- **VR interface** (`/vr`) — WebXR teleoperation. Streams hand/elbow pose from a Meta Quest headset to the Almond Axol SDK over WebSocket. Deployed to Vercel at [axol.almond.bot](https://axol.almond.bot).
-- **Control panel** (`/control`) — browser UI for driving the robot (connect, teleop, gravity comp, collect data, run policy). Served by `axol serve`.
-- **Diagnostics dashboard** (`/diagnostics`) — live motor telemetry (position / velocity / torque charts), per-motor health tiles (with a MyActuator parameter editor), and diagnostics / calibration script runners with run history. Also served by `axol serve`.
+- **`app/`: the control panel, the Diagnostics dashboard and the VR interface**, for every Axol. Served by `axol serve` at `https://<robot>:8001/` and hosted at [axol.almond.bot](https://axol.almond.bot).
+  - **VR interface** (`/vr`): WebXR teleoperation. Streams hand/elbow pose from a Meta Quest headset to the Almond Axol SDK over WebSocket.
+  - **Control panel** (`/control`): browser UI for driving the robot (connect, teleop, gravity comp, collect data, run policy).
+  - **Diagnostics dashboard** (`/diagnostics`): live motor telemetry (position / velocity / torque charts), per-motor health tiles (with a MyActuator parameter editor), and diagnostics / calibration script runners with run history.
+- **`agent/`: the agent page**, made for Axol on Jelly v2: the full-screen Teleop view with the chat agent, the 3D scene, the lidar map and navigation. Served by `axol serve` at `https://<robot>:8001/agent/` and hosted at [agent.almond.bot](https://agent.almond.bot). See [Agent page](#agent-page).
 
 The base path `/` redirects by device: headset browsers go to `/vr`, everything else to `/control`. The control panel and diagnostics dashboard share one app shell (`app/src/components/app-shell.tsx`): a sidebar with client-side routes for `/control` (overview), `/control/operations` (the launcher) and `/control/operations/<id>` (one operation), `/control/datasets`, `/control/request-teleoperator`, `/control/devices`, `/control/settings/<tab>`, `/control/logs`, and `/diagnostics` with its `tests`, `tuning` and `history` sub-pages. The operations' names, icons and groups come from the app (`app/src/lib/operation-catalog.ts`), so the screens look the same before a host answers; the host adds which operations it can run and their per-run fields.
 
@@ -18,7 +20,15 @@ web/
 │   ├── src/routes/VrApp.tsx        # WebXR teleop interface
 │   ├── src/routes/ControlPanel.tsx # control panel UI
 │   ├── src/routes/Diagnostics.tsx  # motor diagnostics dashboard
+│   ├── public/install              # the hosted installer script (axol.almond.bot/install)
 │   └── dist/                       # build output — served by `axol serve` and Vercel
+├── agent/                      # Vite + React app — the agent page (agent.almond.bot, /agent/ on a robot)
+│   ├── src/routes/TeleopPage.tsx   # host polling, start/stop, update, power
+│   ├── src/components/teleop/      # the workspace, toolbar menus, settings, chat
+│   ├── vercel.json                 # the agent.almond.bot Vercel project
+│   └── dist/                       # build output, copied into app/dist/agent/
+├── scripts/stage-agent.mjs     # copies agent/dist into app/dist/agent/
+├── api/                        # Vercel functions (Stripe checkout), deployed with axol.almond.bot
 └── packages/
     └── axol-vr-client/         # Reusable R3F components and hooks
 ```
@@ -218,25 +228,32 @@ The control panel's operations aren't hardcoded here: `/api/commands` tells it w
 **Build**
 
 ```bash
-npm run build --workspace=packages/axol-vr-client   # client package first
-npm run build --workspace=app                        # → app/dist/
+npm run build          # api typecheck, axol-vr-client, app, agent, then stage agent/dist into app/dist/agent/
+npm run build:agent    # the agent page alone → agent/dist/
 ```
 
-The built `app/dist/` is served two ways: by Vercel (the hosted VR app) and by `axol serve` locally (which hosts both routes from the same bundle).
+The built `app/dist/` (with the agent page in `app/dist/agent/`) is what `axol serve` hosts, what the release wheel ships (`almond_axol/serve/ui`) and what `axol web.install` installs. The agent page's asset URLs are relative, so the same build works at `/agent/` on a robot and at `/` on agent.almond.bot.
+
+## Agent page
+
+`agent/` is one page, the full-screen Teleop view. `TeleopPage` polls `/api/op/status`, starts and stops Teleop, and hands the toolbar items and settings to `TeleopWorkspace`, which owns the 3D view, the driving controls and the chat. The camera video and live session settings come over the Teleop run's WebSocket (`wss://<robot>:8000/ws`); `agent/src/lib/axol-link/` holds that client.
+
+```bash
+npm run dev --workspace=agent
+```
+
+A page that `axol serve` did not serve asks for the robot computer's address. To work without a robot, run `uv run axol serve` and start a simulated Teleop through its API: `POST /api/op/start` with `{"op": "teleop", "args": {"sim": true}}`.
+
+When it opens on an idle robot, the page starts Teleop with the arm motors off (once per robot computer it connects to). The **Keep Teleop ready** setting (`system.keep_teleop_ready`: off, on; off by default) makes the installed service keep Teleop running even with no page open.
 
 ## Deployment
 
-The app is deployed on Vercel. `vercel.json` builds the client package first so it is available as a local workspace dependency:
+Two Vercel projects deploy from this directory. `npm ci` installs from the committed `package-lock.json` in both, so a new release outside a peer range (react 19.3.0 vs `@react-three/fiber`'s `<19.3`) can't break a deploy: bump dependencies deliberately and commit the lockfile. The lockfile carries every platform's optional binaries (rollup, tailwind oxide, lightningcss), so one generated on macOS installs fine on the Linux build machine.
 
-```json
-{
-  "buildCommand": "npm run build --workspace=packages/axol-vr-client && npm run build --workspace=app",
-  "outputDirectory": "app/dist",
-  "installCommand": "npm ci"
-}
-```
-
-The `installCommand` installs from the committed `package-lock.json` rather than re-resolving from the version ranges, so a new release outside a peer range (react 19.3.0 vs `@react-three/fiber`'s `<19.3`) can't break the deploy — bump dependencies deliberately and commit the lockfile. The lockfile carries every platform's optional binaries (rollup, tailwind oxide, lightningcss), so one generated on macOS installs fine on the Linux build machine.
+| Site             | Vercel root directory | Config                                                    | Output                                               |
+| ---------------- | --------------------- | --------------------------------------------------------- | ---------------------------------------------------- |
+| axol.almond.bot  | `web`                 | `web/vercel.json`: `npm run build`                        | `app/dist` (with `/agent/`) and the `api/` functions |
+| agent.almond.bot | `web/agent`           | `web/agent/vercel.json`: `npm run build:agent` from `web` | `agent/dist`                                         |
 
 ## Python SDK
 
@@ -302,10 +319,10 @@ The **control panel** joins the same `/ws` as one more **view-only** WebRTC clie
 
 The **Pilot** page (`/control/request-teleoperator`, with a card leading to it on the Overview and Teleoperation pages) pays through Stripe Checkout. The Stripe key never reaches a robot: the panel calls Vercel functions in `api/`, deployed with axol.almond.bot, from any origin (including `axol serve` on a robot).
 
-| Route                                               | What it does                                                                                                                                                                                                              |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/data-collection/price?price=teleoperator` | The teleoperator's hourly price, read from Stripe. The panel shows this amount, so the price changes in Stripe, not in code.                                                                                              |
-| `POST /api/data-collection/checkout`                | Validates the request (`app/src/lib/data-collection.ts`) and creates a Checkout Session for hours × the hourly price. The task and example ride along as session and payment metadata, with `service: "data_collection"`. |
+| Route                                               | What it does                                                                                                                                                                                                                                                                           |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/data-collection/price?price=teleoperator` | The teleoperator's hourly price, read from Stripe. The panel shows this amount, so the price changes in Stripe, not in code.                                                                                                                                                           |
+| `POST /api/data-collection/checkout`                | Validates the request (`api/_lib/data-collection.ts`, the same rules as the panel's `app/src/lib/data-collection.ts`) and creates a Checkout Session for hours × the hourly price. The task and example ride along as session and payment metadata, with `service: "data_collection"`. |
 
 A robot running a panel that still has the **Request data** page gets no price from the first route, and the second turns its request away with a message for the customer.
 

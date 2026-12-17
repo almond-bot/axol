@@ -1,0 +1,17 @@
+---
+title: "sensors"
+description: "Stream the cameras to the control panel's Sensors page."
+---
+
+Stream the cameras to the [Sensors](/guides/control-panel#sensors) page of the control panel. Nothing moves: it doesn't connect to the arms, the lift or Jelly.
+
+Start and stop it from the control panel with **Start** on the Sensors page. The panel fills in the cameras from **Settings → Cameras**. The page shows the lidar and its map without this command.
+
+Only one program can open the cameras. If the service keeps Teleop ready, stop it before you run this from a terminal: press **Stop** on **Teleop** in the control panel. See [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
+
+This command is configured through draccus (see [Command configuration](/cli/configuration)).
+
+| Flag | Description |
+|---|---|
+| `--log_level {DEBUG,INFO,WARNING,ERROR}` | Default: `INFO` |
+| `--config_path PATH` | Load a whole-config JSON/YAML file. Flags override it. |

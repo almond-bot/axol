@@ -1,6 +1,6 @@
 ---
-title: "The Robot's Settings File"
-sidebarTitle: "Settings File"
+title: "The robot's settings file"
+sidebarTitle: "Settings file"
 description: "The layout of ~/.almond/settings.json and what each section controls."
 ---
 
@@ -50,14 +50,14 @@ The `axol`, `teleop`, `kinematics`, `jelly` and `vr_server` sections have the sa
 - `jelly` is the [Jelly config](/operations/teleop-config#jelly).
 - `vr_server` is the VR server.
 
-You can set any field in these sections. The panel shows the common ones as controls and the rest under **Advanced**. Each value applies to every operation that uses it.
+You can set any field in these sections. The panel shows the common ones as controls and the rest under **General settings → Advanced**. Each value applies to every operation that uses it.
 
 | Section | Contains | Used by |
 |---|---|---|
 | `axol` | Arm stiffness (`left_stiffness`, `right_stiffness`), `has_gripper`, `gripper` (`parallel`, `parcel_v1` or `parcel_v2`), per-joint gains and masses, and gripper limits such as `left.gripper.torque_limit` (at most 5 Nm). | Every operation |
 | `teleop` | `frequency`, `position_multiplier`, `rotation_multiplier`, `hold_to_engage`, `park_to_zero`, the rest pose (`rest_pose_left`, `rest_pose_right`) and the contact thresholds. | Teleop, data collection, DAgger. Some fields also apply to run policy and replay. |
-| `kinematics` | `mount` (`classic`, `standalone`, `ox_cart` or `owl`), `robot_model`, the IK weights and `max_joint_delta`. | Teleop, data collection, DAgger |
-| `jelly` | `wheels` and `lift` (the **Jelly wheels** and **Jelly lift** switches), `max_speed` and the other drive settings. | Teleop, data collection, DAgger |
+| `kinematics` | `mount` (`classic`, `standalone`, `ox_cart` or `owl`), `robot_model`, `backend` (the **IK solver**), `use_calibration` (**Use camera calibration**, Teleop only), the IK weights and `max_joint_delta`. | Teleop, data collection, DAgger |
+| `jelly` | `design` (**Jelly type**), `wheels` and `lift` (the **Jelly wheels** and **Jelly lift** switches), `max_speed` and the other drive settings. | Teleop, data collection, DAgger |
 | `vr_server` | The VR server's `port` and other settings. | Teleop, data collection, DAgger |
 | `lerobot` | LeRobot `robot_config` fields such as `observe_torques`, `observe_cartesian`, `id` and `calibration_dir`. | Data collection, DAgger, run policy, replay |
 | `lerobot_teleop` | LeRobot `teleop_config.id` and `teleop_config.calibration_dir`. | Data collection, DAgger |
@@ -66,7 +66,9 @@ You can set any field in these sections. The panel shows the common ones as cont
 | `mantis` | `source` (`lighthouse` or `quest`), `quest_tracker_key`, and the Mantis CAN channels (`can_mantis_l` and `can_mantis_r` by default). | Mantis data collection and teleop |
 | `recording` | `format` (**Recording format**, `lerobot` or `mcap`), the MCAP settings (`mcap_topics`, `mcap_frames`, `mcap_video_codec`, `mcap_keyframe_interval` and `allow_failed_camera_calibration`), `fps`, `replay_fps`, `vcodec`, `root`, `push_to_hub`, `record_jelly` (the **Record Jelly** switch), `rerun_ip` and `rerun_port`. | Data collection, DAgger, run policy, replay |
 | `inference` | The [run policy](/operations/run-policy-config) settings, such as `device`, `server_host`, `server_port` and `episode_time_s`. | Run policy |
-| `system` | `hardware_profile` (`axol` or `mantis`, the device chosen in the panel) and `log_level`. | Every operation |
+| `system` | `hardware_profile` (`axol` or `mantis`, the device chosen in the panel), `keep_teleop_ready` (**Keep Teleop ready**: `off` or `on`) and `log_level`. | Every operation. `axol serve` reads `keep_teleop_ready` when it starts. |
+| `nav` | `map_upkeep` (**Keep maps up to date**). See [Keep the map up to date](/guides/navigation#keep-the-map-up-to-date). | The lidar map in the control panel and on the agent page, `nav.run` |
+| `agent` | `max_push_n` (**Most push by feel (N)**) and `vision_model` (**Vision model**). See [Agent](/guides/agent). | The agent |
 | `cameras` | The camera layouts set in the panel. | Teleop, data collection, DAgger, run policy |
 
 `kinematics.mount` is what Axol is mounted on when Jelly isn't attached, set by **Mount** in the panel. `kinematics.robot_model` forces a version: any `mount` value, or `mobile` for Axol on Jelly. Leave it unset to use Axol on Jelly whenever Jelly is enabled, and `mount` otherwise. See [Axol version](/guides/control-panel#axol-version).
