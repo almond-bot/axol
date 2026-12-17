@@ -10,11 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import select
 import shutil
 import struct
 import subprocess
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -101,11 +99,6 @@ def find_binary() -> str:
     )
 
 
-# Longest a message may wait for room on the socket. The core drains it every
-# tick, so this only ever runs out when the core has stopped.
-_WRITE_TIMEOUT_S = 0.25
-
-
 class RtLinkError(RuntimeError):
     """The realtime core reported a fault or went away."""
 
@@ -122,15 +115,6 @@ class RtLink:
         self._proc: subprocess.Popen[bytes] | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        # The connected socket's descriptor. Every message is written to it
-        # directly under ``_write_lock`` (see :meth:`_send`), so a thread other
-        # than the event loop's, such as Joint Tracker's, can send a target on
-        # time while the loop is busy. None until connected, and after close.
-        self._write_fd: int | None = None
-        self._write_lock = threading.Lock()
-        # Set when a write could not finish, which leaves a partial message on
-        # the socket: nothing more can be framed after it.
-        self._write_error: str | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._states: asyncio.Queue[str] = asyncio.Queue()
         self._fault: str | None = None
@@ -212,11 +196,6 @@ class RtLink:
                 if asyncio.get_running_loop().time() > deadline:
                     raise RtLinkError("timed out connecting to axol-rt") from None
                 await asyncio.sleep(0.05)
-        sock = self._writer.get_extra_info("socket")
-        if sock is not None:
-            with self._write_lock:
-                self._write_fd = sock.fileno()
-                self._write_error = None
         self._reader_task = asyncio.create_task(
             self._read_loop(), name="rt-link-reader"
         )
@@ -363,51 +342,11 @@ class RtLink:
         return self._limp
 
     def _send(self, payload: bytes, *, allow_faulted: bool = False) -> None:
-        """Frame and write one message. Safe from any thread.
-
-        Messages go straight to the socket under ``_write_lock``, never into
-        the asyncio transport's buffer, so a writer on another thread can't
-        interleave with a buffered write and each message stays whole. A
-        message the socket can't take at once waits for room, up to
-        ``_WRITE_TIMEOUT_S``: the core reads continuously, so a full socket
-        means it has stopped, and the link is then broken.
-        """
         if self._fault is not None and not allow_faulted:
             raise RtLinkError(f"axol-rt: {self._fault}")
         if self._writer is None or self._writer.is_closing():
             raise RtLinkError("axol-rt link is not connected")
-        frame = struct.pack("<I", len(payload)) + payload
-        with self._write_lock:
-            if self._write_error is not None:
-                raise RtLinkError(f"axol-rt link is broken: {self._write_error}")
-            fd = self._write_fd
-            if fd is None:
-                # Not connected through connect() (a test's stand-in writer).
-                self._writer.write(frame)
-                return
-            self._write_all(fd, frame)
-
-    def _write_all(self, fd: int, frame: bytes) -> None:
-        """Write all of ``frame`` to ``fd``; the caller holds ``_write_lock``."""
-        view = memoryview(frame)
-        deadline = time.monotonic() + _WRITE_TIMEOUT_S
-        while view:
-            try:
-                view = view[os.write(fd, view) :]
-                continue
-            except (BlockingIOError, InterruptedError):
-                pass
-            except OSError as exc:
-                self._write_error = str(exc) or type(exc).__name__
-                raise RtLinkError(f"axol-rt link write failed: {exc}") from exc
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                self._write_error = "the core stopped reading"
-                raise RtLinkError(
-                    "axol-rt stopped reading: a message could not be sent in "
-                    f"{_WRITE_TIMEOUT_S:g} s"
-                )
-            select.select([], [fd], [], remaining)
+        self._writer.write(struct.pack("<I", len(payload)) + payload)
 
     async def _await_state(
         self, expected: str, timeout: float, *, tolerate_fault: bool = False
@@ -506,8 +445,7 @@ class RtLink:
         friction/inertia terms, 0 is passthrough (gravity comp). tau_cap is
         a per-command spring-torque cap in Nm that tightens the joint's
         configured cap for this command; 0 leaves the configured cap alone.
-        Sync and safe from any thread: the message is written to the
-        socket at once (see :meth:`_send`)."""
+        Sync — safe to call from the event loop; the write is buffered."""
         payload = struct.pack("<cBI", b"T", side, seq & 0xFFFFFFFF) + b"".join(
             _TARGET_SLOT_FMT.pack(*cmd) for cmd in cmds
         )
@@ -560,8 +498,6 @@ class RtLink:
                 pass
             except BaseException:  # noqa: BLE001 - process teardown is mandatory
                 _logger.exception("axol-rt: reader failed during link teardown")
-        with self._write_lock:  # no thread writes to a descriptor being closed
-            self._write_fd = None
         if self._writer is not None:
             try:
                 self._writer.close()

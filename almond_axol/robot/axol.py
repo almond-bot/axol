@@ -18,10 +18,8 @@ import asyncio
 import json
 import logging
 import math
-import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from typing import Any
 
 import can
 import numpy as np
@@ -1197,10 +1195,6 @@ class AxolArm:
         # sending on the CAN bus — the Rust core owns the wire and computes
         # the velocity/friction/inertia/damping terms itself each tick from
         # its own tracker and feedback states.
-        # Joint Tracker sends from a thread of its own (see
-        # _send_motion_target_now), so composing a target, which updates the
-        # send state below, and handing it to the sink happen under this lock.
-        self._send_lock = threading.Lock()
         self._command_sink: (
             Callable[
                 [list[tuple[float, ...]]],
@@ -2319,9 +2313,6 @@ class AxolArm:
             self._send_motion_target,
             label="left" if self._is_left else "right",
             batch_size=self._arm_config.joint_tracker_batch_size,
-            # With the realtime core, the shaper's thread sends each point
-            # itself, on time, however busy the event loop is.
-            send_now=self._send_motion_target_now,
         )
 
     def open_joint_tracker(self) -> JointTrackerShaper | None:
@@ -2439,53 +2430,11 @@ class AxolArm:
         """Convert, clip, feed forward and send one target.
 
         ``motion_control`` calls this directly when Joint Tracker is off. With
-        Joint Tracker on, the tracker calls it with each compensated target
-        whenever :meth:`_send_motion_target_now` can't send it.
+        Joint Tracker on, the tracker calls it with each compensated target.
 
         Args:
             q: Shape (8,) target in the frame and units ``motion_control`` takes.
                Not modified.
-        """
-        with self._send_lock:
-            actions = self._compose_motion_target(q)
-        if actions:
-            await _await_all_hardware_actions(*actions)
-
-    def _send_motion_target_now(self, q: np.ndarray) -> bool:
-        """Send one target from any thread, if the realtime core takes it.
-
-        In realtime-core mode the target goes out at once, without the event
-        loop: Joint Tracker's own thread sends this way, on its schedule,
-        while the loop is busy. Without the core, sending awaits the motors on
-        the loop, so nothing is sent.
-
-        Args:
-            q: Shape (8,) target in the frame and units ``motion_control`` takes.
-               Not modified.
-
-        Returns:
-            True when the target was sent; False when it must go through
-            :meth:`_send_motion_target` on the event loop.
-        """
-        with self._send_lock:
-            if self._command_sink is None:
-                return False
-            self._compose_motion_target(q)
-        return True
-
-    def _compose_motion_target(self, q: np.ndarray) -> list[Any] | None:
-        """Convert, clip and feed forward one target, and send it to the core.
-
-        Synchronous: in realtime-core mode the target goes to the command sink
-        here and None is returned. Otherwise the motor commands are returned
-        for the caller to await. The caller holds ``_send_lock``.
-
-        Args:
-            q: Shape (8,) target in the frame and units ``motion_control`` takes.
-               Not modified.
-
-        Returns:
-            The motor commands to await, or None when the core took the target.
         """
         q = q.copy()
         gripper_i = self._gripper_i
@@ -2649,7 +2598,7 @@ class AxolArm:
                 sink_cmds.append((0.0,) * RT_TARGET_FIELDS)
             self._command_sink(sink_cmds)
             self._last_sent_arm = clipped[: len(ARM_JOINTS)].astype(np.float64)
-            return None
+            return
 
         arm_cmds: list[tuple[float, float, float, float, float]] = []
         extra = self._extra_torque()
@@ -2736,7 +2685,7 @@ class AxolArm:
                     self._arm_config.gripper.torque_limit,
                 )
             )
-        return tasks
+        await _await_all_hardware_actions(*tasks)
 
     async def gravity_compensate(
         self,
@@ -2850,13 +2799,12 @@ class AxolArm:
                 if gripper_cmd is not None
                 else (0.0,) * RT_TARGET_FIELDS
             )
-            with self._send_lock:  # in order with Joint Tracker's thread
-                self._command_sink(sink_cmds)
-                # The core now holds this snapshot, not a teleop command: the
-                # next motion_control starts the sent-command history afresh.
-                self._last_sent_arm = None
-                self._last_unbacked_arm = None
-                self._release_offset = None
+            self._command_sink(sink_cmds)
+            # The core now holds this snapshot, not a teleop command: the
+            # next motion_control starts the sent-command history afresh.
+            self._last_sent_arm = None
+            self._last_unbacked_arm = None
+            self._release_offset = None
             return
 
         tasks = [
