@@ -170,6 +170,9 @@ class NavConfig:
     # view, and what was hidden can show a way (see NavSession._start_look).
     look_around: bool = True
     look_after: float = 3.0
+    # With no way to the goal, drive to the spot nearest what blocks the
+    # way to look from there, once per spot (see NavSession._plan_approach).
+    approach: bool = True
     # How far it turns (rad), how fast (rad/s), and the most it takes (s).
     look_turn: float = 2.0 * math.pi
     look_speed: float = 0.4
@@ -327,6 +330,35 @@ def travel_time(
     return length / speed + turn / max(drive.max_turn, 1e-6)
 
 
+# Driving this far (m) from where it first stopped counts as headway: a stop
+# zone that flickers clear while the base creeps does not restart the wait.
+STUCK_HEADWAY_M = 0.3
+
+
+def _gap_ahead(
+    level_base: np.ndarray, heading: float, safety: SafetyConfig, depth: float = 0.8
+) -> float | None:
+    """The free width (m) across ``heading`` (rad, base frame) the scan shows
+    ahead of the base, up to ``depth`` past its front, or None when one side
+    shows nothing in that window."""
+    if level_base is None or not len(level_base):
+        return None
+    z = level_base[:, 2]
+    pts = level_base[(z >= safety.band_low) & (z <= safety.band_high), :2]
+    if not len(pts):
+        return None
+    ux, uy = math.cos(heading), math.sin(heading)
+    along = pts[:, 0] * ux + pts[:, 1] * uy
+    across = -pts[:, 0] * uy + pts[:, 1] * ux
+    front = abs(safety.half_length * ux) + abs(safety.half_width * uy)
+    window = (along > -front) & (along < front + depth)
+    left = across[window & (across > 0)]
+    right = -across[window & (across < 0)]
+    if not len(left) or not len(right):
+        return None
+    return float(left.min() + right.min())
+
+
 def _blocker(
     pose: Pose2D,
     points_base: np.ndarray,
@@ -420,6 +452,15 @@ class NavSession:
         # for this goal.
         self._look: _Look | None = None
         self._looked = False
+        # With no way to the goal, the spot it drives to for a closer look at
+        # what blocks it (see _plan), and the spots it already looked from.
+        self._probe: tuple[float, float] | None = None
+        self._probed: list[tuple[float, float]] = []
+        # Where it first stopped since it last made headway, and when: a
+        # way that stays blocked counts from then, however often the stop
+        # zone flickers clear (see follow).
+        self._stuck_since: float | None = None
+        self._stuck_at: tuple[float, float] | None = None
         # Why the last plan failed: (start, goal, NoPath text).
         self._no_path: tuple[tuple[float, float], tuple[float, float], str] | None = (
             None
@@ -705,6 +746,10 @@ class NavSession:
         self._goal = goal
         self._look = None
         self._looked = False
+        self._probe = None
+        self._probed = []
+        self._stuck_since = None
+        self._stuck_at = None
         self._follower = None
         self._blocked_since = None
         self._blocked_at = None
@@ -745,9 +790,12 @@ class NavSession:
     def _plan(self, pose: Pose2D) -> bool:
         assert self._goal is not None
         start, end = (pose.x, pose.y), (self._goal.pose.x, self._goal.pose.y)
+        self._probe = None
         try:
             path = self.planner.plan(start, end)
         except NoPath as exc:
+            if self._plan_approach(start, end):
+                return True
             path = self._plan_through_remembered(start, end)
             if path is None:
                 self.path = []
@@ -765,6 +813,48 @@ class NavSession:
             tight=self.planner.tight_spans(path),
         )
         self.message = f"Going to {self._goal.name} ({path_length(path):.1f} m)."
+        return True
+
+    def _plan_approach(
+        self, start: tuple[float, float], end: tuple[float, float]
+    ) -> bool:
+        """With no way to the goal, drive closer to what blocks the way.
+
+        The way that crosses the fewest blocked cells (see
+        :meth:`.planner.Planner.approach`) starts on open floor. The robot
+        drives that open part, up to the last spot it may stand before the
+        first blocked cell, and plans again from there: from closer, the
+        lidar sees past what blocked its view, a mapped thing that is gone
+        clears and a remembered one it sees through drops. Each spot is
+        driven to once per goal, so it doesn't go back and forth.
+        """
+        assert self._goal is not None
+        if not self.config.approach:
+            return False
+        found = self.planner.approach(start, end)
+        if found is None:
+            return False
+        path, why = found
+        stop = path[-1]
+        reach = self.config.planner.start_escape
+        if any(math.dist(stop, p) < reach for p in self._probed):
+            return False
+        self._probe = (float(stop[0]), float(stop[1]))
+        # A new spot to look from is headway of its own.
+        self._stuck_since = None
+        self._stuck_at = None
+        self.path = path
+        self._remaining = path_length(path)
+        self._follower = PathFollower(
+            path, None, self.config.drive, tight=self.planner.tight_spans(path)
+        )
+        detail = self._describe(why) if why else None
+        where = f" near ({stop[0]:.1f}, {stop[1]:.1f})"
+        self.message = (
+            f"No clear way to {self._goal.name} yet. Going closer to look at "
+            f"what blocks it{where}." + (f" {detail}" if detail else "")
+        )
+        _logger.info("nav: %s", self.message)
         return True
 
     def _plan_through_remembered(
@@ -1299,8 +1389,12 @@ class NavSession:
                 self._set_command(0.0, 0.0, 0.0, now)
                 if self._blocked_since is None:
                     self._blocked_since = now
+                if self._stuck_since is None:
+                    self._stuck_since = now
+                    self._stuck_at = (pose.x, pose.y)
                 self.state = BLOCKED
                 waited = now - self._blocked_since
+                stuck = now - self._stuck_since
                 self._waited = waited
                 self._blocked_at = _blocker(
                     pose, level_base, points_map, known, self._unseen_last, safety
@@ -1310,13 +1404,10 @@ class NavSession:
                     pose, level_base, level, now, "Still blocked."
                 ):
                     return None
-                if waited > self.config.give_up_after:
+                if stuck > self.config.give_up_after:
                     self.state = FAILED
-                    at = self._blocked_at
-                    where = "" if at is None else f" at ({at[0]:.1f}, {at[1]:.1f})"
-                    self.message = (
-                        f"Gave up on {self._goal.name}: the way stayed blocked{where}."
-                    )
+                    self.message = self._gave_up(pose, level_base)
+                    _logger.info("nav: %s", self.message)
                     self._fail()
                 elif (
                     waited > self.config.replan_after
@@ -1331,9 +1422,28 @@ class NavSession:
                 self._waited = None
                 self.state = DRIVING
                 self.message = f"Going to {self._goal.name}."
+            if (
+                self._stuck_at is not None
+                and math.dist(self._stuck_at, (pose.x, pose.y)) > STUCK_HEADWAY_M
+            ):
+                self._stuck_since = None
+                self._stuck_at = None
             limit = self.config.drive.max_speed * (0.5 if verdict.slow else 1.0)
             cmd = self._follower.command(pose, speed_limit=limit)
             self._remaining = cmd.remaining
+            if cmd.arrived and self._probe is not None:
+                # At the spot to look from: plan again with what it sees
+                # now. It may turn to look all around once more here.
+                self._set_command(0.0, 0.0, 0.0, now)
+                self._probed.append(self._probe)
+                self._probe = None
+                self._follower = None
+                self._looked = False
+                self._stuck_since = None
+                self._stuck_at = None
+                self.path = []
+                self.message = f"Looking for a way to {self._goal.name} from here."
+                return None
             if cmd.arrived:
                 self._set_command(0.0, 0.0, 0.0, now)
                 name = self._goal.name
@@ -1347,6 +1457,39 @@ class NavSession:
                 return cmd
             self._set_command(cmd.vx, cmd.vy, cmd.wz, now)
             return cmd
+
+    def _gave_up(self, pose: Pose2D, level_base: np.ndarray) -> str:
+        """Why it gave up on a way that stayed blocked: what blocks every
+        way there when the plan finds none, else what stopped it and how
+        wide the gap there is next to what the base needs."""
+        assert self._goal is not None
+        name = self._goal.name
+        start, end = (pose.x, pose.y), (self._goal.pose.x, self._goal.pose.y)
+        try:
+            self.planner.plan(start, end)
+        except NoPath as exc:
+            return f"Gave up on {name}: {self._explain(start, end, str(exc))}"
+        at = self._blocked_at
+        where = "" if at is None else f" at ({at[0]:.1f}, {at[1]:.1f})"
+        text = f"Gave up on {name}: the way stayed blocked{where}."
+        gap = _gap_ahead(level_base, self._cmd_heading(), self.config.safety)
+        if gap is not None:
+            cfg = self.config.safety
+            text += (
+                f" The gap the lidar sees there is {gap:.2f} m. The base is "
+                f"{2 * cfg.half_width:.2f} m wide and keeps {cfg.stop_margin:.2f} m "
+                "on each side from things it hasn't passed before."
+            )
+        return text
+
+    def _cmd_heading(self) -> float:
+        """The direction (rad, base frame) the path leads from here."""
+        if self._follower is None or self.fix is None:
+            return 0.0
+        preview = self._follower.command(self.fix.pose2d)
+        if math.hypot(preview.vx, preview.vy) < 1e-6:
+            return 0.0
+        return math.atan2(preview.vy, preview.vx)
 
     # -- looking all around ------------------------------------------------
 
@@ -1592,7 +1735,8 @@ class NavSession:
             and self.planner.path_blocked(self.path, (pose.x, pose.y))
         ):
             if self._plan(pose):
-                self.message = f"Found a way around. Going to {self._goal.name}."
+                if self._probe is None:
+                    self.message = f"Found a way around. Going to {self._goal.name}."
             else:
                 self._set_command(0.0, 0.0, 0.0, now)
 
@@ -1696,7 +1840,8 @@ class NavSession:
         if self._plan(pose) and not self.planner.path_blocked(
             self.path, (pose.x, pose.y)
         ):
-            self.message = f"Found a way around. Going to {self._goal.name}."
+            if self._probe is None:
+                self.message = f"Found a way around. Going to {self._goal.name}."
         else:
             # No way around yet: keep waiting on the current route.
             self.message = waiting

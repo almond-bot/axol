@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 import tempfile
 import threading
 import time
@@ -1578,7 +1579,7 @@ class LookAroundTest(_TempHome):
 
     def test_without_looking_it_says_what_blocks_the_way(self) -> None:
         _, final, messages = self._go(
-            office_world(), NavConfig(look_around=False), steps=5
+            office_world(), NavConfig(look_around=False, approach=False), steps=5
         )
         self.assertEqual(final.state, "failed")
         # The box in the doorway, which the lidar can't see from here.
@@ -1601,9 +1602,10 @@ class LookAroundTest(_TempHome):
         self.assertTrue(session._looked)
         # Now it sees the box, so it doesn't call it gone.
         self.assertNotIn("doesn't see now", final.message)
-        # It turned on the spot and stayed there.
+        # It looked from where it stood and from closer, on its own side.
         pose = session.fix.pose2d
-        self.assertLess(math.hypot(pose.x - self.HERE.x, pose.y - self.HERE.y), 0.05)
+        self.assertLess(math.hypot(pose.x - self.HERE.x, pose.y - self.HERE.y), 1.2)
+        self.assertLess(pose.x, 5.0 - session.config.safety.half_length)
 
     def test_doesnt_turn_where_the_corners_would_hit_something(self) -> None:
         # 0.3 m from the inner wall, facing along it: the corners reach it.
@@ -1644,9 +1646,13 @@ class BlockedLookAroundTest(_TempHome):
         )
         self.assertEqual(final.state, "failed")
         looks = [m for m in messages if "Turning in place to look all around" in m]
-        self.assertTrue(looks)
+        closer = [m for m in messages if "Going closer to look" in m]
+        # It looks around, or drives closer to look (where it may have no
+        # room to turn), before it gives up.
+        self.assertTrue(looks or closer)
         self.assertTrue(
-            any(m.startswith("Still blocked.") for m in looks)
+            closer
+            or any(m.startswith("Still blocked.") for m in looks)
             or any(m.startswith("No way to the goal found yet.") for m in looks)
         )
         # The look happened once: one run of look messages.
@@ -1657,6 +1663,171 @@ class BlockedLookAroundTest(_TempHome):
         )
         self.assertEqual(runs, 1)
         self.assertEqual(footprint_hits(world, base.pose, SafetyConfig()), 0)
+
+
+class ApproachBlockerTest(_TempHome):
+    """No way to the goal, and the robot can't see why from where it is.
+
+    The saved map has a box in the doorway that is gone, and a crate nobody
+    mapped stands between the robot and the doorway, hiding it from the
+    lidar. As on the Thor (the aisle to the printers, Dec 17), the robot
+    must drive closer to look rather than give up or wait where it is.
+    """
+
+    GOAL = Pose2D(7.0, 3.5, 0.0)
+
+    def _world(self):  # noqa: ANN202
+        world = office_world()
+        # Tall enough that the lidar, 0.9 m up, can't see over it.
+        world.add_box(3.0, 3.5, 0.4, 1.2, 2.0)
+        return world
+
+    def test_drives_closer_to_look_then_through_the_doorway(self) -> None:
+        world = self._world()
+        session, _ = _truth_session(nav_map=_stale_box_map())
+        lidar = SimLidar(world, MOUNT, points_per_frame=15000, seed=47)
+        base = SimBase(START)
+        session.goto([self.GOAL])
+        messages: list[str] = []
+        hits: list[int] = []
+
+        def watch(k: int, s: NavSession) -> None:
+            messages.append(s.status().message)
+            hits.append(footprint_hits(world, base.pose, s.config.safety))
+
+        final = _truth_run(session, base, lidar, 900, on_step=watch)
+        self.assertEqual(final.state, ARRIVED, final.message)
+        self.assertTrue(
+            any("Going closer to look at what blocks it" in m for m in messages)
+        )
+        self.assertEqual(max(hits), 0)
+        # The saved map keeps the box: only planning went through it.
+        r, c = session.planner.cell(5.0, 3.5)
+        self.assertTrue(session.planner.occupied[r, c])
+
+    def test_a_box_still_there_fails_once_it_has_looked_from_closer(self) -> None:
+        world = self._world()
+        world.add_box(5.0, 3.5, 0.4, 0.6, 0.9)
+        session, _ = _truth_session(nav_map=_stale_box_map())
+        lidar = SimLidar(world, MOUNT, points_per_frame=15000, seed=48)
+        base = SimBase(START)
+        session.goto([self.GOAL])
+        messages: list[str] = []
+        final = _truth_run(
+            session,
+            base,
+            lidar,
+            900,
+            on_step=lambda k, s: messages.append(s.status().message),
+        )
+        self.assertEqual(final.state, "failed")
+        self.assertTrue(any("Going closer to look" in m for m in messages))
+        # It went to look once, not back and forth.
+        runs = sum(
+            1
+            for a, b in zip([""] + messages, messages, strict=False)
+            if "Going closer to look" in b and "Going closer to look" not in a
+        )
+        self.assertEqual(runs, 1)
+        # It looked from near the doorway, not from where it started.
+        pose = session.fix.pose2d
+        self.assertGreater(pose.x, 3.5)
+        self.assertIn("Can't reach the goal", final.message)
+
+
+class RealAisleTest(unittest.TestCase):
+    """The Thor's aisle to the printers on Dec 17 (``nav_almond_aisle.npz``):
+    the saved map then, the boxes it remembered and the way the operator
+    drove by hand. Every way through was blocked on the map or by
+    remembered boxes, though the operator drove through."""
+
+    def _planner(self, layer: bool = True) -> tuple[Planner, dict]:
+        data = np.load(Path(__file__).parent / "fixtures" / "nav_almond_aisle.npz")
+        grid = OccupancyGrid(
+            data["grid"],
+            float(data["resolution"]),
+            float(data["origin"][0]),
+            float(data["origin"][1]),
+        )
+        planner = Planner(grid, PlannerConfig())
+        if layer:
+            obs = data["obstacles"].astype(np.float64)
+            mask = np.zeros(planner.layer_shape, bool)
+            r = np.floor((obs[:, 1] - planner.origin[1]) / planner.layer_res).astype(
+                int
+            )
+            c = np.floor((obs[:, 0] - planner.origin[0]) / planner.layer_res).astype(
+                int
+            )
+            mask[r, c] = True
+            planner.set_layer(mask)
+        return planner, dict(data)
+
+    def test_the_box_aisle_the_operator_drove_keeps_the_margins(self) -> None:
+        planner, data = self._planner()
+        trail = data["trail"].astype(np.float64)
+        aisle = trail[20:64]  # x -1.5 to -6.0 along the boxes
+        r, c = planner.cell(aisle[:, 0], aisle[:, 1])
+        # The operator's way past the boxes: legal for the planner.
+        self.assertTrue(planner.traversable[r, c].all())
+        self.assertGreaterEqual(
+            planner.wall_distance[r, c].min(), planner.config.tight_radius
+        )
+        self.assertGreaterEqual(
+            planner.layer_distance[r, c].min(), planner.config.layer_tight_radius
+        )
+
+    def test_with_no_way_it_drives_through_the_aisle_to_look(self) -> None:
+        planner, data = self._planner()
+        trail = data["trail"].astype(np.float64)
+        start = tuple(trail[20])
+        goal = tuple(data["goal"][:2])
+        with self.assertRaises(NoPath):
+            planner.plan(start, goal)
+        found = planner.approach(start, goal)
+        self.assertIsNotNone(found)
+        path, why = found
+        # Through the box aisle to the far end, where the ways north start.
+        self.assertLess(path[-1][0], -6.0)
+        self.assertGreater(path_length(path), 4.0)
+        self.assertTrue(why)
+        # Without the remembered boxes there is a way.
+        free, _ = self._planner(layer=False)
+        self.assertTrue(free.plan(start, goal))
+
+
+class StuckTimeTest(_TempHome):
+    """A stop zone that flickers clear while the base creeps doesn't restart
+    the time it has been stuck."""
+
+    def test_gives_up_on_time_however_often_the_stop_flickers(self) -> None:
+        session, _ = _truth_session(
+            NavConfig(give_up_after=5.0, look_around=False, remember_obstacles=False)
+        )
+        world = office_world()
+        world.add_box(5.0, 3.5, 0.5, 1.4, 1.0)  # a cart across the doorway
+        lidar = SimLidar(world, MOUNT, points_per_frame=8000, seed=49)
+        # Stopped 0.15 m short of the cart; held there (no headway).
+        here = Pose2D(4.35, 3.5, 0.0)
+        session.goto([Pose2D(7.0, 3.5, 0.0)])
+        t = 0.0
+        states: list[str] = []
+        for k in range(200):
+            fix = _truth_fix(lidar, here, t)
+            if k % 3 == 2:
+                # Every third scan shows nothing near, as a noisy point at the
+                # edge of the stop zone would.
+                pts = fix.odometry.points
+                fix.odometry.points = pts[np.hypot(pts[:, 0], pts[:, 1]) > 3.0]
+            session.follow(fix, now=t)
+            states.append(session.status().state)
+            t += 0.1
+            if session.status().state == "failed":
+                break
+        self.assertIn(BLOCKED, states)
+        self.assertEqual(session.status().state, "failed")
+        self.assertLess(t, 7.0)
+        self.assertIn("Gave up on", session.status().message)
 
 
 class _FindLocalizer:
@@ -2367,17 +2538,18 @@ class SessionTest(_TempHome):
         def watch(k: int, s: NavSession) -> None:
             if k == 0:
                 s.goto([goal])
-            closest[0] = min(closest[0], 4.6 - base.pose.x)
+            closest[0] = min(closest[0], clearance(world, base.pose, s.config.safety))
 
         st = _run(session, base, lidar, 250, on_step=watch)
-        # It waits in front of the crate, as for anything else in its way,
-        # instead of giving up because the remembered crate blocks the plan.
-        # (Or it is turning on the spot to look all around, once.)
+        # It drives up to look and waits by the crate, as for anything else
+        # in its way, instead of giving up because the remembered crate
+        # blocks the plan. (Or it is turning on the spot to look, once.)
         self.assertIn(st.state, (BLOCKED, "driving"), st.message)
         self.assertNotIn("Can't reach", st.message)
-        # The crate's face is at x=4.6. The full stop zone (base half-length
-        # plus the 0.2 m margin) applies, not the remembered margin.
-        self.assertGreater(closest[0], session.config.safety.half_length + 0.1)
+        # It never comes closer than the remembered margin to anything.
+        self.assertGreaterEqual(
+            closest[0], session.config.safety.remembered_margin - 0.01
+        )
 
     def test_routes_around_a_new_obstacle_and_forgets_it_once_gone(self) -> None:
         m = office_map()

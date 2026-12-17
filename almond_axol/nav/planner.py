@@ -675,6 +675,65 @@ class Planner:
                     out.append(b)
         return out
 
+    def approach(
+        self, start: tuple[float, float], goal: tuple[float, float]
+    ) -> tuple[list[tuple[float, float]], list[Blocker]] | None:
+        """Where to drive to look at what blocks the way, when :meth:`plan`
+        finds no path: the drivable start of the path :meth:`blockers`
+        takes (the one that crosses the fewest cells a path may not use),
+        up to the last cell it may use before the first it may not, and
+        what blocks it there. None when that start is shorter than
+        ``start_escape`` (the robot already stands at it), when a path
+        exists, or when the start or goal is off the map.
+
+        Seen from closer, a mapped thing that is gone clears
+        (:class:`~.stale.StaleCells`) and a remembered one the lidar sees
+        through drops, so the plan after it can go on.
+        """
+        sr, sc = (int(v) for v in self.cell(*start))
+        gr, gc = (int(v) for v in self.cell(*goal))
+        if not (self._in(sr, sc) and self._in(gr, gc)):
+            return None
+        try:
+            self.plan(start, goal)
+            return None
+        except NoPath:
+            pass
+        ok = self.drivable_from(start)
+        H, W = self.shape
+        idx = np.arange(H * W).reshape(H, W)
+        cost = np.where(ok, self._node_cost(), 1000.0 / self.res)
+        cost = np.where(self._blocked(), 20_000.0 / self.res, cost)
+        _, pred = dijkstra(
+            self._graph(np.ones(self.shape, bool), cost),
+            indices=idx[sr, sc],
+            return_predecessors=True,
+        )
+        cells = _trace(pred, idx[gr, gc], idx[sr, sc], W)
+        if not cells:
+            return None
+        first = next((i for i, (r, c) in enumerate(cells) if not ok[r, c]), None)
+        if first is None:
+            return None
+        lead = cells[:first]
+        if not lead:
+            return None
+        # Stop where the base can stand: drivable, and not a cell only the
+        # start's escape lets it use, so the stop holds when it plans again.
+        while len(lead) > 1 and not self.traversable[lead[-1]]:
+            lead.pop()
+        end_r, end_c = lead[-1]
+        if math.hypot(end_r - sr, end_c - sc) * self.res < self.config.start_escape:
+            return None
+        strict = ok & (
+            self.distance > self.config.robot_radius + 0.5 * self.config.clearance
+        )
+        path = self._shortcut(lead, ok, strict)
+        pts = [tuple(map(float, self.world(r, c))) for r, c in path]
+        pts[0] = (float(start[0]), float(start[1]))
+        r, c = cells[first]
+        return pts, self._why(r, c, (sr, sc))
+
     def _near(
         self, mask: np.ndarray, r: int, c: int, reach: float
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
