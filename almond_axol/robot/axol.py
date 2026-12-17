@@ -2312,7 +2312,6 @@ class AxolArm:
             1.0 / self._arm_config.joint_tracker_hz,
             self._send_motion_target,
             label="left" if self._is_left else "right",
-            batch_size=self._arm_config.joint_tracker_batch_size,
         )
 
     def open_joint_tracker(self) -> JointTrackerShaper | None:
@@ -2368,9 +2367,9 @@ class AxolArm:
 
         With Joint Tracker on (``ArmConfig.joint_tracker_model_dir``), the
         target is queued and this call returns before anything is sent. A
-        worker then sends compensated targets, whatever the call rate: as fast as
-        Joint Tracker solves them, or, with ``ArmConfig.joint_tracker_batch_size``
-        above 1, in batches ``1 / joint_tracker_hz`` seconds apart.
+        worker then sends one compensated target every ``1 / joint_tracker_hz``
+        seconds, whatever the call rate: the newest target, or the last one
+        again when none arrived.
 
         Args:
             q: Shape (8,) array of desired positions in Joint enum order.

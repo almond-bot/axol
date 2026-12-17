@@ -800,10 +800,6 @@ class ArmConfig:
     # samples though samples can come in at any rate. Higher (a smaller time step)
     # will result in faster computation time for Joint Tracker.
     joint_tracker_hz: float = 30.0
-    # Commands Joint Tracker solves and sends together. `1` solves one command at a
-    # time. A larger batch solves less often, but waits for each batch to fill. Set
-    # it at startup. It cannot be larger than the model allows.
-    joint_tracker_batch_size: int = 1
 
     def __post_init__(self) -> None:
         if (
@@ -818,16 +814,6 @@ class ArmConfig:
             raise ValueError(
                 "joint_tracker_hz must be a finite number above zero, got "
                 f"{self.joint_tracker_hz:g}. This sets the control rate in Hz."
-            )
-        if (
-            isinstance(self.joint_tracker_batch_size, bool)
-            or not isinstance(self.joint_tracker_batch_size, int)
-            or self.joint_tracker_batch_size < 1
-        ):
-            raise ValueError(
-                "joint_tracker_batch_size must be a whole number of 1 or more, got "
-                f"{self.joint_tracker_batch_size!r}. Use 1 to send one command at a "
-                "time."
             )
 
     def mirror_to_right(self) -> "ArmConfig":
