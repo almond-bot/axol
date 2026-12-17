@@ -1838,6 +1838,12 @@ def _worker_main(
     conn: Any, urdf: str | None, options: dict[str, Any], lods: tuple[int, ...]
 ) -> None:
     """Subprocess entry: run the engine until told to stop or the pipe closes."""
+    # A spawned process has no logging set up: its lines would go nowhere.
+    options = dict(options)
+    logging.basicConfig(
+        level=int(options.pop("log_level", logging.INFO)),
+        format="%(levelname)s:%(name)s:%(message)s",
+    )
     threads = max(1, int(options.get("threads", 1)))
     with contextlib.suppress(Exception):
         import ctypes  # noqa: PLC0415
@@ -2035,9 +2041,11 @@ class SceneWorkerHandle:
             return
         ctx = mp.get_context("spawn")
         parent, child = ctx.Pipe(duplex=True)
+        # The process logs as this one does: a spawned one starts with none.
+        level = logging.getLogger().getEffectiveLevel()
         self._proc = ctx.Process(
             target=_worker_main,
-            args=(child, self.urdf, self.options, self.lods),
+            args=(child, self.urdf, {**self.options, "log_level": level}, self.lods),
             name=WORKER_NAME,
             daemon=True,
         )
