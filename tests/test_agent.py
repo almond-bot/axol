@@ -746,6 +746,7 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
         "move_gripper_to", "move_joints", "set_gripper", "push", "pull", "twist",
         "slide", "insert", "set_down", "weigh", "take_hold",
         "hold_with_both", "move_both", "let_go_with_both", "take_from_shelf",
+        "find_color", "read_text", "detect",
         "set_lift",
         "go_to_rest", "save_pose", "go_to_pose", "navigate", "move_base",
         "face_point", "see_map", "watch_operator",

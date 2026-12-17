@@ -47,7 +47,16 @@ from pathlib import Path
 from typing import Any
 
 from ..utils.paths import almond_path
-from . import both_arms, contact_tools, flow, servoing, shelf, sight, station_tools
+from . import (
+    both_arms,
+    contact_tools,
+    flow,
+    servoing,
+    shelf,
+    sight,
+    station_tools,
+    vision_tools,
+)
 from . import routine as routines
 from .memory import AgentMemory, MemoryProblem
 from .openai_client import OpenAIAgentClient, OpenAIOptions
@@ -462,6 +471,7 @@ SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
     contact_tools.PROMPT
     + both_arms.PROMPT
     + shelf.PROMPT
+    + vision_tools.PROMPT
     + "- Every wrist image has guides.",
     1,
 )
@@ -825,6 +835,7 @@ def tool_label(name: str, args: dict[str, Any]) -> str:
         contact_tools.label(name, args)
         or both_arms.label(name, args)
         or shelf.label(name, args)
+        or vision_tools.label(name, args)
         or _memory_label(name, args)
     )
     if line is not None:
@@ -4315,6 +4326,7 @@ def server_tools(chat: AgentChat) -> list[Any]:
         *contact_tools.chat_tools(chat, tool, schema, gripped),
         *both_arms.chat_tools(chat, tool, schema),
         *shelf.chat_tools(chat, tool, schema),
+        *vision_tools.chat_tools(chat, tool, schema),
         set_lift,
         go_to_rest,
         save_pose,
