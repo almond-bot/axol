@@ -46,69 +46,14 @@ const fake = vi.hoisted(() => ({
         created: null,
         updated: null,
         author: "agent",
-        routine: null,
-        draftRoutine: {
-          inputs: { object: "what to pick up" },
-          steps: [
-            {
-              tool: "pick",
-              args: { camera: "overhead", object: "{object}" },
-              expect: { holding: [true, "unsure"] },
-            },
-            { tool: "go_to_pose", args: { name: "over the table" } },
-          ],
-        },
-        runs: 3,
-        worked: 2,
-        lastFailure: "step 1: holding is false",
       },
     ],
-    poses: [{ name: "Over the table", saved: "2026-12-15T02:00:00Z", author: "agent" }],
   } as import("@/lib/agent").AgentMemory,
-  scripts: [
-    {
-      name: "take_box",
-      description: "Take a labelled box out of the shelf.",
-      inputs: { label: "the text on the box", pull_cm: "how far to pull" },
-      defaults: { pull_cm: 6 },
-      status: "draft",
-      sha: "a1",
-      saved: 1,
-      approved_at: null,
-      runs: 0,
-      finished: 0,
-      last: null,
-      problems: [],
-    },
-    {
-      name: "tray_out",
-      description: "Pull the tray out.",
-      inputs: { label: "the text on the tray", pull_cm: "how far to pull" },
-      defaults: { pull_cm: 6 },
-      status: "approved",
-      sha: "b2",
-      saved: 1,
-      approved_at: 2,
-      runs: 2,
-      finished: 1,
-      last: { at: 3, finished: false, why: "drag couldn't reach it." },
-      problems: [],
-    },
-  ] as import("@/lib/agent").AgentScript[],
-  loadScript: vi.fn(async (name: string) => ({
-    name,
-    sha: "a1",
-    code: "def run(robot, label, pull_cm):\n    robot.say(label)\n",
-  })),
-  approveScript: vi.fn(async (name: string) => ({ name })),
-  deleteScript: vi.fn(async (name: string) => ({ deleted: name })),
-  runScript: vi.fn(async (name: string) => ({ started: name })),
   loadMemory: vi.fn(),
   addNote: vi.fn(async (topic: string, text: string) => ({ id: 2, topic, text })),
   deleteNote: vi.fn(async (id: number) => ({ deleted: id })),
   approveSkill: vi.fn(async (slug: string) => ({ slug })),
   deleteSkill: vi.fn(async (slug: string) => ({ deleted: slug })),
-  deletePose: vi.fn(async (name: string) => ({ deleted: name })),
 }))
 
 vi.mock("@/lib/agent", async (importOriginal) => {
@@ -134,11 +79,6 @@ vi.mock("@/lib/agent", async (importOriginal) => {
     deleteAgentNote: fake.deleteNote,
     approveAgentSkill: fake.approveSkill,
     deleteAgentSkill: fake.deleteSkill,
-    deleteAgentPose: fake.deletePose,
-    loadAgentScript: fake.loadScript,
-    approveAgentScript: fake.approveScript,
-    deleteAgentScript: fake.deleteScript,
-    runAgentScript: fake.runScript,
   }
 })
 
@@ -297,8 +237,7 @@ describe("AgentPanel", () => {
     await act(async () =>
       box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
     )
-    // Opening the chat said so first: the robot loads its vision model then.
-    expect(fake.sent).toEqual([{ type: "open" }, { type: "send", text: "Pick up the glasses" }])
+    expect(fake.sent).toEqual([{ type: "send", text: "Pick up the glasses" }])
 
     await act(async () =>
       fake.onState?.({
@@ -387,20 +326,6 @@ describe("AgentPanel", () => {
     await act(async () => button("Delete note")?.click())
     expect(fake.deleteNote).toHaveBeenCalledWith(1)
 
-    // A skill's routine, what a run needs, and how its runs went.
-    expect(skill.textContent).toContain("Needs: object (what to pick up)")
-    expect(skill.textContent).toContain("1. pick: camera overhead, object {object}")
-    expect(skill.textContent).toContain("2. go_to_pose: name over the table")
-    const runs = container.querySelector('[data-testid="agent-skill-runs"]') as HTMLElement
-    expect(runs.textContent).toBe(
-      "Ran 3 times, finished 2. Last run stopped at step 1: holding is false"
-    )
-    // The poses the agent keeps, which the operator deletes.
-    const pose = container.querySelector('[data-testid="agent-pose"]') as HTMLElement
-    expect(pose.textContent).toContain("Over the table")
-    await act(async () => button("Delete pose")?.click())
-    expect(fake.deletePose).toHaveBeenCalledWith("Over the table")
-
     const topic = container.querySelector("input[aria-label='Note topic']") as HTMLInputElement
     const text = container.querySelector("textarea[aria-label='Note text']") as HTMLTextAreaElement
     expect(button("Add note")?.disabled).toBe(true)
@@ -412,44 +337,6 @@ describe("AgentPanel", () => {
 
     await act(async () => button("Back to chat")?.click())
     expect(container.querySelector("textarea[aria-label='Message']")).toBeTruthy()
-  })
-
-  it("shows scripts, approves one only after its code is shown, and runs an approved one", async () => {
-    fake.loadMemory.mockReset()
-    fake.loadMemory.mockImplementation(async () => ({ ...fake.memory, scripts: fake.scripts }))
-    await render({})
-    await act(async () => button("Memory")?.click())
-    const cards = container.querySelectorAll('[data-testid="agent-script"]')
-    expect(cards).toHaveLength(2)
-    const draft = cards[0] as HTMLElement
-    expect(draft.textContent).toContain("take_box")
-    expect(draft.textContent).toContain("Draft")
-    // Approve waits until the operator has the code in front of them.
-    expect(button("Approve script")?.disabled).toBe(true)
-    await act(async () => button("Show code")?.click())
-    expect(fake.loadScript).toHaveBeenCalledWith("take_box")
-    expect(draft.querySelector('[data-testid="agent-script-code"]')?.textContent).toContain(
-      "robot.say(label)"
-    )
-    await act(async () => button("Approve script")?.click())
-    expect(fake.approveScript).toHaveBeenCalledWith("take_box", "a1")
-
-    // An approved script runs with its inputs, the default filled in.
-    const approved = cards[1] as HTMLElement
-    expect(approved.textContent).toContain("Ran 2 times, finished 1.")
-    expect(approved.textContent).toContain("The last run stopped: drag couldn't reach it.")
-    expect(button("Run script")?.disabled).toBe(true)
-    const label = approved.querySelector("input[aria-label='label']") as HTMLInputElement
-    const pull = approved.querySelector("input[aria-label='pull_cm']") as HTMLInputElement
-    expect(pull.value).toBe("6")
-    await act(async () => type(label, "Cafe Jelly Estop"))
-    await act(async () => button("Run script")?.click())
-    expect(fake.runScript).toHaveBeenCalledWith("tray_out", {
-      label: "Cafe Jelly Estop",
-      pull_cm: 6,
-    })
-    await act(async () => button("Delete script")?.click())
-    expect(fake.deleteScript).not.toHaveBeenCalled()
   })
 
   it("says when the memory can't be read", async () => {

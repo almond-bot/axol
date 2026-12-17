@@ -26,7 +26,13 @@ from typing import Any, Literal
 import numpy as np
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -156,14 +162,20 @@ class OpStartRequest(BaseModel):
     config (serials, capture/record resolution, per-camera stream/record enable,
     per-eye selection). Whether a slot is stereo is auto-detected from its
     serial, not passed in. The legacy ``"resolution"`` key is still accepted as
-    the streaming resolution. Teleop started without ``cameras`` streams
-    every camera that has a serial, whatever the saved spec switches off.
+    the streaming resolution. Teleop started without ``cameras`` runs with
+    the saved spec, at the default streaming resolution where the saved one
+    is off; a camera opted out of streaming stays out.
 
     ``prepare`` asks the server to get the hardware ready first: identify the
     CAN hardware, connect Axol and wait for its motor survey, and connect
     Jelly. A step that fails answers 409 with the reason and starts nothing.
-    It is ignored for a sim or Mantis run. For Teleop, when Teleop is already
-    starting or running on Axol, the answer is that session.
+    It is ignored for a sim or Mantis run.
+
+    A Teleop Start while Teleop runs on Axol: one that asks for the same run
+    is answered with it (turning its motors on when it asks for them on and
+    they are off). One that asks for another run stops the running Teleop
+    if its motors are off and starts what was asked; with them on it is
+    refused.
     """
 
     op: str
@@ -4274,15 +4286,135 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 return JSONResponse({"error": refusal}, status_code=409)
             return JSONResponse({"cleared": True})
 
+    # What the running Teleop was started with (_start_operation): its
+    # session id, the request it answers (_teleop_start_key), whether the
+    # keeper started it, and the start-only settings it read
+    # (_teleop_start_settings).
+    teleop_start: dict[str, Any] = {
+        "id": None,
+        "key": None,
+        "keeper": False,
+        "settings": None,
+    }
+
+    def _teleop_cameras(req: OpStartRequest) -> dict[str, Any] | None:
+        """The camera spec a Teleop start runs with."""
+        if req.cameras is not None:
+            return req.cameras
+        return streaming_camera_spec(settings.cameras())
+
+    def _canonical_arg(value: Any) -> Any:
+        """One launch value as a start compares it (true / "true", 3 / "3")."""
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, dict):
+            return {
+                str(k): _canonical_arg(v) for k, v in value.items() if v is not None
+            }
+        if isinstance(value, (list, tuple)):
+            return [_canonical_arg(v) for v in value]
+        return str(value).strip()
+
+    def _teleop_start_key(
+        args: dict[str, Any], cameras: dict[str, Any] | None
+    ) -> str | None:
+        """What one Teleop start asks for, motors aside: its normalized,
+        settings-merged args and its camera spec. None for a bad value."""
+        cmd = COMMANDS["teleop"]
+        try:
+            flags = {
+                flag: flag_value(args.get(flag), flag_default(cmd, flag))
+                for flag in safety_flags(cmd)
+            }
+        except ValueError:
+            return None
+        kept = {
+            key: value
+            for key, value in args.items()
+            if key != "teleop.start_motors"
+            and value is not None
+            and not (isinstance(value, str) and not value.strip())
+        }
+        kept.update(flags)
+        return json.dumps(
+            {"args": _canonical_arg(kept), "cameras": _canonical_arg(cameras or {})},
+            sort_keys=True,
+        )
+
+    # The settings Teleop reads only when it starts. A change restarts the
+    # keeper's idle Teleop (ReadyHooks.teleop_stale).
+    _TELEOP_START_SETTINGS = (
+        "axol.gripper",
+        "axol.has_gripper",
+        "axol.wrist_camera",
+        "kinematics.backend",
+        "kinematics.mount",
+        "kinematics.use_calibration",
+        "jelly.design",
+        "jelly.lift",
+        "jelly.wheels",
+        "robot.arms",
+        "robot.left_channel",
+        "robot.right_channel",
+    )
+
+    def _teleop_start_settings() -> str:
+        values = settings.snapshot()["values"]
+        cameras = settings.cameras() or {}
+        return json.dumps(
+            {
+                "values": {key: values.get(key) for key in _TELEOP_START_SETTINGS},
+                "serials": cameras.get("serials"),
+                "mantis_serials": cameras.get("mantis_serials"),
+            },
+            sort_keys=True,
+            default=str,
+        )
+
+    async def _answer_with_running_teleop(req: OpStartRequest) -> JSONResponse | None:
+        """A Teleop Start that the running Teleop on Axol already answers.
+
+        Only a Start that asks for the same run (args, settings, cameras) is
+        answered with it. One that differs only in asking for the motors on
+        turns them on in it, as the Motors switch does. None: it differs (or
+        nothing runs), and the caller stops the idle Teleop or refuses.
+        """
+        if req.op != "teleop" or _keep_ready_teleop_phase() not in (
+            "starting",
+            "ready",
+        ):
+            return None
+        session = runner.current()
+        if session is None or session.id != teleop_start["id"]:
+            return None
+        try:
+            args = normalize_boolean_args(
+                "teleop", settings.merged_args("teleop", req.args)
+            )
+            wants_motors = flag_value(args.get("teleop.start_motors"), True)
+        except ValueError:
+            return None
+        key = _teleop_start_key(args, _teleop_cameras(req))
+        if key is None or key != teleop_start["key"]:
+            return None
+        if wants_motors and not flag_value(
+            session.args.get("teleop.start_motors"), True
+        ):
+            # The same Teleop, asked for with the motors on.
+            response = await teleop_motors(MotorsRequest(on=True))
+            if response.status_code != 200:
+                return response
+        return JSONResponse(session.to_dict())
+
     @app.post("/api/op/start")
     async def op_start(req: OpStartRequest) -> JSONResponse:
         # An operator's Start ends the pause their Stop began (see .ready).
         keeper.resume()
-        if req.op == "teleop" and _keep_ready_teleop_phase() in ("starting", "ready"):
-            # Teleop is already up on Axol: that is what was asked for.
-            session = runner.current()
-            assert session is not None
-            return JSONResponse(session.to_dict())
+        answer = await _answer_with_running_teleop(req)
+        if answer is not None:
+            return answer
+        # A Teleop that differs from this Start (or anything else) stops only
+        # while its motors are off. One with them on gets the usual refusal.
         await _free_robot()
         if not _start_wants_prepare(req):
             return await _start_operation(req)
@@ -4290,16 +4422,13 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         # supervisor is mid-attempt waits for it instead of connecting the
         # hardware a second time or losing the race to start.
         async with keeper.lock:
+            if runner.is_running():
+                # The keeper may have started Teleop while this Start waited.
+                answer = await _answer_with_running_teleop(req)
+                if answer is not None:
+                    return answer
+                await _free_robot()
             running = runner.is_running()
-            if (
-                running
-                and req.op == "teleop"
-                and _keep_ready_teleop_phase() in ("starting", "ready")
-            ):
-                # Teleop is already up on Axol: that is what was asked for.
-                session = runner.current()
-                assert session is not None
-                return JSONResponse(session.to_dict())
             # With something else holding the hardware the start below gives
             # its usual refusal; there is nothing to connect behind it.
             if not running and not _diagnostic_session_active():
@@ -4328,11 +4457,13 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             return False
         return cmd.uses_can_bus and not sim and not mantis
 
-    async def _start_operation(req: OpStartRequest) -> JSONResponse:
+    async def _start_operation(
+        req: OpStartRequest, *, by_keeper: bool = False
+    ) -> JSONResponse:
         """Start an in-process operation behind every launch gate.
 
         Every reservation, link survey and motor-fault check a launch passes
-        is here.
+        is here. ``by_keeper``: the keep-ready supervisor's own start.
         """
         if req.op not in operation_ids():
             return JSONResponse(
@@ -4365,6 +4496,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 await asyncio.to_thread(check_strict_fields, req.op, launch_args)
             except ValueError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
+            # As asked, before the link survey binds the channels.
+            requested_args = dict(launch_args)
 
             if requested_mantis and not cmd.supports_mantis:
                 return JSONResponse(
@@ -4448,10 +4581,13 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 if fault_response is not None:
                     return fault_response
             cameras = req.cameras
-            if req.op == "teleop" and cameras is None:
-                # Teleop always shows the cameras: stream every assigned one,
-                # also where the saved spec has streaming switched off.
-                cameras = streaming_camera_spec(settings.cameras())
+            start_settings: str | None = None
+            if req.op == "teleop":
+                # Teleop always shows the cameras: where the saved spec has
+                # streaming switched off it streams at the default resolution.
+                # A camera opted out of streaming stays out.
+                cameras = _teleop_cameras(req)
+                start_settings = _teleop_start_settings()
             try:
                 session = runner.start(
                     req.op,
@@ -4461,6 +4597,13 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 )
             except RuntimeError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=409)
+            if req.op == "teleop":
+                teleop_start.update(
+                    id=session.id,
+                    key=_teleop_start_key(requested_args, cameras),
+                    keeper=by_keeper,
+                    settings=start_settings,
+                )
             # OperationRunner records synchronous config failures in the
             # session, but a RobotLink release failure is also a bus-ownership
             # lockout. Surface that one as an actionable HTTP failure while
@@ -4482,13 +4625,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 )
             return JSONResponse(session.to_dict())
 
-    @app.post("/api/op/stop")
-    async def op_stop(req: OpStopRequest | None = None) -> JSONResponse:
-        arms = req.arms if req is not None else None
-        if arms == "ask":
-            if runner.arms_need_stop_choice():
-                return JSONResponse({"needsChoice": True})
-            arms = None
+    def _note_operator_stop() -> None:
+        """Tell the keeper an operator is stopping the running operation."""
         if _keep_ready_teleop_phase() is not None:
             # Stopping Teleop frees the robot (for a terminal command, say):
             # it stays stopped until the next Start.
@@ -4496,6 +4634,15 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         elif runner.is_running():
             # Teleop comes back once the other operation ends.
             keeper.note_stop()
+
+    @app.post("/api/op/stop")
+    async def op_stop(req: OpStopRequest | None = None) -> JSONResponse:
+        arms = req.arms if req is not None else None
+        if arms == "ask":
+            if runner.arms_need_stop_choice():
+                return JSONResponse({"needsChoice": True})
+            arms = None
+        _note_operator_stop()
         session = await asyncio.to_thread(runner.stop, arms)
         if session is None:
             return JSONResponse({"error": "no operation running"}, status_code=404)
@@ -4681,9 +4828,9 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 )
 
     async def _keep_ready_start_teleop() -> str | None:
-        # No camera spec of its own: the start streams every assigned camera.
+        # No camera spec of its own: the start streams the saved cameras.
         response = await _start_operation(
-            OpStartRequest(op="teleop", args=dict(TELEOP_ARGS))
+            OpStartRequest(op="teleop", args=dict(TELEOP_ARGS)), by_keeper=True
         )
         body = _response_body(response)
         if response.status_code == 200 and body.get("status") != "error":
@@ -4703,6 +4850,32 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
                 return _KEEP_READY_SOME_SILENT
         return str(body.get("error") or MSG_UNEXPECTED)
 
+    def _keep_ready_teleop_stale() -> bool:
+        """The keeper's Teleop runs with its motors off, and a setting it
+        reads only at start changed since it started."""
+        session = runner.current()
+        if (
+            session is None
+            or not teleop_start["keeper"]
+            or session.id != teleop_start["id"]
+            or _keep_ready_teleop_phase() != "ready"
+        ):
+            return False
+        # Only motors that read off: never a Teleop whose motors are on.
+        motors = _teleop_motors()
+        if motors is None or motors.get("on", True) or motors.get("changing"):
+            return False
+        return _teleop_start_settings() != teleop_start["settings"]
+
+    async def _keep_ready_stop_stale_teleop() -> None:
+        if not _keep_ready_teleop_stale():
+            return
+        _logger.info("A setting Teleop reads at start changed. Restarting Teleop.")
+        await asyncio.to_thread(runner.stop, None)
+        deadline = time.monotonic() + 30.0
+        while runner.is_running() and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+
     keeper = ReadyKeeper(
         ReadyHooks(
             operation_running=lambda: runner.is_running(),
@@ -4716,6 +4889,8 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
             connect_robot=_keep_ready_connect_robot,
             connect_jelly=_keep_ready_connect_jelly,
             start_teleop=_keep_ready_start_teleop,
+            teleop_stale=_keep_ready_teleop_stale,
+            stop_stale_teleop=_keep_ready_stop_stale_teleop,
         ),
         enabled=keep_ready,
     )
@@ -4782,8 +4957,12 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
 
     @app.post("/api/sessions/{session_id}/stop")
     async def stop(session_id: str) -> JSONResponse:
-        # In-process operation sessions are stopped through the runner.
+        # In-process operation sessions are stopped through the runner, as
+        # POST /api/op/stop stops them.
         if runner.get(session_id) is not None:
+            current = runner.current()
+            if current is not None and current.id == session_id:
+                _note_operator_stop()
             session = await asyncio.to_thread(runner.stop)
             return JSONResponse(session.to_dict() if session else {"ok": True})
         ok = await manager.stop(session_id)
@@ -4893,6 +5072,11 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
     return app
 
 
+# Where the release bundle carries the agent page (web/agent), under the
+# control panel's build (web/scripts/stage-agent.mjs).
+AGENT_PAGE_DIR = "agent"
+
+
 def _mount_spa(app: FastAPI, static_dir: Path) -> None:
     """Serve the built web bundle with client-side-routing fallback.
 
@@ -4930,22 +5114,31 @@ def _mount_spa(app: FastAPI, static_dir: Path) -> None:
             return JSONResponse({"error": "not found"}, status_code=404)
         if not safe_relative_path(full_path):
             return JSONResponse({"error": "not found"}, status_code=404)
+        # The agent page is its own app, staged at agent/ in the bundle. Its
+        # asset URLs are relative, so it must load from /agent/, not /agent.
+        agent_page = full_path == AGENT_PAGE_DIR or full_path.startswith(
+            f"{AGENT_PAGE_DIR}/"
+        )
+        if full_path == AGENT_PAGE_DIR:
+            return RedirectResponse(f"/{AGENT_PAGE_DIR}/", status_code=307)
 
-        if full_path:
+        if full_path and not full_path.endswith("/"):
             try:
                 response = await static_files.get_response(full_path, request.scope)
             except StarletteHTTPException as exc:
                 if exc.status_code != 404:
                     raise
             else:
-                response.headers.update(
-                    immutable if full_path.startswith("assets/") else no_cache
-                )
+                assets = full_path.startswith(("assets/", f"{AGENT_PAGE_DIR}/assets/"))
+                response.headers.update(immutable if assets else no_cache)
                 return response
 
-        # Only safe, in-bound application routes receive the SPA fallback.
+        # Only safe, in-bound application routes receive the SPA fallback:
+        # the agent page's own index under agent/, the control panel's
+        # everywhere else.
+        index = f"{AGENT_PAGE_DIR}/index.html" if agent_page else "index.html"
         try:
-            response = await static_files.get_response("index.html", request.scope)
+            response = await static_files.get_response(index, request.scope)
         except StarletteHTTPException as exc:
             if exc.status_code != 404:
                 raise

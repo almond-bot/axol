@@ -229,7 +229,7 @@ def test_successful_update_and_provision(monkeypatch) -> None:
         exits: list[int] = []
         monkeypatch.setattr(update.os, "_exit", exits.append)
         await updater._run_update()
-        assert commands[0][-1] == "almond-axol[lerobot,sim,joint-tracker]==2.0.0"
+        assert commands[0][-1] == "almond-axol[lerobot,sim]==2.0.0"
         assert commands[0][-3:-1] == ("--reinstall-package", "almond-axol")
         # The post-reinstall provision is strict: the realtime core must be
         # current before the service restarts onto the new code.
@@ -558,6 +558,8 @@ def test_optional_failure_prefix_matches_provision() -> None:
     from almond_axol.cli import provision
 
     assert update._OPTIONAL_FAILURE_PREFIX == provision.OPTIONAL_FAILURE_PREFIX
+    assert update._PROVISION_REQUIRED_DONE == provision.REQUIRED_DONE_LINE
+    assert update._PROVISION_BUDGET_ENV == provision.OPTIONAL_BUDGET_ENV
 
 
 def test_restart_waits_for_an_install_in_progress(monkeypatch) -> None:
@@ -711,7 +713,7 @@ def test_switching_channels(monkeypatch) -> None:
             "refs/heads/main",
         )
         assert commands[1][-1] == (
-            "almond-axol[lerobot,sim,joint-tracker] @ git+https://github.com/almond-bot/axol@main"
+            "almond-axol[lerobot,sim] @ git+https://github.com/almond-bot/axol@main"
         )
         assert commands[2][1:] == ("provision", "--no-reboot", "--require-rt")
         assert exits == [0]
@@ -733,7 +735,7 @@ def test_switching_channels(monkeypatch) -> None:
         assert on_main.start("release") == (True, None)
         assert on_main._update_task is not None
         await on_main._update_task
-        assert commands[0][-1] == "almond-axol[lerobot,sim,joint-tracker]==1.0.0"
+        assert commands[0][-1] == "almond-axol[lerobot,sim]==1.0.0"
 
         disabled = _updater(monkeypatch, index=False)
         assert disabled.start("main") == (False, "not a release install")
@@ -785,7 +787,7 @@ def test_switching_to_a_branch(monkeypatch) -> None:
         await updater._update_task
         installs = [c for c in commands if c[:3] == ("uv", "tool", "install")]
         assert installs[0][-1] == (
-            "almond-axol[lerobot,sim,joint-tracker] @ "
+            "almond-axol[lerobot,sim] @ "
             "git+https://github.com/almond-bot/axol@feature/x"
         )
         assert exits == [0]
@@ -898,3 +900,69 @@ def test_valid_branch_names() -> None:
         assert update.valid_branch(good), good
     for bad in ["", "-x", "a..b", "a//b", "x@y", "x y", "x#y", "x/", "x.", ".x"]:
         assert not update.valid_branch(bad), bad
+
+
+def test_staged_step_gets_more_time_once_the_marker_is_printed(monkeypatch) -> None:
+    # The required phase must end within `timeout`; after the marker the
+    # step gets its own budget, so a slow optional step is not cut short.
+    monkeypatch.setattr(update, "_MARKER_POLL_S", 0.05)
+    marker = update._PROVISION_REQUIRED_DONE
+
+    async def exercise() -> tuple[int | None, list[str]]:
+        return await update._run_step(
+            ["sh", "-c", f"echo rt; echo '{marker}'; sleep 0.6; echo optional"],
+            name="staged",
+            timeout=0.3,
+            then=(marker, 5.0),
+        )
+
+    assert asyncio.run(exercise()) == (0, ["rt", marker, "optional"])
+
+
+def test_staged_step_times_out_without_the_marker(monkeypatch) -> None:
+    monkeypatch.setattr(update, "_MARKER_POLL_S", 0.05)
+    monkeypatch.setattr(update, "_KILL_GRACE_S", 1.0)
+
+    async def exercise() -> tuple[int | None, list[str]]:
+        return await update._run_step(
+            ["sh", "-c", "echo building axol-rt; sleep 30"],
+            name="staged",
+            timeout=0.3,
+            then=(update._PROVISION_REQUIRED_DONE, 30.0),
+        )
+
+    assert asyncio.run(exercise()) == (None, ["building axol-rt"])
+
+
+def test_optional_steps_running_out_of_time_do_not_fail_the_update(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(update, "_MARKER_POLL_S", 0.05)
+    monkeypatch.setattr(update, "_KILL_GRACE_S", 1.0)
+    monkeypatch.setattr(update, "_PROVISION_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(update, "_PROVISION_OPTIONAL_TIMEOUT_S", 0.3)
+    marker = update._PROVISION_REQUIRED_DONE
+
+    async def exercise() -> None:
+        updater = _updater(monkeypatch)
+        envs: list[dict | None] = []
+        real_spawn = asyncio.create_subprocess_exec
+
+        async def spawn(*args, **kwargs):
+            envs.append(kwargs.get("env"))
+            script = f"echo '{marker}'; echo '==> ZED SDK (zed.sdk)'; sleep 30"
+            return await real_spawn("sh", "-c", script, **kwargs)
+
+        monkeypatch.setattr(update.asyncio, "create_subprocess_exec", spawn)
+        assert await updater._provision(require_rt=True)
+        assert updater._provision_warning is not None
+        assert "did not finish" in updater._provision_warning
+        assert "zed.sdk" in updater._provision_warning
+        # `axol provision` is told its optional budget.
+        env = envs[0]
+        assert env is not None
+        assert env[update._PROVISION_BUDGET_ENV] == str(
+            int(update._PROVISION_OPTIONAL_TIMEOUT_S)
+        )
+
+    asyncio.run(exercise())

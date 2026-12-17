@@ -610,7 +610,7 @@ async def _run_jelly_only(cfg: TeleopCmdConfig, jelly_cfg: "JellyConfig") -> Non
     await jelly.enable()
     imu_src = _wire_jelly_imu(cfg, jelly)
     _logger.info(
-        "Driving Jelly only, from the Teleop page or the headset thumbsticks. "
+        "Driving Jelly only, from the control panel, the agent page or the headset thumbsticks. "
         "The arms are untouched."
     )
     try:

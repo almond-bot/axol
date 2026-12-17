@@ -127,7 +127,7 @@ _DIAG_ALIASES: dict[str, str] = {
 _DRACCUS_COMMANDS: dict[str, tuple[str, str]] = {
     "teleop": (
         "teleop",
-        "Drive Axol from the Teleop page.",
+        "Drive Axol from the control panel, the agent page or a VR headset.",
     ),
     "gravity-comp": ("gravity_comp", "Hold the Axol in gravity-compensation mode."),
     "calibration.cameras": (

@@ -9,9 +9,8 @@ description = "Almond Axol SDK"
 license = { text = "MIT" }
 readme = "README.md"
 # 3.12 floor so `pip install lerobot[almond_axol]` works everywhere LeRobot
-# does (LeRobot supports 3.12). Our own installs and dev use 3.12 too (see
-# .python-version and the install script), the newest Python Joint Tracker's
-# reforge-core ships wheels for.
+# does (LeRobot supports 3.12); our own installs and dev stay on 3.13 via
+# .python-version and the install script.
 requires-python = ">=3.12"
 dependencies = [
     # Hosted installs resolve from package metadata rather than uv.lock. Keep
@@ -113,9 +112,9 @@ sam3 = [
 tracker = ["websockets>=12,<16"]
 # Joint Tracker (reforge-core) compensates arm targets once a model folder is set
 # (ArmConfig.joint_tracker_model_dir). Python 3.12 only, and it needs a Reforge
-# license. The import is lazy, so the base install never needs it. The hosted
-# installer and Update include this extra. reforge-core has no wheels past 3.12,
-# so a 3.13 environment skips it.
+# license. The import is lazy, so the base install never needs it. reforge-core
+# has no wheels past 3.12, so a 3.13 environment (the hosted installer, Update
+# and the offline bundle) skips it: install it into a 3.12 environment by hand.
 joint-tracker = ["reforge-core>=3.1.2,<4; python_version < '3.13'"]
 # Real to sim (almond_axol/realsim): TSDF fusion, UV atlas and registration
 # (Open3D, MIT), convex decomposition for collision (CoACD, MIT) and the

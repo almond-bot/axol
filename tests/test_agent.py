@@ -245,6 +245,8 @@ class _FakeSession:
         self.controller = SimpleNamespace(
             reach_blocker=lambda: "No lift.",
             refresh_tips=lambda: None,
+            current_q=lambda: [0.0] * 16,
+            lift_raised=lambda: None,
             gripper_joints=SimpleNamespace(max_width=lambda arm: 0.095),
         )
 

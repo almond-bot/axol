@@ -420,7 +420,7 @@ export function useSceneStream(enabled: boolean, capacity = PANEL_POINT_BUDGET) 
 /**
  * One short line about the scene for the operator, and how it reads.
  * `teleopRunning` is whether Teleop runs on the robot: the cameras only
- * stream then, so an off scene before that needs Motors, not a camera.
+ * stream then, so an off scene before that needs Teleop, not a camera.
  */
 export function sceneStatusLine(
   snapshot: SceneSnapshot,
@@ -433,13 +433,16 @@ export function sceneStatusLine(
   if (link === "off") return { text: "Scene off", tone: "off" }
   if (link === "unavailable") return { text: "This robot doesn't build a 3D scene.", tone: "off" }
   if (link === "connecting" || !status) return { text: "Connecting to the scene…", tone: "wait" }
+  const depth = status.cameras.filter((c) => c.depth)
   switch (status.state) {
     case "off":
       if (!teleopRunning) return { text: "Start Teleop to see the 3D scene.", tone: "off" }
       return {
         text:
           status.message ??
-          "The scene needs a camera with depth, such as the ZED X Mini head camera.",
+          (depth.length
+            ? "The scene needs a camera with depth, such as the ZED X Mini head camera."
+            : "No depth camera. Assign the head camera in Settings, Cameras."),
         tone: "off",
       }
     case "starting":

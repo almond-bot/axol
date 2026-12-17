@@ -3,14 +3,17 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "app"
+    "app",
+    "agent",
+    "packages/*"
   ],
   "scripts": {
-    "build": "npm run typecheck:api && npm run build -w axol-app",
+    "build": "npm run typecheck:api && npm run build -w @almond/axol-vr-client && npm run build -w axol-vr-app && npm run build -w axol-agent-app && node scripts/stage-agent.mjs",
+    "build:agent": "npm run build -w axol-agent-app",
     "format": "prettier --write \"**/*.{ts,tsx,json,css}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,json,css}\"",
-    "lint": "npm run lint -w axol-app",
-    "test": "vitest run --coverage && npm test -w axol-app",
+    "lint": "npm run lint -w axol-vr-app && npm run lint -w axol-agent-app",
+    "test": "vitest run --coverage && npm test -w @almond/axol-vr-client && npm test -w axol-vr-app && npm test -w axol-agent-app",
     "typecheck:api": "tsc -p api"
   },
   "devDependencies": {

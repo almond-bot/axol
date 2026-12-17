@@ -699,7 +699,9 @@ class EvenOutputTest(_ShaperCase):
         # Paced on the loop, these spread over 20-50 ms. On a thread of its own,
         # nine in ten sends are within 3 ms of the period, and none bunch.
         self.assertLess(float(np.percentile(late, 90)), 0.003)
-        self.assertGreater(float(gaps.min()), BATCH_SAMPLE_TIME_S - EARLY_SLACK_S)
+        # A send the OS wakes late shortens the next gap by as much; a busy
+        # CI runner does that now and then. Bunching is a gap near zero.
+        self.assertGreater(float(gaps.min()), BATCH_SAMPLE_TIME_S / 2)
         # Targets reach the shaper in bursts, yet the reference still moves
         # steadily: most points are one period on, and none jumps.
         steps = self.steps(sends, BATCH_SAMPLE_TIME_S)

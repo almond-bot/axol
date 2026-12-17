@@ -14,11 +14,9 @@ import {
   applyAgentMessage,
   approveAgentSkill,
   deleteAgentNote,
-  deleteAgentPose,
   deleteAgentSkill,
   forgetAgentKey,
   loadAgentMemory,
-  routineStepText,
   saveAgentKey,
   type AgentItem,
 } from "./agent"
@@ -197,23 +195,13 @@ describe("the agent's memory", () => {
     await deleteAgentNote(3)
     await approveAgentSkill("box pick")
     await deleteAgentSkill("box-pick")
-    await deleteAgentPose("over the table")
     expect(calls.map(([url, init]) => [init?.method ?? "GET", url])).toEqual([
       ["GET", "/api/agent/memory"],
       ["PUT", "/api/agent/notes"],
       ["DELETE", "/api/agent/notes/3"],
       ["POST", "/api/agent/skills/box%20pick/approve"],
       ["DELETE", "/api/agent/skills/box-pick"],
-      ["DELETE", "/api/agent/poses/over%20the%20table"],
     ])
-    // A routine's step reads as its tool and what it is given.
-    expect(
-      routineStepText({ tool: "pick", args: { camera: "overhead", object: "{object}" } })
-    ).toBe("pick: camera overhead, object {object}")
-    expect(routineStepText({ tool: "set_lift", args: { percent: 40 } })).toBe(
-      "set_lift: percent 40"
-    )
-    expect(routineStepText({ tool: "go_to_rest", args: {} })).toBe("go_to_rest")
     expect(JSON.parse(String(calls[1][1]?.body))).toEqual({ topic: "glasses", text: "Fold them." })
   })
 

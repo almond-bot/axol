@@ -446,7 +446,7 @@ COMMANDS: dict[str, CommandDef] = {
         "teleop",
         "teleop",
         "Teleop",
-        "Drive Axol from the Teleop page or a VR headset, along with Jelly's "
+        "Drive Axol from the control panel, the agent page or a VR headset, along with Jelly's "
         "wheels and lift when Jelly is attached. Turn on sim to try it in the "
         "browser without hardware. With Mantis, the triggers open and close the "
         "grippers, and nothing is tracked.",
@@ -513,7 +513,7 @@ COMMANDS: dict[str, CommandDef] = {
         "jog",
         "jog",
         "Teleop",
-        "Drive Axol from the Teleop page or a VR headset.",
+        "Drive Axol from the control panel, the agent page or a VR headset.",
         "Operate",
         "draccus",
         _teleop,

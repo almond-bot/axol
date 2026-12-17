@@ -380,7 +380,23 @@ def test_servo_gpu_runs_only_on_jetpack_7(
     monkeypatch.setattr(servo_gpu, "l4t_major", lambda: 36)
     assert "older than 7" in (servo_gpu.supported() or "")
     monkeypatch.setattr(servo_gpu, "l4t_major", lambda: 39)
+    monkeypatch.delenv(servo_gpu.REQUEST_ENV, raising=False)
+    monkeypatch.delenv(servo_gpu.OFFLINE_ENV, raising=False)
+    # JetPack 7 on an AGX Orin: only the Thor gets it unless asked for.
+    monkeypatch.setattr(
+        servo_gpu, "host_model", lambda: "NVIDIA Jetson AGX Orin Developer Kit"
+    )
+    assert "not a Jetson Thor" in (servo_gpu.supported() or "")
+    monkeypatch.setenv(servo_gpu.REQUEST_ENV, "1")
     assert servo_gpu.supported() is None
+    monkeypatch.delenv(servo_gpu.REQUEST_ENV)
+    monkeypatch.setattr(
+        servo_gpu, "host_model", lambda: "NVIDIA Jetson AGX Thor Developer Kit"
+    )
+    assert servo_gpu.supported() is None
+    monkeypatch.setenv(servo_gpu.REQUEST_ENV, "0")
+    assert "AXOL_SERVO_GPU=0" in (servo_gpu.supported() or "")
+    monkeypatch.delenv(servo_gpu.REQUEST_ENV)
     monkeypatch.setenv(servo_gpu.OFFLINE_ENV, "/tmp/bundle")
     assert "offline" in (servo_gpu.supported() or "")
     servo_gpu.run()

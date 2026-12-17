@@ -69,6 +69,11 @@ final line that :meth:`SelfUpdater.status` reports as ``warning``.
 Both steps are bounded (``_UV_INSTALL_TIMEOUT_S``, ``_PROVISION_TIMEOUT_S``):
 a step that hangs ends the update in an error the panel can retry, rather
 than an "updating" state that refuses every retry until the service restarts.
+``axol provision`` runs its required steps (the ``axol-rt`` core) first and
+then prints ``_PROVISION_REQUIRED_DONE``; from there the slow optional steps
+get their own budget (``_PROVISION_OPTIONAL_TIMEOUT_S``), and running out of it
+is a warning, not a failed update: the core is current, and the startup heal
+finishes them.
 Their full output is appended to ``/var/log/almond-axol/<step>.log``, and a
 failing step's tail is echoed to the service log.
 
@@ -113,10 +118,9 @@ _logger = logging.getLogger(__name__)
 _PACKAGE = "almond-axol"
 # The version-pinned reinstall must reproduce the hosted installer's
 # requirement (web/app/public/install): same extras, same Python. Keep the two
-# in sync. Python 3.12 because Joint Tracker (reforge-core) ships wheels only
-# up to 3.12.
-_EXTRAS = "lerobot,sim,joint-tracker"
-_PYTHON_VERSION = "3.12"
+# in sync.
+_EXTRAS = "lerobot,sim"
+_PYTHON_VERSION = "3.13"
 # Where release tags live. Index (PyPI) installs carry no repository metadata,
 # so the release check falls back to this; git installs keep using their own
 # origin URL so forks still see their own releases.
@@ -142,10 +146,21 @@ _RESTART_EXIT_CODE = 0
 # Ceilings on the two update steps. A step that hangs (a network fetch, apt
 # waiting on another dpkg, a wedged build) must end the update in an error the
 # panel can retry: while the server reports "updating", Update is refused. The
-# provision ceiling clears its slowest legitimate step (a cold libsurvive
-# build, bounded at 30 min itself).
+# provision ceiling covers its required steps (a cold axol-rt build, the IK
+# precompile, a main-channel UI build), which run first.
 _UV_INSTALL_TIMEOUT_S = 15 * 60.0
 _PROVISION_TIMEOUT_S = 35 * 60.0
+# Once `axol provision` prints this line its required steps are done; the
+# optional ones that follow (a ZED SDK upgrade, a cold libsurvive build, the
+# depth model, the servo GPU environment) then get their own budget, so they
+# can never starve the core. Must match
+# almond_axol.cli.provision.REQUIRED_DONE_LINE (not imported, see below).
+_PROVISION_REQUIRED_DONE = "Required provisioning steps finished."
+_PROVISION_OPTIONAL_TIMEOUT_S = 60 * 60.0
+# Read by `axol provision`: how long its optional steps may take in all.
+_PROVISION_BUDGET_ENV = "AXOL_PROVISION_OPTIONAL_BUDGET_S"
+# How often a staged step's log is checked for _PROVISION_REQUIRED_DONE.
+_MARKER_POLL_S = 2.0
 # Grace between SIGTERM and SIGKILL for a timed-out step's process group.
 _KILL_GRACE_S = 10.0
 # Each step's full output, appended per run, so a failed or stuck update can
@@ -350,8 +365,13 @@ async def _run_step(
     name: str,
     timeout: float,
     env: dict[str, str] | None = None,
+    then: tuple[str, float] | None = None,
 ) -> tuple[int | None, list[str]]:
     """Run one update step; ``(returncode, its non-empty output lines)``.
+
+    ``then`` is ``(marker, extra)``: once the step prints a line starting
+    with ``marker``, ``timeout`` no longer applies and the step gets ``extra``
+    seconds more from that point.
 
     Output goes to ``<log dir>/<name>.log`` rather than a pipe: a daemon the
     step starts can inherit a pipe and hold it open after the step exits,
@@ -381,9 +401,12 @@ async def _run_step(
         )
     returncode: int | None
     try:
-        returncode = await asyncio.wait_for(proc.wait(), timeout)
+        if then is None:
+            returncode = await asyncio.wait_for(proc.wait(), timeout)
+        else:
+            returncode = await _wait_in_stages(proc, log, offset, timeout, *then)
     except TimeoutError:
-        _logger.warning("self-update: %s timed out after %.0f s", name, timeout)
+        _logger.warning("self-update: %s timed out", name)
         await _kill_group(proc)
         returncode = None
     lines = _tail(log, offset)
@@ -391,6 +414,46 @@ async def _run_step(
         for line in lines[-_LOG_TAIL_LINES:]:
             _logger.warning("%s: %s", name, line)
     return returncode, lines
+
+
+async def _wait_in_stages(
+    proc: asyncio.subprocess.Process,
+    log: Path,
+    offset: int,
+    timeout: float,
+    marker: str,
+    extra: float,
+) -> int:
+    """``proc``'s returncode; ``TimeoutError`` past ``timeout``, or past
+    ``extra`` after ``log`` shows a line starting with ``marker``."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    needle = b"\n" + marker.encode()
+    # The last bytes read, so a marker split across two reads still matches.
+    carry = b"\n"
+    position = offset
+    seen = False
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise TimeoutError
+        try:
+            return await asyncio.wait_for(proc.wait(), min(remaining, _MARKER_POLL_S))
+        except TimeoutError:
+            pass
+        if seen:
+            continue
+        try:
+            with log.open("rb") as handle:
+                handle.seek(position)
+                chunk = handle.read()
+        except OSError:
+            continue
+        position += len(chunk)
+        if needle in carry + chunk:
+            seen = True
+            deadline = loop.time() + extra
+        carry = (carry + chunk)[-len(needle) :]
 
 
 async def _kill_group(proc: asyncio.subprocess.Process) -> None:
@@ -1071,13 +1134,18 @@ class SelfUpdater:
         command = [axol, "provision", "--no-reboot"]
         if require_rt:
             command.append("--require-rt")
+        step_env = {
+            **(env or {}),
+            _PROVISION_BUDGET_ENV: str(int(_PROVISION_OPTIONAL_TIMEOUT_S)),
+        }
         async with self._env_lock:
             try:
                 returncode, lines = await _run_step(
                     command,
                     name="axol-provision",
                     timeout=_PROVISION_TIMEOUT_S,
-                    env=env,
+                    env=step_env,
+                    then=(_PROVISION_REQUIRED_DONE, _PROVISION_OPTIONAL_TIMEOUT_S),
                 )
             except OSError as exc:
                 _logger.warning("self-update: could not run axol provisioning: %s", exc)
@@ -1085,6 +1153,17 @@ class SelfUpdater:
                 return False
         last = lines[-1] if lines else None
         if returncode is None:
+            if any(line.startswith(_PROVISION_REQUIRED_DONE) for line in lines):
+                # The core is current; only optional steps ran out of time.
+                # The startup heal after the restart finishes them.
+                self._provision_warning = (
+                    "Some optional setup steps did not finish within "
+                    f"{_PROVISION_OPTIONAL_TIMEOUT_S / 60:.0f} min. Axol works "
+                    "without them, and they run again the next time Axol "
+                    f"starts. Last output: {last or 'none'}"
+                )
+                _logger.warning("self-update: %s", self._provision_warning)
+                return True
             self._provision_failure = (
                 f"timed out after {_PROVISION_TIMEOUT_S / 60:.0f} min "
                 f"(last output: {last or 'none'})"

@@ -88,7 +88,7 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
     subparsers.add_parser(
         "web.install",
         help=(
-            "Build the Teleop page for a git (main channel) install, so "
+            "Build the web UI for a git (main channel) install, so "
             "axol serve hosts it (Node.js downloaded if needed)."
         ),
     ).set_defaults(func=run)
@@ -249,7 +249,7 @@ def _build(web: Path, node_bin: Path, commit: str) -> Path:
         check=True,
         timeout=_NPM_CI_TIMEOUT,
     )
-    print("Building the Teleop page ...")
+    print("Building the web UI ...")
     subprocess.run(
         [npm, "run", "build"],
         cwd=web,
@@ -301,16 +301,16 @@ def run(_args: object = None) -> None:
     origin = _install_origin()
     if isinstance(origin, str):
         if (_UI_DIR / "index.html").is_file():
-            print("The Teleop page ships with this release.")
+            print("The web UI ships with this release.")
         else:
             print(
-                "Not installed from git, so there is no Teleop page to build. "
+                "Not installed from git, so there is no web UI to build. "
                 "Open https://axol.almond.bot to drive this computer."
             )
         return
     url, commit = origin
     if _built_commit() == commit:
-        print(f"Teleop page already built for commit {commit[:12]}.")
+        print(f"Web UI already built for commit {commit[:12]}.")
         return
     _check_writable()
     node_bin = _ensure_node()
@@ -321,4 +321,4 @@ def run(_args: object = None) -> None:
     # The packages are only needed to build; npm's cache keeps the next
     # `npm ci` fast without leaving a large node_modules on the host.
     shutil.rmtree(web / "node_modules", ignore_errors=True)
-    print(f"Teleop page built: {_UI_DIR} (commit {commit[:12]}).")
+    print(f"Web UI built: {_UI_DIR} (commit {commit[:12]}).")

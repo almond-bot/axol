@@ -1674,7 +1674,7 @@ class OperationRunner:
         stereo_note = f" (stereo: {', '.join(stereo_slots)})" if stereo_slots else ""
         resolution_note = f" @ {stream_res}" if stream_res else ""
         viewer = {
-            "teleop": "the Teleop page and the headset",
+            "teleop": "the control panel, the agent page and the headset",
             "sensors": "the Sensors page",
         }.get(op_id, "the headset")
         session.emit(

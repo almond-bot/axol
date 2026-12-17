@@ -1,11 +1,13 @@
 /**
- * Teleop's workspace, the app's one screen: the 3D view (robot, lidar map
- * and scan, fused RGB-D scene) fills the window, and the camera feeds, the
- * controls, the telemetry and the agent's chat float on it. The toolbars
- * along the top hold what the page adds (the run, the robot's health, the
- * battery), **View from**, the layers, the camera panels, **Settings** and
- * **Stop motion**. The page (routes/TeleopPage) starts and stops the run
- * and feeds this component the host's state.
+ * Teleop's workspace: the 3D view (robot, lidar map and scan, fused RGB-D
+ * scene) with the camera feeds floating on it, and beside it the headset
+ * card, the controls and the telemetry. The view's toolbars hold **View
+ * from**, the layers, the camera panels, the session settings, **Stop
+ * motion** and **Full screen**, which fills the window with the view and
+ * floats the controls on it. The control panel's operation screen wraps it
+ * in the same header, checklist and run details as every other operation,
+ * and starts and stops the run. On an older host it is the Jog page: no
+ * headset card and no scene.
  */
 
 import {
@@ -32,13 +34,16 @@ import {
   House,
   Layers as LayersIcon,
   Loader2,
+  Maximize2,
+  Minimize2,
+  Move3d,
   OctagonX,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
   ShieldCheck,
-  Settings2,
+  SlidersHorizontal,
   ScanEye,
   Square,
   Target,
@@ -65,9 +70,9 @@ import {
 } from "@/lib/lidar"
 import { mapStatusLine } from "@/lib/lidar-map"
 import { SessionSettings } from "@/components/session-settings"
-import { drivesFromPage } from "@/lib/session-settings"
 import { AgentBubble } from "@/components/teleop/agent-chat"
 import { CameraPanels } from "@/components/teleop/camera-panels"
+import { HeadsetCard, HeadsetPopover } from "@/components/teleop/headset-card"
 import { OverlayPopover, TOOLBAR_BUTTON } from "@/components/teleop/overlay"
 import { FEED_ASPECT, useCameraFeeds } from "@/lib/camera-feeds"
 import { authorizeCert } from "@/lib/cert-accept"
@@ -92,9 +97,11 @@ import type { SceneMiss, ScenePick } from "@/components/teleop/scene-layer"
 import { cameraPanelNotices, sceneStatusLine, useSceneStream } from "@/lib/scene-stream"
 import type { SceneAge } from "@/lib/scene-cloud"
 import { closestArm, graspFromHit, type GraspApproach } from "@/lib/grasp"
+import type { SimRobot } from "@/components/sim-robot-picker"
 import { useToast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
 import {
+  armOwner,
   cancelJogMove,
   combineHold,
   describePlanError,
@@ -141,11 +148,14 @@ import {
   parseJellyDesign,
   type AxolModel,
   type GripperType,
+  type JellyBattery,
   type JellyDesign,
   type WristCamera,
   type JellyStatus,
   type SessionInfo,
 } from "@/lib/supervisor"
+import { BatteryIndicator } from "@/components/jelly-status"
+
 import type { GizmoHandles } from "@/components/teleop/teleop-viewer"
 
 const TeleopViewer = lazy(() => import("@/components/teleop/teleop-viewer"))
@@ -654,13 +664,6 @@ function RobotStatus({
   )
 }
 
-/** The robot a simulated run stands in for. */
-export interface SimRobot {
-  model: AxolModel
-  gripper: GripperType
-  jelly: JellyDesign
-}
-
 export default function TeleopWorkspace({
   session: jogSession,
   sim,
@@ -668,29 +671,27 @@ export default function TeleopWorkspace({
   hostRobot: hostRobotNow,
   video,
   jellyStatus = null,
+  headsetSupported = true,
   sceneAvailable = false,
   cameraSlots = null,
   modelId = "",
-  toolbarStart = null,
-  toolbarEnd = null,
-  settings = null,
-  idleHint = "Turn on Motors to drive Axol.",
-  onSolverReady,
+  battery = null,
 }: {
-  /** The live Teleop run, or null while none is. */
+  /** The live Teleop run (Jog on an older host), or null while none is. */
   session: SessionInfo | null
-  /** Whether the live run is a simulated one. The page starts none, but the
-   *  host can run one for development. */
+  /** Whether the live run, or the next one, is in sim. */
   sim: boolean
-  /** The robot a simulated run stands in for, when the run doesn't say. */
+  /** The robot a sim run simulates. */
   simRobot: SimRobot
   /** The robot this host is, once its settings have loaded. */
   hostRobot: HostRobot | null
   /** Where the camera video comes from: the Host Computer's VR server. */
   video: { host: string; vrPort: number }
-  /** Jelly's idle links, polled by the page: the lift height while no run
-   *  has the lift. */
+  /** Jelly's idle links, polled by the control panel: the lift height while
+   *  no run has the lift. */
   jellyStatus?: JellyStatus | null
+  /** The host's Teleop runs the headset too (false: the Jog page of an older host). */
+  headsetSupported?: boolean
   /** The host builds the 3D scene from its depth cameras. */
   sceneAvailable?: boolean
   /** The camera slots set up on the robot (`overhead`, `left_arm`, ...), for
@@ -698,17 +699,9 @@ export default function TeleopWorkspace({
   cameraSlots?: readonly string[] | null
   /** The calibrated robot model's id: the 3D view loads the robot again when it changes. */
   modelId?: string
-  /** The page's own toolbar items: the run, first on the left. */
-  toolbarStart?: ReactNode
-  /** The page's own toolbar items on the right: health and battery. */
-  toolbarEnd?: ReactNode
-  /** The **Settings** popover's content, given the live session settings
-   *  (null while no run offers them). Null: no **Settings** button. */
-  settings?: ((session: ReactNode | null) => ReactNode) | null
-  /** What the view says while no run is live. */
-  idleHint?: string | null
-  /** Told when the run's IK solver starts or stops being ready. Must be stable. */
-  onSolverReady?: (ready: boolean) => void
+  /** Jelly's battery, shown in full screen where the page's Jelly card is
+   *  hidden (null: no battery to show). */
+  battery?: JellyBattery | null
 }) {
   const toast = useToast()
   const [busy, setBusy] = useState<string | null>(null)
@@ -803,7 +796,7 @@ export default function TeleopWorkspace({
 
   const running = Boolean(state?.running && jogSession)
   const sessionMode: Mode | null = running ? (state?.mode ?? null) : null
-  // The robot drawn is what the session runs, or this robot with none.
+  // The robot drawn is what the session runs, or what Start would run.
   const viewMode: Mode = sessionMode ?? (sim ? "sim" : "hardware")
   // Through a reconnect, so the view isn't rebuilt (and reframed) on a blip.
   const hostRobot = useHeldRobot(hostRobotNow)
@@ -831,7 +824,6 @@ export default function TeleopWorkspace({
   // The sim runs the host's wrist camera setting too.
   const camera: WristCamera = hostRobot?.camera ?? "zed_x_one_s"
   const ready = running && Boolean(state?.ready)
-  useEffect(() => onSolverReady?.(ready), [ready, onSolverReady])
 
   // Where the real lift is, so the model stands at its height even with no
   // run (the lidar scan shows the real robot either way). A sim run's lift
@@ -873,10 +865,12 @@ export default function TeleopWorkspace({
   const [frustaOn, setFrustaOn] = useState(() => loadFlag(FRUSTA_KEY, true))
   const [liveOn, setLiveOn] = useState(() => loadFlag(LIVE_KEY, true))
   const [earlierOn, setEarlierOn] = useState(() => loadFlag(EARLIER_KEY, true))
-  const sceneWanted = sceneAvailable && sceneOn
+  const sceneWanted = headsetSupported && sceneAvailable && sceneOn
   const scene = useSceneStream(sceneWanted)
   const sceneFrame = scene.status?.frame ?? "base"
-  const sceneLine = sceneStatusLine(scene, Boolean(jogSession))
+  // The cameras stream only while Teleop runs: before that the scene needs
+  // Teleop started, whatever camera the host reports missing.
+  const sceneLine = sceneStatusLine(scene, jogSession !== null)
   const cameraNotices = cameraPanelNotices(scene.status)
   // On the lidar map, the scene needs the map's pose even with the map hidden.
   const sceneNeedsMap = sceneWanted && sceneFrame === "map"
@@ -1162,7 +1156,23 @@ export default function TeleopWorkspace({
   const armName = (side: JogArm) => (side === "left" ? "Left" : "Right")
   const liftState = state?.lift ?? null
   const baseState = state?.base ?? null
-  const canMoveArm = ready && Boolean(state?.hasArms) && !executing && !reaching
+  // The headset drives the arms while either grip is held: the page's arm
+  // controls wait until both are released.
+  const owner = running ? armOwner(state) : "none"
+  const headset = running ? (state?.headset ?? null) : null
+  const headsetDriving = owner === "headset"
+  const canMoveArm = ready && Boolean(state?.hasArms) && !executing && !reaching && !headsetDriving
+  // The gripper the view follows while the headset drives: the selected
+  // arm's if it is engaged, else the other.
+  const followArm: JogArm | null = !headsetDriving
+    ? null
+    : headset?.engaged[arm]
+      ? arm
+      : headset?.engaged.left
+        ? "left"
+        : headset?.engaged.right
+          ? "right"
+          : null
   const armLimited = Boolean(state?.armJog?.[arm]?.limited)
   const canDrive = running && Boolean(baseState)
   const canLift = running && Boolean(liftState)
@@ -1417,7 +1427,7 @@ export default function TeleopWorkspace({
 
   // The live session settings come from the VR server: on the camera feeds'
   // connection on a real robot, on one of their own in sim.
-  const settingsWanted = running
+  const settingsWanted = running && headsetSupported
   const ownSocket = useVrSocket(video.host, video.vrPort, settingsWanted && !showCameras)
   const settingsSocket = showCameras ? vrSocket : ownSocket
   const vrOrigin = `https://${vrHostname(video.host)}:${video.vrPort}`
@@ -1449,31 +1459,35 @@ export default function TeleopWorkspace({
     [viewSource, sceneStream]
   )
 
-  // The view fills the window, so the page behind it never scrolls.
+  // Full screen: the 3D view fills the window and the controls float on it.
+  // An in-page overlay, not the browser's Fullscreen API: there the browser
+  // keeps Esc to leave full screen, and Esc must stop motion here.
+  const [fullScreen, setFullScreen] = useState(false)
   useEffect(() => {
+    if (!fullScreen) return
     const overflow = document.body.style.overflow
     document.body.style.overflow = "hidden"
     return () => {
       document.body.style.overflow = overflow
     }
-  }, [])
-  const [popover, setPopover] = useState<"layers" | "settings" | null>(null)
-  const popoverProps = (key: "layers" | "settings") => ({
+  }, [fullScreen])
+  const [popover, setPopover] = useState<"headset" | "layers" | "settings" | null>(null)
+  const popoverProps = (key: "headset" | "layers" | "settings") => ({
     open: popover === key,
     onOpenChange: (open: boolean) =>
       setPopover((current) => (open ? key : current === key ? null : current)),
   })
   const [dockOpen, setDockOpen] = useState(() => loadFlag(DOCK_KEY, true))
-  // The agent's chat.
+  // The agent's chat (full screen only).
   const [agentOpen, setAgentOpen] = useState(() => loadFlag(AGENT_KEY, false))
   const toggleAgent = (open: boolean) => {
     setAgentOpen(open)
     saveSetting(AGENT_KEY, open ? "1" : "0")
   }
   const [telemetryOpen, setTelemetryOpen] = useState(() => loadFlag(TELEMETRY_KEY, false))
-  const showDock = dockOpen
+  const showDock = !fullScreen || dockOpen
 
-  const layersAvailable = lidarAvailable || sceneAvailable
+  const layersAvailable = lidarAvailable || (headsetSupported && sceneAvailable)
   const layerOptions = (
     <>
       <div role="group" aria-label="Layers" className="flex flex-wrap items-center gap-1.5">
@@ -1487,7 +1501,7 @@ export default function TeleopWorkspace({
             />
           </>
         )}
-        {sceneAvailable && (
+        {headsetSupported && sceneAvailable && (
           <>
             <LayerChip
               label="Scene"
@@ -1534,7 +1548,7 @@ export default function TeleopWorkspace({
           </>
         )}
       </div>
-      {sceneAvailable && sceneOn && (
+      {headsetSupported && sceneAvailable && sceneOn && (
         <section className="flex flex-col gap-2 border-t border-white/10 pt-3">
           <div className="flex items-center gap-2">
             <span className="text-white/55">Scene</span>
@@ -1631,13 +1645,32 @@ export default function TeleopWorkspace({
 
   const viewHint = viewSource
     ? `Looking from the ${viewSource.label.toLowerCase()}. Drag or scroll the view to go back to the free view.`
-    : null
+    : fullScreen
+      ? null
+      : driving
+        ? "Drag to orbit, scroll to zoom."
+        : handles === "arrows"
+          ? "Drag the ball to move the target where you look. Drag an arrow or square to move it along the gripper's axes. Drag empty space to orbit, scroll to zoom."
+          : handles === "rings"
+            ? "Drag the ball to move the target where you look. Drag a ring to turn it. Drag empty space to orbit, scroll to zoom."
+            : "Drag the ball to move the target where you look, and scroll while dragging to push it away or pull it closer. Drag empty space to orbit, scroll to zoom."
   const targetShown = target && !driving
   const footer = (viewHint || targetShown || plan || previewArms.length > 0) && (
-    <div className="pointer-events-none absolute bottom-3 left-1/2 z-10 flex max-w-[min(44rem,calc(100%-9rem))] -translate-x-1/2 flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-lg border border-white/10 bg-black/65 px-3 py-1.5 text-xs text-white/50 backdrop-blur">
+    <div
+      className={cn(
+        "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/50",
+        fullScreen
+          ? "pointer-events-none absolute bottom-3 left-1/2 z-10 max-w-[min(44rem,calc(100%-9rem))] -translate-x-1/2 justify-center rounded-lg border border-white/10 bg-black/65 px-3 py-1.5 backdrop-blur"
+          : "border-t border-white/10 px-4 py-2.5"
+      )}
+    >
       {viewHint && (
         <span className="flex items-center gap-1.5">
-          <Video className="size-4 shrink-0" />
+          {viewSource ? (
+            <Video className="size-4 shrink-0" />
+          ) : (
+            <Move3d className="size-4 shrink-0" />
+          )}
           {viewHint}
         </span>
       )}
@@ -1659,7 +1692,12 @@ export default function TeleopWorkspace({
         </>
       )}
       {plan && plannedArms.length > 0 && (
-        <span className={planShort.length ? "text-amber-300" : "text-emerald-300"}>
+        <span
+          className={cn(
+            !fullScreen && "ml-auto",
+            planShort.length ? "text-amber-300" : "text-emerald-300"
+          )}
+        >
           {plan.reach
             ? reachPlanLine(plan.reach)
             : planShort.length === 0
@@ -1675,7 +1713,10 @@ export default function TeleopWorkspace({
       {!plan && previewArms.length > 0 && (
         <span
           data-testid="jog-preview"
-          className={previewShort.length ? "text-amber-300" : "text-emerald-300"}
+          className={cn(
+            !fullScreen && "ml-auto",
+            previewShort.length ? "text-amber-300" : "text-emerald-300"
+          )}
         >
           {previewShort.length === 0
             ? previewArms.length > 1
@@ -1692,21 +1733,63 @@ export default function TeleopWorkspace({
     </div>
   )
 
-  const overlayCard =
-    "pointer-events-auto border-white/15 bg-[#121214]/90 shadow-xl shadow-black/40 backdrop-blur"
+  const overlayCard = fullScreen
+    ? "pointer-events-auto border-white/15 bg-[#121214]/90 shadow-xl shadow-black/40 backdrop-blur"
+    : ""
 
   return (
-    <>
-      {/* The view fills the window and the column of controls floats on
-          its right edge. */}
-      <div data-testid="teleop-layout" className="fixed inset-0 bg-[#0d0d0f]">
-        <div className="absolute inset-0">
+    <div className="flex min-w-0 flex-col gap-4">
+      {runProblem && !fullScreen && (
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-4 py-3 text-sm text-amber-200"
+        >
+          {runProblem}
+        </div>
+      )}
+      {!jogSession && !sim && (
+        <p className="text-sm text-white/50">
+          On the robot, the arms hold their pose when {headsetSupported ? "Teleop" : "Jog"} starts.
+          They move when you press <strong className="text-white/80">Execute move</strong> or hold a
+          jog button{headsetSupported ? ", or hold both grips on the headset controllers" : ""}. The
+          lift and base move only while you hold their controls.
+        </p>
+      )}
+
+      {/* One tree in both layouts, so the 3D view keeps its state when it
+          goes full screen. On the page, the view and a column of controls
+          sit side by side; in full screen the view fills the window and the
+          column floats on its right edge. */}
+      <div
+        data-testid="teleop-layout"
+        data-fullscreen={fullScreen ? "true" : undefined}
+        className={cn(
+          fullScreen
+            ? "fixed inset-0 z-50 bg-[#0d0d0f]"
+            : "grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-start"
+        )}
+      >
+        <div
+          className={cn(
+            fullScreen
+              ? "absolute inset-0"
+              : "flex min-w-0 flex-col rounded-xl border border-white/10 bg-white/[0.02]"
+          )}
+        >
           <div
             ref={stage}
             data-testid="teleop-stage"
-            className={cn("relative h-full", (placing || scenePicking) && "cursor-crosshair")}
+            className={cn(
+              "relative",
+              fullScreen
+                ? "h-full"
+                : running
+                  ? "h-[clamp(420px,72vh,1000px)]"
+                  : "h-[clamp(420px,64vh,680px)]",
+              (placing || scenePicking) && "cursor-crosshair"
+            )}
           >
-            <div className="absolute inset-0 overflow-hidden">
+            <div className={cn("absolute inset-0 overflow-hidden", !fullScreen && "rounded-t-xl")}>
               <Suspense
                 fallback={
                   <div className="flex h-full items-center justify-center gap-2 text-sm text-white/45">
@@ -1732,7 +1815,7 @@ export default function TeleopWorkspace({
                   lidar={jogLidar}
                   armControls={!driving}
                   scene={teleopScene}
-                  followArm={null}
+                  followArm={followArm}
                   viewCamera={viewCamera}
                   onViewFree={viewFree}
                   onCameraLinks={setCameraLinks}
@@ -1752,7 +1835,14 @@ export default function TeleopWorkspace({
             {/* The toolbars along the top edge. */}
             <div className="pointer-events-none absolute inset-x-3 top-3 z-30 flex flex-wrap items-start gap-2">
               <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
-                {toolbarStart}
+                {fullScreen && headsetSupported && (
+                  <HeadsetPopover
+                    headset={headset}
+                    owner={owner}
+                    running={running}
+                    {...popoverProps("headset")}
+                  />
+                )}
                 {offeredViews.length > 0 && (
                   <label
                     className={cn(
@@ -1826,37 +1916,25 @@ export default function TeleopWorkspace({
                   ))}
               </div>
               <div className="pointer-events-auto ml-auto flex flex-wrap items-center justify-end gap-1.5">
-                {toolbarEnd}
-                {settings && (
+                {settingsWanted && (
                   <OverlayPopover
-                    label="Settings"
-                    icon={<Settings2 />}
+                    label="Session settings"
+                    icon={<SlidersHorizontal />}
                     align="right"
-                    title="Settings for this session and for the robot"
+                    title="Box mode, grip force, reach and the other live settings"
                     panelClassName="w-[min(26rem,calc(100vw-2rem))]"
                     {...popoverProps("settings")}
                   >
-                    {settings(
-                      settingsWanted ? (
-                        <>
-                          <SessionSettings socket={settingsSocket} embedded show={drivesFromPage} />
-                          {!settingsSocket && (
-                            <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3 text-white/45">
-                              <span className="min-w-0 flex-1">
-                                If the settings never load, authorize the robot&apos;s certificate
-                                once.
-                              </span>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => authorizeCert(vrOrigin)}
-                              >
-                                <ShieldCheck /> Authorize
-                              </Button>
-                            </div>
-                          )}
-                        </>
-                      ) : null
+                    <SessionSettings socket={settingsSocket} embedded />
+                    {!settingsSocket && (
+                      <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3 text-white/45">
+                        <span className="min-w-0 flex-1">
+                          If the settings never load, authorize the robot&apos;s certificate once.
+                        </span>
+                        <Button variant="outline" size="sm" onClick={() => authorizeCert(vrOrigin)}>
+                          <ShieldCheck /> Authorize
+                        </Button>
+                      </div>
                     )}
                   </OverlayPopover>
                 )}
@@ -1870,12 +1948,36 @@ export default function TeleopWorkspace({
                     <OctagonX /> Stop motion <Kbd>Esc</Kbd>
                   </button>
                 )}
+                {fullScreen && battery && (
+                  <span
+                    data-testid="fullscreen-battery"
+                    className="flex h-8 items-center rounded-md border border-white/15 bg-black/65 px-2.5 backdrop-blur"
+                  >
+                    <BatteryIndicator battery={battery} />
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPopover(null)
+                    setFullScreen((on) => !on)
+                  }}
+                  title={
+                    fullScreen
+                      ? "Back to the page"
+                      : "Fill the window with the 3D view. Press F11 to hide the browser's bars too."
+                  }
+                  className={TOOLBAR_BUTTON}
+                >
+                  {fullScreen ? <Minimize2 /> : <Maximize2 />}
+                  {fullScreen ? "Exit full screen" : "Full screen"}
+                </button>
               </div>
             </div>
 
             {/* Status, centred under the toolbars and above the footer. */}
             <div className="pointer-events-none absolute inset-x-3 top-14 z-10 flex flex-col items-center gap-2">
-              {runProblem && (
+              {runProblem && fullScreen && (
                 <span
                   role="alert"
                   className="rounded-lg border border-amber-400/30 bg-black/75 px-3 py-1.5 text-xs text-amber-200"
@@ -1895,39 +1997,53 @@ export default function TeleopWorkspace({
                 </span>
               )}
             </div>
-            <div className="pointer-events-none absolute inset-x-3 bottom-14 z-10 flex justify-center">
+            <div
+              className={cn(
+                "pointer-events-none absolute inset-x-3 z-10 flex justify-center",
+                fullScreen ? "bottom-14" : "bottom-3"
+              )}
+            >
               {lostLink ? (
                 <span className="flex items-center gap-2 rounded-full border border-amber-400/30 bg-black/70 px-3 py-1.5 text-xs text-amber-200">
                   <Loader2 className="size-3.5 animate-spin" /> Reconnecting to the robot…
                 </span>
               ) : (
-                !running &&
-                idleHint && (
-                  <span
-                    data-testid="idle-hint"
-                    className="rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70"
-                  >
-                    {idleHint}
+                !running && (
+                  <span className="rounded-full border border-white/10 bg-black/60 px-3 py-1.5 text-xs text-white/70">
+                    {fullScreen
+                      ? "Exit full screen and press Start to drive Axol."
+                      : "Press Start to drive Axol."}
                   </span>
                 )
               )}
             </div>
-            {/* With the controls open on a wide enough screen, the chat
-                opens left of them. With them closed, it opens at the right
-                edge, below the collapsed controls bar. */}
-            <AgentBubble
-              open={agentOpen}
-              onOpenChange={toggleAgent}
-              panelClassName={dockOpen ? "min-[800px]:right-[calc(360px+1.5rem)]" : "top-32"}
-            />
-            {footer}
+            {fullScreen && (
+              // With the controls open on a wide enough screen, the chat
+              // opens left of them. With them closed, it opens at the right
+              // edge, below the collapsed controls bar.
+              <AgentBubble
+                open={agentOpen}
+                onOpenChange={toggleAgent}
+                panelClassName={dockOpen ? "min-[800px]:right-[calc(360px+1.5rem)]" : "top-32"}
+              />
+            )}
+            {fullScreen && footer}
           </div>
+          {!fullScreen && footer}
         </div>
 
         <aside
           aria-label="Controls"
-          className="pointer-events-none absolute top-14 right-3 bottom-[4.5rem] z-20 flex w-[min(360px,calc(100%-1.5rem))] min-w-0 flex-col gap-3 overflow-y-auto"
+          className={cn(
+            "flex min-w-0 flex-col gap-3",
+            fullScreen &&
+              "pointer-events-none absolute top-14 right-3 bottom-[4.5rem] z-20 w-[min(360px,calc(100%-1.5rem))] overflow-y-auto"
+          )}
         >
+          {!fullScreen && headsetSupported && (
+            <HeadsetCard headset={headset} owner={owner} running={running} />
+          )}
+
           <Card className={cn("gap-3 p-4", overlayCard)}>
             <div className="flex items-center gap-1.5">
               <div
@@ -1943,7 +2059,7 @@ export default function TeleopWorkspace({
                     aria-selected={shownTab === t.key}
                     onClick={() => {
                       selectTab(t.key)
-                      if (!dockOpen) {
+                      if (fullScreen && !dockOpen) {
                         setDockOpen(true)
                         saveSetting(DOCK_KEY, "1")
                       }
@@ -1972,20 +2088,22 @@ export default function TeleopWorkspace({
                   <CircleQuestionMark />
                 </Button>
               )}
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-expanded={dockOpen}
-                aria-label={dockOpen ? "Hide controls" : "Show controls"}
-                title={dockOpen ? "Hide controls" : "Show controls"}
-                onClick={() => {
-                  setDockOpen(!dockOpen)
-                  saveSetting(DOCK_KEY, dockOpen ? "0" : "1")
-                }}
-                className="shrink-0 px-1.5"
-              >
-                <ChevronDown className={cn("transition-transform", dockOpen && "rotate-180")} />
-              </Button>
+              {fullScreen && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={dockOpen}
+                  aria-label={dockOpen ? "Hide controls" : "Show controls"}
+                  title={dockOpen ? "Hide controls" : "Show controls"}
+                  onClick={() => {
+                    setDockOpen(!dockOpen)
+                    saveSetting(DOCK_KEY, dockOpen ? "0" : "1")
+                  }}
+                  className="shrink-0 px-1.5"
+                >
+                  <ChevronDown className={cn("transition-transform", dockOpen && "rotate-180")} />
+                </Button>
+              )}
             </div>
             {showDock && (
               <>
@@ -2003,7 +2121,17 @@ export default function TeleopWorkspace({
                 )}
                 {helpOpen && <ControlsHelp gamepad={gamepad} />}
 
-                {shownTab === "arm" && (
+                {headsetDriving && (shownTab === "arm" || shownTab === "jog") && (
+                  <p
+                    role="status"
+                    data-testid="headset-driving"
+                    className="rounded-lg border border-[#eff483]/30 bg-[#eff483]/[0.06] px-3 py-2 text-xs text-[#eff483]"
+                  >
+                    The headset is driving the arms. Release both grips to use this page.
+                  </p>
+                )}
+
+                {shownTab === "arm" && !headsetDriving && (
                   <div role="tabpanel" aria-label="Arm" className="flex flex-col gap-4">
                     <p className="text-xs text-white/50">
                       Plan a move of one gripper to the target, then execute it.
@@ -2315,7 +2443,7 @@ export default function TeleopWorkspace({
                   </div>
                 )}
 
-                {shownTab === "jog" && (
+                {shownTab === "jog" && !headsetDriving && (
                   <div role="tabpanel" aria-label="Jog" className="flex flex-col gap-4">
                     <p className="text-xs text-white/50">
                       Hold a button to move the {arm} gripper. It stops when you let go.
@@ -2526,7 +2654,7 @@ export default function TeleopWorkspace({
           />
         </aside>
       </div>
-    </>
+    </div>
   )
 }
 

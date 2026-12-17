@@ -306,9 +306,16 @@ def test_a_leaning_gripper_comes_in_along_its_fingers(
     assert np.degrees(np.arccos(way[2])) == pytest.approx(30.0, abs=1.0)
     off = _held_at(session) - top
     assert off[2] == pytest.approx(servoing.HIDES_M, abs=0.006)
-    # Back along the fingers, which lean: over the robot's side of the part.
-    assert off[0] == pytest.approx(-0.577 * off[2], abs=0.01)
+    # Back along the fingers, which lean: over the robot's side of the part,
+    # on the line the fingers come in along. That line runs through the
+    # grasp, which sits in the part 1.9 cm under its top, so it meets the
+    # top's height about 1.1 cm short of the middle (not through the top).
+    assert off[0] < -0.01
     assert off[1] == pytest.approx(0.0, abs=0.005)
+    fingers = np.array(quat_axes(chosen.grasp.grasp[1])[2])
+    from_grasp = _held_at(session) - np.asarray(chosen.grasp.grasp[0])
+    across = from_grasp - fingers * float(from_grasp @ fingers)
+    assert float(np.linalg.norm(across)) <= servoing.CENTRED_M + 0.001
     assert np.asarray(after.grasp.point) == pytest.approx(top, abs=0.008)
 
 

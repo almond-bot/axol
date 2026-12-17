@@ -137,6 +137,33 @@ def test_fastapi_read_only_routes_without_hardware(tmp_path: Path) -> None:
         assert client.get("/api/not-real").status_code == 404
 
 
+def test_the_agent_page_is_served_under_agent(tmp_path: Path) -> None:
+    """The control panel owns /; the agent page (web/agent) is staged at agent/."""
+    static = tmp_path / "dist"
+    (static / "assets").mkdir(parents=True)
+    (static / "agent" / "assets").mkdir(parents=True)
+    (static / "index.html").write_text("<html>panel</html>")
+    (static / "agent" / "index.html").write_text("<html>agent</html>")
+    (static / "agent" / "assets" / "page.js").write_text("console.log('agent')")
+    app = app_module.create_app(static_dir=static)
+
+    with TestClient(app) as client:
+        moved = client.get("/agent", follow_redirects=False)
+        assert moved.status_code == 307
+        assert moved.headers["location"] == "/agent/"
+        assert client.get("/agent/").text == "<html>agent</html>"
+        assert client.get("/agent/anything").text == "<html>agent</html>"
+        asset = client.get("/agent/assets/page.js")
+        assert asset.text == "console.log('agent')"
+        assert asset.headers["cache-control"].startswith("public")
+        assert client.get("/agent/index.html").headers["cache-control"] == "no-cache"
+        # The control panel's own routes, including ones that start with
+        # "agent" but aren't the agent page.
+        assert client.get("/").text == "<html>panel</html>"
+        assert client.get("/control/operations").text == "<html>panel</html>"
+        assert client.get("/agents").text == "<html>panel</html>"
+
+
 def _battery_threads() -> set[object]:
     import threading
 

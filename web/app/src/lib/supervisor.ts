@@ -210,13 +210,6 @@ export interface ServerInfo {
   commit?: string | null
   /** Tag-pinned git tool install (true) vs dev checkout (false). */
   releaseInstall?: boolean
-  /** What the host can do, e.g. "scene" (older hosts omit this). */
-  features?: string[]
-}
-
-/** Whether the host builds the 3D scene from its depth cameras. */
-export function hasScene(info: ServerInfo | null | undefined): boolean {
-  return Array.isArray(info?.features) && info.features.includes("scene")
 }
 
 export async function fetchInfo(): Promise<ServerInfo> {
@@ -506,8 +499,6 @@ export interface MotorHealth {
   status: string | null
   temperature: number | null
   voltage: number | null
-  /** Joint angle in radians, or null with no fresh reading (older hosts omit it). */
-  position?: number | null
 }
 
 /** A motor an operation must not drive through: unreachable or errored. */
@@ -1389,10 +1380,10 @@ export interface PolicyState {
 /**
  * How the robot computer keeps Teleop running with no page open: the
  * cameras, the 3D scene and the IK solver, with the arm motors off. It never
- * turns the arm motors on: that is the page's Motors switch.
+ * turns the arm motors on: that is the Motors switch.
  */
 export interface KeepReadyStatus {
-  /** The robot computer starts Teleop by itself (the installed service does). */
+  /** The robot computer starts Teleop by itself. */
   enabled: boolean
   /** `paused`: an operator stopped Teleop, and it stays stopped until started. */
   state: "off" | "paused" | "waiting" | "connecting" | "starting" | "ready"
@@ -1421,9 +1412,10 @@ export interface OpStatus {
    *  own probe afterwards could not prove them torque-free either, so it
    *  keeps the robot reserved (older hosts omit this). */
   lockout?: boolean
-  /** Absent on a host that predates it. */
+  /** How the host keeps Teleop ready (absent on a host that predates it). */
   keepReady?: KeepReadyStatus
-  /** The running Teleop's arm motors; null while no Teleop runs. */
+  /** The running Teleop's arm motors; null while no Teleop runs (absent on
+   *  a host that predates the Motors switch). */
   motors?: MotorsState | null
 }
 
@@ -1800,26 +1792,6 @@ export async function runCommand(
       body: JSON.stringify({ command, args }),
     })
   )
-}
-
-/**
- * Start a setup or calibration command as a run the page can follow: its
- * hands-on steps wait for `sendSessionInput`. Rejects when the host refuses
- * it or the command fails to start.
- */
-export async function startCalibrationRun(
-  command: string,
-  args: Record<string, unknown>
-): Promise<SessionInfo> {
-  const { session } = await json<{ session: SessionInfo }>(
-    await fetch(apiUrl("/api/diagnostics/run"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ command, args }),
-    })
-  )
-  if (session.status === "error") throw new Error(session.error ?? "The run could not start.")
-  return session
 }
 
 export async function stopSession(id: string): Promise<SessionInfo> {

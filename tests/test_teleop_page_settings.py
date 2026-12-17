@@ -23,7 +23,7 @@ from almond_axol.settings import resolve_robot_model
 
 PAGE = (
     Path(__file__).resolve().parents[1]
-    / "web/app/src/components/teleop/teleop-settings.tsx"
+    / "web/agent/src/components/teleop/teleop-settings.tsx"
 )
 # What the page can draw: a switch, a menu, a slider or a number.
 DRAWN = {"boolean", "select", "number"}

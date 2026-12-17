@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import * as api from "./supervisor"
+import * as telemetry from "./telemetry"
 
 const session = {
   id: "s1",
@@ -116,6 +117,34 @@ describe("supervisor API client", () => {
     )
   })
 
+  it("switches Teleop's arm motors and asks the host to prepare a start", async () => {
+    const motors = { on: true, changing: null, error: null, switchable: true }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push({ url: String(input), init })
+        return String(input).endsWith("/api/teleop/motors")
+          ? response({ motors })
+          : response(session)
+      })
+    )
+    expect(await api.setTeleopMotors(true)).toEqual(motors)
+    await api.startOperation("collect-data", {}, undefined, true)
+    await api.startOperation("collect-data", {})
+    expect(requests[0].url.endsWith("/api/teleop/motors")).toBe(true)
+    expect(requests[0].init?.method).toBe("POST")
+    expect(requests[0].init?.body).toBe('{"on":true}')
+    expect(JSON.parse(String(requests[1].init?.body)).prepare).toBe(true)
+    // A plain start leaves the field out, for a host that predates it.
+    expect(String(requests[2].init?.body)).not.toContain("prepare")
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => response({ error: "Teleop is starting. Try again in a moment." }, 409))
+    )
+    await expect(api.setTeleopMotors(true)).rejects.toThrow("Teleop is starting")
+  })
+
   it("sends the teleop stop choice for the arms", async () => {
     await api.stopOperation()
     await api.stopOperation("hold")
@@ -222,5 +251,47 @@ describe("supervisor API client", () => {
         temperature: 77.6,
       })
     ).toBe("L shoulder 1: over temperature (78°C)")
+  })
+})
+
+describe("telemetry API client", () => {
+  beforeEach(() => {
+    api.setServerBase("")
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes("/history")) return response({ frames: [] })
+        if (url.includes("/motors/")) return response({ arm: "left", joint: "ELBOW" })
+        if (url.endsWith("/api/diagnostics/run")) return response({ run: null, session })
+        if (url.endsWith("/api/diagnostics/runs")) return response({ runs: [], removed: 2 })
+        if (url.includes("/api/diagnostics/runs/")) {
+          return response({ meta: { id: "run1" }, frames: [], log: [] })
+        }
+        return response({ state: "connected", sampleHz: 10, slow: {}, slowT: null, latest: null })
+      })
+    )
+  })
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("covers telemetry, motor, and diagnostic run endpoints", async () => {
+    expect((await telemetry.fetchTelemetry()).sampleHz).toBe(10)
+    expect(await telemetry.fetchTelemetryHistory(60, 20)).toEqual({ frames: [] })
+    expect(await telemetry.fetchMotorDetails("left", "ELBOW")).toMatchObject({ joint: "ELBOW" })
+    expect(await telemetry.startDiagnosticsRun("rom-test", { arm: "left" })).toMatchObject({
+      run: null,
+    })
+    expect(await telemetry.fetchDiagnosticsRuns()).toEqual({ runs: [], removed: 2 })
+    expect(await telemetry.clearDiagnosticsRuns()).toEqual({ runs: [], removed: 2 })
+    expect((await telemetry.fetchDiagnosticsRun("run1")).meta.id).toBe("run1")
+  })
+
+  it("surfaces telemetry HTTP failures", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => response({}, 503))
+    )
+    await expect(telemetry.fetchTelemetry()).rejects.toThrow("HTTP 503")
   })
 })

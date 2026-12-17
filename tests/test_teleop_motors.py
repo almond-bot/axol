@@ -147,6 +147,17 @@ class TeleopMotorsTest(unittest.IsolatedAsyncioTestCase):
 
         assert motors_off is False
         assert teleop._robot.calls == ["connect", "enable"]
+        # On, but held where they are: nothing moves until the switch.
+        assert teleop._motors_held is True
+        assert teleop.motors_state()["on"] is True
+
+    async def test_a_default_start_is_never_held(self) -> None:
+        teleop = _teleop(start_motors=True, robot=_Robot(holding=True))
+        teleop._motors_held = True
+
+        await teleop._connect_arms()
+
+        assert teleop._motors_held is False
 
     async def test_the_default_start_turns_the_motors_on(self) -> None:
         teleop = _teleop(start_motors=True)
@@ -216,7 +227,53 @@ class TeleopMotorsTest(unittest.IsolatedAsyncioTestCase):
         assert "left elbow did not answer" in state["error"]
         assert teleop._robot.calls[-2:] == ["enable", "connect"]
 
+    async def test_turning_on_held_motors_moves_the_arms_to_rest(self) -> None:
+        teleop = _teleop()
+        teleop._motors_held = True
+        teleop._arbiter = _arbiter()
+
+        state = await _switch(teleop, True)
+
+        assert state["on"] is True
+        assert state["error"] is None
+        assert teleop._motors_held is False
+        # Already enabled: only the move to rest and the IK are started.
+        assert "enable" not in teleop._robot.calls
+        assert teleop._core.calls == ["resync", "request_reset", "resume_ik"]
+        teleop._arbiter.release_page_arms.assert_called_once()
+
+    async def test_held_arms_far_from_zero_stay_held(self) -> None:
+        teleop = _teleop()
+        teleop._motors_held = True
+        teleop._robot.positions = (_arm(90, 0, 0, 0), _arm())
+
+        state = await _switch(teleop, True)
+
+        assert state["on"] is True
+        assert state["error"]
+        assert teleop._motors_held is True
+        assert teleop._core.calls == []
+
     # -- turning the motors off ------------------------------------------------------
+
+    async def test_turning_held_motors_off_parks_with_the_ik_running(self) -> None:
+        teleop = _teleop()
+        teleop._motors_held = True
+        order: list[str] = []
+
+        async def park() -> bool:
+            order.append("park")
+            assert teleop._core.calls == ["resume_ik"]
+            return False
+
+        teleop._park_arms = park  # type: ignore[method-assign]
+
+        state = await _switch(teleop, False)
+
+        assert state["on"] is False
+        assert order == ["park"]
+        assert teleop._motors_held is False
+        assert teleop._robot.calls[:2] == ["disable", "connect"]
 
     async def test_turning_off_parks_then_disables_and_reads_on(self) -> None:
         teleop = _teleop()
@@ -356,6 +413,169 @@ class TeleopMotorsTest(unittest.IsolatedAsyncioTestCase):
         thread.join(1.0)
 
         assert done.is_set()
+
+
+class _HeldCore(_Core):
+    """The core as enable() drives it after the IK worker is up."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trajectories: list[Any] = []
+
+    def set_initial_grips(self, *_args: Any) -> None:
+        pass
+
+    def set_solution(self, *_args: Any) -> None:
+        pass
+
+    def seed_filters(self, *_args: Any) -> None:
+        pass
+
+    def prepare_haptics(self) -> None:
+        pass
+
+    def set_startup_trajectory(self, trajectory: Any) -> None:
+        self.calls.append("startup_trajectory")
+        self.trajectories.append(trajectory)
+
+
+class _HeldRobot(_Robot):
+    """Axol on hardware with its guarded engine and a disconnect that holds."""
+
+    def __init__(self, *, holding: bool, positions: Any) -> None:
+        super().__init__(holding=holding)
+        self.positions = positions
+
+    async def disconnect(self) -> None:
+        self.calls.append("disconnect")
+
+
+def _enable_teleop(robot: _HeldRobot) -> VRTeleop:
+    """A motors-off session with the VR server, IK worker and loop faked."""
+    teleop = _teleop(start_motors=False, robot=robot)
+    teleop._config = SimpleNamespace(start_motors=False, park_to_zero=False)
+    teleop._core = _HeldCore()
+    teleop._vr_server = SimpleNamespace(enable=AsyncMock(), disable=AsyncMock())
+    teleop._vr_thread = None
+    teleop._vr_loop = None
+    teleop._vr_stop = threading.Event()
+    teleop._vr_ready = threading.Event()
+    teleop._vr_start_error = None
+    teleop._vr_cleanup_error = None
+    teleop._ik_thread = None
+    teleop._ik_stop = threading.Event()
+    teleop._parent_conn = None
+    teleop._ik_process = None
+    teleop._kinematics_config = None
+    teleop._live = SimpleNamespace(announce=Mock(), apply=Mock())
+    teleop._ik_loop = lambda: None  # type: ignore[method-assign]
+    return teleop
+
+
+class HeldMotorsStartTest(unittest.IsolatedAsyncioTestCase):
+    """A motors-off start that finds the motors holding never moves the arms."""
+
+    def setUp(self) -> None:
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    async def _enable(self, teleop: VRTeleop) -> None:
+        ctx = SimpleNamespace(
+            Pipe=lambda: (Mock(), Mock()),
+            Process=lambda **_kwargs: Mock(pid=1),
+        )
+        ready = ("ready", np.zeros(14), list(range(7)), list(range(7, 14)), ["traj"])
+        try:
+            with (
+                patch.object(
+                    teleop_module.multiprocessing, "get_context", return_value=ctx
+                ),
+                patch.object(teleop_module, "wait_for_ik_ready", return_value=ready),
+            ):
+                async with asyncio.timeout(5.0):
+                    await teleop.enable()
+        finally:
+            teleop._vr_stop.set()
+            if teleop._vr_thread is not None:
+                teleop._vr_thread.join(2.0)
+            if teleop._ik_thread is not None:
+                teleop._ik_thread.join(2.0)
+
+    async def test_held_arms_near_zero_get_no_startup_trajectory(self) -> None:
+        # Within the start-pose tolerance a motors-on start would play the
+        # trajectory to rest: a motors-off start must not.
+        robot = _HeldRobot(holding=True, positions=(_arm(5, 0, 0, 10), _arm(-5)))
+        teleop = _enable_teleop(robot)
+
+        await self._enable(teleop)
+
+        assert teleop._core.trajectories == []
+        assert "startup_trajectory" not in teleop._core.calls
+        assert teleop._core.calls[-2:] == ["pause_ik", "resync"]
+        assert teleop._motors_held is True
+        assert teleop.motors_state()["on"] is True
+        assert robot.calls[:2] == ["connect", "enable"]
+
+    async def test_held_arms_far_from_zero_start_without_a_refusal(self) -> None:
+        # The motors-on start refuses this pose (and the keeper would retry
+        # it forever); held in place, the session starts and stays up.
+        robot = _HeldRobot(holding=True, positions=(_arm(90, 0, 0, 60), _arm(-90)))
+        teleop = _enable_teleop(robot)
+
+        await self._enable(teleop)
+
+        assert teleop._core.trajectories == []
+        assert teleop._motors_held is True
+        assert not getattr(teleop, "_hold_on_disable", False)
+
+    async def test_limp_arms_still_start_with_the_motors_off(self) -> None:
+        robot = _HeldRobot(holding=False, positions=(_arm(5), _arm()))
+        teleop = _enable_teleop(robot)
+
+        await self._enable(teleop)
+
+        assert teleop._core.trajectories == []
+        assert teleop._motors_on is False
+        assert teleop._motors_held is False
+        assert "enable" not in robot.calls
+
+    async def test_a_plain_stop_leaves_held_arms_holding(self) -> None:
+        robot = _HeldRobot(holding=True, positions=(_arm(30), _arm()))
+        teleop = _teleop(robot=robot)
+        teleop._motors_held = True
+        teleop._park_arms = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        teleop._ik_thread = None
+        teleop._vr_thread = None
+        teleop._parent_conn = None
+        teleop._ik_process = None
+
+        with patch.object(
+            teleop_module, "take_requested_stop_choice", return_value=None
+        ):
+            await teleop._disable()
+
+        assert "disconnect" in robot.calls
+        assert "disable" not in robot.calls
+        teleop._park_arms.assert_not_awaited()
+
+    async def test_a_stop_that_chose_rest_parks_held_arms(self) -> None:
+        robot = _HeldRobot(holding=True, positions=(_arm(30), _arm()))
+        teleop = _teleop(robot=robot)
+        teleop._motors_held = True
+        teleop._park_arms = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        teleop._ik_thread = None
+        teleop._vr_thread = None
+        teleop._parent_conn = None
+        teleop._ik_process = None
+
+        with patch.object(
+            teleop_module, "take_requested_stop_choice", return_value="rest"
+        ):
+            await teleop._disable()
+
+        teleop._park_arms.assert_awaited_once()
+        assert teleop._core.calls == ["resume_ik"]
+        assert "disable" in robot.calls
 
 
 if __name__ == "__main__":

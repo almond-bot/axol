@@ -119,10 +119,16 @@ def request_stop_choice(choice: str | None) -> None:
 
 def take_stop_choice() -> str:
     """Return the stop choice for this teardown and clear it (default ``"rest"``)."""
+    return take_requested_stop_choice() or "rest"
+
+
+def take_requested_stop_choice() -> str | None:
+    """Return the stop choice an operator made for this teardown, or None when
+    nobody chose (a plain Stop, a server shutdown), and clear it."""
     global _stop_choice
     with _stop_lock:
         choice, _stop_choice = _stop_choice, None
-    return choice or "rest"
+    return choice
 
 
 @contextlib.contextmanager

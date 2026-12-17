@@ -6,7 +6,7 @@ import {
   useAxolSettings,
   type AxolSettingDef,
   type AxolSettingValue,
-} from "@/lib/axol-link"
+} from "@almond/axol-vr-client"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { groupSettings, loadOpen, loadTab, saveOpen, saveTab } from "@/lib/session-settings"
@@ -39,12 +39,9 @@ import { cn } from "@/lib/utils"
 export function SessionSettings({
   socket,
   embedded = false,
-  show,
 }: {
   socket: WebSocket | null
   embedded?: boolean
-  /** Which announced settings to offer; all of them when left out. */
-  show?: (def: AxolSettingDef) => boolean
 }) {
   // useAxolSettings wants a ref; a fresh object per socket re-runs its
   // subscription effect on every (re)connect.
@@ -54,11 +51,8 @@ export function SessionSettings({
   const [tab, setTab] = useState(loadTab)
 
   const groups = useMemo(
-    () =>
-      settings
-        ? groupSettings(show ? settings.schema.filter(show) : settings.schema, settings.values)
-        : [],
-    [settings, show]
+    () => (settings ? groupSettings(settings.schema, settings.values) : []),
+    [settings]
   )
   if (!settings || groups.length === 0)
     return embedded ? (

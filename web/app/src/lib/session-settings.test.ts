@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
-import type { AxolSettingDef } from "@/lib/axol-link"
-import { drivesFromPage, groupSettings } from "./session-settings"
+import type { AxolSettingDef } from "@almond/axol-vr-client"
+import { groupSettings } from "./session-settings"
 
 const def = (key: string, over: Partial<AxolSettingDef> = {}): AxolSettingDef => ({
   key,
@@ -43,23 +43,5 @@ describe("groupSettings", () => {
         g.defs.map((d) => d.key)
       )
     ).toEqual(["haptics", "haptic_near", "box_grasp"])
-  })
-})
-
-describe("drivesFromPage", () => {
-  it("keeps the settings the page uses and drops the controller ones", () => {
-    const schema = [
-      def("reengage"),
-      def("hold_to_engage"),
-      def("position_multiplier"),
-      def("gripper_torque"),
-      def("teleop_max_vel"),
-      def("haptics", { group: "Haptics" }),
-      def("box_mode", { group: "Box mode" }),
-    ]
-    expect(schema.filter(drivesFromPage).map((d) => d.key)).toEqual([
-      "gripper_torque",
-      "teleop_max_vel",
-    ])
   })
 })

@@ -7,7 +7,9 @@ import argparse
 import asyncio
 import copy
 import dataclasses
+import json
 import os
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -475,7 +477,7 @@ class ReadyKeeperDecisionTest(unittest.IsolatedAsyncioTestCase):
 
 
 class StreamingCameraSpecTest(unittest.TestCase):
-    def test_streaming_is_forced_on_for_every_assigned_camera(self) -> None:
+    def test_streaming_off_gets_a_resolution_and_opt_outs_stay(self) -> None:
         saved = {
             "serials": {"overhead": 41234567, "left_arm": "51234567", "right_arm": ""},
             "stream_resolution": "off",
@@ -490,10 +492,10 @@ class StreamingCameraSpecTest(unittest.TestCase):
         assert spec is not None
         self.assertEqual(saved, before)  # the saved spec is left as it was
         self.assertEqual(spec["stream_resolution"], ready.DEFAULT_STREAM_RESOLUTION)
-        # A switched-off camera streams, an eye choice is kept, and a slot
-        # with no camera stays as saved.
+        # Every per-camera choice is kept: a camera the operator opted out of
+        # stays out.
         self.assertEqual(
-            spec["stream"], {"overhead": True, "left_arm": "left", "right_arm": False}
+            spec["stream"], {"overhead": False, "left_arm": "left", "right_arm": False}
         )
         self.assertEqual(spec["record_resolution"], "HD1200")
         self.assertEqual(spec["record"], {"overhead": "both"})
@@ -504,7 +506,7 @@ class StreamingCameraSpecTest(unittest.TestCase):
         )
         assert spec is not None
         self.assertEqual(spec["stream_resolution"], "HD1200")
-        self.assertEqual(spec["stream"], {})
+        self.assertNotIn("stream", spec)
 
     def test_the_older_resolution_key_still_names_the_stream(self) -> None:
         spec = streaming_camera_spec(
@@ -517,7 +519,7 @@ class StreamingCameraSpecTest(unittest.TestCase):
         self.assertIsNone(streaming_camera_spec(None))
         self.assertEqual(streaming_camera_spec({}), {})
 
-    def test_the_runner_streams_every_camera_of_the_derived_spec(self) -> None:
+    def test_the_runner_streams_the_cameras_not_opted_out(self) -> None:
         saved = {
             "serials": {"overhead": 41234567, "left_arm": 51234567},
             "stream_resolution": "off",
@@ -542,7 +544,7 @@ class StreamingCameraSpecTest(unittest.TestCase):
                 session,
             )
 
-        self.assertEqual(cfg.cameras, {"overhead": 41234567, "left_arm": 51234567})
+        self.assertEqual(cfg.cameras, {"overhead": 41234567})
         self.assertEqual(cfg.resolution, ready.DEFAULT_STREAM_RESOLUTION)
 
 
@@ -589,6 +591,22 @@ class _CameraSettings(_Settings):
 
     def cameras(self) -> dict[str, Any] | None:
         return copy.deepcopy(self._cameras)
+
+
+class _StartSettings(_CameraSettings):
+    """Saved values an operator can change between starts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.values: dict[str, Any] = {}
+
+    def snapshot(self) -> dict[str, Any]:
+        snapshot = super().snapshot()
+        snapshot["values"] = {**snapshot["values"], **self.values}
+        return snapshot
+
+    def merged_args(self, command: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {**super().merged_args(command, {}), **self.values, **args}
 
 
 class _FaultedRobot(_Robot):
@@ -732,8 +750,9 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command, "teleop")
         self.assertIs(args["sim"], False)
         self.assertIs(args["teleop.start_motors"], False)
-        # The saved spec is passed to no one: the start streams every camera.
-        self.assertEqual(sent_cameras["stream"], {"overhead": True})
+        # Streaming switched off as a whole gets a resolution; the opt-out
+        # of a camera stays.
+        self.assertEqual(sent_cameras["stream"], {"overhead": False})
         self.assertEqual(
             sent_cameras["stream_resolution"], ready.DEFAULT_STREAM_RESOLUTION
         )
@@ -796,13 +815,170 @@ class KeepReadyApiTest(unittest.IsolatedAsyncioTestCase):
             async with self._client(app) as client:
                 again = await client.post(
                     "/api/op/start",
-                    json={"op": "teleop", "args": {}, "prepare": True},
+                    json={
+                        "op": "teleop",
+                        "args": {"teleop.start_motors": False},
+                        "prepare": True,
+                    },
                 )
 
         self.assertEqual(again.status_code, 200, again.text)
         self.assertEqual(again.json()["id"], runner.session.id)
         self.assertEqual(runner.starts, 1)
         self.assertEqual(runner.stops, 0)
+
+    async def test_a_start_with_the_motors_on_turns_them_on_in_it(self) -> None:
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot())
+        motors = _FakeMotorsSession(on=False)
+
+        with self._hardware():
+            await app.state.keep_ready.tick()
+            async with self._client(app) as client:
+                with _active(motors):
+                    again = await client.post(
+                        "/api/op/start",
+                        json={"op": "teleop", "args": {}, "prepare": True},
+                    )
+
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(again.json()["id"], runner.session.id)
+        self.assertEqual(motors.requests, [True])
+        self.assertEqual(runner.starts, 1)
+        self.assertEqual(runner.stops, 0)
+
+    async def test_a_start_that_asks_for_another_run_replaces_the_idle_one(
+        self,
+    ) -> None:
+        cases = (
+            ("sim", {"op": "teleop", "args": {"sim": True}}),
+            (
+                "arms off",
+                {"op": "teleop", "args": {"teleop.arms": False}, "prepare": True},
+            ),
+            (
+                "cameras",
+                {
+                    "op": "teleop",
+                    "args": {"teleop.start_motors": False},
+                    "cameras": {"serials": {"overhead": 1}},
+                    "prepare": True,
+                },
+            ),
+        )
+        for name, body in cases:
+            with self.subTest(name):
+                runner = _OpRunner()
+                app = _keep_ready_app(runner, robot=_Robot())
+
+                with self._hardware():
+                    await app.state.keep_ready.tick()
+                    async with self._client(app) as client:
+                        with _active(_FakeMotorsSession(on=False)):
+                            response = await client.post("/api/op/start", json=body)
+
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(runner.stops, 1)
+                self.assertEqual(runner.starts, 2)
+                command, args, cameras = runner.started[1]
+                self.assertEqual(command, "teleop")
+                for key, value in body["args"].items():
+                    self.assertEqual(args[key], value)
+                if "cameras" in body:
+                    self.assertEqual(cameras, body["cameras"])
+
+    async def test_a_start_that_differs_never_stops_motors_that_are_on(self) -> None:
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot())
+
+        with self._hardware():
+            await app.state.keep_ready.tick()
+            async with self._client(app) as client:
+                with _active(_FakeMotorsSession(on=True)):
+                    response = await client.post(
+                        "/api/op/start", json={"op": "teleop", "args": {"sim": True}}
+                    )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(runner.stops, 0)
+        self.assertEqual(runner.starts, 1)
+
+    async def test_a_changed_setting_makes_a_start_restart_the_idle_teleop(
+        self,
+    ) -> None:
+        settings = _StartSettings()
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot(), settings=settings)
+        body = {"op": "teleop", "args": {"teleop.start_motors": False}, "prepare": True}
+
+        with self._hardware():
+            await app.state.keep_ready.tick()
+            async with self._client(app) as client:
+                with _active(_FakeMotorsSession(on=False)):
+                    same = await client.post("/api/op/start", json=body)
+                    settings.values["axol.gripper"] = "parallel"
+                    changed = await client.post("/api/op/start", json=body)
+
+        self.assertEqual(same.status_code, 200, same.text)
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(runner.starts, 2)
+        self.assertEqual(runner.stops, 1)
+
+    async def test_the_keeper_restarts_its_idle_teleop_after_a_setting_changes(
+        self,
+    ) -> None:
+        settings = _StartSettings()
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot(), settings=settings)
+        keeper = app.state.keep_ready
+
+        with self._hardware():
+            await keeper.tick()
+            with _active(_FakeMotorsSession(on=False)):
+                await keeper.tick()
+                self.assertEqual(runner.stops, 0)
+                settings.values["kinematics.backend"] = "mink"
+                await keeper.tick()
+            self.assertEqual(runner.stops, 1)
+            # Stopped on purpose: the next look starts it again, no failure.
+            await keeper.tick()
+
+        self.assertEqual(runner.starts, 2)
+        self.assertEqual(keeper.status()["state"], "ready")
+
+    async def test_the_keeper_never_restarts_teleop_with_its_motors_on(self) -> None:
+        settings = _StartSettings()
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot(), settings=settings)
+        keeper = app.state.keep_ready
+
+        with self._hardware():
+            await keeper.tick()
+            settings.values["kinematics.backend"] = "mink"
+            # On: the Motors switch, or motors found holding the arms.
+            with _active(_FakeMotorsSession(on=True)):
+                for _ in range(3):
+                    await keeper.tick()
+
+        self.assertEqual(runner.stops, 0)
+        self.assertEqual(runner.starts, 1)
+
+    async def test_stopping_the_session_by_id_pauses_the_keeper(self) -> None:
+        runner = _OpRunner()
+        app = _keep_ready_app(runner, robot=_Robot())
+        keeper = app.state.keep_ready
+
+        with self._hardware():
+            await keeper.tick()
+            async with self._client(app) as client:
+                stopped = await client.post(f"/api/sessions/{runner.session.id}/stop")
+                for _ in range(3):
+                    await keeper.tick()
+
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        self.assertTrue(keeper.paused)
+        self.assertEqual(runner.stops, 1)
+        self.assertEqual(runner.starts, 1)
 
     async def test_another_operation_stops_the_idle_teleop_first(self) -> None:
         runner = _OpRunner()
@@ -1141,7 +1317,8 @@ class PrepareStartApiTest(unittest.IsolatedAsyncioTestCase):
         release = threading.Event()
         robot.connect = slow_connect  # type: ignore[method-assign]
 
-        with self._hardware():
+        motors = _FakeMotorsSession(on=False)
+        with self._hardware(), _active(motors):
             async with self._client(app) as client:
                 attempt = asyncio.create_task(keeper.tick())
                 await asyncio.wait_for(gate.wait(), 5.0)
@@ -1155,14 +1332,16 @@ class PrepareStartApiTest(unittest.IsolatedAsyncioTestCase):
                 response = await pressed
 
         self.assertEqual(response.status_code, 200, response.text)
-        # The keeper connected Axol once, and the Start is the only start.
+        # The keeper connected Axol once and started Teleop with the motors
+        # off; the Start asked for them on, so it turned them on in it.
         self.assertEqual(robot.connects, 1)
         self.assertEqual(runner.starts, 1)
         self.assertEqual(response.json()["id"], runner.session.id)
+        self.assertEqual(motors.requests, [True])
 
 
 class TeleopCameraSpecApiTest(unittest.IsolatedAsyncioTestCase):
-    """Teleop started without a camera spec streams every assigned camera."""
+    """Teleop started without a camera spec streams the saved cameras."""
 
     _SAVED = {
         "serials": {"overhead": 41234567, "left_arm": 51234567},
@@ -1184,12 +1363,12 @@ class TeleopCameraSpecApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response, runner
 
-    async def test_a_teleop_start_without_cameras_streams_them_all(self) -> None:
+    async def test_a_teleop_start_without_cameras_keeps_the_opt_outs(self) -> None:
         _, runner = await self._start({"op": "teleop", "args": {"sim": True}})
 
         _command, _args, cameras = runner.started[0]
         self.assertEqual(cameras["stream_resolution"], ready.DEFAULT_STREAM_RESOLUTION)
-        self.assertEqual(cameras["stream"], {"left_arm": True})
+        self.assertEqual(cameras["stream"], {"left_arm": False})
         self.assertEqual(cameras["record_resolution"], "HD1200")
 
     async def test_a_camera_spec_in_the_request_is_left_alone(self) -> None:
@@ -1236,11 +1415,43 @@ class KeepReadyCliTest(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             self.assertFalse(serve_cli._runs_as_service())
 
-    def test_installed_unit_asks_for_keep_ready(self) -> None:
+    def test_the_installed_unit_leaves_keep_ready_to_the_setting(self) -> None:
         self.assertIn("ExecStart=${BIN_DIR}/axol serve${SERVE_ARGS}", _INSTALL_SCRIPT)
-        self.assertIn('*--keep-ready*) SERVE_ARGS=" --keep-ready" ;;', _INSTALL_SCRIPT)
+        self.assertIn('SERVE_ARGS=""', _INSTALL_SCRIPT)
+        self.assertNotIn('SERVE_ARGS=" --keep-ready"', _INSTALL_SCRIPT)
         self.assertIn("Description=Axol (axol serve)", _INSTALL_SCRIPT)
         self.assertNotIn("control panel (axol serve)", _INSTALL_SCRIPT)
+
+
+class KeepReadySettingTest(unittest.TestCase):
+    def test_auto_keeps_teleop_ready_on_jelly_v2_only(self) -> None:
+        from almond_axol.serve.settings import keep_teleop_ready
+
+        self.assertTrue(keep_teleop_ready({"jelly.design": "v2"}))
+        # Jelly v2's earlier name.
+        self.assertTrue(keep_teleop_ready({"jelly.design": "parcel"}))
+        self.assertFalse(keep_teleop_ready({"jelly.design": "v1"}))
+        # No Jelly type saved: Jelly v1, the default, or no Jelly at all.
+        self.assertFalse(keep_teleop_ready({}))
+        self.assertFalse(keep_teleop_ready({"jelly.design": "nonsense"}))
+
+    def test_on_and_off_win_over_the_robot(self) -> None:
+        from almond_axol.serve.settings import keep_teleop_ready
+
+        self.assertTrue(keep_teleop_ready({"system.keep_teleop_ready": "on"}))
+        self.assertFalse(
+            keep_teleop_ready({"system.keep_teleop_ready": "off", "jelly.design": "v2"})
+        )
+
+    def test_the_service_reads_the_saved_setting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({"jelly": {"design": "v2"}}))
+            with patch("almond_axol.serve.settings.SETTINGS_PATH", path):
+                self.assertTrue(serve_cli._keep_ready_setting())
+            path.write_text(json.dumps({"jelly": {"design": "v1"}}))
+            with patch("almond_axol.serve.settings.SETTINGS_PATH", path):
+                self.assertFalse(serve_cli._keep_ready_setting())
 
 
 if __name__ == "__main__":

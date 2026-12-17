@@ -6,8 +6,10 @@ build and Hugging Face Transformers (SAM 3, SAM 2.1), in their own environment a
 process uses (see :mod:`almond_axol.servo.gpu_env` for why it isn't the tool
 environment).
 
-* Only on JetPack 7 (L4T R38 or later, which the Thor runs): its CUDA 13 is
-  the server (SBSA) kind that PyTorch's ``cu130`` aarch64 wheels target.
+* Only on a Jetson Thor, the one board it is built and tested on. Another
+  Jetson on JetPack 7 (L4T R38 or later, whose CUDA 13 is the server (SBSA)
+  kind that PyTorch's ``cu130`` aarch64 wheels target) gets it only when
+  ``AXOL_SERVO_GPU=1`` asks for it; ``AXOL_SERVO_GPU=0`` skips it anywhere.
   Elsewhere it says so and does nothing.
 * torch and torchvision are the versions the tool environment has, as their
   ``+cu130`` builds. Every other package the two share is held at the tool
@@ -46,11 +48,14 @@ from pathlib import Path
 from ..offline_bundle import ENV as OFFLINE_ENV
 from ..servo import gpu_env, trt
 from ..servo.sam3 import Sam3Segmenter
+from ..utils.jetson import host_model
 from ..utils.shared_install import share_tree
 
 _TEGRA_RELEASE = Path("/etc/nv_tegra_release")
 # JetPack 7 (the Thor's) is L4T R38 and later.
 _MIN_L4T = 38
+# "1" builds the environment on any JetPack 7 Jetson, "0" never builds it.
+REQUEST_ENV = "AXOL_SERVO_GPU"
 _CUDA_INDEX = "https://download.pytorch.org/whl/cu130"
 _CUDA_LOCAL = "cu130"
 _PYPI = "https://pypi.org/simple"
@@ -101,9 +106,19 @@ def supported() -> str | None:
         return (
             f"JetPack older than 7 (L4T R{major}): PyTorch has no CUDA 13 build for it"
         )
+    request = os.environ.get(REQUEST_ENV, "").strip()
+    if request == "0":
+        return f"turned off with {REQUEST_ENV}=0"
+    if request != "1" and not is_thor():
+        return f"not a Jetson Thor, set {REQUEST_ENV}=1 to build it anyway"
     if os.environ.get(OFFLINE_ENV):
         return "installing from an offline bundle"
     return None
+
+
+def is_thor() -> bool:
+    """Whether this board is a Jetson Thor (its device-tree model says so)."""
+    return "thor" in (host_model() or "").lower()
 
 
 def wanted() -> tuple[str, str] | None:

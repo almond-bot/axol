@@ -3,7 +3,7 @@
 #
 # The release workflow runs this inside `docker run --network none` (see
 # .github/workflows/publish.yml), in an image prepared like a robot: uv on
-# PATH, Python 3.12 under /opt/axol/uv/python, and the apt packages a
+# PATH, Python 3.13 under /opt/axol/uv/python, and the apt packages a
 # provisioned host already has. Each check runs the same code path a robot
 # runs, so a bundle missing anything fails the release, not a customer.
 #

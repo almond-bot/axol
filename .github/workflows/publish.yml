@@ -121,15 +121,15 @@ jobs:
         env:
           AXOL_BUNDLE_SIGNING_KEY: ${{ secrets.AXOL_BUNDLE_SIGNING_KEY }}
         run: |
-          uv python install 3.12
+          uv python install 3.13
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            uv run --no-project --python 3.12 --with pip --with cryptography \
+            uv run --no-project --python 3.13 --with pip --with cryptography \
             python scripts/build_offline_bundle.py \
               --wheel dist/almond_axol-*.whl \
               --rt-binary rust/axol-rt/target/release/axol-rt \
               --uv "$(command -v uv)" \
               --out "$RUNNER_TEMP/offline"
-      # Prepare a container like a provisioned robot (uv, Python 3.12 under
+      # Prepare a container like a provisioned robot (uv, Python 3.13 under
       # /opt/axol, the apt packages provisioning installs), then install and
       # exercise the bundle with the network off.
       - name: Test the bundle with no network
@@ -144,7 +144,7 @@ jobs:
                 libgirepository1.0-dev gobject-introspection libcairo2-dev \
               && rm -rf /var/lib/apt/lists/*
           COPY uv /usr/local/bin/uv
-          RUN UV_PYTHON_INSTALL_DIR=/opt/axol/uv/python uv python install 3.12
+          RUN UV_PYTHON_INSTALL_DIR=/opt/axol/uv/python uv python install 3.13
           EOF
           docker run --rm --network none \
             -v "$bundle:/bundle:ro" \

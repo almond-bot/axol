@@ -70,7 +70,7 @@ from .shutdown import (
     park_arms,
     park_held,
     register_arms_probe,
-    take_stop_choice,
+    take_requested_stop_choice,
 )
 from .worker import run_ik_worker
 
@@ -169,6 +169,9 @@ class VRTeleop:
     # The arm motors' state (see VRTeleopConfig.start_motors): on unless the
     # session started with them off, or the Motors switch turned them off.
     _motors_on = True
+    # On, but found holding at a motors-off start: the arms hold where they
+    # are, the IK stays paused, and nothing moves until the Motors switch.
+    _motors_held = False
     _motors_request: bool | None = None
     _motors_changing: str | None = None
     _motors_error: str | None = None
@@ -315,6 +318,7 @@ class VRTeleop:
         # The Motors switch (request_motors): the control loop owns every
         # change, so the requests and their waiters meet under this lock.
         self._motors_on = True
+        self._motors_held = False
         self._motors_request = None
         self._motors_changing = None
         self._motors_error = None
@@ -497,7 +501,7 @@ class VRTeleop:
         progress.step("arms")
         motors_off = await self._connect_arms()
         pos_l, pos_r = await self._robot.get_positions()
-        if not motors_off:
+        if not motors_off and not self._motors_held:
             # The startup trajectory plays from here to rest unsupervised;
             # refuse it from far away. Arms that far from zero may be raised
             # (a park that stopped early leaves them held up), so
@@ -579,6 +583,13 @@ class VRTeleop:
             self._motors_on = False
             self._core.pause_ik()
             self._core.resync_to_positions(cur_l, cur_r)
+        elif self._motors_held:
+            # Asked to start with the motors off, but they hold the arms (a
+            # Stop that chose hold, a service restart): keep holding where
+            # they are. No startup trajectory and no IK until the Motors
+            # switch, so a session started with nobody there moves nothing.
+            self._core.pause_ik()
+            self._core.resync_to_positions(cur_l, cur_r)
         else:
             self._core.set_startup_trajectory(startup_traj)
 
@@ -594,15 +605,21 @@ class VRTeleop:
         With ``config.start_motors`` off on hardware the buses open for
         reading only. Motors found holding (a session that ended with the
         arms held) are taken over as on, so the switch never reads off while
-        a motor holds.
+        a motor holds, but held where they are (``_motors_held``): a
+        motors-off start never moves the arms.
         """
+        self._motors_held = False
         if self._config.start_motors or not self._motors_supported():
             await self._robot.enable()
             return False
         await self._robot.connect()  # type: ignore[attr-defined]
         if await self._any_motor_holding():
-            _logger.info("Motors are holding: taking them over with the motors on.")
+            _logger.info(
+                "The arm motors are holding the arms. Teleop keeps them "
+                "holding where they are. Use the Motors switch to move them."
+            )
             await self._robot.enable()
+            self._motors_held = True
             return False
         _logger.info("Teleop started with the arm motors off.")
         return True
@@ -679,7 +696,8 @@ class VRTeleop:
         """
         want = self._motors_request
         if want is not None:
-            if want != self._motors_on:
+            # On while held still has the move to rest to make.
+            if want != self._motors_on or (want and self._motors_held):
                 self._motors_changing = "on" if want else "off"
                 try:
                     if want:
@@ -736,12 +754,27 @@ class VRTeleop:
         self._publish_scene_joints(left, right, lift)
 
     async def _turn_motors_on(self) -> None:
-        """Enable the arm motors where the arms are, then move them to rest."""
+        """Enable the arm motors where the arms are, then move them to rest.
+
+        Motors already holding the arms (``_motors_held``) are on: only the
+        move to rest and the IK are left to start.
+        """
         left, right = await self._read_arms()
         try:
             check_start_pose((left, right))
         except StartPoseError as exc:
             self._motors_error = str(exc)
+            return
+        if self._motors_held:
+            self._motors_held = False
+            left, right = await self._robot.get_positions()
+            if self._arbiter is not None:
+                self._arbiter.release_page_arms()
+            self._core.resync_to_positions(left, right)
+            self._core.request_reset()
+            self._core.resume_ik()
+            self._motors_on = True
+            _logger.info("Arm motors on: moving the arms to rest.")
             return
         try:
             await self._robot.enable()
@@ -770,6 +803,10 @@ class VRTeleop:
         if self._arbiter is not None:
             self._arbiter.cancel()
             self._arbiter.release_page_arms()
+        if self._motors_held:
+            # The park plans from where the arms hold; it needs the IK.
+            self._motors_held = False
+            self._core.resume_ik()
         if await self._park_arms():
             # The park stopped early: the arms hold where they stopped.
             self._motors_error = MOTORS_OFF_HELD
@@ -806,8 +843,18 @@ class VRTeleop:
         # holding its last command. Ctrl+C and the CLI always park.
         hold_on_disable = getattr(self, "_hold_on_disable", False)
         self._hold_on_disable = False
+        requested = take_requested_stop_choice()
+        if self._motors_held and self._motors_on:
+            if requested == "rest":
+                # The operator chose rest: park from where the arms hold.
+                self._motors_held = False
+                self._core.resume_ik()
+            else:
+                # Found holding and never moved since: a Stop nobody chose
+                # for (a server shutdown, say) leaves them holding too.
+                hold_on_disable = True
         hold = (
-            (take_stop_choice() == "hold" or hold_on_disable)
+            ((requested or "rest") == "hold" or hold_on_disable)
             and self._can_hold_on_stop()
             and self._motors_on
         )
@@ -1646,7 +1693,7 @@ class VRTeleop:
                 and self._vr_frame_times[-1] - self._vr_frame_times[0] > 2.0
             ):
                 self._vr_frame_times.pop(0)
-        if self._motors_on:
+        if self._motors_on and not self._motors_held:
             self._core.note_frame_reset(frame.reset)
         self._core.note_tracking_quality(frame)
         # Box mode splits the stick clicks into grasp taps and lift holds

@@ -1030,7 +1030,7 @@ class LidarHub:
         name = max(scores, key=lambda n: scores[n])
         _logger.warning(
             "No saved map matched the lidar scans. The closest was %s at %.0f%%, "
-            "and a match needs %.0f%%. Choose the map on the Teleop page.",
+            "and a match needs %.0f%%. Choose the map on the map toolbar.",
             name,
             scores[name] * 100,
             MATCH_RATIO * 100,

@@ -78,8 +78,8 @@ def _stage(
         stage,
         version=version,
         platform_tag=platform_tag or ob.host_platform(),
-        python="3.12",
-        extras="lerobot,sim,joint-tracker",
+        python="3.13",
+        extras="lerobot,sim",
         sources={},
         signing_key=private,
         trusted_keys=trusted,
@@ -417,7 +417,7 @@ def test_updater_installs_the_bundle_offline(monkeypatch, tmp_path: Path, keys) 
 
         steps = [call for call in calls if call[0][0] != "git"]
         (install, install_env), (provision, provision_env) = steps
-        assert install[-1] == "almond-axol[lerobot,sim,joint-tracker]==1.2.3"
+        assert install[-1] == "almond-axol[lerobot,sim]==1.2.3"
         # Find-links from the bundle, with no index: never a path to the wheel.
         assert install[-5:-1] == (
             "--offline",

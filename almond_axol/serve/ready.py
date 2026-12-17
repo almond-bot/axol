@@ -11,7 +11,9 @@ when any of that fails or the run ends by itself.
 
 It never turns the arm motors on. Teleop only reads the arms while their
 motors are off, and the page's **Motors** switch turns them on inside the
-running session (``POST /api/teleop/motors``).
+running session (``POST /api/teleop/motors``). When a setting Teleop reads
+only at start changes (the gripper, the mount, the IK solver, the cameras,
+Jelly), the keeper restarts its Teleop while the motors are still off.
 
 Anything else that needs the robot (another operation, an update, a
 diagnostics session) stops that idle Teleop first and holds the keeper off
@@ -69,9 +71,6 @@ TELEOP_ARGS: dict[str, Any] = {"sim": False, "teleop.start_motors": False}
 # named one (``OperationRunner._camera_spec_for_profile``).
 DEFAULT_STREAM_RESOLUTION = "SVGA"
 
-# Per-slot ``stream`` values that opt a camera out (``OperationRunner._branch``).
-_STREAM_OFF = (False, None, "off", "")
-
 KeepReadyState = Literal["off", "paused", "waiting", "connecting", "starting", "ready"]
 # What a live hardware Teleop is doing, or None when none is running.
 TeleopPhase = Literal["starting", "ready", "stopping"]
@@ -91,13 +90,15 @@ MSG_PAUSED = "Teleop is stopped. Press Start Teleop to start it again."
 
 
 def streaming_camera_spec(cameras: dict[str, Any] | None) -> dict[str, Any] | None:
-    """``cameras`` with streaming on for every camera that has a serial.
+    """``cameras`` with a streaming resolution, for a Teleop started without a
+    camera spec of its own.
 
-    The saved spec can switch streaming off globally (``stream_resolution:
-    "off"``) or per camera (``stream: {slot: false}``); the Teleop page always
-    shows the cameras, so a Teleop started without a camera spec of its own
-    turns both back on. A stereo camera's eye selection and every recording
-    choice are left as saved. The result is a copy for one run: the saved spec
+    The Teleop page always shows the cameras, so where the saved spec
+    switches streaming off globally (``stream_resolution: "off"``) the run
+    streams at the saved (legacy ``resolution``) or the default resolution.
+    The per-camera choices (``stream: {slot: false}``, a stereo camera's eye)
+    and every recording choice are left as saved: a camera the operator
+    opted out of stays out. The result is a copy for one run: the saved spec
     is not changed.
     """
     if not cameras:
@@ -110,15 +111,6 @@ def streaming_camera_spec(cameras: dict[str, Any] | None) -> dict[str, Any] | No
         spec["stream_resolution"] = (
             legacy if legacy and legacy.lower() != "off" else DEFAULT_STREAM_RESOLUTION
         )
-    saved_stream = spec.get("stream")
-    stream = dict(saved_stream) if isinstance(saved_stream, dict) else {}
-    serials = spec.get("serials")
-    for slot, serial in (serials if isinstance(serials, dict) else {}).items():
-        if not str(serial or "").strip():
-            continue
-        if stream.get(slot, True) in _STREAM_OFF:
-            stream[slot] = True
-    spec["stream"] = stream
     return spec
 
 
@@ -152,6 +144,12 @@ class ReadyHooks:
     connect_jelly: Callable[[], Awaitable[None]]
     # Start Teleop on the hardware with the arm motors off, cameras streaming.
     start_teleop: Callable[[], Awaitable[str | None]]
+    # The running Teleop is the keeper's, its arm motors are off, and a
+    # setting it reads only at start changed since.
+    teleop_stale: Callable[[], bool] = lambda: False
+    # Stop that Teleop (the keeper then starts it again with the new
+    # settings). Never stops one whose motors are on.
+    stop_stale_teleop: Callable[[], Awaitable[None]] | None = None
 
 
 # An attempt that stood aside (an update, another owner of the hardware)
@@ -346,6 +344,7 @@ class ReadyKeeper:
                 self._running_since = now
             elif now - self._running_since >= self._stable_run_s:
                 self._failures = 0
+            await self._restart_if_stale()
             return
         if self._running_since is not None:
             ran = now - self._running_since
@@ -388,6 +387,23 @@ class ReadyKeeper:
         if str(reason) != self._message:
             _logger.info("keep-ready: %s", reason)
         self._retry_later(str(reason))
+
+    async def _restart_if_stale(self) -> None:
+        """Stop the keeper's idle Teleop when a setting it reads at start
+        changed; the next attempt starts it with the new value."""
+        hooks = self._hooks
+        stop = hooks.stop_stale_teleop
+        # An operator's Start holds the lock while it decides about the
+        # running Teleop: leave that Teleop to it.
+        if stop is None or self._paused or self._lock.locked():
+            return
+        async with self._lock:
+            if not hooks.teleop_stale():
+                return
+            _logger.info("keep-ready: a setting changed: restarting Teleop")
+            # Stopped on purpose: not a failure, and it starts again soon.
+            self._stopped = True
+            await stop()
 
     async def prepare(self) -> str | None:
         """Get the hardware ready for a run: None, or why it is not.

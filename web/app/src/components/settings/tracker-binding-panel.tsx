@@ -1,0 +1,1248 @@
+import { useEffect, useRef, useState, type ReactNode } from "react"
+import {
+  Bluetooth,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clipboard,
+  Download,
+  ExternalLink,
+  ListChecks,
+  Loader2,
+  RadioTower,
+  Save,
+  Square,
+} from "lucide-react"
+import {
+  fetchTrackerBindings,
+  saveLighthouseQualityMode,
+  sendSessionInput,
+  stopSession,
+  useSessionLogs,
+  type LighthouseQualityMode,
+  type SessionInfo,
+  type TrackerBackend,
+  type TrackerBinding,
+  type TrackerSourceReadiness,
+} from "@/lib/supervisor"
+import { startDiagnosticsRun } from "@/lib/telemetry"
+import { Button } from "@/components/ui/button"
+import { useToast } from "@/components/ui/toast"
+import { cn } from "@/lib/utils"
+
+type SetupCommand =
+  | "tracker.install"
+  | "tracker.pair"
+  | "tracker.lighthouse.check"
+  | "tracker.lighthouse.validate"
+  | "tracker.lighthouse.calibrate"
+  | "tracker.identify"
+
+type StepKey = "runtime" | "stations" | "headset" | "identify" | "validation"
+
+interface FlowStep {
+  key: StepKey
+  title: string
+  /** True once the host confirms this step; Continue stays disabled otherwise. */
+  done: boolean
+  /** Shown next to the disabled Continue button while the step is unresolved. */
+  pending: string
+  body: ReactNode
+}
+
+function backendFor(source: string): TrackerBackend | null {
+  return source === "lighthouse" ? "survive" : null
+}
+
+function trackerSessionBackend(session: SessionInfo): TrackerBackend | null {
+  if (
+    session.command === "tracker.install" ||
+    session.command === "tracker.pair" ||
+    session.command === "tracker.lighthouse.check" ||
+    session.command === "tracker.lighthouse.validate" ||
+    session.command === "tracker.lighthouse.calibrate"
+  )
+    return "survive"
+  if (session.command === "tracker.identify") {
+    return session.args.backend === "survive" ? "survive" : null
+  }
+  return null
+}
+
+/** Which flow step owns a running setup command, so the flow stays on it. */
+function stepForCommand(command: string | undefined): StepKey | null {
+  switch (command) {
+    case "tracker.install":
+      return "runtime"
+    case "tracker.pair":
+    case "tracker.lighthouse.check":
+      return "stations"
+    case "tracker.lighthouse.validate":
+    case "tracker.lighthouse.calibrate":
+      return "validation"
+    case "tracker.identify":
+      return "identify"
+    default:
+      return null
+  }
+}
+
+function latestPrompt(lines: string[]): { index: number; text: string } | null {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (line.startsWith("[prompt] ")) {
+      return { index: i, text: line.slice("[prompt] ".length).trim() }
+    }
+  }
+  return null
+}
+
+function ago(epochSeconds: number): string {
+  const seconds = Math.max(0, Date.now() / 1000 - epochSeconds)
+  if (seconds < 90) return "just now"
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`
+  if (seconds < 86400) return `${Math.round(seconds / 3600)} h ago`
+  return `${Math.round(seconds / 86400)} d ago`
+}
+
+/**
+ * Step-by-step Mantis tracker setup in Settings → Mantis.
+ *
+ * One step is shown at a time; each resolves from host readiness rather than
+ * operator say-so, and Continue only unlocks once the host confirms it. Every
+ * fix is an in-panel action (install, pair, check, identify, calibrate, save)
+ * so the terminal is never required.
+ */
+export function TrackerBindingPanel({
+  source,
+  sourceSaved,
+  calibrationContextSaved,
+  onQuestKeySelect,
+  onSaveSettings,
+  savingSettings = false,
+  blockedReason,
+  hostSession,
+  onHostSessionChange,
+}: {
+  source: string
+  /** False while a source selection is still persisting to the host (the
+   * dropdown saves on change) or its write failed; setup actions hold. */
+  sourceSaved: boolean
+  /** Source plus profile-scoped Quest datum match the persisted host settings. */
+  calibrationContextSaved: boolean
+  /** Fill the shared Quest datum field; the enclosing Settings save persists it. */
+  onQuestKeySelect?: (key: string) => void
+  /** Save the pending Settings draft in place; undefined when nothing is pending. */
+  onSaveSettings?: () => void
+  savingSettings?: boolean
+  /** Why a different host owner prevents a new setup action. */
+  blockedReason: string | null
+  /** Active generic session polled by the control panel (cross-tab owner). */
+  hostSession: SessionInfo | null
+  onHostSessionChange: (session: SessionInfo | null) => void
+}) {
+  const toast = useToast()
+  const backend = backendFor(source)
+  const [bindings, setBindings] = useState<Partial<Record<TrackerBackend, TrackerBinding>>>({})
+  const [bindingsLoaded, setBindingsLoaded] = useState(false)
+  const [bindingsError, setBindingsError] = useState(false)
+  const [readiness, setReadiness] = useState<TrackerSourceReadiness | null>(null)
+  const [checkedAt, setCheckedAt] = useState(() => Date.now() / 1000)
+  const [session, setSession] = useState<SessionInfo | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [expectedStationChoice, setExpectedStationChoice] = useState<number | null>(null)
+  const [qualityModeChoice, setQualityModeChoice] = useState<LighthouseQualityMode | null>(null)
+  const [dismissed, setDismissed] = useState<{ id: string; promptIndex: number } | null>(null)
+  // Keep ownership of an in-flight setup session even if the operator edits
+  // the source selector. Otherwise its progress/prompt/Stop controls vanish
+  // while the old subprocess continues blocking the host.
+  const externalTrackerSession =
+    hostSession && trackerSessionBackend(hostSession) !== null ? hostSession : null
+  const selectedSession = externalTrackerSession ?? session
+  const activeSession =
+    selectedSession && trackerSessionBackend(selectedSession) !== null ? selectedSession : null
+  const sessionBackend = activeSession ? trackerSessionBackend(activeSession) : null
+  const { lines, status } = useSessionLogs(activeSession?.id ?? null)
+  const completionRef = useRef<string | null>(null)
+
+  const [retries, setRetries] = useState(0)
+  useEffect(() => {
+    let cancelled = false
+    fetchTrackerBindings()
+      .then(({ bindings: found, sources }) => {
+        if (cancelled) return
+        setBindings(found)
+        setReadiness(sources ?? null)
+        setCheckedAt(Date.now() / 1000)
+        setBindingsLoaded(true)
+        setBindingsError(false)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setBindingsLoaded(true)
+        setBindingsError(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [retries])
+
+  // Keep runtime, binding, transform-file, survey, and (for Quest) live WebXR
+  // datum readiness current while Settings is open. Setup runs and edits to
+  // the calibration file happen outside React state, so a one-shot fetch
+  // otherwise leaves an already-fixed step looking blocked until reload.
+  useEffect(() => {
+    let cancelled = false
+    const refresh = () => {
+      // An expired report must stop appearing current even if this host read hangs.
+      setCheckedAt(Date.now() / 1000)
+      fetchTrackerBindings()
+        .then(({ bindings: found, sources }) => {
+          if (cancelled) return
+          setBindings(found)
+          setReadiness(sources ?? null)
+          setCheckedAt(Date.now() / 1000)
+          setBindingsLoaded(true)
+          setBindingsError(false)
+        })
+        .catch(() => {
+          if (!cancelled) setBindingsError(true)
+        })
+    }
+    const timer = window.setInterval(refresh, 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [backend])
+
+  const currentLines = !status || status.id === activeSession?.id ? lines : []
+  const prompt = latestPrompt(currentLines)
+  const pendingPrompt =
+    prompt &&
+    !(dismissed && dismissed.id === activeSession?.id && dismissed.promptIndex === prompt.index)
+      ? prompt.text
+      : null
+  const checkingLighthouse = activeSession?.command === "tracker.lighthouse.check"
+  const validatingLighthouse =
+    activeSession?.command === "tracker.lighthouse.validate" ||
+    activeSession?.command === "tracker.lighthouse.calibrate"
+  const checking = checkingLighthouse
+  const transcriptLimit = checking || validatingLighthouse ? 24 : 6
+  const transcript = currentLines
+    .filter((line) => line.trim() && !line.startsWith("[serve]") && !line.startsWith("[prompt] "))
+    .slice(-transcriptLimit)
+  const activeLine = transcript.at(-1) ?? null
+  // useSessionLogs can also retain the previous session's terminal status for
+  // one render. Never let it complete a new run before that run has started.
+  const current = status?.id === activeSession?.id ? status : activeSession
+  const running =
+    current?.status === "starting" ||
+    current?.status === "running" ||
+    current?.status === "stopping"
+  const terminal = current?.status === "exited" || current?.status === "error"
+  const succeeded = terminal && current?.status === "exited" && (current.exitCode ?? 0) === 0
+  const pairing = activeSession?.command === "tracker.pair"
+  const installing = activeSession?.command === "tracker.install"
+  const sessionStep = stepForCommand(activeSession?.command)
+
+  useEffect(() => {
+    if (!terminal || !activeSession || completionRef.current === activeSession.id) return
+    completionRef.current = activeSession.id
+    const paired = activeSession.command === "tracker.pair"
+    const installed = activeSession.command === "tracker.install"
+    const checkedLighthouse = activeSession.command === "tracker.lighthouse.check"
+    const validatedLighthouse =
+      activeSession.command === "tracker.lighthouse.validate" ||
+      activeSession.command === "tracker.lighthouse.calibrate"
+    fetchTrackerBindings()
+      .then(({ bindings: found, sources }) => {
+        setBindings(found)
+        setReadiness(sources ?? null)
+        setCheckedAt(Date.now() / 1000)
+        setBindingsLoaded(true)
+        setBindingsError(false)
+      })
+      .catch(() => setBindingsError(true))
+    if (current?.status === "exited" && (current.exitCode ?? 0) === 0) {
+      toast.success(
+        validatedLighthouse
+          ? "Lighthouse check finished. Review the tracking quality result."
+          : checkedLighthouse
+            ? "Base stations are on separate channels and both trackers are reporting."
+            : installed
+              ? "Lighthouse tracking support installed."
+              : paired
+                ? "Lighthouse tracker paired."
+                : "Tracker sides saved."
+      )
+    } else {
+      toast.error(
+        validatedLighthouse
+          ? "Lighthouse validation failed. Review the results before recording."
+          : checkedLighthouse
+            ? "The base station check found problems. See the results in this step."
+            : installed
+              ? "Tracking support failed to install. See the status in this step."
+              : paired
+                ? "Tracker pairing failed. See the status in this step."
+                : "Identifying the trackers failed. See the status in this step."
+      )
+    }
+    // Persist the terminal status for same-source feedback, but release an old
+    // source immediately if the selector changed while this run was active.
+    // Queueing avoids a synchronous state write inside the effect body.
+    queueMicrotask(() => {
+      setSession((selected) => {
+        if (selected?.id !== activeSession.id) return selected
+        return sessionBackend === backend ? (current ?? activeSession) : null
+      })
+    })
+  }, [terminal, activeSession, current, toast, sessionBackend, backend])
+
+  // Each run gets a fresh session id, so the completion guard needs no reset.
+  async function launch(command: SetupCommand, args: Record<string, unknown> = {}) {
+    if (busy || blockedReason !== null || running) return
+    setBusy(true)
+    setDismissed(null)
+    try {
+      const { session: started } = await startDiagnosticsRun(command, args)
+      setSession(started)
+      onHostSessionChange(started)
+    } catch (error) {
+      toast.error(String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function capture() {
+    if (!activeSession || !prompt) return
+    setDismissed({ id: activeSession.id, promptIndex: prompt.index })
+    try {
+      await sendSessionInput(activeSession.id)
+    } catch (error) {
+      setDismissed(null)
+      toast.error(String(error))
+    }
+  }
+
+  async function stop() {
+    if (!activeSession) return
+    setBusy(true)
+    try {
+      const stopped = await stopSession(activeSession.id)
+      setSession(stopped)
+      onHostSessionChange(null)
+    } catch (error) {
+      toast.error(String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const label = source === "quest" ? "Quest / WebXR" : "Lighthouse"
+  const actionsLocked = busy || blockedReason !== null || running
+  const canAct = !actionsLocked && (sessionBackend === null || sessionBackend === backend)
+  const expectedStationCount =
+    expectedStationChoice ?? readiness?.lighthouse.expectedBaseStations ?? 2
+  const qualityMode = qualityModeChoice ?? readiness?.lighthouse.qualityMode
+
+  async function chooseQualityMode(mode: LighthouseQualityMode) {
+    setBusy(true)
+    try {
+      const saved = await saveLighthouseQualityMode(mode)
+      setQualityModeChoice(saved.mode)
+    } catch (error) {
+      toast.error(String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!bindingsLoaded) {
+    return (
+      <FlowCard title={`${label} setup`}>
+        <p className="flex items-center gap-2 text-sm text-white/55">
+          <Loader2 className="size-4 animate-spin" /> Checking setup…
+        </p>
+      </FlowCard>
+    )
+  }
+  if (readiness === null) {
+    return (
+      <FlowCard title={`${label} setup`}>
+        <p className="text-sm text-red-300/85">
+          {bindingsError
+            ? "Couldn't read the setup status. Check the connection, then press Retry."
+            : "Update Axol on the Host Computer to see the tracker setup status."}
+        </p>
+        {bindingsError && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="self-start"
+            onClick={() => setRetries((n) => n + 1)}
+          >
+            Retry
+          </Button>
+        )}
+      </FlowCard>
+    )
+  }
+
+  /** Live progress/result of the setup run owned by a step, rendered inside it. */
+  const progressFor = (key: StepKey): ReactNode => {
+    if (sessionStep !== key || !activeSession || (!running && !terminal)) return null
+    return (
+      <div className="flex flex-col gap-2 rounded-md border border-white/10 bg-black/20 p-3">
+        {transcript.length > 0 && (
+          <div
+            className="flex max-h-40 flex-col gap-1 overflow-y-auto font-mono text-[11px] leading-relaxed text-white/45"
+            aria-live="polite"
+          >
+            {transcript.map((line, index) => (
+              <p key={`${index}:${line}`}>{line}</p>
+            ))}
+          </div>
+        )}
+        {running ? (
+          <>
+            {pendingPrompt && !pairing && !installing && !checking ? (
+              <>
+                <p className="text-sm text-amber-100/85">{pendingPrompt}</p>
+                <Button size="sm" className="self-start" onClick={capture}>
+                  {validatingLighthouse ? "Continue" : "Start 3-second capture"}
+                </Button>
+              </>
+            ) : dismissed?.id === activeSession.id ? (
+              <>
+                {validatingLighthouse && prompt && (
+                  <p className="text-sm text-amber-100/85">{prompt.text}</p>
+                )}
+                <p className="flex items-center gap-2 text-sm text-white/60">
+                  <Loader2 className="size-4 animate-spin" />
+                  {validatingLighthouse ? "Running tracking check…" : "Capturing motion…"}
+                </p>
+              </>
+            ) : (
+              <p className="flex items-center gap-2 text-sm text-white/60">
+                <Loader2 className="size-4 animate-spin" />
+                {installing
+                  ? "Installing Lighthouse tracking support…"
+                  : checkingLighthouse
+                    ? "Looking for base stations and trackers…"
+                    : validatingLighthouse
+                      ? "Preparing the Lighthouse tracking check…"
+                      : pairing
+                        ? "Pairing…"
+                        : "Waiting for both trackers…"}
+              </p>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              className="self-start"
+              onClick={stop}
+              disabled={busy || current?.status === "stopping"}
+            >
+              <Square /> Stop
+            </Button>
+          </>
+        ) : (
+          <p className={succeeded ? "text-xs text-emerald-300/80" : "text-xs text-red-300/80"}>
+            {succeeded
+              ? validatingLighthouse
+                ? "Check finished. Review the result above before recording."
+                : checkingLighthouse
+                  ? "Each base station is on its own channel and both trackers are reporting."
+                  : installing
+                    ? "Tracking support installed."
+                    : pairing
+                      ? "Tracker paired. Repeat for the other tracker if needed."
+                      : "Sides saved."
+              : (current?.error ??
+                [...transcript].reverse().find((line) => /^\s*FAIL\b/.test(line)) ??
+                (activeLine?.startsWith("Saved to ") ? null : activeLine) ??
+                (validatingLighthouse
+                  ? "Lighthouse validation failed. Make sure the base stations can see the trackers, then check their setup."
+                  : null) ??
+                (checking
+                  ? "The check found problems."
+                  : installing
+                    ? "Installation failed."
+                    : pairing
+                      ? "Pairing failed."
+                      : "Identification failed."))}
+          </p>
+        )}
+      </div>
+    )
+  }
+
+  const identifyStep = (
+    backendKey: TrackerBackend,
+    blocker: string | null,
+    runtimeReady: boolean
+  ): FlowStep => {
+    const binding = bindings[backendKey]
+    return {
+      key: "identify",
+      title: "Identify sides",
+      done: Boolean(binding?.complete),
+      pending: "Assign each tracker to a Mantis side",
+      body: (
+        <StepBody>
+          <p>
+            The trackers don&apos;t report which Mantis they are on. Identify watches which tracker
+            moves and saves its side. During each 3-second capture, move only the Mantis it asks
+            for.
+          </p>
+          {binding?.complete && (
+            <p className="font-mono text-[11px] text-white/45">
+              Left {binding.left} · Right {binding.right}
+            </p>
+          )}
+          {blocker && !running && (
+            <p className="text-xs text-amber-300/80">To identify the trackers, first {blocker}.</p>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            className="self-start"
+            onClick={() => launch("tracker.identify", { backend: backendKey, web_prompts: true })}
+            disabled={!canAct || !sourceSaved || !runtimeReady || blocker !== null}
+          >
+            {busy ? <Loader2 className="animate-spin" /> : <RadioTower />}
+            {binding?.complete ? "Identify again" : "Identify trackers"}
+          </Button>
+          {progressFor("identify")}
+        </StepBody>
+      ),
+    }
+  }
+
+  let steps: FlowStep[]
+  if (source === "quest") {
+    const q = readiness.quest
+    const live = q.liveDatum ?? null
+    const liveKey = live?.commonKey ?? null
+    const liveMismatch = Boolean(
+      live?.live && live.commonKey && q.calibrationKey && live.commonKey !== q.calibrationKey
+    )
+    const headsetDone =
+      calibrationContextSaved &&
+      q.datumStatus === "configured" &&
+      q.poseSpace === "grip" &&
+      !liveMismatch
+    steps = [
+      {
+        key: "headset",
+        title: "Headset",
+        done: headsetDone,
+        pending: !calibrationContextSaved
+          ? "Save the Quest calibration key"
+          : q.datumStatus === "configured" && q.poseSpace !== "grip"
+            ? "The saved calibration key must use grip space"
+            : q.datumStatus === "ambiguous"
+              ? "Choose one Quest calibration key"
+              : liveMismatch
+                ? "The controllers report a different key from the saved one"
+                : "Connect the headset and use its reported calibration key",
+        body: (
+          <StepBody>
+            <ol className="flex flex-col gap-2">
+              <SetupStep number={1}>
+                Put the Quest and this host on the same network. You can also connect them with a
+                USB-C cable (Developer Mode on) and use the Quest tab under General.
+              </SetupStep>
+              <SetupStep number={2}>
+                Start Collect data with <span className="font-mono">mantis_allow_uncalibrated</span>{" "}
+                turned on under Advanced. Teleop doesn&apos;t work for this step.
+              </SetupStep>
+              <SetupStep number={3}>
+                In the Quest browser, open <span className="text-white/70">axol.almond.bot</span>,
+                enter this host, connect and choose Enter VR. Hold both Touch controllers.
+              </SetupStep>
+            </ol>
+            {live ? (
+              <div className="flex flex-col gap-2 rounded-md border border-white/10 bg-black/20 p-2.5">
+                <span className="text-[11px] text-white/55">
+                  {live.live ? "Live" : `Last reported ${live.ageSeconds.toFixed(0)} s ago`}. Left:{" "}
+                  {live.left.profile ?? "no profile"} · {live.left.poseSpace ?? "no pose space"}.
+                  Right: {live.right.profile ?? "no profile"} ·{" "}
+                  {live.right.poseSpace ?? "no pose space"}.
+                </span>
+                {live.live && liveKey ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CopyableCommand command={liveKey} />
+                    {onQuestKeySelect && liveKey !== q.calibrationKey && (
+                      <Button size="sm" onClick={() => onQuestKeySelect(liveKey)}>
+                        <Check /> Use this key
+                      </Button>
+                    )}
+                  </div>
+                ) : !live.live ? (
+                  <span className="text-[11px] text-amber-300/80">
+                    This report is out of date. Reconnect or wake the headset.
+                  </span>
+                ) : live.left.poseSpace === "target-ray" ||
+                  live.right.poseSpace === "target-ray" ? (
+                  <span className="text-[11px] text-red-300/85">
+                    The headset sent only target-ray poses, but Mantis needs grip poses. Update or
+                    restart the Quest browser and controllers.
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-amber-300/80">
+                    The two controllers report different calibration keys.
+                  </span>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-white/45">No headset has reported its controllers yet.</p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <ReadinessBadge
+                tone={
+                  q.datumStatus === "configured"
+                    ? q.poseSpace === "grip"
+                      ? "ready"
+                      : "warning"
+                    : q.datumStatus === "ambiguous"
+                      ? "error"
+                      : "warning"
+                }
+              >
+                {q.datumStatus === "configured"
+                  ? `Saved: ${q.controllerProfile} · ${q.poseSpace}`
+                  : q.datumStatus === "ambiguous"
+                    ? "Multiple Quest calibrations saved"
+                    : q.datumStatus === "invalid"
+                      ? "Saved Quest key is invalid"
+                      : "No Quest calibration key saved"}
+              </ReadinessBadge>
+              {!calibrationContextSaved && (
+                <Button
+                  size="sm"
+                  onClick={onSaveSettings}
+                  disabled={!onSaveSettings || savingSettings}
+                >
+                  {savingSettings ? <Loader2 className="animate-spin" /> : <Save />}
+                  Save settings
+                </Button>
+              )}
+            </div>
+          </StepBody>
+        ),
+      },
+    ]
+  } else {
+    const l = readiness.lighthouse
+    const survey = l.baseStations ?? null
+    const surveySupported = l.baseStations !== undefined
+    const expectedStations = expectedStationCount
+    const stationsMissing =
+      survey !== null &&
+      survey.clashingChannels.length === 0 &&
+      survey.baseStationCount > 0 &&
+      survey.baseStationCount < expectedStations
+    const stationsDone = surveySupported
+      ? survey !== null &&
+        survey.clashingChannels.length === 0 &&
+        survey.baseStationCount >= expectedStations &&
+        survey.trackers.length >= 2
+      : true
+    const stationChannels = survey ? Object.keys(survey.channels) : []
+    steps = [
+      {
+        key: "runtime",
+        title: "Software",
+        done: l.installed,
+        pending: "Install Lighthouse support on this host",
+        body: (
+          <StepBody>
+            <div className="flex flex-wrap gap-1.5">
+              <ReadinessBadge tone={l.pinnedBuild ? "ready" : "error"}>
+                {l.pinnedBuild
+                  ? `Version ${l.pinnedRef.slice(0, 12)} · ${l.buildRevision}`
+                  : "libsurvive missing or out of date"}
+              </ReadinessBadge>
+              <ReadinessBadge tone={l.udevReady ? "ready" : "error"}>
+                {l.udevReady ? "Vive USB rule ready" : "Vive USB rule missing"}
+              </ReadinessBadge>
+            </div>
+            {l.issues.length > 0 && (
+              <p className="text-[11px] leading-relaxed text-red-300/75">
+                {l.issues.slice(0, 3).join(" · ")}
+              </p>
+            )}
+            {l.installed ? (
+              <p className="flex items-center gap-2 text-white/75">
+                <Check className="size-4 shrink-0 text-emerald-400" /> Lighthouse tracking support
+                is installed.
+              </p>
+            ) : (
+              <>
+                <p>Installs libsurvive and the Vive USB rule on this host.</p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="self-start"
+                  onClick={() => launch("tracker.install")}
+                  disabled={!canAct}
+                >
+                  {busy ? <Loader2 className="animate-spin" /> : <Download />}
+                  Install Lighthouse support
+                </Button>
+              </>
+            )}
+            {progressFor("runtime")}
+          </StepBody>
+        ),
+      },
+      {
+        key: "stations",
+        title: "Trackers",
+        done: stationsDone,
+        pending: !surveySupported
+          ? ""
+          : survey === null
+            ? "Press Check base stations"
+            : survey.clashingChannels.length > 0
+              ? `Move one base station off channel ${survey.clashingChannels.join(", ")} and check again`
+              : survey.baseStationCount === 0
+                ? "No base station found. Turn them on and check again"
+                : stationsMissing
+                  ? `Only ${survey.baseStationCount} of ${expectedStations} base stations seen. Check their power, line of sight and channels`
+                  : "Both trackers must report. Check their power, dongles and line of sight. If tracking is unstable, recalibrate.",
+        body: (
+          <StepBody>
+            <ol className="flex flex-col gap-2">
+              <SetupStep number={1}>
+                Turn on all base stations and set each Base Station 2.0 to a different channel. A
+                missing station is usually blocked, unpowered or sharing a channel. The check
+                reports any shared channel.
+              </SetupStep>
+              <SetupStep number={2}>
+                Pair each Tracker 3.0 with its own Watchman dongle. Connect only that dongle, unplug
+                the tracker&apos;s USB cable and turn the tracker on. Hold its button until the LED
+                blinks blue, then press Pair tracker. Repeat for the other side, or skip this step
+                if both are paired.
+              </SetupStep>
+              <SetupStep number={3}>
+                Connect both dongles, turn on both trackers where the base stations can see them,
+                and press Check base stations. The check takes 20 seconds, or up to 150 seconds
+                after you add or move a base station. Keep the trackers still while it runs. It
+                passes when it sees every base station on its own channel.
+              </SetupStep>
+            </ol>
+            <ExternalSetupLink href="https://www.vive.com/eu/support/vive-pro/category_howto/configuring-the-base-station-channels.html">
+              HTC instructions for configuring Base Station 2.0 channels
+            </ExternalSetupLink>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => launch("tracker.pair")}
+                disabled={!canAct || !sourceSaved}
+              >
+                {busy ? <Loader2 className="animate-spin" /> : <Bluetooth />}
+                Pair tracker
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  launch("tracker.lighthouse.check", { expected_stations: expectedStationCount })
+                }
+                disabled={!canAct}
+              >
+                {busy ? <Loader2 className="animate-spin" /> : <ListChecks />}
+                {survey ? "Check base stations again" : "Check base stations"}
+              </Button>
+            </div>
+            {surveySupported && survey && (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex flex-wrap gap-1.5">
+                  <ReadinessBadge
+                    tone={
+                      survey.clashingChannels.length > 0
+                        ? "error"
+                        : survey.baseStationCount === 0 || stationsMissing
+                          ? "warning"
+                          : "ready"
+                    }
+                  >
+                    {survey.clashingChannels.length > 0
+                      ? `Base stations share channel ${survey.clashingChannels.join(", ")}`
+                      : survey.baseStationCount === 0
+                        ? "No base station seen"
+                        : stationsMissing
+                          ? `Only ${survey.baseStationCount} of ${expectedStations} base stations seen (channel ${stationChannels.join(", ")})`
+                          : `${survey.baseStationCount} base station${survey.baseStationCount === 1 ? "" : "s"} on channel${stationChannels.length === 1 ? "" : "s"} ${stationChannels.join(", ")}`}
+                  </ReadinessBadge>
+                  <ReadinessBadge tone={survey.trackers.length >= 2 ? "ready" : "warning"}>
+                    {survey.trackers.length >= 2
+                      ? `Reporting: ${survey.trackers.join(", ")}`
+                      : survey.trackers.length === 1
+                        ? `Only ${survey.trackers[0]} is reporting`
+                        : "No tracker reporting"}
+                  </ReadinessBadge>
+                  <ReadinessBadge tone="neutral">Checked {ago(survey.checkedAt)}</ReadinessBadge>
+                </div>
+                {survey.problems.length > 0 && (
+                  <ul className="flex flex-col gap-1 text-[11px] leading-relaxed text-red-300/75">
+                    {survey.problems.map((problem) => (
+                      <li key={problem}>{problem}.</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+            {progressFor("stations")}
+          </StepBody>
+        ),
+      },
+      identifyStep("survive", null, l.installed),
+    ]
+  }
+
+  const notices: ReactNode[] = []
+  if (blockedReason && !running) {
+    notices.push(
+      <Notice key="blocked">Setup actions are unavailable while {blockedReason}.</Notice>
+    )
+  }
+  if (running && sessionBackend !== backend) {
+    notices.push(
+      <Notice key="other">Lighthouse setup is still running. Finish or stop it first.</Notice>
+    )
+  }
+
+  return (
+    <>
+      {source === "lighthouse" && (
+        <FlowCard title="Lighthouse tracking quality">
+          {(() => {
+            const lighthouse = readiness.lighthouse
+            const validation = lighthouse.validation
+            const expectedStations = expectedStationCount
+            const expired = validation?.expiresAt != null && validation.expiresAt <= checkedAt
+            const countChanged =
+              validation?.expectedBaseStations != null &&
+              validation.expectedBaseStations !== expectedStations
+            const passed =
+              !bindingsError &&
+              validation?.valid &&
+              validation.status === "passed" &&
+              !expired &&
+              !countChanged
+            const stale = validation?.status === "stale" || expired || countChanged
+            const supported = lighthouse.validation !== undefined
+            // Standard hosts keep refining the calibration and never require
+            // a check, so a pass that aged out or predates a refinement is
+            // history, not a problem. Setup changes still read as stale.
+            const causes = validation?.staleCauses ?? []
+            const lastCheckOnly =
+              qualityMode === "standard" &&
+              !bindingsError &&
+              !countChanged &&
+              validation?.checkedAt != null &&
+              ((validation.status === "passed" && expired) ||
+                (validation.status === "stale" &&
+                  causes.length > 0 &&
+                  causes.every((cause) => cause === "expired" || cause === "refined")))
+            return (
+              <StepBody>
+                <p>
+                  Start with both rigs still on the table and their trackers in view. You don&apos;t
+                  need a reference fixture. Follow the prompts: hold still for 5 seconds, sweep each
+                  rig slowly for 12 seconds (at least 10 cm and 15°), then hold still for 5 seconds.
+                  Recalibrate Lighthouse first adds three holds at different working positions, then
+                  tests the new calibration.
+                </p>
+                <div role="status" aria-live="polite" className="flex flex-col gap-2">
+                  <ReadinessBadge
+                    tone={
+                      passed
+                        ? "ready"
+                        : lastCheckOnly
+                          ? "neutral"
+                          : validation?.status === "failed"
+                            ? "error"
+                            : "warning"
+                    }
+                  >
+                    {bindingsError
+                      ? "Validation status unavailable. Reconnect to the Host Computer."
+                      : lastCheckOnly
+                        ? `Last check passed ${ago(validation!.checkedAt!)}${
+                            causes.includes("refined") ? ". Calibration refined since then." : ""
+                          }`
+                        : passed
+                          ? "Tracking check passed"
+                          : validation?.status === "needs_identification"
+                            ? "Calibration saved. Identify sides, then validate tracking."
+                            : validation?.status === "failed"
+                              ? "Tracking check failed"
+                              : stale
+                                ? "Validation expired or setup changed. Check again."
+                                : "Tracking quality not checked"}
+                  </ReadinessBadge>
+                  {validation?.checkedAt != null && !lastCheckOnly && (
+                    <p className="text-xs text-white/45">Checked {ago(validation.checkedAt)}</p>
+                  )}
+                  {!lastCheckOnly &&
+                    validation?.problems.map((problem, index) => (
+                      <p key={`${index}:${problem}`} className="text-xs text-amber-200/85">
+                        {problem}
+                      </p>
+                    ))}
+                </div>
+                <label className="flex items-center gap-3 text-sm">
+                  Expected base stations
+                  <select
+                    aria-label="Expected base stations"
+                    className="rounded-md border border-white/20 bg-[#141414] px-3 py-1.5 text-white"
+                    value={expectedStations}
+                    onChange={(event) => {
+                      const count = Number(event.target.value)
+                      if (Number.isInteger(count) && count >= 1 && count <= 4)
+                        setExpectedStationChoice(count)
+                    }}
+                    disabled={!canAct}
+                  >
+                    {[1, 2, 3, 4].map((count) => (
+                      <option key={count} value={count}>
+                        {count}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {qualityMode !== undefined && (
+                  <label className="flex items-center gap-3 text-sm">
+                    Tracking policy
+                    <select
+                      aria-label="Tracking policy"
+                      className="rounded-md border border-white/20 bg-[#141414] px-3 py-1.5 text-white"
+                      value={qualityMode}
+                      onChange={(event) =>
+                        void chooseQualityMode(event.target.value as LighthouseQualityMode)
+                      }
+                      disabled={!canAct}
+                    >
+                      <option value="standard">Standard</option>
+                      <option value="strict">Strict (fixed installation)</option>
+                    </select>
+                  </label>
+                )}
+                <p className="text-xs text-white/45">
+                  Set the number of base stations you have installed.{" "}
+                  {qualityMode === "strict"
+                    ? "Strict keeps the base station layout fixed between recalibrations. It requires a passed validation before collecting (a pass lasts 12 hours) and marks any take with a tracking fault for a retake."
+                    : "Standard keeps refining the calibration while it runs. Validation is optional, and each episode's quality check judges the recording."}
+                </p>
+                <p className="text-xs text-white/45">
+                  The check measures tracking consistency, not absolute accuracy. Recalibrate after
+                  you move a base station or tripod. The current calibration is replaced only if the
+                  new one passes.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={
+                      !canAct ||
+                      !sourceSaved ||
+                      !lighthouse.installed ||
+                      !lighthouse.binding.complete ||
+                      !supported ||
+                      bindingsError
+                    }
+                    onClick={() =>
+                      launch("tracker.lighthouse.validate", {
+                        expected_stations: expectedStations,
+                        web_prompts: true,
+                      })
+                    }
+                  >
+                    <ListChecks /> Validate tracking
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={
+                      !canAct ||
+                      !sourceSaved ||
+                      !lighthouse.installed ||
+                      !supported ||
+                      bindingsError
+                    }
+                    onClick={() =>
+                      launch("tracker.lighthouse.calibrate", {
+                        expected_stations: expectedStations,
+                        web_prompts: true,
+                      })
+                    }
+                  >
+                    <RadioTower /> Recalibrate Lighthouse
+                  </Button>
+                </div>
+                {!supported && (
+                  <p className="text-xs text-amber-200/85">
+                    Update Axol on the Host Computer to validate and recalibrate here.
+                  </p>
+                )}
+                {!lighthouse.binding.complete && (
+                  <p className="text-xs text-amber-200/85">
+                    If Identify fails because tracking is unstable, run Recalibrate Lighthouse
+                    first. It works before sides are assigned. Then identify both rigs below, and
+                    run Validate tracking before recording.
+                  </p>
+                )}
+                {blockedReason && (
+                  <p className="text-xs text-amber-200/85">
+                    Stop {blockedReason} before validating or recalibrating.
+                  </p>
+                )}
+                {progressFor("validation")}
+              </StepBody>
+            )
+          })()}
+        </FlowCard>
+      )}
+      <SetupFlow
+        key={source}
+        title={`${label} setup`}
+        steps={steps}
+        heldStep={running && sessionBackend === backend ? sessionStep : null}
+        notices={notices}
+      />
+    </>
+  )
+}
+
+/** Header, one visible step, and Back / Continue navigation gated on `done`. */
+function SetupFlow({
+  title,
+  steps,
+  heldStep,
+  notices,
+}: {
+  title: string
+  steps: FlowStep[]
+  /** A setup run owned by this step is in progress; keep the flow on it. */
+  heldStep: StepKey | null
+  notices: ReactNode[]
+}) {
+  const firstUnresolved = steps.findIndex((step) => !step.done)
+  // The furthest step the operator may open: the first unresolved one, or the
+  // last step once everything is confirmed. The flow ends there — once the
+  // sides are identified, setup is complete.
+  const reach = firstUnresolved === -1 ? steps.length - 1 : firstUnresolved
+  const [chosen, setChosen] = useState(reach)
+  const heldIndex = heldStep ? steps.findIndex((step) => step.key === heldStep) : -1
+  const index = heldIndex >= 0 ? heldIndex : Math.min(chosen, reach)
+  const step = steps[index]
+  const last = index === steps.length - 1
+  const complete = firstUnresolved === -1
+  const resolvedCount = steps.filter((s) => s.done).length
+
+  return (
+    <FlowCard
+      title={title}
+      aside={
+        <span className={cn("text-[11px]", complete ? "text-emerald-300/85" : "text-white/40")}>
+          {complete ? "Setup complete" : `${resolvedCount} of ${steps.length} steps done`}
+        </span>
+      }
+    >
+      <ol className="flex flex-wrap gap-1.5" aria-label="Setup steps">
+        {steps.map((s, i) => {
+          const active = i === index
+          const reachable = i <= reach && heldIndex < 0
+          return (
+            <li key={s.key}>
+              <button
+                type="button"
+                onClick={() => reachable && setChosen(i)}
+                disabled={!reachable}
+                aria-current={active ? "step" : undefined}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+                  active
+                    ? "border-[#eff483]/40 bg-[#eff483]/10 text-[#eff483]"
+                    : s.done
+                      ? "border-emerald-400/20 bg-emerald-400/[0.06] text-emerald-300/85 hover:bg-emerald-400/10"
+                      : reachable
+                        ? "border-white/15 text-white/60 hover:bg-white/[0.05]"
+                        : "border-white/[0.07] text-white/30"
+                )}
+              >
+                <span
+                  className={cn(
+                    "flex size-4 items-center justify-center rounded-full font-mono text-[10px]",
+                    s.done ? "bg-emerald-400/15" : active ? "bg-[#eff483]/15" : "bg-white/[0.07]"
+                  )}
+                >
+                  {s.done ? <Check className="size-3" /> : i + 1}
+                </span>
+                {s.title}
+              </button>
+            </li>
+          )
+        })}
+      </ol>
+
+      {notices}
+
+      <div className="flex flex-col gap-3 rounded-lg border border-white/10 bg-black/10 p-4">
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-[10px] tracking-widest text-white/35 uppercase">
+            Step {index + 1} of {steps.length}
+          </span>
+          <span className="text-sm font-medium text-white/85">{step.title}</span>
+          {step.done && (
+            <span className="ml-auto flex items-center gap-1 text-[11px] text-emerald-300/85">
+              <Check className="size-3" /> Done
+            </span>
+          )}
+        </div>
+        {step.body}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => setChosen(index - 1)}
+          disabled={index === 0 || heldIndex >= 0}
+        >
+          <ChevronLeft /> Back
+        </Button>
+        {!step.done && step.pending && (
+          <span className="ml-auto text-[11px] text-amber-300/80">{step.pending}</span>
+        )}
+        {last ? (
+          step.done && (
+            <span className="ml-auto flex items-center gap-1.5 text-xs text-emerald-300/85">
+              <Check className="size-3.5" /> {title} is complete.
+            </span>
+          )
+        ) : (
+          <Button
+            size="sm"
+            className={step.done ? "ml-auto" : ""}
+            onClick={() => setChosen(index + 1)}
+            disabled={!step.done || heldIndex >= 0}
+          >
+            Continue <ChevronRight />
+          </Button>
+        )}
+      </div>
+    </FlowCard>
+  )
+}
+
+function FlowCard({
+  title,
+  aside,
+  children,
+}: {
+  title: string
+  aside?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border border-white/10 bg-white/[0.02] p-4">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-white/80">{title}</span>
+        <span className="ml-auto">{aside}</span>
+      </div>
+      {children}
+    </div>
+  )
+}
+
+function StepBody({ children }: { children: ReactNode }) {
+  return <div className="flex flex-col gap-3 text-xs leading-relaxed text-white/50">{children}</div>
+}
+
+function Notice({ children }: { children: ReactNode }) {
+  return (
+    <p className="rounded-lg border border-amber-400/25 bg-amber-400/[0.05] p-3 text-xs leading-relaxed text-amber-200/80">
+      {children}
+    </p>
+  )
+}
+
+function ReadinessBadge({
+  tone,
+  children,
+}: {
+  tone: "ready" | "warning" | "error" | "neutral"
+  children: ReactNode
+}) {
+  const toneClass =
+    tone === "ready"
+      ? "bg-emerald-400/10 text-emerald-300"
+      : tone === "warning"
+        ? "bg-amber-400/10 text-amber-300"
+        : tone === "error"
+          ? "bg-red-400/10 text-red-300"
+          : "bg-white/[0.06] text-white/50"
+  return <span className={`rounded-full px-2 py-0.5 text-[11px] ${toneClass}`}>{children}</span>
+}
+
+function SetupStep({ number, children }: { number: number; children: ReactNode }) {
+  return (
+    <li className="flex items-start gap-3 text-xs leading-relaxed text-white/50">
+      <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-white/[0.07] font-mono text-[10px] text-white/60">
+        {number}
+      </span>
+      <div className="min-w-0 pt-0.5">{children}</div>
+    </li>
+  )
+}
+
+function ExternalSetupLink({ href, children }: { href: string; children: ReactNode }) {
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="inline-flex items-center gap-1 text-[#eff483]/70 underline decoration-[#eff483]/25 underline-offset-2 hover:text-[#eff483]"
+    >
+      {children} <ExternalLink className="size-3" />
+    </a>
+  )
+}
+
+function CopyableCommand({ command }: { command: string }) {
+  const toast = useToast()
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(command)
+      toast.success("Copied.")
+    } catch {
+      toast.error("Couldn't copy. Select the text and copy it instead.")
+    }
+  }
+
+  return (
+    <div className="flex max-w-md items-center gap-2 rounded-md bg-black/25 px-2.5 py-1.5">
+      <code className="min-w-0 flex-1 select-all overflow-x-auto text-[11px] whitespace-nowrap text-white/65">
+        {command}
+      </code>
+      <button
+        type="button"
+        onClick={copy}
+        className="flex shrink-0 items-center gap-1 text-[11px] text-white/40 hover:text-white/75"
+        aria-label={`Copy ${command}`}
+      >
+        <Clipboard className="size-3" /> Copy
+      </button>
+    </div>
+  )
+}

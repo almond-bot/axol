@@ -1,22 +1,16 @@
 {
-  "buildCommand": "npm run build --workspace=app",
+  "buildCommand": "npm run build",
   "outputDirectory": "app/dist",
   "installCommand": "npm ci",
+  "redirects": [{ "source": "/agent", "destination": "/agent/", "permanent": false }],
   "rewrites": [
-    {
-      "source": "/((?!api/).*)",
-      "destination": "/index.html"
-    }
+    { "source": "/agent/((?!assets/).*)", "destination": "/agent/index.html" },
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
   ],
   "headers": [
     {
       "source": "/install",
-      "headers": [
-        {
-          "key": "Content-Type",
-          "value": "text/plain; charset=utf-8"
-        }
-      ]
+      "headers": [{ "key": "Content-Type", "value": "text/plain; charset=utf-8" }]
     }
   ]
 }

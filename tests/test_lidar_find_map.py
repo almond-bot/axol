@@ -303,7 +303,7 @@ def test_hub_keeps_looking_while_the_robot_stays_and_says_how_close_it_came(
     said = [r.getMessage() for r in caplog.records if "No saved map" in r.message]
     assert said == [
         "No saved map matched the lidar scans. The closest was office at 64%, "
-        "and a match needs 80%. Choose the map on the Teleop page."
+        "and a match needs 80%. Choose the map on the map toolbar."
     ]
     # The robot hasn't gone anywhere: it goes on, and says so only once.
     _search(hub, live)

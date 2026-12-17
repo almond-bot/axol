@@ -233,6 +233,22 @@ def _validate_gripper_torque(key: str, value: Any) -> float:
     return torque
 
 
+# ``system.keep_teleop_ready``: auto keeps Teleop ready on Axol on Jelly v2.
+KEEP_TELEOP_READY_MODES: tuple[str, ...] = ("auto", "on", "off")
+
+
+def keep_teleop_ready(values: dict[str, Any]) -> bool:
+    """Whether the installed service keeps Teleop ready, from the saved
+    settings ``values`` (``system.keep_teleop_ready`` and ``jelly.design``)."""
+    mode = str(values.get("system.keep_teleop_ready") or "auto").strip().lower()
+    if mode in ("on", "off"):
+        return mode == "on"
+    try:
+        return normalize_jelly_design(values.get("jelly.design") or "v1") == "v2"
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True)
 class SettingDef:
     """One curated setting: how it renders and (if irregular) what it drives.
@@ -1432,6 +1448,21 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 # ``mantis`` flag, so it stays visible to every operator device.
                 targets={},
                 effective_default="axol",
+            ),
+            SettingDef(
+                key="system.keep_teleop_ready",
+                label="Keep Teleop ready",
+                type="select",
+                options=KEEP_TELEOP_READY_MODES,
+                help=(
+                    "Keep Teleop running with the arm motors off when nothing else "
+                    "runs, so the cameras, the 3D scene and the agent page are "
+                    "ready. auto keeps it ready on Axol on Jelly v2 only. A change "
+                    "applies the next time the robot computer starts."
+                ),
+                # Read by `axol serve` at start, not an op.
+                targets={},
+                default="auto",
             ),
             SettingDef(
                 key="system.log_level",

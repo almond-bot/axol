@@ -21,7 +21,7 @@ this package is a thin shim that registers them with LeRobot at CLI startup.
 
 - The robot machine (typically the ZED Box / NVIDIA Jetson wired to the Axol) with
   CAN set up — see the [installation guide](https://docs.almond.bot/installation).
-- Python 3.12+ (the hosted Axol installer bundles 3.12), Linux.
+- Python 3.12+ (the hosted Axol installer bundles 3.13), Linux.
 - LeRobot 0.6.1 (pinned by `almond-axol[lerobot]`).
 - Almond Axol SDK 0.1.x (the plugin imports SDK module paths and intentionally
   stays below the next pre-1.0 API line).
