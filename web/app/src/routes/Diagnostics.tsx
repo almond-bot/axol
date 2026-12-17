@@ -1634,7 +1634,7 @@ export default function Diagnostics() {
           </section>
         )}
 
-        {/* Calibration: Factory, camera and Joint Tracker calibration cards, above the
+        {/* Calibration: Factory and camera calibration cards, above the
             tuning workbench on the same tab. */}
         {tab === "calibration" && calibrationCommands.length > 0 && (
           <section className="flex flex-col gap-3">

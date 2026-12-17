@@ -1,8 +1,7 @@
 """Shared memory that works the same on Python 3.12 and 3.13+.
 
-``SharedMemory(track=...)`` arrived in Python 3.13. The robot runs 3.12 when
-Joint Tracker is installed (reforge-core needs it), and passing ``track`` there
-raises ``TypeError``. :func:`open_shared_memory` takes the same arguments on
+``SharedMemory(track=...)`` arrived in Python 3.13. The package also runs on
+3.12 (LeRobot's floor), and passing ``track`` there raises ``TypeError``. :func:`open_shared_memory` takes the same arguments on
 both. On 3.12 an untracked block is opened without registering it with the
 resource tracker, which is what ``track=False`` does on 3.13: the tracker would
 otherwise unlink a block this process only attached to when it exits, and

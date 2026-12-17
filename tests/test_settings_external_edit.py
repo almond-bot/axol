@@ -33,14 +33,12 @@ class ExternalEditTest(unittest.TestCase):
                     "version": 2,
                     "axol": {
                         "left_stiffness": 0.5,
-                        "left": {"joint_tracker_model_dir": "/models/left"},
+                        "left": {"shoulder_1": {"kp": 210.0}},
                     },
                 },
             )
             values = store.snapshot()["values"]
-            self.assertEqual(
-                values["axol.left.joint_tracker_model_dir"], "/models/left"
-            )
+            self.assertEqual(values["axol.left.shoulder_1.kp"], 210.0)
 
     def test_next_save_keeps_the_external_write(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -53,15 +51,13 @@ class ExternalEditTest(unittest.TestCase):
                     "version": 2,
                     "axol": {
                         "left_stiffness": 0.5,
-                        "right": {"joint_tracker_model_dir": "/models/right"},
+                        "right": {"shoulder_1": {"kp": 220.0}},
                     },
                 },
             )
             store.update({"axol.right_stiffness": 0.7})
             saved = json.loads(path.read_text())
-            self.assertEqual(
-                saved["axol"]["right"]["joint_tracker_model_dir"], "/models/right"
-            )
+            self.assertEqual(saved["axol"]["right"]["shoulder_1"]["kp"], 220.0)
             self.assertEqual(saved["axol"]["right_stiffness"], 0.7)
 
     def test_corrupt_external_write_keeps_the_loaded_values(self) -> None:
