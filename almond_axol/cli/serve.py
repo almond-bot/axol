@@ -81,17 +81,17 @@ def add_parser(subparsers) -> None:  # type: ignore[type-arg]
             "Keep Teleop running with no browser open, with the arm motors "
             "off: the cameras, the 3D scene and the IK solver stay up. The "
             "Motors switch turns the arm motors on. When run as the installed "
-            "service the Keep Teleop ready setting decides (auto: on for Axol "
-            "on Jelly v2); off when run by hand."
+            "service the Keep Teleop ready setting decides (off unless turned "
+            "on); off when run by hand."
         ),
     )
     parser.set_defaults(func=run)
 
 
 def _keep_ready_setting() -> bool:
-    """The saved **Keep Teleop ready** setting: auto keeps Teleop ready on
-    Axol on Jelly v2 only, which the agent page is made for. Every other
-    robot serves the control panel with nothing running until it is asked."""
+    """The saved **Keep Teleop ready** setting, off unless an operator turned
+    it on: the robot computer runs nothing until it is asked (the agent page
+    asks when it opens on an idle robot)."""
     from ..serve.settings import keep_teleop_ready
     from ..settings import load_store
 

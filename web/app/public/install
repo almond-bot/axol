@@ -246,9 +246,10 @@ fi
 # Update button -- the way to take the fix -- is unreachable. It is started
 # after provisioning, whatever the outcome.
 
-# `axol serve` run by systemd keeps Teleop ready with the arm motors off when
-# the Keep Teleop ready setting says so (auto: on Axol on Jelly v2 only). It
-# never turns the motors on. No flag goes on ExecStart, so the setting decides.
+# `axol serve` run by systemd keeps Teleop ready with the arm motors off only
+# when the Keep Teleop ready setting is on (it is off unless an operator turns
+# it on). It never turns the motors on. No flag goes on ExecStart, so the
+# setting decides.
 SERVE_ARGS=""
 
 say "Writing ${SERVICE_FILE}..."

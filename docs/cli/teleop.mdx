@@ -8,7 +8,7 @@ Runs Teleop. On start it prints the robot's hostname (`.local`) and local IP add
 Teleop runs on the real robot by default. Pass `--sim` to use the browser visualizer instead.
 
 <Note>
-  With **Keep Teleop ready** on, the installed service keeps Teleop running with the arm motors off. It is on by default on Axol on Jelly v2. Before you run `axol teleop` on the robot, open **Teleop** in the control panel and press **Stop**. Teleop then stays stopped until you start it again. See [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
+  With **Keep Teleop ready** on, or with the [agent page](/guides/agent-page) open, Teleop may already be running with the arm motors off. Before you run `axol teleop` on the robot, open **Teleop** in the control panel and press **Stop**. Teleop then stays stopped until you start it again. See [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
 </Note>
 
 On hardware, the `axol-rt` realtime core runs the arms at 240 Hz with the default impedance controller. With `--axol.controller position` it runs at 400 Hz, and each joint uses its motor's firmware position loop (see `controller` in the [robot config](/cli/configuration)).

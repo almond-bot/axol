@@ -114,13 +114,7 @@ To approve it by hand instead, open `https://<hostname>.local:8000` or `https://
 
 ## Teleop kept ready
 
-The robot can keep Teleop running with the arm motors off, so the cameras, the 3D scene and the IK solver are always up. Set it with **Keep Teleop ready** under **General settings → System** in the control panel:
-
-| Value | What happens |
-|---|---|
-| `auto` | Teleop is kept ready on Axol on Jelly v2. On every other robot, nothing runs until you start it. This is the default. |
-| `on` | Teleop is kept ready on every robot. |
-| `off` | Nothing runs until you start it. |
+The robot can keep Teleop running with the arm motors off, so the cameras, the 3D scene and the IK solver are always up. Turn on **Keep Teleop ready** under **General settings → System** in the control panel. It is off by default: nothing runs until you start it. The [agent page](/guides/agent-page) also starts Teleop with the arm motors off when you open it on an idle robot.
 
 A change applies the next time the robot computer starts.
 

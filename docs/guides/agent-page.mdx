@@ -36,7 +36,7 @@ On a development install, start the server yourself with `axol serve`. See [`ser
 
 ## Start and stop Teleop
 
-On Axol on Jelly v2, the Host Computer starts Teleop by itself and keeps it running, with no browser open. It connects Axol and Jelly. If the robot is off, it tries again until the robot answers. The control panel's [**Keep Teleop ready**](/guides/control-panel#keep-teleop-ready) setting turns this on or off. On another robot with the setting at **auto**, press **Start Teleop** in the status menu.
+When you open the page and nothing else runs on the robot, the page starts Teleop. It connects Axol and Jelly. If Teleop stops while the page is open, it stays stopped: press **Start Teleop** in the status menu to start it again. To keep Teleop running with no browser open, turn on [**Keep Teleop ready**](/guides/control-panel#keep-teleop-ready) in the control panel.
 
 Teleop starts with the arm motors off. The cameras, the 3D scene and the IK solver run all the time. With the arm motors off, you can drive Jelly, watch the cameras and use the map. The arms hang where they are, and the page follows them when you move them by hand.
 

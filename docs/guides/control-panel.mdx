@@ -564,13 +564,9 @@ While Teleop runs on the robot, the **Motors** switch sits beside **Stop**. Tele
 
 ### Keep Teleop ready
 
-**Keep Teleop ready** under **General settings → System** sets whether the robot keeps Teleop running with the arm motors off while nothing else runs. The cameras, the 3D scene and the [agent page](/guides/agent-page) are then ready at all times.
+**Keep Teleop ready** under **General settings → System** sets whether the robot keeps Teleop running with the arm motors off while nothing else runs. It is **off** by default: nothing runs until you start it. Turn it **on** to keep the cameras and the 3D scene up at all times, with no browser open.
 
-| Value | What it does |
-|---|---|
-| **auto** | Keeps Teleop ready on Axol on Jelly v2. Elsewhere, nothing runs until you start it. This is the default. |
-| **on** | Keeps Teleop ready on every Axol. |
-| **off** | Nothing runs until you start it. |
+The [agent page](/guides/agent-page) starts Teleop with the arm motors off when you open it on an idle robot, whatever this setting is.
 
 A change applies the next time the robot computer starts. Press **Restart** on the [Host Computer](#host-computer) card to apply it.
 

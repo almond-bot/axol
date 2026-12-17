@@ -1424,23 +1424,19 @@ class KeepReadyCliTest(unittest.TestCase):
 
 
 class KeepReadySettingTest(unittest.TestCase):
-    def test_auto_keeps_teleop_ready_on_jelly_v2_only(self) -> None:
-        from almond_axol.serve.settings import keep_teleop_ready
-
-        self.assertTrue(keep_teleop_ready({"jelly.design": "v2"}))
-        # Jelly v2's earlier name.
-        self.assertTrue(keep_teleop_ready({"jelly.design": "parcel"}))
-        self.assertFalse(keep_teleop_ready({"jelly.design": "v1"}))
-        # No Jelly type saved: Jelly v1, the default, or no Jelly at all.
-        self.assertFalse(keep_teleop_ready({}))
-        self.assertFalse(keep_teleop_ready({"jelly.design": "nonsense"}))
-
-    def test_on_and_off_win_over_the_robot(self) -> None:
+    def test_teleop_is_kept_ready_only_when_turned_on(self) -> None:
         from almond_axol.serve.settings import keep_teleop_ready
 
         self.assertTrue(keep_teleop_ready({"system.keep_teleop_ready": "on"}))
+        self.assertFalse(keep_teleop_ready({"system.keep_teleop_ready": "off"}))
+        # Nothing saved, on any robot: the robot computer runs nothing until asked.
+        self.assertFalse(keep_teleop_ready({}))
+        self.assertFalse(keep_teleop_ready({"jelly.design": "v2"}))
+        # An earlier "auto" reads as off.
         self.assertFalse(
-            keep_teleop_ready({"system.keep_teleop_ready": "off", "jelly.design": "v2"})
+            keep_teleop_ready(
+                {"system.keep_teleop_ready": "auto", "jelly.design": "v2"}
+            )
         )
 
     def test_the_service_reads_the_saved_setting(self) -> None:
@@ -1448,10 +1444,14 @@ class KeepReadySettingTest(unittest.TestCase):
             path = Path(tmp) / "settings.json"
             path.write_text(json.dumps({"jelly": {"design": "v2"}}))
             with patch("almond_axol.serve.settings.SETTINGS_PATH", path):
-                self.assertTrue(serve_cli._keep_ready_setting())
-            path.write_text(json.dumps({"jelly": {"design": "v1"}}))
-            with patch("almond_axol.serve.settings.SETTINGS_PATH", path):
                 self.assertFalse(serve_cli._keep_ready_setting())
+            path.write_text(
+                json.dumps(
+                    {"jelly": {"design": "v2"}, "system": {"keep_teleop_ready": "on"}}
+                )
+            )
+            with patch("almond_axol.serve.settings.SETTINGS_PATH", path):
+                self.assertTrue(serve_cli._keep_ready_setting())
 
 
 if __name__ == "__main__":

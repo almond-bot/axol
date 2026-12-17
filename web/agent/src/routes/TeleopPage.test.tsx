@@ -377,8 +377,52 @@ describe("TeleopPage", () => {
     expect(api.startArgs).toEqual([["teleop", { "teleop.start_motors": false }, undefined, true]])
   })
 
-  it("offers no simulation: the page works with the real Axol only", async () => {
+  it("starts Teleop with the motors off when the page opens on an idle robot", async () => {
     api.op = { running: false, session: null, policy: null }
+    await render()
+    await settle()
+    expect(api.startArgs).toEqual([["teleop", { "teleop.start_motors": false }, undefined, true]])
+  })
+
+  it("starts nothing again after Teleop ends while the page is open", async () => {
+    api.needsChoice = false
+    api.op = {
+      running: true,
+      session: teleop({ args: { sim: false, "teleop.start_motors": false } }),
+      policy: null,
+      motors: { on: false, changing: null, error: null, switchable: true },
+    }
+    await render()
+    await act(async () => (workspace.props!.onSolverReady as (r: boolean) => void)(true))
+    await click("Motors off")
+    await click("Stop Teleop")
+    await settle()
+    expect(api.calls).toEqual(["stop:ask"])
+    expect(api.startArgs).toEqual([])
+  })
+
+  it("leaves another operation that runs when the page opens alone", async () => {
+    api.op = {
+      running: true,
+      session: teleop({ command: "collect-data", args: {} }),
+      policy: null,
+    }
+    await render()
+    await settle()
+    expect(api.startArgs).toEqual([])
+  })
+
+  it("offers no simulation: the page works with the real Axol only", async () => {
+    api.op = {
+      running: false,
+      session: null,
+      policy: null,
+      keepReady: {
+        enabled: true,
+        state: "paused",
+        message: "Teleop is stopped. Press Start Teleop to start it again.",
+      },
+    }
     await render()
     await click("Stopped")
     expect(document.querySelector('[aria-label="Simulation"]')).toBeNull()

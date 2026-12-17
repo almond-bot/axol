@@ -290,6 +290,22 @@ export default function TeleopPage() {
   }
   const stopTeleop = () => act(stop)
   const startTeleop = () => act(() => launch(null, false))
+
+  // Opening the page starts Teleop with the arm motors off when the robot
+  // computer runs nothing, so the cameras, the 3D scene and the map come up.
+  // It looks once per robot computer: a run that ends later (an operator
+  // stopped it) isn't started again. A robot computer that keeps Teleop
+  // ready by itself starts it, or the operator paused it there.
+  const opened = useRef<number | null>(null)
+  useEffect(() => {
+    if (!op || !online || opened.current === epoch.current) return
+    opened.current = epoch.current
+    if (op.running || op.keepReady?.enabled) return
+    void launch(null, false).catch(() => {
+      // The status line says why the robot isn't ready, and Start Teleop
+      // is there to try again.
+    })
+  }, [op, online])
   // Stop the way the operator chose. Gravity comp leaves the motors holding,
   // waits for Teleop to end, then starts gravity compensation, so the arms
   // are never unpowered in between.

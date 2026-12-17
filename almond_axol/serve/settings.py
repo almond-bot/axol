@@ -233,20 +233,16 @@ def _validate_gripper_torque(key: str, value: Any) -> float:
     return torque
 
 
-# ``system.keep_teleop_ready``: auto keeps Teleop ready on Axol on Jelly v2.
-KEEP_TELEOP_READY_MODES: tuple[str, ...] = ("auto", "on", "off")
+# ``system.keep_teleop_ready``. Off unless an operator turns it on: the agent
+# page starts Teleop itself when it opens on an idle robot.
+KEEP_TELEOP_READY_MODES: tuple[str, ...] = ("off", "on")
 
 
 def keep_teleop_ready(values: dict[str, Any]) -> bool:
     """Whether the installed service keeps Teleop ready, from the saved
-    settings ``values`` (``system.keep_teleop_ready`` and ``jelly.design``)."""
-    mode = str(values.get("system.keep_teleop_ready") or "auto").strip().lower()
-    if mode in ("on", "off"):
-        return mode == "on"
-    try:
-        return normalize_jelly_design(values.get("jelly.design") or "v1") == "v2"
-    except ValueError:
-        return False
+    settings ``values``. Only ``on`` does (an earlier ``auto`` reads as off)."""
+    mode = str(values.get("system.keep_teleop_ready") or "off").strip().lower()
+    return mode == "on"
 
 
 @dataclass(frozen=True)
@@ -1456,13 +1452,12 @@ SETTINGS: tuple[SettingCategory, ...] = (
                 options=KEEP_TELEOP_READY_MODES,
                 help=(
                     "Keep Teleop running with the arm motors off when nothing else "
-                    "runs, so the cameras, the 3D scene and the agent page are "
-                    "ready. auto keeps it ready on Axol on Jelly v2 only. A change "
+                    "runs, so the cameras and the 3D scene are always up. A change "
                     "applies the next time the robot computer starts."
                 ),
                 # Read by `axol serve` at start, not an op.
                 targets={},
-                default="auto",
+                default="off",
             ),
             SettingDef(
                 key="system.log_level",

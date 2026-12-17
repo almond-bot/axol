@@ -47,7 +47,7 @@ The command:
 - On a Jetson, tunes the system for real-time robot control (see [`jetson.setup`](/cli/jetson-setup)). The tuning is applied again at every boot.
 - Starts the control panel as a service named `axol`, which starts at boot and restarts if it stops (see [`axol serve`](/cli/serve)). You can open it at `https://<host-ip>:8001`.
 
-On Axol on Jelly v2, the service also starts Teleop with the arm motors off, so the cameras, the 3D scene and the [agent page](/guides/agent-page) are ready. The arm motors stay off until you turn on **Motors**. To change this, see [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
+The service starts no operation by itself. To keep Teleop running with the arm motors off at all times, see [Keep Teleop ready](/guides/control-panel#keep-teleop-ready).
 
 If an optional step fails, such as Lighthouse tracking, the install finishes with a warning that names it. Axol works without it. Fix the problem and run the install command again to add it. If a required step fails, the install stops with an error. The control panel then shows the failed step, and you can press **Update** to install a fixed release.
 

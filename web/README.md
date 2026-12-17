@@ -244,7 +244,7 @@ npm run dev --workspace=agent
 
 A page that `axol serve` did not serve asks for the robot computer's address. To work without a robot, run `uv run axol serve` and start a simulated Teleop through its API: `POST /api/op/start` with `{"op": "teleop", "args": {"sim": true}}`.
 
-On a robot the **Keep Teleop ready** setting (`system.keep_teleop_ready`: auto, on, off) decides whether the installed service keeps Teleop running with the arm motors off. auto turns it on for Axol on Jelly v2 only.
+When it opens on an idle robot, the page starts Teleop with the arm motors off (once per robot computer it connects to). The **Keep Teleop ready** setting (`system.keep_teleop_ready`: off, on; off by default) makes the installed service keep Teleop running even with no page open.
 
 ## Deployment
 
@@ -319,9 +319,9 @@ The **control panel** joins the same `/ws` as one more **view-only** WebRTC clie
 
 The **Pilot** page (`/control/request-teleoperator`, with a card leading to it on the Overview and Teleoperation pages) pays through Stripe Checkout. The Stripe key never reaches a robot: the panel calls Vercel functions in `api/`, deployed with axol.almond.bot, from any origin (including `axol serve` on a robot).
 
-| Route                                               | What it does                                                                                                                                                                                                              |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/data-collection/price?price=teleoperator` | The teleoperator's hourly price, read from Stripe. The panel shows this amount, so the price changes in Stripe, not in code.                                                                                              |
+| Route                                               | What it does                                                                                                                                                                                                                                                                           |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/data-collection/price?price=teleoperator` | The teleoperator's hourly price, read from Stripe. The panel shows this amount, so the price changes in Stripe, not in code.                                                                                                                                                           |
 | `POST /api/data-collection/checkout`                | Validates the request (`api/_lib/data-collection.ts`, the same rules as the panel's `app/src/lib/data-collection.ts`) and creates a Checkout Session for hours × the hourly price. The task and example ride along as session and payment metadata, with `service: "data_collection"`. |
 
 A robot running a panel that still has the **Request data** page gets no price from the first route, and the second turns its request away with a message for the customer.

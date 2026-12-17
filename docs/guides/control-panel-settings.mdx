@@ -66,7 +66,7 @@ You can set any field in these sections. The panel shows the common ones as cont
 | `mantis` | `source` (`lighthouse` or `quest`), `quest_tracker_key`, and the Mantis CAN channels (`can_mantis_l` and `can_mantis_r` by default). | Mantis data collection and teleop |
 | `recording` | `format` (**Recording format**, `lerobot` or `mcap`), the MCAP settings (`mcap_topics`, `mcap_frames`, `mcap_video_codec`, `mcap_keyframe_interval` and `allow_failed_camera_calibration`), `fps`, `replay_fps`, `vcodec`, `root`, `push_to_hub`, `record_jelly` (the **Record Jelly** switch), `rerun_ip` and `rerun_port`. | Data collection, DAgger, run policy, replay |
 | `inference` | The [run policy](/operations/run-policy-config) settings, such as `device`, `server_host`, `server_port` and `episode_time_s`. | Run policy |
-| `system` | `hardware_profile` (`axol` or `mantis`, the device chosen in the panel), `keep_teleop_ready` (**Keep Teleop ready**: `auto`, `on` or `off`) and `log_level`. | Every operation. `axol serve` reads `keep_teleop_ready` when it starts. |
+| `system` | `hardware_profile` (`axol` or `mantis`, the device chosen in the panel), `keep_teleop_ready` (**Keep Teleop ready**: `off` or `on`) and `log_level`. | Every operation. `axol serve` reads `keep_teleop_ready` when it starts. |
 | `nav` | `map_upkeep` (**Keep maps up to date**). See [Keep the map up to date](/guides/navigation#keep-the-map-up-to-date). | The lidar map in the control panel and on the agent page, `nav.run` |
 | `agent` | `max_push_n` (**Most push by feel (N)**) and `vision_model` (**Vision model**). See [Agent](/guides/agent). | The agent |
 | `cameras` | The camera layouts set in the panel. | Teleop, data collection, DAgger, run policy |
