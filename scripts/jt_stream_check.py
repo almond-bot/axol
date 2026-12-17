@@ -17,10 +17,17 @@ Without ``--skip-motion`` the run is:
    ``AxolArm.motion_control``, ``JointTrackerShaper`` and out to the robot.
 5. Return to rest, whatever happened, then disable.
 
+With ``--compare-baseline``, step 4 first runs a baseline pass with Joint
+Tracker paused: the same noisy stream, with the same seed, goes through
+``motion_control`` straight to the robot. The arms then move back to the first
+point, Joint Tracker resumes (its models stay loaded), and the Joint Tracker
+pass runs. The report adds the baseline's send spacing, latency and per-joint
+error, and a per-joint error comparison of the two passes.
+
 With ``--skip-motion`` nothing connects to the robot: the same noisy stream
 drives one ``JointTrackerShaper`` per arm, whose send only records each point.
 
-Only the CSV stream is measured, not the moves to the start and back to rest.
+Only the CSV streams are measured, not the moves to the start and back to rest.
 Per arm, the report gives:
 
 - solve compute time against the ``1 / --jt-hz`` budget (as in reforge-core's
@@ -106,6 +113,7 @@ class ArmTrace:
     errors_rad: list[list[float]] = field(default_factory=list)
     skipped_intervals: int = 0
     active: bool = False
+    baseline: bool = False  # Joint Tracker paused: every point is sent as it arrives
 
 
 class _SkipCounter(logging.Handler):
@@ -174,6 +182,44 @@ def instrument(
     shaper.submit, shaper._solve, shaper._send = timed_submit, timed_solve, timed_send
 
 
+def instrument_baseline(
+    arm: Any, trace: ArmTrace, measured_rad: Callable[[], np.ndarray]
+) -> None:
+    """Wrap an arm's direct send to record timing and error while active.
+
+    With Joint Tracker detached, ``motion_control`` calls ``_send_motion_target``
+    for every point. A shaper keeps the bound method it was opened with, so this
+    wrapper never sees Joint Tracker's sends. Arrivals are recorded by the caller.
+
+    Args:
+        arm: The ``AxolArm`` to wrap.
+        trace: Baseline records for this arm.
+        measured_rad: Returns the arm's measured joint positions [rad, joint frame].
+    """
+    send = arm._send_motion_target
+
+    async def timed_send(q: np.ndarray) -> None:
+        if trace.active:
+            trace.sends_s.append(time.monotonic())
+            error = measured_rad() - np.asarray(q[: len(ARM_JOINTS)], dtype=float)
+            trace.errors_rad.append(error.tolist())
+        await send(q)
+
+    arm._send_motion_target = timed_send
+
+
+def tracking_error_deg(trace: ArmTrace) -> dict[str, dict[str, float]]:
+    """Per-joint RMS and largest absolute measured-minus-target error [deg]."""
+    error_deg = np.degrees(np.array(trace.errors_rad))
+    return {
+        j.value: {
+            "rms": float(np.sqrt(np.mean(error_deg[:, k] ** 2))),
+            "max_abs": float(np.max(np.abs(error_deg[:, k]))),
+        }
+        for k, j in enumerate(ARM_JOINTS)
+    }
+
+
 def summarize_ms(values_s: np.ndarray) -> dict[str, float | int]:
     """Count, mean, std, min, p50, p90, p99 and max of durations, in ms."""
     if values_s.size == 0:
@@ -200,12 +246,27 @@ def summarize_arm(trace: ArmTrace, budget_s: float) -> dict[str, Any]:
         budget_s: Joint Tracker interval [s], the compute budget per solve.
     Returns:
         Compute, send-spacing and latency distributions, counts and, with
-        motion, per-joint error.
+        motion, per-joint error. A baseline trace has no solves, so it gets
+        send spacing, latency, the delivered count and error only.
     """
+    sends_s = np.array(trace.sends_s)
+    if trace.baseline:
+        # Every delivered point is sent once, in order, so arrival i pairs with
+        # send i.
+        paired = min(len(trace.arrivals_s), len(sends_s))
+        summary = {
+            "send_spacing": summarize_ms(np.diff(sends_s)),
+            "arrival_to_send_latency": summarize_ms(
+                sends_s[:paired] - np.array(trace.arrivals_s[:paired])
+            ),
+            "points_delivered": len(trace.arrivals_s),
+        }
+        if trace.errors_rad:
+            summary["tracking_error_deg"] = tracking_error_deg(trace)
+        return summary
     solves = np.array(trace.solves, dtype=float).reshape(-1, 3)
     compute_s = solves[:, 1] - solves[:, 0]
     indices = solves[:, 2].astype(int)
-    sends_s = np.array(trace.sends_s)
     # The worker sends right after each solve, so solve i pairs with send i.
     paired = min(len(indices), len(sends_s))
     first = np.zeros(len(indices), dtype=bool)
@@ -234,24 +295,19 @@ def summarize_arm(trace: ArmTrace, budget_s: float) -> dict[str, Any]:
         "skipped_intervals": trace.skipped_intervals,
     }
     if trace.errors_rad:
-        error_deg = np.degrees(np.array(trace.errors_rad))
-        summary["tracking_error_deg"] = {
-            j.value: {
-                "rms": float(np.sqrt(np.mean(error_deg[:, k] ** 2))),
-                "max_abs": float(np.max(np.abs(error_deg[:, k]))),
-            }
-            for k, j in enumerate(ARM_JOINTS)
-        }
+        summary["tracking_error_deg"] = tracking_error_deg(trace)
     return summary
 
 
-def print_report(summaries: dict[str, dict[str, Any]]) -> None:
-    """Print the per-arm report."""
+def print_report(title: str, summaries: dict[str, dict[str, Any]]) -> None:
+    """Print one pass's per-arm report under a title."""
+    print(f"\n=== {title} ===")
     for side, s in summaries.items():
-        c = s["compute"]
         print(f"\n{side} arm")
         for name in ("compute", "send_spacing", "arrival_to_send_latency"):
-            d = s[name]
+            d = s.get(name)
+            if d is None:
+                continue
             if d["count"] == 0:
                 print(f"  {name:<24} no samples")
                 continue
@@ -260,20 +316,44 @@ def print_report(summaries: dict[str, dict[str, Any]]) -> None:
                 f"p90 {d['p90_ms']:7.3f}  p99 {d['p99_ms']:7.3f}  "
                 f"max {d['max_ms']:7.3f} ms"
             )
-        print(
-            f"  budget {c['budget_ms']:.3f} ms, budget - p99 "
-            f"{c.get('margin_p99_ms', 0.0):.3f} ms, over budget "
-            f"{c['over_budget_count']} ({c['over_budget_percent']:.2f}%)"
-        )
-        print(
-            f"  points delivered {s['points_delivered']}, solved "
-            f"{s['points_solved']}, overwritten {s['points_overwritten']}, "
-            f"filler solves {s['filler_solves']}, skipped intervals "
-            f"{s['skipped_intervals']}"
-        )
+        if "compute" in s:
+            c = s["compute"]
+            print(
+                f"  budget {c['budget_ms']:.3f} ms, budget - p99 "
+                f"{c.get('margin_p99_ms', 0.0):.3f} ms, over budget "
+                f"{c['over_budget_count']} ({c['over_budget_percent']:.2f}%)"
+            )
+            print(
+                f"  points delivered {s['points_delivered']}, solved "
+                f"{s['points_solved']}, overwritten {s['points_overwritten']}, "
+                f"filler solves {s['filler_solves']}, skipped intervals "
+                f"{s['skipped_intervals']}"
+            )
+        else:
+            print(f"  points delivered {s['points_delivered']}, each sent on arrival")
         for joint, e in s.get("tracking_error_deg", {}).items():
             print(
                 f"  error {joint:<11} rms {e['rms']:6.2f} deg  max {e['max_abs']:6.2f} deg"
+            )
+
+
+def print_comparison(
+    baseline: dict[str, dict[str, Any]], tracked: dict[str, dict[str, Any]]
+) -> None:
+    """Print per-joint error for the baseline and Joint Tracker passes side by side."""
+    print("\n=== Tracking error: baseline vs Joint Tracker [deg] ===")
+    for side in SIDES:
+        base = baseline[side].get("tracking_error_deg")
+        jt = tracked[side].get("tracking_error_deg")
+        if base is None or jt is None:
+            continue
+        print(f"\n{side} arm      rms base    rms JT   JT/base   max base    max JT")
+        for joint in base:
+            b, t = base[joint], jt[joint]
+            ratio = t["rms"] / b["rms"] if b["rms"] > 0.0 else math.nan
+            print(
+                f"  {joint:<11} {b['rms']:8.2f}  {t['rms']:8.2f}  {ratio:8.2f}  "
+                f"{b['max_abs']:9.2f}  {t['max_abs']:8.2f}"
             )
 
 
@@ -451,9 +531,16 @@ async def run_skip_motion(
 
 
 async def run_motion(
-    points: np.ndarray, args: argparse.Namespace, traces: dict[str, ArmTrace]
+    points: np.ndarray,
+    args: argparse.Namespace,
+    traces: dict[str, ArmTrace],
+    baseline_traces: dict[str, ArmTrace] | None,
 ) -> None:
-    """Move to the start, stream through Axol.motion_control, return to rest."""
+    """Move to the start, stream through Axol.motion_control, return to rest.
+
+    With ``baseline_traces``, a baseline pass with Joint Tracker detached runs
+    first, then the arms go back to the start and the Joint Tracker pass runs.
+    """
     from almond_axol.kinematics.solver import KinematicsSolver
     from almond_axol.robot import Axol
     from almond_axol.settings import shared_axol_config
@@ -520,38 +607,71 @@ async def run_motion(
         )
         raise
     try:
-        for side, arm in (("left", robot.left), ("right", robot.right)):
+        arms = {"left": robot.left, "right": robot.right}
+        shapers: dict[str, Any] = {}
+        model_dirs: dict[str, str | None] = {}
+        for side, arm in arms.items():
             if arm is None or arm._joint_tracker is None:
                 raise SystemExit(
                     f"The {side} arm has no Joint Tracker; check its model folder."
                 )
-            instrument(
-                arm._joint_tracker,
-                traces[side],
-                lambda arm=arm: np.array(arm.positions[: len(ARM_JOINTS)], dtype=float),
-            )
-        try:
-            print("Moving to the first CSV point ...")
+            shapers[side] = arm._joint_tracker
+            model_dirs[side] = arm._arm_config.joint_tracker_model_dir
+
+            def measured(arm: Any = arm) -> np.ndarray:
+                return np.array(arm.positions[: len(ARM_JOINTS)], dtype=float)
+
+            instrument(shapers[side], traces[side], measured)
+            if baseline_traces is not None:
+                instrument_baseline(arm, baseline_traces[side], measured)
+
+        def set_joint_tracker(on: bool) -> None:
+            """Attach or detach each arm's loaded shaper, without reloading it.
+
+            A reset first stops the worker re-sending its held target. With the
+            model folder cleared, motion_control does not reopen a shaper.
+            """
+            for side, arm in arms.items():
+                shapers[side].reset()
+                arm._arm_config.joint_tracker_model_dir = (
+                    model_dirs[side] if on else None
+                )
+                arm._joint_tracker = shapers[side] if on else None
+
+        async def run_pass(title: str, pass_traces: dict[str, ArmTrace]) -> None:
+            """Move to the first point, check the arms arrived, then stream."""
+            print(f"Moving to the first CSV point for the {title} pass ...")
             await transit(robot, q_start)
             error_rad = float(np.max(np.abs(snapshot(robot) - q_start)))
             if error_rad > START_TOLERANCE_RAD:
                 raise SystemExit(
                     f"The arms stopped {math.degrees(error_rad):.1f} deg from the "
-                    "first CSV point. Nothing was streamed."
+                    "first CSV point. Nothing more was streamed."
                 )
-            print("Streaming the CSV ...")
+            print(f"Streaming the CSV for the {title} pass ...")
 
             async def deliver(left: np.ndarray, right: np.ndarray) -> None:
+                if pass_traces is baseline_traces:
+                    now_s = time.monotonic()
+                    for trace in pass_traces.values():
+                        trace.arrivals_s.append(now_s)
                 await robot.motion_control(left=left, right=right)
 
-            await stream(points, args, deliver, traces)
+            await stream(points, args, deliver, pass_traces)
+
+        try:
+            if baseline_traces is not None:
+                set_joint_tracker(False)
+                await run_pass("baseline", baseline_traces)
+                set_joint_tracker(True)
+            await run_pass("Joint Tracker", traces)
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("\nInterrupted. Returning to rest before disabling ...")
         finally:
             current = asyncio.current_task()
             while current is not None and current.cancelling():
                 current.uncancel()
-            for trace in traces.values():
+            for trace in [*traces.values(), *(baseline_traces or {}).values()]:
                 trace.active = False
             print("Returning to rest ...")
             try:
@@ -590,6 +710,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stall-ms", type=float, default=150.0, help="length of each stall")
     p.add_argument("--seed", type=int, default=0, help="seed for the link noise")
     p.add_argument("--skip-motion", action="store_true", help="never touch the robot")
+    p.add_argument(
+        "--compare-baseline",
+        action="store_true",
+        help="on the robot, run the stream without Joint Tracker first, then with it",
+    )
     p.add_argument("--viser-port", type=int, default=8012)
     p.add_argument("--out", type=Path, help="JSON report path")
     return p
@@ -608,8 +733,15 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"--{name.replace('_', '-')} must be above zero")
     if not 0.0 <= args.drop_rate < 1.0 or args.jitter_ms < 0.0:
         raise SystemExit("--drop-rate must be in [0, 1) and --jitter-ms at least 0")
+    if args.compare_baseline and args.skip_motion:
+        raise SystemExit("--compare-baseline needs the robot; drop --skip-motion.")
     points = load_csv(args.csv, args.input_hz)
     traces = {side: ArmTrace(side) for side in SIDES}
+    baseline_traces = (
+        {side: ArmTrace(side, baseline=True) for side in SIDES}
+        if args.compare_baseline
+        else None
+    )
     logging.basicConfig(level=logging.INFO)
     logging.getLogger(SHAPER_LOG).addHandler(_SkipCounter(traces))
 
@@ -621,11 +753,21 @@ def main(argv: list[str] | None = None) -> int:
         if not asyncio.run(preview(points, args)):
             print("Nothing moved.")
             return 1
-        asyncio.run(run_motion(points, args, traces))
+        asyncio.run(run_motion(points, args, traces, baseline_traces))
 
     budget_s = 1.0 / args.jt_hz
-    summaries = {side: summarize_arm(traces[side], budget_s) for side in SIDES}
-    print_report(summaries)
+    passes = {"joint_tracker": traces}
+    if baseline_traces is not None:
+        passes = {"baseline": baseline_traces, **passes}
+    summaries = {
+        name: {side: summarize_arm(t[side], budget_s) for side in SIDES}
+        for name, t in passes.items()
+    }
+    if "baseline" in summaries:
+        print_report("Baseline (Joint Tracker paused)", summaries["baseline"])
+    print_report("Joint Tracker", summaries["joint_tracker"])
+    if "baseline" in summaries:
+        print_comparison(summaries["baseline"], summaries["joint_tracker"])
     out = args.out or DEFAULT_OUT_DIR / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + ".json"
     )
@@ -638,13 +780,16 @@ def main(argv: list[str] | None = None) -> int:
         "motion": not args.skip_motion,
         "summary": summaries,
         "raw": {
-            side: {
-                "arrivals_s": t.arrivals_s,
-                "solves": t.solves,
-                "sends_s": t.sends_s,
-                "errors_rad": t.errors_rad,
+            name: {
+                side: {
+                    "arrivals_s": t.arrivals_s,
+                    "solves": t.solves,
+                    "sends_s": t.sends_s,
+                    "errors_rad": t.errors_rad,
+                }
+                for side, t in pass_traces.items()
             }
-            for side, t in traces.items()
+            for name, pass_traces in passes.items()
         },
     }
     out.write_text(json.dumps(document, indent=2))
