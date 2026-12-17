@@ -420,6 +420,10 @@ def test_the_parent_starts_a_new_relay_with_backoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(video_proc, "_RESTART_BACKOFF_S", (0.05, 0.1))
+    resets: list[float] = []
+    monkeypatch.setattr(
+        video_proc, "_reset_camera_stack", lambda: resets.append(time.monotonic())
+    )
     wanted = ["left_arm", "overhead_sbs", "right_arm"]
     depth = [{"slot": "overhead", "shm_name": "axdm_new"}]
     # The first new relay comes up before nvargus-daemon: a camera is missing.
@@ -453,6 +457,9 @@ def test_the_parent_starts_a_new_relay_with_backoff(
     # Waited the first delay, then the second after the short relay.
     assert spawned[0] - started >= 0.05 * 0.9
     assert spawned[1] - spawned[0] >= 0.1 * 0.9
+    # After the short relay, the camera stack was reset once (it returned
+    # nothing true here, so no extra settle), between the two spawns.
+    assert len(resets) == 1 and spawned[0] <= resets[0] <= spawned[1]
     # The short relay was stopped, the full one adopted.
     assert procs[0].alive is False
     assert relay._proc is procs[1] and relay._conn is not old_conn
@@ -594,3 +601,57 @@ def test_shutdown_stops_a_restart_under_way(monkeypatch: pytest.MonkeyPatch) -> 
     relay._shutdown_requested.set()
     thread.join(1.0)
     assert result == [False]
+
+
+def test_a_relay_that_opens_every_camera_first_time_resets_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_proc, "_RESTART_BACKOFF_S", (0.01,))
+    monkeypatch.setattr(
+        video_proc, "_reset_camera_stack", lambda: pytest.fail("must not reset")
+    )
+    wanted = ["left_arm", "overhead_sbs", "right_arm"]
+    proc = _Proc(("ready", wanted, {}, {}, None, []))
+    relay = _relay(wanted)
+    relay._spawn = lambda: (_Conn(proc), _Conn(), _Conn(), _Conn(), proc)  # type: ignore[method-assign]
+    relay._attach_depth = lambda meta: None  # type: ignore[method-assign]
+    assert relay._restart(75) is True
+    assert relay._proc is proc
+
+
+def test_cameras_that_stay_down_get_one_camera_stack_reset_then_its_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A wedged camera link: new relays keep missing a camera until the
+    # camera drivers are reloaded. One reset per restart, then the settle.
+    monkeypatch.setattr(video_proc, "_RESTART_BACKOFF_S", (0.01, 0.01, 0.01, 0.01))
+    monkeypatch.setattr(video_proc._camera_stack, "SETTLE_S", 0.2)
+    resets: list[float] = []
+
+    def reset() -> bool:
+        resets.append(time.monotonic())
+        return True
+
+    monkeypatch.setattr(video_proc, "_reset_camera_stack", reset)
+    wanted = ["left_arm", "overhead_sbs", "right_arm"]
+    short = ("ready", ["overhead_sbs"], {}, {}, None, [])
+    procs = [_Proc(short), _Proc(short), _Proc(("ready", wanted, {}, {}, None, []))]
+    spawned: list[float] = []
+    relay = _relay(wanted)
+
+    def spawn() -> tuple:
+        spawned.append(time.monotonic())
+        proc = procs[len(spawned) - 1]
+        return _Conn(proc), _Conn(), _Conn(), _Conn(), proc
+
+    relay._spawn = spawn  # type: ignore[method-assign]
+    relay._attach_depth = lambda meta: None  # type: ignore[method-assign]
+    assert relay._restart(75) is True
+    assert len(spawned) == 3 and relay._proc is procs[2]
+    # Reset once, after the first failed relay, and before the next spawn,
+    # which waited the settle rather than the short backoff.
+    assert len(resets) == 1
+    assert spawned[0] <= resets[0] <= spawned[1]
+    assert spawned[1] - resets[0] >= 0.2 * 0.9
+    # The failed relays were stopped before the reset: none holds a camera.
+    assert procs[0].alive is False and procs[1].alive is False

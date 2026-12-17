@@ -38,6 +38,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from . import camera_stack as _camera_stack
+
 if TYPE_CHECKING:
     from ..scene.types import DepthSourceSpec
     from .camera_watch import CameraWatch
@@ -51,6 +53,13 @@ _READY_TIMEOUT_S = 60.0
 # last one repeats. The first leaves nvargus-daemon time to come back when
 # zed_x_daemon restarted it.
 _RESTART_BACKOFF_S = (2.0, 5.0, 15.0, 30.0)
+
+
+def _reset_camera_stack() -> bool:
+    """Restart the ZED X camera stack (see :mod:`.camera_stack`); tests patch it."""
+    return _camera_stack.reset()
+
+
 # How long to wait for the exit code of a relay whose pipe closed (s), and how
 # often to look. The kernel closes a dying process's pipes before the process
 # can be reaped, and a relay that crashed still has its threads, cameras and
@@ -1859,8 +1868,16 @@ class VideoRelayProcess:
         )
         wanted = set(self.sources)
         attempt = 0
+        reset_done = False
         while not self._shutdown_requested.is_set():
             delay = _RESTART_BACKOFF_S[min(attempt, len(_RESTART_BACKOFF_S) - 1)]
+            if attempt >= 1 and not reset_done:
+                # A new relay already failed to open the cameras: a camera
+                # link or IMU is wedged, which only a driver reload clears
+                # (see camera_stack). Once per restart, with no relay running.
+                reset_done = True
+                if _reset_camera_stack():
+                    delay = max(delay, _camera_stack.SETTLE_S)
             if self._shutdown_requested.wait(delay):
                 return False
             attempt += 1
