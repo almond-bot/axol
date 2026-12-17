@@ -799,7 +799,7 @@ class ArmConfig:
     # 1 / joint_tracker_hz seconds. Controls how fast Joint Tracker sends out
     # samples though samples can come in at any rate. Higher (a smaller time step)
     # will result in faster computation time for Joint Tracker.
-    joint_tracker_hz: float = 30.0
+    joint_tracker_hz: float = 120.0
 
     def __post_init__(self) -> None:
         if (

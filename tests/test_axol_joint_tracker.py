@@ -137,7 +137,7 @@ class JointTrackerWiringTest(unittest.IsolatedAsyncioTestCase):
         arm = _arm(model_dir=_MODEL_DIR)
         (shaper,) = _FakeShaper.instances
         self.assertEqual((shaper.model_dir, shaper.label), (_MODEL_DIR, "left"))
-        self.assertEqual(shaper.sample_time_s, 1 / 30)  # the config's 30 Hz, in s
+        self.assertEqual(shaper.sample_time_s, 1 / 120)  # the config's 120 Hz, in s
         self.assertEqual(shaper.send, arm._send_motion_target)
 
         await arm.motion_control(_target(0.2))
@@ -323,11 +323,11 @@ class JointTrackerRealShaperTest(unittest.IsolatedAsyncioTestCase):
 
 
 class JointTrackerConfigTest(unittest.TestCase):
-    def test_joint_tracker_is_off_at_30_hz(self) -> None:
+    def test_joint_tracker_is_off_at_120_hz(self) -> None:
         arm = ArmConfig()
 
         self.assertIsNone(arm.joint_tracker_model_dir)
-        self.assertEqual(arm.joint_tracker_hz, 30.0)
+        self.assertEqual(arm.joint_tracker_hz, 120.0)
 
     def test_a_blank_model_dir_is_rejected(self) -> None:
         for blank in ("", "   "):

@@ -34,7 +34,7 @@ Other commands, such as `collect-data`, use the same setting under `robot_config
 
 ## What to expect
 
-- Joint Tracker sends one command to each arm at a steady rate, 30 Hz by default.
+- Joint Tracker sends one command to each arm at a steady rate, 120 Hz by default.
 - If your command source is faster, Joint Tracker uses the newest command at each step and skips the others.
 - If your command source is slower or stops, Joint Tracker repeats the last command, so the arm holds its position. This continues until you disable or disconnect the arm, or another command takes control of it, such as gravity compensation.
 - The arm follows each command with a short delay.
