@@ -78,6 +78,14 @@ class SafetyConfig:
                       for the error in z = 0 as the floor.
         turn_margin:  Standing or turning in place, clear distance kept from
                       the circle the footprint's corners sweep (m).
+        side_speed:   Beside the base, new obstacles keep ``stop_margin`` at
+                      this speed (m/s) and above. Slower, the side margin
+                      shrinks in proportion, toward ``remembered_margin``
+                      (standing still it is ``stop_margin``), so a base
+                      crawling through a narrow
+                      passage may pass things a few centimetres away. Ahead
+                      of the motion the full ``stop_margin`` plus
+                      ``stop_time`` of travel always applies.
     """
 
     half_length: float = 0.25
@@ -97,6 +105,7 @@ class SafetyConfig:
     floor_slope: float = 0.09
     unfit_margin: float = 0.05
     turn_margin: float = 0.05
+    side_speed: float = 0.3
 
 
 def floor_plane(
@@ -160,6 +169,22 @@ class ObstacleMonitor:
     def __init__(self, config: SafetyConfig | None = None) -> None:
         self.config = config or SafetyConfig()
 
+    def side_margin(self, speed: float, wz: float = 0.0) -> float:
+        """Clear distance (m) new obstacles keep beside the base at ``speed``
+        (m/s) while it turns at ``wz`` (rad/s), see
+        :attr:`SafetyConfig.side_speed`. Turning, the corners sweep sideways at
+        ``wz`` times their distance from the centre: that counts as speed."""
+        cfg = self.config
+        corner = math.hypot(cfg.half_length, cfg.half_width)
+        speed = max(abs(speed), abs(wz) * corner)
+        # Standing still (or a check that doesn't say how it will move),
+        # anything that close keeps it from starting off.
+        if cfg.side_speed <= 0.0 or speed <= 1e-3:
+            return cfg.stop_margin
+        share = min(1.0, speed / cfg.side_speed)
+        low = min(cfg.remembered_margin, cfg.stop_margin)
+        return low + (cfg.stop_margin - low) * share
+
     def check(
         self,
         points_base: np.ndarray,
@@ -168,6 +193,7 @@ class ObstacleMonitor:
         known: np.ndarray | None = None,
         remembered: np.ndarray | None = None,
         unseen: np.ndarray | None = None,
+        wz: float = 0.0,
     ) -> SafetyVerdict:
         """Check one scan against the motion about to be commanded.
 
@@ -194,7 +220,7 @@ class ObstacleMonitor:
                     & (np.abs(across) <= width + cfg.remembered_margin)
                 ).sum()
             )
-        verdict = self._check(points_base, vx, vy, known, remembered)
+        verdict = self._check(points_base, vx, vy, known, remembered, wz)
         if blind_stop >= cfg.min_points:
             return SafetyVerdict(
                 True, verdict.slow, verdict.nearest, verdict.stop_points + blind_stop
@@ -208,6 +234,7 @@ class ObstacleMonitor:
         vy: float,
         known: np.ndarray | None,
         remembered: np.ndarray | None,
+        wz: float = 0.0,
     ) -> SafetyVerdict:
         cfg = self.config
         if points_base is None or len(points_base) == 0:
@@ -230,12 +257,14 @@ class ObstacleMonitor:
         new = ~mapped & ~held
         obstacle = ~mapped
         nearest = float(edge[obstacle].min()) if obstacle.any() else math.inf
+        speed = math.hypot(vx, vy)
         stop = np.where(
             mapped,
             edge <= cfg.known_margin,
-            np.where(held, edge <= cfg.remembered_margin, edge <= cfg.stop_margin),
+            np.where(
+                held, edge <= cfg.remembered_margin, edge <= self.side_margin(speed, wz)
+            ),
         )
-        speed = math.hypot(vx, vy)
         if speed <= 1e-3:
             # Standing or turning in place: the footprint sweeps the circle
             # through its corners, so a point off a side, outside that
@@ -257,10 +286,12 @@ class ObstacleMonitor:
             across = -pts[:, 0] * uy + pts[:, 1] * ux
             reach = abs(cfg.half_length * ux) + abs(cfg.half_width * uy)
             width = abs(cfg.half_length * uy) + abs(cfg.half_width * ux)
+            # Ahead of the motion: the full margin and the stopping distance,
+            # as wide as the footprint and the side margin for this speed.
             swept = (
                 (along > 0)
                 & (along <= reach + cfg.stop_margin + ahead)
-                & (np.abs(across) <= width + cfg.stop_margin)
+                & (np.abs(across) <= width + self.side_margin(speed, wz))
             )
             stop |= swept & new
         slow = new & (edge <= cfg.stop_margin + cfg.slow_margin)

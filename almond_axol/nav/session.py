@@ -173,6 +173,17 @@ class NavConfig:
     # With no way to the goal, drive to the spot nearest what blocks the
     # way to look from there, once per spot (see NavSession._plan_approach).
     approach: bool = True
+    # In tight spots it slows with the clearance it has: to crawl_speed
+    # (m/s) where the nearest thing is at the remembered margin, rising to
+    # full speed at crawl_clearance (m) past it. Slower, the obstacle
+    # monitor keeps a smaller margin beside the base (SafetyConfig.side_speed).
+    crawl_speed: float = 0.08
+    # With no way found, it keeps still and plans again for this long (s)
+    # before it says it can't reach the goal: a scan that briefly shows
+    # something in the way (right after remembered obstacles are cleared,
+    # a person walking past) doesn't end the drive.
+    no_path_grace: float = 3.0
+    crawl_clearance: float = 0.3
     # How far it turns (rad), how fast (rad/s), and the most it takes (s).
     look_turn: float = 2.0 * math.pi
     look_speed: float = 0.4
@@ -333,6 +344,9 @@ def travel_time(
 # Driving this far (m) from where it first stopped counts as headway: a stop
 # zone that flickers clear while the base creeps does not restart the wait.
 STUCK_HEADWAY_M = 0.3
+# Planning again for a path that is legal but crowded happens at most this
+# often (s): in a passage that really is narrow, the new path is the same.
+CROWD_REPLAN_S = 2.0
 
 
 def _gap_ahead(
@@ -461,6 +475,12 @@ class NavSession:
         # zone flickers clear (see follow).
         self._stuck_since: float | None = None
         self._stuck_at: tuple[float, float] | None = None
+        # Since when no plan was found (see NavConfig.no_path_grace), and the
+        # last spot to look from it told the log about.
+        self._no_plan_since: float | None = None
+        self._probe_said: tuple[float, float] | None = None
+        # When it last planned again for a crowded path (see _remember).
+        self._crowd_replan_at = -math.inf
         # Why the last plan failed: (start, goal, NoPath text).
         self._no_path: tuple[tuple[float, float], tuple[float, float], str] | None = (
             None
@@ -750,6 +770,8 @@ class NavSession:
         self._probed = []
         self._stuck_since = None
         self._stuck_at = None
+        self._no_plan_since = None
+        self._probe_said = None
         self._follower = None
         self._blocked_since = None
         self._blocked_at = None
@@ -839,10 +861,10 @@ class NavSession:
         reach = self.config.planner.start_escape
         if any(math.dist(stop, p) < reach for p in self._probed):
             return False
+        # A spot it already stands at shows nothing new.
+        if math.dist(stop, start) < reach:
+            return False
         self._probe = (float(stop[0]), float(stop[1]))
-        # A new spot to look from is headway of its own.
-        self._stuck_since = None
-        self._stuck_at = None
         self.path = path
         self._remaining = path_length(path)
         self._follower = PathFollower(
@@ -854,7 +876,10 @@ class NavSession:
             f"No clear way to {self._goal.name} yet. Going closer to look at "
             f"what blocks it{where}." + (f" {detail}" if detail else "")
         )
-        _logger.info("nav: %s", self.message)
+        said = self._probe_said
+        if said is None or math.dist(said, self._probe) > reach:
+            self._probe_said = self._probe
+            _logger.info("nav: %s", self.message)
         return True
 
     def _plan_through_remembered(
@@ -1355,6 +1380,12 @@ class NavSession:
                     pose, level_base, level, now, f"No way to {name} found yet."
                 ):
                     return self._look_step(pose, level_base, level, known, now)
+                if self._no_plan_since is None:
+                    self._no_plan_since = now
+                if now - self._no_plan_since < self.config.no_path_grace:
+                    self._set_command(0.0, 0.0, 0.0, now)
+                    self.message = f"No way to {name} found yet. Checking again."
+                    return None
                 self._set_command(0.0, 0.0, 0.0, now)
                 self.state = FAILED
                 if self._no_path is not None:
@@ -1364,9 +1395,12 @@ class NavSession:
                 self._fail()
                 return None
             assert self._follower is not None
+            self._no_plan_since = None
 
-            # Obstacle check against the motion we're about to command.
-            preview = self._follower.command(pose)
+            # Obstacle check against the motion we're about to command, at
+            # the speed the clearance here allows.
+            limit = self._clearance_limit(pose)
+            preview = self._follower.command(pose, speed_limit=limit)
             # Remembered obstacles get the small margin only while the path
             # goes around them. One on the path (no way around was found)
             # gets the full stop zone, like anything new.
@@ -1380,6 +1414,7 @@ class NavSession:
                 level_base,
                 preview.vx,
                 preview.vy,
+                wz=preview.wz,
                 known=known,
                 remembered=remembered,
                 unseen=self._unseen_last,
@@ -1428,7 +1463,8 @@ class NavSession:
             ):
                 self._stuck_since = None
                 self._stuck_at = None
-            limit = self.config.drive.max_speed * (0.5 if verdict.slow else 1.0)
+            if verdict.slow:
+                limit = min(limit, 0.5 * self.config.drive.max_speed)
             cmd = self._follower.command(pose, speed_limit=limit)
             self._remaining = cmd.remaining
             if cmd.arrived and self._probe is not None:
@@ -1457,6 +1493,21 @@ class NavSession:
                 return cmd
             self._set_command(cmd.vx, cmd.vy, cmd.wz, now)
             return cmd
+
+    def _clearance_limit(self, pose: Pose2D) -> float:
+        """Top speed (m/s) for the clearance at ``pose``: the nearest
+        obstacle the last scan showed, and the mapped walls beside the base."""
+        cfg = self.config
+        top = cfg.drive.max_speed
+        crawl = min(cfg.crawl_speed, top)
+        if cfg.crawl_clearance <= 0.0:
+            return top
+        wall = self.planner.clearance_at(pose.x, pose.y) - cfg.safety.half_width
+        near = min(self._nearest, wall)
+        if not math.isfinite(near):
+            return top
+        share = (near - cfg.safety.remembered_margin) / cfg.crawl_clearance
+        return crawl + (top - crawl) * min(1.0, max(0.0, share))
 
     def _gave_up(self, pose: Pose2D, level_base: np.ndarray) -> str:
         """Why it gave up on a way that stayed blocked: what blocks every
@@ -1729,10 +1780,26 @@ class NavSession:
         self._layer_pushed = version
         self._layer_pushed_at = now
         self.planner.set_layer(self.obstacles.confirmed)
+        here = (pose.x, pose.y)
         if (
             self._goal is not None
             and self._follower is not None
-            and self.planner.path_blocked(self.path, (pose.x, pose.y))
+            and self._probe is None
+            and not self.planner.path_blocked(self.path, here)
+            and self.planner.path_crowded(self.path, here)
+            and now - self._crowd_replan_at > CROWD_REPLAN_S
+        ):
+            # Legal but close to something only partly seen when it was
+            # planned: plan again, quietly, to take the room there is.
+            self._crowd_replan_at = now
+            message = self.message
+            if self._plan(pose):
+                self.message = message
+            return
+        if (
+            self._goal is not None
+            and self._follower is not None
+            and self.planner.path_blocked(self.path, here)
         ):
             if self._plan(pose):
                 if self._probe is None:

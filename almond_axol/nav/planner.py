@@ -154,8 +154,13 @@ class PlannerConfig:
         layer_tight_radius: Closest the base's centre may come to a
                       remembered obstacle (m), lined up with the path like a
                       doorway: half the base's width (0.265), the obstacle
-                      monitor's 5 cm remembered margin, and up to a half cell
-                      the obstacle can reach past its cell's centre.
+                      monitor's 5 cm remembered margin, and the most an
+                      obstacle can reach past the centre of the planning
+                      cell it fills (half a 5 cm cell, on the diagonal).
+        layer_comfort_radius: A path that comes this close to a remembered
+                      obstacle (m) is legal but crowded: the session plans
+                      again (see :meth:`Planner.path_crowded`), so it takes
+                      the room it has once more of an obstacle is seen.
         layer_cost:   Extra cost per metre closer than ``layer_clearance``
                       to a remembered obstacle, rising to twice this at
                       ``layer_tight_radius``. Like ``tight_cost``, the robot
@@ -177,7 +182,8 @@ class PlannerConfig:
     escape_radius: float = 0.265
     escape_cost: float = 10.0
     layer_clearance: float = 0.21
-    layer_tight_radius: float = 0.38
+    layer_tight_radius: float = 0.35
+    layer_comfort_radius: float = 0.38
     layer_cost: float = 6.0
 
 
@@ -333,10 +339,21 @@ class Planner:
         out[ok] = self.layer_distance[r[ok], c[ok]] <= tolerance + 0.5 * self.res
         return out
 
-    def path_blocked(
+    def path_crowded(
         self, path: list[tuple[float, float]], here: tuple[float, float]
     ) -> bool:
-        """Whether a remembered obstacle now sits on the path ahead of ``here``.
+        """Whether the path ahead of ``here`` comes closer to a remembered
+        obstacle than :attr:`PlannerConfig.layer_comfort_radius`."""
+        return self.path_blocked(path, here, self.config.layer_comfort_radius)
+
+    def path_blocked(
+        self,
+        path: list[tuple[float, float]],
+        here: tuple[float, float],
+        radius: float | None = None,
+    ) -> bool:
+        """Whether a remembered obstacle now sits on the path ahead of ``here``
+        (closer than ``radius``, by default the closest a path may come).
 
         The part of the path behind the robot, and the stretch within
         :attr:`PlannerConfig.start_escape` of it, are not checked.
@@ -360,7 +377,8 @@ class Planner:
             return False
         r, c = self.cell(ahead[:, 0], ahead[:, 1])
         ok = (r >= 0) & (r < self.shape[0]) & (c >= 0) & (c < self.shape[1])
-        return bool((self.layer_distance[r[ok], c[ok]] <= self._layer_radius).any())
+        room = self._layer_radius if radius is None else radius
+        return bool((self.layer_distance[r[ok], c[ok]] <= room).any())
 
     def set_obstacles(self, xy: np.ndarray | None) -> None:
         """Replace the temporary obstacles (map-frame points seen live)."""
@@ -718,9 +736,13 @@ class Planner:
         lead = cells[:first]
         if not lead:
             return None
-        # Stop where the base can stand: drivable, and not a cell only the
-        # start's escape lets it use, so the stop holds when it plans again.
-        while len(lead) > 1 and not self.traversable[lead[-1]]:
+        # Stop where the base can turn on the spot to look: drivable, with
+        # room for its corners all round (the planner's lined-up rule doesn't
+        # hold once it turns), and not a cell only the start's escape lets it
+        # use, so the stop holds when it plans again.
+        while len(lead) > 1 and not (
+            self.traversable[lead[-1]] and self.roomy[lead[-1]]
+        ):
             lead.pop()
         end_r, end_c = lead[-1]
         if math.hypot(end_r - sr, end_c - sc) * self.res < self.config.start_escape:
