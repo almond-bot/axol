@@ -555,7 +555,6 @@ COMMANDS: dict[str, CommandDef] = {
             "task",
             "operator",
             "episode_metadata",
-            "save_discards_as_failure",
         ),
     ),
     "collect-dagger": CommandDef(

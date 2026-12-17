@@ -57,7 +57,7 @@ Plan for storage. With every frame a keyframe, each 1920x1200 camera at 60 fps r
 
 ### Discarded takes
 
-To keep a record of failed attempts, turn on **Save discarded takes** in the **Collect data** form. On the command line, use `--save_discards_as_failure true`. It is off by default.
+To keep a record of failed attempts, turn on **Save discarded takes** under **Settings**, then **Recording**. It applies to every Collect data session on the robot, from any browser. On the command line, use `--save_discards_as_failure true`. It is off by default.
 
 With it on, each take you discard is saved as the next episode with `outcome` set to `failure`. Saved takes have `outcome` set to `success`. This applies to **Discard episode** in the control panel and to the discard on the headset. The episode keeps every frame up to the moment you confirm the discard.
 
