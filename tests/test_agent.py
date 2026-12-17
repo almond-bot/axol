@@ -747,6 +747,7 @@ def test_the_tool_server_lists_the_robot_tools_with_plain_labels(
         "slide", "insert", "set_down", "weigh", "take_hold",
         "hold_with_both", "move_both", "let_go_with_both", "take_from_shelf",
         "find_color", "read_text", "detect",
+        "scan_scene", "build_twin", "edit_twin", "twin_info",
         "set_lift",
         "go_to_rest", "save_pose", "go_to_pose", "navigate", "move_base",
         "face_point", "see_map", "watch_operator",
