@@ -123,6 +123,7 @@ The server pushes JSON messages to the headset over the same socket.
 | `{"type": "mode", "value": "teleop" \| "data_collection"}` | On connect | Locks the HUD to one mode. `teleop` hides the recording controls. |
 | `{"type": "pose_source_kind", "value": ...}` | On connect | In a tracker-owned session, makes a Quest's recording controls view-only. |
 | `{"type": "episode", "value": N}` | At each episode start | Shows **Episode N** on the HUD. |
+| `{"type": "discard_saves", "value": true}` | On connect, when **Save discarded takes** is on | The discard popup reads **Save as failure?**. |
 | `{"type": "tracking", "value": true \| false}` | When tracking engages or disengages | The headset lets you move and resize camera screens only while tracking is off. |
 | `{"type": "joints", "value": {...}}` | About 20 times a second | Arm joint state for the HUD. |
 | `{"type": "haptics", "value": {...}}` | About 30 times a second while a controller vibrates, then once with all zeros | Vibrates the controllers. See [Haptics](#haptics). |
@@ -178,7 +179,7 @@ The server also serves the robot model under `/urdf/` (`axol.urdf` and `meshes/*
 Some settings can change during a session from any client: the headset HUD, the control panel or the SDK. They are defined in `almond_axol.teleop.live.LiveSettings` and use three messages on the same socket.
 
 - **Client to server:** `{"type": "set", "key": "<key>", "value": <value>}`. The callback set with `VRServer.set_on_setting()` handles it. The value is checked for type, range and choices, and a rejected request is logged and not echoed. A boolean key also accepts `"value": "toggle"`, which flips the server's current value.
-- **Client to server:** `{"type": "session-config-request"}`. The server re-sends that client the session config it sends on connect: `mode`, `settings`, `pose_source_kind`, `pose_mode`, `tracking`, `episode` and `hud`. Send it once your message listeners are ready, so you don't miss the copy sent on connect.
+- **Client to server:** `{"type": "session-config-request"}`. The server re-sends that client the session config it sends on connect: `mode`, `settings`, `discard_saves`, `pose_source_kind`, `pose_mode`, `tracking`, `episode` and `hud`. Send it once your message listeners are ready, so you don't miss the copy sent on connect.
 - **Server to clients:** `{"type": "settings", "value": {"schema": [...], "values": {"<key>": ...}}}`. Sent on connect, on `session-config-request`, and after every `set`, so all clients show the server's state. Each `schema` entry has `key`, `label`, `type` (`"boolean"`, `"select"` or `"number"`), `help`, `options`, `min`, `max`, `step` and `unit`. Both UIs build their controls from it.
 
 | Key | Label | Type | Effect |
