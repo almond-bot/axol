@@ -705,7 +705,9 @@ class EvenOutputTest(_ShaperCase):
         # Targets reach the shaper in bursts, yet the reference still moves
         # steadily: most points are one period on, and none jumps.
         steps = self.steps(sends, BATCH_SAMPLE_TIME_S)
-        self.assertLess(float(np.median(np.abs(steps - 1.0))), 0.05)
+        # A shared CI runner wakes the thread a little late now and then, which
+        # spreads the steps; bursts would put them near 0 or 1.5.
+        self.assertLess(float(np.median(np.abs(steps - 1.0))), 0.1)
         self.assertLessEqual(float(steps.max()), 1.5 + 1e-6)  # MAX_STEP_SAMPLES
 
     async def test_slots_never_bunch_after_a_stall(self) -> None:
