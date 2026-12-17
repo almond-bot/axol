@@ -84,9 +84,12 @@ class FakeNav:
             waited=self.waited,
         )
 
-    def goto(self, targets: list[Any], loop: bool = False) -> None:
+    def goto(
+        self, targets: list[Any], loop: bool = False, tolerance: float | None = None
+    ) -> None:
         self.goals = list(targets)
         self.loop = loop
+        self.tolerance = tolerance
 
     def cancel(self, message: str = "Stopped.") -> None:
         self.goals = []
@@ -235,6 +238,23 @@ def test_goto_needs_a_map_a_session_and_a_fix() -> None:
         h.send({"type": "nav-goto", "waypoint": "bench"})
         assert "isn't on the map" in h.errors()[0]
     assert h.nav.goals == []
+
+
+def test_a_short_exact_move_says_how_near_counts_as_there(h: Harness) -> None:
+    h.send(
+        {"type": "nav-goto", "targets": [{"x": 1.0, "y": 0.0}], "tolerance_m": 0.025}
+    )
+    assert h.nav.tolerance == pytest.approx(0.025)
+    # Without one, the drive's own tolerance holds.
+    h.send({"type": "nav-goto", "targets": [{"x": 1.0, "y": 0.0}]})
+    assert h.nav.tolerance is None
+    for bad in (0.0, 0.5, "near", True):
+        h.nav.goals = []
+        h.send(
+            {"type": "nav-goto", "targets": [{"x": 1.0, "y": 0.0}], "tolerance_m": bad}
+        )
+        assert "tolerance_m" in h.errors()[-1]
+        assert h.nav.goals == []
 
 
 def test_goto_older_forms_still_drive(h: Harness) -> None:

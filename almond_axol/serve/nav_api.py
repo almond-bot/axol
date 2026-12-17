@@ -12,7 +12,9 @@ Client to server (``target`` is ``{"waypoint": name}`` or ``{"x", "y",
 way the robot travels to it):
 
 - ``{"type": "nav-goto", "targets": [target, ...], "loop": false}``: drive to
-  each in turn, and start over after the last with ``loop``. The older
+  each in turn, and start over after the last with ``loop``. An optional
+  ``"tolerance_m"`` (0.01 to 0.3) sets how near each target counts as arrived,
+  for a short exact move; without it the drive's own tolerance holds. The older
   ``{"type": "nav-goto", "x", "y"}`` and ``{"type": "nav-goto", "waypoint"}``
   still work.
 - ``{"type": "nav-preview", "seq", "target", "from"?}``: plan a path without
@@ -114,6 +116,8 @@ _logger = logging.getLogger(__name__)
 PATH_POINTS = 400
 # Most stops in one route.
 MAX_TARGETS = 50
+# A nav-goto's own arrival tolerance (m): at least, at most.
+TOLERANCE_RANGE_M = (0.01, 0.3)
 
 NO_MAP = "Pick a saved map to drive to goals."
 NO_SESSION = "Start Teleop to drive to a goal."
@@ -485,10 +489,21 @@ class NavApi:
                 yaw = math.atan2(t.y - prev[1], t.x - prev[0])
             resolved.append(Pose2D(t.x, t.y, yaw))
             prev = (t.x, t.y)
+        tolerance = None
+        if message.get("tolerance_m") is not None:
+            tolerance = _number(message.get("tolerance_m"))
+            lo, hi = TOLERANCE_RANGE_M
+            if tolerance is None or not lo <= tolerance <= hi:
+                raise _BadRequest(
+                    f"tolerance_m is how near counts as there, {lo:g} to {hi:g} m."
+                )
         error = self._arm(nav)
         if error is not None:
             return error
-        nav.goto(resolved, loop=loop)
+        if tolerance is None:
+            nav.goto(resolved, loop=loop)
+        else:
+            nav.goto(resolved, loop=loop, tolerance=tolerance)
         return None
 
     def _find(self, nav: Any, message: dict[str, Any]) -> str | None:

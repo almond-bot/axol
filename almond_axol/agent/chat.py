@@ -146,6 +146,11 @@ RAN_KEPT = 40
 THUMB_WIDTH = 480
 # The most one move_base call drives (m) and turns (degrees).
 MAX_BASE_MOVE_M = 1.0
+# A base move this short (m) or shorter ends within SHORT_MOVE_TOLERANCE_M of
+# where it was sent (backing a box out of a shelf, say); navigation's own
+# tolerance is for driving to places.
+SHORT_MOVE_M = 0.5
+SHORT_MOVE_TOLERANCE_M = 0.025
 MAX_BASE_TURN_DEG = 180.0
 # face_point turns until the point is this close to straight ahead (degrees,
 # about what navigation's heading tolerance allows), in at most this many turns.
@@ -2186,7 +2191,10 @@ class AgentChat:
             "yaw": math.remainder(yaw + turn, 2 * math.pi),
         }
         assert self._nav_request is not None
-        problem = self._nav_request({"type": "nav-goto", "targets": [goal]})
+        request: dict[str, Any] = {"type": "nav-goto", "targets": [goal]}
+        if math.hypot(forward, left) <= SHORT_MOVE_M:
+            request["tolerance_m"] = SHORT_MOVE_TOLERANCE_M
+        problem = self._nav_request(request)
         if problem:
             return problem, {}
         ended = await self._drive()

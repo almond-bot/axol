@@ -1054,6 +1054,27 @@ def _result(reply: dict[str, Any]) -> Any:
 
 
 @pytest.mark.usefixtures("fast_polls")
+def test_a_short_base_move_asks_to_end_near_where_it_was_sent(tmp_path: Path) -> None:
+    """Backing a box out of a shelf: navigation's own tolerance would call a
+    16 cm move done 8 cm short."""
+    nav = _Nav((1.0, 2.0, 0.0))
+    chat = _nav_chat(tmp_path, nav, has_lidar=lambda: True)
+    asyncio.run(chat.move_base(-16.0, 0.0, 0.0))
+    (short,) = [r for r in nav.requests if r["type"] == "nav-goto"]
+    assert short["tolerance_m"] == pytest.approx(chat_module_short_tol())
+    nav.requests.clear()
+    asyncio.run(chat.move_base(80.0, 0.0, 0.0))
+    (far,) = [r for r in nav.requests if r["type"] == "nav-goto"]
+    assert "tolerance_m" not in far
+
+
+def chat_module_short_tol() -> float:
+    from almond_axol.agent import chat as chat_module
+
+    return chat_module.SHORT_MOVE_TOLERANCE_M
+
+
+@pytest.mark.usefixtures("fast_polls")
 def test_move_base_drives_relative_to_the_map_pose(tmp_path: Path) -> None:
     nav = _Nav((1.0, 2.0, math.pi / 2))
     chat = _nav_chat(tmp_path, nav, has_lidar=lambda: True)

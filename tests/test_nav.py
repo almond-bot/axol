@@ -1005,6 +1005,27 @@ class FollowerTest(unittest.TestCase):
             math.radians(cfg.yaw_tolerance + 1),
         )
 
+    def _back_16_cm(self, cfg: DriveConfig) -> Pose2D:
+        base = SimBase(Pose2D(0, 0, 0))
+        follower = PathFollower([(0, 0), (-0.16, 0)], 0.0, cfg)
+        for _ in range(600):
+            cmd = follower.command(base.pose)
+            if cmd.arrived:
+                break
+            base.set_command(*cfg.normalize(cmd.vx, cmd.vy, cmd.wz))
+            for _ in range(4):
+                base.step(0.025)
+        self.assertTrue(cmd.arrived)
+        return base.pose
+
+    def test_a_short_move_ends_within_its_own_tolerance(self) -> None:
+        """Backing a box out 16 cm: the drive's tolerance (for driving to
+        places) arrives about 8 cm short; a tight one gets there."""
+        loose = self._back_16_cm(DriveConfig())
+        self.assertGreater(loose.x, -0.16 + 0.05)
+        tight = self._back_16_cm(DriveConfig(goal_tolerance=0.025))
+        self.assertLess(abs(tight.x + 0.16), 0.03)
+
     def test_commands_scale_to_the_base_that_drives(self) -> None:
         cfg = DriveConfig()
         self.assertAlmostEqual(cfg.normalize(0.35, 0.0, 0.0)[0], 0.5)

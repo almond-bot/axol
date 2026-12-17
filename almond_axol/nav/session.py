@@ -59,7 +59,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
@@ -309,6 +309,8 @@ class _Goal:
     waypoint: str | None = None
     # The name a picked point was given (see NavSession.goto), or None.
     label: str | None = None
+    # How near counts as arrived (m), or None for DriveConfig.goal_tolerance.
+    tolerance: float | None = None
 
 
 # Driving averages this share of the top speed, with ramps and slow-downs.
@@ -535,15 +537,21 @@ class NavSession:
         targets: list[str | Pose2D],
         loop: bool = False,
         names: list[str] | None = None,
+        tolerance: float | None = None,
     ) -> None:
         """Drive to each target in turn (waypoint names or poses).
 
         With ``loop``, it starts over at the first after the last. ``names``
         names the poses in messages ("Going to viewpoint 3"), in order.
+        ``tolerance`` (m): how near each target counts as arrived, for a short
+        exact move (the robot backing out with something in its grippers);
+        None keeps :attr:`DriveConfig.goal_tolerance`.
         """
         named = list(names or [])
         named += [None] * (len(targets) - len(named))
         goals = [self._resolve(t, n) for t, n in zip(targets, named, strict=False)]
+        if tolerance is not None:
+            goals = [replace(g, tolerance=float(tolerance)) for g in goals]
         if not goals:
             return
         with self._lock:
@@ -828,10 +836,13 @@ class NavSession:
         self.path = path
         self._remaining = path_length(path)
         # Where the base has no room to turn, it lines up with the path.
+        drive = self.config.drive
+        if self._goal.tolerance is not None:
+            drive = replace(drive, goal_tolerance=self._goal.tolerance)
         self._follower = PathFollower(
             path,
             self._goal.pose.yaw,
-            self.config.drive,
+            drive,
             tight=self.planner.tight_spans(path),
         )
         self.message = f"Going to {self._goal.name} ({path_length(path):.1f} m)."
