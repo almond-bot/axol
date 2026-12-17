@@ -234,6 +234,24 @@ def carves_scene(spec: DepthSourceSpec) -> bool:
 
 _logger = logging.getLogger(__name__)
 
+
+def _log_floor(slot: str, moves: str, fit: FloorAnchor, T_base_raw: np.ndarray) -> None:
+    """Log a floor correction as it settles: how far it moves what, the
+    floor's tilt, and where the camera was (its height and how far it looks
+    down), so a correction can be checked against what the cameras show."""
+    look = -float(np.asarray(T_base_raw)[2, 2])  # the optical axis's downward share
+    _logger.info(
+        "scene: %s floor correction %+.1f cm on %s, floor tilt %.1f deg; "
+        "camera at %.0f cm, looking %.0f deg down",
+        slot,
+        fit.offset * 100.0,
+        moves,
+        fit.tilt_deg,
+        float(np.asarray(T_base_raw)[2, 3]) * 100.0,
+        math.degrees(math.asin(max(-1.0, min(1.0, look)))),
+    )
+
+
 # Depth ranges by camera (metres): (min, max).
 HEAD_RANGE = (0.3, 4.0)
 NANO_RANGE = (0.03, 1.2)
@@ -940,8 +958,13 @@ class SceneEngine:
             sub = frame.depth[::step, ::step]
             sub = np.where(sub <= cam.max_range, sub, np.float32(0.0))
             pts, _idx = _depth_points(sub, _sub_K(frame.K, step), T_base_raw)
+            was = anchor.settled
             anchor.update(pts, cam_xy, lift)
             self.poser.body_fix = anchor.matrix() if anchor.active else None
+            if anchor.settled and not was:
+                _log_floor(
+                    cam.slot, "the torso (every camera on it)", anchor, T_base_raw
+                )
         elif cam.floor_check is not None:
             _js, joints = self.history.joints_at(frame.t)
             lift = joints.lift_raised if joints is not None else None
@@ -955,7 +978,10 @@ class SceneEngine:
                     pts, joints.q_left, joints.q_right, lift
                 )
                 pts = pts[~np.asarray(on, bool)]
+            was = cam.floor_check.settled
             cam.floor_check.update(pts, T_base_raw[:2, 3], lift)
+            if cam.floor_check.settled and not was:
+                _log_floor(cam.slot, "this camera", cam.floor_check, T_base_raw)
         fix = self._fix_for(cam)
         assert cam.link is not None
         T_base_cam = self.poser.fixed(cam.link, T_base_raw, fix)

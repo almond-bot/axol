@@ -130,6 +130,17 @@ SUPPORT_YAWS_DEG = (35.0, 0.0, 60.0)
 # at a time, keeping at least UNDER_FRONT_M behind it.
 UNDER_STEP_M = 0.015
 UNDER_FRONT_M = 0.035
+# A support goes in as near the middle of what it carries as the edge it stands
+# on allows: its fingers this far (m) in front of that edge at first, and the
+# scene's own check decides whether that is too near.
+SUPPORT_EDGE_GAP_M = 0.03
+# The most ways in a support tries when the move's own checks refuse one.
+SUPPORT_TRIES = 4
+# The wrist camera rides on the side of the gripper the tip frame's -y points
+# to (out to 10 cm from its axis; see the robot models' *_wrist_camera links).
+# A support turns it off what it carries: to the side, away from what it
+# stands on, with the jaws closing up and down; else flat, the camera under.
+CAMERA_SIDE = np.array([0.0, -1.0, 0.0])
 # A line that may touch keeps this much (m) of TOUCH_MARGIN_M: the planner's
 # slack on a path's check.
 LINE_SLACK_M = 0.004
@@ -150,7 +161,8 @@ the room); drag slides it toward you until it stands out past the edge \
 (overhang_cm); unhook; pinch_edge takes the edge that now stands out; drag again \
 with the jaws until its middle stands at least 5 cm past the edge \
 (overhang_cm = half its depth + 5), so the other gripper fits under its middle \
-clear of the shelf; support_under puts the other gripper flat under it; move_both lifts it (dz_cm 2); carry_out backs the base \
+clear of the shelf; support_under puts the other gripper under it, as near its \
+middle as the edge allows (leave at_x_cm out); move_both lifts it (dz_cm 2); carry_out backs the base \
 away. take_from_shelf runs that chain for a box on a shelf in one call.
 - Another chain: a tray or a printer plate far back on a desk: hook_edge its \
 near lip from above, drag it toward you until it overhangs the desk's edge by \
@@ -1058,6 +1070,29 @@ def pinch_edge(
     }  # fmt: skip
 
 
+def _support_turns(ahead: np.ndarray) -> list[list[float]]:
+    """The ways a closed gripper may turn about its fingers (pointing
+    ``ahead``, level) to go in under something: the jaws closing up and down
+    with the wrist camera to the side away from what it stands on (+x, the
+    robot faces it), then flat with the camera under the fingers. Never with
+    the camera on top, where it meets the floor of what it carries first."""
+    up = np.array([0.0, 0.0, 1.0])
+    out = []
+    for close in (up, -up):
+        q = _quat(ahead, close)
+        # Away from it, or straight to the side when going in from its front.
+        if (np.column_stack(quat_axes(q)) @ CAMERA_SIDE)[0] < 1e-9:
+            out.append(q)
+            break
+    flat = np.cross(up, ahead)
+    for close in (flat, -flat):
+        q = _quat(ahead, close)
+        if (np.column_stack(quat_axes(q)) @ CAMERA_SIDE)[2] < 0.0:
+            out.append(q)
+            break
+    return out
+
+
 def _beside(start: np.ndarray, way: np.ndarray) -> bh.Held:
     """The room a gripper's way in takes, from ``start`` along ``way``."""
     end = start + way
@@ -1072,18 +1107,22 @@ def support_under(
     arm: str,
     thing: Thing,
     *,
-    at_x: float,
+    at_x: float | None = None,
     side: str = "side",
     under: float | None = None,
     slid: float = 0.0,
 ) -> dict[str, Any]:
-    """``arm``'s closed gripper, fingers flat, slides under ``thing``'s floor
-    at ``at_x`` (torso x, where nothing is under it) and rises until it carries
-    it. ``side``: ``side`` (in across from its side away from the other arm,
-    turned toward what it stands on as far as reaches) or ``front``. ``under``:
-    how far under it (m; default a quarter of its width, or of its depth from
-    the front). Both arms then hold it as one, for ``move_both``.
+    """``arm``'s closed gripper slides under ``thing``'s floor and rises until
+    it carries it. It goes in with its jaws closing up and down and its wrist
+    camera to the side, so nothing on it rises above the fingers
+    (:func:`_support_turns`). ``side``: ``side`` (in across from its side away
+    from the other arm, turned toward what it stands on as far as reaches) or
+    ``front``. ``under``: how far under it (m; default a quarter of its width,
+    or of its depth from the front). Both arms then hold it as one, for
+    ``move_both``.
 
+    Where under it: as near its middle as the edge it stands on allows (its
+    weight is then shared), or at ``at_x`` (torso x) when the edge isn't seen.
     Its front, top and width are taken from the scene where it shows its part
     past the edge (the result's ``seen``). From its side, a way in whose
     posture or line comes too near the scene (a box beside it, the edge's
@@ -1098,7 +1137,10 @@ def support_under(
     tools.grip(arm, 0.0)
     # Its part past the edge as the scene shows it (the size and height given
     # may be off; behind the edge it stands among others).
-    thing, seen = _seen(tools, thing, measure_room(tools, thing)["edge"])
+    edge = measure_room(tools, thing)["edge"]
+    if edge is not None and not thing.front < edge <= thing.back + ROUND_M:
+        edge = None  # not an edge under it: something else the scene shows
+    thing, seen = _seen(tools, thing, edge)
     sign = 1.0 if arm == "left" else -1.0  # its side of the object
     below = thing.bottom - UNDER_FLOOR_M
     region = thing.region(behind=slid)
@@ -1112,11 +1154,12 @@ def support_under(
         # front there).
         deep_in = thing.deep / 4.0 if under is None else under
         ahead = np.array([1.0, 0.0, 0.0])
-        q = _quat(ahead, np.array([0.0, 1.0, 0.0]))
         out = []
         for off in (0.0, sign * thing.across / 4.0, -sign * thing.across / 4.0):
             start = np.array([thing.front - FRONT_M, thing.y + off, below])
-            out.append((start, q, np.array([FRONT_M + deep_in, 0.0, 0.0]), "front"))
+            for q in _support_turns(ahead):
+                way = np.array([FRONT_M + deep_in, 0.0, 0.0])
+                out.append((start, q, way, "front"))
         return out
 
     def ways(x: float) -> list[tuple[np.ndarray, list[float], np.ndarray, str]]:
@@ -1129,15 +1172,23 @@ def support_under(
         for yaw_deg in SUPPORT_YAWS_DEG:
             yaw = math.radians(yaw_deg)
             ahead = np.array([math.sin(yaw), -sign * math.cos(yaw), 0.0])
-            q = _quat(ahead, np.cross(np.array([0.0, 0.0, 1.0]), ahead))
             reach_in = (deep_in + SIDE_START_M) / max(0.3, math.cos(yaw))
-            out.append((end - ahead * reach_in, q, ahead * reach_in, "side"))
+            for q in _support_turns(ahead):
+                out.append((end - ahead * reach_in, q, ahead * reach_in, "side"))
         return out
 
-    # Where under it: at_x first, then nearer its front a step at a time when
-    # the arm would pass too near what stands beside it there.
+    # Where under it: as near its middle as the edge allows, then nearer its
+    # front a step at a time when the arm would pass too near what stands
+    # beside it or the edge's front.
     nearest = thing.front + UNDER_FRONT_M
-    xs = [max(nearest, min(at_x, thing.back - UNDER_FRONT_M))]
+    middle = thing.front + thing.deep / 2.0
+    if edge is not None:
+        first = min(middle, edge - SUPPORT_EDGE_GAP_M)
+    elif at_x is not None:
+        first = at_x
+    else:
+        first = middle
+    xs = [max(nearest, min(first, thing.back - UNDER_FRONT_M))]
     while xs[-1] - UNDER_STEP_M >= nearest - 1e-9:
         xs.append(xs[-1] - UNDER_STEP_M)
     # From its side (at each x), then, when none of those keeps clear, from
@@ -1151,7 +1202,7 @@ def support_under(
         return along * share - (SIDE_START_M if came == "side" else FRONT_M)
 
     reached = False  # some way in reached far enough under it
-    chosen = None  # the clear way that goes furthest under it
+    clear: list[tuple] = []  # the ways in that keep clear, in the order found
     for group in groups:
         for start, q, way, came in group:
             try:
@@ -1170,38 +1221,48 @@ def support_under(
             )
             if short < -LINE_SLACK_M:
                 continue
-            if chosen is None or share > chosen[0]:
-                chosen = (share, start, way, posture, rows, came)
-            if share >= 0.99:
-                break
-        if chosen is not None and chosen[0] >= 0.99:
-            break
-    if chosen is None and not reached:
+            # The arm keeps off the robot's body and the other arm on the way
+            # in, as the move's own check will ask.
+            if not repeat.kinematics(session).keeps_floors(posture, rows):
+                continue
+            clear.append((share, start, way, posture, rows, came))
+    # Those that go all the way first, each group's order kept: nearest the
+    # middle, the camera turned to the side, then the rest.
+    clear.sort(key=lambda c: c[0] < 0.99)
+    if not clear and not reached:
         raise AgentError(
             f"The {arm} gripper can't get under it from here: the other arm or "
             "the reach is in the way. Back the base with carry_out while the "
             "other gripper holds it, or take it with one gripper."
         )
-    if chosen is None:
+    if not clear:
         raise AgentError(
             f"Every way the {arm} gripper has under it passes too near something "
             "the cameras see beside it or the edge it stands on. Slide it further "
             "out: back the base with carry_out while the other gripper holds it."
         )
-    share, start, way, posture, rows, came = chosen
+    # The move's own checks decide last: a way they refuse before anything
+    # moves gives way to the next.
+    for i, (share, start, way, posture, rows, came) in enumerate(clear[:SUPPORT_TRIES]):
+        last = i == min(len(clear), SUPPORT_TRIES) - 1
+        try:
+            # Its way in, and the object, don't count as in the way there.
+            _posture(tools, posture, _beside(start, way))
+        except AgentError as exc:
+            if last or not _refused_before_moving(exc):
+                raise AgentError(f"{exc} (Going beside it.)") from None
+            continue
+        try:
+            _play(tools, rows, bh.PRESS_RAD_S, region, touch=True)
+        except AgentError as exc:
+            if last or not _refused_before_moving(exc):
+                raise AgentError(
+                    f"{exc} (Going in under it. If its middle isn't at least 5 cm "
+                    "past the edge it stands on, drag it further out first.)"
+                ) from None
+            continue
+        break
     got_under = under_by(way, share, came)
-    # Its way in, and the object, don't count as in the way of the move there.
-    try:
-        _posture(tools, posture, _beside(start, way))
-    except AgentError as exc:
-        raise AgentError(f"{exc} (Going beside it.)") from None
-    try:
-        _play(tools, rows, bh.PRESS_RAD_S, region, touch=True)
-    except AgentError as exc:
-        raise AgentError(
-            f"{exc} (Going in under it. If its middle isn't at least 5 cm past "
-            "the edge it stands on, drag it further out first.)"
-        ) from None
     # Up to its floor and a press past it, as far as the arm reaches: the
     # press says whether it carries it.
     _line(tools, (arm,), np.array([0.0, 0.0, thing.bottom - below + PRESS_M]),
@@ -1209,6 +1270,7 @@ def support_under(
     pressed = _short(session, arm, np.array([0.0, 0.0, 1.0]))
     out: dict[str, Any] = {
         "arm": arm, "from": came, "under_cm": _cm(got_under),
+        "at_x_cm": _cm(float(start[0] + way[0])),
         "tip_cm": [_cm(v) for v in _tip(session, arm)],
     }  # fmt: skip
     if seen:
@@ -1566,8 +1628,9 @@ TOOLS = (
     ),
     (
         "support_under",
-        "Slide one gripper, closed and flat, under an object where it stands out "
-        "past what it stands on (at_x_cm), and rise until it carries it. From its "
+        "Slide one gripper, closed, under an object where it stands out past "
+        "what it stands on, as near its middle as that edge allows, its camera "
+        "turned to the side, and rise until it carries it. From its "
         "side (default, the side away from the other arm) or its front. Both arms "
         "then hold it as one: lift with move_both.",
         {
@@ -1575,13 +1638,14 @@ TOOLS = (
             **_OBJECT,
             "at_x_cm": {
                 "type": "number",
-                "description": "Where under it (torso x): "
-                "in front of what it stands on.",
+                "description": "Where under it (torso x), only when the edge it "
+                "stands on isn't seen. Left out, it goes as near its middle as "
+                "the edge allows.",
             },
             "from": {"type": "string", "enum": ["side", "front"]},
             "under_cm": {"type": "number", "description": "How far in under it."},
         },  # fmt: skip
-        ["arm", "at_x_cm", *_NEED],
+        ["arm", *_NEED],
     ),
     (
         "carry_out",
@@ -1675,7 +1739,6 @@ def run(
         )  # fmt: skip
     if name == "support_under":
         at_x = _m(args, "at_x_cm")
-        assert at_x is not None
         return support_under(
             tools, arm, thing_of(args), at_x=at_x, side=str(args.get("from", "side")),
             under=_m(args, "under_cm"),

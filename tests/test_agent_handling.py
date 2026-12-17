@@ -297,13 +297,20 @@ def _hooked(planner: Any, out: float, back: float = 0.0) -> tuple[Any, Any, _She
 def test_a_support_finds_a_way_in_clear_of_the_boxes_beside_it(planner: Any) -> None:
     arm, tools, scene = _hooked(planner, out=0.20, back=0.20)
     box = scene.box
-    # Asked to go in right by the edge, where the flat gripper meets the box
-    # beside it: it goes in nearer the box's front, from its side.
-    out = handling.support_under(tools, "left", box, at_x=SHELF_EDGE + 0.20 - 0.01)
+    # It goes in under the box's middle (in front of the edge here), from its
+    # side, with no way in that meets the boxes beside it.
+    out = handling.support_under(tools, "left", box)
     assert out["from"] == "side" and out["under_cm"] >= 2.0
+    middle = box.front + box.deep / 2.0
+    assert out["at_x_cm"] == pytest.approx(middle * 100.0, abs=3.0)
     tip = _tip(arm, "left")
     assert tip[0] < SHELF_EDGE + 0.20 - 0.05
     assert box.y < tip[1] < box.y + box.across / 2
+    # Its wrist camera is to the side, never on top under the box's floor.
+    q = np.asarray(arm.current_q(), np.float64)
+    turn = repeat.tip_of(arm, "left", q[repeat.span("left")])[:3, :3]
+    camera = turn @ handling.CAMERA_SIDE
+    assert camera[2] < 0.3
     handling.bh._out_of_contact(tools)  # noqa: SLF001
     handling.bh._HELD.pop(tools, None)  # noqa: SLF001
 
@@ -313,7 +320,7 @@ def test_with_no_clear_way_under_it_it_says_to_back_the_base(planner: Any) -> No
     # front wherever the left arm reaches under it.
     arm, tools, scene = _hooked(planner, out=0.137)
     before = np.asarray(arm.current_q(), np.float64).copy()
-    with pytest.raises(AgentError, match="back the base with carry_out"):
+    with pytest.raises(AgentError, match="(?i)back the base with carry_out"):
         handling.support_under(tools, "left", scene.box, at_x=0.291, under=0.08)
     # Refused before anything moved.
     assert np.allclose(np.asarray(arm.current_q(), np.float64), before, atol=1e-6)
@@ -333,6 +340,28 @@ def test_a_support_takes_the_size_the_scene_shows(planner: Any) -> None:
     # What it was given right is left alone.
     same, none = handling._seen(tools, box, SHELF_EDGE + 0.20)  # noqa: SLF001
     assert none == {} and same == box
+
+
+def test_a_support_never_turns_the_camera_up() -> None:
+    for ahead in (
+        [0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.57, -0.82, 0.0],
+    ):
+        ahead = np.asarray(ahead) / np.linalg.norm(ahead)
+        turns = handling._support_turns(ahead)  # noqa: SLF001
+        assert len(turns) == 2
+        for q in turns:
+            axes = np.column_stack(handling.quat_axes(q))
+            camera = axes @ handling.CAMERA_SIDE
+            assert camera[2] < 0.5
+            # Fingers point the way in.
+            assert -axes[:, 2] @ ahead == pytest.approx(1.0, abs=1e-6)
+        # First: the jaws close up and down, the camera away from the shelf.
+        first = np.column_stack(handling.quat_axes(turns[0]))
+        assert abs(first[:, 0] @ [0.0, 0.0, 1.0]) == pytest.approx(1.0, abs=1e-6)
+        assert (first @ handling.CAMERA_SIDE)[0] < 0.0 or abs(ahead[1]) < 1e-9
 
 
 def test_a_posture_the_scene_cuts_short_is_refused(planner: Any, monkeypatch) -> None:
