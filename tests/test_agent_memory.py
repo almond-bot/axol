@@ -457,7 +457,7 @@ def test_the_panel_reads_notes_and_skills_and_the_operator_changes_them(
 
     monkeypatch.setenv("ALMOND_HOME", str(tmp_path))
     with TestClient(app_module.create_app()) as client:
-        empty = {"notes": [], "skills": [], "poses": []}
+        empty = {"notes": [], "skills": [], "poses": [], "scripts": []}
         assert client.get("/api/agent/memory").json() == empty
         added = client.put(
             "/api/agent/notes", json={"topic": "glasses", "text": "Fold them."}

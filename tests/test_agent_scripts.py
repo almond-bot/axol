@@ -3,6 +3,7 @@ and runs through a fake tool executor."""
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -221,3 +222,99 @@ def test_the_store_keeps_how_runs_went(tmp_path: Path) -> None:
     got = store.get("take_box")
     assert (got.runs, got.finished) == (2, 1)
     assert got.last is not None and got.last["why"] == "slipped"
+
+
+# -- with the chat and the page ------------------------------------------------------
+
+
+def test_a_run_through_the_chat_shows_each_call_and_keeps_how_it_went(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from almond_axol.agent.chat import tool_label
+    from tests.test_agent_memory import _chat
+
+    chat = _chat(tmp_path)
+    store = scripts.store_for(chat)
+    store.save("take_box", GOOD)
+    store.approve("take_box")
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(name: str):
+        async def go(args: dict[str, Any]) -> dict[str, Any]:
+            calls.append((name, args))
+            if name == "read_text":
+                found = {"match": {"text": args["text"], "at_cm": [30, 40, 55]}}
+                return {"content": [{"type": "text", "text": json.dumps(found)}]}
+            return {"content": [{"type": "text", "text": '{"done": true}'}]}
+
+        return go
+
+    handlers = {n: handler(n) for n in ("read_text", "drag", "run_script")}
+
+    async def go() -> dict[str, Any]:
+        return await scripts.run_with_chat(
+            chat,
+            "take_box",
+            {"label": "Cafe Jelly Estop"},
+            lambda: (handlers, {}),
+            tool_label,
+        )
+
+    summary = asyncio.run(go())
+    assert summary["finished"], summary
+    assert [c[0] for c in calls] == ["read_text", "drag"]
+    shown = [i for i in chat._items if i.get("kind") == "tool"]  # noqa: SLF001
+    assert [i["status"] for i in shown] == ["done", "done"]
+    assert shown[0]["label"].startswith("take_box: ")
+    assert any(i.get("text") == "Found it at 50 cm." for i in chat._items)  # noqa: SLF001
+    assert store.get("take_box").runs == 1
+    # A draft doesn't run.
+    store.save("take_box", GOOD + "\n")
+    with pytest.raises(ScriptProblem, match="approve it again"):
+        asyncio.run(go())
+
+
+def test_the_page_reads_approves_and_deletes_scripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from almond_axol.serve import app as app_module
+
+    monkeypatch.setenv("ALMOND_HOME", str(tmp_path))
+    with TestClient(app_module.create_app()) as client:
+        assert client.get("/api/agent/scripts").json() == {"scripts": []}
+        ScriptStore(tmp_path / "agent" / "scripts").save("take_box", GOOD)
+        listed = client.get("/api/agent/scripts").json()["scripts"]
+        assert [(s["name"], s["status"]) for s in listed] == [("take_box", "draft")]
+        assert "code" not in listed[0]
+        memory = client.get("/api/agent/memory").json()
+        assert [s["name"] for s in memory["scripts"]] == ["take_box"]
+        one = client.get("/api/agent/scripts/take_box").json()
+        assert one["code"] == GOOD and one["sha"] == scripts.sha256(GOOD)
+        assert client.get("/api/agent/scripts/nothing").status_code == 404
+        # Approval is for what the operator read.
+        stale = client.post("/api/agent/scripts/take_box/approve", json={"sha": "x"})
+        assert stale.status_code == 409 and "changed" in stale.json()["error"]
+        ok = client.post(
+            "/api/agent/scripts/take_box/approve", json={"sha": one["sha"]}
+        )
+        assert ok.status_code == 200 and ok.json()["status"] == "approved"
+        assert client.delete("/api/agent/scripts/take_box").json() == {
+            "deleted": "take_box"
+        }
+        assert client.delete("/api/agent/scripts/take_box").status_code == 404
+
+
+def test_the_command_reads_inputs_as_json_or_text() -> None:
+    from almond_axol.cli.agent_script import parse_inputs
+
+    assert parse_inputs(["label=Cafe Jelly Estop", "pull_cm=6", "both=true"]) == {
+        "label": "Cafe Jelly Estop",
+        "pull_cm": 6,
+        "both": True,
+    }
+    with pytest.raises(SystemExit, match="key=value"):
+        parse_inputs(["nothing"])

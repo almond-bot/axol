@@ -325,6 +325,7 @@ class Script:
 
     def to_dict(self, *, code: bool = True) -> dict[str, Any]:
         out = dataclasses.asdict(self)
+        out["sha"] = sha256(self.code)
         if not code:
             out.pop("code")
         return out

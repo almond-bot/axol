@@ -6,19 +6,25 @@
  * poses, and adds notes of their own.
  */
 import { useCallback, useEffect, useState, type FormEvent } from "react"
-import { ArrowLeft, Check, Loader2, Plus, Trash2 } from "lucide-react"
+import { ArrowLeft, Check, Code, Loader2, Play, Plus, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
   addAgentNote,
+  approveAgentScript,
   approveAgentSkill,
   deleteAgentNote,
   deleteAgentPose,
+  deleteAgentScript,
   deleteAgentSkill,
   loadAgentMemory,
+  loadAgentScript,
   routineStepText,
+  runAgentScript,
+  scriptInputValue,
   type AgentMemory,
   type AgentRoutine,
+  type AgentScript,
   type AgentSkill,
 } from "@/lib/agent"
 import { cn } from "@/lib/utils"
@@ -27,6 +33,12 @@ const STATUS_LABELS: Record<AgentSkill["status"], string> = {
   draft: "Draft",
   approved: "Approved",
   revised: "New draft",
+}
+
+const SCRIPT_STATUS_LABELS: Record<AgentScript["status"], string> = {
+  draft: "Draft",
+  approved: "Approved",
+  changed: "Changed",
 }
 
 function message(reason: unknown): string {
@@ -153,6 +165,163 @@ function SkillCard({
           className={cn("h-7 text-white/55", confirm && "text-amber-300")}
         >
           <Trash2 /> {confirm ? "Confirm delete" : "Delete skill"}
+        </Button>
+      </div>
+    </li>
+  )
+}
+
+function ScriptCard({
+  script,
+  onChanged,
+  onError,
+}: {
+  script: AgentScript
+  onChanged: () => Promise<void>
+  onError: (text: string) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [confirm, setConfirm] = useState(false)
+  // The code as last loaded: approval is for exactly what the operator read.
+  const [loaded, setLoaded] = useState<AgentScript | null>(null)
+  const [values, setValues] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      Object.keys(script.inputs).map((name) => [
+        name,
+        script.defaults[name] === undefined ? "" : String(script.defaults[name]),
+      ])
+    )
+  )
+  const run = async (work: () => Promise<unknown>) => {
+    setBusy(true)
+    try {
+      await work()
+      await onChanged()
+    } catch (reason) {
+      onError(message(reason))
+    } finally {
+      setBusy(false)
+      setConfirm(false)
+    }
+  }
+  const showCode = async () => {
+    try {
+      setLoaded(await loadAgentScript(script.name))
+    } catch (reason) {
+      onError(message(reason))
+    }
+  }
+  const approved = script.status === "approved"
+  const missing = Object.keys(script.inputs).filter((name) => !values[name]?.trim())
+  const runs =
+    script.runs > 0
+      ? `Ran ${script.runs} ${script.runs === 1 ? "time" : "times"}, finished ${script.finished}.`
+      : null
+  return (
+    <li
+      data-testid="agent-script"
+      className="flex flex-col gap-1.5 rounded-md border border-white/10 p-2"
+    >
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 flex-1 truncate font-medium text-white/85">{script.name}</span>
+        <span
+          className={cn(
+            "rounded px-1.5 py-px text-[10px]",
+            approved ? "bg-emerald-400/15 text-emerald-300" : "bg-[#eff483]/15 text-[#eff483]"
+          )}
+        >
+          {SCRIPT_STATUS_LABELS[script.status]}
+        </span>
+      </div>
+      {script.description && <p className="text-white/55">{script.description}</p>}
+      {script.status === "changed" && (
+        <p className="text-amber-300/90">
+          It changed after you approved it. Read it and approve it again.
+        </p>
+      )}
+      {script.problems.length > 0 && (
+        <p className="text-amber-300/90">{script.problems.join(" ")}</p>
+      )}
+      {loaded?.code === undefined ? (
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => void showCode()}
+          className="h-7 self-start text-white/60"
+        >
+          <Code /> Show code
+        </Button>
+      ) : (
+        <pre
+          data-testid="agent-script-code"
+          className="max-h-64 overflow-auto rounded-md bg-white/[0.04] p-2 font-mono text-[11px] whitespace-pre text-white/70"
+        >
+          {loaded.code}
+        </pre>
+      )}
+      {runs && (
+        <p data-testid="agent-script-runs" className="text-white/55">
+          {runs}
+          {script.last && !script.last.finished && script.last.why && (
+            <span className="text-amber-300/90"> The last run stopped: {script.last.why}</span>
+          )}
+        </p>
+      )}
+      {approved && Object.keys(script.inputs).length > 0 && (
+        <div className="flex flex-col gap-1">
+          {Object.entries(script.inputs).map(([name, what]) => (
+            <Input
+              key={name}
+              aria-label={name}
+              placeholder={what ? `${name}: ${what}` : name}
+              value={values[name] ?? ""}
+              onChange={(event) => setValues({ ...values, [name]: event.target.value })}
+              className="h-7"
+            />
+          ))}
+        </div>
+      )}
+      <div className="flex flex-wrap gap-1.5">
+        {!approved && (
+          <Button
+            size="sm"
+            disabled={busy || loaded?.code === undefined || script.problems.length > 0}
+            title={loaded?.code === undefined ? "Show the code to read it first" : undefined}
+            onClick={() => void run(() => approveAgentScript(script.name, loaded?.sha ?? ""))}
+            className="h-7"
+          >
+            {busy ? <Loader2 className="animate-spin" /> : <Check />} Approve script
+          </Button>
+        )}
+        {approved && (
+          <Button
+            size="sm"
+            disabled={busy || missing.length > 0}
+            onClick={() =>
+              void run(() =>
+                runAgentScript(
+                  script.name,
+                  Object.fromEntries(
+                    Object.entries(values).map(([name, text]) => [name, scriptInputValue(text)])
+                  )
+                )
+              )
+            }
+            className="h-7"
+          >
+            {busy ? <Loader2 className="animate-spin" /> : <Play />} Run script
+          </Button>
+        )}
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={busy}
+          onClick={() =>
+            confirm ? void run(() => deleteAgentScript(script.name)) : setConfirm(true)
+          }
+          className={cn("h-7 text-white/55", confirm && "text-amber-300")}
+        >
+          <Trash2 /> {confirm ? "Confirm delete" : "Delete script"}
         </Button>
       </div>
     </li>
@@ -286,6 +455,27 @@ export function MemoryView({ onBack }: { onBack: () => void }) {
               <ul className="flex flex-col gap-2">
                 {memory.skills.map((skill) => (
                   <SkillCard key={skill.slug} skill={skill} onChanged={reload} onError={setError} />
+                ))}
+              </ul>
+            )}
+          </section>
+          <section className="flex flex-col gap-2">
+            <h3 className="text-sm font-medium text-white/90">Scripts</h3>
+            <p className="text-white/45">
+              A script repeats a task with no model in the loop. Read its code before you approve
+              it. It runs only as approved, and its steps show in the chat. Press Stop to end it.
+            </p>
+            {(memory.scripts ?? []).length === 0 ? (
+              <p className="text-white/45">No scripts yet.</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {(memory.scripts ?? []).map((script) => (
+                  <ScriptCard
+                    key={`${script.name}:${script.sha}`}
+                    script={script}
+                    onChanged={reload}
+                    onError={setError}
+                  />
                 ))}
               </ul>
             )}

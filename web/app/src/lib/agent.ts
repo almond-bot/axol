@@ -235,10 +235,35 @@ export interface AgentPose {
   author: "agent" | "operator"
 }
 
+/**
+ * A Python script the agent wrote, which the robot runs with no model in the
+ * loop. It runs only once the operator approved it as it is now: `changed`
+ * means it was edited after approval and needs approving again.
+ */
+export interface AgentScript {
+  name: string
+  description: string
+  inputs: Record<string, string>
+  defaults: Record<string, unknown>
+  status: "draft" | "approved" | "changed"
+  /** SHA-256 of the code: approval is for exactly these contents. */
+  sha: string
+  saved: number | null
+  approved_at: number | null
+  runs: number
+  finished: number
+  last: { at: number; finished: boolean; why?: string | null; calls?: number } | null
+  /** What keeps it from running, from the robot's check (empty: nothing). */
+  problems: string[]
+  /** The code, when one script is loaded. */
+  code?: string
+}
+
 export interface AgentMemory {
   notes: AgentNote[]
   skills: AgentSkill[]
   poses?: AgentPose[]
+  scripts?: AgentScript[]
 }
 
 export const loadAgentMemory = () => request<AgentMemory>("/api/agent/memory")
@@ -260,6 +285,38 @@ export const deleteAgentSkill = (slug: string) =>
   request<{ deleted: string }>(`/api/agent/skills/${encodeURIComponent(slug)}`, {
     method: "DELETE",
   })
+
+export const loadAgentScript = (name: string) =>
+  request<AgentScript>(`/api/agent/scripts/${encodeURIComponent(name)}`)
+
+/** Approve `name` as the operator read it (`sha`): it fails if it changed. */
+export const approveAgentScript = (name: string, sha: string) =>
+  request<AgentScript>(`/api/agent/scripts/${encodeURIComponent(name)}/approve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sha }),
+  })
+
+export const deleteAgentScript = (name: string) =>
+  request<{ deleted: string }>(`/api/agent/scripts/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  })
+
+/** Start an approved script; its steps show in the chat, and Stop ends it. */
+export const runAgentScript = (name: string, inputs: Record<string, unknown>) =>
+  request<{ started: string }>(`/api/agent/scripts/${encodeURIComponent(name)}/run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ inputs }),
+  })
+
+/** An input's value as typed: a number when it reads as one, else the text. */
+export function scriptInputValue(text: string): unknown {
+  const trimmed = text.trim()
+  if (trimmed !== "" && Number.isFinite(Number(trimmed))) return Number(trimmed)
+  if (trimmed === "true" || trimmed === "false") return trimmed === "true"
+  return text
+}
 
 export const deleteAgentPose = (name: string) =>
   request<{ deleted: string }>(`/api/agent/poses/${encodeURIComponent(name)}`, {

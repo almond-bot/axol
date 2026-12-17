@@ -214,6 +214,15 @@ class AgentNoteRequest(BaseModel):
     text: str
 
 
+class AgentScriptApproveRequest(BaseModel):
+    # The contents the operator read (sha256); approval fails if it changed.
+    sha: str | None = None
+
+
+class AgentScriptRunRequest(BaseModel):
+    inputs: dict[str, Any] | None = None
+
+
 class JogRestRequest(BaseModel):
     # Go around the 3D scene (the Avoid scene switch).
     avoidScene: bool = True
@@ -3631,6 +3640,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
 
     from ..agent.chat import PROVIDERS as agent_providers
     from ..agent.chat import AgentChat
+    from ..agent.scripts import ScriptProblem, store_for
     from ..agent.robot import RobotTools
     from ..servo.runner import ServoRunner
 
@@ -3724,6 +3734,7 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         return {
             "notes": memory.notes(),
             "skills": [s.to_dict() for s in memory.skills()],
+            "scripts": [s.to_dict(code=False) for s in store_for(agent_chat).list()],
             "poses": [
                 {
                     "name": name,
@@ -3792,6 +3803,75 @@ def create_app(static_dir: Path | None = None, *, keep_ready: bool = False) -> F
         if not gone:
             return JSONResponse({"error": "That skill is gone."}, status_code=404)
         return {"deleted": name}
+
+    # The agent's scripts (agent/scripts.py): the operator reads a script's
+    # code, approves it, runs it or deletes it.
+
+    @app.get("/api/agent/scripts")
+    async def agent_scripts() -> dict[str, Any]:
+        found = await asyncio.to_thread(store_for(agent_chat).list)
+        return {"scripts": [s.to_dict(code=False) for s in found]}
+
+    @app.get("/api/agent/scripts/{name}", response_model=None)
+    async def agent_script(name: str) -> dict[str, Any] | JSONResponse:
+        try:
+            script = await asyncio.to_thread(store_for(agent_chat).get, name)
+        except ScriptProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        return script.to_dict()
+
+    @app.post("/api/agent/scripts/{name}/approve", response_model=None)
+    async def agent_approve_script(
+        name: str, req: AgentScriptApproveRequest | None = None
+    ) -> dict[str, Any] | JSONResponse:
+        sha = req.sha if req is not None else None
+        try:
+            script = await asyncio.to_thread(
+                store_for(agent_chat).approve, name, sha=sha
+            )
+        except ScriptProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The script couldn't be approved: {exc}"}, status_code=500
+            )
+        return script.to_dict(code=False)
+
+    @app.delete("/api/agent/scripts/{name}", response_model=None)
+    async def agent_delete_script(name: str) -> dict[str, Any] | JSONResponse:
+        try:
+            gone = await asyncio.to_thread(store_for(agent_chat).delete, name)
+        except ScriptProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except OSError as exc:
+            return JSONResponse(
+                {"error": f"The script couldn't be deleted: {exc}"}, status_code=500
+            )
+        if not gone:
+            return JSONResponse({"error": "That script is gone."}, status_code=404)
+        return {"deleted": name}
+
+    @app.post("/api/agent/scripts/{name}/run", response_model=None)
+    async def agent_run_script(
+        name: str, req: AgentScriptRunRequest | None = None
+    ) -> dict[str, Any] | JSONResponse:
+        inputs = req.inputs if req is not None else None
+        start = getattr(agent_chat, "start_script", None)
+        if start is None:
+            return JSONResponse(
+                {"error": "This version of Axol can't run scripts from the page."},
+                status_code=501,
+            )
+        try:
+            await start(name, inputs)
+        except ScriptProblem as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        return {"started": name}
+
+    @app.post("/api/agent/scripts/stop")
+    async def agent_stop_script() -> dict[str, Any]:
+        await agent_chat.stop()
+        return {"stopped": True}
 
     @app.delete("/api/agent/poses/{name}", response_model=None)
     async def agent_delete_pose(name: str) -> dict[str, Any] | JSONResponse:
