@@ -86,6 +86,26 @@ def test_a_hold_on_nothing_backs_out_and_says_so(planner: Any) -> None:
     assert both_arms.held(tools) is None
 
 
+def test_the_way_to_its_sides_goes_at_the_planned_speed(planner: Any) -> None:
+    # Only the last stretch, pressing in, may touch: the way to in front of
+    # it ends 10 cm clear, so it isn't slowed to touching speed.
+    arm, tools = _ready(planner)
+    touches: list[bool] = []
+    move_to = tools.move_to
+
+    def record(*args: Any, **kw: Any) -> Any:
+        touches.append(bool(kw.get("touch", False)))
+        return move_to(*args, **kw)
+
+    tools.move_to = record  # type: ignore[method-assign]
+    with pytest.raises(AgentError, match="met nothing"):
+        both_arms.hold_with_both(
+            tools, (0.36, 0.0, 0.51), 0.346, depth=0.255, height=0.27
+        )
+    assert touches
+    assert not any(touches)
+
+
 def test_what_is_held_is_not_in_the_way() -> None:
     inside = np.array([[0.5, 0.0, 0.1], [0.5, 0.12, 0.1]])
     outside = np.array([[0.5, 0.3, 0.1], [0.9, 0.0, 0.1]])

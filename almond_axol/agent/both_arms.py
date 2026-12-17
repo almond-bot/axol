@@ -396,7 +396,9 @@ def hold_with_both(
         for k, q in enumerate(turns):
             try:
                 # It ends next to the object, which is planned round but
-                # may be come near.
+                # may be come near. Pointing forward or down it ends clear of
+                # it (in front, or above), so it goes at the planned speed;
+                # only pointing inward, beside its side, may it touch.
                 with _ignoring(tools, box, NEAR_M):
                     tools.move_to(
                         arm,
@@ -404,7 +406,7 @@ def hold_with_both(
                         q,
                         grip=0.0,
                         reach=False,
-                        touch=True,
+                        touch=pointing == "inward",
                     )
                 break
             except AgentError:
