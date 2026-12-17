@@ -362,6 +362,9 @@ class _Cam:
     last_verdict: str = ""
     last_verdict_at: float = -math.inf
     anchor: FloorAnchor | None = None
+    floor_check: FloorAnchor | None = None
+    """A wrist camera's own floor fit, on its raw pose: whether the head
+    camera's correction (:attr:`RobotPoser.body_fix`) holds where it is."""
     sdk_K: tuple[float, float, float, float] | None = None
     read_ms: float = 0.0
     map_size: tuple[int, int] | None = None
@@ -578,7 +581,26 @@ class SceneEngine:
             and self.poser.base == "floor"
         ):
             cam.anchor = FloorAnchor()
+        elif self.options.floor_anchor and self.poser.base == "floor":
+            cam.floor_check = FloorAnchor()
         return cam
+
+    def _fix_for(self, cam: _Cam) -> np.ndarray | None:
+        """The torso correction ``cam``'s frames are posed and masked with.
+
+        The head camera's floor fit moves everything on the lift
+        (:attr:`RobotPoser.body_fix`), which is right when the lift's reading
+        is off. When only the head camera's own pose or depth is off, the
+        arms are where the URDF puts them, and moving them puts a wrist
+        camera's floor, and the robot's base it sees, that far off: a sheet
+        above the floor and one above the base. A wrist camera that has
+        fitted the floor itself uses its own correction.
+        """
+        fix = self.poser.body_fix
+        check = cam.floor_check
+        if check is None or not check.active:
+            return fix
+        return check.matrix()
 
     def _close_cam(self, cam: _Cam) -> None:
         if cam.anchor is not None:
@@ -797,7 +819,7 @@ class SceneEngine:
         # The pose with the floor fit as it stands: the fit moves the torso,
         # so the camera and the arms it sees move together. One copy of the
         # fit for the pose and the mask (the fusion thread updates it).
-        fix = self.poser.body_fix
+        fix = self._fix_for(cam)
         T_base_cam = self.poser.fixed(
             cam.link, self._base_cam(cam, joints, raw=True), fix
         )
@@ -920,7 +942,21 @@ class SceneEngine:
             pts, _idx = _depth_points(sub, _sub_K(frame.K, step), T_base_raw)
             anchor.update(pts, cam_xy, lift)
             self.poser.body_fix = anchor.matrix() if anchor.active else None
-        fix = self.poser.body_fix
+        elif cam.floor_check is not None:
+            _js, joints = self.history.joints_at(frame.t)
+            lift = joints.lift_raised if joints is not None else None
+            step = max(1, round(frame.w / FLOOR_GRID_W))
+            sub = frame.depth[::step, ::step]
+            sub = np.where(sub <= cam.max_range, sub, np.float32(0.0))
+            pts, _idx = _depth_points(sub, _sub_K(frame.K, step), T_base_raw)
+            if len(pts) and joints is not None and self.poser.shapes:
+                # Not the robot's own deck, a flat plate just above the floor.
+                on = self.poser.points_on_robot(
+                    pts, joints.q_left, joints.q_right, lift
+                )
+                pts = pts[~np.asarray(on, bool)]
+            cam.floor_check.update(pts, T_base_raw[:2, 3], lift)
+        fix = self._fix_for(cam)
         assert cam.link is not None
         T_base_cam = self.poser.fixed(cam.link, T_base_raw, fix)
         guard = None
@@ -1532,6 +1568,16 @@ class SceneEngine:
                 )
             if T is None:
                 continue
+            own = self._fix_for(cam)
+            fix = self.poser.body_fix
+            if own is not fix and self.poser.on_body(cam.link):
+                # pose_at applied body_fix in the base frame; swap in this
+                # camera's own correction.
+                _bs, base = self.history.base_at(t)
+                if base is not None:
+                    T_wb = base.T_world_base
+                    undo = np.eye(4) if fix is None else np.linalg.inv(fix)
+                    T = T_wb @ own @ undo @ np.linalg.inv(T_wb) @ T
             fov = [0.0, 0.0]
             if cam.K is not None and cam.dims is not None:
                 fx, fy, _cx, _cy = cam.K

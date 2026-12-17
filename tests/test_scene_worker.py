@@ -340,6 +340,38 @@ def test_a_body_higher_than_the_model_takes_the_arms_with_the_head_camera() -> N
     assert poser.body_fix is None
 
 
+def test_a_head_camera_off_alone_leaves_the_wrist_floor_on_zero() -> None:
+    # Only the head camera sits 9 cm above where the model puts it (its own
+    # mount or depth, not the lift): the arms and the wrist camera are where
+    # the URDF says. The head's floor fit raises the torso 9 cm; the wrist
+    # camera, which sees the floor itself, must not take that and draw a
+    # second floor 9 cm up.
+    wrist = "left_wrist_camera_optical"
+    rig = Rig(
+        [sim_spec("overhead", world="tabletop"), sim_spec("left_arm", world="tabletop")]
+    )
+    rig.q_left[1] = -0.7
+    poser = rig.poser
+    T_model = poser.base_from(wrist, rig.q_left, np.zeros(8), 1.0)
+    up = np.eye(4)
+    up[2, 3] = 0.09
+    head = rig.engine.cams["overhead"]
+    head.sim.frame = lambda t, T, render=head.sim.frame: render(t, up @ T)
+    assert rig.run(4.0) >= 12
+    assert rig.engine.status()["floor"]["offsetM"] == pytest.approx(0.09, abs=0.02)
+    pts = rig.points()
+    seen = T_model[:3, 3] - T_model[:3, 2] * (T_model[2, 3] / T_model[2, 2])
+    assert seen[0] < 0.0, "behind the head camera's view"
+    by_wrist = pts[np.hypot(pts[:, 0] - seen[0], pts[:, 1] - seen[1]) < 0.15]
+    assert len(by_wrist) > 50
+    assert abs(float(np.median(by_wrist[:, 2]))) < 0.02
+    # The page draws the wrist camera where it is, not 9 cm up.
+    shown = {c["slot"]: _T(c["m"]) for c in rig.engine.camera_poses()}
+    _s, T_raw, _src = pose_at(poser, rig.engine.history, wrist, rig.now - 0.2, raw=True)
+    assert T_raw is not None
+    assert abs(shown["left_arm"][2, 3] - T_raw[2, 3]) < 0.02
+
+
 def test_a_tilted_floor_is_measured_but_the_torso_stays_straight() -> None:
     # The head camera looks 1.5 degrees further down than the model says (its
     # calibration is off): the floor looks tilted. The base, the column and
