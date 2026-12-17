@@ -265,6 +265,18 @@ def build_engine(env: Path) -> None:
     share_tree(env)
 
 
+def _name(line: str) -> str:
+    return line.split("==", 1)[0].strip().lower().replace("_", "-")
+
+
+def _without_names(pins: str, have: str) -> str:
+    """``pins`` less the packages ``have`` pins (both ``name==version``
+    lines)."""
+    taken = {_name(line) for line in have.splitlines() if "==" in line}
+    kept = [line for line in pins.splitlines() if line and _name(line) not in taken]
+    return "\n".join(kept) + "\n"
+
+
 def install_vision(env: Path) -> None:
     """Install the vision models' packages (:data:`VISION`) and fetch their
     weights, unless they are there. A process of its own for the fetch, so a
@@ -272,11 +284,14 @@ def install_vision(env: Path) -> None:
     python = str(_python(env))
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            pins = Path(tmp) / "constraints.txt"
-            pins.write_text(constraints())
-            # What the environment has stays as it is (torch, SAM 3's packages).
+            # What the environment has stays as it is (torch, SAM 3's packages),
+            # and the tool's pins cover only what it doesn't have yet: an
+            # environment built beside an earlier tool can hold other versions.
+            mine = constraints(python, own=True)
             own = Path(tmp) / "own.txt"
-            own.write_text(constraints(python, own=True))
+            own.write_text(mine)
+            pins = Path(tmp) / "constraints.txt"
+            pins.write_text(_without_names(constraints(), mine))
             # Nothing to do when they are there.
             subprocess.run(
                 ["uv", "pip", "install", "-q", "--python", python,

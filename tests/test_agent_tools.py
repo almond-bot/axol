@@ -460,6 +460,38 @@ def test_servo_gpu_builds_the_environment_at_the_tool_environments_versions(
         servo_gpu.run()
 
 
+def test_the_vision_install_keeps_the_gpu_environments_own_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A GPU environment built beside an earlier tool holds other versions of
+    shared packages: its own stay, and the tool's pins leave them out, so the
+    two never ask for two versions of one package."""
+    from almond_axol.cli import servo_gpu
+
+    freezes = {
+        sys.executable: "tqdm==4.70.1\nnumpy==2.2.6\nPyYAML==6.0.3\n",
+        str(tmp_path / "bin" / "python"): "tqdm==4.70.2\ntorch==2.10.0\n",
+    }
+    seen: dict[str, str] = {}
+
+    def fake_run(command: list[str], **kw: Any) -> Any:
+        if command[:3] == ["uv", "pip", "freeze"]:
+            python = command[command.index("--python") + 1]
+            return subprocess.CompletedProcess(command, 0, stdout=freezes[python])
+        if "-c" in command:
+            first = command.index("-c")
+            seen["tool"] = Path(command[first + 1]).read_text()
+            seen["own"] = Path(command[command.index("-c", first + 1) + 1]).read_text()
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(servo_gpu.subprocess, "run", fake_run)
+    monkeypatch.setattr(servo_gpu, "_python", lambda env: tmp_path / "bin" / "python")
+    monkeypatch.setattr(servo_gpu, "share_tree", lambda env: None)
+    servo_gpu.install_vision(tmp_path)
+    assert seen["own"].split() == ["tqdm==4.70.2", "torch==2.10.0"]
+    assert seen["tool"].split() == ["numpy==2.2.6", "PyYAML==6.0.3"]
+
+
 # -- the chat's tools ---------------------------------------------------------------
 
 

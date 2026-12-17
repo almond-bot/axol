@@ -224,6 +224,131 @@ def test_take_from_shelf_chains_them(planner: Any) -> None:
     handling.bh._HELD.pop(tools, None)  # noqa: SLF001
 
 
+# -- going under a box that stands among others ---------------------------------------
+
+# A box on a shelf with boxes beside it, as on a robot: 18 cm across, 15 deep,
+# 5.3 tall, its top at 55.5 cm; the shelf's front edge at 34.6 cm from the
+# torso when it stood in place.
+SHELF_EDGE = 0.346
+BOX = Thing(0.343, -0.084, 0.555, 0.18, 0.15, 0.053)
+
+
+def _grid(lo: Any, hi: Any) -> np.ndarray:
+    axes = [np.arange(a, b + 1e-9, 0.01) if b > a else np.array([a])
+            for a, b in zip(lo, hi)]  # fmt: skip
+    return np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
+
+
+def _box_points(
+    front: float, y: float, top: float, across: float, tall: float
+) -> np.ndarray:
+    lo = (front, y - across / 2, top - tall)
+    hi = (front + 0.15, y + across / 2, top)
+    return np.vstack([
+        _grid((lo[0], lo[1], hi[2]), hi),  # its top
+        _grid(lo, (lo[0], hi[1], hi[2])),  # its front
+        _grid(lo, (hi[0], lo[1], hi[2])),  # its sides
+        _grid((lo[0], hi[1], lo[2]), hi),
+    ])  # fmt: skip
+
+
+class _Shelf(Hub):
+    """The shelf's top and front, boxes beside it standing at the edge, and
+    the box ``out`` m out past where it stood, the robot ``back`` m further
+    away than when it stood there (the box held still as the base backed)."""
+
+    def __init__(self, out: float, back: float = 0.0) -> None:
+        edge = SHELF_EDGE + back
+        box = BOX.moved(np.array([back - out, 0.0, 0.0]))
+        floor = BOX.bottom - 0.002
+        shelf = _grid((edge, -0.55, floor), (edge + 0.35, 0.3, floor))
+        under_box = (
+            (shelf[:, 0] <= box.back) & (np.abs(shelf[:, 1] - box.y) <= box.across / 2)
+        )  # fmt: skip
+        left = BOX.y + BOX.across / 2 + 0.043 + 0.09
+        right = BOX.y - BOX.across / 2 - 0.021 - 0.09
+        self.points = np.vstack([
+            shelf[~under_box],
+            _grid((edge, -0.55, floor - 0.02), (edge, 0.3, floor)),
+            _box_points(edge - 0.003, left, BOX.top + 0.005, 0.18, BOX.tall + 0.005),
+            _box_points(edge - 0.003, right, BOX.top, 0.18, BOX.tall),
+            _box_points(box.front, box.y, box.top, box.across, box.tall),
+        ])  # fmt: skip
+        self.box = box
+
+    def obstacles(self, **_kw: Any) -> Obstacles:
+        return Obstacles(self.points)
+
+
+def _hooked(planner: Any, out: float, back: float = 0.0) -> tuple[Any, Any, _Shelf]:
+    """The right gripper behind the box's front wall, the box slid ``out``
+    (the base backed ``back`` of that)."""
+    arm, tools = _ready(planner)
+    tools._scene = _Shelf(0.0)  # noqa: SLF001
+    handling.hook_edge(tools, "right", BOX, y=-0.05, down=0.018, behind=0.044)
+    scene = _Shelf(out, back)
+    tools._scene = scene  # noqa: SLF001
+    # What the base didn't slide out, the arm pulled toward the robot.
+    if out - back > 0.0:
+        handling.drag(tools, "right", np.array([-1.0, 0.0, 0.0]), out - back, BOX)
+    return arm, tools, scene
+
+
+def test_a_support_finds_a_way_in_clear_of_the_boxes_beside_it(planner: Any) -> None:
+    arm, tools, scene = _hooked(planner, out=0.20, back=0.20)
+    box = scene.box
+    # Asked to go in right by the edge, where the flat gripper meets the box
+    # beside it: it goes in nearer the box's front, from its side.
+    out = handling.support_under(tools, "left", box, at_x=SHELF_EDGE + 0.20 - 0.01)
+    assert out["from"] == "side" and out["under_cm"] >= 2.0
+    tip = _tip(arm, "left")
+    assert tip[0] < SHELF_EDGE + 0.20 - 0.05
+    assert box.y < tip[1] < box.y + box.across / 2
+    handling.bh._out_of_contact(tools)  # noqa: SLF001
+    handling.bh._HELD.pop(tools, None)  # noqa: SLF001
+
+
+def test_with_no_clear_way_under_it_it_says_to_back_the_base(planner: Any) -> None:
+    # Pulled toward the robot by the arm: the flat gripper meets the shelf's
+    # front wherever the left arm reaches under it.
+    arm, tools, scene = _hooked(planner, out=0.137)
+    before = np.asarray(arm.current_q(), np.float64).copy()
+    with pytest.raises(AgentError, match="back the base with carry_out"):
+        handling.support_under(tools, "left", scene.box, at_x=0.291, under=0.08)
+    # Refused before anything moved.
+    assert np.allclose(np.asarray(arm.current_q(), np.float64), before, atol=1e-6)
+
+
+def test_a_support_takes_the_size_the_scene_shows(planner: Any) -> None:
+    _arm, tools, scene = _hooked(planner, out=0.20, back=0.20)
+    box = scene.box
+    # Given 2.5 cm low and 2 cm narrow, as an agent guessed them on a robot.
+    told = Thing(
+        box.front, box.y, box.top - 0.025, box.across - 0.02, box.deep, box.tall
+    )
+    seen, changed = handling._seen(tools, told, SHELF_EDGE + 0.20)  # noqa: SLF001
+    assert seen.top == pytest.approx(box.top, abs=0.006)
+    assert seen.across == pytest.approx(box.across, abs=0.015)
+    assert "top_cm" in changed and "width_cm" in changed
+    # What it was given right is left alone.
+    same, none = handling._seen(tools, box, SHELF_EDGE + 0.20)  # noqa: SLF001
+    assert none == {} and same == box
+
+
+def test_a_posture_the_scene_cuts_short_is_refused(planner: Any, monkeypatch) -> None:
+    arm, tools = _ready(planner)
+    session = tools._session()  # noqa: SLF001
+    monkeypatch.setattr(
+        session, "go_to_joints",
+        lambda q, **kw: {"id": 7, "reached": False,
+                         "problem": "The left arm found no clear way there."},
+    )  # fmt: skip
+    monkeypatch.setattr(tools, "_wait", lambda *a, **kw: {})
+    q = np.asarray(arm.current_q(), np.float64)
+    with pytest.raises(AgentError, match="found no clear way there"):
+        handling._posture(tools, q, THING.region())  # noqa: SLF001
+
+
 def test_the_object_is_read_as_its_own_size() -> None:
     base = {"y_cm": 0, "top_cm": 55, "width_cm": 15, "height_cm": 6}
     with pytest.raises(AgentError, match="not how far to pull"):
